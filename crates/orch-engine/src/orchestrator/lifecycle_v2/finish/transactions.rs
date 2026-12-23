@@ -31,6 +31,8 @@ use crate::{
     events::EventBus,
 };
 
+mod refusal;
+
 const ROOT: &str = "root";
 const REASON: &str = "dependency failed permanently";
 /// AP8's synthetic dependent count, beside the 28-task chain that fills it.
@@ -326,14 +328,13 @@ async fn rolled_back_then_finished(f: &Fixture, record: &FinishRecord) -> Attemp
     let before = state(f.storage.as_ref()).await;
     let late = LateFailure(f.storage.clone());
     assert!(
-        finish_unit(&late, caller(), record.clone(), false)
+        finish_attempt_guarded(&late, caller(), record.clone(), false)
             .await
             .is_err()
     );
     assert_eq!(state(f.storage.as_ref()).await, before);
-    finish_unit(f.storage.as_ref(), caller(), record.clone(), false)
+    finish_attempt(f.storage.as_ref(), caller(), record.clone())
         .await
-        .unwrap()
         .unwrap()
 }
 
@@ -362,10 +363,7 @@ async fn permanent_failure_and_its_cascade_are_one_transaction() {
         );
 
         // The same record again neither cascades nor announces.
-        let again = finish_unit(s, caller(), record.clone(), false)
-            .await
-            .unwrap()
-            .unwrap();
+        let again = finish_attempt(s, caller(), record.clone()).await.unwrap();
         assert!(!matches!(again.outcome, FinishOutcome::Finished(_)));
         assert!(again.events.is_empty());
         assert_eq!(state(s).await, after, "{kind}");
@@ -462,9 +460,8 @@ async fn only_a_running_task_that_fails_for_good_cascades() {
             .await;
             let before = state(s).await;
 
-            let attempt = finish_unit(s, caller(), record, false)
+            let attempt = finish_attempt_guarded(s, caller(), record, false)
                 .await
-                .unwrap()
                 .unwrap();
 
             assert!(matches!(attempt.outcome, FinishOutcome::Finished(_)));
@@ -489,27 +486,6 @@ async fn unnameable_dependent(storage: &dyn Storage) {
         Ok(())
     })
     .await;
-}
-
-#[tokio::test]
-async fn a_dependent_that_cannot_fail_holds_the_whole_finish() {
-    for kind in ["file", "sqlite"] {
-        let f = Fixture::new(kind).await;
-        let s = f.storage.as_ref();
-        let record = last_attempt(s).await;
-        unnameable_dependent(s).await;
-        let before = state(s).await;
-
-        let held = finish_unit(s, caller(), record.clone(), false).await;
-
-        assert!(matches!(held, Ok(None)), "{kind}");
-        assert_eq!(state(s).await, before, "{kind}");
-        assert!(matches!(
-            finish_attempt_guarded(s, caller(), record, false).await,
-            Err(StoreError::StaleEpoch)
-        ));
-        assert_eq!(state(s).await, before, "{kind}");
-    }
 }
 
 /// Collects what a bus announces.
@@ -628,9 +604,8 @@ async fn a_dependent_walked_through_exits_on_its_own() {
             let f = Fixture::new(kind).await;
             let s = f.storage.as_ref();
             let (root, mut dep) = leased_dependent(s).await;
-            finish_unit(s, caller(), root, false)
+            finish_attempt_guarded(s, caller(), root, false)
                 .await
-                .unwrap()
                 .unwrap();
             let cascaded = state(s).await;
             assert!(cascaded.failed("child") && !cascaded.failed("a"));
@@ -647,7 +622,9 @@ async fn a_dependent_walked_through_exits_on_its_own() {
                 _ => {}
             }
 
-            let attempt = finish_unit(s, caller(), dep, false).await.unwrap().unwrap();
+            let attempt = finish_attempt_guarded(s, caller(), dep, false)
+                .await
+                .unwrap();
 
             // Nothing behind it is left to fail a second time.
             assert!(attempt.events.is_empty(), "{exit} {kind}");
@@ -669,78 +646,6 @@ async fn a_dependent_walked_through_exits_on_its_own() {
                 .await;
             }
         }
-    }
-}
-
-#[tokio::test]
-async fn a_held_finish_keeps_claims_closed_until_its_dependent_can_fail() {
-    for kind in ["file", "sqlite"] {
-        let f = Fixture::new(kind).await;
-        let s = f.storage.as_ref();
-        let root = last_attempt(s).await;
-        unnameable_dependent(s).await;
-        let spool = spool(&f).await;
-        let (bus, seen) = listen();
-        let before = state(s).await;
-
-        // Submitted, then offered again by a later pass and by a later Owner:
-        // each holds it and writes nothing.
-        for restarted in [false, true] {
-            let owner = Owner::new(
-                f.storage.clone(),
-                spool.clone(),
-                caller(),
-                root.lineage.clone(),
-            );
-            owner.publish_to(bus.clone());
-            if !restarted {
-                assert!(owner.recover().await.unwrap().claims_allowed());
-                assert_eq!(
-                    owner.submit(root.clone()).await,
-                    Ok(Disposition::RecoveryRequired)
-                );
-                let report = owner.report().await;
-                assert!(report.recovery_required && !report.claims_allowed());
-                // Its facts are durable: nothing is held only in memory.
-                assert_eq!(report.unspooled, 0);
-            }
-            for _ in 0..2 {
-                let report = owner.recover().await.unwrap();
-                assert!(!report.claims_allowed(), "{kind}");
-                assert!(report.recovery_required, "{kind}");
-                assert!(spooled(spool.as_ref()).await, "{kind}");
-            }
-            assert_eq!(state(s).await, before, "{kind}");
-            assert!(seen.lock().unwrap().is_empty());
-            // Its spool entry keeps startup recovery from judging the run.
-            assert!(owner.custody_free("run_a_root").await.is_none(), "{kind}");
-            if !restarted {
-                owner.shutdown().await.unwrap();
-                continue;
-            }
-
-            // A direct edit stands in for the owner disposition, which is not
-            // built yet.
-            write(s, |unit| {
-                let row = unit.get(EntityKind::Task, UNNAMEABLE)?.unwrap();
-                let Entity::Task(mut task) = row.entity else {
-                    panic!("expected task")
-                };
-                task.status = TaskStatus::Cancelled;
-                unit.update(Entity::Task(task), row.revision).map(|_| ())
-            })
-            .await;
-            let report = replayed(&owner).await;
-            assert!(report.claims_allowed(), "{kind} {report:?}");
-            assert!(!spooled(spool.as_ref()).await);
-            replayed(&owner).await;
-        }
-
-        let after = state(s).await;
-        assert!(after.failed(ROOT) && after.failed("free") && !after.failed("behind"));
-        assert_eq!(after.removals(), ["free"]);
-        let events = seen.lock().unwrap().clone();
-        assert_announced(&events, &["free".to_owned()].into());
     }
 }
 
@@ -838,9 +743,8 @@ async fn a_finish_that_does_not_move_its_task_never_cascades() {
             .await;
             let before = state(s).await;
 
-            let attempt = finish_unit(s, caller(), record, false)
+            let attempt = finish_attempt_guarded(s, caller(), record, false)
                 .await
-                .unwrap()
                 .unwrap();
 
             let answered = match &attempt.outcome {
@@ -877,13 +781,13 @@ async fn concurrent_copies_of_one_finish_cascade_once() {
         let before = state(s).await;
 
         let (first, second) = tokio::join!(
-            finish_unit(s, caller(), record.clone(), false),
-            finish_unit(s, caller(), record, false)
+            finish_attempt(s, caller(), record.clone()),
+            finish_attempt(s, caller(), record)
         );
 
         let events: Vec<_> = [first, second]
             .into_iter()
-            .flat_map(|attempt| attempt.unwrap().unwrap().events)
+            .flat_map(|attempt| attempt.unwrap().events)
             .collect();
         assert_announced(&events, &reached);
         assert_cascaded(&before, &state(s).await, &reached);

@@ -166,6 +166,29 @@ fn announce(
         });
     }
 }
+/// Why a finish's cascade failed.
+pub(super) enum CascadeError {
+    /// A dependent's own write refused its value, so the same write can never
+    /// succeed (E386).
+    Refused(StoreError),
+    /// Anything else, a read included, classified as the finish's own errors are.
+    Failed(StoreError),
+}
+impl From<StoreError> for CascadeError {
+    fn from(error: StoreError) -> Self {
+        Self::Failed(error)
+    }
+}
+impl CascadeError {
+    fn writing(error: StoreError) -> Self {
+        match error {
+            StoreError::InvalidFinish(_)
+            | StoreError::InvalidIntent(_)
+            | StoreError::Unrepresentable => Self::Refused(error),
+            error => Self::Failed(error),
+        }
+    }
+}
 /// Fails the dependents of `root`, which a running finish has just failed for
 /// good, in that finish's unit. A leased one is walked through and not written:
 /// its run keeps its own authority over it, and the tasks behind it fail all the
@@ -174,14 +197,14 @@ pub(super) fn dependents(
     unit: &mut dyn UnitOfWork,
     root: &Record,
     now_ms: i64,
-) -> Result<Vec<OrchestratorEvent>> {
+) -> std::result::Result<Vec<OrchestratorEvent>, CascadeError> {
     let rows = tasks(unit)?;
     let mut events = Vec::new();
     for row in &cascade(root, &rows)[1..] {
         if unit.get_lease(row.entity.id())?.is_some() {
             continue;
         }
-        let fallen = fail(unit, row, now_ms)?;
+        let fallen = fail(unit, row, now_ms).map_err(CascadeError::writing)?;
         // Daemon-owned text: the run's error is unbounded and may hold anything.
         announce(
             &mut events,

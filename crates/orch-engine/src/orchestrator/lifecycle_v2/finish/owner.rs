@@ -142,6 +142,10 @@ struct State {
     settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
     parked: BTreeMap<(String, String, u64), Parked>,
+    /// E386 protected refusals by run, lineage and epoch, with the refusing
+    /// write's error. This process neither submits nor retires these records
+    /// again, and claims stay closed while any stands.
+    refused: BTreeMap<(String, String, u64), StoreError>,
     cursor: FinishTraversal,
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
@@ -168,6 +172,7 @@ impl State {
             || self
                 .parked
                 .keys()
+                .chain(self.refused.keys())
                 .chain(&self.exhausted)
                 .any(|key| key.0 == run)
     }
@@ -368,6 +373,21 @@ impl Owner {
         let mut state = self.state.lock().await;
         state.tally();
         state.report.clone()
+    }
+
+    /// The error a protected record was refused with.
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) async fn refusal(
+        &self,
+        record: &FinishRecord,
+    ) -> Option<String> {
+        let key = (record.run.clone(), record.lineage.clone(), record.epoch);
+        self.state
+            .lock()
+            .await
+            .refused
+            .get(&key)
+            .map(|e| e.to_string())
     }
 
     #[cfg(test)]
@@ -665,6 +685,9 @@ impl Owner {
 
     async fn apply(&self, record: &FinishRecord) -> OwnedResult<Disposition> {
         let key = (record.run.clone(), record.lineage.clone(), record.epoch);
+        if self.state.lock().await.refused.contains_key(&key) {
+            return Ok(Disposition::RecoveryRequired);
+        }
         if self.state.lock().await.exhausted.contains(&key) {
             return Err(Failure::Storage);
         }
@@ -716,15 +739,15 @@ impl Owner {
                 .await
                 {
                     Err(error) => Err(error),
-                    // Held by R39. It is not parked: a parked record is never
-                    // submitted again, and this one must be, from its spool
-                    // file, by each recovery pass until the dependent can fail
-                    // with it.
-                    Ok(None) => {
-                        self.state.lock().await.parked.remove(&key);
+                    // Unlike an earlier lineage's parking, no restore footprint
+                    // may retire this record.
+                    Ok(Submission::DependentRefused(error)) => {
+                        let mut state = self.state.lock().await;
+                        state.parked.remove(&key);
+                        state.refused.insert(key, error);
                         return Ok(Disposition::RecoveryRequired);
                     }
-                    Ok(Some(attempt)) => {
+                    Ok(Submission::Settled(attempt)) => {
                         if let Some(events) = self.events.get() {
                             for event in attempt.events {
                                 events.emit(event);
@@ -1291,6 +1314,8 @@ impl Owner {
             state.report.recovery_required = blocked;
             if terminal {
                 state.traversed = true;
+                // Held even if this walk no longer finds its file.
+                state.report.recovery_required |= !state.refused.is_empty();
                 state.report.recovered = exhausted;
                 state.cursor = FinishTraversal::default();
                 state.pass_blocked = false;
