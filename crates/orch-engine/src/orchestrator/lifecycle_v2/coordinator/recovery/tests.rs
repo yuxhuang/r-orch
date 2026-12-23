@@ -39,7 +39,7 @@ const PID: u32 = 12345;
 const IDENTITY: &str = "synthetic-start-1";
 const OBSERVATION_FAULT: &str = "synthetic observation fault";
 
-fn caller() -> Caller {
+pub(in crate::orchestrator::lifecycle_v2::coordinator) fn caller() -> Caller {
     Caller {
         project: "proj".into(),
         principal: Principal::Owner {
@@ -48,11 +48,12 @@ fn caller() -> Caller {
     }
 }
 
-struct Processes {
+pub(in crate::orchestrator::lifecycle_v2::coordinator) struct Processes {
     observed: Mutex<Option<ProcessStart>>,
     probes: AtomicUsize,
     absent_pid: Option<u32>,
     fail_next_observation: AtomicBool,
+    next_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Processes {
@@ -61,12 +62,21 @@ impl Processes {
             identity.map(|value| ProcessStart::from_recorded(value).unwrap());
     }
 
-    fn new(identity: Option<&str>) -> Self {
+    /// Run `then` inside the next observation.
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn at_next_observation(
+        &self,
+        then: impl FnOnce() + Send + 'static,
+    ) {
+        *self.next_observation.lock().unwrap() = Some(Box::new(then));
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn new(identity: Option<&str>) -> Self {
         Self {
             observed: Mutex::new(identity.map(|value| ProcessStart::from_recorded(value).unwrap())),
             probes: AtomicUsize::new(0),
             absent_pid: None,
             fail_next_observation: AtomicBool::new(false),
+            next_observation: Mutex::new(None),
         }
     }
 }
@@ -83,6 +93,9 @@ impl HeldProcessManager for Processes {
 
     fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
         self.probes.fetch_add(1, Ordering::SeqCst);
+        if let Some(then) = self.next_observation.lock().unwrap().take() {
+            then();
+        }
         if self.absent_pid == Some(pid) {
             return Ok(None);
         }
@@ -296,11 +309,11 @@ async fn an_unfinished_run_without_a_lease_is_ended_without_a_signal() {
     }
 }
 
-async fn runtime(
+pub(in crate::orchestrator::lifecycle_v2::coordinator) async fn runtime(
     fixture: &diagnostic_fixture::Fixture,
     ports: NativeRuntimePorts,
     authority: Arc<Authority>,
-    process: Arc<Processes>,
+    process: Arc<dyn HeldProcessManager>,
     clock: Arc<FixedClock>,
 ) -> Runtime {
     let (manager, _work, _seal) = held_manager(fixture.root.path());
@@ -886,6 +899,471 @@ async fn sqlite_startup_retries_dead_start_once_after_observation_error() {
     }
 }
 
+#[tokio::test]
+async fn startup_kept_run_exits_then_expires_without_restart() {
+    kept_run_expiry(ExpiryCase::Owned).await;
+}
+
+#[tokio::test]
+async fn expiry_attention_mismatch_rolls_back_the_r41_run_and_lease() {
+    kept_run_expiry(ExpiryCase::AttentionMismatch).await;
+}
+
+enum ExpiryCase {
+    Owned,
+    AttentionMismatch,
+    Cut(std::path::PathBuf),
+}
+
+#[tokio::test]
+async fn expiry_finding_survives_a_process_cut_and_acknowledgement() {
+    use orch_core::store::expiry::{ExpiryEffect, ExpiryStepKind};
+
+    const CUT: &str = "ORCH_TEST_EXPIRY_CUT_PATH";
+    if let Some(path) = std::env::var_os(CUT) {
+        kept_run_expiry(ExpiryCase::Cut(path.into())).await;
+        panic!("the worker must cut before completion");
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let receipt = root.path().join("committed");
+    let name = concat!(
+        "orchestrator::lifecycle_v2::coordinator::recovery::tests::",
+        "expiry_finding_survives_a_process_cut_and_acknowledgement"
+    );
+    let worker = expiry_child(
+        root.path(),
+        Some(format!("{CUT}={}", receipt.display())),
+        std::env::current_exe().unwrap().to_str().unwrap(),
+        &["--exact", name, "--nocapture"],
+        orch_core::process::StdioMode::Ignore,
+    );
+    let outcome = match tokio::time::timeout(Duration::from_secs(30), worker.exit.wait()).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            worker
+                .exit
+                .signal_group(orch_core::process::Signal::Kill)
+                .outcome()
+                .await;
+            worker.exit.wait().await;
+            panic!("process cut worker timed out");
+        }
+    };
+    if !outcome.success() {
+        use tokio::io::AsyncReadExt;
+        let mut stderr = String::new();
+        worker
+            .stderr
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .await
+            .unwrap();
+        panic!("worker failed: {outcome:?}: {stderr}");
+    }
+    let path = std::fs::read_to_string(receipt).unwrap();
+    let holder = real::data(Path::new(&path));
+    let store = SqliteStorage::open(holder, Default::default()).unwrap();
+    let view = store.read(caller()).await.unwrap();
+    let step = view.read_expiry_job().await.unwrap().unwrap();
+    let ExpiryStepKind::Row {
+        finding: Some(id),
+        effect: ExpiryEffect::CancelUnowned,
+        ..
+    } = step.step
+    else {
+        panic!("expected committed row, got {step:?}")
+    };
+    assert_eq!(step.submission, 2);
+    assert_eq!(step.due_at, step.pass_due);
+    assert_eq!(view.read_lease("t1").await.unwrap(), None);
+    let Entity::Run(run) = view
+        .get(EntityKind::Run, "r1")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        unreachable!()
+    };
+    assert_eq!(run.status, RunStatus::Cancelled);
+    let Entity::Task(task) = view
+        .get(EntityKind::Task, "t1")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        unreachable!()
+    };
+    let Entity::Agent(agent) = view
+        .get(EntityKind::Agent, "a1")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        unreachable!()
+    };
+    assert_eq!(task.status, TaskStatus::Todo);
+    assert_eq!(agent.status, AgentStatus::Running);
+    assert!(view.read_retry("t1").await.unwrap().is_some());
+    let finding = view.read_attention(id).await.unwrap().unwrap();
+    assert!(finding.acknowledgement.is_none());
+    assert!(finding.resolution.is_none());
+    drop(view);
+
+    store
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.ack_attention(id, finding.revision, step.at + 1)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let view = store.read(caller()).await.unwrap();
+    let acknowledged = view.read_attention(id).await.unwrap().unwrap();
+    assert!(acknowledged.acknowledgement.is_some());
+    assert!(acknowledged.resolution.is_none());
+    assert_eq!(finding.facts, acknowledged.facts);
+    assert_eq!(view.read_lease("t1").await.unwrap(), None);
+    drop(view);
+    store.close().await.unwrap();
+}
+
+/// Use the existing process owner for both children. They inherit no developer
+/// settings and the owner reaps before the parent reads durable state.
+fn expiry_child(
+    root: &Path,
+    fixture_env: Option<String>,
+    command: &str,
+    args: &[&str],
+    stdin: orch_core::process::StdioMode,
+) -> orch_core::process::SpawnedChild {
+    use orch_core::process::{ProcessManager, SpawnOptions};
+
+    let vars = [
+        "HOME",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ];
+    let argv = [
+        "-i".to_owned(),
+        "PATH=/usr/bin:/bin".to_owned(),
+        "LANG=C.UTF-8".to_owned(),
+    ]
+    .into_iter()
+    .chain(vars.map(|name| format!("{name}={}", root.display())))
+    .chain(fixture_env)
+    .chain(std::iter::once(command.to_owned()))
+    .chain(args.iter().map(|arg| (*arg).to_owned()))
+    .collect::<Vec<_>>();
+    orch_infra::process::SystemProcessManager
+        .spawn(
+            "/usr/bin/env",
+            &argv,
+            SpawnOptions {
+                cwd: root.to_owned(),
+                stdin,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+}
+
+async fn kept_run_expiry(case: ExpiryCase) {
+    use orch_core::store::{attention::AttentionFacts, expiry::ExpiryStepKind, retries::Retry};
+    use orch_infra::sqlite::StorageOptions;
+
+    let fixture = diagnostic_fixture::Fixture::new("memory").await;
+    let holder = real::data(&fixture.root.path().join("expiry-data"));
+    let clock = Arc::new(FixedClock::at(100));
+    let options = || StorageOptions {
+        clock: clock.clone(),
+        ..Default::default()
+    };
+    let store = Arc::new(SqliteStorage::open(holder.clone(), options()).unwrap());
+    let prior = Authority::begin(store.clone(), caller()).await.unwrap();
+    disposal_record_for(store.as_ref(), "proj", "r1", "t1", "a1").await;
+
+    let attention_mismatch = matches!(case, ExpiryCase::AttentionMismatch);
+    let unowned = !matches!(case, ExpiryCase::Owned);
+    let mut child = expiry_child(
+        fixture.root.path(),
+        None,
+        "/bin/cat",
+        &[],
+        orch_core::process::StdioMode::Pipe,
+    );
+    let pid = child.pid;
+    let (process, _work, _seal) = held_manager(fixture.root.path());
+    let start = process.observe(pid).unwrap().unwrap();
+    let evidence = prior
+        .observe(
+            &*process,
+            &ProcessIdentity {
+                pid,
+                start: start.clone(),
+            },
+        )
+        .unwrap();
+    let prior_session = prior.session.clone();
+    let lease = store
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let record = unit.get(EntityKind::Run, "r1")?.unwrap();
+            let Entity::Run(mut run) = record.entity else {
+                unreachable!()
+            };
+            run.pid = Some(pid);
+            run.process_start = Some(start.as_str().to_owned());
+            unit.update(Entity::Run(run), record.revision)?;
+            let lease = unit.get_lease("t1")?.unwrap();
+            unit.reserve_restart_binding(&prior_session, &lease, &evidence)?;
+            unit.put_retry(&Retry {
+                task: lease.task.clone(),
+                attempt: 2,
+                due_at: 900_000,
+                error: "fixture".into(),
+            })?;
+            if unowned {
+                let row = unit.get(EntityKind::Task, "t1")?.unwrap();
+                let Entity::Task(mut task) = row.entity else {
+                    unreachable!()
+                };
+                task.status = TaskStatus::Todo;
+                unit.update(Entity::Task(task), row.revision)?;
+            }
+            if attention_mismatch {
+                let existing = unit.open_attention(
+                    &AttentionFacts::StrandedLease {
+                        run: lease.run.clone(),
+                        task: lease.task.clone(),
+                        lineage: lease.lineage.clone(),
+                        epoch: lease.epoch + 1,
+                        task_in_progress: false,
+                        agent_busy: true,
+                    },
+                    101,
+                )?;
+                unit.ack_attention(existing.id, existing.revision, 102)?;
+            }
+            Ok(lease)
+        })
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    drop((prior, store, holder));
+    let holder = real::data(&fixture.root.path().join("expiry-data"));
+    open_connection(&holder, ConnectionRole::Writer, Synchronous::Normal)
+        .unwrap()
+        .execute_batch(include_str!(
+            "../../../../../../orch-infra/src/sqlite/migrations/012_maintenance_jobs.sql"
+        ))
+        .unwrap();
+
+    let store = Arc::new(SqliteStorage::open(holder.clone(), options()).unwrap());
+    let authority = Arc::new(Authority::begin(store.clone(), caller()).await.unwrap());
+    let generation = authority.session.sequence;
+    let ports = diagnostic_fixture::native_runtime_ports(fixture.root.path()).await;
+    let coordinator = Arc::new(
+        runtime(
+            &fixture,
+            ports,
+            authority.clone(),
+            process.clone(),
+            clock.clone(),
+        )
+        .await,
+    );
+    let writer = Arc::new(tokio::sync::Mutex::new(
+        authority.open_expiry(store.clone()).await.unwrap(),
+    ));
+    let view = store.read(caller()).await.unwrap();
+    let before = view.get(EntityKind::Run, "r1").await.unwrap().unwrap();
+    assert_eq!(view.read_lease("t1").await.unwrap(), Some(lease.clone()));
+    assert!(view.read_retry("t1").await.unwrap().is_some());
+    assert!(
+        view.read_pending_intents(0, MAX_ROWS)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(view);
+
+    // Live, even beyond its deadline, the old run remains the same revision.
+    clock.set_ms(lease.expires_at + 1);
+    assert!(coordinator.expire(writer.clone()).await.unwrap());
+    let view = store.read(caller()).await.unwrap();
+    assert_eq!(
+        view.get(EntityKind::Run, "r1").await.unwrap(),
+        Some(before.clone())
+    );
+    assert_eq!(view.read_lease("t1").await.unwrap(), Some(lease.clone()));
+    let first = view.read_expiry_job().await.unwrap().unwrap();
+    assert_eq!(first.step, ExpiryStepKind::Complete);
+    assert_eq!(first.submission, 1);
+    drop(view);
+
+    drop(child.stdin.take().unwrap());
+    let outcome = tokio::time::timeout(Duration::from_secs(10), child.exit.wait())
+        .await
+        .expect("fixture child exits when its stdin closes");
+    assert!(outcome.success());
+    assert_eq!(process.observe(pid).unwrap(), None);
+    let at = first.due_at.unwrap();
+    clock.set_ms(at);
+    if let ExpiryCase::Cut(receipt) = case {
+        {
+            let mut writer = writer.lock().await;
+            coordinator
+                .expire_member(&mut writer, lease.clone())
+                .await
+                .unwrap();
+        }
+        std::fs::write(
+            receipt,
+            fixture.root.path().join("expiry-data").to_str().unwrap(),
+        )
+        .unwrap();
+        std::process::exit(0);
+    }
+    if attention_mismatch {
+        let view = store.read(caller()).await.unwrap();
+        let task = view.get(EntityKind::Task, "t1").await.unwrap();
+        let agent = view.get(EntityKind::Agent, "a1").await.unwrap();
+        let retry = view.read_retry("t1").await.unwrap();
+        let finding = view.read_attention(1).await.unwrap().unwrap();
+        assert!(finding.acknowledgement.is_some());
+        drop(view);
+        let error = coordinator.expire(writer.clone()).await.unwrap_err();
+        assert!(matches!(
+            error,
+            super::super::expiry::Error::Submit(
+                crate::container::restart_authority::ExpirySubmitError::NotCommitted(
+                    StoreError::InvalidAttention(_)
+                )
+            )
+        ));
+        let view = store.read(caller()).await.unwrap();
+        assert_eq!(view.get(EntityKind::Run, "r1").await.unwrap(), Some(before));
+        assert_eq!(view.get(EntityKind::Task, "t1").await.unwrap(), task);
+        assert_eq!(view.get(EntityKind::Agent, "a1").await.unwrap(), agent);
+        assert_eq!(view.read_retry("t1").await.unwrap(), retry);
+        assert_eq!(view.read_lease("t1").await.unwrap(), Some(lease));
+        assert_eq!(view.read_attention(1).await.unwrap(), Some(finding));
+        assert_eq!(view.read_expiry_job().await.unwrap(), Some(first));
+        drop((view, coordinator, writer, authority));
+        store.close().await.unwrap();
+        return;
+    }
+    assert!(coordinator.expire(writer.clone()).await.unwrap());
+    let view = store.read(caller()).await.unwrap();
+    let Entity::Run(run) = view
+        .get(EntityKind::Run, "r1")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        unreachable!()
+    };
+    let Entity::Task(task) = view
+        .get(EntityKind::Task, "t1")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        unreachable!()
+    };
+    let Entity::Agent(agent) = view
+        .get(EntityKind::Agent, "a1")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        unreachable!()
+    };
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert_eq!(run.finished_at, Some(iso_from_epoch_ms(at)));
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert_eq!(agent.current_task, None);
+    assert_eq!(view.read_lease("t1").await.unwrap(), None);
+    assert_eq!(view.read_retry("t1").await.unwrap(), None);
+    let complete = view.read_expiry_job().await.unwrap().unwrap();
+    assert_eq!(complete.submission, 3, "one row plus one completion");
+    assert_eq!(complete.step, ExpiryStepKind::Complete);
+    assert_eq!(complete.pass_due, first.due_at);
+    assert_eq!(complete.due_at, Some(at + 10_000));
+    drop(view);
+    assert_eq!(
+        store
+            .transaction(caller(), Lane::Entities, |unit| {
+                Ok(unit.get_restart_session()?.unwrap().sequence)
+            })
+            .await
+            .unwrap(),
+        generation
+    );
+    // Reuse the released agent through the ordinary lifecycle admission path.
+    // In particular the earlier startup count must no longer include r1.
+    let next_task = store
+        .transaction(caller(), Lane::Entities, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = "after-expiry".into();
+            task.status = TaskStatus::Todo;
+            task.assignee = None;
+            task.attempts = 0;
+            unit.create(Entity::Task(Box::new(task)))
+        })
+        .await
+        .unwrap();
+    let agent_revision = store
+        .read(caller())
+        .await
+        .unwrap()
+        .get(EntityKind::Agent, "a1")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let gate = coordinator.admit_claim().await.unwrap().unwrap();
+    assert_eq!(
+        coordinator
+            .continuations
+            .restart_remaining
+            .load(Ordering::Acquire),
+        0
+    );
+    let claimed = crate::orchestrator::claim_v2::claim(
+        store.as_ref(),
+        caller(),
+        crate::orchestrator::claim_v2::ClaimRequest {
+            task_id: "after-expiry".into(),
+            task_revision: next_task.revision,
+            agent_id: "a1".into(),
+            agent_revision,
+            run_id: "run-after-expiry".into(),
+            now_ms: at,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        claimed,
+        crate::orchestrator::claim_v2::ClaimResult::Reserved { lease, .. }
+            if lease.agent == "a1" && lease.run == "run-after-expiry"
+    ));
+    drop(gate);
+    drop((coordinator, writer, authority));
+    store.close().await.unwrap();
+}
+
 async fn open_recovery_store(
     holder: &Arc<DataDir>,
     sqlite: bool,
@@ -935,7 +1413,11 @@ fn file_restart_document(holder: &DataDir) -> std::path::PathBuf {
 // Both reserve paths verify a real kernel process. Seed the historical binding
 // while the synthetic store has no active writer so recovery gets a durable row
 // without involving any process other than the scripted observer.
-fn seed_offline_binding(holder: &DataDir, sqlite: bool, binding: &RestartBinding) {
+pub(in crate::orchestrator::lifecycle_v2::coordinator) fn seed_offline_binding(
+    holder: &DataDir,
+    sqlite: bool,
+    binding: &RestartBinding,
+) {
     let lease = &binding.lease;
     if sqlite {
         let conn = open_connection(holder, ConnectionRole::Writer, Synchronous::Normal).unwrap();
@@ -1326,4 +1808,93 @@ async fn file_earlier_run_without_pending_start_progresses_past_parked_finish() 
 #[tokio::test]
 async fn sqlite_earlier_run_without_pending_start_progresses_past_parked_finish() {
     earlier_run_without_pending_start(true).await;
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::orchestrator::lifecycle_v2::coordinator) mod expiry_storage {
+    use super::*;
+    use orch_core::store::leases::restart::RestartSession;
+    use orch_infra::sqlite::StorageOptions;
+
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) use orch_infra::{
+        data_dir::DataDir as FixtureData, sqlite::SqliteStorage as FixtureStore,
+    };
+
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn open(
+        root: &Path,
+        clock: Arc<dyn orch_core::clock::Clock>,
+    ) -> (Arc<FixtureData>, Arc<FixtureStore>) {
+        let data = real::data(&root.join("expiry-guards"));
+        let store = Arc::new(
+            SqliteStorage::open(
+                data.clone(),
+                StorageOptions {
+                    clock,
+                    ..Default::default()
+                },
+            )
+            .expect("open fixture storage"),
+        );
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open fixture migration connection")
+            .execute_batch(include_str!(
+                "../../../../../../orch-infra/src/sqlite/migrations/012_maintenance_jobs.sql"
+            ))
+            .expect("apply inactive expiry migration to the fixture");
+        (data, store)
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn boot_id() -> String {
+        let ExecutionIdentity::Local { boot_id, .. } =
+            orch_infra::clock::observe_local_process(std::process::id())
+                .expect("observe the fixture's Linux boot identity")
+        else {
+            panic!("expected a Linux boot identity");
+        };
+        boot_id
+    }
+
+    /// A pending intent no reader can decode, so the removal inventory cannot
+    /// finish. `remove` takes it away again.
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn unreadable_intent(
+        data: &FixtureData,
+        remove: bool,
+    ) {
+        let change = if remove {
+            "DELETE FROM intents WHERE project_id = 'proj' AND id = 900"
+        } else {
+            "INSERT INTO intents (project_id, id, kind, payload, created_at)
+             VALUES ('proj', 900, 'workspace_remove', 'unreadable', 1)"
+        };
+        let db = open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open fixture intent connection");
+        db.execute_batch(change)
+            .expect("change the unreadable intent row");
+        assert_eq!(db.changes(), 1);
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn replace_session(
+        data: &FixtureData,
+        session: &RestartSession,
+    ) {
+        let mut db = open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open fixture session connection");
+        let tx = db.transaction().expect("begin fixture session replacement");
+        let id = if session.identity == "00000000000000000000000000000000" {
+            "00000000000000000000000000000001"
+        } else {
+            "00000000000000000000000000000000"
+        };
+        tx.execute(
+            "INSERT INTO restart_sessions (identity, lineage, previous) VALUES (?1, ?2, ?3)",
+            (id, &session.lineage, session.sequence),
+        )
+        .expect("insert replacement session");
+        assert_eq!(
+            tx.execute("UPDATE restart_head SET session = last_insert_rowid()", ())
+                .expect("publish replacement session"),
+            1
+        );
+        tx.commit().expect("commit fixture session replacement");
+    }
 }

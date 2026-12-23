@@ -1,0 +1,1 @@
+Added an inactive library step, `orch_engine::maintenance::finished_intents::delete`, that removes one project's intents finished seven days or more ago, at most 1,000 in one maintenance write, and leaves pending intents alone. Nothing calls it yet: the daemon runs no `intents.perform` job and continues to use file storage.

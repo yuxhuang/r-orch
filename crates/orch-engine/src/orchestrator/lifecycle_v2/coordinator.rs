@@ -21,6 +21,7 @@ use crate::container::{
 };
 use crate::run_events::RunEventSequence;
 mod disposal;
+mod expiry;
 mod recovery;
 mod renewal;
 use disposal::{Disposals, PendingDisposal};
@@ -834,6 +835,10 @@ pub(super) struct Runtime {
     workers: Mutex<Workers>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
     continuations: Arc<Continuations>,
+    expiry_recovered: AtomicBool,
+    expiry_pass: Arc<Mutex<()>>,
+    #[cfg(test)]
+    before_expiry_capture: StartBarrier,
 }
 #[derive(Default)]
 struct Continuations {
@@ -921,6 +926,10 @@ impl Runtime {
             #[cfg(test)]
             claim_gate: ClaimGate::default(),
             authority: None,
+            expiry_recovered: AtomicBool::new(false),
+            expiry_pass: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            before_expiry_capture: StartBarrier::default(),
             continuations: Arc::new(Continuations::default()),
             deps: Arc::new(deps),
             finish,
@@ -1049,6 +1058,9 @@ impl Runtime {
         self.continuations
             .restart_remaining
             .store(remaining, Ordering::Release);
+        if settle_pending_starts && self.finish.examined().await {
+            self.expiry_recovered.store(true, Ordering::Release);
+        }
         Ok(Report {
             restart_remaining: remaining,
             finish,
@@ -1284,6 +1296,17 @@ impl Runtime {
         }
         Ok(Ok(gate))
     }
+    /// `admit_claim` for a claim of `task`, which a pending removal of its
+    /// workspace also refuses (E451).
+    pub(super) async fn admit_task_claim(
+        &self,
+        task: &str,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        Ok(match self.admit_claim().await? {
+            Ok(_) if self.finish.removal_pending(task).await => Err(Blocked::Recovery),
+            admitted => admitted,
+        })
+    }
     pub(super) async fn cancel(&self, task: &str) -> bool {
         let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(token) = cancels.get(task) {
@@ -1347,6 +1370,7 @@ impl Runtime {
                 token.cancel();
             }
         }
+        let _expiry = self.expiry_pass.lock().await;
         let mut report = self.drain().await;
         report.stopping = true;
         match self.finish.shutdown().await {
@@ -1606,6 +1630,7 @@ async fn execute(
         .matched
         .iter()
         .any(|lease| lease.task == request.task || lease.agent == request.agent)
+        || finish.removal_pending(&request.task).await
     {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }

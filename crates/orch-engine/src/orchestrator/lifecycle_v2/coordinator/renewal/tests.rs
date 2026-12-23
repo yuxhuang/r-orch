@@ -1,3 +1,4 @@
+use super::super::recovery::tests::expiry_storage::{FixtureStore, open};
 use super::*;
 use crate::container::{
     diagnostic_fixture::{Fixture, native_runtime_ports},
@@ -8,7 +9,7 @@ use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
     process::NoopSpawnAdmission,
     store::{
-        Caller, Lane, Principal, StorageExt,
+        Caller, Lane, Principal, Storage, StorageExt,
         leases::{ClaimOutcome, LEASE_MS, Lease, NewLease},
     },
     test_support::{FakeSkillLoader, SeqIdGenerator, make_agent, make_task},
@@ -48,13 +49,18 @@ struct Rig {
     _seal: Seal,
     fixture: Fixture,
     runtime: Arc<Runtime>,
+    store: Arc<FixtureStore>,
     clock: Arc<TestClock>,
     caller: Caller,
 }
 
 impl Rig {
     async fn new() -> Self {
-        let fixture = Fixture::new("sqlite").await;
+        Self::open(false).await
+    }
+
+    async fn open(expiry: bool) -> Self {
+        let fixture = Fixture::new(if expiry { "memory" } else { "sqlite" }).await;
         let root = fixture.root.path();
         std::fs::create_dir(root.join(".orchestry")).expect("create the project fixture");
         let caller = Caller {
@@ -63,48 +69,51 @@ impl Rig {
                 identity: "daemon".into(),
             },
         };
-        let authority = Arc::new(
-            Authority::begin(
-                Arc::new(fixture.sqlite.clone().expect("SQLite fixture")),
-                caller.clone(),
-            )
-            .await
-            .expect("begin the fixture authority"),
-        );
         let clock = Arc::new(TestClock::default());
         clock.now.store(START, Ordering::SeqCst);
+        let store = if expiry {
+            open(root, clock.clone()).1
+        } else {
+            Arc::new(fixture.sqlite.clone().expect("SQLite fixture"))
+        };
+        let authority = Arc::new(
+            Authority::begin(store.clone(), caller.clone())
+                .await
+                .expect("begin the fixture authority"),
+        );
         let (manager, _, seal) = real(root);
         let ports = native_runtime_ports(root).await;
         let factory = Arc::new(factory_for(ports.process, manager.clone(), 2));
+        let deps = Dependencies {
+            storage: store.clone(),
+            caller: caller.clone(),
+            scratch: fixture.scratch.clone(),
+            process: manager,
+            factory,
+            admission: Arc::new(NoopSpawnAdmission),
+            workspace: ports.workspace,
+            config: orch_domain::default_config(),
+            normal: None,
+            inbound: None,
+            templates: ports.templates,
+            skills: Arc::new(FakeSkillLoader::new()),
+            clock: clock.clone(),
+            ids: Arc::new(SeqIdGenerator::new()),
+            events: Arc::new(crate::events::EventBus::new()),
+            drop_completion_workspace: false,
+        };
         let runtime = Arc::new(
-            Runtime::new_bound(
-                Dependencies {
-                    storage: fixture.storage.clone(),
-                    caller: caller.clone(),
-                    scratch: fixture.scratch.clone(),
-                    process: manager,
-                    factory,
-                    admission: Arc::new(NoopSpawnAdmission),
-                    workspace: ports.workspace,
-                    config: orch_domain::default_config(),
-                    normal: None,
-                    inbound: None,
-                    templates: ports.templates,
-                    skills: Arc::new(FakeSkillLoader::new()),
-                    clock: clock.clone(),
-                    ids: Arc::new(SeqIdGenerator::new()),
-                    events: Arc::new(crate::events::EventBus::new()),
-                    drop_completion_workspace: false,
-                },
-                ports.spool,
-                authority,
-            )
-            .await
+            if expiry {
+                Runtime::new_bound_r41(deps, ports.spool, authority).await
+            } else {
+                Runtime::new_bound(deps, ports.spool, authority).await
+            }
             .expect("open the fixture lifecycle"),
         );
         Self {
             fixture,
             runtime,
+            store,
             clock,
             caller,
             _seal: seal,
@@ -114,8 +123,7 @@ impl Rig {
     async fn start(&self, task: &'static str) -> Lease {
         let agent = format!("{task}-agent");
         let agent_id = agent.clone();
-        self.fixture
-            .storage
+        self.store
             .transaction(self.caller.clone(), Lane::Entities, move |unit| {
                 let mut row = make_task();
                 row.id = task.into();
@@ -165,8 +173,7 @@ impl Rig {
     }
 
     async fn lease(&self, task: &str) -> Lease {
-        self.fixture
-            .storage
+        self.store
             .read(self.caller.clone())
             .await
             .expect("open a lease snapshot")
@@ -174,6 +181,17 @@ impl Rig {
             .await
             .expect("read the current lease")
             .expect("the fixture lease exists")
+    }
+
+    async fn binding(&self, task: &str) -> orch_core::store::leases::restart::RestartBinding {
+        let task = task.to_owned();
+        self.store
+            .transaction(self.caller.clone(), Lane::Claims, move |unit| {
+                unit.get_restart_binding(&task)
+            })
+            .await
+            .expect("read the current binding")
+            .expect("the fixture binding exists")
     }
 
     // Keep the existing periodic renewal timer from servicing this jump.
@@ -194,14 +212,75 @@ impl Rig {
         drop(keep_awake);
         tokio::time::resume();
         self.runtime.shutdown().await;
-        self.fixture
-            .sqlite
-            .as_ref()
-            .expect("SQLite fixture")
-            .close()
-            .await
-            .expect("close the fixture writer");
+        self.store.close().await.expect("close the fixture writer");
     }
+}
+
+#[tokio::test]
+async fn expiry_captures_only_after_real_supervised_renewal_commits() {
+    use super::super::expiry;
+    use orch_core::store::expiry::ExpiryStepKind;
+    use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+    let rig = Rig::open(true).await;
+    let before = rig.start("tsk_original").await;
+    let binding_before = rig.binding(&before.task).await;
+    let keep_awake = rig.jump();
+    let authority = rig.runtime.authority.as_ref().unwrap();
+    let writer = Arc::new(AsyncMutex::new(
+        authority.open_expiry(rig.store.clone()).await.unwrap(),
+    ));
+    let (reached, ready) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    *rig.runtime
+        .before_expiry_capture
+        .lock()
+        .expect("expiry capture barrier") = Some((reached, resume));
+
+    // Overflow in a real renewal transaction must leave the lease and D intact.
+    rig.clock.now.store(i64::MAX, Ordering::SeqCst);
+    let blocked = rig.runtime.expire(writer.clone()).await;
+    assert!(matches!(
+        blocked,
+        Err(expiry::Error::Renewal(RenewalBlocked::Member {
+            cause: RenewError::Store(StoreError::CounterExhausted),
+            ..
+        }))
+    ));
+    let view = rig.store.read(rig.caller.clone()).await.unwrap();
+    assert_eq!(
+        view.read_lease(&before.task).await.unwrap(),
+        Some(before.clone())
+    );
+    assert!(view.read_expiry_job().await.unwrap().is_none());
+    drop(view);
+    assert_eq!(rig.binding(&before.task).await, binding_before);
+
+    rig.clock.now.store(WAKE, Ordering::SeqCst);
+    let runtime = rig.runtime.clone();
+    let pass = runtime.expire(writer);
+    tokio::pin!(pass);
+    tokio::select! {
+        result = &mut pass => panic!("expiry returned before capture: {result:?}"),
+        reached = ready => reached.expect("expiry reached capture"),
+    }
+    let current = rig.lease(&before.task).await;
+    assert!(same_lease(&current, &before));
+    assert_eq!(current.expires_at, WAKE + LEASE_MS);
+    let binding = rig.binding(&before.task).await;
+    assert_eq!(binding.lease, current);
+    assert_eq!(binding.session, authority.session.sequence);
+    assert_eq!(binding.evidence, binding_before.evidence);
+    assert!(rig.runtime.supervision(&before.task).is_some());
+    release.send(()).unwrap();
+    assert!(pass.await.unwrap());
+    let view = rig.store.read(rig.caller.clone()).await.unwrap();
+    assert_eq!(view.read_lease(&before.task).await.unwrap(), Some(current));
+    let job = view.read_expiry_job().await.unwrap().unwrap();
+    assert_eq!(job.step, ExpiryStepKind::Complete);
+    assert_eq!(job.submission, 1);
+    drop(view);
+    rig.close(keep_awake).await;
 }
 
 #[tokio::test]
