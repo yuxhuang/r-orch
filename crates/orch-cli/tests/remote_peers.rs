@@ -2449,7 +2449,8 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
         assert_eq!(worker.tasks().len(), 1);
         assert_eq!(text(worker.path("effect")), "effect\n");
     }
-    sigterm_owner(&worker);
+    // Teardown can include the worker's agent kill grace.
+    sigterm_owner_within(&worker, WAIT);
 }
 
 #[test]

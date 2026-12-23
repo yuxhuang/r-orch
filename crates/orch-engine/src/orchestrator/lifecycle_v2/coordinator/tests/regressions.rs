@@ -594,6 +594,20 @@ async fn e266_successful_agent_reaches_each_criteria_refusal_and_settlement() {
 }
 
 #[tokio::test]
+async fn e266_refused_running_publication_reports_the_reaped_start_failure() {
+    tokio::time::timeout(
+        E266_POSITION_LIMIT,
+        one_with_refusal(
+            "e266_criteria_refused_publication",
+            "sqlite",
+            Some(CompletionRefusal::Criteria(0)),
+        ),
+    )
+    .await
+    .expect("the job must answer even when the Running receipt never arrives");
+}
+
+#[tokio::test]
 async fn e266_successful_agent_reaches_workspace_refusal_and_owner_failures() {
     for fault in [
         CompletionRefusal::EffectsReplyClosed,
@@ -925,6 +939,14 @@ async fn one_watched(
         cancel_on_read: std::sync::Mutex::new(None),
     });
     let refusal_wire = refusal.map(|_| rq::Wire::new(storage.clone(), None, Default::default()));
+    let refuse_publication = case == "e266_criteria_refused_publication";
+    if refuse_publication {
+        refusal_wire
+            .as_ref()
+            .unwrap()
+            .refuse_running_publication
+            .store(true, Ordering::SeqCst);
+    }
     let awaiting_proof = case.ends_with("_pending");
     let (manager, work, _seal) = if awaiting_proof {
         crate::container::held_launch::tests::real_returning(
@@ -1658,8 +1680,38 @@ async fn one_watched(
         return;
     }
     watch.stage.set("storage entry");
-    storage.entered.notified().await;
+    let mut completion = std::pin::pin!(job.wait());
+    let early = tokio::select! {
+        () = storage.entered.notified() => None,
+        outcome = &mut completion => Some(outcome),
+    };
     let working = root.path().join(".orchestry/workspaces/tsk_review01");
+    if refuse_publication {
+        let outcome = early
+            .expect("refused publication must never signal entry")
+            .unwrap();
+        let Err(Error::Start(error)) = outcome.as_ref() else {
+            panic!("expected a failed start, got {outcome:?}");
+        };
+        let StartError::AfterClaim(failure) = error.as_ref() else {
+            panic!("expected failure after the claim, got {error:?}");
+        };
+        assert!(matches!(
+            failure.cause.as_ref(),
+            StartError::Store(StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::Other(message)
+            ))) if message == "overloaded"
+        ));
+        assert!(failure.claim.process.is_some() && failure.cleanup.is_none());
+        assert!(work.is_idle() && !working.join("marker").exists());
+        runtime.shutdown().await;
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+        return;
+    }
+    assert!(
+        early.is_none(),
+        "{case} {refusal:?} finished before the Running publication receipt: {early:?}"
+    );
     if matches!(
         case,
         "cancel_persist"
@@ -1840,7 +1892,7 @@ async fn one_watched(
         None
     };
     watch.stage.set("completion outcome");
-    let outcome = criterion_within("completion outcome", job.wait())
+    let outcome = criterion_within("completion outcome", completion)
         .await
         .unwrap();
     watch.stage.set("drain");
@@ -5568,6 +5620,7 @@ mod rq {
         inner: Arc<dyn Storage>,
         control: Option<CommitControl>,
         plan: std::sync::Mutex<VecDeque<Act>>,
+        pub(super) refuse_running_publication: std::sync::atomic::AtomicBool,
         pub submissions: AtomicUsize,
         pub callbacks: Arc<AtomicUsize>,
         /// Answers for the next snapshot opens, in order: false refuses it.
@@ -5592,6 +5645,7 @@ mod rq {
                 inner,
                 control,
                 plan: Default::default(),
+                refuse_running_publication: Default::default(),
                 submissions: AtomicUsize::new(0),
                 callbacks: Arc::new(AtomicUsize::new(0)),
                 reads: Default::default(),
@@ -5657,6 +5711,13 @@ mod rq {
             work: WriteWork,
             evidence: Arc<dyn CommitEvidence>,
         ) -> orch_core::store::Result<()> {
+            if lane == Lane::Claims
+                && self
+                    .refuse_running_publication
+                    .swap(false, Ordering::SeqCst)
+            {
+                return Err(StoreError::Backend(orch_core::Error::other("overloaded")));
+            }
             if lane == Lane::Entities {
                 note(&self.log, "write");
             }
