@@ -15,6 +15,7 @@ mod lifetime;
 mod peripheral;
 pub mod protocol3;
 mod transport;
+mod write_evidence;
 #[cfg(feature = "testing")]
 pub use control::RunAllPassHook;
 pub(crate) use peripheral::SnapshotCommandRunner;

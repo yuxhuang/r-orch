@@ -24,6 +24,7 @@
 //! from the authenticated connection, call those entries, and choose the clock.
 
 use super::authorization::{Authority, Subject, authorize};
+use super::write_evidence;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,7 @@ use orch_core::store::{
     UnitOfWork, WriteWork,
 };
 use orch_domain::DomainError;
-use orch_infra::sqlite::{SqliteStorage, WriteOutcome};
+use orch_infra::sqlite::SqliteStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
 use orch_proto::v3::page::{Cursor, Page, Sort, invalid_cursor_error};
@@ -444,27 +445,13 @@ async fn sqlite_change_write(
     // Match SQLite Storage::write's interactive Entities admission deadline.
     let deadline = Instant::now() + Duration::from_millis(200);
     let mut write = storage.retained_write(caller, Lane::Entities, Some(deadline));
-    let attempt = write.attempt(work).await.map_err(|error| {
-        // These bare errors can leave the retained API without a receipt only
-        // during availability/admission checks. A lost receipt uses a different
-        // error and cannot establish nonexecution.
-        let execution = match &error {
-            StoreError::Backend(orch_core::Error::Domain(DomainError::Other(token)))
-                if matches!(token.as_str(), "storage_unavailable" | "overloaded") =>
-            {
-                Execution::NotExecuted
-            }
-            _ => Execution::Unknown,
-        };
-        store_error_with_execution(&error, execution)
-    })?;
+    let (work, witness) = write_evidence::witnessed(work);
+    let attempt = write
+        .attempt(work)
+        .await
+        .map_err(|error| store_error_with_execution(&error, witness.without_receipt()))?;
     attempt.result.map_err(|error| {
-        let execution = match attempt.outcome {
-            WriteOutcome::NotStarted | WriteOutcome::RolledBack => Execution::NotExecuted,
-            WriteOutcome::Unknown => Execution::Unknown,
-            WriteOutcome::Committed => Execution::Completed,
-        };
-        store_error_with_execution(&error, execution)
+        store_error_with_execution(&error, write_evidence::settled(attempt.outcome))
     })
 }
 
@@ -481,10 +468,11 @@ pub async fn execute_reference_change<S: Storage + ?Sized>(
 ) -> Result<Executed, ErrorBody> {
     execute_change_with(
         |caller, work| async move {
+            let (work, witness) = write_evidence::witnessed(work);
             storage
                 .write(caller, Lane::Entities, work)
                 .await
-                .map_err(|e| store_error(&e))
+                .map_err(|e| store_error_with_execution(&e, witness.after_port_error(&e)))
         },
         caller,
         authorize,
