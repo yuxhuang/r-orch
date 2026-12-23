@@ -2016,6 +2016,34 @@ other and of the table. The numbers of the table (1,024 entries,
 Rollback. Nothing here touches stored data, a protocol or a file format: the table has no durable form and the tokens
 end at every restart, so reverting a later step needs no migration.
 
+### T17 AP4 private write evidence
+
+Integrate the R51 amendment before editing the inactive protocol 3 daemon
+mapping. Use evidence specific to the current attempt. A proven admission
+refusal or settled rollback yields `not_executed`. A committed receipt
+supports `completed`. Missing, lost or ambiguous evidence yields `unknown`,
+including a bare overload or writer failure. Keep the #441 public diagnostic
+contract separate from settlement. Retain R45–47 and R134 eligibility,
+scope, lifetime, body binding and credential exclusion. The recovery policy
+permits reconciliation only with the same eligible key and body in the
+original scope within the original lifetime. Never retry an unkeyed write
+or expose effective keys in diagnostics or logs.
+
+Exercise the private executor or mapping on Linux with separate named
+tests per outcome.
+
+| Test | Required observations |
+|---|---|
+| `write_evidence_proven_refusal_is_not_executed` | Prove admission refusal, zero callback entries and no durable effects. Include a refusal bearing the same error category as an ambiguous control. |
+| `write_evidence_proven_rollback_is_not_executed` | Enter and write inside the transaction, confirm rollback and verify no durable effects after reopening. For an eligible request verify the key and change both rolled back. |
+| `write_evidence_missing_or_ambiguous_receipt_is_unknown` | Exercise missing evidence, lost receipt, indeterminate rollback and category-only overload or writer failure. Cover durable commit followed by a lost receipt and a later authorization refusal. The later refusal cannot settle the lost attempt. |
+| `write_evidence_proven_commit_is_completed` | With a return-path error after a proven commit, check completed disposition and durable effects. Check atomic custody and replay of the result when eligible. |
+
+The operation inventory stays inactive until each operation has its own
+transaction witness on the applicable composed head. The private tests
+do not enable retry or transport paths. The consumer slice adds
+`docs/changelog/unreleased/t17-write-evidence.changed.md`.
+
 ### Switch, removal, proof
 
 | Id | Task | Covers | Scope (paths) | Depends on | Verify | PR |

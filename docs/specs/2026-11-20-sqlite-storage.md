@@ -835,7 +835,7 @@ holds them.
 | R48 | Every entity returned by the API shall carry its `revision`; a change that names `expected_revision` shall fail with `stale_revision` when it is not the stored one; a change that names none shall apply as in 1.0. | I | must | `crates/orch-daemon/tests/ops_revisions.rs::entities_carry_a_revision`, `::stale_expected_revision_is_refused`, `::a_change_without_one_applies`; both |
 | R49 | Every list operation shall accept `limit`, `cursor`, `sort` and `with_count` with the bounds of R9. CLI list commands shall return all rows in their 1.0 shape and order unless `--limit` or `--cursor` is given: they walk the pages by the immutable sort `id`, so that every row present throughout the walk is returned exactly once, and order the result as 1.0 did. (AP4) | I | must | `crates/orch-daemon/tests/ops_paging.rs::list_operations_page`, `crates/orch-cli/tests/list_paging.rs::default_output_is_unchanged`, `::a_row_changed_during_the_walk_is_returned_once`, `::limit_returns_one_page_and_a_cursor`; both |
 | R50 | `LOCAL_PROTOCOL` shall be 3, and a client and a daemon of different protocol versions shall refuse each other as in 1.0, with the frozen handshake and the stop intent unchanged. | I | must | `crates/orch-proto` test `protocol_is_3`, `crates/orch-daemon/tests/daemon_wire.rs::protocol_2_client_is_refused_by_a_protocol_3_daemon`, `::stop_intent_crosses_the_skew`; both |
-| R51 | The error codes `stale_revision`, `quota_exceeded`, `storage_unavailable` (R128) and `snapshot_expired` (R127 for an interrupted read; "Reader snapshots on SQLite" for an idle one) shall be added with exit 1; the twelve existing codes and exits 1 to 7 shall keep their meanings. | I | must | `crates/orch-proto` test `existing_error_codes_and_exits_are_unchanged`, `::new_codes_exit_1`; both |
+| R51 | The error codes `stale_revision`, `quota_exceeded`, `storage_unavailable` (R128) and `snapshot_expired` (R127 for an interrupted read; "Reader snapshots on SQLite" for an idle one) shall be added with exit 1; the twelve existing codes and exits 1 to 7 shall keep their meanings. For a write, the daemon shall report `not_executed` only with proof of refusal or rollback. An unproven outcome is `unknown`. | I | must | `crates/orch-proto` test `existing_error_codes_and_exits_are_unchanged`, `::new_codes_exit_1` and the separate T17 AP4 outcome checks in the plan; Linux |
 | R52 | The dispatcher shall decide whether a principal may run an operation in one function with an exhaustive match and no default arm, before any admission or storage call. | J | must | `crates/orch-daemon/tests/ops_authorization.rs::every_operation_has_a_row_for_every_principal_kind`; a reviewer confirms no other check site; both |
 | R53 | A test principal of kind worker and one of kind task shall be refused every operation the matrix denies them, with `not_permitted` and no change, including any call for another project and any lease-bound call with a stale epoch. | J, G5 | must | `ops_authorization::worker_is_refused_what_the_matrix_denies`, `::task_is_refused_what_the_matrix_denies`, `::another_project_is_refused`; both |
 | R54 | Every `db.*` operation, `attention.ack`, `policy.set`, `orch import`, `orch db restore` and `orch db vacuum` shall be refused over anything but the local socket or the local lock, to an MCP session of any mode, and in agent context. (AP3) | B8, B14 | must | `ops_authorization::owner_only_operations_are_refused_to_mcp_and_agent_context`, `crates/orch-cli/tests/db_offline.rs::offline_commands_refuse_in_agent_context`; both |
@@ -7023,12 +7023,16 @@ unknown. A fresh upload, even of identical content, cannot establish the first r
 precedence still require separate decisions and evidence.
 
 - A request frame may carry `key` (16 to 128 characters of `A-Z a-z 0-9 _ -`). The CLI uses a supplied
-  key or generates one per eligible invocation. It resends the request once with the same key when
-  the connection drops after sending. `--request-key` and `ORCH_REQUEST_KEY` let a script supply a key.
+  key or generates one per eligible invocation. On a dropped connection after sending, it may
+  resend at most once for reconciliation, with the same eligible key and canonical request body
+  in the same scope, within the original key lifetime (R45–47). `--request-key` and
+  `ORCH_REQUEST_KEY` let a script supply a key.
   Keys apply to mutate and destructive operations whose change is a database transaction, subject
   to the transfer exception above and the credential exclusion below. The daemon ignores keys on
   reads, control operations, `db.backup`, `db.export` and `db.prune`. The CLI does not resend those
-  operations.
+  operations. It never retries an unkeyed change. If the original key, body, scope or lifetime
+  cannot be established, the caller receives the unresolved outcome. Keep keys out of logs,
+  diagnostics and recovery instructions.
 - Scope: `(identity, project, run, epoch, key)`. The daemon takes run and epoch from the caller's lease, never
   from the request; they are empty and 0 for an owner session.
 - The stored hash is SHA-256 over the operation name and its arguments in canonical JSON (sorted keys, no
@@ -7062,8 +7066,33 @@ precedence still require separate decisions and evidence.
 |---|---|---|
 | `stale_revision` | 1 | `expected_revision` is not the stored revision. Execution `not_executed`. The message names the entity and both revisions. |
 | `quota_exceeded` | 1 | The disk floor refuses new work (R85). Execution `not_executed`. Reserved for later storage limits. |
-| `storage_unavailable` | 1 | The writer has failed (R128). Execution `not_executed`. The approved AP5 amendment proposes [canonical connection and cause detail](../internal/retained-storage-diagnostics.md#message-format) only for a structured failure backed by a genuine retained writer reply, with a fixed restart message otherwise and the restart hint in both cases. |
+| `storage_unavailable` | 1 | The writer has failed (R128). For a write, execution follows the evidence rule below. The approved AP5 amendment proposes [canonical connection and cause detail](../internal/retained-storage-diagnostics.md#message-format) only for a structured failure backed by a genuine retained writer reply, with a fixed restart message otherwise and the restart hint in both cases. |
 | `snapshot_expired` | 1 | A read was interrupted so that the write-ahead log could be shortened (R127), or a snapshot handle was released after 5 s with no call in flight ("Reader snapshots on SQLite"). The read may be run again; after an idle release the caller opens a new snapshot. |
+
+**Write evidence (R51, T17 AP4).** On 2026-12-23 the owner approved E454
+(“T17 - yes to both”), including private implementation of this rule in
+inactive protocol 3. Report `not_executed` only when the current attempt
+was proven refused before effects or proven rolled back. A missing, lost
+or ambiguous receipt yields `unknown`. The error category, including
+`overloaded` or `storage_unavailable`, carries no execution proof. A proven
+commit supports `completed` even if an error prevents returning the result.
+
+The stale-revision, disk-floor and different-body key conflict cases use
+`not_executed` when their refusal or rollback is established for this
+attempt. An authorization refusal of a later attempt establishes only that
+attempt's disposition. It cannot resolve a prior attempt whose receipt
+was lost. The #441 diagnostic contract governs public error text separately.
+Use established safe diagnostics and the fixed fallback, with no input
+payloads, request keys, paths or arbitrary backend text.
+
+Before enabling each operation, prove its own transaction boundaries and
+how refusal, rollback, commit and indeterminate completion reach the
+dispatcher. For a key-eligible operation also prove atomic custody of the
+key and change and same-key replay under R45–47. Reconcile an unknown
+outcome only with the same eligible key, body and scope within its original
+one-hour lifetime. The daemon's clock decides expiry. This amendment
+authorizes the inactive daemon mapping and its private tests. Transport,
+client resend wiring and activation require their own admission.
 
 A reused key with another body is `conflict`; an operation the matrix denies is `not_permitted`. Exits 1 to 7
 keep their meanings: 1 general, 2 invalid arguments, 3 not initialized, 4 lock conflict, 5 adapter, 6

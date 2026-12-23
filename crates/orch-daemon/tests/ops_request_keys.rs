@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use orch_core::store::request_keys::{KEY_TTL_MS, MAX_RESULT_BYTES};
 use orch_core::store::{Entity, StoreError, UnitOfWork};
 use orch_daemon::ops::protocol3::{
-    Executed, canonical_json, execute_reference_change as execute_change, request_hash,
+    Executed, canonical_json, execute_reference_change as execute_change, execute_reference_change,
+    request_hash,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::v3::request::RequestFrame3;
@@ -656,7 +657,9 @@ fn canonical_json_sorts_every_object_and_keeps_array_order() {
 
 mod sqlite {
     use super::*;
-    use orch_core::store::{Caller, EntityKind, Record, Storage};
+    use orch_core::store::{
+        Caller, CommitEvidence, EntityKind, Lane, ReadSnapshot, Record, Storage, WriteWork,
+    };
     use orch_daemon::ops::protocol3::{execute_change, update_entity};
     use orch_infra::{
         data_dir::{DataDir, Holder, LockKind},
@@ -2629,5 +2632,466 @@ mod sqlite {
     async fn concurrent_different_bodies_started_in_the_other_order_apply_one_and_refuse_the_other_across_sqlite_reopen()
      {
         contest_for_one_key([1, 0]).await;
+    }
+
+    // -- write evidence (spec R51, plan T17 AP4) ------------------------------
+
+    type Failure = fn() -> StoreError;
+
+    /// A backend error that carries only a category token.
+    fn category(token: &str) -> StoreError {
+        StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(
+            token.into(),
+        )))
+    }
+    fn overload_category() -> StoreError {
+        category("overloaded")
+    }
+    fn writer_failure_category() -> StoreError {
+        category("storage_unavailable")
+    }
+    /// A typed error: outside a write it describes a refusal, but on its own it
+    /// does not say what the write did.
+    fn typed_error() -> StoreError {
+        StoreError::CounterExhausted
+    }
+
+    /// A port that really commits to SQLite and then loses the receipt, telling
+    /// its caller only `failure`. What the write itself answered is discarded.
+    struct LostReceipt<'a> {
+        inner: &'a SqliteStorage,
+        failure: Failure,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for LostReceipt<'_> {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.inner.read(caller).await
+        }
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            let _lost = self.inner.write(caller, lane, work).await;
+            Err((self.failure)())
+        }
+        async fn write_daemon_owned(
+            &self,
+            _: Caller,
+            _: Lane,
+            _: WriteWork,
+            _: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            unreachable!("a request is not daemon-owned work")
+        }
+    }
+
+    /// A port that answers `failure` while it still holds the change, which it
+    /// can run later.
+    struct HeldWork {
+        failure: Failure,
+        held: std::sync::Mutex<Option<WriteWork>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for HeldWork {
+        async fn read(&self, _: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            unreachable!("a change does not read")
+        }
+        async fn write(&self, _: Caller, _: Lane, work: WriteWork) -> orch_core::store::Result<()> {
+            *self.held.lock().unwrap() = Some(work);
+            Err((self.failure)())
+        }
+        async fn write_daemon_owned(
+            &self,
+            _: Caller,
+            _: Lane,
+            _: WriteWork,
+            _: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            unreachable!("a request is not daemon-owned work")
+        }
+    }
+
+    /// No diagnostic may carry the effective request key.
+    fn without_the_key(error: &ErrorBody) {
+        let wire = serde_json::to_string(error).unwrap();
+        assert!(!wire.contains(KEY), "{wire}");
+    }
+
+    fn open(data: &Arc<DataDir>) -> SqliteStorage {
+        SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap()
+    }
+
+    /// An admitted write whose callback holds the sole writer until released,
+    /// and one more waiting behind it, so that a queue of one is full.
+    struct FullQueue {
+        release: std::sync::mpsc::Sender<()>,
+        writes: Vec<PendingWrite>,
+    }
+    type PendingWrite = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    fn submitted(storage: &SqliteStorage, caller: &Caller, work: WriteWork) -> PendingWrite {
+        let mut write = storage.retained_write(caller.clone(), Lane::Entities, None);
+        let mut pending: PendingWrite = Box::pin(async move {
+            let _ = write.attempt(work).await;
+        });
+        // One poll submits the callback to the writer; the receipt is awaited later.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        pending
+    }
+
+    fn fill_the_queue(storage: &SqliteStorage, caller: &Caller) -> FullQueue {
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = submitted(
+            storage,
+            caller,
+            Box::new(move |_| {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            }),
+        );
+        has_entered
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the holding write reached the writer");
+        let waiting = submitted(storage, caller, Box::new(|_| Ok(())));
+        FullQueue {
+            release,
+            writes: vec![holder, waiting],
+        }
+    }
+
+    impl FullQueue {
+        async fn drain(self) {
+            self.release.send(()).unwrap();
+            for write in self.writes {
+                write.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn write_evidence_proven_refusal_is_not_executed() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+
+        // Refused at admission: the sole writer is held and its queue is full.
+        let options = StorageOptions {
+            writer_capacity: 1,
+            ..StorageOptions::default()
+        };
+        let storage = SqliteStorage::open(data.clone(), options).unwrap();
+        let full = fill_the_queue(&storage, &me);
+        let overloaded = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        full.drain().await;
+        assert_eq!(
+            code(&overloaded),
+            (ErrorCode::Overloaded, Execution::NotExecuted)
+        );
+        without_the_key(&overloaded);
+        storage.close().await.unwrap();
+        drop(storage);
+
+        // Refused before submission: the writer is latched.
+        let storage = open(&data);
+        latch(&storage);
+        let failed = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&failed),
+            (ErrorCode::StorageUnavailable, Execution::NotExecuted)
+        );
+        without_the_key(&failed);
+        storage.close().await.unwrap();
+        drop(storage);
+
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "no callback was entered");
+        let storage = open(&data);
+        assert_eq!(task_ids(&storage, &me).await, Vec::<String>::new());
+
+        // The control bears the same category as the refusal above and is not
+        // proof: this write committed before the category came back.
+        let lost = LostReceipt {
+            inner: &storage,
+            failure: overload_category,
+        };
+        let control = execute_reference_change(
+            &lost,
+            me.clone(),
+            allow,
+            &keyed(OTHER_KEY, &assign("tsk_2", "agt_1")),
+            T0,
+            creating(&runs, "tsk_2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code(&control), (ErrorCode::Overloaded, Execution::Unknown));
+        assert_eq!(task_ids(&storage, &me).await, ["tsk_2"]);
+
+        // No key was stored for either refusal, so the same request applies.
+        let applied = execute_change(&storage, me, allow, &request, T0, creating(&runs, "tsk_1"))
+            .await
+            .unwrap();
+        assert_eq!(applied, Executed::Applied(created("tsk_1")));
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_evidence_proven_rollback_is_not_executed() {
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let change = creating(&runs, "tsk_1");
+        let scope = RequestScope::of(&me, request.effective_key().unwrap().as_str()).unwrap();
+        let op = request.req.name().to_owned();
+        let hash = request_hash(&request).unwrap();
+
+        let storage = open(&data);
+        let rolled_back = execute_change(&storage, me.clone(), allow, &request, T0, move |unit| {
+            let result = change(unit)?;
+            // The executor stores its key only after a successful callback.
+            // Stage the exact key here so this deliberate error rolls back both rows.
+            unit.store_request_key(&scope, &op, &hash, &result, T0)?;
+            assert!(unit.get(EntityKind::Task, "tsk_1")?.is_some());
+            assert_eq!(
+                unit.check_request_key(&scope, &op, &hash, T0)?,
+                KeyCheck::Replay(result),
+                "the key must be visible in the unit before rollback"
+            );
+            Err(StoreError::CounterExhausted)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            rolled_back,
+            ErrorBody::new(
+                ErrorCode::General,
+                "storage counter exhausted",
+                Execution::NotExecuted
+            )
+        );
+        without_the_key(&rolled_back);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "the change was entered");
+        storage.close().await.unwrap();
+        drop(storage);
+
+        // Check the key directly before resubmitting the same request.
+        assert_eq!(key_holds(&data, T0, "agt_1").await, KeyCheck::New);
+        let storage = open(&data);
+        assert_eq!(task_ids(&storage, &me).await, Vec::<String>::new());
+        let applied = execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied, Executed::Applied(created("tsk_1")));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert_eq!(task_ids(&storage, &me).await, ["tsk_1"]);
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_evidence_missing_or_ambiguous_receipt_is_unknown() {
+        let failures: [(Failure, ErrorCode); 3] = [
+            (overload_category, ErrorCode::Overloaded),
+            (writer_failure_category, ErrorCode::StorageUnavailable),
+            (typed_error, ErrorCode::General),
+        ];
+        let me = owner("me", "p");
+        for (failure, expected) in failures {
+            let root = tempfile::tempdir().unwrap();
+            let data = data(&root);
+            let runs = Arc::new(AtomicUsize::new(0));
+            let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+
+            // A durable commit followed by a lost receipt, keyed and unkeyed.
+            let storage = open(&data);
+            let lost = LostReceipt {
+                inner: &storage,
+                failure,
+            };
+            let unknown = execute_reference_change(
+                &lost,
+                me.clone(),
+                allow,
+                &request,
+                T0,
+                creating(&runs, "tsk_1"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(code(&unknown), (expected, Execution::Unknown));
+            without_the_key(&unknown);
+            let unkeyed = execute_reference_change(
+                &lost,
+                me.clone(),
+                allow,
+                &frame(&assign("tsk_2", "agt_1")),
+                T0,
+                creating(&runs, "tsk_2"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(code(&unkeyed), (expected, Execution::Unknown));
+            assert_eq!(runs.load(Ordering::SeqCst), 2, "neither was resubmitted");
+            storage.close().await.unwrap();
+            drop(storage);
+
+            // Both changes are durable, so `not_executed` would have been false.
+            let storage = open(&data);
+            assert_eq!(task_ids(&storage, &me).await, ["tsk_1", "tsk_2"]);
+
+            // A later refusal speaks for the later attempt only.
+            let refusal = ErrorBody::new(
+                ErrorCode::NotPermitted,
+                "not permitted",
+                Execution::NotExecuted,
+            );
+            let later = execute_change(
+                &storage,
+                me.clone(),
+                |_| Err(refusal.clone()),
+                &request,
+                T0 + 1,
+                creating(&runs, "tsk_3"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(later, refusal);
+            assert_eq!(task_ids(&storage, &me).await, ["tsk_1", "tsk_2"]);
+
+            // The same key and body within the lifetime reconcile the lost attempt.
+            let replay = execute_change(
+                &storage,
+                me.clone(),
+                allow,
+                &request,
+                T0 + 2,
+                creating(&runs, "tsk_3"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay, Executed::Replayed(Some(created("tsk_1"))));
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            storage.close().await.unwrap();
+        }
+
+        // An indeterminate rollback: the change failed, and the port answers with
+        // a backend failure, so the rollback is not established.
+        {
+            let root = tempfile::tempdir().unwrap();
+            let storage = open(&data(&root));
+            let runs = Arc::new(AtomicUsize::new(0));
+            let lost = LostReceipt {
+                inner: &storage,
+                failure: writer_failure_category,
+            };
+            let indeterminate = execute_reference_change(
+                &lost,
+                me.clone(),
+                allow,
+                &keyed(KEY, &assign("tsk_1", "agt_1")),
+                T0,
+                creating_then_failing(&runs, "tsk_1"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                code(&indeterminate),
+                (ErrorCode::StorageUnavailable, Execution::Unknown)
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            storage.close().await.unwrap();
+        }
+
+        // A receipt is missing while the change can still run.
+        let storage = HeldWork {
+            failure: overload_category,
+            held: Default::default(),
+        };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let pending = execute_reference_change(
+            &storage,
+            me,
+            allow,
+            &keyed(KEY, &assign("tsk_1", "agt_1")),
+            T0,
+            creating(&runs, "tsk_1"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code(&pending), (ErrorCode::Overloaded, Execution::Unknown));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "not entered yet");
+        assert!(
+            storage.held.lock().unwrap().is_some(),
+            "and still able to run"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_evidence_proven_commit_is_completed() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let storage = open(&data);
+
+        // The change commits, then its result cannot be returned: it is not JSON.
+        let committed = execute_change(&storage, me.clone(), allow, &request, T0, {
+            let change = creating(&runs, "tsk_1");
+            move |unit| change(unit).map(|_| "not json".into())
+        })
+        .await
+        .unwrap();
+        let failed = committed.into_ok(&request, 1).unwrap_err();
+        assert_eq!(code(&failed), (ErrorCode::General, Execution::Completed));
+        without_the_key(&failed);
+        storage.close().await.unwrap();
+        drop(storage);
+
+        // The change and the key were committed together.
+        let storage = open(&data);
+        assert_eq!(task_ids(&storage, &me).await, ["tsk_1"]);
+        let replay = execute_change(&storage, me, allow, &request, T0, creating(&runs, "tsk_2"))
+            .await
+            .unwrap();
+        assert_eq!(replay, Executed::Replayed(Some("not json".into())));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        storage.close().await.unwrap();
     }
 }
