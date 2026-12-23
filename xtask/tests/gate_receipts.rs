@@ -43,7 +43,9 @@ use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use witness::fixture::{Capture, field, private_diagnostic, rust_literal, wait_for};
+use witness::fixture::{
+    COMMAND_BUDGET, Capture, HANDSHAKE_BUDGET, field, private_diagnostic, rust_literal, wait_for,
+};
 
 fn miniature(body: &str) -> Sandbox {
     let s = Sandbox::new();
@@ -250,11 +252,11 @@ os.execv({}, [{}] + sys.argv[1:])
         fs::create_dir(&dest).unwrap();
     }
     let mut child = s.spawn(s.gate(&["pr", "--part", "suite", "--receipt"]).arg(&dest));
-    wait_for(&ready, Duration::from_secs(30));
+    wait_for(&ready, COMMAND_BUDGET);
     let progress = child.diagnostic();
     assert!(progress.contains("test phase entered; final receipt pending"));
     child.signal("TERM");
-    let out = child.finish(Duration::from_secs(30));
+    let out = child.finish(HANDSHAKE_BUDGET);
     retain(&s, "interrupted", &out, &dest);
     out.code(143);
     if export_collision {
@@ -286,7 +288,7 @@ fn abrupt_loss_before_admission_leaves_pending_progress_without_final_artifact()
         s.gate(&["pr", "--part", "suite", "--lease-wait", "1", "--receipt"])
             .arg(&dest),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + HANDSHAKE_BUDGET;
     while !child
         .diagnostic()
         .contains("loss before export means incomplete diagnostics")
@@ -295,7 +297,7 @@ fn abrupt_loss_before_admission_leaves_pending_progress_without_final_artifact()
         std::thread::park_timeout(Duration::from_millis(10));
     }
     child.signal("KILL");
-    let out = child.finish(Duration::from_secs(30));
+    let out = child.finish(HANDSHAKE_BUDGET);
     retain(&s, "lost", &out, &dest);
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(out.status.signal(), Some(9));

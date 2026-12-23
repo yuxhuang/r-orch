@@ -73,7 +73,7 @@ try:
             # kills only this still-unreaped owned group, never a discovered PID.
             nested = subprocess.Popen(request['argv'], env=env, start_new_session=True)
             try:
-                code = nested.wait(timeout=30)
+                code = nested.wait(timeout=COMMAND_LIMIT_SECONDS)
             except subprocess.TimeoutExpired:
                 os.killpg(nested.pid, signal.SIGKILL)
                 nested.wait(timeout=2)
@@ -128,11 +128,16 @@ impl Boundary {
         let path = sandbox.temporary.join("s");
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
-        sandbox.script(&sandbox.temporary.join("payload.py"), PAYLOAD);
+        // The nested gate is a command like any other, under the same limit.
+        let payload = PAYLOAD.replace(
+            "COMMAND_LIMIT_SECONDS",
+            &COMMAND_BUDGET.as_secs().to_string(),
+        );
+        sandbox.script(&sandbox.temporary.join("payload.py"), &payload);
         Self { listener, path }
     }
     fn accept(&self, holder: &mut OwnedChild) -> Peer {
-        let deadline = Instant::now() + HANDSHAKE_BUDGET;
+        let deadline = Instant::now() + COMMAND_BUDGET;
         let stream = loop {
             match self.listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -209,8 +214,8 @@ impl Peer {
             .into_iter()
             .chain(args.iter().copied())
             .collect();
-        // Separate budgets: runtime 30 s + timeout cleanup 2 s + socket send
-        // 2 s + scheduling allowance 1 s. This is observation, not a larger
+        // Separate budgets: runtime COMMAND_BUDGET + timeout cleanup 2 s + socket
+        // send 2 s + scheduling allowance 1 s. This is observation, not a larger
         // miniature runtime or a change to any production budget.
         self.input
             .get_ref()
@@ -700,7 +705,7 @@ fn direct_holder_int_term_hup_reaps_direct_writer_and_finishes_owned_target() {
             _ => unreachable!(),
         };
         assert_eq!(worker.response()["forwarded"], number);
-        let output = holder.finish(Duration::from_secs(10));
+        let output = holder.finish(HANDSHAKE_BUDGET);
         assert!(!output.status.success());
         let record = sandbox.result();
         assert!(
@@ -799,7 +804,7 @@ fn pr1_target_single_writer_is_independent_of_host_serialization() {
     let output = contender.finish(HANDSHAKE_BUDGET);
     output.contains("warm target in use");
     writer.release();
-    let _ = holder.finish(HANDSHAKE_BUDGET);
+    let _ = holder.finish(COMMAND_BUDGET);
 }
 
 #[test]
@@ -1082,7 +1087,7 @@ fn lease_exec_int_term_hup_kills_and_reaps_resistant_direct_child_before_releasi
                 "/usr/bin/true",
             ]))
             .code(75);
-        let output = holder.finish(Duration::from_secs(10));
+        let output = holder.finish(HANDSHAKE_BUDGET);
         output.code(128 + number);
         output.contains("unix_wait_status(9)");
         // Read-only observation of the task-owned handshake pid complements
@@ -1180,7 +1185,7 @@ fn live_marker_or_lease_loss_reaps_direct_writer_and_exports_kept_unfinished_tar
         fs::rename(&path, &saved).unwrap();
         // TERM can be dispatched without the writer being scheduled to acknowledge it.
         // Wait for its channel to close, then check the actual reap and gate result below.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + HANDSHAKE_BUDGET;
         let shutdown = (|| -> std::io::Result<()> {
             let mut frame = [0; 32];
             loop {
@@ -1201,7 +1206,7 @@ fn live_marker_or_lease_loss_reaps_direct_writer_and_exports_kept_unfinished_tar
                 holder.diagnostic()
             );
         }
-        let output = holder.finish(Duration::from_secs(10));
+        let output = holder.finish(HANDSHAKE_BUDGET);
         require_process_gone(&sandbox, writer.ready["pid"].as_u64().unwrap());
         assert_eq!(
             output.status.code(),
@@ -1250,7 +1255,7 @@ fn closed_terminal_pipes_cannot_prevent_signal_reap_or_replace_interrupted_exit(
     writer.alive();
     holder.signal("TERM");
     assert_eq!(writer.response()["forwarded"], 15);
-    let output = holder.finish(Duration::from_secs(10));
+    let output = holder.finish(HANDSHAKE_BUDGET);
     require_process_gone(&sandbox, writer.ready["pid"].as_u64().unwrap());
     let record = sandbox.result();
     assert!(field(&record, "verdict").starts_with("INTERRUPTED"));
@@ -1347,14 +1352,16 @@ fn native_foreign_cargo_and_periodic_samples_are_observed_while_gate_build_is_li
         format!(
             r#"fn main() {{
         std::fs::write({ready}, "ready").unwrap();
-        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs({expiry});
         while !std::path::Path::new({release}).exists() {{
             assert!(std::time::Instant::now()<deadline, "fixture handshake expired");
             std::thread::park_timeout(std::time::Duration::from_millis(10));
         }}
     }}"#,
             ready = rust_literal(ready),
-            release = rust_literal(release)
+            release = rust_literal(release),
+            // Above the three waits below that run while this build is parked.
+            expiry = (COMMAND_BUDGET * 2 + HANDSHAKE_BUDGET).as_secs(),
         )
     };
     let foreign_root = sandbox.temporary.join("foreign");
@@ -1383,7 +1390,7 @@ fn native_foreign_cargo_and_periodic_samples_are_observed_while_gate_build_is_li
             .arg(foreign_root.join("Cargo.toml"))
             .env("CARGO_TARGET_DIR", sandbox.temporary.join("foreign-target")),
     );
-    wait_for(&foreign_ready, HANDSHAKE_BUDGET);
+    wait_for(&foreign_ready, COMMAND_BUDGET);
     assert!(foreign.child.try_wait().unwrap().is_none());
     // This wrapper records calls but delegates every process observation to the
     // actual native ps. It supplies neither synthetic rows nor load values.
@@ -1412,7 +1419,7 @@ sys.exit(out.returncode)
     let gate = sandbox.spawn(&mut sandbox.gate(&["pr", "--part", "suite", "--lease-wait", "0"]));
     let gate_pid = gate.child.id();
     let foreign_pid = foreign.child.id();
-    wait_for(&gate_ready, HANDSHAKE_BUDGET);
+    wait_for(&gate_ready, COMMAND_BUDGET);
     wait_for(&periodic, HANDSHAKE_BUDGET);
     assert!(foreign.child.try_wait().unwrap().is_none());
     fs::write(&gate_release, "finish").unwrap();
@@ -1564,7 +1571,9 @@ fn stubborn_child_outlives_cancellation() {{
     wait_for(&ready, COMMAND_BUDGET);
     let child: u64 = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
     gate.signal("TERM");
-    let output = gate.finish(COMMAND_BUDGET);
+    // Not COMMAND_BUDGET: the bound stays under the fixture test's 120 s sleep, so
+    // a gate that waits the test out instead of cancelling it cannot satisfy this.
+    let output = gate.finish(HANDSHAKE_BUDGET);
     output.code(143);
     let record = sandbox.result();
     assert_eq!(field(&record, "verdict"), "INTERRUPTED (part suite)");
@@ -1619,7 +1628,7 @@ fn completed_direct_command_with_live_output_holder_keeps_target_until_fixture_c
         sandbox.spawn(&mut sandbox.gate(&["pr", "--part", "suite", "--lease-wait", "0"]));
     let mut leaf = boundary.accept(&mut gate);
     leaf.alive();
-    let output = gate.finish(Duration::from_secs(60));
+    let output = gate.finish(COMMAND_BUDGET);
     // Still live after the gate returned. The fixture releases its own child by
     // protocol, observes process absence, then removes scratch.
     leaf.alive();
@@ -1670,7 +1679,7 @@ fn leaves_an_explicitly_controlled_output_holder() {{
         sandbox.spawn(&mut sandbox.gate(&["pr", "--part", "suite", "--lease-wait", "0"]));
     let mut leaf = boundary.accept(&mut gate);
     leaf.alive();
-    let output = gate.finish(Duration::from_secs(60));
+    let output = gate.finish(COMMAND_BUDGET);
     // It really is still live after the gate returned: nextest stopped waiting
     // for the pipe, it did not kill anything. The fixture releases its own
     // child by protocol, observes process absence, then removes scratch.
@@ -1940,7 +1949,7 @@ pub fn controlled_output_holder() {{}}
         "target/gate-warm"
     });
     gate.signal("TERM");
-    let output = gate.finish(Duration::from_secs(10));
+    let output = gate.finish(HANDSHAKE_BUDGET);
     let record = sandbox.result();
     let marker_kept = marker.exists();
     let target_kept = target.is_dir();
@@ -2078,7 +2087,7 @@ fn lease_exec_closed_stderr_keeps_signal_exit_and_reaps_resistant_direct_child()
     let mut worker = boundary.accept(&mut holder);
     holder.signal("TERM");
     assert_eq!(worker.response()["forwarded"], 15);
-    let output = holder.finish(Duration::from_secs(10));
+    let output = holder.finish(HANDSHAKE_BUDGET);
     require_process_gone(&sandbox, worker.ready["pid"].as_u64().unwrap());
     output.code(143);
     sandbox
