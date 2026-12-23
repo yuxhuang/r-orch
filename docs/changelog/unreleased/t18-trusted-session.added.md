@@ -1,0 +1,1 @@
+The inactive protocol 3 dispatcher has an entry that authorizes a connection's call from the daemon's own record of its caller and lease, refuses a lapsed lease, and opens storage only for an admitted call. Production requests still use protocol 2 and file storage.
