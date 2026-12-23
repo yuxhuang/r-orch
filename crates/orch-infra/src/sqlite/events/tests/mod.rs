@@ -570,6 +570,121 @@ fn a_repeated_gap_writes_no_row_and_gaps_read_in_order_of_their_start() {
 }
 
 #[test]
+fn gap_pages_are_bounded_ordered_and_isolated() {
+    let (_fx, data) = fixture();
+    with_writer(&data, |w| {
+        submit(w, Lane::Events, |tx| {
+            for index in (0..=MAX_ROWS as u64).rev() {
+                record_event_gap(tx, "p", "run", index * 3, 2).unwrap();
+            }
+            record_event_gap(tx, "other", "run", 2, 1).unwrap();
+            record_event_gap(tx, "p", "another", 2, 3).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+
+    snapshot(&pool(&data), |tx| {
+        let page = |after, limit| read_event_gap_page(tx, "p", "run", after, limit);
+        assert!(page(None, 0).unwrap().is_empty());
+        assert!(store(page(None, MAX_ROWS + 1)).is_err());
+        assert_eq!(
+            page(Some(0), 1).unwrap(),
+            [EventGap {
+                after_seq: 3,
+                dropped: 2,
+            }]
+        );
+        let mut first = page(None, MAX_ROWS).unwrap();
+        assert_eq!(first.len(), MAX_ROWS);
+        let second = page(Some(first.last().unwrap().after_seq), MAX_ROWS).unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(
+            page(Some(second[0].after_seq), MAX_ROWS)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(page(Some(u64::MAX), MAX_ROWS).unwrap().is_empty());
+        first.extend(second);
+        let expected: Vec<_> = (0..=MAX_ROWS as u64)
+            .map(|index| EventGap {
+                after_seq: index * 3,
+                dropped: 2,
+            })
+            .collect();
+        assert_eq!(first, expected);
+        for (project, run, dropped) in [("other", "run", 1), ("p", "another", 3)] {
+            assert_eq!(
+                read_event_gap_page(tx, project, run, None, MAX_ROWS).unwrap(),
+                [EventGap {
+                    after_seq: 2,
+                    dropped
+                }]
+            );
+        }
+        assert!(
+            read_event_gap_page(tx, "p", "missing", None, MAX_ROWS)
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
+#[test]
+fn gap_pages_keep_one_snapshot_across_prune_and_gap_commit() {
+    let (fx, data) = fixture();
+    let pool = pool(&data);
+    with_writer(&data, |w| {
+        append(w, &fx, "p", vec![event(2), event(4)]).unwrap();
+        submit(w, Lane::Events, |tx| {
+            record_event_gap(tx, "p", "run", 0, 1).unwrap();
+            record_event_gap(tx, "p", "run", 4, 1).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let later_page =
+            |tx: &Connection| read_event_gap_page(tx, "p", "run", Some(0), MAX_ROWS).unwrap();
+        let old_gap = EventGap {
+            after_seq: 4,
+            dropped: 1,
+        };
+        snapshot(&pool, |tx| {
+            assert_eq!(
+                read_event_gap_page(tx, "p", "run", None, 1).unwrap(),
+                [EventGap {
+                    after_seq: 0,
+                    dropped: 1
+                }]
+            );
+            submit(w, Lane::Events, |write| {
+                let pruned = prune_events(write, "p", "run", MAX_ROWS).unwrap();
+                assert_eq!(pruned.deleted, 2);
+                assert!(pruned.complete);
+                record_event_gap(write, "p", "run", 2, 1).unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(later_page(tx), [old_gap]);
+        });
+        assert!(all(&pool, "p", "run").is_empty());
+        snapshot(&pool, |tx| {
+            assert_eq!(
+                later_page(tx),
+                [
+                    EventGap {
+                        after_seq: 2,
+                        dropped: 1
+                    },
+                    old_gap
+                ]
+            );
+        });
+    });
+}
+
+#[test]
 fn events_gaps_and_exact_bytes_survive_a_reopen() {
     let (fx, data) = fixture();
     let odd = SequencedEvent {

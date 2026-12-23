@@ -20,14 +20,26 @@ impl Runtime {
     /// Run one expiry attempt only after a complete, confirmed renewal pass.
     /// The attempt must still recheck each candidate's current fence, custody
     /// and deadline. Successful renewals stand if a later member fails.
+    /// `stopped` is the caller's own stop, which this runtime does not see.
     pub(in crate::orchestrator::lifecycle_v2) async fn after_supervised_renewal<T>(
         &self,
+        stopped: impl Fn() -> bool,
         expiry: impl AsyncFnOnce() -> T,
     ) -> Result<T, RenewalBlocked> {
         let authority = self.renewal_authority()?;
         let roster = self.renewal_roster(|_| {});
         let mut earliest_expiry = i64::MAX;
         for (task, (control, supervision)) in &roster {
+            // Look for a stop before each handoff. This is a check, not a
+            // fence: a stop raised after it does not recall this renewal.
+            self.renewal_authority()?;
+            if stopped() {
+                return Err(RenewalBlocked::Unavailable);
+            }
+            // A cancel ends the member's custody; queue nothing for it.
+            if control.supervision().is_none() {
+                return Err(RenewalBlocked::CustodyChanged);
+            }
             let deadline = self
                 .renew_member(
                     authority,

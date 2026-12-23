@@ -825,9 +825,13 @@ impl TuiPane {
     }
 
     fn run(&self, args: &[&str]) -> String {
+        self.run_with_timeout(args, CALL)
+    }
+
+    fn run_with_timeout(&self, args: &[&str], timeout: Duration) -> String {
         let mut cmd = self.cmd();
         cmd.args(args);
-        let out = output_with_deadline(cmd, CALL);
+        let out = output_with_deadline(cmd, timeout);
         assert!(out.status.success(), "tmux {args:?}: {}", text(&out.stderr));
         text(&out.stdout)
     }
@@ -835,6 +839,13 @@ impl TuiPane {
     /// The pane's current text with wrapped lines joined.
     pub fn screen(&self) -> String {
         self.run(&["capture-pane", "-p", "-J", "-t", "t"])
+    }
+
+    pub fn screen_until(&self, deadline: Instant) -> String {
+        self.run_with_timeout(
+            &["capture-pane", "-p", "-J", "-t", "t"],
+            CALL.min(deadline.saturating_duration_since(Instant::now())),
+        )
     }
 
     pub fn wait_screen(&self, what: &str, ready: impl Fn(&str) -> bool) -> String {
@@ -890,6 +901,35 @@ impl TuiPane {
 
     pub fn has_exited(&self) -> bool {
         self.exit_file.exists()
+    }
+
+    /// Replace an exited client in its private pane, unless cleanup got there first.
+    pub fn restart(&self, deadline: Instant) -> bool {
+        let mut owned = self
+            .owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(roots) = owned.as_mut() else {
+            return false;
+        };
+        fs::remove_file(&self.exit_file).expect("clear the previous client's exit status");
+        let pid = self.run_with_timeout(
+            &[
+                "respawn-pane",
+                "-k",
+                "-t",
+                "t",
+                ";",
+                "display-message",
+                "-p",
+                "-t",
+                "t",
+                "#{pane_pid}",
+            ],
+            CALL.min(deadline.saturating_duration_since(Instant::now())),
+        );
+        roots[1] = pid.trim().parse().expect("the replacement pane pid");
+        true
     }
 }
 
