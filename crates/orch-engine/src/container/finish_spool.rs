@@ -373,7 +373,8 @@ mod tests {
             .record()
             .clone();
         let second = spool.traverse(&first.cursor).await.unwrap();
-        assert!(second.exhausted());
+        assert!(!second.exhausted());
+        assert_eq!(second.unexamined, 0);
         assert_eq!(second.pending, 2);
         let StoredFinish::V2(later) = second.entry.as_ref().unwrap().as_ref().unwrap().record()
         else {
@@ -425,8 +426,9 @@ mod tests {
         drop(spool);
         let spool = open(data).await.unwrap();
         let remaining = spool.traverse(&FinishTraversal::default()).await.unwrap();
-        assert!(remaining.exhausted());
+        assert!(!remaining.exhausted());
         assert_eq!(remaining.pending, 1);
+        assert!(spool.traverse(&remaining.cursor).await.unwrap().exhausted());
         assert_eq!(remaining.entry.unwrap().unwrap().record(), &first_record);
     }
 
@@ -467,7 +469,7 @@ mod tests {
             let step = spool.traverse(&cursor).await.unwrap();
             assert_eq!(step.pending, 17);
             assert_eq!(step.unexamined, 16 - n);
-            assert_eq!(step.exhausted(), n == 16);
+            assert!(!step.exhausted());
             assert_eq!(step.unrecognized, vec![std::ffi::OsString::from("unknown")]);
             let entry = step.entry.unwrap().unwrap();
             let StoredFinish::V2(r) = entry.record() else {
@@ -611,7 +613,11 @@ mod tests {
         let r = record();
         spool.persist(r.clone()).await.unwrap();
         let step = spool.traverse(&FinishTraversal::default()).await.unwrap();
-        assert!(step.exhausted());
+        assert!(step.entry.is_some());
+        assert!(!step.exhausted());
+        let closing = spool.traverse(&step.cursor).await.unwrap();
+        assert!(closing.entry.is_none());
+        assert!(closing.exhausted());
         // Even an equivalent sanctioned write invalidates a live pass.
         spool.persist(r.clone()).await.unwrap();
         let changed = spool.traverse(&step.cursor).await.unwrap();
@@ -644,6 +650,29 @@ mod tests {
         assert!(changed.changed);
         assert!(!changed.exhausted());
         assert_eq!(changed.pending, 2);
+    }
+
+    #[tokio::test]
+    async fn traversal_bridge_closing_check_sees_a_record_after_the_last_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let spool = open(data.clone()).await.unwrap();
+        spool.persist(record()).await.unwrap();
+        let last = spool.traverse(&FinishTraversal::default()).await.unwrap();
+        assert!(last.entry.is_some());
+        assert_eq!(last.unexamined, 0);
+        assert!(!last.exhausted());
+        // Written through another handle, so only the closing inventory check
+        // can see it.
+        let mut later = record();
+        later.run = "new-run".into();
+        open(data).await.unwrap().persist(later).await.unwrap();
+        let closing = spool.traverse(&last.cursor).await.unwrap();
+        assert!(closing.entry.is_none());
+        assert!(closing.changed);
+        assert!(!closing.exhausted());
+        assert_eq!(closing.pending, 2);
+        assert_eq!(closing.unexamined, 1);
     }
 
     #[tokio::test]
@@ -1261,7 +1290,8 @@ mod tests {
                 &StoredFinish::V2(Box::new(record.clone()))
             );
             let step = spool.traverse(&FinishTraversal::default()).await.unwrap();
-            assert!(step.exhausted());
+            assert!(!step.exhausted());
+            assert!(spool.traverse(&step.cursor).await.unwrap().exhausted());
             assert_eq!(step.pending, 1);
             assert_eq!(
                 step.unrecognized,
@@ -1423,9 +1453,10 @@ pub(crate) mod port {
         pub changed: bool,
     }
     impl TraversalStep {
-        /// Stable examination only. Parked/error dispositions still govern claims.
+        /// Stable examination only, reported by the step that ran the closing
+        /// inventory check. Parked/error dispositions still govern claims.
         pub(crate) fn exhausted(&self) -> bool {
-            !self.changed && self.unexamined == 0
+            self.entry.is_none() && !self.changed && self.unexamined == 0
         }
     }
 

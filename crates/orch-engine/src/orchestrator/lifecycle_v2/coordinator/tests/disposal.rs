@@ -961,7 +961,7 @@ async fn check(retry: Retry) {
     eprintln!("SQLite terminal task landing_state=skipped with one task row");
 }
 
-mod custody;
+pub(in crate::orchestrator::lifecycle_v2::coordinator) mod custody;
 mod replay;
 
 /// Two selected acknowledgement refusals before the exact spool removal. The

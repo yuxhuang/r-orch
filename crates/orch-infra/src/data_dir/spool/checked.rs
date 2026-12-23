@@ -275,12 +275,21 @@ pub struct CheckedFinish {
     pub unrecognized: Vec<OsString>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Directory listings made by traversals on this thread.
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Recognized finish names with the stamp each had when listed.
+type Inventory = Vec<(OsString, Option<FileStamp>)>;
+
 /// Immutable, process-local traversal state. Keep the input until the returned
 /// entry's disposition is recorded; dropping a result never skips that entry.
 /// Start a new pass after reopen or a changed inventory. This is not a receipt.
 #[derive(Debug, Clone, Default)]
 pub struct FinishTraversal {
-    inventory: Option<Vec<(OsString, Option<FileStamp>)>>,
+    inventory: Option<Inventory>,
     position: usize,
     generation: Option<Arc<()>>,
     unrecognized: Option<Vec<OsString>>,
@@ -291,7 +300,7 @@ pub struct FinishTraversal {
 /// One checked record (or its retained failure), with explicit remaining work.
 /// `exhausted` means this stable pass examined every inventoried name, not that
 /// the spool is empty or that the caller may ignore a parked/failed disposition.
-/// All counts and unknown names describe the current directory snapshot.
+/// All counts and unknown names describe the pass's latest directory listing.
 #[derive(Debug)]
 pub struct TraversalStep {
     pub cursor: FinishTraversal,
@@ -303,7 +312,7 @@ pub struct TraversalStep {
 }
 impl TraversalStep {
     pub fn exhausted(&self) -> bool {
-        !self.changed && self.unexamined == 0
+        self.entry.is_none() && !self.changed && self.unexamined == 0
     }
 }
 
@@ -618,47 +627,40 @@ impl FinishSpool {
         Ok(checked)
     }
 
-    /// Walk a stable inventory without deleting retained records. Name/metadata
-    /// scans are proportional to directory inventory (as with `select`); at most
-    /// one record and its referenced error are checked per call. No lock escapes
+    /// Walk a stable inventory without deleting retained records. The directory
+    /// is listed as a pass begins and again as it ends, never per record (E456):
+    /// a change through this handle is seen at the next call, any other one
+    /// before the pass can end as exhausted. At most one record and its
+    /// referenced error are checked per call. No lock escapes
     /// this function. A failed entry advances only the returned cursor and must
     /// retain its applicable admission hold in the consumer.
     pub fn traverse(&self, cursor: &FinishTraversal) -> Result<TraversalStep, SpoolError> {
         let guard = self.serial.lock().map_err(|_| SpoolError::Unavailable)?;
-        let mut inventory = Vec::new();
-        let mut unrecognized = Vec::new();
-        for name in self.finish.list()? {
-            if name.to_str().is_some_and(|n| n.parse::<BlobHash>().is_ok()) {
-                // An unsafe/unreadable entry remains inventoried. Its concrete
-                // error is returned at its turn, without blocking later records.
-                let stamp = name.to_str().and_then(|n| {
-                    self.finish
-                        .open_file(n, FileAccess::Untrusted)
-                        .ok()
-                        .and_then(|f| f.metadata().ok())
-                        .map(FileStamp::from)
-                });
-                inventory.push((name, stamp));
-            } else {
-                unrecognized.push(name);
-            }
-        }
         let mut next = cursor.clone();
         let generation = next.generation.get_or_insert_with(|| Arc::clone(&guard));
         next.changed |= !Arc::ptr_eq(generation, &guard);
-        let original = next.inventory.get_or_insert_with(|| inventory.clone());
-        next.changed |= *original != inventory;
-        next.changed |= *next
-            .unrecognized
-            .get_or_insert_with(|| unrecognized.clone())
-            != unrecognized;
+        let ending = next
+            .inventory
+            .as_ref()
+            .is_some_and(|all| next.position >= all.len());
+        let mut listed = None;
+        if next.inventory.is_none() || ending {
+            let (inventory, unrecognized) = self.inventory()?;
+            let original = next.inventory.get_or_insert_with(|| inventory.clone());
+            next.changed |= *original != inventory;
+            next.changed |= *next
+                .unrecognized
+                .get_or_insert_with(|| unrecognized.clone())
+                != unrecognized;
+            listed = Some((inventory, unrecognized));
+        }
         for (blob, stamp) in &next.blobs {
             let current = self
                 .open_error(blob)
                 .and_then(|f| Ok(FileStamp::from(f.metadata()?)));
             next.changed |= current.as_ref().ok() != Some(stamp);
         }
-        let pending = inventory.len();
+        let original = next.inventory.as_deref().unwrap_or_default();
         let loaded = if let Some((name, _)) = original.get(next.position) {
             // Inventoried names are recognized UTF-8, never caller paths.
             let loaded = self.load_prefix(name.to_str().ok_or(SpoolError::Unavailable)?);
@@ -682,22 +684,60 @@ impl FinishSpool {
         // The cursor is final; hash an oversized record's tail unlocked.
         drop(guard);
         let entry = loaded.map(|loaded| loaded.and_then(|l| self.complete(l)));
+        // Between its two listings a pass has only its first one to count.
+        let (unexamined, pending, unrecognized) = match listed {
+            Some((current, unrecognized)) => (
+                current
+                    .iter()
+                    .filter(|entry| {
+                        original
+                            .binary_search_by(|old| old.0.cmp(&entry.0))
+                            .ok()
+                            .is_none_or(|i| i >= next.position || original[i] != **entry)
+                    })
+                    .count(),
+                current.len(),
+                unrecognized,
+            ),
+            None => (
+                original.len().saturating_sub(next.position),
+                original.len(),
+                next.unrecognized.clone().unwrap_or_default(),
+            ),
+        };
         Ok(TraversalStep {
-            unexamined: inventory
-                .iter()
-                .filter(|entry| {
-                    original
-                        .binary_search_by(|old| old.0.cmp(&entry.0))
-                        .ok()
-                        .is_none_or(|i| i >= next.position || original[i] != **entry)
-                })
-                .count(),
+            unexamined,
             pending,
             unrecognized,
             changed: next.changed,
             cursor: next,
             entry,
         })
+    }
+
+    /// List the finish directory: hash names with their stamps, then the rest.
+    fn inventory(&self) -> Result<(Inventory, Vec<OsString>), SpoolError> {
+        #[cfg(test)]
+        LISTINGS.with(|listings| listings.set(listings.get() + 1));
+        let mut inventory = Vec::new();
+        let mut unrecognized = Vec::new();
+        for name in self.finish.list()? {
+            if name.to_str().is_some_and(|n| n.parse::<BlobHash>().is_ok()) {
+                // An unsafe/unreadable entry remains inventoried. Its concrete
+                // error is returned at its turn, without blocking later records.
+                let stamp = name.to_str().and_then(|n| {
+                    self.finish
+                        .open_file(n, FileAccess::Untrusted)
+                        .ok()
+                        .and_then(|f| f.metadata().ok())
+                        .map(FileStamp::from)
+                });
+                inventory.push((name, stamp));
+            } else {
+                unrecognized.push(name);
+            }
+        }
+        Ok((inventory, unrecognized))
     }
 
     /// Find precisely the expected published v2 bytes without publishing or
@@ -1045,7 +1085,7 @@ mod tests {
         let parked = first.entry.unwrap().unwrap();
         let second = spool.traverse(&first.cursor).unwrap();
         assert_eq!(second.unexamined, 0);
-        assert!(second.exhausted());
+        assert!(!second.exhausted());
         let committed = second.entry.unwrap().unwrap();
         assert_ne!(parked.name, committed.name);
         // Lookup is not a second publication or writer submission.
@@ -1068,7 +1108,7 @@ mod tests {
         assert_eq!(changed.pending, 1);
         let reopened = FinishSpool::open(&root).unwrap();
         let pass = reopened.traverse(&FinishTraversal::default()).unwrap();
-        assert!(pass.exhausted());
+        assert!(!pass.exhausted());
         assert_eq!(pass.pending, 1);
         assert_eq!(pass.entry.unwrap().unwrap().name, parked.name);
     }
@@ -1120,7 +1160,7 @@ mod tests {
             &StoredFinish::Damaged
         );
         let third = spool.traverse(&second.cursor).unwrap();
-        assert!(third.exhausted());
+        assert!(!third.exhausted());
         assert_eq!(third.pending, 3); // Exhaustion is never an admission decision.
         assert_eq!(
             third.entry.unwrap().unwrap().finish(),
@@ -1146,7 +1186,7 @@ mod tests {
         f.error = Some(spool.write_error("full error").unwrap());
         spool.write_checked(&f).unwrap();
         let first = spool.traverse(&FinishTraversal::default()).unwrap();
-        assert!(first.exhausted());
+        assert!(!first.exhausted());
         let mut later = record();
         later.run = "new record".into();
         spool.write_checked(&later).unwrap();
@@ -1159,7 +1199,8 @@ mod tests {
         // also invalidates its claim to stable completion.
         let a = spool.traverse(&FinishTraversal::default()).unwrap();
         let b = spool.traverse(&a.cursor).unwrap();
-        assert!(b.exhausted());
+        assert!(!b.exhausted());
+        assert!(spool.traverse(&b.cursor).unwrap().exhausted());
         let blob = f.error.as_ref().unwrap();
         std::fs::write(
             temp.path()
@@ -1363,7 +1404,7 @@ mod tests {
             let step = spool.traverse(&cursor).unwrap();
             assert_eq!(step.unexamined, 16 - n);
             assert_eq!(step.pending, 17);
-            assert_eq!(step.exhausted(), n == 16);
+            assert!(!step.exhausted());
             assert!(seen.insert(step.entry.unwrap().unwrap().name));
             cursor = step.cursor;
         }
@@ -1376,12 +1417,81 @@ mod tests {
     }
 
     #[test]
+    fn traversal_lists_the_directory_as_a_pass_begins_and_ends_only() {
+        let (_temp, _root, spool) = fixture();
+        for run in ["one", "two", "three"] {
+            let mut f = record();
+            f.run = run.into();
+            spool.write_checked(&f).unwrap();
+        }
+        let before = LISTINGS.get();
+        let mut cursor = FinishTraversal::default();
+        let mut seen = Vec::new();
+        loop {
+            let step = spool.traverse(&cursor).unwrap();
+            assert_eq!(step.pending, 3);
+            seen.push(LISTINGS.get() - before);
+            if step.entry.is_none() {
+                assert!(step.exhausted());
+                break;
+            }
+            cursor = step.cursor;
+        }
+        assert_eq!(seen, [1, 1, 1, 2]);
+    }
+
+    /// Changes made around this handle, which only a listing can find.
+    #[test]
+    fn traversal_finds_a_foreign_change_before_the_pass_ends() {
+        for change in ["added", "removed", "edited", "unknown"] {
+            let (temp, _root, spool) = fixture();
+            let mut records = Vec::new();
+            for run in ["one", "two", "three"] {
+                let mut f = record();
+                f.run = run.into();
+                spool.write_checked(&f).unwrap();
+                records.push(f);
+            }
+            records.sort_by_key(|f| finish_file_name(&f.project, &f.run));
+            let first = spool.traverse(&FinishTraversal::default()).unwrap();
+            // The first record is already examined.
+            let examined = path(&temp, &records[0]);
+            match change {
+                "added" => {
+                    let mut f = record();
+                    f.run = "added".into();
+                    std::fs::copy(&examined, path(&temp, &f)).unwrap();
+                }
+                "removed" => std::fs::remove_file(&examined).unwrap(),
+                "edited" => std::fs::write(&examined, b"damaged").unwrap(),
+                _ => std::fs::write(examined.with_file_name("unknown"), b"x").unwrap(),
+            }
+            let mut step = first;
+            while step.entry.is_some() {
+                step = spool.traverse(&step.cursor).unwrap();
+            }
+            assert!(step.changed, "{change}");
+            assert!(!step.exhausted(), "{change}");
+            assert_eq!(
+                step.pending,
+                match change {
+                    "added" => 4,
+                    "removed" => 2,
+                    _ => 3,
+                },
+                "{change}"
+            );
+            assert_eq!(step.unrecognized.len(), usize::from(change == "unknown"));
+        }
+    }
+
+    #[test]
     fn traversal_mutating_operation_invalidates_pass_even_with_equal_inventory() {
         let (_temp, _root, spool) = fixture();
         let f = record();
         spool.write_checked(&f).unwrap();
         let first = spool.traverse(&FinishTraversal::default()).unwrap();
-        assert!(first.exhausted());
+        assert!(!first.exhausted());
         // An equal publication only resyncs; invalidation must not depend on
         // filesystem timestamp resolution or inode reuse between steps.
         spool.write_checked(&f).unwrap();
@@ -1390,7 +1500,9 @@ mod tests {
         assert!(!after.exhausted());
         assert_eq!(after.pending, 1);
         let fresh = spool.traverse(&FinishTraversal::default()).unwrap();
-        assert!(fresh.exhausted());
+        assert!(!fresh.exhausted());
+        let closed = spool.traverse(&fresh.cursor).unwrap();
+        assert!(closed.exhausted());
         assert_eq!(
             fresh.entry.unwrap().unwrap().finish(),
             &StoredFinish::V2(Box::new(f))

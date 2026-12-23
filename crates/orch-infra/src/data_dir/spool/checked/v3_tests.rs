@@ -77,7 +77,8 @@ fn v3_roundtrip_conflict_traversal_and_conditional_ack_bind_origin_and_order() {
     let reopened = FinishSpool::open(&root).unwrap();
     let step = reopened.traverse(&FinishTraversal::default()).unwrap();
     assert_eq!(step.pending, 1);
-    assert!(step.exhausted());
+    assert!(!step.exhausted());
+    assert!(reopened.traverse(&step.cursor).unwrap().exhausted());
     assert_eq!(step.entry.unwrap().unwrap().finish(), selected.finish());
     // Replacement invalidates acknowledgement even when its outcome is equal.
     let bytes = encode_v3(&explicit).unwrap();
@@ -207,7 +208,8 @@ fn v3_enforces_encoded_ceiling_and_detects_changed_referenced_error_during_trave
     r.facts.error = Some(spool.write_error("first full error").unwrap());
     spool.write_v3(&r).unwrap();
     let step = spool.traverse(&FinishTraversal::default()).unwrap();
-    assert!(step.exhausted());
+    assert!(!step.exhausted());
+    assert!(spool.traverse(&step.cursor).unwrap().exhausted());
     let blob = r.facts.error.as_ref().unwrap();
     std::fs::write(
         t.path().join("spool/error-blobs/objects").join(&blob.hash),

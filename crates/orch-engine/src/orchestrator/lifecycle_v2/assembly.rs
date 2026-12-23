@@ -163,6 +163,7 @@ pub(crate) mod typed {
         Spool,
         Stopped,
         Full,
+        RetrySpent,
     }
     /// A storage error, down to the fields a test asserts.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +351,7 @@ pub(crate) mod typed {
                         FinishFailure::Spool(_) => FinishKind::Spool,
                         FinishFailure::Stopped => FinishKind::Stopped,
                         FinishFailure::Full => FinishKind::Full,
+                        FinishFailure::RetrySpent => FinishKind::RetrySpent,
                     },
                     primary: primary.as_deref().map(|e| Box::new(Self::of(e))),
                 },

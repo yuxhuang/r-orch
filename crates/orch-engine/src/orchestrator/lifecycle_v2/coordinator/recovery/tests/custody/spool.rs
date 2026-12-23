@@ -4,11 +4,11 @@ use orch_core::store::{CommitEvidence, ReadSnapshot, WriteWork};
 
 const EARLIER: &str = "earlier-synthetic-lineage";
 
-fn finish_dir(project: &Project) -> std::path::PathBuf {
+pub(super) fn finish_dir(project: &Project) -> std::path::PathBuf {
     project.fixture.root.path().join("finish-data/spool/finish")
 }
 
-fn finish_path(project: &Project, run: &str) -> std::path::PathBuf {
+pub(super) fn finish_path(project: &Project, run: &str) -> std::path::PathBuf {
     finish_dir(project).join(finish_file_name("proj", run))
 }
 
@@ -100,11 +100,17 @@ impl Storage for SeenAtCommit {
 
 #[tokio::test]
 async fn a_start_removes_invalid_and_settled_files_and_then_judges_their_runs() {
-    for sqlite in [false, true] {
+    // A record with no decision is written in the earlier (v2) form, whose own
+    // name and checksum checks refuse it.
+    for (sqlite, v2) in [(false, false), (false, true), (true, false), (true, true)] {
         let project = Project::new(sqlite).await;
         let mut damaged = project.leased(1, RunStatus::Preparing, None, None).await;
         let mut misnamed = project.leased(2, RunStatus::Preparing, None, None).await;
         let applied = project.leased(3, RunStatus::Running, None, None).await;
+        if v2 {
+            damaged.policy.decision = None;
+            misnamed.policy.decision = None;
+        }
 
         // Both invalid files carry an earlier lineage. Classified first they
         // would be retained; the failed check must come before that.
@@ -113,6 +119,7 @@ async fn a_start_removes_invalid_and_settled_files_and_then_judges_their_runs() 
         let path = finish_path(&project, "r1");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(EARLIER));
+        assert_eq!(text.starts_with(r#"{"version":2,"#), v2, "{text}");
         std::fs::write(&path, text.replace(EARLIER, "earlier-synthetic-lineagf")).unwrap();
 
         misnamed.lineage = EARLIER.into();

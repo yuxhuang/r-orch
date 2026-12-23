@@ -1,0 +1,1 @@
+Inactive SQLite finish recovery parks a spent finish only when its checked file still matches the retained lease. The parked lease stays in restart diagnostics and blocks its task and agent before local retry exhaustion, while unrelated work can proceed when all other holds clear. The retry budget begins at the first retry answer.
