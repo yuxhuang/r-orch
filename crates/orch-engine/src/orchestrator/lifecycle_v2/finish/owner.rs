@@ -1,11 +1,14 @@
 //! Owned lifecycle operations, inactive until the executable acceptance gate.
 use super::*;
-use crate::container::finish_spool::port::{
-    FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
+use crate::{
+    container::finish_spool::port::{
+        FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
+    },
+    events::EventBus,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 use tokio::sync::{Mutex, Semaphore, oneshot};
@@ -67,9 +70,10 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub awaiting_handoff: usize,
     /// Pending workspace removals in the project that no ticket of this Owner
     /// accounts for, whatever their age, as of the last completed inventory
-    /// (#834 resolves them). Rows left by an earlier process and rows a writer
-    /// of this process committed without handing back custody (the prelaunch
-    /// exhaustion writers) count alike. A failed inventory never lowers it.
+    /// (#834 resolves them). Rows left by an earlier process and any other row
+    /// committed without handing back custody count alike. Neither a finish's
+    /// cascade nor prelaunch exhaustion writes one (E464). A failed inventory
+    /// never lowers it.
     /// They leave claims open: each holds back only a claim of its own task
     /// (E451, `Owner::removal_pending`).
     pub unowned_removals: usize,
@@ -138,6 +142,10 @@ struct State {
     settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
     parked: BTreeMap<(String, String, u64), Parked>,
+    /// E386 protected refusals by run, lineage and epoch, with the refusing
+    /// write's error. This process neither submits nor retires these records
+    /// again, and claims stay closed while any stands.
+    refused: BTreeMap<(String, String, u64), StoreError>,
     cursor: FinishTraversal,
     pass_blocked: bool,
     exhausted: BTreeSet<(String, String, u64)>,
@@ -164,6 +172,7 @@ impl State {
             || self
                 .parked
                 .keys()
+                .chain(self.refused.keys())
                 .chain(&self.exhausted)
                 .any(|key| key.0 == run)
     }
@@ -258,6 +267,7 @@ pub(in crate::orchestrator::lifecycle_v2) struct Owner {
     caller: Caller,
     current_lineage: String,
     runtime_policy: bool,
+    events: OnceLock<Arc<EventBus>>,
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) finish_observer:
         std::sync::Mutex<Option<FinishObserver>>,
@@ -280,6 +290,7 @@ impl Owner {
             caller,
             current_lineage,
             runtime_policy: false,
+            events: OnceLock::new(),
             #[cfg(test)]
             finish_observer: Default::default(),
             state: Mutex::new(State::default()),
@@ -303,6 +314,11 @@ impl Owner {
             .expect("new owner is unshared")
             .runtime_policy = true;
         owner
+    }
+    /// Where a finish's cascade is announced once it has committed.
+    pub(in crate::orchestrator::lifecycle_v2) fn publish_to(&self, events: Arc<EventBus>) {
+        // Only the runtime that builds this Owner calls it, once.
+        let _ = self.events.set(events);
     }
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) fn observe_finish(
@@ -357,6 +373,21 @@ impl Owner {
         let mut state = self.state.lock().await;
         state.tally();
         state.report.clone()
+    }
+
+    /// The error a protected record was refused with.
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) async fn refusal(
+        &self,
+        record: &FinishRecord,
+    ) -> Option<String> {
+        let key = (record.run.clone(), record.lineage.clone(), record.epoch);
+        self.state
+            .lock()
+            .await
+            .refused
+            .get(&key)
+            .map(|e| e.to_string())
     }
 
     #[cfg(test)]
@@ -654,6 +685,9 @@ impl Owner {
 
     async fn apply(&self, record: &FinishRecord) -> OwnedResult<Disposition> {
         let key = (record.run.clone(), record.lineage.clone(), record.epoch);
+        if self.state.lock().await.refused.contains_key(&key) {
+            return Ok(Disposition::RecoveryRequired);
+        }
         if self.state.lock().await.exhausted.contains(&key) {
             return Err(Failure::Storage);
         }
@@ -696,7 +730,7 @@ impl Owner {
                     .await
                     .map(|()| Disposition::Closed)
             } else {
-                match finish_attempt_guarded(
+                match finish_unit(
                     self.storage.as_ref(),
                     self.caller.clone(),
                     record.clone(),
@@ -705,7 +739,20 @@ impl Owner {
                 .await
                 {
                     Err(error) => Err(error),
-                    Ok(attempt) => {
+                    // Unlike an earlier lineage's parking, no restore footprint
+                    // may retire this record.
+                    Ok(Submission::DependentRefused(error)) => {
+                        let mut state = self.state.lock().await;
+                        state.parked.remove(&key);
+                        state.refused.insert(key, error);
+                        return Ok(Disposition::RecoveryRequired);
+                    }
+                    Ok(Submission::Settled(attempt)) => {
+                        if let Some(events) = self.events.get() {
+                            for event in attempt.events {
+                                events.emit(event);
+                            }
+                        }
                         if let FinishOutcome::Finished(finished) = &attempt.outcome
                             && let Some(intent) = &finished.workspace_intent
                         {
@@ -882,9 +929,9 @@ impl Owner {
             // Only a traversal that reached its end with nothing unexamined has
             // given every committed finish its ticket, so only then can the
             // store's pending removals be reconciled with this Owner's tickets.
-            // Every pass reads them again: a writer of this process that keeps no
-            // ticket (the prelaunch exhaustion writers) is seen by the next
-            // admission, with no restart in between.
+            // Every pass reads them again: a row that no ticket of this Owner
+            // accounts for, whichever writer or earlier process left it, is
+            // seen by the next admission, with no restart in between.
             let examined =
                 matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0;
             let inventory = if examined {
@@ -927,13 +974,12 @@ impl Owner {
     /// Pending workspace removals the store holds for this project that none of
     /// this Owner's tickets accounts for, whatever their age. A finish that
     /// committed its removal intent and retired its spool record in an earlier
-    /// process leaves one; so does a writer of this process that returns its
-    /// events and keeps no ticket (`permanent_failure::exhausted`). A row is
-    /// deducted only by a ticket with its exact id and typed payload, so tracked
-    /// live work is not counted twice. Rows are read in bounded pages, each
-    /// counted once; a page that does not advance is a failure. A row is never
-    /// turned into authority and nothing is written. On failure what was found so
-    /// far comes back with the failure.
+    /// process leaves one; so does any write of this process that keeps no
+    /// ticket. A row is deducted only by a ticket with its exact id and typed
+    /// payload, so tracked live work is not counted twice. Rows are read in
+    /// bounded pages, each counted once; a page that does not advance is a
+    /// failure. A row is never turned into authority and nothing is written. On
+    /// failure what was found so far comes back with the failure.
     async fn inventory_removals(&self) -> std::result::Result<Unowned, (Unowned, Failure)> {
         use orch_core::store::intents::IntentPayload;
 
@@ -1267,6 +1313,8 @@ impl Owner {
             state.report.recovery_required = blocked;
             if terminal {
                 state.traversed = true;
+                // Held even if this walk no longer finds its file.
+                state.report.recovery_required |= !state.refused.is_empty();
                 state.report.recovered = exhausted;
                 state.cursor = FinishTraversal::default();
                 state.pass_blocked = false;

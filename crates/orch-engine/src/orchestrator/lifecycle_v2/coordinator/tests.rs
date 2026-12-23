@@ -13,6 +13,14 @@ use orch_infra::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The gated process manager, for a fixture in a file that may not name the
+/// concrete crate (ENGINE_INFRA_SITES).
+pub(in crate::orchestrator::lifecycle_v2) fn gated_processes()
+-> std::sync::Arc<dyn orch_core::process::ProcessManager> {
+    std::sync::Arc::new(orch_infra::process::SystemProcessManager)
+}
+
+mod cascade_events;
 mod disposal;
 mod elapsed_stop;
 mod event_numbering;
@@ -855,15 +863,10 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime() {
                 if criteria == 2 {
                     assert!(!working.join("criteria-marker").exists());
                 }
-                // The exhaustion writer's pending workspace removal has no ticket,
-                // so the next admission counts it and refuses every claim until it
-                // is resolved (#834). Resolve it here, as that work will, so the
-                // rest of the schedule runs.
+                // Exhaustion is a permanent failure and asks for no removal (E464).
                 f.storage
                     .transaction(caller(), Lane::Entities, |u| {
-                        let open = u.list_pending_intents(0, 16)?;
-                        assert_eq!(open.len(), 1, "the exhaustion left one removal");
-                        u.finish_intent(open[0].id, 9_000)?;
+                        assert!(u.list_pending_intents(0, 16)?.is_empty());
                         Ok(())
                     })
                     .await

@@ -123,14 +123,15 @@ impl Transaction {
 }
 
 /// The one execution a task's lease stands for, as its run and its agent agree.
-struct Execution {
+/// R38's pause settles the tasks it cancels the same way.
+pub(super) struct Execution {
     lease: Lease,
     run: Record,
     agent: Record,
 }
 
 impl Execution {
-    fn of(unit: &dyn UnitOfWork, lease: Lease) -> Result<Option<Self>, StoreError> {
+    pub(super) fn of(unit: &dyn UnitOfWork, lease: Lease) -> Result<Option<Self>, StoreError> {
         let (Some(run), Some(agent)) = (
             unit.get(EntityKind::Run, &lease.run)?,
             unit.get(EntityKind::Agent, &lease.agent)?,
@@ -154,7 +155,7 @@ impl Execution {
 
     /// End the run, free the agent and release the lease. No workspace removal
     /// is asked for: the directory stays.
-    fn end(self, unit: &mut dyn UnitOfWork, now: i64) -> Result<(), StoreError> {
+    pub(super) fn end(self, unit: &mut dyn UnitOfWork, now: i64) -> Result<(), StoreError> {
         let (Entity::Run(mut run), Entity::Agent(mut agent)) = (self.run.entity, self.agent.entity)
         else {
             return Err(StoreError::Unrepresentable);

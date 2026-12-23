@@ -36,7 +36,7 @@ impl Storage for LateFailure {
                 Box::new(move |u| {
                     w(u)?;
                     Err(StoreError::Backend(orch_core::Error::other(
-                        "injected after final intent",
+                        "injected after the last write",
                     )))
                 }),
                 e,
@@ -147,7 +147,7 @@ pub(super) async fn exhaustion_cascade_proof() {
         assert_eq!(
             fingerprint(f.storage.as_ref()).await,
             before,
-            "late intent failure must roll back >1000 rows"
+            "late failure must roll back >1000 rows"
         );
         let events = super::permanent_failure::exhausted(
             f.storage.as_ref(),
@@ -403,13 +403,14 @@ fn the_cascade_matches_the_clone_per_edge_reference_on_pseudo_random_graphs() {
 fn the_cascade_source_holds_no_row_copy_per_edge() {
     let source = include_str!("permanent_failure.rs");
     let start = source.find("pub(super) fn cascade").unwrap();
-    let end = source.find("pub(super) async fn exhausted").unwrap();
-    let helper = &source[start..end];
+    let end = source.find("fn tasks(").unwrap();
     let from = source
         .find("let mut page = PageRequest::default()")
         .unwrap();
-    let to = source.find("let changed = cascade(&root, &rows);").unwrap();
+    let to = source.find("struct Fallen").unwrap();
+    let helper = &source[start..end];
     let listing = &source[from..to];
+    assert!(listing.contains("unit.list("), "the row listing moved");
     for (what, text) in [("cascade", helper), ("row listing", listing)] {
         // Match direct copy spellings in these slices, including whitespace
         // variants. Comments and strings can match, and copies through aliases,
@@ -458,6 +459,13 @@ async fn seed_dense(storage: &dyn Storage) -> (Record, Vec<Record>) {
                 due_at: 1000,
                 error: "original scheduling error".into(),
             })?;
+            // A removal left from before this exhaustion.
+            u.add_intent(
+                &orch_core::store::intents::IntentPayload::WorkspaceRemove {
+                    task: "sibling".into(),
+                },
+                0,
+            )?;
             Ok((created[0].clone(), created))
         })
         .await
@@ -523,6 +531,15 @@ async fn a_dense_large_text_cascade_keeps_order_revisions_and_rollback_on_every_
             "{kind}: sibling time"
         );
         let before = fingerprint(f.storage.as_ref()).await;
+        let earlier = f
+            .storage
+            .read(caller())
+            .await
+            .unwrap()
+            .read_pending_intents(0, 1000)
+            .await
+            .unwrap();
+        assert_eq!(earlier.len(), 1, "{kind}");
         assert!(
             super::permanent_failure::exhausted(
                 &LateFailure(f.storage.clone()),
@@ -569,17 +586,12 @@ async fn a_dense_large_text_cascade_keeps_order_revisions_and_rollback_on_every_
         }
         assert_eq!(events, want, "{kind}: ordered events");
         let view = f.storage.read(caller()).await.unwrap();
-        let removed: Vec<String> = view
-            .read_pending_intents(0, 1000)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|intent| match intent.payload {
-                orch_core::store::intents::IntentPayload::WorkspaceRemove { task } => task,
-                other => panic!("{kind}: unexpected intent {other:?}"),
-            })
-            .collect();
-        assert_eq!(removed, expected, "{kind}: ordered intents");
+        // No removal is asked for, and the earlier one is kept (E464).
+        assert_eq!(
+            view.read_pending_intents(0, 1000).await.unwrap(),
+            earlier,
+            "{kind}: intents"
+        );
         assert!(view.read_retry("root").await.unwrap().is_none());
         drop(view);
         let after_rows = task_rows(f.storage.as_ref()).await;

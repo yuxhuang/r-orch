@@ -1,3 +1,5 @@
+mod retention;
+
 use super::*;
 use crate::container::diagnostic_fixture::Fixture;
 use crate::container::finish_spool::port::{DecisionContext, FinishPolicy, RetryObservation};
