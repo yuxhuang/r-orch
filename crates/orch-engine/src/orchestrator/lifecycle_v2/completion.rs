@@ -1,6 +1,9 @@
 //! Checked workspace completion for the same supervised run. A stored path or
 //! a branch spelling never recreates a missing directory capability.
-use super::coordinator::{Dependencies, Error};
+use super::{
+    coordinator::{Dependencies, Error},
+    read_open::{self, Window},
+};
 use orch_core::{
     store::{
         Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, StoreError,
@@ -10,6 +13,7 @@ use orch_core::{
 };
 use orch_domain::TaskStatus;
 use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, Error>;
 pub(super) struct Effects {
     pub branch: Option<String>,
@@ -40,8 +44,34 @@ impl CommitEvidence for ProofEvidence {
         }
     }
 }
-pub(super) async fn authorized(deps: &Dependencies, run: &Record, lease: &Lease) -> Result<Record> {
-    let view = deps.storage.read(deps.caller.clone()).await?;
+/// One snapshot of the completion phase. No stop applies: its completion was
+/// confirmed before any later stop, so only cancellation ends a wait.
+async fn snapshot(
+    deps: &Dependencies,
+    site: &'static str,
+    window: &mut Window,
+    cancellation: &CancellationToken,
+) -> Result<Box<dyn ReadSnapshot>> {
+    let opened = read_open::open(
+        deps.storage.as_ref(),
+        &deps.caller,
+        site,
+        window,
+        cancellation,
+        None,
+    )
+    .await
+    .map_err(StoreError::from)?;
+    Ok(opened.view)
+}
+pub(super) async fn authorized(
+    deps: &Dependencies,
+    run: &Record,
+    lease: &Lease,
+    site: &'static str,
+    cancellation: &CancellationToken,
+) -> Result<Record> {
+    let view = snapshot(deps, site, &mut Window::default(), cancellation).await?;
     if view.get(EntityKind::Run, &lease.run).await?.as_ref() != Some(run)
         || view
             .read_lease(&lease.task)
@@ -74,7 +104,8 @@ pub(super) async fn workspace(
     criteria: &super::criteria::Report,
     control: &super::coordinator::Control,
 ) -> Result<Effects> {
-    let before = authorized(deps, run, lease).await?;
+    let cancellation = control.cancellation();
+    let before = authorized(deps, run, lease, "workspace", cancellation).await?;
     if control.cancelled() {
         return Ok(Effects {
             branch: None,
@@ -91,7 +122,7 @@ pub(super) async fn workspace(
         });
     }
     let criteria_passed = criteria.passed;
-    let approve = criteria_passed || (approve && preapproval(deps).await?);
+    let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     let Entity::Task(task) = &before.entity else {
         unreachable!()
     };
@@ -126,9 +157,9 @@ pub(super) async fn workspace(
         .get_or_insert_with(Default::default)
         .files_changed = files;
     save_task(deps, run, lease, before, expected).await?;
-    let approve = criteria_passed || (approve && preapproval(deps).await?);
+    let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     if approve {
-        let current = authorized(deps, run, lease).await?;
+        let current = authorized(deps, run, lease, "merge", cancellation).await?;
         if !matches!(&current.entity,Entity::Task(task) if super::criteria::matches(task,criteria))
         {
             super::criteria::invalidate(deps, run, lease, current).await?;
@@ -169,11 +200,13 @@ pub(super) async fn cleanup(
     lease: &Lease,
     effects: &Effects,
     intent: Option<orch_core::store::intents::Intent>,
+    window: &mut Window,
+    stopping: &CancellationToken,
 ) -> Result<()> {
     if !effects.remove {
         return Ok(());
     }
-    let view = deps.storage.read(deps.caller.clone()).await?;
+    let view = snapshot(deps, "cleanup", window, stopping).await?;
     if view.read_lease(&lease.task).await?.is_some() {
         return Err(StoreError::StaleEpoch.into());
     }
@@ -252,8 +285,8 @@ impl CommitEvidence for RemovalEvidence {
     }
 }
 
-async fn preapproval(deps: &Dependencies) -> Result<bool> {
-    let view = deps.storage.read(deps.caller.clone()).await?;
+async fn preapproval(deps: &Dependencies, cancellation: &CancellationToken) -> Result<bool> {
+    let view = snapshot(deps, "preapproval", &mut Window::default(), cancellation).await?;
     match view.get(EntityKind::Config, "preapproval").await? {
         Some(Record {
             entity: Entity::Config(entry),

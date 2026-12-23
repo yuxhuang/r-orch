@@ -232,9 +232,9 @@ async fn exercise(after: AfterRefusal) {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-type QueuedWrite = futures::future::BoxFuture<'static, ()>;
+pub(super) type QueuedWrite = futures::future::BoxFuture<'static, ()>;
 
-async fn park_writer(
+pub(super) async fn park_writer(
     storage: Arc<SqliteStorage>,
     revoke: Option<Lease>,
 ) -> (
@@ -491,6 +491,43 @@ async fn only_confirmed_renewal_reanchors_grace_and_refusal_waits_a_full_tick() 
     assert_eq!(grace.deadline, grant + SUPERVISION_GRACE);
     grace.confirm_renewal(submitted);
     assert_eq!(grace.deadline, submitted + SUPERVISION_GRACE);
+}
+
+// A real clock: a paused one would hide any time added for a free gate.
+#[tokio::test]
+async fn a_free_gate_leaves_the_grace_cutoff_where_it_was() {
+    let grant = tokio::time::Instant::now();
+    let mut grace = SupervisionGrace::new(grant);
+    let serial = Mutex::new(());
+    let mut left = GATE_WAIT;
+    drop(grace.wait_for_gate(&serial, &mut left).await.unwrap());
+    assert_eq!(grace.deadline, grant + SUPERVISION_GRACE);
+    assert_eq!(left, GATE_WAIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_the_gate_spends_no_grace_and_is_capped_in_total() {
+    let grant = tokio::time::Instant::now();
+    let mut grace = SupervisionGrace::new(grant);
+    let serial = Mutex::new(());
+    let mut left = GATE_WAIT;
+    let held = serial.lock().await;
+    let release = async {
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        drop(held);
+    };
+    let (waited, ()) = tokio::join!(grace.wait_for_gate(&serial, &mut left), release);
+    drop(waited.unwrap());
+    assert_eq!(
+        grace.deadline,
+        grant + SUPERVISION_GRACE + Duration::from_secs(40)
+    );
+    // A later wait gets only what the first one left.
+    let held = serial.lock().await;
+    let asked = tokio::time::Instant::now();
+    assert!(grace.wait_for_gate(&serial, &mut left).await.is_err());
+    assert_eq!(asked.elapsed(), Duration::from_secs(20));
+    drop(held);
 }
 
 #[tokio::test]

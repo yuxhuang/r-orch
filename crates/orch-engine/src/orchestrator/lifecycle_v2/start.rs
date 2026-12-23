@@ -9,6 +9,8 @@ use std::{sync::Arc, time::Duration};
 #[cfg(target_os = "linux")]
 use crate::container::held_launch::{LaunchRecord, LaunchSettlement};
 #[cfg(target_os = "linux")]
+use crate::container::restart_authority::RenewError;
+#[cfg(target_os = "linux")]
 use std::sync::Mutex;
 
 use orch_core::{
@@ -26,6 +28,8 @@ use orch_domain::{RunStatus, TaskStatus};
 use tokio_util::sync::CancellationToken;
 
 use super::super::claim_v2::{self, ClaimRequest, ClaimResult, Mode, Refusal};
+#[cfg(target_os = "linux")]
+use super::read_open;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum StartError {
@@ -59,7 +63,6 @@ type Result<T> = std::result::Result<T, StartError>;
 pub(super) struct X6Start {
     pub(super) process: orch_core::process::ProcessIdentity,
     pub(super) claim: Lease,
-    pub(super) writer: crate::container::assembly::CommitControl,
     pub(super) readback: tokio::sync::Notify,
     pub(super) confirm: tokio::sync::Semaphore,
 }
@@ -526,7 +529,7 @@ pub(super) async fn commit_held_start(
     clippy::too_many_arguments,
     reason = "owned settlement is internal to the existing fenced start"
 )]
-async fn commit_held_start_mode(
+pub(super) async fn commit_held_start_mode(
     storage: &dyn Storage,
     caller: Caller,
     prepared: PreparedStart,
@@ -607,7 +610,6 @@ async fn commit_held_start_mode(
     let lease = prepared.lease.clone();
     let old_revision = prepared.run.revision;
     let intent = prepared.intent.clone();
-    let intent_id = intent.id;
     let mut expected_task = prepared.task.clone();
     let changed_task = publication.branch.is_some();
     if let Some(branch) = publication.branch {
@@ -632,6 +634,15 @@ async fn commit_held_start_mode(
     let task = prepared.task.clone();
     let task_write = expected_task.clone();
     let agent = prepared.agent.clone();
+    let published = Arc::new(Publication {
+        caller: caller.clone(),
+        preparing: prepared.run.clone(),
+        running: expected.clone(),
+        task: expected_task.clone(),
+        agent: prepared.agent.clone(),
+        lease: prepared.lease.clone(),
+        intent: prepared.intent.clone(),
+    });
     let written_restart = restart.clone();
     #[cfg(test)]
     let x6 = prepared
@@ -648,7 +659,7 @@ async fn commit_held_start_mode(
             expected_task.clone(),
         )
     });
-    let write = storage.transaction(caller.clone(), Lane::Claims, move |unit| {
+    let publish = move |unit: &mut dyn UnitOfWork| -> orch_core::store::Result<Record> {
         #[cfg(test)]
         if let Some((x6, selected, preparing, _, _)) = &x6_writer {
             assert_eq!(x6.claim, lease);
@@ -691,7 +702,7 @@ async fn commit_held_start_mode(
         // reconciliation use that same timestamp until the caller supplies one.
         unit.finish_intent(intent.id, intent.created_at)?;
         #[cfg(test)]
-        if let Some((x6, _, _, running, next_task)) = &x6_writer {
+        if let Some((_, _, _, running, next_task)) = &x6_writer {
             let mut done = intent.clone();
             done.done_at = Some(intent.created_at);
             assert_eq!(&record, running);
@@ -705,15 +716,54 @@ async fn commit_held_start_mode(
             );
             assert_eq!(unit.get_intent(intent.id)?.as_ref(), Some(&done));
             assert_eq!(unit.get_lease(&lease.task)?.as_ref(), Some(&lease));
-            x6.writer
-                .arm(crate::container::assembly::CommitFault::CommittedUnknown)
-                .unwrap();
         }
         Ok(record)
-    });
+    };
+    // The publication, its reconciliation and the readback share one window: a
+    // start that settles them later than that is not released (#935).
+    #[cfg(target_os = "linux")]
+    let accept_until = owned.then(|| tokio::time::Instant::now() + publication_window());
     let receipt = if owned {
-        write.await
+        // One daemon-owned write: it waits for a busy writer, is never
+        // submitted twice, and an unknown commit is settled by what the rows
+        // show (#935). A bound runtime's stop still refuses it.
+        let staged = Arc::new(std::sync::Mutex::new(None));
+        let stage = staged.clone();
+        let work = Box::new(move |unit: &mut dyn UnitOfWork| {
+            let record = publish(unit)?;
+            *stage.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+            Ok(())
+        });
+        let evidence = published.clone();
+        #[cfg(target_os = "linux")]
+        let settled = match prepared.restart.as_deref() {
+            Some(authority) => authority
+                .fenced_owned(storage, caller.clone(), Lane::Claims, work, evidence)
+                .await
+                .map_err(RenewError::into_store),
+            None => {
+                storage
+                    .write_daemon_owned(caller.clone(), Lane::Claims, work, evidence)
+                    .await
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let settled = storage
+            .write_daemon_owned(caller.clone(), Lane::Claims, work, evidence)
+            .await;
+        settled.and_then(|()| {
+            staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| {
+                    StoreError::Backend(orch_core::Error::other(
+                        "publication writer returned no result",
+                    ))
+                })
+        })
     } else {
+        let write = storage.transaction(caller.clone(), Lane::Claims, publish);
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
@@ -722,6 +772,16 @@ async fn commit_held_start_mode(
             }
             result = write => result,
         }
+    };
+    // The answer of a writer that failed after its COMMIT: the case the
+    // reconciliation below is for.
+    #[cfg(test)]
+    let receipt = if x6.is_some() {
+        receipt.and(Err(StoreError::Backend(orch_core::Error::other(
+            "synthetic lost publication receipt",
+        ))))
+    } else {
+        receipt
     };
     let confirmed = match receipt {
         Ok(ref record) => *record == expected,
@@ -733,19 +793,28 @@ async fn commit_held_start_mode(
                     x6.readback.notify_one();
                     x6.confirm.acquire().await.unwrap().forget();
                 }
-                match storage.read(caller.clone()).await {
-                    Ok(view) => {
-                        let run = view.get(EntityKind::Run, &prepared.lease.run).await;
-                        let lease = view.read_lease(&prepared.lease.task).await;
-                        let intent = view.read_intent(intent_id).await;
-                        let task = view.get(EntityKind::Task, &prepared.lease.task).await;
-                        let agent = view.get(EntityKind::Agent, &prepared.lease.agent).await;
-                        matches!(run, Ok(Some(ref row)) if *row == expected)
-                            && matches!(lease, Ok(Some(ref l)) if same_lease(l, &prepared.lease))
-                            && matches!(intent, Ok(Some(ref i)) if i.id == prepared.intent.id && i.payload == prepared.intent.payload && i.created_at == prepared.intent.created_at && i.done_at == Some(i.created_at))
-                            && matches!(task, Ok(Some(ref row)) if *row == expected_task)
-                            && matches!(agent, Ok(Some(ref row)) if *row == prepared.agent)
-                    }
+                // Only an owned start waits out a refused open here; a
+                // request caller keeps its one attempt and its own deadline.
+                #[cfg(target_os = "linux")]
+                let opened = if owned {
+                    read_open::open(
+                        storage,
+                        &caller,
+                        "reconcile",
+                        &mut read_open::Window::default(),
+                        &cancellation,
+                        prepared.restart.as_deref(),
+                    )
+                    .await
+                    .map(|opened| opened.view)
+                    .map_err(StoreError::from)
+                } else {
+                    storage.read(caller.clone()).await
+                };
+                #[cfg(not(target_os = "linux"))]
+                let opened = storage.read(caller.clone()).await;
+                match opened {
+                    Ok(view) => published.stored(view.as_ref()).await.unwrap_or(false),
                     Err(_) => false,
                 }
             };
@@ -778,29 +847,52 @@ async fn commit_held_start_mode(
     let checked = if let Some(binding) = restart.clone() {
         let lease = prepared.lease.clone();
         let expected_run = expected.clone();
-        storage
-            .transaction(caller, Lane::Entities, move |unit| {
-                fence(unit, &lease)?;
-                if unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&expected_run)
-                    || unit.get_restart_session()?.as_ref() != Some(&binding.session)
-                    || !unit
-                        .get_restart_binding(&lease.task)?
-                        .is_some_and(|current| {
-                            current.session == binding.session.sequence
-                                && current.evidence == binding.evidence
-                                && same_lease(&current.lease, &lease)
-                        })
-                {
-                    return Err(StoreError::StaleEpoch);
-                }
-                Ok(())
-            })
-            .await
+        let check = move |unit: &mut dyn UnitOfWork| -> orch_core::store::Result<()> {
+            fence(unit, &lease)?;
+            if unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&expected_run)
+                || unit.get_restart_session()?.as_ref() != Some(&binding.session)
+                || !unit
+                    .get_restart_binding(&lease.task)?
+                    .is_some_and(|current| {
+                        current.session == binding.session.sequence
+                            && current.evidence == binding.evidence
+                            && same_lease(&current.lease, &lease)
+                    })
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            Ok(())
+        };
+        #[cfg(target_os = "linux")]
+        let checked = match prepared.restart.as_deref() {
+            // A barrier on the writer, not a snapshot: it is ordered after
+            // every write already admitted and with the stop.
+            Some(authority) if owned => authority
+                .fenced_barrier(storage, caller, check)
+                .await
+                .map_err(RenewError::into_store),
+            _ => storage.transaction(caller, Lane::Entities, check).await,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let checked = storage.transaction(caller, Lane::Entities, check).await;
+        checked
     } else if owned && receipt.is_ok() {
         // For a lost receipt the reconciliation snapshot already checked the
         // live lease and exact Running row. A direct receipt needs that read
         // as well: a revocation can commit before the receipt reaches us.
         async {
+            #[cfg(target_os = "linux")]
+            let view = read_open::open(
+                storage,
+                &caller,
+                "unbound",
+                &mut read_open::Window::default(),
+                &cancellation,
+                None,
+            )
+            .await?
+            .view;
+            #[cfg(not(target_os = "linux"))]
             let view = storage.read(caller.clone()).await?;
             let lease = &prepared.lease;
             if view.caller() != &caller
@@ -820,6 +912,15 @@ async fn commit_held_start_mode(
     };
     if let Err(error) = checked {
         return Err(abort_held(child, &claim, StartPhase::RunningConfirmed, error.into()).await);
+    }
+    // The writes settled and stand; only the release is refused. Settlement is
+    // the failed start's, with the child still held here.
+    #[cfg(target_os = "linux")]
+    if accept_until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+        let late = StoreError::Backend(orch_core::Error::other(
+            "running publication settled after its window",
+        ));
+        return Err(abort_held(child, &claim, StartPhase::RunningConfirmed, late.into()).await);
     }
     #[cfg(target_os = "linux")]
     let (supervision_grace, lease) =
@@ -1204,6 +1305,74 @@ pub(super) fn dispatch_policy(
                 && other.status == TaskStatus::InProgress
                 && orch_domain::scopes_overlap(task.scope.as_deref(), other.scope.as_deref())
         }))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A shorter publication window, for a test that settles one late.
+    pub(super) static PUBLICATION_WINDOW: Duration;
+}
+#[cfg(target_os = "linux")]
+fn publication_window() -> Duration {
+    #[cfg(test)]
+    if let Ok(window) = PUBLICATION_WINDOW.try_with(|window| *window) {
+        return window;
+    }
+    read_open::WINDOW
+}
+
+/// The rows one Running publication leaves behind. Its commit evidence and its
+/// reconciliation both ask a fresh view for exactly these.
+struct Publication {
+    caller: Caller,
+    preparing: Record,
+    running: Record,
+    task: Record,
+    agent: Record,
+    lease: Lease,
+    /// As staged: not yet done.
+    intent: Intent,
+}
+impl Publication {
+    async fn stored(
+        &self,
+        view: &dyn orch_core::store::ReadSnapshot,
+    ) -> orch_core::store::Result<bool> {
+        let run = view.get(EntityKind::Run, &self.lease.run).await?;
+        let lease = view.read_lease(&self.lease.task).await?;
+        let done = view.read_intent(self.intent.id).await?;
+        let task = view.get(EntityKind::Task, &self.lease.task).await?;
+        let agent = view.get(EntityKind::Agent, &self.lease.agent).await?;
+        Ok(run.as_ref() == Some(&self.running)
+            && lease.is_some_and(|lease| same_lease(&lease, &self.lease))
+            && done.is_some_and(|done| {
+                done.id == self.intent.id
+                    && done.payload == self.intent.payload
+                    && done.created_at == self.intent.created_at
+                    && done.done_at == Some(done.created_at)
+            })
+            && task.as_ref() == Some(&self.task)
+            && agent.as_ref() == Some(&self.agent))
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::CommitEvidence for Publication {
+    async fn committed(
+        &self,
+        view: &dyn orch_core::store::ReadSnapshot,
+    ) -> orch_core::store::Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
+        if self.stored(view).await? {
+            return Ok(true);
+        }
+        // One unit: with its Run untouched, none of it was written.
+        match view.get(EntityKind::Run, &self.lease.run).await? {
+            Some(run) if run == self.preparing => Ok(false),
+            _ => Err(StoreError::StaleEpoch),
+        }
+    }
 }
 
 // A no-effect writer boundary orders a fresh read after a previously admitted
