@@ -2079,7 +2079,9 @@ async fn live_work_is_deducted_in_flight_and_leaves_no_debt(kind: &str) {
 
 /// Collects the fields of every warning as `name=value` text, with no formatter
 /// in between to hide what the log would actually contain.
-struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+pub(in crate::orchestrator::lifecycle_v2::coordinator) struct Warnings(
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) Arc<std::sync::Mutex<Vec<String>>>,
+);
 
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {

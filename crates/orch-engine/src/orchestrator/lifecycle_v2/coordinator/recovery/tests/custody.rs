@@ -1,4 +1,5 @@
 //! Startup judgment of runs that no pending start names (R41, E445).
+mod spent;
 mod spool;
 
 use super::*;
@@ -171,6 +172,8 @@ enum Script {
     LookupFails(&'static str),
     /// A traversal that never reaches its end.
     Endless,
+    /// The file goes as soon as replay has read it.
+    Vanishes(std::path::PathBuf),
 }
 
 struct Scripted {
@@ -187,9 +190,16 @@ impl FinishSpool for Scripted {
         self.inner.select().await
     }
     async fn traverse(&self, cursor: &FinishTraversal) -> SpoolResult<TraversalStep> {
-        let (entry, left) = match self.script {
+        let (entry, left) = match &self.script {
             Script::Unsurfaced => (None, 0),
             Script::Endless => (Some(Err(SpoolError::Invalid)), 1),
+            Script::Vanishes(path) => {
+                let step = self.inner.traverse(cursor).await?;
+                if step.entry.is_some() {
+                    std::fs::remove_file(path).unwrap();
+                }
+                return Ok(step);
+            }
             Script::Unlisted | Script::LookupFails(_) => return self.inner.traverse(cursor).await,
         };
         Ok(TraversalStep {
@@ -205,9 +215,9 @@ impl FinishSpool for Scripted {
         &self,
         finish: FinishRecord,
     ) -> SpoolResult<Option<Arc<dyn SelectedFinish>>> {
-        match self.script {
+        match &self.script {
             Script::Unlisted => Ok(None),
-            Script::LookupFails(run) if finish.run == run => Err(SpoolError::Unavailable),
+            Script::LookupFails(run) if finish.run == *run => Err(SpoolError::Unavailable),
             _ => self.inner.select_exact(finish).await,
         }
     }

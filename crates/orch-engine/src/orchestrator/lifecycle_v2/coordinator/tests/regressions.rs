@@ -7436,7 +7436,7 @@ mod rq13 {
 
     #[tokio::test]
     async fn rq13_logical_budget_exhaustion_refuses_retry_before_a_new_writer_attempt() {
-        let rig = Rig::new(None).await;
+        let rig = Arc::new(Rig::new(None).await);
         rig.runtime.finish.recover().await.unwrap();
         let mut acts = vec![Act::CommitThenLost];
         acts.extend((0..64).map(|_| Act::Refuse(backend)));
@@ -7446,7 +7446,7 @@ mod rq13 {
         // paused only around the writer episode and resumed before any read.
         tokio::time::pause();
         let out = rig.complete(record.clone()).await;
-        assert!(finish_error(&out, FinishFailure::Storage), "{out:?}");
+        assert!(finish_error(&out, FinishFailure::RetrySpent), "{out:?}");
         let submissions = rig.wire.submissions.load(Ordering::SeqCst);
         assert!(
             submissions >= 3,
@@ -7458,12 +7458,35 @@ mod rq13 {
                 && after.1.is_none(),
             "first pass is durable"
         );
-        let retry = rig.runtime.finish.recover().await;
         tokio::time::resume();
-        // The exhausted key refuses a retry from the same owner: no writer attempt.
-        assert!(retry.is_err(), "{retry:?}");
+        // Read on a fresh real clock, without the SQLite read pool translating
+        // an advanced test clock into an already-expired deadline.
+        let report = tokio::task::spawn_blocking({
+            let rig = rig.clone();
+            move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(rig.runtime.finish.recover())
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(report.recovered);
+        assert_eq!(
+            (report.retry_spent, report.pending, report.unspooled),
+            (1, 1, 0)
+        );
+        assert!(
+            report.recovery_required && !report.claims_allowed(),
+            "no matching lease survived the lost answer"
+        );
         assert_eq!(rig.wire.submissions.load(Ordering::SeqCst), submissions);
         assert_eq!(rig.rows_via_writer().await, after);
+        assert!(rig.spool.select_exact(record).await.unwrap().is_some());
+        Arc::into_inner(rig).unwrap().close().await;
     }
 
     /// The committed arm re-evaluates to RunOnly Nothing: the caller sees

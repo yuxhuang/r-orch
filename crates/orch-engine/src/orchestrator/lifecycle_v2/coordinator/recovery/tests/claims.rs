@@ -1,8 +1,16 @@
 //! Claim admission beside leases that startup left in place (R41, R35).
 mod joined;
 use super::*;
+use crate::container::finish_spool::port::{
+    FinishRecord, FinishSpool, FinishTraversal, Result as SpoolResult, SelectedFinish, Selection,
+    SpoolError, TraversalStep,
+};
 use crate::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult, Refusal};
-use crate::orchestrator::lifecycle_v2::coordinator::{Blocked, Dispatch, Error, Outcome, rows};
+use crate::orchestrator::lifecycle_v2::coordinator::tests::BoundProbe;
+use crate::orchestrator::lifecycle_v2::coordinator::{
+    BOUND_TEST, Blocked, Dispatch, Error, Outcome, rows,
+};
+use crate::orchestrator::lifecycle_v2::finish::owner::Failure as FinishFailure;
 use crate::orchestrator::lifecycle_v2::outbound::tests as outbound;
 use crate::peer_facade::runtime::Claimed;
 use orch_core::store::retries::Retry;
@@ -538,11 +546,18 @@ async fn sqlite_unrelated_work_is_claimed_beside_a_live_survivor() {
 }
 
 /// Edit task `t1` and agent `a1` so that only the lease still protects them.
-async fn loosen_survivor_rows(started: &Started, status: TaskStatus, attempts: u32) {
+async fn loosen_rows(
+    started: &Started,
+    task: &str,
+    agent: &str,
+    status: TaskStatus,
+    attempts: u32,
+) {
+    let (task, agent) = (task.to_owned(), agent.to_owned());
     started
         .storage
         .transaction(caller(), Lane::Entities, move |unit| {
-            let row = unit.get(EntityKind::Task, "t1")?.unwrap();
+            let row = unit.get(EntityKind::Task, &task)?.unwrap();
             let Entity::Task(mut task) = row.entity else {
                 unreachable!()
             };
@@ -551,7 +566,7 @@ async fn loosen_survivor_rows(started: &Started, status: TaskStatus, attempts: u
             task.assignee = None;
             task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
             unit.update(Entity::Task(task), row.revision)?;
-            let row = unit.get(EntityKind::Agent, "a1")?.unwrap();
+            let row = unit.get(EntityKind::Agent, &agent)?.unwrap();
             let Entity::Agent(mut agent) = row.entity else {
                 unreachable!()
             };
@@ -570,7 +585,7 @@ async fn survivor_keeps_its_task_and_agent(sqlite: bool) {
     started.assert_blocked("t1", "b1").await;
     started.assert_blocked("u1", "a1").await;
 
-    loosen_survivor_rows(&started, TaskStatus::Todo, 1).await;
+    loosen_rows(&started, "t1", "a1", TaskStatus::Todo, 1).await;
     let survivor = started.survivor().await;
     let lease = survivor.1.clone().expect("survivor lease");
     started.assert_blocked("t1", "b1").await;
@@ -586,7 +601,7 @@ async fn survivor_keeps_its_task_and_agent(sqlite: bool) {
 
     // A spent retry budget must not reach the exhaustion writer, whose refusal
     // of a leased task would stop all admission.
-    loosen_survivor_rows(&started, TaskStatus::Retrying, 3).await;
+    loosen_rows(&started, "t1", "a1", TaskStatus::Retrying, 3).await;
     let survivor = started.survivor().await;
     started.assert_blocked("t1", "b1").await;
     assert_eq!(started.survivor().await, survivor);
@@ -674,7 +689,7 @@ async fn count_follows_lease_removal(sqlite: bool) {
 
     let started = Earlier::new(sqlite).await.restart(true, 6).await;
     assert_eq!(started.remaining().await, 1);
-    loosen_survivor_rows(&started, TaskStatus::Todo, 1).await;
+    loosen_rows(&started, "t1", "a1", TaskStatus::Todo, 1).await;
     started.assert_blocked("u1", "a1").await;
     started.release("t1").await;
     assert_eq!(started.remaining().await, 0);
@@ -843,7 +858,7 @@ async fn sqlite_repeated_pending_judgment_discards_an_obsolete_match() {
 
 async fn outbound_refuses_held_exhaustion(sqlite: bool) {
     let started = Earlier::new(sqlite).await.restart(true, 6).await;
-    loosen_survivor_rows(&started, TaskStatus::Retrying, 3).await;
+    loosen_rows(&started, "t1", "a1", TaskStatus::Retrying, 3).await;
     started
         .storage
         .transaction(caller(), Lane::Entities, |unit| {
@@ -1068,4 +1083,408 @@ async fn file_an_exhaustion_leaves_no_removal_to_hold_its_task() {
 #[tokio::test]
 async fn sqlite_an_exhaustion_leaves_no_removal_to_hold_its_task() {
     exhaustion_leaves_no_removal_to_hold_its_task(true).await;
+}
+
+/// Arms the store when the first finish is published, so that the refusal
+/// meets that finish's own submission. `unwritable` also fails every
+/// publication.
+struct ArmOnPersist {
+    inner: Arc<dyn FinishSpool>,
+    gate: Arc<Gate>,
+    armed: AtomicBool,
+    unwritable: bool,
+}
+
+#[async_trait::async_trait]
+impl FinishSpool for ArmOnPersist {
+    async fn persist(&self, finish: FinishRecord) -> SpoolResult<()> {
+        self.gate.published.lock().unwrap().push(finish.run.clone());
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            self.gate.arm();
+        }
+        if self.unwritable {
+            return Err(SpoolError::Unavailable);
+        }
+        self.inner.persist(finish).await
+    }
+    async fn select(&self) -> SpoolResult<Selection> {
+        self.inner.select().await
+    }
+    async fn traverse(&self, cursor: &FinishTraversal) -> SpoolResult<TraversalStep> {
+        self.inner.traverse(cursor).await
+    }
+    async fn select_exact(
+        &self,
+        finish: FinishRecord,
+    ) -> SpoolResult<Option<Arc<dyn SelectedFinish>>> {
+        self.inner.select_exact(finish).await
+    }
+}
+
+/// A probe that puts the gated store and the short budget under the next bound
+/// runtime, and arms the store at the first publication when `arm` says how
+/// publications behave.
+fn gated(gate: &Arc<Gate>, arm: Option<bool>) -> Arc<BoundProbe> {
+    let gate = gate.clone();
+    BoundProbe::installing(
+        move |deps, spool| {
+            deps.storage = Arc::new(Refusing {
+                inner: deps.storage.clone(),
+                gate: gate.clone(),
+            });
+            match arm {
+                Some(unwritable) => Arc::new(ArmOnPersist {
+                    inner: spool,
+                    gate,
+                    armed: AtomicBool::new(false),
+                    unwritable,
+                }),
+                None => spool,
+            }
+        },
+        |runtime| shorten(&runtime.finish),
+    )
+}
+
+fn spool_file(started: &Started, run: &str) -> std::path::PathBuf {
+    let dir = started.fixture.root.path().join("finish-data/spool/finish");
+    dir.join(finish_file_name("proj", run))
+}
+
+async fn lease(started: &Started, task: &str) -> Option<Lease> {
+    let view = started.storage.read(caller()).await.unwrap();
+    view.read_lease(task).await.unwrap()
+}
+
+async fn parked_rows(started: &Started, lease: &Lease) -> [Record; 3] {
+    [
+        started.row(EntityKind::Run, &lease.run).await,
+        started.row(EntityKind::Task, &lease.task).await,
+        started.row(EntityKind::Agent, &lease.agent).await,
+    ]
+}
+
+async fn a_start_holds_only_the_parked_task(sqlite: bool) {
+    let earlier = Earlier::new(sqlite).await;
+    let (spent, other) = traversal_order(5, 6);
+    let held = earlier.leased(spent, GONE).await;
+    let applied = earlier.leased(other, GONE).await;
+    earlier.ports.spool.persist(held.clone()).await.unwrap();
+    earlier.ports.spool.persist(applied.clone()).await.unwrap();
+    let gate = Arc::new(Gate::default());
+    gate.arm();
+    let started = BOUND_TEST
+        .scope(gated(&gate, None), earlier.restart(true, 6))
+        .await;
+
+    let kept = lease(&started, &held.task).await.expect("parked lease");
+    assert_eq!(lease(&started, &applied.task).await, None);
+    assert!(!spool_file(&started, &applied.run).exists());
+    let bytes = std::fs::read(spool_file(&started, &held.run)).unwrap();
+    let drained = started.runtime.drain().await;
+    assert_eq!(drained.restart_remaining, 2);
+    let report = drained.finish;
+    assert_eq!(
+        (report.retry_spent, report.pending, report.kept_runs),
+        (1, 1, 1)
+    );
+    assert!(report.claims_allowed());
+
+    loosen_rows(&started, &held.task, &held.agent, TaskStatus::Retrying, 3).await;
+    let before = parked_rows(&started, &kept).await;
+    started.assert_blocked(&held.task, "b1").await;
+    assert_eq!(parked_rows(&started, &kept).await, before);
+
+    // Unrelated work is claimed on both admission paths, more than once.
+    started.assert_runs("u1", "b1", 1).await;
+    started.assert_runs("u2", "b2", 2).await;
+    assert!(matches!(
+        started.claim("u3", "b3", false).await,
+        ClaimResult::Reserved { .. }
+    ));
+    // The parked run keeps its own agent and task through its lease.
+    assert_eq!(
+        started.claim("u4", &format!("a{spent}"), true).await,
+        ClaimResult::Refused(Refusal::Held(kept.clone()))
+    );
+    assert!(!matches!(
+        started.claim(&held.task, "b4", false).await,
+        ClaimResult::Reserved { .. }
+    ));
+    assert_eq!(lease(&started, &held.task).await, Some(kept.clone()));
+    assert_eq!(
+        std::fs::read(spool_file(&started, &held.run)).unwrap(),
+        bytes
+    );
+    assert_eq!(started.remaining().await, 2);
+    started.release(&held.task).await;
+    assert_eq!(started.remaining().await, 1);
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_a_start_holds_only_the_parked_task() {
+    a_start_holds_only_the_parked_task(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_start_holds_only_the_parked_task() {
+    a_start_holds_only_the_parked_task(true).await;
+}
+
+#[tokio::test]
+async fn a_spent_file_with_a_different_fence_keeps_both_admissions_closed() {
+    for sqlite in [false, true] {
+        for wrong_lineage in [false, true] {
+            let earlier = Earlier::new(sqlite).await;
+            let mut record = earlier.leased(5, GONE).await;
+            if wrong_lineage {
+                record.lineage = "earlier-synthetic-lineage".into();
+            } else {
+                record.epoch += 1;
+            }
+            earlier.ports.spool.persist(record.clone()).await.unwrap();
+            let gate = Arc::new(Gate::default());
+            gate.arm();
+            let started = BOUND_TEST
+                .scope(gated(&gate, None), earlier.restart(true, 6))
+                .await;
+            let durable = lease(&started, &record.task).await.unwrap();
+            assert_eq!(started.remaining().await, 2);
+            started.assert_stopped().await;
+            assert_eq!(lease(&started, &record.task).await, Some(durable));
+            assert!(spool_file(&started, &record.run).exists());
+            assert_eq!(gate.submissions.load(Ordering::SeqCst), 1);
+            started.close().await;
+        }
+    }
+}
+
+async fn a_live_spent_finish_stops_no_other_claim(sqlite: bool) {
+    let gate = Arc::new(Gate::default());
+    let earlier = Earlier::new(sqlite).await;
+    let spool = earlier.ports.spool.clone();
+    let started = BOUND_TEST
+        .scope(gated(&gate, Some(false)), earlier.restart(true, 6))
+        .await;
+
+    let job = started.offer("u1", "b1").await.unwrap();
+    let outcome = job.wait().await.unwrap();
+    assert!(
+        matches!(
+            outcome.as_ref(),
+            Err(Error::Finish {
+                failure: FinishFailure::RetrySpent,
+                primary: None,
+            })
+        ),
+        "{outcome:?}"
+    );
+    // Before any pass recounts it: the failed job itself raised no global hold.
+    assert!(!started.runtime.finish.report().await.recovery_required);
+    assert_eq!(started.runtime.drain().await.failed, 0);
+    let kept = lease(&started, "u1").await.expect("parked lease");
+    loosen_rows(&started, "u1", "b1", TaskStatus::Retrying, 3).await;
+    let before = parked_rows(&started, &kept).await;
+    started.assert_blocked("u1", "b2").await;
+    assert_eq!(parked_rows(&started, &kept).await, before);
+    let parked = spool_file(&started, &kept.run);
+    let bytes = std::fs::read(&parked).unwrap();
+
+    // A second finish waits behind the parked one in the traversal.
+    let n = (5..)
+        .find(|n| finish_file_name("proj", &format!("r{n}")) > finish_file_name("proj", &kept.run))
+        .unwrap();
+    let waiting = disposal_record_for(
+        started.storage.as_ref(),
+        "proj",
+        &format!("r{n}"),
+        &format!("t{n}"),
+        &format!("a{n}"),
+    )
+    .await;
+    spool.persist(waiting.clone()).await.unwrap();
+
+    started.assert_runs("u2", "b2", 2).await;
+    assert_eq!(lease(&started, &waiting.task).await, None);
+    assert!(!spool_file(&started, &waiting.run).exists());
+
+    // Further admissions submit nothing and leave the parked finish as it is.
+    let submissions = gate.submissions.load(Ordering::SeqCst);
+    for _ in 0..2 {
+        drop(
+            started
+                .runtime
+                .admit_claim()
+                .await
+                .unwrap()
+                .expect("admitted"),
+        );
+    }
+    assert_eq!(gate.submissions.load(Ordering::SeqCst), submissions);
+    // Publishing it again would mark a pass in progress as changed, and a
+    // backlog longer than one call would then never finish.
+    let published = gate.published.lock().unwrap().clone();
+    assert_eq!(
+        published.iter().filter(|run| **run == kept.run).count(),
+        1,
+        "{published:?}"
+    );
+    assert_eq!(std::fs::read(&parked).unwrap(), bytes);
+    assert_eq!(lease(&started, "u1").await, Some(kept.clone()));
+    assert_eq!(
+        started.claim("u3", "b1", false).await,
+        ClaimResult::Refused(Refusal::Held(kept.clone()))
+    );
+    let report = started.runtime.drain().await.finish;
+    assert_eq!((report.retry_spent, report.pending), (1, 1));
+    assert!(report.claims_allowed());
+    // A stable inventory without the file must hold both admission paths and
+    // report the memory-only finish without another writer or publication.
+    std::fs::remove_file(&parked).unwrap();
+    let submissions = gate.submissions.load(Ordering::SeqCst);
+    let outcome = started.run("u3", "b3").await;
+    assert!(matches!(
+        outcome.as_ref(),
+        Ok(Outcome::Blocked(Blocked::Recovery))
+    ));
+    assert!(matches!(
+        started.runtime.admit_claim().await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    let report = started.runtime.drain().await.finish;
+    assert_eq!((report.pending, report.unspooled), (0, 1));
+    assert_eq!(
+        started.runtime.finish.unsafe_finishes().await.as_slice(),
+        std::slice::from_ref(&kept.run)
+    );
+    assert_eq!(lease(&started, "u1").await, Some(kept));
+    assert_eq!(gate.submissions.load(Ordering::SeqCst), submissions);
+    assert!(!parked.exists());
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_a_live_spent_finish_stops_no_other_claim() {
+    a_live_spent_finish_stops_no_other_claim(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_live_spent_finish_stops_no_other_claim() {
+    a_live_spent_finish_stops_no_other_claim(true).await;
+}
+
+async fn an_unpublished_spent_finish_still_holds_claims(sqlite: bool) {
+    let gate = Arc::new(Gate::default());
+    let earlier = Earlier::new(sqlite).await;
+    let started = BOUND_TEST
+        .scope(gated(&gate, Some(true)), earlier.restart(true, 6))
+        .await;
+
+    let job = started.offer("u1", "b1").await.unwrap();
+    let outcome = job.wait().await.unwrap();
+    assert!(matches!(outcome.as_ref(), Err(Error::Finish { .. })));
+    // The only copy is in memory, so R129 holds every claim. The admission
+    // still answers instead of repeating its pass.
+    for _ in 0..2 {
+        let admitted = tokio::time::timeout(Duration::from_secs(10), started.runtime.admit_claim())
+            .await
+            .expect("admission answered")
+            .unwrap();
+        assert!(matches!(admitted, Err(Blocked::Recovery)));
+    }
+    let report = started.runtime.drain().await.finish;
+    assert_eq!((report.retry_spent, report.unspooled), (1, 1));
+    assert_eq!(started.runtime.finish.unsafe_finishes().await.len(), 1);
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_an_unpublished_spent_finish_still_holds_claims() {
+    an_unpublished_spent_finish_still_holds_claims(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_an_unpublished_spent_finish_still_holds_claims() {
+    an_unpublished_spent_finish_still_holds_claims(true).await;
+}
+
+/// E461 measures the inactive bound R41 startup over a reopened SQLite store.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "E461 timing proof; run explicitly in the Linux release profile"]
+async fn e461_startup_recovers_one_hundred_finishes_within_fifteen_seconds() {
+    const RECORDS: usize = 100;
+    for (shape, error_bytes) in [
+        ("no-error", 0),
+        ("200-byte-error", 200),
+        ("140-kB-error", 140_000),
+    ] {
+        let earlier = Earlier::new(true).await;
+        earlier
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let lease = unit.get_lease("t1")?.unwrap();
+                unit.release_lease("t1", &lease.lineage, lease.epoch)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let seeded = std::time::Instant::now();
+        for n in 2..=RECORDS + 1 {
+            let mut record = earlier.leased(n, GONE).await;
+            record.outcome.error = (error_bytes != 0).then(|| {
+                // Different real error objects per finish, with the same byte length.
+                format!("{n:03}{}", "e".repeat(error_bytes - 3))
+            });
+            earlier.ports.spool.persist(record).await.unwrap();
+        }
+        let seed_elapsed = seeded.elapsed();
+        let dir = earlier.fixture.root.path().join("finish-data/spool/finish");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), RECORDS);
+
+        let before = std::time::Instant::now();
+        let started = earlier.restart(true, 6).await;
+        let elapsed = before.elapsed();
+
+        let report = started.runtime.drain().await;
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        let view = started.storage.read(caller()).await.unwrap();
+        let leases = view.read_leases().await.unwrap().len();
+        let mut finished = 0;
+        for n in 2..=RECORDS + 1 {
+            let row = view
+                .get(EntityKind::Run, &format!("r{n}"))
+                .await
+                .unwrap()
+                .unwrap();
+            let Entity::Run(run) = row.entity else {
+                panic!("expected run");
+            };
+            assert_eq!(run.status, RunStatus::Failed);
+            assert_eq!(run.error.as_ref().map_or(0, String::len), error_bytes);
+            finished += 1;
+        }
+        drop(view);
+        let admitted = started.runtime.admit_claim().await.unwrap().is_ok();
+        eprintln!(
+            "E461 shape={shape} records={RECORDS} elapsed_ms={} seed_ms={}              finished={finished} leases={leases} files={files} removed={} admitted={admitted}",
+            elapsed.as_millis(),
+            seed_elapsed.as_millis(),
+            report.finish.removed,
+        );
+        assert!(elapsed < Duration::from_secs(15), "{shape}: {elapsed:?}");
+        assert_eq!((report.finish.removed, files, leases), (RECORDS, 0, 0));
+        assert_eq!(
+            (
+                report.restart_remaining,
+                report.finish.pending,
+                report.finish.unexamined,
+                report.finish.retry_spent
+            ),
+            (0, 0, 0, 0)
+        );
+        assert!(report.finish.claims_allowed() && admitted);
+        started.close().await;
+    }
 }
