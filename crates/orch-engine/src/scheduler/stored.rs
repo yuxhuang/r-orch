@@ -40,7 +40,7 @@
 //! controller and the local run cap are not stored with these; the caller
 //! supplies them in [`TickSettings`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use orch_core::scheduler::{
@@ -49,10 +49,13 @@ use orch_core::scheduler::{
 use orch_core::store::leases::Lease;
 use orch_core::store::retries::{MAX_DUE_RETRIES, RetryCursor, RetryPage};
 use orch_core::store::{
-    Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Sort, StoreError,
+    Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Revision, Sort, StoreError,
 };
 
 use super::metrics::{MonotonicClock, TickRecorder, TickSample};
+
+mod claim;
+pub use claim::{ClaimAttempt, Selection, select};
 
 /// What a page walk needs of a snapshot: one filtered, sorted page of records.
 /// Every [`ReadSnapshot`] is one; a double that wraps a snapshot can fail or
@@ -262,12 +265,25 @@ impl TickSettings {
     }
 }
 
+/// The revision of each task and agent a walk read, by id, for a claim to
+/// recheck the pair it was given.
+struct Revisions {
+    tasks: BTreeMap<String, Revision>,
+    agents: BTreeMap<String, Revision>,
+}
+
+fn revisions_of(rows: &[Record]) -> BTreeMap<String, Revision> {
+    rows.iter()
+        .map(|row| (row.entity.id().to_owned(), row.revision))
+        .collect()
+}
+
 /// All the tasks by stored position and all the agents by the agent default
 /// order, read through pages of `page_limit` rows.
 async fn walk_rows<P: PageSource + ?Sized>(
     source: &P,
     page_limit: usize,
-) -> Result<(Vec<SchedTask>, Vec<SchedAgent>), StoredInputError> {
+) -> Result<(Vec<SchedTask>, Vec<SchedAgent>, Revisions), StoredInputError> {
     let task_filter = Filter::Tasks {
         status: None,
         goal: None,
@@ -278,6 +294,10 @@ async fn walk_rows<P: PageSource + ?Sized>(
     let wrong_kind = |list, id: &str| StoredInputError::Incomplete {
         list,
         defect: Defect::WrongKind(id.to_owned()),
+    };
+    let revisions = Revisions {
+        tasks: revisions_of(&tasks),
+        agents: revisions_of(&agents),
     };
     let tasks = tasks
         .into_iter()
@@ -293,7 +313,7 @@ async fn walk_rows<P: PageSource + ?Sized>(
             SchedAgent::from_record(row).ok_or_else(|| wrong_kind("agents", &id))
         })
         .collect::<Result<_, _>>()?;
-    Ok((tasks, agents))
+    Ok((tasks, agents, revisions))
 }
 
 fn view_of(tasks: Vec<SchedTask>, agents: Vec<SchedAgent>, context: TickContext) -> SchedulerView {
@@ -317,7 +337,7 @@ pub async fn assemble_tick_view<P: PageSource + ?Sized>(
     page_limit: usize,
     context: TickContext,
 ) -> Result<SchedulerView, StoredInputError> {
-    let (tasks, agents) = walk_rows(source, page_limit).await?;
+    let (tasks, agents, _) = walk_rows(source, page_limit).await?;
     Ok(view_of(tasks, agents, context))
 }
 
@@ -454,7 +474,18 @@ pub async fn assemble_snapshot_view<P: TickSource + ?Sized>(
     now_ms: i64,
     settings: TickSettings,
 ) -> Result<SchedulerView, StoredInputError> {
-    let (tasks, agents) = walk_rows(snapshot, page_limit).await?;
+    let (view, _) = snapshot_view(snapshot, page_limit, now_ms, settings).await?;
+    Ok(view)
+}
+
+/// [`assemble_snapshot_view`], with the revisions of the rows it read.
+async fn snapshot_view<P: TickSource + ?Sized>(
+    snapshot: &P,
+    page_limit: usize,
+    now_ms: i64,
+    settings: TickSettings,
+) -> Result<(SchedulerView, Revisions), StoredInputError> {
+    let (tasks, agents, revisions) = walk_rows(snapshot, page_limit).await?;
     let leases = lease_views(snapshot, &agents).await?;
     let retries = retry_waits(snapshot, page_limit).await?;
     let context = TickContext {
@@ -465,7 +496,7 @@ pub async fn assemble_snapshot_view<P: TickSource + ?Sized>(
         controller: settings.controller,
         max_local_runs: settings.max_local_runs,
     };
-    Ok(view_of(tasks, agents, context))
+    Ok((view_of(tasks, agents, context), revisions))
 }
 
 /// A scheduler that decides over the complete stored inputs and records what the
@@ -533,7 +564,7 @@ mod tests {
     use std::time::Duration;
 
     use orch_core::store::retries::Retry;
-    use orch_core::store::{Cursor, Entity, Revision};
+    use orch_core::store::{Cursor, Entity};
     use orch_core::test_support::{make_agent, make_task};
     use orch_domain::{Task, TaskStatus};
 
