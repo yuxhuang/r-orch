@@ -1304,6 +1304,15 @@ three adapters refuse the same Task keys, Task times and Context provenance with
 SQLite maps the native refusal after observing it in its failure state. T12's first Task write and retry
 classification need this distinction from backend faults.
 
+**AP5 diagnostic amendment (E454, approved design).** Freeze the scoped wording in
+[TRAITS-FROZEN](../TRAITS-FROZEN.md#added-for-issue-441-adr-0020-decision-8), the spec's protocol 3
+diagnostic sentence, [ADR 0036](../decisions/0036-retained-storage-diagnostics.md) and the
+[protocol reference](../internal/retained-storage-diagnostics.md). The implementation and
+[runtime acceptance matrix](../internal/retained-storage-diagnostics.md#runtime-acceptance) are pending.
+Return for a decision if the retained path cannot preserve actual response provenance within scope or
+if a genuine structured writer reply cannot supply detail. AP4 stays reserved to the owner. The existing
+#441 first-use and release conditions below continue to govern T12.
+
 **Landed pieces.** The original code candidate was `deb18c4cb` (tree `361ed8e8b`).
 
 | Piece | Where | State |
