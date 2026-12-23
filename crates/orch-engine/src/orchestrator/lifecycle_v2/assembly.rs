@@ -1022,7 +1022,24 @@ pub(super) mod recovery_fixture {
     pub(in crate::orchestrator::lifecycle_v2) fn sqlite(
         data: &Arc<DataDir>,
     ) -> (Arc<SqliteStorage>, CommitControl) {
-        let (store, controls) = open(data.clone(), StorageOptions::default()).unwrap();
+        sqlite_with(data, StorageOptions::default())
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) type OpenSqlite =
+        fn(&Arc<DataDir>) -> (Arc<SqliteStorage>, CommitControl);
+
+    /// For a proof of what a busy SQLite writer refuses.
+    pub(in crate::orchestrator::lifecycle_v2) fn sqlite_with_production_admission(
+        data: &Arc<DataDir>,
+    ) -> (Arc<SqliteStorage>, CommitControl) {
+        sqlite_with(data, StorageOptions::default().with_production_admission())
+    }
+
+    fn sqlite_with(
+        data: &Arc<DataDir>,
+        options: StorageOptions,
+    ) -> (Arc<SqliteStorage>, CommitControl) {
+        let (store, controls) = open(data.clone(), options).unwrap();
         (Arc::new(store), controls)
     }
 

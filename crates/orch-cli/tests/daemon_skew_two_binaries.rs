@@ -28,9 +28,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 const NORMAL_PROTOCOL: u32 = orch_proto::LOCAL_PROTOCOL;
 const SEAM_PROTOCOL: u32 = NORMAL_PROTOCOL.wrapping_add(1);
 
-/// The process-table watch in `assert_clients_refuse` sees every `orch` process
-/// of the binary under test, including another test's daemon, so the vectors
-/// run one at a time (a poisoned lock is still a lock).
+/// Under `cargo test` the vectors run one at a time (a poisoned lock is still a
+/// lock). The watch in `assert_clients_refuse` does not depend on it: each pair
+/// runs both binaries from names of its own.
 fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -79,24 +79,33 @@ fn skewed_binary() -> &'static Path {
     })
 }
 
-fn normal() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_orch"))
+/// Which of the two executables of a [`Pair`].
+#[derive(Clone, Copy)]
+enum Build {
+    Normal,
+    Skewed,
 }
 
 /// A sandbox project with a daemon started by `owner` (explicitly).
 struct Pair {
     sandbox: Sandbox,
     daemon: DaemonChild,
-    owner: &'static Path,
+    skewed: PathBuf,
+    owner: Build,
     owner_protocol: u32,
 }
 
 impl Pair {
-    fn start(owner: &'static Path, owner_protocol: u32) -> Pair {
-        let sandbox = Sandbox::new();
+    fn start(owner: Build, owner_protocol: u32) -> Pair {
+        let built = skewed_binary();
+        let mut sandbox = Sandbox::new().with_own_binary();
+        let skewed = sandbox.own_mut().link(built, "orch-skew");
         sandbox.init_project();
         let mut cmd = orch_command_with(
-            owner,
+            match owner {
+                Build::Normal => sandbox.own().exe(),
+                Build::Skewed => &skewed,
+            },
             &sandbox.root(),
             &sandbox.socket(),
             sandbox.short_dir(),
@@ -107,18 +116,27 @@ impl Pair {
         Pair {
             sandbox,
             daemon,
+            skewed,
             owner,
             owner_protocol,
         }
     }
 
-    fn client(&self, exe: &Path, args: &[&str]) -> std::process::Output {
-        let mut cmd = orch_command_with(
+    fn command(&self, build: Build) -> Command {
+        let exe = match build {
+            Build::Normal => self.sandbox.own().exe(),
+            Build::Skewed => &self.skewed,
+        };
+        orch_command_with(
             exe,
             &self.sandbox.root(),
             &self.sandbox.socket(),
             self.sandbox.short_dir(),
-        );
+        )
+    }
+
+    fn client(&self, build: Build, args: &[&str]) -> std::process::Output {
+        let mut cmd = self.command(build);
         cmd.args(args);
         output_with_deadline(cmd, CALL)
     }
@@ -144,7 +162,7 @@ impl Pair {
 }
 
 /// Every non-stop client of `client` against `pair`'s daemon.
-fn assert_clients_refuse(pair: &mut Pair, client: &Path, client_protocol: u32) {
+fn assert_clients_refuse(pair: &mut Pair, client: Build, client_protocol: u32) {
     let watch = Watch::begin();
     let before = tree(&pair.sandbox.root());
     for args in [
@@ -169,12 +187,7 @@ fn assert_clients_refuse(pair: &mut Pair, client: &Path, client_protocol: u32) {
         pair.assert_skew_text(&format!("{args:?}"), &text(&out.stderr), client_protocol);
     }
     // MCP: the bridge surfaces the same text and stays up.
-    let mut cmd = orch_command_with(
-        client,
-        &pair.sandbox.root(),
-        &pair.sandbox.socket(),
-        pair.sandbox.short_dir(),
-    );
+    let mut cmd = pair.command(client);
     cmd.env("ORCH_PROJECT_ROOT", pair.sandbox.root());
     let mut mcp = Mcp::spawn(cmd, &[]);
     let response = mcp.initialize();
@@ -184,7 +197,8 @@ fn assert_clients_refuse(pair: &mut Pair, client: &Path, client_protocol: u32) {
 
     // Nothing was started, repaired or written; the daemon is still the
     // original and still serves its own binary.
-    assert!(watch.new_orch().is_empty(), "{:?}", watch.new_orch());
+    let started = watch.new_own_orch(pair.sandbox.own());
+    assert!(started.is_empty(), "{started:?}");
     assert_eq!(tree(&pair.sandbox.root()), before, "a skewed client wrote");
     let status = pair.client(pair.owner, &["--json", "daemon", "status"]);
     assert!(status.status.success(), "{}", text(&status.stderr));
@@ -196,42 +210,34 @@ fn assert_clients_refuse(pair: &mut Pair, client: &Path, client_protocol: u32) {
 #[test]
 fn seam_clients_against_a_normal_daemon_print_the_skew_message_and_change_nothing() {
     let _serial = serial();
-    let skewed = skewed_binary();
-    let mut pair = Pair::start(normal(), NORMAL_PROTOCOL);
-    assert_clients_refuse(&mut pair, skewed, SEAM_PROTOCOL);
+    let mut pair = Pair::start(Build::Normal, NORMAL_PROTOCOL);
+    assert_clients_refuse(&mut pair, Build::Skewed, SEAM_PROTOCOL);
 }
 
 #[test]
 fn normal_clients_against_a_seam_daemon_print_the_skew_message_and_change_nothing() {
     let _serial = serial();
-    let skewed = skewed_binary();
-    let mut pair = Pair::start(skewed, SEAM_PROTOCOL);
-    assert_clients_refuse(&mut pair, normal(), NORMAL_PROTOCOL);
+    let mut pair = Pair::start(Build::Skewed, SEAM_PROTOCOL);
+    assert_clients_refuse(&mut pair, Build::Normal, NORMAL_PROTOCOL);
 }
 
 #[test]
 fn the_other_binarys_daemon_stop_crosses_the_skew_so_the_printed_restart_advice_works() {
     let _serial = serial();
-    let skewed = skewed_binary();
-    let mut pair = Pair::start(normal(), NORMAL_PROTOCOL);
+    let mut pair = Pair::start(Build::Normal, NORMAL_PROTOCOL);
     // `orch daemon stop` of the seam binary stops the normal daemon...
-    let out = pair.client(skewed, &["daemon", "stop"]);
+    let out = pair.client(Build::Skewed, &["daemon", "stop"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(pair.daemon.wait_exit(READY).code(), Some(0));
     assert!(!pair.sandbox.socket().exists(), "stop left the socket");
     // ...and the explicit start of the seam binary then serves it.
-    let mut cmd = orch_command_with(
-        skewed,
-        &pair.sandbox.root(),
-        &pair.sandbox.socket(),
-        pair.sandbox.short_dir(),
-    );
+    let mut cmd = pair.command(Build::Skewed);
     cmd.args(["daemon", "start"]);
     let mut second = DaemonChild::spawn(cmd, pair.sandbox.short_dir().join("second.err"));
     second.expect_ready(&pair.sandbox.socket());
-    let status = pair.client(skewed, &["--json", "daemon", "status"]);
+    let status = pair.client(Build::Skewed, &["--json", "daemon", "status"]);
     assert!(status.status.success(), "{}", text(&status.stderr));
     // Reverse: the normal client now refuses the seam daemon, exit 7.
-    let refused = pair.client(normal(), &["daemon", "status"]);
+    let refused = pair.client(Build::Normal, &["daemon", "status"]);
     assert_eq!(refused.status.code(), Some(7));
 }
