@@ -1219,6 +1219,14 @@ async fn one_watched(
             );
             return;
         }
+        let mut renewal_events = if matches!(case, "restart_replaced" | "restart_lost") {
+            let control = runtime.cancels.lock().unwrap()[&request.task].clone();
+            let (notify, events) = tokio::sync::mpsc::unbounded_channel();
+            *control.seams.supervision_events.lock().unwrap() = Some(notify);
+            Some(events)
+        } else {
+            None
+        };
         let replacement = if matches!(
             case,
             "restart_replaced" | "restart_lost" | "restart_replaced_exit"
@@ -1253,9 +1261,29 @@ async fn one_watched(
                 std::fs::write(root.path().join("gate"), b"continue\n").unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
-            if case == "restart_lost" {
+            let job = if case == "restart_lost" {
                 drop(job);
+                None
             } else {
+                Some(job)
+            };
+            if let Some(events) = renewal_events.as_mut() {
+                criterion_within("replaced lease renewal refusal", async {
+                    loop {
+                        if matches!(
+                            events.recv().await.expect("supervision event"),
+                            SupervisionEvent::AwaitingOriginalExit(_)
+                        ) {
+                            break;
+                        }
+                    }
+                })
+                .await;
+                // Keep this aggregate's clock aligned with the SQLite read
+                // deadlines used by its remaining cases.
+                std::fs::write(root.path().join("gate"), b"continue\n").unwrap();
+            }
+            if let Some(job) = job {
                 let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), job.wait())
                     .await
                     .unwrap()
@@ -11312,6 +11340,204 @@ pub(super) use orch_infra::{
     data_dir::spool::finish_file_name,
     process::held::{Completion as Proof, SettleStage},
 };
+
+#[tokio::test]
+async fn original_exit_during_admitted_live_renewal_finishes_once() {
+    exit_during_admitted_live_renewal(false).await;
+}
+
+#[tokio::test]
+async fn original_exit_during_live_renewal_cannot_finish_a_replaced_lease() {
+    exit_during_admitted_live_renewal(true).await;
+}
+
+async fn exit_during_admitted_live_renewal(replace: bool) {
+    use crate::container::held_launch::HoldGate;
+    use crate::orchestrator::lifecycle_v2::assembly::typed::{Failure, Finish, Settled, Store};
+    use futures::FutureExt;
+    use std::panic::AssertUnwindSafe;
+
+    let fixture = BoundFixture::new();
+    let root = fixture.root.path();
+    let (gate, mut held) = HoldGate::new();
+    let clock = Arc::new(FixedClock::new());
+    let engine_clock = clock.clone();
+    *fixture.probe.install.lock().unwrap() = Some(Box::new(move |deps, spool| {
+        deps.clock = engine_clock;
+        spool
+    }));
+    let (owner, _) = fixture.build(Some(gate)).await;
+    seed_bound_children(owner.storage.as_ref()).await;
+    let child = observe_child(&fixture.probe, ORIGINAL_TASK);
+    let mut reap_faults = None;
+    let scenario = AssertUnwindSafe(async {
+        let job = owner
+            .lifecycle
+            .dispatch(child_request(ORIGINAL_TASK))
+            .await
+            .unwrap();
+        let control = child.control.await.unwrap();
+        let (notify, mut events) = tokio::sync::mpsc::unbounded_channel();
+        *control.seams.supervision_events.lock().unwrap() = Some(notify);
+        let (first_tick, at_first_tick) = oneshot::channel();
+        let (first_go, first_wait) = oneshot::channel();
+        *control.seams.before_live_renewal.lock().unwrap() = Some((first_tick, first_wait));
+
+        let launch = held.recv().await.unwrap();
+        let signals = launch.reap_faults();
+        reap_faults = Some(signals.clone());
+        launch.proceed();
+        let (lease, proof) = child.proof.await.unwrap();
+        let proof = proof.unwrap();
+        marker(root, "original.ready", b"ready").await;
+        at_first_tick.await.unwrap();
+
+        let (second_tick, at_second_tick) = oneshot::channel();
+        let (second_go, second_wait) = oneshot::channel();
+        *control.seams.before_live_renewal.lock().unwrap() = Some((second_tick, second_wait));
+        let wake = clock.advance_ms(300_000);
+        first_go.send(()).unwrap();
+        at_second_tick.await.unwrap();
+
+        let storage = owner.storage.as_ref();
+        let view = storage.read(caller()).await.unwrap();
+        let renewed = view.read_lease(ORIGINAL_TASK).await.unwrap().unwrap();
+        assert!(lease.expires_at < wake);
+        assert_eq!(
+            renewed.expires_at,
+            wake + orch_core::store::leases::LEASE_MS
+        );
+        assert!(start::same_lease(&lease, &renewed));
+        drop(view);
+        let before = running_footprint(storage, &lease, &proof).await;
+        let restart_rows = || {
+            storage.transaction(caller(), Lane::Entities, |unit| {
+                Ok((
+                    unit.get_restart_session()?,
+                    unit.get_restart_binding(ORIGINAL_TASK)?,
+                ))
+            })
+        };
+        let (session, binding) = restart_rows().await.unwrap();
+        let session = session.unwrap();
+        let binding = binding.unwrap();
+        assert_eq!(binding.lease, renewed);
+        assert_eq!(binding.session, session.sequence);
+        let pid = proof.identity().pid;
+        assert_eq!(
+            orch_infra::clock::observe_local_process(pid).unwrap(),
+            binding.evidence
+        );
+
+        let replacement = if replace {
+            let old = renewed.clone();
+            let new = storage
+                .transaction(caller(), Lane::Claims, move |unit| {
+                    unit.release_lease(&old.task, &old.lineage, old.epoch)?;
+                    let ClaimOutcome::Granted(new) = unit.claim_lease(
+                        &NewLease {
+                            task: old.task,
+                            agent: old.agent,
+                            run: "replacement-run".into(),
+                        },
+                        wake,
+                    )?
+                    else {
+                        panic!("replacement claim refused");
+                    };
+                    Ok(new)
+                })
+                .await
+                .unwrap();
+            assert!(new.epoch > renewed.epoch);
+            Some(new)
+        } else {
+            None
+        };
+        let restart_before = restart_rows().await.unwrap();
+        let (at_writer, release_writer) = control.seams.renewal.hold_writer();
+        second_go.send(()).unwrap();
+        at_writer.await.unwrap();
+        assert_eq!(proof.state(), Proof::Pending);
+        // The original exits inside the writer callback, but its definitive
+        // proof is withheld until the coordinator has received the refusal.
+        signals.pause_settle(SettleStage::BeforeProof);
+        drop(child.trigger);
+        std::fs::write(root.join("original.exit"), []).unwrap();
+        while signals.settle_paused_at() != Some(SettleStage::BeforeProof) {
+            tokio::task::yield_now().await;
+        }
+        assert_ne!(
+            orch_infra::clock::observe_local_process(pid).ok().as_ref(),
+            Some(&binding.evidence)
+        );
+        release_writer.send(()).unwrap();
+
+        let result = job.wait();
+        tokio::pin!(result);
+        loop {
+            tokio::select! {
+                observed = events.recv() => match observed.expect("supervision event") {
+                    SupervisionEvent::AwaitingOriginalExit(_) => break,
+                    SupervisionEvent::LiveTerminal(_) => panic!("renewal refusal was terminal before exit proof"),
+                    _ => {}
+                },
+                ended = &mut result => panic!("settled before original exit proof: {:?}", ended.unwrap().typed()),
+            }
+        }
+        assert_eq!(proof.state(), Proof::Pending);
+        assert_eq!(signals.signals_sent(), 0);
+        assert_eq!(control.seams.finish_submissions.load(Ordering::SeqCst), 0);
+        signals.resume_reap();
+        assert_eq!(
+            proof.wait_within(HANG_GUARD).await,
+            Proof::Reaped(orch_core::process::ExitOutcome {
+                code: Some(0),
+                signal: None,
+            })
+        );
+
+        let result = result.await.unwrap();
+        let witness = control.seams.renewal.snapshot();
+        assert_eq!((witness.attempts, witness.entered), (2, 2));
+        let [refusal] = witness.refusals.as_slice() else {
+            panic!("expected only the second live renewal to refuse: {witness:?}");
+        };
+        assert_eq!(refusal.cause, Cause::OtherStore);
+        assert!(refusal.callback_entered);
+        assert_eq!(refusal.lease, lease);
+        assert_eq!(refusal.evidence, binding.evidence);
+        assert_eq!(signals.signals_sent(), 0);
+        let view = storage.read(caller()).await.unwrap();
+        assert_eq!(view.read_lease(ORIGINAL_TASK).await.unwrap(), replacement);
+        let run = view.get(EntityKind::Run, &lease.run).await.unwrap().unwrap();
+        if replace {
+            assert_eq!(result.typed(), Settled::Failed(Failure::Store(Store::StaleEpoch)));
+            assert_eq!(control.seams.finish_submissions.load(Ordering::SeqCst), 0);
+            let task = view.get(EntityKind::Task, ORIGINAL_TASK).await.unwrap().unwrap();
+            assert_eq!((run, task), before);
+            drop(view);
+            assert_eq!(restart_rows().await.unwrap(), restart_before);
+        } else {
+            assert_eq!(result.typed(), Settled::Finished(Finish::Committed));
+            assert_eq!(control.seams.finish_submissions.load(Ordering::SeqCst), 1);
+            assert!(matches!(run.entity, Entity::Run(row) if row.status == RunStatus::Succeeded));
+        }
+    })
+    .catch_unwind();
+    let outcome = tokio::time::timeout(HANG_GUARD, scenario).await;
+    if let Some(reap_faults) = reap_faults {
+        reap_faults.resume_reap();
+    }
+    std::fs::write(root.join("original.exit"), []).unwrap();
+    tokio::time::timeout(HANG_GUARD, owner.lifecycle.shutdown())
+        .await
+        .unwrap();
+    fixture.close(owner).await;
+    outcome
+        .expect("admitted renewal scenario timed out")
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
 
 pub(super) struct BoundFixture {
     pub(super) root: tempfile::TempDir,

@@ -2843,6 +2843,12 @@ pub(crate) mod restart_authority {
         pub(crate) struct RenewalWitness {
             state: Mutex<State>,
             entered: tokio::sync::Notify,
+            writer_gate: Mutex<Option<WriterGate>>,
+        }
+
+        struct WriterGate {
+            entered: tokio::sync::oneshot::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
         }
 
         impl RenewalWitness {
@@ -2860,6 +2866,28 @@ pub(crate) mod restart_authority {
 
             pub(crate) fn snapshot(&self) -> Snapshot {
                 self.locked().snapshot.clone()
+            }
+
+            /// Hold the next renewal inside the writer, before it reads custody.
+            pub(crate) fn hold_writer(
+                &self,
+            ) -> (
+                tokio::sync::oneshot::Receiver<()>,
+                std::sync::mpsc::Sender<()>,
+            ) {
+                let (entered, at_writer) = tokio::sync::oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                assert!(
+                    self.writer_gate
+                        .lock()
+                        .unwrap()
+                        .replace(WriterGate {
+                            entered,
+                            release: wait
+                        })
+                        .is_none()
+                );
+                (at_writer, release)
             }
 
             /// Resolve once the writer has entered a renewal callback.
@@ -2925,6 +2953,11 @@ pub(crate) mod restart_authority {
                 state.snapshot.entered += 1;
                 drop(state);
                 self.witness.entered.notify_waiters();
+                let gate = self.witness.writer_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    let _ = gate.entered.send(());
+                    let _ = gate.release.recv();
+                }
             }
         }
 
@@ -4282,6 +4315,21 @@ pub(crate) mod held_launch {
         /// advisory exit above, bound to the identity this delivery was made for.
         pub(crate) fn original_completion(&self) -> Result<OriginalCompletion> {
             self.cleanup.completion()
+        }
+        /// Wait passively for the original reaper's definitive exit evidence.
+        pub(crate) fn wait_for_original_completion(
+            &self,
+            bound: Duration,
+        ) -> impl std::future::Future<Output = Option<orch_core::process::ExitOutcome>> + use<>
+        {
+            use orch_infra::process::held::Completion;
+            let proof = self.original_completion().ok();
+            async move {
+                match proof?.wait_within(bound).await {
+                    Completion::Reaped(outcome) => Some(outcome),
+                    Completion::Pending | Completion::Lost => None,
+                }
+            }
         }
         /// Stop the child and wait for the original reaper's definitive proof,
         /// through any number of failed reap observations, for at most the
