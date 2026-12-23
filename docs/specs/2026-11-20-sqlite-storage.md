@@ -833,7 +833,7 @@ holds them.
 | R46 | When a key-eligible request carries a key already stored for its scope with a different request hash, the daemon shall refuse it with `conflict`, execution `not_executed`. | I, G8 | must | `ops_request_keys::same_key_with_a_different_body_is_refused`; both |
 | R47 | On a key-eligible request, a key shall be stored in the same transaction as its change, kept for one hour and then deleted by the `request_keys.expire` job; a result over 64 KiB shall not be kept, and its replay shall say so. | I, O8 | must | `ops_request_keys::key_and_change_commit_together`, `::a_key_expires_after_an_hour`, `::a_result_over_64_kib_is_not_kept`; both |
 | R48 | Every entity returned by the API shall carry its `revision`; a change that names `expected_revision` shall fail with `stale_revision` when it is not the stored one; a change that names none shall apply as in 1.0. | I | must | `crates/orch-daemon/tests/ops_revisions.rs::entities_carry_a_revision`, `::stale_expected_revision_is_refused`, `::a_change_without_one_applies`; both |
-| R49 | Every list operation shall accept `limit`, `cursor`, `sort` and `with_count` with the bounds of R9. CLI list commands shall return all rows in their 1.0 shape and order unless `--limit` or `--cursor` is given: they walk the pages by the immutable sort `id`, so that every row present throughout the walk is returned exactly once, and order the result as 1.0 did. (AP4) | I | must | `crates/orch-daemon/tests/ops_paging.rs::list_operations_page`, `crates/orch-cli/tests/list_paging.rs::default_output_is_unchanged`, `::a_row_changed_during_the_walk_is_returned_once`, `::limit_returns_one_page_and_a_cursor`; both |
+| R49 | Each paged read shall accept `limit`, `cursor`, `sort` and `with_count` with the bounds of R9. The [Protocol 3 read catalogue](#protocol-3-read-catalogue) shall classify every read. CLI commands for paged reads shall return all rows in their 1.0 shape and order unless `--limit` or `--cursor` is given: they walk the pages by the immutable sort `id`, so that every row present throughout the walk is returned exactly once, and order the result as 1.0 did. (AP4) | I | must | `crates/orch-daemon/tests/ops_paging.rs::list_operations_page`, `crates/orch-cli/tests/list_paging.rs::default_output_is_unchanged`, `::a_row_changed_during_the_walk_is_returned_once`, `::limit_returns_one_page_and_a_cursor`; `crates/orch-proto/tests/catalogue.rs::every_read_operation_is_classified`; [open runtime proofs](../plans/2026-11-20-sqlite-storage.md#r49-catalogue-and-runtime-proof) |
 | R50 | `LOCAL_PROTOCOL` shall be 3, and a client and a daemon of different protocol versions shall refuse each other as in 1.0, with the frozen handshake and the stop intent unchanged. | I | must | `crates/orch-proto` test `protocol_is_3`, `crates/orch-daemon/tests/daemon_wire.rs::protocol_2_client_is_refused_by_a_protocol_3_daemon`, `::stop_intent_crosses_the_skew`; both |
 | R51 | The error codes `stale_revision`, `quota_exceeded`, `storage_unavailable` (R128) and `snapshot_expired` (R127 for an interrupted read; "Reader snapshots on SQLite" for an idle one) shall be added with exit 1; the twelve existing codes and exits 1 to 7 shall keep their meanings. For a write, the daemon shall report `not_executed` only with proof of refusal or rollback. An unproven outcome is `unknown`. | I | must | `crates/orch-proto` test `existing_error_codes_and_exits_are_unchanged`, `::new_codes_exit_1` and the separate T17 AP4 outcome checks in the plan; Linux |
 | R52 | The dispatcher shall decide whether a principal may run an operation in one function with an exhaustive match and no default arm, before any admission or storage call. | J | must | `crates/orch-daemon/tests/ops_authorization.rs::every_operation_has_a_row_for_every_principal_kind`; a reviewer confirms no other check site; both |
@@ -1236,7 +1236,7 @@ change (R49):
 | tasks | status rank, `updated_at` descending, `position` | `position`, `priority`, `created_at`, `updated_at` |
 | agents | `position` | `name` |
 | goals | status rank, a present `updated_at` before an absent one (a present empty text is present), the original `updated_at` text descending, `position`, `id` ("Run and goal default order" below) | `created_at` |
-| messages | `created_at`, `position` | none. `Filter::PendingMessages` (ADR 0020) lists with this default order |
+| messages | original `created_at` text, `position`, `id` | none. `Filter::PendingMessages` (ADR 0020) lists with this default order |
 | context entries | `key` | none |
 | teams | `created_at`, `id` (1.0's order came from the filesystem and was not a contract) | `name` |
 | runs | `started_at` descending, `id` (1.0 broke equal start times by directory order, which was not a contract); when the filter names a task, with or without an `agent` filter beside it: `attempt` numerically descending, then `id` ("Run and goal default order" below) | when the filter names a task: `attempt` (`Sort::Attempt`, below). `Run` has no `run_no` field |
@@ -7057,7 +7057,7 @@ precedence still require separate decisions and evidence.
 | Terminal frame | Optional `replayed`, `result_truncated`. |
 | Entities | Every entity object gains `revision`. |
 | Changes | Optional `expected_revision` on every operation that changes one entity. |
-| Lists | `limit`, `cursor`, `sort`, `with_count` in; `items`, `next_cursor`, `total` out. |
+| Paged reads (R49) | `limit`, `cursor`, `sort`, `with_count` in; `items`, `next_cursor`, `total` out. |
 | Welcome | Optional `project` (the project id) and `generation`. The frozen fields, including `project_id {dev, ino}` of `<project>/.orchestry`, are unchanged. |
 | New operations | `db.status`, `db.verify`, `db.query`, `metrics.get`, `attention.list`, `attention.get`, `policy.get` (read); `db.backup`, `db.export`, `attention.ack`, `policy.set` (mutate); `db.prune` (destructive). |
 | Kept operations | All 111 stay. `state.get` returns the same fields as before, assembled from leases, retries and counters. |
@@ -7097,6 +7097,41 @@ client resend wiring and activation require their own admission.
 A reused key with another body is `conflict`; an operation the matrix denies is `not_permitted`. Exits 1 to 7
 keep their meanings: 1 general, 2 invalid arguments, 3 not initialized, 4 lock conflict, 5 adapter, 6
 workspace, 7 no usable daemon. No exit code is added.
+
+### Protocol 3 read catalogue
+
+E454 AP7 requires every inherited and planned protocol Read to appear exactly once in the
+[paging catalogue](../../crates/orch-proto/src/v3/page.rs), independent of its operation name.
+The catalogue test rejects omissions, duplicates within or across classes, retired or unknown
+operations, and operations of any other class. The three classes are paged entity reads
+(`PAGED_OPS`), unpaged lists (`UNPAGED_LISTS`) and other reads (`NOT_A_LIST`). Each
+paged read declares its supported sorts.
+
+- **Paged reads.** `message.inbox` selects the specified recipient's pending messages that
+  are still live at the instant captured for the walk. Each page uses that same cutoff.
+  Its default sort uses original `created_at` text, then position, then ID. It also offers
+  ascending ID order. `agent.list` uses stored agents alone for items, cursors and counts.
+  An explicit limit or cursor returns only stored rows.
+- **Unpaged directory lists.** `remote.list`, `org.list`, `org.template.list` and
+  `org.template.agent.list` keep their existing shapes. The organization template lists
+  enumerate directories on disk. Disk template point lookups keep their existing shapes.
+- **Other reads.** `run.events` and `run.events_tail` keep their reply shapes and sequence
+  order. Streams, reports, aggregates, embedded collections, point or key lookups and
+  storage diagnostics keep their existing shapes and bounds. The Config and Template
+  families have storage cursors and no wire entity-list operation.
+
+For the full CLI `agent.list` walk, buffer all stored pages in ID order, restore local 1.0
+order and append the remote projection once, from one unpaged read after the stored walk
+completes. Discard the incomplete buffer before restarting from page one on a resume that
+returns `InvalidCursor`. Emit the completed result once. T24 must demonstrate that the
+existing `remote.status` projection supplies the exact 1.0 rows and order, including inbound
+and remote collections. It must also prove the single append after a completed or restarted
+walk and stored-only results for explicit limit or cursor requests. A new operation requires
+supervisor approval.
+
+The inactive catalogue and its fixture checks leave protocol 2 unchanged. The
+[paired plan](../plans/2026-11-20-sqlite-storage.md#r49-catalogue-and-runtime-proof)
+keeps the applicable #510, snapshot, context expiry on every page and activation proofs open.
 
 ## Data directory
 

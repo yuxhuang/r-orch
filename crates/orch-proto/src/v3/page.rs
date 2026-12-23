@@ -92,7 +92,9 @@ pub enum Sort {
     Attempt,
 }
 
-/// Operations that list entities of the storage port, and so page.
+/// Operations that page stored entities (R49).
+/// `agent.list` pages stored agents only. Remote rows belong to the full CLI walk.
+/// `message.inbox` uses the message default order (created-at text, position, id).
 pub const PAGED_OPS: &[&str] = &[
     "task.list",
     "goal.list",
@@ -101,19 +103,68 @@ pub const PAGED_OPS: &[&str] = &[
     "team.list",
     "run.list",
     "message.list",
+    "message.inbox",
     "context.list",
     "attention.list",
 ];
 
-/// Operations named `*.list` that are not lists of stored entities: a catalogue,
-/// a directory read, a configured peer list. They return everything, as in 1.0.
-/// A new `*.list` operation must be named here or in [`PAGED_OPS`]; the test
-/// `every_list_operation_pages_or_says_why_not` fails otherwise.
+/// Lists outside the storage entity pages (R49).
 pub const UNPAGED_LISTS: &[&str] = &[
-    "remote.list",
-    "org.list",
+    "remote.list", // Configured peers.
+    "org.list",    // Built-in organisation catalogue.
+    // Template directories on disk, separate from the storage template family.
     "org.template.list",
     "org.template.agent.list",
+];
+
+/// Reads whose result is not an R49 list.
+pub const NOT_A_LIST: &[&str] = &[
+    // One entity or its definition, configuration, or attachment.
+    "task.get",
+    "task.definition.get",
+    "task.attachment.read",
+    "agent.get",
+    "agent.definition.get",
+    "team.get",
+    "run.get",
+    "context.get",
+    "config.get",
+    "config.definition.get",
+    "config.global.get",
+    "config.global.show",
+    "config.prompt_mode.get",
+    "attention.get",
+    "policy.get",
+    // Event sequences and streaming, with their own boundaries.
+    "run.events",
+    "run.events_tail",
+    "logs.follow",
+    // Reports, aggregate views and catalogues, including embedded collections.
+    "goal.get",
+    "goal.progress",
+    "team.for_agent",
+    "run.history",
+    "run.timings",
+    "state.get",
+    "status.get",
+    "ui.bootstrap",
+    "daemon.status",
+    "remote.status",
+    "doctor.run",
+    "models.catalog",
+    "catalog.agents",
+    "catalog.templates",
+    "update.check",
+    // Disk-backed template lookups. Stored Config and Templates have port
+    // paging only, with no entity-list operation on the wire.
+    "org.template.show",
+    "org.template.definition.get",
+    "org.template.agent.definition.get",
+    // Storage diagnostics. Query rows have their own bounds (R74, R130).
+    "db.status",
+    "db.verify",
+    "db.query",
+    "metrics.get",
 ];
 
 /// The sorts `op` offers, or `None` when it does not page. Spec "Storage port
@@ -132,7 +183,9 @@ pub fn sorts_of(op: &str) -> Option<&'static [Sort]> {
         "goal.list" => &[Sort::Default, Sort::Id, Sort::CreatedAt],
         "agent.list" | "team.list" => &[Sort::Default, Sort::Id, Sort::Name],
         "run.list" => &[Sort::Default, Sort::Id, Sort::Attempt],
-        "message.list" | "context.list" | "attention.list" => &[Sort::Default, Sort::Id],
+        "message.list" | "message.inbox" | "context.list" | "attention.list" => {
+            &[Sort::Default, Sort::Id]
+        }
         _ => return None,
     })
 }
@@ -217,7 +270,6 @@ pub struct Page<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::CATALOGUE;
 
     #[test]
     fn limit_bounds_are_r9() {
@@ -255,30 +307,6 @@ mod tests {
                 op: "task.get".into()
             })
         );
-    }
-
-    #[test]
-    fn every_list_operation_pages_or_says_why_not() {
-        for (name, _) in CATALOGUE {
-            if name.ends_with(".list") {
-                assert!(
-                    PAGED_OPS.contains(name) ^ UNPAGED_LISTS.contains(name),
-                    "{name} must be in exactly one of PAGED_OPS and UNPAGED_LISTS"
-                );
-            }
-        }
-        for name in PAGED_OPS.iter().chain(UNPAGED_LISTS) {
-            assert!(
-                crate::v3::class_of(name).is_some(),
-                "{name} is not an operation"
-            );
-        }
-        for op in PAGED_OPS {
-            assert!(sorts_of(op).is_some(), "{op}");
-        }
-        for op in UNPAGED_LISTS {
-            assert!(sorts_of(op).is_none(), "{op}");
-        }
     }
 
     #[test]
