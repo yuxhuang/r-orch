@@ -437,6 +437,7 @@ pub(super) struct Control {
     token: CancellationToken,
     disposal_failed: AtomicBool,
     reap_admission_held: AtomicBool,
+    reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// Set from supervision of the released child until its reap is proven.
     child_unreaped: AtomicBool,
     phase: std::sync::Mutex<ControlPhase>,
@@ -481,6 +482,7 @@ type CriterionPhysicalObservation = (
 pub(super) struct Seams {
     original_proof: std::sync::Mutex<Option<oneshot::Sender<ProofWitness>>>,
     worker_outcome: std::sync::Mutex<Option<WorkerWitness>>,
+    before_worker_outcome: StartBarrier,
     pub(super) classified: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) ordered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) start_before_hold: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -611,11 +613,17 @@ impl LiveEvents {
     }
 }
 impl Control {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_reap_counter(Arc::default())
+    }
+
+    fn with_reap_counter(reaps_pending: Arc<std::sync::atomic::AtomicUsize>) -> Self {
         Self {
             token: CancellationToken::new(),
             disposal_failed: AtomicBool::new(false),
             reap_admission_held: AtomicBool::new(false),
+            reaps_pending,
             child_unreaped: AtomicBool::new(false),
             phase: std::sync::Mutex::new(ControlPhase::Open),
             supervision: std::sync::Mutex::new(None),
@@ -818,13 +826,26 @@ impl Control {
     pub(super) fn admit_failed_completion(&self) {
         *self.phase.lock().unwrap_or_else(|error| error.into_inner()) = ControlPhase::Completing;
     }
-    /// Publish the live original child of this dispatch, and withdraw it again
-    /// when the guard is dropped. The guard must be dropped as soon as the
-    /// child is reaped, on every path.
+    fn hold_reap_admission(&self) {
+        if !self.reap_admission_held.swap(true, Ordering::Relaxed) {
+            self.reaps_pending.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn release_reap_admission(&self) {
+        if self.reap_admission_held.swap(false, Ordering::Relaxed) {
+            self.reaps_pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Publish the live original child of this dispatch.
     fn supervise(self: &Arc<Self>, supervision: super::assembly::Supervision) -> Supervising {
         self.child_unreaped.store(true, Ordering::Relaxed);
         *self.supervision.lock().unwrap_or_else(|e| e.into_inner()) = Some(supervision);
-        Supervising(self.clone())
+        Supervising {
+            control: self.clone(),
+            transferred_to_unproven: false,
+        }
     }
     /// The child this dispatch is supervising, for as long as no cancel has
     /// been asked of it: a cancel asked of the lifecycle ends the custody a
@@ -840,12 +861,26 @@ impl Control {
     }
 }
 
-/// Withdraws a dispatch's published supervision when dropped.
-struct Supervising(Arc<Control>);
+/// Withdraws publication only after reap proof or a transfer of claim exclusion.
+struct Supervising {
+    control: Arc<Control>,
+    transferred_to_unproven: bool,
+}
 
 impl Drop for Supervising {
     fn drop(&mut self) {
-        *self.0.supervision.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut publication = self
+            .control
+            .supervision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.control.child_unreaped.load(Ordering::Relaxed) && !self.transferred_to_unproven {
+            // R37 can already have removed the lease. A claim that misses this
+            // publication must see the hold, even before the worker is joined
+            // or its result is classified.
+            self.control.hold_reap_admission();
+        }
+        *publication = None;
     }
 }
 #[cfg(test)]
@@ -890,7 +925,9 @@ pub(super) struct Runtime {
 struct Continuations {
     controls: Controls,
     /// Workers whose failed supervision may have lost the lease before proving reap.
-    reaps_pending: std::sync::atomic::AtomicUsize,
+    reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    before_claim_custody: StartBarrier,
     /// Released children whose reap returned without proof. Until it arrives
     /// each holds its own task and agent, past its worker and whether or not
     /// its lease stands: R37 may release it at any later time.
@@ -923,18 +960,6 @@ impl Drop for AwaitingGate<'_> {
     }
 }
 impl Continuations {
-    fn hold_reap_admission(&self, control: &Control) {
-        if !control.reap_admission_held.swap(true, Ordering::Relaxed) {
-            self.reaps_pending.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    fn release_reap_admission(&self, control: &Control) {
-        if control.reap_admission_held.swap(false, Ordering::Relaxed) {
-            self.reaps_pending.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
     /// No claim starts while this holds. R37 and R38 are not claims.
     fn claims_held(&self) -> bool {
         self.reaps_pending.load(Ordering::Acquire) != 0
@@ -959,6 +984,8 @@ impl Continuations {
     /// the serial gate, exclude new claims while any such child still has a
     /// local owner. The durable lease remains the exclusion for healthy runs.
     async fn withdrawn_child_pending(&self, deps: &Dependencies) -> Result<bool> {
+        #[cfg(test)]
+        Control::start_barrier(&self.before_claim_custody).await;
         let leases = self
             .controls
             .lock()
@@ -973,8 +1000,11 @@ impl Continuations {
                     .map(|supervision| supervision.lease.clone())
             })
             .collect::<Vec<_>>();
+        // Check the hold after inspecting the publications. A drop that hid
+        // a publication took its hold under that publication's lock. A lease
+        // we did see cannot be withdrawn by R37 while we own the serial gate.
         if leases.is_empty() {
-            return Ok(false);
+            return Ok(self.claims_held());
         }
         let view = deps.storage.read(deps.caller.clone()).await?;
         for lease in leases {
@@ -987,7 +1017,7 @@ impl Continuations {
                 return Ok(true);
             }
         }
-        Ok(false)
+        Ok(self.claims_held())
     }
 
     fn publish_supervision(
@@ -1278,7 +1308,9 @@ impl Runtime {
         {
             return Err(Error::Stopped);
         }
-        let control = Arc::new(Control::new());
+        let control = Arc::new(Control::with_reap_counter(
+            self.continuations.reaps_pending.clone(),
+        ));
         #[cfg(test)]
         if let Some(probe) = &self.bound_test {
             probe.prepare_control(&request, &control);
@@ -1312,20 +1344,24 @@ impl Runtime {
                 WORKER_GATE_PENDING.scope(std::cell::Cell::new(gate_observer), execution);
             let result = execution.await;
             #[cfg(test)]
+            Control::start_barrier(&control.seams.before_worker_outcome).await;
+            #[cfg(test)]
             if let Some(observe) = control.seams.worker_outcome.lock().unwrap().take() {
                 observe(&result);
             }
             let failure = result.as_ref().err().map(|error| {
                 classify_worker_failure(error, control.disposal_failed.load(Ordering::Acquire))
             });
+            let unreaped = control.child_unreaped.load(Ordering::Relaxed);
+            let keep_hold = keeps_claims_held(failure, unreaped, &result);
+            if keep_hold {
+                control.hold_reap_admission();
+            }
             if failure == Some(WorkerFailure::Fatal) {
                 failed.store(true, Ordering::Release);
             }
-            let unreaped = control.child_unreaped.load(Ordering::Relaxed);
-            if keeps_claims_held(failure, unreaped, &result) {
-                continuations.hold_reap_admission(&control);
-            } else {
-                continuations.release_reap_admission(&control);
+            if !keep_hold {
+                control.release_reap_admission();
             }
             let result = Arc::new(result);
             let _ = send.send(result.clone());
@@ -1400,11 +1436,11 @@ impl Runtime {
                     workers.report.cancelled_joins += 1;
                 }
                 workers.report.failed += 1;
-                self.failed.store(true, Ordering::Release);
                 // An unwound or aborted worker proved no reap.
                 self.continuations
                     .reaps_pending
                     .fetch_add(1, Ordering::AcqRel);
+                self.failed.store(true, Ordering::Release);
             }
         }
     }
@@ -2107,7 +2143,7 @@ async fn execute(
     if let Some(send) = control.seams.original_proof.lock().unwrap().take() {
         let _ = send.send((lease.clone(), supervised.original_completion()));
     }
-    let supervision = continuations.publish_supervision(
+    let mut supervision = continuations.publish_supervision(
         &control,
         super::assembly::Supervision {
             run: running.id.clone(),
@@ -2164,7 +2200,7 @@ async fn execute(
     if mail_failure.is_some() {
         // The acknowledgement refused a released child. Stop it before
         // asking the writer why, and never return to event collection.
-        continuations.hold_reap_admission(&control);
+        control.hold_reap_admission();
         #[cfg(test)]
         Control::start_barrier(&control.seams.after_acknowledgement_failure).await;
     }
@@ -2253,7 +2289,7 @@ async fn execute(
                 if exit.is_none()
                     && matches!(renewal_result, Ok((Err(RenewError::Store(StoreError::StaleEpoch)), _)))
                 {
-                    continuations.hold_reap_admission(&control);
+                    control.hold_reap_admission();
                     #[cfg(test)]
                     control.observe_supervision(SupervisionEvent::AwaitingOriginalExit(grace.deadline));
                     // An advisory terminal row avoids waiting for a live child's
@@ -2299,7 +2335,7 @@ async fn execute(
                         renewal.reset_after(RENEWAL_TICK);
                     }
                     Ok((Ok(false), _)) => {
-                        continuations.release_reap_admission(&control);
+                        control.release_reap_admission();
                         #[cfg(test)]
                         control.observe_supervision(SupervisionEvent::OriginalExitConfirmed);
                         renewing = false;
@@ -2312,7 +2348,7 @@ async fn execute(
                         }
                     }
                     Ok((Err(error), _)) => {
-                        continuations.hold_reap_admission(&control);
+                        control.hold_reap_admission();
                         #[cfg(test)]
                         control.observe_supervision(SupervisionEvent::LiveTerminal(tokio::time::Instant::now()));
                         renewal_failure = Some(error);
@@ -2462,7 +2498,7 @@ async fn execute(
         .store(reaped.is_err(), Ordering::Relaxed);
     // Without proof, the hold on this child's task and agent outlives its
     // published supervision: record it first, so no claim falls between them.
-    if let Err(cleanup) = &reaped
+    let unresolved_recorded = if let Err(cleanup) = &reaped
         && let Some(unresolved) = ReapUnresolved::of(cleanup)
     {
         continuations
@@ -2470,9 +2506,10 @@ async fn execute(
             .lock()
             .await
             .push((lease.clone(), unresolved.clone()));
-    }
-    // Live custody ends with the reap attempt, before completion can wait.
-    drop(supervision);
+        true
+    } else {
+        false
+    };
     let stale_mail = matches!(
         mail_failure,
         Some(RenewError::Store(StoreError::StaleEpoch))
@@ -2498,7 +2535,7 @@ async fn execute(
     // released the lease. The cancelled row cannot establish child custody.
     let classify_cancel = reaped.is_ok() && (stale_renewal || stale_mail);
     let stopped_now = completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
-    if let Some(stop) = after_reap(
+    let stop = after_reap(
         reaped,
         if classify_cancel {
             None
@@ -2507,7 +2544,13 @@ async fn execute(
         },
         &error,
         stopped_now && !classify_cancel,
-    ) {
+    );
+    // A custody-only result already protects the exact task and agent. Other
+    // unresolved results hold all claims when the publication is withdrawn.
+    supervision.transferred_to_unproven =
+        unresolved_recorded && matches!(stop, Some(Error::Reap { .. }));
+    drop(supervision);
+    if let Some(stop) = stop {
         return Err(stop);
     }
     let ended_now = deps.clock.now_ms();
@@ -2665,7 +2708,13 @@ async fn execute(
     };
     let (criteria, criteria_error) = match criteria {
         Ok(report) => (report, None),
-        Err(error @ Error::Reap { .. }) => return Err(error),
+        Err(error @ Error::Reap { .. }) => {
+            if classify_worker_failure(&error, false) == WorkerFailure::Fatal {
+                // Publish before returning the completion gate to a claimant.
+                control.hold_reap_admission();
+            }
+            return Err(error);
+        }
         Err(primary) => (
             super::criteria::Report::unexecuted(
                 configuration.clone(),

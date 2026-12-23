@@ -196,13 +196,7 @@ async fn ended(kind: &str, at: At, ending: Ending, fault: Fault) {
             agent.config.timeout_ms = Some(28_000);
             unit.create(Entity::Agent(Box::new(agent)))?;
             if at == At::MailAcknowledgement {
-                let mail: orch_domain::Message = serde_json::from_value(serde_json::json!({
-                    "id": MAIL, "channel": "direct", "from_agent_id": "sender",
-                    "to_agent_id": AGENT, "subject": "synthetic", "body": "synthetic",
-                    "created_at": "2026-01-01T00:00:00Z", "status": "pending"
-                }))
-                .unwrap();
-                unit.create(Entity::Message(Box::new(mail)))?;
+                unit.create(pending_mail())?;
             }
             Ok(())
         })
@@ -677,7 +671,26 @@ enum Limit {
     Stall,
 }
 
+fn pending_mail() -> Entity {
+    let mail: orch_domain::Message = serde_json::from_value(serde_json::json!({
+        "id": MAIL, "channel": "direct", "from_agent_id": "sender",
+        "to_agent_id": AGENT, "subject": "synthetic", "body": "synthetic",
+        "created_at": "2026-01-01T00:00:00Z", "status": "pending"
+    }))
+    .unwrap();
+    Entity::Message(Box::new(mail))
+}
+
 async fn entries(kind: &str, limit: Option<Limit>, return_bound: Duration) -> Entries {
+    entries_with_mail(kind, limit, return_bound, false).await
+}
+
+async fn entries_with_mail(
+    kind: &str,
+    limit: Option<Limit>,
+    return_bound: Duration,
+    mail: bool,
+) -> Entries {
     let root = tempfile::tempdir().unwrap();
     orch_core::test_support::assert_hermetic(root.path());
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -735,6 +748,9 @@ async fn entries(kind: &str, limit: Option<Limit>, return_bound: Duration) -> En
                 agent.config.timeout_ms = Some(limited(|limit| matches!(limit, Limit::Timeout)));
                 unit.create(Entity::Agent(Box::new(agent)))?;
             }
+            if mail {
+                unit.create(pending_mail())?;
+            }
             let goal: orch_domain::Goal = serde_json::from_value(serde_json::json!({
                 "id": GOAL, "title": "synthetic", "description": "", "status": "active",
                 "assignee": IDLE, "created_at": "2026-01-01T00:00:00Z"
@@ -749,7 +765,11 @@ async fn entries(kind: &str, limit: Option<Limit>, return_bound: Duration) -> En
     let (manager, work, seal) = real_returning(root.path(), Some(return_bound));
     let mut runtime = Runtime::new_bound(
         Dependencies {
-            normal: None,
+            normal: mail.then(|| {
+                Arc::new(super::super::super::assembly::TrustedNormalSource {
+                    config: Arc::new(orch_core::test_support::FakeConfigStore::new()),
+                })
+            }),
             inbound: None,
             storage: held.storage.clone(),
             caller: caller(),
@@ -1317,4 +1337,144 @@ async fn a_queued_claim_is_refused_after_a_lost_worker() {
         "{refused:?}"
     );
     within("shutdown", rig.lifecycle.runtime().shutdown()).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Handoff {
+    Aborted,
+    AckGraceExpired,
+}
+
+async fn claim_during_custody_handoff(kind: &str, handoff: Handoff) {
+    let mut observations = Vec::new();
+    for local in [true, false] {
+        let context = format!("{kind} {handoff:?}, local={local}");
+        let fatal = matches!(handoff, Handoff::AckGraceExpired);
+        let rig = entries_with_mail(kind, None, Duration::from_secs(2), fatal).await;
+        let runtime = rig.lifecycle.runtime();
+        let latch = rig.manager.reap_faults().arm_publication_latch();
+        let _release = latch.release_on_drop();
+
+        let (proof_tx, proof_rx) = oneshot::channel();
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let (resume_ack, ack_wait) = oneshot::channel();
+        let probe = runtime.bound_test.as_ref().unwrap();
+        probe.controls.lock().unwrap().insert(
+            TASK.into(),
+            Box::new(move |control| {
+                *control.seams.original_proof.lock().unwrap() = Some(proof_tx);
+                *control.seams.before_acknowledgement.lock().unwrap() = Some((ack_tx, ack_wait));
+            }),
+        );
+        let (job, control) = rig.running(TASK, AGENT, "handoff").await;
+        let (_, proof) = within(&context, proof_rx).await.unwrap();
+        let proof = proof.unwrap();
+        within(&context, ack_rx).await.unwrap();
+        rig.up(AGENT).await;
+        let gate = within(&context, runtime.admit_transition())
+            .await
+            .unwrap()
+            .unwrap();
+        end(&rig.held, Ending::Cancel).await;
+
+        let (scanning, scan) = barrier(&runtime.continuations.before_claim_custody);
+        let mut outbound = std::pin::pin!(rig.lifecycle.admit_task_claim(NEXT));
+        let queued = if local {
+            Some(rig.queued(NEXT, IDLE, "contending").await)
+        } else {
+            assert!(futures::poll!(outbound.as_mut()).is_pending());
+            None
+        };
+        drop(gate);
+        // Both paths pass their initial hold check before the handoff.
+        let mut scanning = std::pin::pin!(scanning);
+        if local {
+            within(&context, scanning.as_mut()).await.unwrap();
+        } else {
+            within(&context, async {
+                tokio::select! {
+                    reached = scanning.as_mut() => reached.unwrap(),
+                    result = outbound.as_mut() => panic!("{context}: early admission {result:?}"),
+                }
+            })
+            .await;
+        }
+        assert!(!runtime.continuations.claims_held(), "{context}");
+        assert!(control.supervision().is_some(), "{context}");
+
+        let mut resume_outcome = None;
+        if fatal {
+            // Keep the worker after execute has returned, before the wrapper
+            // can publish its fatal result. The ack has mail and no grace.
+            let (returned, resume) = barrier(&control.seams.before_worker_outcome);
+            resume_outcome = Some(resume);
+            *control.seams.grace_left.lock().unwrap() = Some(Duration::ZERO);
+            resume_ack.send(()).unwrap();
+            within(&context, returned).await.unwrap();
+        } else {
+            let worker = job.worker.as_ref().unwrap();
+            worker.abort();
+            within(&context, async {
+                while !worker.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+        }
+        // No dispatch, join or drain has processed the worker's result.
+        assert!(!runtime.admission_failed(), "{context}");
+        assert!(control.supervision().is_none(), "{context}");
+        assert_eq!(proof.state(), Proof::Pending, "{context}");
+        scan.send(()).unwrap();
+
+        let (refused, observed) = if let Some(queued) = queued {
+            let result = within(&context, queued.wait()).await.unwrap();
+            (
+                matches!(result.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+                format!("{result:?}"),
+            )
+        } else {
+            let result = within(&context, outbound).await;
+            (
+                matches!(result, Ok(Err(Blocked::Recovery))),
+                format!("{result:?}"),
+            )
+        };
+
+        if let Some(resume) = resume_outcome {
+            resume.send(()).unwrap();
+            let result = within(&context, job.wait()).await.unwrap();
+            assert!(
+                matches!(result.as_ref(), Err(Error::RenewalReap { cleanup, .. })
+                    if ReapUnresolved::of(cleanup).is_some()),
+                "{context}: {result:?}"
+            );
+        } else {
+            assert!(matches!(
+                within(&context, job.wait()).await,
+                Err(Error::WorkerLost)
+            ));
+        }
+        latch.release();
+        assert!(
+            matches!(proof.wait_within(WAIT).await, Proof::Reaped(_)),
+            "{context}"
+        );
+        within(&context, runtime.shutdown()).await;
+        assert!(rig.work.is_idle(), "{context}");
+        observations.push((context, refused, observed, rig.status(NEXT).await));
+    }
+    assert!(
+        observations
+            .iter()
+            .all(|(_, refused, _, status)| *refused && *status == TaskStatus::Todo),
+        "{observations:?}"
+    );
+}
+
+held_on_both_stores! {
+    an_aborted_worker_keeps_withdrawn_custody_visible_before_join:
+        claim_during_custody_handoff(Handoff::Aborted);
+    an_expired_mail_ack_keeps_withdrawn_custody_visible_before_result:
+        claim_during_custody_handoff(Handoff::AckGraceExpired);
 }
