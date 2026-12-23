@@ -70,9 +70,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     pub awaiting_handoff: usize,
     /// Pending workspace removals in the project that no ticket of this Owner
     /// accounts for, whatever their age, as of the last completed inventory
-    /// (#834 resolves them). Rows left by an earlier process and rows a writer
-    /// of this process committed without handing back custody (the prelaunch
-    /// exhaustion writers, a finish's cascade) count alike. A failed inventory
+    /// (#834 resolves them). Rows left by an earlier process and any other row
+    /// committed without handing back custody count alike. Neither a finish's
+    /// cascade nor prelaunch exhaustion writes one (E464). A failed inventory
     /// never lowers it.
     /// They leave claims open: each holds back only a claim of its own task
     /// (E451, `Owner::removal_pending`).
@@ -929,8 +929,8 @@ impl Owner {
             // Only a traversal that reached its end with nothing unexamined has
             // given every committed finish its ticket, so only then can the
             // store's pending removals be reconciled with this Owner's tickets.
-            // Every pass reads them again: a writer of this process that keeps no
-            // ticket (the prelaunch exhaustion writers, a finish's cascade) is
+            // Every pass reads them again: a row that no ticket of this Owner
+            // accounts for, whichever writer or earlier process left it, is
             // seen by the next admission, with no restart in between.
             let examined =
                 matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0;
