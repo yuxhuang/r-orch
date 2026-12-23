@@ -208,6 +208,7 @@ async fn state(storage: &dyn Storage) -> State {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
         )
         .await,
