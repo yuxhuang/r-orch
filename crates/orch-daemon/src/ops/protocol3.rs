@@ -570,7 +570,7 @@ fn port_sort(sort: Sort) -> store::Sort {
 /// first page, which the cursor carries to the later ones.
 fn is_timed(req: &Request) -> bool {
     match req {
-        Request::ContextList(_) => true,
+        Request::ContextList(_) | Request::MessageInbox(_) => true,
         Request::RunList(a) => a.since_ms.is_some(),
         _ => false,
     }
@@ -602,6 +602,10 @@ fn filter_for(req: &Request, as_of: i64) -> Result<Filter, ErrorBody> {
         Request::MessageList(a) => Filter::Messages {
             recipient: None,
             participant: a.agent_id.as_ref().map(|a| a.as_str().to_owned()),
+        },
+        Request::MessageInbox(a) => Filter::PendingMessages {
+            recipient: a.agent_id.as_str().to_owned(),
+            now: iso_from_epoch_ms(as_of),
         },
         _ => return Err(refuse("this operation is not a paged list")),
     })
@@ -752,6 +756,7 @@ pub async fn dispatch_list_reply<S: Storage + ?Sized>(
             | Request::ContextList(_)
             | Request::RunList(_)
             | Request::MessageList(_)
+            | Request::MessageInbox(_)
     ) {
         return Err(refuse("this operation has no entity list reply"));
     }
@@ -805,7 +810,7 @@ mod tests {
     use super::super::OpContext;
 
     // 2026-01-10T00:00:00.000Z
-    const NOW: i64 = 1_768_003_200_000;
+    pub(super) const NOW: i64 = 1_768_003_200_000;
 
     pub(super) fn owner() -> Caller {
         Caller {
@@ -1209,6 +1214,7 @@ mod tests {
             ("context.list", ""),
             ("run.list", ""),
             ("message.list", ""),
+            ("message.inbox", r#""agent_id":"agt_1","#),
         ] {
             let read = request(op, args, None);
             for denied in [&worker, &foreign] {
@@ -1221,23 +1227,24 @@ mod tests {
                 );
             }
         }
-        for outside in [
+        let outside =
             RequestFrame3::parse(r#"{"id":1,"req":{"op":"task.get","args":{"id":"tsk_1"}}}"#)
-                .unwrap(),
-            request("message.inbox", r#""agent_id":"agt_1","#, None),
-        ] {
-            let error = dispatch_list_reply(&Unread, &authority, &outside, 0)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                (error.code, error.execution),
-                (ErrorCode::InvalidArguments, Execution::NotExecuted)
-            );
-            assert!(!is_invalid_cursor(&error));
-        }
+                .unwrap();
+        let error = dispatch_list_reply(&Unread, &authority, &outside, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+        assert!(!is_invalid_cursor(&error));
 
         let malformed = Cursor::new("file-1").unwrap();
-        for (op, args) in [("context.list", ""), ("run.list", r#""since_ms":1,"#)] {
+        for (op, args) in [
+            ("context.list", ""),
+            ("run.list", r#""since_ms":1,"#),
+            ("message.inbox", r#""agent_id":"agt_1","#),
+        ] {
             let timed = request(op, args, Some(&malformed));
             let error = dispatch_list_reply(&Unread, &list_authority(&worker, &cli), &timed, 0)
                 .await
@@ -1288,7 +1295,11 @@ mod tests {
             "a000000000000271Afile-1",
         ] {
             let cursor = Cursor::new(text).unwrap();
-            for (op, args) in [("context.list", ""), ("run.list", r#""since_ms":1,"#)] {
+            for (op, args) in [
+                ("context.list", ""),
+                ("run.list", r#""since_ms":1,"#),
+                ("message.inbox", r#""agent_id":"agt_1","#),
+            ] {
                 let request = request(op, args, Some(&cursor));
                 assert_invalid(list_page_at(&Unread, owner(), &request, NOW).await, text);
             }
