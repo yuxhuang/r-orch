@@ -4,7 +4,10 @@
 //! obtains disk/process admission before calling. The run cap is checked again
 //! in the claim transaction. Workspace and executable preparation remain owned
 //! by their ports; a held child is the only accepted second-transaction input.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(target_os = "linux")]
 use crate::container::held_launch::{LaunchRecord, LaunchSettlement};
@@ -14,6 +17,7 @@ use crate::container::restart_authority::RenewError;
 use std::sync::Mutex;
 
 use orch_core::{
+    clock::Clock,
     process::{HeldChild, HeldProcessManager, SpawnReservation, SpawnedChild},
     store::{
         Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt, StoreError,
@@ -229,8 +233,10 @@ pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
     pub(super) control: Option<Arc<super::coordinator::Control>>,
+    /// The runtime's injected clock: supervision and the completion time of
+    /// the start intent.
     #[cfg(target_os = "linux")]
-    pub(super) supervision_clock: Option<Arc<dyn orch_core::clock::Clock>>,
+    pub(super) supervision_clock: Option<Arc<dyn Clock>>,
     #[cfg(target_os = "linux")]
     launch_record: Arc<Mutex<Option<LaunchRecord>>>,
     delivery_owns_cleanup: bool,
@@ -247,6 +253,27 @@ impl PreparedStart {
     pub(super) fn retain_launch(&self, record: LaunchRecord) {
         *self.launch_record.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
     }
+}
+
+impl PreparedStart {
+    /// Reads the completion time of the start intent, when called. The bound
+    /// runtime, the only composition outside tests, injects its clock; a
+    /// caller with none gets the system's wall time, never the claim time.
+    fn completion_time(&self) -> impl FnOnce() -> i64 + Send + 'static {
+        #[cfg(target_os = "linux")]
+        let injected = self.supervision_clock.clone();
+        #[cfg(not(target_os = "linux"))]
+        let injected: Option<Arc<dyn Clock>> = None;
+        move || injected.map_or_else(system_ms, |clock| clock.now_ms())
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn system_ms() -> i64 {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
 }
 
 pub(super) enum PrepareOutcome {
@@ -642,7 +669,10 @@ pub(super) async fn commit_held_start_mode(
         agent: prepared.agent.clone(),
         lease: prepared.lease.clone(),
         intent: prepared.intent.clone(),
+        completed: OnceLock::new(),
     });
+    let stamp = published.clone();
+    let completion_time = prepared.completion_time();
     let written_restart = restart.clone();
     #[cfg(test)]
     let x6 = prepared
@@ -698,13 +728,15 @@ pub(super) async fn commit_held_start_mode(
         }
         let record = unit.update(written.entity, old_revision)?;
         unit.append_events(&lease.run, &lease.lineage, lease.epoch, &publication.events)?;
-        // The inactive API has only the claim's logical clock. Completion and
-        // reconciliation use that same timestamp until the caller supplies one.
-        unit.finish_intent(intent.id, intent.created_at)?;
+        // Read on the writer, so after every wait for it, and read once: the
+        // reconciliation compares the stored row with this value. Retention
+        // counts from it, so it cannot be the claim time.
+        let completed = *stamp.completed.get_or_init(completion_time);
+        unit.finish_intent(intent.id, completed)?;
         #[cfg(test)]
         if let Some((_, _, _, running, next_task)) = &x6_writer {
             let mut done = intent.clone();
-            done.done_at = Some(intent.created_at);
+            done.done_at = Some(completed);
             assert_eq!(&record, running);
             assert_eq!(
                 unit.get(EntityKind::Task, &lease.task)?.as_ref(),
@@ -1332,6 +1364,8 @@ struct Publication {
     lease: Lease,
     /// As staged: not yet done.
     intent: Intent,
+    /// The completion time the write gave the intent; unset if it never ran.
+    completed: OnceLock<i64>,
 }
 impl Publication {
     async fn stored(
@@ -1343,13 +1377,16 @@ impl Publication {
         let done = view.read_intent(self.intent.id).await?;
         let task = view.get(EntityKind::Task, &self.lease.task).await?;
         let agent = view.get(EntityKind::Agent, &self.lease.agent).await?;
+        let Some(&completed) = self.completed.get() else {
+            return Ok(false);
+        };
         Ok(run.as_ref() == Some(&self.running)
             && lease.is_some_and(|lease| same_lease(&lease, &self.lease))
             && done.is_some_and(|done| {
                 done.id == self.intent.id
                     && done.payload == self.intent.payload
                     && done.created_at == self.intent.created_at
-                    && done.done_at == Some(done.created_at)
+                    && done.done_at == Some(completed)
             })
             && task.as_ref() == Some(&self.task)
             && agent.as_ref() == Some(&self.agent))
