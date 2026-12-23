@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
-use orch_core::store::leases::Lease;
+use orch_core::store::intents::IntentPayload;
+use orch_core::store::leases::{ClaimOutcome, LEASE_MS, Lease, NewLease};
 use orch_core::store::{
     self, Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Storage, StorageExt, WriteWork,
 };
@@ -11,7 +12,7 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
 use orch_proto::ops::Request;
 
-use super::session::{Authenticated, Served, enter};
+use super::session::{self, Authenticated, Served, enter};
 use super::{Authority, DaemonOperation, OpContext, Subject};
 
 pub(super) const PROJECT: &str = "project";
@@ -89,6 +90,27 @@ pub(super) fn storages(root: &tempfile::TempDir) -> [Box<dyn Storage>; 2] {
         Box::new(FileStorage::new(root.path().join("files"))),
         Box::new(SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap()),
     ]
+}
+
+/// The lease of `tsk_1` and `agt_1`, claimed through the port.
+pub(super) async fn claim(storage: &dyn Storage, run: &'static str, now_ms: i64) -> Lease {
+    let result = storage
+        .transaction(owner(PROJECT), Lane::Claims, move |unit| {
+            unit.claim_lease(
+                &NewLease {
+                    task: "tsk_1".into(),
+                    agent: "agt_1".into(),
+                    run: run.into(),
+                },
+                now_ms,
+            )
+        })
+        .await
+        .unwrap();
+    let ClaimOutcome::Granted(lease) = result else {
+        panic!("expected to claim the lease, got {result:?}");
+    };
+    lease
 }
 
 /// Authorization refusals must never reach a port entry.
@@ -481,7 +503,7 @@ async fn each_permitted_call_opens_once_with_the_trusted_caller() {
                 &connection,
                 Some(&record),
                 Subject::Request(&read),
-                |trusted| port.read(trusted),
+                |authority| port.read(authority.caller.clone()),
             )
             .unwrap();
             snapshot.await.unwrap();
@@ -493,7 +515,7 @@ async fn each_permitted_call_opens_once_with_the_trusted_caller() {
                 &connection,
                 Some(&record),
                 Subject::Request(&write),
-                |trusted| port.transaction(trusted, Lane::Entities, |_| Ok(())),
+                |authority| port.transaction(authority.caller.clone(), Lane::Entities, |_| Ok(())),
             )
             .unwrap()
             .await
@@ -508,12 +530,246 @@ async fn each_permitted_call_opens_once_with_the_trusted_caller() {
                 &connection,
                 Some(&record),
                 Subject::Daemon(DaemonOperation::RenewLease),
-                |trusted| port.transaction(trusted, Lane::Claims, |_| Ok(())),
+                |authority| port.transaction(authority.caller.clone(), Lane::Claims, |_| Ok(())),
             )
             .unwrap()
             .await
             .unwrap();
             assert_eq!(port.opens(), (vec![], vec![caller]));
         }
+    }
+}
+
+// -- the entry with the intent and lease handlers ----------------------------
+
+/// Both intent reads refuse without touching the port.
+async fn assert_no_intent_read(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+) {
+    assert_refused(session::read_intent(served, connection, authenticated, &Untouched, 1).await);
+    assert_refused(
+        session::read_pending_intents(served, connection, authenticated, &Untouched, 0, 1).await,
+    );
+}
+
+/// Both lease changes refuse without touching the port.
+async fn assert_no_lease_change(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+) {
+    assert_refused(session::renew_lease(served, connection, authenticated, &Untouched).await);
+    assert_refused(session::release_lease(served, connection, authenticated, &Untouched).await);
+}
+
+#[tokio::test]
+async fn an_owner_without_a_lease_reads_intents_through_one_snapshot_each() {
+    let root = tempfile::tempdir().unwrap();
+    for storage in storages(&root) {
+        let intent = storage
+            .transaction(owner(PROJECT), Lane::Entities, |unit| {
+                unit.add_intent(
+                    &IntentPayload::WorkspaceRemove {
+                        task: "tsk_1".into(),
+                    },
+                    10,
+                )
+            })
+            .await
+            .unwrap();
+        let port = Counted::new(storage.as_ref());
+        for mode in [SessionMode::Normal, SessionMode::ReadOnly] {
+            let connection = session(CallerKind::Cli, mode);
+            let record = authenticated(&connection, owner(PROJECT), None);
+            let served = served(None);
+
+            let one =
+                session::read_intent(&served, &connection, Some(&record), &port, intent.id).await;
+            assert_eq!(one.unwrap(), Some(intent.clone()));
+            assert_eq!(port.opens(), (vec![owner(PROJECT)], vec![]));
+
+            let page =
+                session::read_pending_intents(&served, &connection, Some(&record), &port, 0, 10)
+                    .await;
+            assert_eq!(page.unwrap(), std::slice::from_ref(&intent));
+            assert_eq!(port.opens(), (vec![owner(PROJECT)], vec![]));
+        }
+    }
+}
+
+/// The deadline itself is still held, and the served clock dates the renewal.
+#[tokio::test]
+async fn a_holder_renews_and_releases_at_the_deadline_through_one_write_each() {
+    let root = tempfile::tempdir().unwrap();
+    let connection = cli();
+    for storage in storages(&root) {
+        let storage = storage.as_ref();
+        let port = Counted::new(storage);
+        for caller in [owner(PROJECT), worker()] {
+            let current = claim(storage, "run_1", 10).await;
+            let record = authenticated(&connection, caller.clone(), Some(current.clone()));
+            let at_deadline = Served {
+                now_ms: current.expires_at,
+                ..served(Some(&current))
+            };
+
+            let renewed =
+                session::renew_lease(&at_deadline, &connection, Some(&record), &port).await;
+            let renewed = renewed.unwrap();
+            assert_eq!(
+                renewed,
+                Lease {
+                    expires_at: current.expires_at + LEASE_MS,
+                    ..current.clone()
+                }
+            );
+            assert_eq!(port.opens(), (vec![], vec![caller.clone()]));
+
+            let at_new_deadline = Served {
+                now_ms: renewed.expires_at,
+                ..served(Some(&renewed))
+            };
+            let released =
+                session::release_lease(&at_new_deadline, &connection, Some(&record), &port).await;
+            assert_eq!(released.unwrap(), renewed);
+            assert_eq!(port.opens(), (vec![], vec![caller]));
+            let snapshot = storage.read(owner(PROJECT)).await.unwrap();
+            assert_eq!(snapshot.read_lease(&current.task).await.unwrap(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_changed_or_expired_lease_reaches_no_handler_storage() {
+    let held = held_lease();
+    let changed = |change: fn(&mut Lease)| {
+        let mut current = held.clone();
+        change(&mut current);
+        current
+    };
+    let cases = [
+        ("newer epoch", changed(|l| l.epoch = 2), NOW),
+        (
+            "other lineage",
+            changed(|l| l.lineage = "restored".into()),
+            NOW,
+        ),
+        ("other task", changed(|l| l.task = "tsk_2".into()), NOW),
+        ("other agent", changed(|l| l.agent = "agt_2".into()), NOW),
+        ("other run", changed(|l| l.run = "run_2".into()), NOW),
+        ("one past the deadline", held.clone(), held.expires_at + 1),
+    ];
+    let connection = cli();
+    for (what, current, now_ms) in &cases {
+        // Printed for the case that fails.
+        println!("{what}");
+        let served = Served {
+            now_ms: *now_ms,
+            ..served(Some(current))
+        };
+        for caller in [owner(PROJECT), worker()] {
+            let record = authenticated(&connection, caller, Some(held.clone()));
+            assert_no_lease_change(&served, &connection, Some(&record)).await;
+        }
+        // An owner's connection that is bound to a lease is held to it.
+        let record = authenticated(&connection, owner(PROJECT), Some(held.clone()));
+        assert_no_intent_read(&served, &connection, Some(&record)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_absent_lease_binding_changes_no_lease() {
+    let held = held_lease();
+    let connection = cli();
+    for (what, bound, current) in [
+        ("released", Some(held.clone()), None),
+        ("never bound", None, Some(&held)),
+        ("neither", None, None),
+    ] {
+        println!("{what}");
+        for caller in [owner(PROJECT), worker()] {
+            let record = authenticated(&connection, caller, bound.clone());
+            assert_no_lease_change(&served(current), &connection, Some(&record)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_session_or_project_reaches_no_handler_storage() {
+    let current = held_lease();
+    let here = served(Some(&current));
+    let elsewhere = Served {
+        project: "other",
+        ..here
+    };
+    let connection = cli();
+    let local = authenticated(&connection, owner(PROJECT), Some(current.clone()));
+    let another_connection = authenticated(&cli(), owner(PROJECT), Some(current.clone()));
+    let foreign = authenticated(&connection, owner("other"), Some(current.clone()));
+    for (what, served, record) in [
+        ("no record", &here, None),
+        ("another connection", &here, Some(&another_connection)),
+        ("a caller of another project", &here, Some(&foreign)),
+        ("another served project", &elsewhere, Some(&local)),
+    ] {
+        println!("{what}");
+        assert_no_intent_read(served, &connection, record).await;
+        assert_no_lease_change(served, &connection, record).await;
+    }
+}
+
+#[tokio::test]
+async fn the_matrix_narrows_the_composed_handlers_before_storage() {
+    let current = held_lease();
+    let served = served(Some(&current));
+    let connection = cli();
+    let record = authenticated(&connection, worker(), Some(current.clone()));
+    assert_no_intent_read(&served, &connection, Some(&record)).await;
+    let record = authenticated(&connection, task(), Some(current.clone()));
+    assert_no_intent_read(&served, &connection, Some(&record)).await;
+    assert_no_lease_change(&served, &connection, Some(&record)).await;
+
+    for connection in [
+        session(CallerKind::Mcp, SessionMode::AllowDestructive),
+        session(CallerKind::Agent, SessionMode::Normal),
+    ] {
+        let record = authenticated(&connection, owner(PROJECT), Some(current.clone()));
+        assert_no_intent_read(&served, &connection, Some(&record)).await;
+        assert_no_lease_change(&served, &connection, Some(&record)).await;
+    }
+    let read_only = session(CallerKind::Cli, SessionMode::ReadOnly);
+    let record = authenticated(&read_only, owner(PROJECT), Some(current.clone()));
+    assert_no_lease_change(&served, &read_only, Some(&record)).await;
+}
+
+/// The entry compares against the facts it was served. A lease replaced after
+/// they were read is stopped by the write's own fence.
+#[tokio::test]
+async fn a_lease_replaced_after_the_served_facts_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let connection = cli();
+    for storage in storages(&root) {
+        let storage = storage.as_ref();
+        let original = claim(storage, "run_1", 10).await;
+        let record = authenticated(&connection, owner(PROJECT), Some(original.clone()));
+        let stale = served(Some(&original));
+        session::release_lease(&stale, &connection, Some(&record), storage)
+            .await
+            .unwrap();
+        let replacement = claim(storage, "run_2", 30).await;
+
+        let renew = session::renew_lease(&stale, &connection, Some(&record), storage).await;
+        let release = session::release_lease(&stale, &connection, Some(&record), storage).await;
+        for error in [renew.unwrap_err(), release.unwrap_err()] {
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert_eq!(error.execution, Execution::NotExecuted);
+        }
+        let snapshot = storage.read(owner(PROJECT)).await.unwrap();
+        assert_eq!(
+            snapshot.read_lease(&original.task).await.unwrap(),
+            Some(replacement)
+        );
     }
 }

@@ -1,0 +1,1 @@
+The inactive protocol 3 intent reads and lease renew and release now sit behind that authorized entry, so a changed or lapsed lease is refused before storage is opened. Production requests still use protocol 2 and file storage.
