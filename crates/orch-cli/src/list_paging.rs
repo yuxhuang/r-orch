@@ -16,6 +16,8 @@
 //! the first request, which has no cursor to lose, is the daemon's answer and ends
 //! the walk. It never returns a partial or a repeated list.
 
+pub mod context;
+
 use orch_client::ClientError;
 use orch_proto::error::ErrorBody;
 use orch_proto::v3::page::{Cursor, MAX_LIMIT, Page, is_invalid_cursor};
