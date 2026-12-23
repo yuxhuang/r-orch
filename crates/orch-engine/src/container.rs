@@ -2178,6 +2178,31 @@ pub(crate) mod restart_authority {
             Self::Store(error)
         }
     }
+    impl RenewError {
+        /// For a step whose caller tells a stop from a lost claim by the latch:
+        /// refused by the stop reads as `StaleEpoch`, as it does from `Fenced`.
+        pub(crate) fn into_store(self) -> StoreError {
+            match self {
+                Self::Stopped => StoreError::StaleEpoch,
+                Self::Store(error) => error,
+            }
+        }
+    }
+
+    /// A barrier writes nothing, so nothing of it can be shown durable: an
+    /// unknown commit of one is never a reason to go on.
+    struct BarrierEvidence {
+        caller: Caller,
+    }
+    #[async_trait]
+    impl CommitEvidence for BarrierEvidence {
+        async fn committed(&self, view: &dyn ReadSnapshot) -> orch_core::store::Result<bool> {
+            if view.caller() != &self.caller {
+                return Err(StoreError::StaleEpoch);
+            }
+            Ok(false)
+        }
+    }
 
     /// The outcome of `Authority::release`.
     pub(crate) enum Release {
@@ -2236,12 +2261,13 @@ pub(crate) mod restart_authority {
     }
 
     /// The storage handed to one operation that must not publish after a stop:
-    /// the Running publication and its release readback, a nonempty mail
-    /// acknowledgement. Every `write` is one `ordered` step and is refused as
-    /// `StaleEpoch`; `refused()` tells such a refusal from an independent
-    /// failure. Reads and daemon-owned boundary writes are untouched. The finish owner and the ordinary Failed
-    /// finish of a start never go through it (C-1). Build one per operation:
-    /// its marker names that operation alone.
+    /// a start's claim, and the Running publication and release readback of a
+    /// request that owns its own wait. Every `write` is one `ordered` step and
+    /// is refused as `StaleEpoch`; `refused()` tells such a refusal from an
+    /// independent failure. Reads and daemon-owned writes pass through: one
+    /// that must be ordered goes through `Authority::fenced_owned`. The finish
+    /// owner and the ordinary Failed finish of a start never go through it
+    /// (C-1). Build one per operation: its marker names that operation alone.
     pub(crate) struct Fenced {
         inner: Arc<dyn Storage>,
         guard: Arc<Guard>,
@@ -2280,9 +2306,10 @@ pub(crate) mod restart_authority {
             work: WriteWork,
             evidence: Arc<dyn CommitEvidence>,
         ) -> orch_core::store::Result<()> {
-            // Only the start's boundary write that settles an unknown commit
-            // is daemon-owned here. It changes no row, and ordering it would
-            // turn an unknown commit into an unsettled one: it passes through.
+            // Passed through unordered. The start's boundary write that settles
+            // an unknown commit changes no row, and ordering it would turn an
+            // unknown commit into an unsettled one. A daemon-owned write that
+            // must be ordered goes through `Authority::fenced_owned`.
             self.inner
                 .write_daemon_owned(caller, lane, work, evidence)
                 .await
@@ -2606,6 +2633,44 @@ pub(crate) mod restart_authority {
                 Err(_) if refused.load(Ordering::Acquire) => Err(RenewError::Stopped),
                 Err(error) => Err(RenewError::Store(error)),
             }
+        }
+        /// One daemon-owned write ordered with the stop (#935). It has no
+        /// admission deadline and is not withdrawn when its caller stops
+        /// waiting; a full writer queue still refuses it at once.
+        pub(crate) async fn fenced_owned(
+            &self,
+            storage: &dyn Storage,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> Result<(), RenewError> {
+            if self.stopped() {
+                return Err(RenewError::Stopped);
+            }
+            let refused = Arc::new(AtomicBool::new(false));
+            let step = ordered(self.guard.clone(), refused.clone(), work);
+            let settled = storage
+                .write_daemon_owned(caller, lane, Box::new(step), evidence)
+                .await;
+            if refused.load(Ordering::Acquire) {
+                return Err(RenewError::Stopped);
+            }
+            settled.map_err(RenewError::Store)
+        }
+        /// A daemon-owned step that changes nothing, ordered with the stop and
+        /// after every write the writer already holds. `check` reads only.
+        pub(crate) async fn fenced_barrier(
+            &self,
+            storage: &dyn Storage,
+            caller: Caller,
+            check: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send + 'static,
+        ) -> Result<(), RenewError> {
+            let evidence = Arc::new(BarrierEvidence {
+                caller: caller.clone(),
+            });
+            self.fenced_owned(storage, caller, Lane::Entities, Box::new(check), evidence)
+                .await
         }
         /// Release the held child unless the stop is latched. The latch is read
         /// and the synchronous release transition performed under the lock a

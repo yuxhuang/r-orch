@@ -970,6 +970,14 @@ fn storage_failed() -> Store {
     ))
 }
 
+/// What a daemon-owned write answers when its COMMIT was unknown and its
+/// evidence shows nothing durable.
+fn not_committed() -> Store {
+    Store::Backend(typed::Core::DomainOther(
+        "daemon write did not commit".into(),
+    ))
+}
+
 /// Why a dispatch was not admitted, from the error's own typed failure.
 fn refused(error: &NativeDispatchError) -> Failure {
     error.typed()
@@ -4353,7 +4361,7 @@ async fn an_ambiguous_receipt_releases_only_after_the_fresh_snapshot_matches_exa
     let completion = finished(job).await;
     expect(
         &completion,
-        &refused_after_claim(Reached::CommitUnknown, Start::Store(storage_failed())),
+        &refused_after_claim(Reached::CommitUnknown, Start::Store(not_committed())),
     )
     .unwrap();
     assert!(
@@ -4394,7 +4402,7 @@ async fn an_ambiguous_release_check_never_releases_the_original_helper() {
         let completion = finished(job).await;
         expect(
             &completion,
-            &refused_after_claim(Reached::RunningConfirmed, Start::Store(storage_failed())),
+            &refused_after_claim(Reached::RunningConfirmed, Start::Store(not_committed())),
         )
         .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
         assert!(!observer.alive(&held.helper), "{fault:?}");

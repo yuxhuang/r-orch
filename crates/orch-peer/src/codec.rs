@@ -12,6 +12,7 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME_BYTES: usize = orch_proto::frame::MAX_FRAME_BYTES;
+pub(crate) const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Call from a dedicated reader task: dropping a partially read frame is a
 /// connection close. The allocation never grows beyond the frame limit.
@@ -188,21 +189,26 @@ fn outbound_frames(frame: &Frame) -> Vec<Frame> {
     }
 }
 
+pub(crate) fn encode_frame(frame: &Frame) -> io::Result<Option<Vec<u8>>> {
+    match ndjson::encode(frame, MAX_FRAME_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(CodecError::Oversize { .. }) => {
+            tracing::warn!("Skip locally produced outbound frame with oversized envelope");
+            Ok(None)
+        }
+        Err(CodecError::Io(error)) => Err(error),
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> io::Result<()> {
     for frame in outbound_frames(frame) {
-        let bytes = match ndjson::encode(&frame, MAX_FRAME_BYTES) {
-            Ok(bytes) => bytes,
-            Err(CodecError::Oversize { .. }) => {
-                tracing::warn!("Skip locally produced outbound frame with oversized envelope");
-                continue;
-            }
-            Err(CodecError::Io(error)) => return Err(error),
-            Err(error) => return Err(io::Error::other(error)),
-        };
         // Only transport errors terminate a session, never local frame size.
-        tokio::time::timeout(std::time::Duration::from_secs(5), writer.write_all(&bytes))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer write timed out"))??;
+        if let Some(bytes) = encode_frame(&frame)? {
+            tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(&bytes))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer write timed out"))??;
+        }
     }
     Ok(())
 }

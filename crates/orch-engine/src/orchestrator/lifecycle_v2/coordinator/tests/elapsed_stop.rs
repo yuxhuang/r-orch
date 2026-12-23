@@ -15,6 +15,8 @@ use crate::container::restart_authority::{Authority, RenewError};
 use orch_core::clock::{ElapsedOrigin, ElapsedSample};
 use orch_infra::clock::ElapsedSource;
 
+mod owned_writes;
+
 const BOOT: &str = "00000000-0000-4000-8000-000000000001";
 
 #[derive(Debug, Clone)]
@@ -854,39 +856,46 @@ async fn a_nonempty_mail_acknowledgement_after_a_stop_is_not_sent() {
         .unwrap();
     let lease = lease_literal();
     // No mail, no write: nothing for a stop to suppress.
-    let none =
-        crate::orchestrator::lifecycle_v2::assembly::acknowledge(&deps, &pending, &lease, vec![])
-            .await;
+    let none = crate::orchestrator::lifecycle_v2::assembly::acknowledge(
+        &deps,
+        &pending,
+        &lease,
+        vec![],
+        Some(&authority),
+    )
+    .await;
     assert!(none.is_ok());
     // Control: before the stop the acknowledgement runs its own checks (the
     // synthetic run and lease are not real, so they refuse it itself) and the
-    // operation is not marked as the stop.
-    let before = authority.fence(f.storage.clone());
+    // refusal is not the stop's.
     let own = crate::orchestrator::lifecycle_v2::assembly::acknowledge(
-        &deps.rebound(before.clone()),
+        &deps,
         &pending,
         &lease,
         vec![pending.clone()],
-    )
-    .await;
-    assert!(matches!(own, Err(StoreError::StaleEpoch)), "{own:?}");
-    assert!(!before.refused());
-
-    script.set(Reading::at(900));
-    assert!(authority.sample().is_err());
-    let after = authority.fence(f.storage.clone());
-    let suppressed = crate::orchestrator::lifecycle_v2::assembly::acknowledge(
-        &deps.rebound(after.clone()),
-        &pending,
-        &lease,
-        vec![pending.clone()],
+        Some(&authority),
     )
     .await;
     assert!(
-        matches!(suppressed, Err(StoreError::StaleEpoch)),
-        "{suppressed:?}"
+        matches!(own, Err(RenewError::Store(StoreError::StaleEpoch))),
+        "{:?}",
+        own.map_err(RenewError::into_store)
     );
-    assert!(after.refused(), "the refusal is the stop's");
+
+    script.set(Reading::at(900));
+    assert!(authority.sample().is_err());
+    let suppressed = crate::orchestrator::lifecycle_v2::assembly::acknowledge(
+        &deps,
+        &pending,
+        &lease,
+        vec![pending.clone()],
+        Some(&authority),
+    )
+    .await;
+    assert!(
+        matches!(suppressed, Err(RenewError::Stopped)),
+        "the refusal is the stop's"
+    );
     let row = f
         .storage
         .read(caller())
@@ -1590,14 +1599,7 @@ impl Storage for LatchAfterReadback {
         work: WriteWork,
     ) -> orch_core::store::Result<()> {
         let written = self.inner.write(caller, lane, work).await;
-        if lane == Lane::Entities && written.is_ok() {
-            if let Some(slot) = &self.at_latch {
-                *slot.lock().unwrap() = Some(running_state(self.inner.as_ref()).await);
-            }
-            self.script.set(Reading::at(900));
-            assert!(self.authority.sample().is_err());
-        }
-        written
+        self.latch_after(lane, written).await
     }
     async fn write_daemon_owned(
         &self,
@@ -1606,9 +1608,28 @@ impl Storage for LatchAfterReadback {
         work: WriteWork,
         evidence: Arc<dyn CommitEvidence>,
     ) -> orch_core::store::Result<()> {
-        self.inner
+        // The readback is a daemon-owned barrier.
+        let written = self
+            .inner
             .write_daemon_owned(caller, lane, work, evidence)
-            .await
+            .await;
+        self.latch_after(lane, written).await
+    }
+}
+impl LatchAfterReadback {
+    async fn latch_after(
+        &self,
+        lane: Lane,
+        written: orch_core::store::Result<()>,
+    ) -> orch_core::store::Result<()> {
+        if lane == Lane::Entities && written.is_ok() {
+            if let Some(slot) = &self.at_latch {
+                *slot.lock().unwrap() = Some(running_state(self.inner.as_ref()).await);
+            }
+            self.script.set(Reading::at(900));
+            assert!(self.authority.sample().is_err());
+        }
+        written
     }
 }
 
@@ -1980,8 +2001,9 @@ async fn accepted_revocation_after_final_observation(revocation: Revocation) {
             };
             assert_eq!((&record.run, record.epoch), (&lease.run, lease.epoch));
             assert!(runtime.finish.holds_unconfirmed_finish(record).await);
-            assert_eq!(writes.submits.load(Ordering::SeqCst), 1);
-            assert_eq!(writes.executes.load(Ordering::SeqCst), 1);
+            // The confirmation barrier, then the one finish.
+            assert_eq!(writes.submits.load(Ordering::SeqCst), 2);
+            assert_eq!(writes.executes.load(Ordering::SeqCst), 2);
         };
         tokio::select! {
             result = &mut settlement => panic!("X4a: cancelled finish returned before readback: {result:?}"),
@@ -1991,7 +2013,7 @@ async fn accepted_revocation_after_final_observation(revocation: Revocation) {
         }
         cut.release.notify_one();
         assert!(matches!(settlement.await.unwrap(), Outcome::Cancelled));
-        assert_eq!(writes.executes.load(Ordering::SeqCst), 1);
+        assert_eq!(writes.executes.load(Ordering::SeqCst), 2);
         assert!(spool.select().await.unwrap().selected.is_none());
         assert_eq!(runtime.finish.report().await.removed, 1);
         assert_eq!(released.load(Ordering::SeqCst), 0);
@@ -2096,8 +2118,8 @@ impl FinishSpool for SpySpool {
     }
 }
 
-/// Fails every write the confirmation makes, as a writer queue under pressure
-/// would, and passes everything else on.
+/// Refuses every write the confirmation makes, as a full writer queue would,
+/// and passes reads on.
 struct Overloaded(Arc<dyn Storage>);
 #[async_trait::async_trait]
 impl Storage for Overloaded {
@@ -2111,14 +2133,14 @@ impl Storage for Overloaded {
     }
     async fn write_daemon_owned(
         &self,
-        caller: Caller,
-        lane: Lane,
-        work: WriteWork,
-        evidence: Arc<dyn CommitEvidence>,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn CommitEvidence>,
     ) -> orch_core::store::Result<()> {
-        self.0
-            .write_daemon_owned(caller, lane, work, evidence)
-            .await
+        Err(StoreError::Backend(orch_core::Error::other(
+            "synthetic writer overload",
+        )))
     }
 }
 
@@ -4064,7 +4086,7 @@ mod per_step {
         let owed = [
             "sample:s1#1:writer:read",
             "mark:begin",
-            "queue:1:Entities",
+            "queue:1:Entities:owned",
             "enter:1",
             "sample:s1#2:step1:read",
             "leave:1:ok:open",

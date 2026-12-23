@@ -17,11 +17,12 @@ use crate::container::{
     RetryDiagnosticScratch,
     finish_spool::port::{FinishPolicy, FinishRecord, FinishSpool, RetryObservation},
     held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
-    restart_authority::{RenewError, observe_not_started},
+    restart_authority::{Authority, RenewError, observe_not_started},
 };
 use crate::run_events::RunEventSequence;
 mod disposal;
 mod expiry;
+pub(super) mod preparing;
 mod recovery;
 mod renewal;
 use disposal::{Disposals, PendingDisposal};
@@ -76,9 +77,9 @@ pub(super) struct Dependencies {
     #[cfg(test)]
     pub drop_completion_workspace: bool,
 }
+#[cfg(test)]
 impl Dependencies {
-    /// The same dependencies over another storage: the one an operation that
-    /// must not settle after a stop writes through.
+    /// The same dependencies over another storage.
     fn rebound(&self, storage: Arc<dyn Storage>) -> Self {
         Self {
             storage,
@@ -498,6 +499,10 @@ pub(super) struct Seams {
     x6_start: std::sync::Mutex<Option<Arc<start::X6Start>>>,
     pub(super) before_delivery: StartBarrier,
     pub(super) after_delivery: StartBarrier,
+    /// Told when a finished run is about to wait for the serial gate.
+    completion_waiting: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+    /// What is left of this run's grace from its next grace-bounded step.
+    grace_left: std::sync::Mutex<Option<std::time::Duration>>,
     pub(super) before_criterion_delivery: StartBarrier,
     pub(super) after_criterion_delivery: StartBarrier,
     pub(super) launch_observer:
@@ -716,6 +721,12 @@ impl Control {
     }
 
     #[cfg(test)]
+    fn cut_grace(&self, grace: &mut SupervisionGrace) {
+        if let Some(left) = self.seams.grace_left.lock().unwrap().take() {
+            grace.deadline = tokio::time::Instant::now() + left;
+        }
+    }
+    #[cfg(test)]
     pub(super) async fn after_delivery(&self) {
         Self::start_barrier(&self.seams.after_delivery).await;
     }
@@ -849,6 +860,25 @@ struct Continuations {
     // A fresh token per publication. A scan retains its token, so a later
     // publication cannot compare equal even after a publication is withdrawn.
     supervision_publication: std::sync::Mutex<Arc<()>>,
+    /// Completions waiting for the serial gate. A start that waits out a
+    /// refused open while it holds that gate gives up when one arrives (#935).
+    completions_waiting: tokio::sync::watch::Sender<usize>,
+    /// Read-held by each mail task until its write has settled and its event
+    /// is out, so `shutdown` can wait for one its worker stopped waiting for.
+    mail_writes: Arc<tokio::sync::RwLock<()>>,
+}
+/// One completion's place in `Continuations::completions_waiting`.
+struct AwaitingGate<'a>(&'a tokio::sync::watch::Sender<usize>);
+impl<'a> AwaitingGate<'a> {
+    fn enter(waiting: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        waiting.send_modify(|count| *count += 1);
+        Self(waiting)
+    }
+}
+impl Drop for AwaitingGate<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 impl Continuations {
     fn publish_supervision(
@@ -1373,6 +1403,8 @@ impl Runtime {
         let _expiry = self.expiry_pass.lock().await;
         let mut report = self.drain().await;
         report.stopping = true;
+        // Every worker is joined, so no new mail task can start.
+        drop(self.continuations.mail_writes.write().await);
         match self.finish.shutdown().await {
             Ok(finish) => report.finish = finish,
             Err(_) => report.failed += 1,
@@ -1659,6 +1691,7 @@ async fn execute(
     let fence = authority
         .as_ref()
         .map(|authority| authority.fence(deps.storage.clone()));
+    let completions_waiting = &continuations.completions_waiting;
     let started = start::start_adapter_lifecycle(
         start::StartContext {
             storage: match &fence {
@@ -1709,8 +1742,18 @@ async fn execute(
                 // holds for it, read before there is a child to read from, so a
                 // failed read releases none. The publication below carries no
                 // event. No stop record exists yet (R139), so its high is zero.
+                // #935: the claim is committed and no child exists, so a refused
+                // snapshot open goes again while the claim still stands.
+                let claimed = preparing::Claimed {
+                    storage: deps.storage.as_ref(),
+                    caller: &deps.caller,
+                    lease: &prepared.lease,
+                    cancellation: &token,
+                    authority: authority.as_deref(),
+                    waiting: completions_waiting,
+                };
                 let numbers = RunEventSequence::restart(
-                    deps.storage.read(deps.caller.clone()).await?.as_ref(),
+                    claimed.snapshot("events").await?.as_ref(),
                     &prepared.lease.run,
                     0,
                 )
@@ -1731,8 +1774,9 @@ async fn execute(
                         (project_root.display().to_string(), None)
                     }
                 };
+                let agents = &selected.agents;
                 let prompt =
-                    super::assembly::prepare(&deps, task, agent, &display, &selected.agents)
+                    super::assembly::prepare(&deps, &claimed, task, agent, &display, agents)
                         .await?;
                 let mut env = agent
                     .config
@@ -1911,37 +1955,49 @@ async fn execute(
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
     // A nonempty acknowledgement after a stop is not sent: the worker resends
     // (#721). It is one write ordered with the stop, so a refusal names the
-    // stop and nothing else.
-    let acknowledgement = match authority.as_ref() {
-        Some(authority) if !mail.is_empty() => {
-            let fence = authority.fence(deps.storage.clone());
-            let bound = deps.rebound(fence.clone());
-            let result = grace
-                .bounded(super::assembly::acknowledge(&bound, &run, &lease, mail))
-                .await;
-            match result {
-                Ok(result) => (result, fence.refused()),
-                Err(expired) => {
-                    let reaped = supervised.reap().await;
-                    return Err(after_reap(reaped, Some(expired.into()), &None, false)
-                        .expect("expired supervision always fails"));
-                }
+    // stop and nothing else. The write and its `MessageDelivered` belong to a
+    // task of their own (#935): a grace that ends meanwhile ends only the
+    // waiting here.
+    let graced = authority.is_some() && !mail.is_empty();
+    // The task starts at the first poll, so a grace already over sends nothing.
+    let write = async {
+        let owned = continuations.mail_writes.clone().read_owned().await;
+        let (deps, run, lease) = (deps.clone(), run.clone(), lease.clone());
+        let authority = authority.clone();
+        let task = tokio::spawn(async move {
+            let _owned = owned;
+            super::assembly::acknowledge(&deps, &run, &lease, mail, authority.as_deref()).await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => {
+                Err(StoreError::Backend(orch_core::Error::other(error.to_string())).into())
             }
         }
-        _ => (
-            super::assembly::acknowledge(&deps, &run, &lease, mail).await,
-            false,
-        ),
     };
-    if let (Err(primary), refused) = acknowledgement {
+    let acknowledgement = if graced {
+        #[cfg(test)]
+        control.cut_grace(&mut grace);
+        match grace.bounded(write).await {
+            Ok(result) => result,
+            Err(expired) => {
+                let reaped = supervised.reap().await;
+                return Err(after_reap(reaped, Some(expired.into()), &None, false)
+                    .expect("expired supervision always fails"));
+            }
+        }
+    } else {
+        write.await
+    };
+    if let Err(failure) = acknowledgement {
         let cleanup = supervised.reap().await.err();
-        return Err(if refused {
-            Error::elapsed_stopped(None, cleanup)
-        } else {
-            Error::Mail {
+        return Err(match failure {
+            RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
+            RenewError::Store(primary) => Error::Mail {
                 primary: Box::new(primary),
                 cleanup,
-            }
+            },
         });
     }
     let mut collector = std::mem::take(&mut *collector.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2192,17 +2248,27 @@ async fn execute(
     let ended_runtime = clock.elapsed().as_millis() as u64;
     // Keep the lock after confirmation through the first completion effect.
     // A proven refusal releases it during the wait so other jobs can settle.
+    // The child is reaped, so waiting for the lock spends no grace (#935).
     let _completion_gate = if renewing {
+        let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
+        let mut gate_wait = GATE_WAIT;
+        #[cfg(test)]
+        control.cut_grace(&mut grace);
         loop {
-            let (guard, confirmed, not_started) = grace
+            grace
+                .bounded(tokio::time::sleep_until(grace.retry_at))
+                .await?;
+            #[cfg(test)]
+            if let Some(send) = control.seams.completion_waiting.lock().unwrap().take() {
+                let _ = send.send(());
+            }
+            let guard = grace.wait_for_gate(&serial, &mut gate_wait).await?;
+            let (confirmed, not_started) = grace
                 .bounded(async {
-                    tokio::time::sleep_until(grace.retry_at).await;
-                    let guard = serial.lock().await;
-                    grace.ensure_open()?;
                     #[cfg(test)]
                     control
                         .observe_supervision(SupervisionEvent::CompletionSubmitted(lease.clone()));
-                    let (confirmed, not_started) = observe_not_started(confirm_completion(
+                    observe_not_started(confirm_completion(
                         &deps,
                         authority.as_deref(),
                         true,
@@ -2211,10 +2277,9 @@ async fn execute(
                         evidence.as_ref(),
                         &error,
                     ))
-                    .await;
-                    Ok::<_, StoreError>((guard, confirmed, not_started))
+                    .await
                 })
-                .await??;
+                .await?;
             if matches!(confirmed, Err(Error::Store(StoreError::Backend(_)))) && not_started {
                 grace.defer();
                 #[cfg(test)]
@@ -2256,7 +2321,7 @@ async fn execute(
                     return Err(Error::Store(error));
                 }
             }
-            super::completion::authorized(&deps, &run, &lease)
+            super::completion::authorized(&deps, &run, &lease, "capture", &token)
                 .await
                 .map(|row| {
                     let Entity::Task(task) = row.entity else {
@@ -2519,6 +2584,8 @@ impl Control {
 const RENEWAL_TICK: Duration = Duration::from_secs(1);
 const SUPERVISION_GRACE: Duration =
     Duration::from_millis(orch_core::store::leases::LEASE_MS as u64 / 2);
+/// The most a reaped run waits for the serial gate, over all its attempts.
+const GATE_WAIT: Duration = Duration::from_secs(60);
 
 pub(super) struct SupervisionGrace {
     deadline: tokio::time::Instant,
@@ -2620,10 +2687,32 @@ impl SupervisionGrace {
         self.refusals = self.refusals.saturating_add(1);
         tracing::debug!(
             refusals = self.refusals,
-            "supervised write refused before starting"
+            "supervised storage step refused before starting"
         );
         self.retry_at = tokio::time::Instant::now() + RENEWAL_TICK;
         self.retry_at
+    }
+
+    /// The serial gate for a reaped run's confirmation. Nothing is at risk
+    /// while it waits, so the wait is added back to the grace (#935). `left`
+    /// caps the waiting in total; at the cap the grace counts as expired.
+    async fn wait_for_gate<'a>(
+        &mut self,
+        serial: &'a Mutex<()>,
+        left: &mut Duration,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'a, ()>, StoreError> {
+        // A free gate is no wait: the cutoff stays exactly where it was.
+        if let Ok(guard) = serial.try_lock() {
+            return Ok(guard);
+        }
+        let asked = tokio::time::Instant::now();
+        let guard = tokio::time::timeout(*left, serial.lock())
+            .await
+            .map_err(|_| supervision_expired())?;
+        let waited = asked.elapsed();
+        *left = left.saturating_sub(waited);
+        self.deadline += waited;
+        Ok(guard)
     }
 
     fn ensure_open(&self) -> std::result::Result<(), StoreError> {
@@ -2941,7 +3030,8 @@ fn admit_terminal(control: &Control, failure: &start::ClaimFailure, latched: boo
 
 /// The same-session confirmation of a claim whose start failed after Running
 /// may have been published: its session is active and its exact lease is still
-/// held. One writer step ordered with the stop, like every confirmation.
+/// held. One daemon-owned barrier ordered with the stop (#935): a busy writer
+/// is waited for, not taken as an unconfirmed start.
 async fn confirm_claim(
     deps: &Dependencies,
     authority: &crate::container::restart_authority::Authority,
@@ -2950,7 +3040,7 @@ async fn confirm_claim(
     let session = authority.session.clone();
     let lease = lease.clone();
     authority
-        .fenced(deps.storage.as_ref(), deps.caller.clone(), move |unit| {
+        .fenced_barrier(deps.storage.as_ref(), deps.caller.clone(), move |unit| {
             if unit.get_restart_session()?.as_ref() != Some(&session)
                 || unit
                     .get_lease(&lease.task)?

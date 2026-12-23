@@ -16,8 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 mod disposal;
 mod elapsed_stop;
 mod event_numbering;
+mod grace_waits;
 mod interrupted_usage;
+mod preparing_overload;
 mod prespawn_usage;
+mod read_overload;
 mod regressions;
 mod renewal_overload;
 mod supervision_grace;
@@ -388,6 +391,19 @@ impl Storage for PausedReceipt {
         work: WriteWork,
         evidence: Arc<dyn CommitEvidence>,
     ) -> orch_core::store::Result<()> {
+        // A daemon-owned Claims write is the Running publication: the second
+        // Claims write of a start, whose receipt is paused.
+        if lane == Lane::Claims {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await?;
+            if n == 1 {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            return Ok(());
+        }
         let n = if lane == Lane::Entities {
             self.entities.fetch_add(1, Ordering::SeqCst)
         } else {
@@ -3219,7 +3235,6 @@ exit 72"#.into());
             let cut = Arc::new(start::X6Start {
                 process: identity.clone(),
                 claim,
-                writer,
                 readback: Default::default(),
                 confirm: tokio::sync::Semaphore::new(0),
             });

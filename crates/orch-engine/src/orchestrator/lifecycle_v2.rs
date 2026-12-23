@@ -38,6 +38,8 @@ mod permanent_failure;
     reason = "inactive R28 replay awaits restart ownership acceptance"
 )]
 pub(crate) mod process_stop;
+#[cfg(target_os = "linux")]
+pub(crate) mod read_open;
 mod session;
 #[allow(
     dead_code,

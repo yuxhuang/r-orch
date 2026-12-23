@@ -128,7 +128,7 @@ pub(super) async fn run(
     criteria: &[ReviewCriterion],
 ) -> Result<Report> {
     let token = control.cancellation();
-    super::completion::authorized(deps, run, lease).await?;
+    super::completion::authorized(deps, run, lease, "criteria", token).await?;
     if criteria.is_empty() {
         return Ok(Report::none());
     }
@@ -143,7 +143,7 @@ pub(super) async fn run(
                 .into(),
         };
         collector.push(orch_domain::RunEvent{timestamp:deps.clock.now_iso(),event_type:orch_domain::RunEventType::Error,data:serde_json::json!({"stage":"completion_criteria","executed":false,"reason":"original_checked_workspace_unavailable"})})?;
-        persist(deps, run, lease, &mut report).await?;
+        persist(deps, run, lease, &mut report, token).await?;
         return Ok(report);
     };
     let mut ordered = criteria.to_vec();
@@ -158,7 +158,7 @@ pub(super) async fn run(
         if token.is_cancelled() {
             break;
         }
-        super::completion::authorized(deps, run, lease).await?;
+        super::completion::authorized(deps, run, lease, "criterion", token).await?;
         if token.is_cancelled() {
             break;
         }
@@ -222,7 +222,9 @@ pub(super) async fn run(
         let identity = child.identity().clone();
         // This is a completion command, not another agent run. The current owner,
         // exact live lease/run and original directory authorize this single release.
-        let authority = super::completion::authorized(deps, run, lease).await.err();
+        let authority = super::completion::authorized(deps, run, lease, "criterion-release", token)
+            .await
+            .err();
         #[cfg(test)]
         control.seam(|seams| &seams.criterion_before_release);
         if authority.is_some() || token.is_cancelled() {
@@ -392,7 +394,7 @@ pub(super) async fn run(
         results,
         summary,
     };
-    persist(deps, run, lease, &mut report).await?;
+    persist(deps, run, lease, &mut report, token).await?;
     Ok(report)
 }
 async fn persist(
@@ -400,8 +402,10 @@ async fn persist(
     run: &Record,
     lease: &Lease,
     report: &mut Report,
+    cancellation: &CancellationToken,
 ) -> Result<()> {
-    let before = super::completion::authorized(deps, run, lease).await?;
+    let before =
+        super::completion::authorized(deps, run, lease, "criteria-persist", cancellation).await?;
     let mut after = before.clone();
     let Entity::Task(task) = &mut after.entity else {
         unreachable!()

@@ -15,7 +15,11 @@
 //! - fatal, closing the session: transport, the handshake, and "expected sync".
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context as PollContext, Poll};
 use std::time::Duration;
 
 use orch_core::adapter::AgentEvent;
@@ -30,15 +34,15 @@ use orch_infra::storage::{
     fs_utils::{owner_only, read_json, write_json_with_mode},
     remote::validate_snapshot,
 };
-use tokio::io::BufReader;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::codec::read_frame;
 use crate::protocol::{Frame, PROTOCOL, SyncItem};
-use crate::{AbortOnDrop, Context};
+use crate::{AbortOnDrop, Context, Shutdown};
 
 const RING_CAPACITY: usize = 1000;
 /// The most bytes one execution's replay ring may charge. Each entry is
@@ -72,6 +76,7 @@ const RING_ENTRY_OVERHEAD: usize = 512;
 const _: () = assert!(crate::codec::MAX_FRAME_BYTES + RING_ENTRY_OVERHEAD <= RING_BYTES);
 const DEAD_AFTER: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(5);
+const LIVE_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 // Includes the controller and replaced sessions still shutting down. Admission
 // happens before accept/spawn, so incomplete hellos cannot each allocate 1 MiB
 // or consume a descriptor without a bound. An active controller leaves room
@@ -242,11 +247,89 @@ impl Drop for Supervision {
     }
 }
 
+/// Stop an in-flight write when the reader ends or a new session takes over.
+struct SessionWriter<'a, W> {
+    inner: W,
+    stop: &'a Shutdown,
+    cancelled: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+}
+
+impl<'a, W> SessionWriter<'a, W> {
+    fn new(inner: W, stop: &'a Shutdown) -> Self {
+        Self {
+            inner,
+            stop,
+            cancelled: Box::pin(stop.cancelled()),
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for SessionWriter<'_, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut PollContext<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::other("peer session ended")));
+        }
+        // Order each socket write with takeover, including on another runtime
+        // thread. The watch guard covers a single poll, never a network wait.
+        let stopping = self.stop.0.borrow();
+        if *stopping {
+            return Poll::Ready(Err(io::Error::other("peer session ended")));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut PollContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut PollContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+enum DrainStatus {
+    Complete,
+    Expired { line_tail: Vec<u8> },
+}
+
+struct LiveOutput {
+    events: broadcast::Receiver<(String, Frame)>,
+    // A frame taken from the receiver whose write never started.
+    pending: Option<(String, Frame)>,
+}
+
+impl LiveOutput {
+    fn new(events: broadcast::Receiver<(String, Frame)>) -> Self {
+        Self {
+            events,
+            pending: None,
+        }
+    }
+
+    async fn recv(&mut self) -> std::result::Result<(String, Frame), broadcast::error::RecvError> {
+        match self.pending.take() {
+            Some(event) => Ok(event),
+            None => self.events.recv().await,
+        }
+    }
+
+    fn try_recv(&mut self) -> std::result::Result<(String, Frame), broadcast::error::TryRecvError> {
+        match self.pending.take() {
+            Some(event) => Ok(event),
+            None => self.events.try_recv(),
+        }
+    }
+}
+
 struct Controller {
     instance_id: String,
     name: String,
     generation: u64,
-    cancel: watch::Sender<bool>,
+    cancel: Shutdown,
 }
 
 #[derive(Default)]
@@ -260,22 +343,22 @@ impl SessionSlot {
         &mut self,
         instance_id: &str,
         name: &str,
-    ) -> std::result::Result<(u64, watch::Receiver<bool>), String> {
+    ) -> std::result::Result<(u64, Shutdown), String> {
         if let Some(current) = &self.controller {
             if current.instance_id != instance_id {
                 return Err(current.name.clone());
             }
-            let _ = current.cancel.send(true);
+            current.cancel.stop();
         }
         self.generation += 1;
-        let (cancel, receiver) = watch::channel(false);
+        let cancel = Shutdown::default();
         self.controller = Some(Controller {
             instance_id: instance_id.into(),
             name: name.into(),
             generation: self.generation,
-            cancel,
+            cancel: cancel.clone(),
         });
-        Ok((self.generation, receiver))
+        Ok((self.generation, cancel))
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -1056,7 +1139,15 @@ impl Listener {
         socket
             .set_nodelay(true)
             .map_err(|e| Error::other(format!("peer socket: {e}")))?;
-        let (read, mut write) = socket.into_split();
+        let (read, write) = socket.into_split();
+        self.connection_io(read, write, addr).await
+    }
+
+    async fn connection_io<R, W>(&self, read: R, mut write: W, addr: &str) -> Result<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin,
+    {
         let mut read = BufReader::new(read);
         let hello = timeout(DEAD_AFTER, self.ctx().stop.io(read_frame(&mut read)))
             .await
@@ -1120,7 +1211,7 @@ impl Listener {
                 .await?;
             return Ok(());
         }
-        let (generation, mut cancelled) = {
+        let (generation, session_stop) = {
             let mut slot = self.session().lock().await;
             if let Some(current) = &slot.controller
                 && current.instance_id != instance_id
@@ -1137,6 +1228,7 @@ impl Listener {
             slot.claim(&instance_id, &name)
                 .expect("admission checked while holding session lock")
         };
+        let mut write = SessionWriter::new(write, &session_stop);
         let result = async {
             let mut agents = self.ctx().local_agents().await?;
             self.write(
@@ -1161,16 +1253,24 @@ impl Listener {
             .await?;
             // The reader owns its partial line across timer/notification wakeups.
             let (incoming, mut frames) = mpsc::channel(32);
+            let (reader_done, mut read_result) = oneshot::channel();
+            let reader_stop = session_stop.clone();
             let mut reader_task = AbortOnDrop(tokio::spawn(async move {
-                loop {
-                    let frame = read_frame(&mut read).await;
-                    let ended = !matches!(&frame, Ok(Some(_)));
-                    if incoming.send(frame).await.is_err() || ended {
-                        break;
+                let result = loop {
+                    match read_frame(&mut read).await {
+                        Ok(Some(frame)) => {
+                            if incoming.send(frame).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break Ok(()),
+                        Err(error) => break Err(Error::other(format!("peer frame: {error}"))),
                     }
-                }
+                };
+                let _ = reader_done.send(result);
+                reader_stop.stop();
             }));
-            let mut events = self.events().subscribe();
+            let mut events = LiveOutput::new(self.events().subscribe());
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_frame = Instant::now();
@@ -1182,14 +1282,9 @@ impl Listener {
                     tokio::select! {
                         biased;
                         () = self.ctx().stop.cancelled() => return Ok(()),
-                        _ = cancelled.changed() => return Ok(()),
+                        () = session_stop.cancelled() => return Ok(()),
                         frame = frames.recv() => {
-                            let Some(frame) = frame else {
-                                return Ok(());
-                            };
-                            let Some(mut frame) = frame
-                                .map_err(|e| Error::other(format!("peer frame: {e}")))?
-                            else {
+                            let Some(mut frame) = frame else {
                                 return Ok(());
                             };
                             if execution_authority != Some(1) {
@@ -1210,20 +1305,22 @@ impl Listener {
                                 .await?;
                                 return Ok(());
                             }
+                            let syncing = matches!(&frame, Frame::Sync { .. });
                             let replies = {
                                 let slot = self.session().lock().await;
                                 if !slot.is_current(generation) {
                                     return Ok(());
                                 }
-                                if matches!(&frame, Frame::Sync { .. }) {
+                                if syncing {
                                     synced = true;
                                     sent.clear();
                                 }
                                 self.handle_ordered(&instance_id, &name, frame).await?
                             };
-                            for frame in replies {
-                                self.write(&mut write, &frame).await?;
-                            }
+                            // Reconnect Sync precedes the controller's Attach replay.
+                            // Forwarding live output here can overtake that replay.
+                            let live = (!syncing).then_some(&mut events);
+                            self.write_replies(&mut write, &instance_id, live, replies).await?;
                         }
                         event = events.recv(), if synced => {
                             match event {
@@ -1268,9 +1365,7 @@ impl Listener {
                                 }
                                 self.updates(&instance_id, &name, &mut sent).await
                             };
-                            for frame in updates {
-                                self.write(&mut write, &frame).await?;
-                            }
+                            self.write_replies(&mut write, &instance_id, Some(&mut events), updates).await?;
                             match self.ctx().outbox(&name).await {
                                 Ok(frames) => {
                                     for frame in frames {
@@ -1290,9 +1385,15 @@ impl Listener {
             .await;
             reader_task.0.abort();
             let _ = (&mut reader_task.0).await;
-            result
+            read_result.try_recv().unwrap_or(result)
         }
         .await;
+        drop(write);
+        let result = match result {
+            // Replacement ends the old connection without reporting a transport fault.
+            Err(_) if !self.session().lock().await.is_current(generation) => Ok(()),
+            result => result,
+        };
         if let Err(error) = &result
             && !self.ctx().stop.is_stopping()
         {
@@ -1307,6 +1408,116 @@ impl Listener {
         result
     }
 
+    async fn write_replies<W: tokio::io::AsyncWrite + Unpin>(
+        &self,
+        write: &mut W,
+        instance_id: &str,
+        mut live: Option<&mut LiveOutput>,
+        replies: Vec<Frame>,
+    ) -> Result<()> {
+        let mut deadline = None;
+        for frame in replies {
+            let has_outcome = match &frame {
+                Frame::Finished { .. } => true,
+                Frame::SyncState { items } => items.iter().any(|item| item.outcome.is_some()),
+                _ => false,
+            };
+            if has_outcome
+                && matches!(&self.backend, ListenerBackend::Legacy(_))
+                && let Some(events) = live.as_deref_mut()
+            {
+                let deadline = *deadline.get_or_insert_with(|| Instant::now() + LIVE_DRAIN_LIMIT);
+                if let DrainStatus::Expired { line_tail } = self
+                    .drain_live(write, instance_id, events, deadline)
+                    .await?
+                {
+                    live = None;
+                    if !line_tail.is_empty() {
+                        // The outcome must begin on its own line. The tail
+                        // and the outcome share the normal socket write limit.
+                        timeout(crate::codec::WRITE_TIMEOUT, async {
+                            self.ctx()
+                                .stop
+                                .io(write.write_all(&line_tail))
+                                .await
+                                .map_err(peer_write_error)?;
+                            self.write(write, &frame).await
+                        })
+                        .await
+                        .map_err(|_| Error::other("peer write timed out"))??;
+                        continue;
+                    }
+                }
+            }
+            self.write(write, &frame).await?;
+        }
+        Ok(())
+    }
+
+    async fn drain_live(
+        &self,
+        write: &mut (impl AsyncWrite + Unpin),
+        instance_id: &str,
+        live: &mut LiveOutput,
+        deadline: Instant,
+    ) -> Result<DrainStatus> {
+        // A collector closes on the outcome. Forward the queued prefix first
+        // without letting newly arrived events extend either limit.
+        let mut waiting = live.events.len() + usize::from(live.pending.is_some());
+        let limit = sleep_until(deadline);
+        tokio::pin!(limit);
+        let mut line_tail = Vec::new();
+        while waiting > 0 && Instant::now() < deadline {
+            match live.try_recv() {
+                Ok((controller, event)) => {
+                    waiting -= 1;
+                    if controller != instance_id {
+                        continue;
+                    }
+                    // Legacy live events are already bounded before broadcast.
+                    let Some(mut encoded) =
+                        crate::codec::encode_frame(&event).map_err(peer_write_error)?
+                    else {
+                        continue;
+                    };
+                    let mut bytes = encoded.as_slice();
+                    let stop = &self.ctx().stop;
+                    tokio::select! {
+                        biased;
+                        _ = &mut limit => {
+                            let written = encoded.len() - bytes.len();
+                            if written == 0 {
+                                live.pending = Some((controller, event));
+                                waiting += 1;
+                            } else {
+                                line_tail = encoded.split_off(written);
+                            }
+                            break;
+                        }
+                        result = stop.io(write.write_all_buf(&mut bytes)) => {
+                            result.map_err(peer_write_error)?;
+                        }
+                    }
+                }
+                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                    waiting =
+                        waiting.saturating_sub(usize::try_from(skipped).unwrap_or(usize::MAX));
+                }
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return Ok(DrainStatus::Complete),
+            }
+        }
+        if waiting == 0 && line_tail.is_empty() {
+            return Ok(DrainStatus::Complete);
+        }
+        tracing::warn!(
+            remaining = waiting,
+            "Peer live drain timed out before outcome"
+        );
+        Ok(DrainStatus::Expired { line_tail })
+    }
+
     async fn write<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         write: &mut W,
@@ -1315,8 +1526,12 @@ impl Listener {
         timeout(DEAD_AFTER, self.ctx().write(write, frame))
             .await
             .map_err(|_| Error::other("peer write timed out"))?
-            .map_err(|e| Error::other(format!("peer write: {e}")))
+            .map_err(peer_write_error)
     }
+}
+
+fn peer_write_error(error: io::Error) -> Error {
+    Error::other(format!("peer write: {error}"))
 }
 
 fn native_reply(reply: orch_engine::peer_facade::PeerWorkerReply) -> Frame {
@@ -2593,11 +2808,11 @@ mod tests {
     #[test]
     fn session_busy_and_same_instance_takeover_preserve_new_generation() {
         let mut slot = SessionSlot::default();
-        let (first, mut cancellation) = slot.claim("instance-1", "C1").unwrap();
-        assert_eq!(slot.claim("instance-2", "C2").unwrap_err(), "C1");
+        let (first, cancellation) = slot.claim("instance-1", "C1").unwrap();
+        assert_eq!(slot.claim("instance-2", "C2").err().unwrap(), "C1");
         assert!(slot.is_current(first));
         let (second, _) = slot.claim("instance-1", "C1-restarted").unwrap();
-        assert!(*cancellation.borrow_and_update());
+        assert!(cancellation.is_stopping());
         assert!(!slot.is_current(first));
         assert!(slot.is_current(second));
     }
@@ -3700,6 +3915,619 @@ mod tests {
                 .is_empty()
         );
         assert!(worker.faults().unapplied_cancels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn settled_mirror_forwards_its_pending_output_before_the_outcome() {
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let task = mirror(&worker, "key").await;
+        let mut live = LiveOutput::new(worker.events.subscribe());
+        worker.record(&task.id, "run", &sized_event("first", 1));
+        worker.record(&task.id, "run", &sized_event("last", 1));
+        terminal(&worker, "key", TaskStatus::Done).await;
+
+        // The tick sees completion before the session reads either live event.
+        let updates = worker.updates("controller", &mut HashMap::new()).await;
+        assert!(matches!(updates.as_slice(), [Frame::Finished { .. }]));
+        let listener = Listener::legacy(worker.clone());
+        let mut wire = Vec::new();
+        listener
+            .write_replies(&mut wire, "controller", Some(&mut live), updates)
+            .await
+            .unwrap();
+        let mut read = wire.as_slice();
+        for expected in 1..=2 {
+            assert!(matches!(
+                read_frame(&mut read).await.unwrap(),
+                Some(Frame::Event { exec_key, seq, .. }) if exec_key == "key" && seq == expected
+            ));
+        }
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::Finished { exec_key, .. }) if exec_key == "key"
+        ));
+        assert!(read.is_empty());
+
+        worker
+            .handle(
+                "controller",
+                "C",
+                Frame::FinishedAck {
+                    exec_key: "key".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            worker
+                .updates("controller", &mut HashMap::new())
+                .await
+                .is_empty()
+        );
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn lagged_receiver_forwards_its_surviving_events_before_the_outcome() {
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let task = mirror(&worker, "key").await;
+        let mut live = LiveOutput::new(worker.events.subscribe());
+        let capacity = RING_CAPACITY.next_power_of_two();
+        for _ in 0..=capacity {
+            worker.record(&task.id, "run", &sized_event("output", 1));
+        }
+        terminal(&worker, "key", TaskStatus::Done).await;
+
+        let updates = worker.updates("controller", &mut HashMap::new()).await;
+        let listener = Listener::legacy(worker);
+        let mut wire = Vec::new();
+        listener
+            .write_replies(&mut wire, "controller", Some(&mut live), updates)
+            .await
+            .unwrap();
+        let mut read = wire.as_slice();
+        // Live broadcast retains more entries than the per-run Attach ring.
+        // Event 1 was lost to broadcast lag and must stay lost.
+        for expected in 2..=(capacity as u64 + 1) {
+            assert!(
+                matches!(
+                    read_frame(&mut read).await.unwrap(),
+                    Some(Frame::Event { exec_key, seq, .. }) if exec_key == "key" && seq == expected
+                ),
+                "missing live event {expected}"
+            );
+        }
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::Finished { .. })
+        ));
+        assert!(read.is_empty());
+    }
+
+    #[tokio::test]
+    async fn terminal_drain_skips_foreign_events_and_keeps_its_own_live_suffix() {
+        let (_temp, worker, agent) = fixture().await;
+        for (owner, name, key) in [("controller", "C", "key"), ("other", "D", "foreign")] {
+            worker
+                .handle(owner, name, submit(key, &agent))
+                .await
+                .unwrap();
+        }
+        let mut live = LiveOutput::new(worker.events.subscribe());
+        let task = mirror(&worker, "key").await;
+        worker.record(&task.id, "run", &sized_event("lost", 1));
+        let foreign = mirror(&worker, "foreign").await;
+        for _ in 0..RING_CAPACITY.next_power_of_two() {
+            worker.record(&foreign.id, "run", &sized_event("foreign", 1));
+        }
+        worker.record(&task.id, "run", &sized_event("retained", 1));
+        terminal(&worker, "key", TaskStatus::Done).await;
+
+        let updates = worker.updates("controller", &mut HashMap::new()).await;
+        let listener = Listener::legacy(worker);
+        let mut wire = Vec::new();
+        listener
+            .write_replies(&mut wire, "controller", Some(&mut live), updates)
+            .await
+            .unwrap();
+        let mut read = wire.as_slice();
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::Event { exec_key, seq: 2, .. }) if exec_key == "key"
+        ));
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::Finished { .. })
+        ));
+        assert!(read.is_empty());
+    }
+
+    #[tokio::test]
+    async fn output_arriving_during_terminal_drain_waits_for_normal_delivery() {
+        use tokio::io::AsyncBufReadExt;
+        let (_temp, worker, agent) = fixture().await;
+        for key in ["key", "sibling"] {
+            worker
+                .handle("controller", "C", submit(key, &agent))
+                .await
+                .unwrap();
+        }
+        let mut live = LiveOutput::new(worker.events.subscribe());
+        let task = mirror(&worker, "key").await;
+        let sibling = mirror(&worker, "sibling").await;
+        worker.record(&task.id, "run", &sized_event("queued", 1));
+        terminal(&worker, "key", TaskStatus::Done).await;
+        let mut updates = worker.updates("controller", &mut HashMap::new()).await;
+        updates.retain(|frame| matches!(frame, Frame::Finished { .. }));
+        assert_eq!(updates.len(), 1);
+
+        let listener = Listener::legacy(worker.clone());
+        let (mut write, read) = tokio::io::duplex(1);
+        let mut read = BufReader::new(read);
+        let send = async {
+            listener
+                .write_replies(&mut write, "controller", Some(&mut live), updates)
+                .await
+                .unwrap();
+            drop(write);
+        };
+        // Backpressure holds the first write until the reader consumes it.
+        // Publish another event before the writer can poll the receiver again.
+        let receive = async {
+            assert_eq!(read.fill_buf().await.unwrap().len(), 1);
+            worker.record(&sibling.id, "run", &sized_event("later", 1));
+            let mut frames = Vec::new();
+            while let Some(frame) = read_frame(&mut read).await.unwrap() {
+                frames.push(frame);
+            }
+            frames
+        };
+        let ((), frames) = tokio::join!(send, receive);
+        assert!(matches!(
+            frames.as_slice(),
+            [Frame::Event { exec_key, .. }, Frame::Finished { exec_key: finished, .. }]
+                if exec_key == "key" && finished == "key"
+        ));
+        assert!(matches!(
+            live.try_recv(),
+            Ok((_, Frame::Event { exec_key, .. })) if exec_key == "sibling"
+        ));
+    }
+
+    #[tokio::test]
+    async fn terminal_attach_reply_keeps_gap_then_drains_live_output_before_outcome() {
+        use crate::protocol::ExecutionObservation;
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let mut live = LiveOutput::new(worker.events.subscribe());
+        let task = mirror(&worker, "key").await;
+        worker.record(&task.id, "run", &sized_event("queued", 1));
+        terminal(&worker, "key", TaskStatus::Done).await;
+        let replies = worker
+            .handle(
+                "controller",
+                "C",
+                Frame::Attach {
+                    exec_key: "key".into(),
+                    after_seq: 1,
+                    authority_challenge: Some(ExecutionObservation {
+                        session: format!("worker-instance:{}", "s".repeat(32)),
+                        nonce: "n".repeat(32),
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let listener = Listener::legacy(worker);
+        let mut wire = Vec::new();
+        listener
+            .write_replies(&mut wire, "controller", Some(&mut live), replies)
+            .await
+            .unwrap();
+        let mut read = wire.as_slice();
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::Gap { .. })
+        ));
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::Event { seq: 1, .. })
+        ));
+        assert!(matches!(
+            read_frame(&mut read).await.unwrap(),
+            Some(Frame::SyncState { items }) if items.len() == 1 && items[0].outcome.is_some()
+        ));
+        assert!(read.is_empty());
+    }
+
+    /// Block the first write of each live event on a test-controlled permit.
+    struct SlowEventWriter {
+        wire: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        attempts: mpsc::UnboundedSender<()>,
+        permits: mpsc::UnboundedReceiver<()>,
+        reported: bool,
+    }
+
+    impl AsyncWrite for SlowEventWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut PollContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if bytes.starts_with(br#"{"t":"event","#) {
+                if !self.reported {
+                    self.attempts.send(()).unwrap();
+                    self.reported = true;
+                }
+                match self.permits.poll_recv(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => return Poll::Ready(Err(io::Error::other("test ended"))),
+                    Poll::Ready(Some(())) => self.reported = false,
+                }
+            }
+            Pin::new(&mut self.wire).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut PollContext<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.wire).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut PollContext<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.wire).poll_shutdown(cx)
+        }
+    }
+
+    struct BlockedDrain {
+        _temp: tempfile::TempDir,
+        listener: Arc<Listener>,
+        old: BufReader<tokio::io::DuplexStream>,
+        session: AbortOnDrop,
+        attempts: mpsc::UnboundedReceiver<()>,
+        permits: mpsc::UnboundedSender<()>,
+    }
+
+    async fn connect_drain_controller(stream: &mut BufReader<tokio::io::DuplexStream>) {
+        write_frame(
+            stream.get_mut(),
+            &Frame::Hello {
+                proto: PROTOCOL,
+                instance_id: "controller".into(),
+                name: "C".into(),
+                os: "test".into(),
+                agents: vec![],
+                version: None,
+                execution_authority: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame(stream).await.unwrap(),
+            Some(Frame::Welcome { .. })
+        ));
+        assert!(matches!(
+            read_frame(stream).await.unwrap(),
+            Some(Frame::Agents { .. })
+        ));
+    }
+
+    async fn blocked_terminal_drain() -> BlockedDrain {
+        let (_temp, worker, agent) = fixture().await;
+        for key in ["key", "sibling"] {
+            worker
+                .handle("controller", "C", submit(key, &agent))
+                .await
+                .unwrap();
+        }
+        terminal(&worker, "key", TaskStatus::Done).await;
+        let sibling = mirror(&worker, "sibling").await;
+
+        let listener = Arc::new(Listener::legacy(worker.clone()));
+        let (old, server) = tokio::io::duplex(4096);
+        let (read, wire) = tokio::io::split(server);
+        let (observed, mut attempts) = mpsc::unbounded_channel();
+        let (permits, allowed) = mpsc::unbounded_channel();
+        let writer = SlowEventWriter {
+            wire,
+            attempts: observed,
+            permits: allowed,
+            reported: false,
+        };
+        let server = listener.clone();
+        let session = AbortOnDrop(tokio::spawn(async move {
+            server
+                .connection_io(read, writer, "127.0.0.1")
+                .await
+                .unwrap();
+        }));
+        let mut old = BufReader::new(old);
+        connect_drain_controller(&mut old).await;
+        while worker.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Before Sync, live delivery is disabled. Queue two events for the
+        // sibling, then send Sync and terminal Attach together. The Attach
+        // outcome must drain these events even though its own replay is empty.
+        for _ in 0..2 {
+            worker.record(&sibling.id, "run", &sized_event("queued", 1));
+        }
+        let mut requests = Vec::new();
+        write_frame(
+            &mut requests,
+            &Frame::Sync {
+                active: vec!["key".into(), "sibling".into()],
+            },
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut requests,
+            &Frame::Attach {
+                exec_key: "key".into(),
+                after_seq: 0,
+                authority_challenge: Some(crate::protocol::ExecutionObservation {
+                    session: format!("worker-instance:{}", "s".repeat(32)),
+                    nonce: "n".repeat(32),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        old.get_mut().write_all(&requests).await.unwrap();
+        loop {
+            match read_frame(&mut old).await.unwrap().unwrap() {
+                Frame::Gap { exec_key } if exec_key == "key" => break,
+                Frame::SyncState { .. } | Frame::Finished { .. } | Frame::State { .. } => {}
+                other => panic!("unexpected frame before terminal Attach replay: {other:?}"),
+            }
+        }
+        attempts.recv().await.unwrap();
+        BlockedDrain {
+            _temp,
+            listener,
+            old,
+            session,
+            attempts,
+            permits,
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_live_drain_shares_five_seconds_and_leaves_outcome_and_heartbeats_writable() {
+        let mut peer = timeout(Duration::from_secs(30), blocked_terminal_drain())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        peer.permits.send(()).unwrap();
+        assert!(matches!(
+            read_frame(&mut peer.old).await.unwrap(),
+            Some(Frame::Event { seq: 1, .. })
+        ));
+        peer.attempts.recv().await.unwrap();
+        write_frame(peer.old.get_mut(), &Frame::Ping).await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+
+        // The second event still has no permit. A deadline restarted for
+        // each event would block here even though five seconds have elapsed.
+        assert!(matches!(
+            timeout(Duration::from_secs(1), read_frame(&mut peer.old)).await
+                .expect("outcome at the total drain deadline").unwrap(),
+            Some(Frame::SyncState { items }) if items.len() == 1 && items[0].outcome.is_some()
+        ));
+        assert!(matches!(
+            read_frame(&mut peer.old).await.unwrap(),
+            Some(Frame::Pong)
+        ));
+
+        peer.permits.send(()).unwrap();
+        assert!(matches!(
+            read_frame(&mut peer.old).await.unwrap(),
+            Some(Frame::Event { seq: 2, .. })
+        ));
+        timeout(Duration::from_secs(2), async {
+            loop {
+                match read_frame(&mut peer.old).await.unwrap() {
+                    Some(Frame::Ping) => break,
+                    Some(Frame::State { .. } | Frame::Finished { .. }) => {}
+                    other => panic!("unexpected frame before worker heartbeat: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("worker heartbeat after the outcome");
+        peer.old.get_mut().shutdown().await.unwrap();
+        (&mut peer.session.0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn takeover_during_live_drain_closes_the_old_writer_without_sending_the_outcome() {
+        let mut peer = timeout(Duration::from_secs(30), blocked_terminal_drain())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        // Exercise the same session claim used after a replacement's Hello,
+        // with no filesystem timing in the cancellation assertion.
+        peer.listener
+            .session()
+            .lock()
+            .await
+            .claim("controller", "C-restarted")
+            .unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), read_frame(&mut peer.old))
+                .await
+                .expect("takeover closes the old connection while its write is blocked")
+                .unwrap()
+                .is_none()
+        );
+        (&mut peer.session.0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_eof_during_live_drain_closes_the_writer_without_sending_the_outcome() {
+        let mut peer = timeout(Duration::from_secs(30), blocked_terminal_drain())
+            .await
+            .unwrap();
+        tokio::time::pause();
+        peer.old.get_mut().shutdown().await.unwrap();
+        assert!(
+            timeout(Duration::from_secs(1), read_frame(&mut peer.old))
+                .await
+                .expect("EOF closes the connection while its write is blocked")
+                .unwrap()
+                .is_none()
+        );
+        (&mut peer.session.0).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_deadline_finishes_a_partial_line_before_sending_the_outcome() {
+        use tokio::io::AsyncBufReadExt;
+        let (_temp, worker, agent) = fixture().await;
+        worker
+            .handle("controller", "C", submit("key", &agent))
+            .await
+            .unwrap();
+        let task = mirror(&worker, "key").await;
+        let mut live = LiveOutput::new(worker.events.subscribe());
+        for _ in 0..2 {
+            worker.record(&task.id, "run", &sized_event("queued", 1));
+        }
+        terminal(&worker, "key", TaskStatus::Done).await;
+        let updates = worker.updates("controller", &mut HashMap::new()).await;
+        let listener = Listener::legacy(worker);
+        let (mut write, read) = tokio::io::duplex(1);
+        let mut read = BufReader::new(read);
+        tokio::time::pause();
+        let send = async {
+            listener
+                .write_replies(&mut write, "controller", Some(&mut live), updates)
+                .await
+                .unwrap();
+        };
+        let receive = async {
+            assert_eq!(read.fill_buf().await.unwrap(), b"{");
+            tokio::time::advance(Duration::from_millis(5001)).await;
+            // Let the writer observe expiry while the first byte still holds
+            // the transport full, then make room to finish the line.
+            tokio::task::yield_now().await;
+            assert!(matches!(
+                read_frame(&mut read).await.unwrap(),
+                Some(Frame::Event { seq: 1, .. })
+            ));
+            assert!(matches!(
+                read_frame(&mut read).await.unwrap(),
+                Some(Frame::Finished { .. })
+            ));
+        };
+        timeout(Duration::from_secs(6), async {
+            tokio::join!(send, receive)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            live.try_recv(),
+            Ok((_, Frame::Event { seq: 2, .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconnect_sync_finishes_before_flushing_pending_live_output() {
+        use tokio::io::AsyncWriteExt;
+        let (_temp, worker, agent) = fixture().await;
+        for key in ["key", "sibling"] {
+            worker
+                .handle("controller", "C", submit(key, &agent))
+                .await
+                .unwrap();
+        }
+        let sibling = mirror(&worker, "sibling").await;
+        terminal(&worker, "key", TaskStatus::Done).await;
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = Listener::legacy(worker.clone());
+        let serve = async {
+            let (socket, _) = tcp.accept().await.unwrap();
+            listener.connection(socket, "127.0.0.1").await.unwrap();
+        };
+        let connect = async {
+            let mut socket = BufReader::new(TcpStream::connect(addr).await.unwrap());
+            write_frame(
+                socket.get_mut(),
+                &Frame::Hello {
+                    proto: PROTOCOL,
+                    instance_id: "controller".into(),
+                    name: "C".into(),
+                    os: "test".into(),
+                    agents: vec![],
+                    version: None,
+                    execution_authority: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::Welcome { .. })
+            ));
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::Agents { .. })
+            ));
+            while worker.events.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+            worker.record(&sibling.id, "run", &sized_event("reconnect", 1));
+            write_frame(
+                socket.get_mut(),
+                &Frame::Sync {
+                    active: vec!["key".into(), "sibling".into()],
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::SyncState { items })
+                    if items.iter().any(|item| item.exec_key == "key" && item.outcome.is_some())
+            ));
+            loop {
+                match read_frame(&mut socket).await.unwrap() {
+                    Some(Frame::Finished { exec_key, .. }) if exec_key == "key" => break,
+                    Some(Frame::State { .. }) => {}
+                    frame => panic!("unexpected frame during Sync: {frame:?}"),
+                }
+            }
+            assert!(matches!(
+                read_frame(&mut socket).await.unwrap(),
+                Some(Frame::Event { exec_key, seq: 1, .. }) if exec_key == "sibling"
+            ));
+            socket.get_mut().shutdown().await.unwrap();
+            while read_frame(&mut socket).await.unwrap().is_some() {}
+        };
+        timeout(Duration::from_secs(30), async {
+            tokio::join!(serve, connect)
+        })
+        .await
+        .expect("reconnect Sync should finish");
     }
 
     #[tokio::test]
