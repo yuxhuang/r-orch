@@ -2,21 +2,23 @@
 //! the file reference and SQLite. Rows are read back through the storage port.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use orch_core::store::attention::{
-    Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE, ResolutionReason,
+    Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE, Resolution,
+    ResolutionReason,
 };
 use orch_core::store::{
-    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
-    WriteWork,
+    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Revision, Storage, StorageExt,
+    StoreError, WriteWork,
 };
 use orch_core::test_support::assert_hermetic;
 use orch_engine::attention::{WaitingWork, persist};
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
 use tempfile::TempDir;
@@ -39,7 +41,7 @@ struct Store {
     backend: Backend,
 }
 
-fn open_sqlite(root: &std::path::Path) -> SqliteStorage {
+fn data_dir(root: &std::path::Path) -> Arc<DataDir> {
     let data = DataDir::acquire(
         &root.join("data"),
         &Holder {
@@ -51,7 +53,11 @@ fn open_sqlite(root: &std::path::Path) -> SqliteStorage {
         },
     )
     .unwrap();
-    SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap()
+    Arc::new(data)
+}
+
+fn open_sqlite(root: &std::path::Path) -> SqliteStorage {
+    SqliteStorage::open(data_dir(root), StorageOptions::default()).unwrap()
 }
 
 impl Store {
@@ -63,6 +69,16 @@ impl Store {
             false => Backend::File(Arc::new(FileStorage::new(root.path()))),
         };
         Self { root, backend }
+    }
+
+    /// SQLite that can hide the receipt of its next COMMIT.
+    fn with_commit_faults() -> (Self, CommitControl) {
+        let root = tempfile::tempdir().unwrap();
+        assert_hermetic(root.path());
+        let (storage, control) =
+            test_support::open(data_dir(root.path()), StorageOptions::default()).unwrap();
+        let backend = Backend::Sqlite(Arc::new(storage));
+        (Self { root, backend }, control)
     }
 
     fn port(&self) -> &dyn Storage {
@@ -533,6 +549,25 @@ struct Held {
     receipt: Semaphore,
     overload_once: AtomicBool,
     refuse_after_work: AtomicBool,
+    answers: Arc<Mutex<Vec<bool>>>,
+}
+
+/// Records what the evaluator's own evidence answered. The SQLite writer asks
+/// only when it cannot tell whether its COMMIT took effect.
+struct Witness {
+    inner: Arc<dyn CommitEvidence>,
+    answers: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl CommitEvidence for Witness {
+    async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool> {
+        let answer = self.inner.committed(snapshot).await;
+        if let Ok(committed) = answer {
+            self.answers.lock().unwrap().push(committed);
+        }
+        answer
+    }
 }
 
 impl Held {
@@ -546,6 +581,7 @@ impl Held {
             receipt: Semaphore::new(0),
             overload_once: AtomicBool::new(false),
             refuse_after_work: AtomicBool::new(false),
+            answers: Arc::default(),
         }
     }
 
@@ -600,6 +636,10 @@ impl Storage for Held {
         if self.overload_once.swap(false, Ordering::SeqCst) {
             return Err(orch_core::Error::other("overloaded").into());
         }
+        let evidence = Arc::new(Witness {
+            inner: evidence,
+            answers: self.answers.clone(),
+        });
         let result = self
             .inner
             .write_daemon_owned(caller, lane, self.with_rollback(work), evidence)
@@ -1323,4 +1363,187 @@ async fn the_dispatch_item_is_found_past_the_first_page(store: Store) {
         .await
         .unwrap();
     assert_eq!(again.map(|r| r.id), Some(opened.id + 1));
+}
+
+/// SQLite reports an unknown outcome after it really committed, or really
+/// rolled back. Each case runs both kinds, each on a database of its own.
+mod sqlite_hides_the_commit_receipt {
+    macro_rules! cases {
+        ($($case:ident => $scenario:ident($fault:ident)),+ $(,)?) => {$(
+            #[tokio::test]
+            async fn $case() {
+                for kind in super::KINDS {
+                    let run = super::$scenario(kind, super::CommitFault::$fault);
+                    tokio::time::timeout(3 * super::PATIENCE, run)
+                        .await
+                        .expect("an uncertain write never settled");
+                }
+            }
+        )+};
+    }
+
+    cases!(
+        an_open_that_committed_returns_the_staged_row
+            => uncertain_open(CommittedUnknown),
+        an_open_that_rolled_back_errs_and_the_next_sighting_opens_it
+            => uncertain_open(RolledBackUnknown),
+        a_recovery_that_committed_returns_the_staged_resolution
+            => uncertain_recovery(CommittedUnknown),
+        a_recovery_that_rolled_back_errs_and_leaves_the_row_open
+            => uncertain_recovery(RolledBackUnknown),
+        an_expiry_that_committed_errs_without_a_count_or_replay
+            => uncertain_expiry(CommittedUnknown),
+        an_expiry_that_rolled_back_errs_without_a_count_or_replay
+            => uncertain_expiry(RolledBackUnknown),
+    );
+}
+
+/// An evaluator whose submissions are counted (`arrived`) and whose evidence
+/// answers are recorded. Both gates stand open.
+fn watched(store: &Store) -> (Arc<Held>, persist::Evaluator) {
+    let held = Arc::new(Held::new(store.shared()));
+    held.release.add_permits(8);
+    held.receipt.add_permits(8);
+    let evaluator = persist::Evaluator::new(held.clone(), principal());
+    (held, evaluator)
+}
+
+/// Item `id` exactly as a kind's first present observation at `at` stages it.
+fn staged_open(kind: Kind, id: u64, at: i64) -> Attention {
+    let facts = match kind {
+        Kind::Disk => AttentionFacts::DiskFloor {
+            subject: DiskSubject::DataDirectory,
+            free_bytes: GIB,
+            floor_bytes: 5 * GIB,
+        },
+        Kind::Dispatch => AttentionFacts::DispatchOffWithWork {
+            waiting_tasks: 2,
+            oldest_waiting_at: 0,
+        },
+    };
+    Attention {
+        id,
+        facts,
+        opened_at: at,
+        acknowledgement: None,
+        resolution: None,
+        revision: Revision::ONE,
+    }
+}
+
+/// `open` exactly as a kind's recovery at `at` stages it.
+fn staged_recovery(kind: Kind, open: &Attention, at: i64) -> Attention {
+    Attention {
+        resolution: Some(Resolution {
+            reason: kind.recovery(),
+            at,
+        }),
+        revision: open.revision.next().unwrap(),
+        ..open.clone()
+    }
+}
+
+/// The whole queue, read from the database after it is closed and reopened.
+async fn assert_reopened_queue(store: Store, kind: Kind, expected: &[Attention]) {
+    let store = store.reopen().await;
+    assert_eq!(rows(store.port(), kind.scope()).await, expected, "{kind:?}");
+}
+
+async fn uncertain_open(kind: Kind, fault: CommitFault) {
+    let committed = fault == CommitFault::CommittedUnknown;
+    let (store, control) = Store::with_commit_faults();
+    let (held, evaluator) = watched(&store);
+    control.arm(fault).unwrap();
+
+    let result = kind.evaluate(&evaluator, true, T).await;
+    let mut queue = if committed {
+        let staged = staged_open(kind, 1, T);
+        assert_eq!(result.unwrap(), Some(staged.clone()), "{kind:?}");
+        vec![staged]
+    } else {
+        assert!(result.is_err(), "{kind:?} {result:?}");
+        vec![]
+    };
+    assert_eq!(rows(store.port(), kind.scope()).await, queue, "{kind:?}");
+    // The answer shows the fault hit this write. One submission: no replay.
+    assert_eq!(*held.answers.lock().unwrap(), [committed], "{kind:?}");
+    assert_eq!(held.arrived.available_permits(), 1, "{kind:?}");
+
+    let later = kind.evaluate(&evaluator, true, T + 2).await.unwrap();
+    if committed {
+        assert_eq!(later, None, "{kind:?}");
+    } else {
+        // The rolled back open used up no id.
+        let opened = staged_open(kind, 1, T + 2);
+        assert_eq!(later, Some(opened.clone()), "{kind:?}");
+        queue.push(opened);
+    }
+    drop((held, evaluator));
+    assert_reopened_queue(store, kind, &queue).await;
+}
+
+async fn uncertain_recovery(kind: Kind, fault: CommitFault) {
+    let committed = fault == CommitFault::CommittedUnknown;
+    let (store, control) = Store::with_commit_faults();
+    let open = staged_open(kind, 1, T);
+    let first = kind.evaluate(&store.evaluator(), true, T).await.unwrap();
+    assert_eq!(first, Some(open.clone()), "{kind:?}");
+    let (held, evaluator) = watched(&store);
+    control.arm(fault).unwrap();
+
+    let result = kind.evaluate(&evaluator, false, T + 1).await;
+    let mut stored = if committed {
+        let resolved = staged_recovery(kind, &open, T + 1);
+        assert_eq!(result.unwrap(), Some(resolved.clone()), "{kind:?}");
+        resolved
+    } else {
+        // The row exists under this id either way; only full equality with the
+        // staged row tells a lost recovery from a committed one.
+        assert!(result.is_err(), "{kind:?} {result:?}");
+        open.clone()
+    };
+    assert_eq!(
+        rows(store.port(), kind.scope()).await,
+        [stored.clone()],
+        "{kind:?}"
+    );
+    assert_eq!(*held.answers.lock().unwrap(), [committed], "{kind:?}");
+    assert_eq!(held.arrived.available_permits(), 1, "{kind:?}");
+
+    let later = kind.evaluate(&evaluator, false, T + 2).await.unwrap();
+    if committed {
+        assert_eq!(later, None, "{kind:?}");
+    } else {
+        stored = staged_recovery(kind, &open, T + 2);
+        assert_eq!(later, Some(stored.clone()), "{kind:?}");
+    }
+    drop((held, evaluator));
+    assert_reopened_queue(store, kind, &[stored]).await;
+}
+
+async fn uncertain_expiry(kind: Kind, fault: CommitFault) {
+    let committed = fault == CommitFault::CommittedUnknown;
+    let (store, control) = Store::with_commit_faults();
+    let resolved = staged_recovery(kind, &staged_open(kind, 1, T), T + 1);
+    let initial = store.evaluator();
+    kind.evaluate(&initial, true, T).await.unwrap().unwrap();
+    let recovered = kind.evaluate(&initial, false, T + 1).await.unwrap();
+    assert_eq!(recovered, Some(resolved.clone()), "{kind:?}");
+    drop(initial);
+    let (held, evaluator) = watched(&store);
+    control.arm(fault).unwrap();
+
+    let result = evaluator.expire(kind.scope(), T + 2, 1).await;
+    assert!(result.is_err(), "{kind:?} {result:?}");
+    assert_eq!(held.arrived.available_permits(), 1, "{kind:?}");
+    let mut queue = if committed { vec![] } else { vec![resolved] };
+    assert_eq!(rows(store.port(), kind.scope()).await, queue, "{kind:?}");
+
+    // The expiry gate is free again, and id 1 is not reused after deletion.
+    let opened = staged_open(kind, 2, T + 3);
+    let later = kind.evaluate(&evaluator, true, T + 3).await.unwrap();
+    assert_eq!(later, Some(opened.clone()), "{kind:?}");
+    queue.push(opened);
+    drop((held, evaluator));
+    assert_reopened_queue(store, kind, &queue).await;
 }
