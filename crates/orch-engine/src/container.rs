@@ -2289,11 +2289,26 @@ pub(crate) mod restart_authority {
         }
     }
 
+    pub(crate) use orch_infra::sqlite::ExpirySubmitError;
+
+    /// Inactive expiry writer bound to the authority that owns its storage.
+    pub(crate) struct ExpiryWriter {
+        inner: orch_infra::sqlite::ExpiryWriter,
+        guard: Arc<Guard>,
+        pub(crate) roster: Option<std::collections::VecDeque<Lease>>,
+    }
+    impl ExpiryWriter {
+        pub(crate) fn due_at(&self) -> Option<i64> {
+            self.inner.due_at()
+        }
+    }
+
     pub(crate) struct Authority {
         storage: Arc<dyn Storage>,
         caller: Caller,
         pub(crate) session: RestartSession,
         guard: Arc<Guard>,
+        expiry_open: tokio::sync::Mutex<bool>,
     }
     impl Authority {
         pub(crate) async fn begin(
@@ -2341,6 +2356,7 @@ pub(crate) mod restart_authority {
                 storage,
                 caller,
                 session,
+                expiry_open: tokio::sync::Mutex::new(false),
                 guard: Arc::new(Guard {
                     file: true,
                     elapsed: Mutex::new(elapsed),
@@ -2370,6 +2386,7 @@ pub(crate) mod restart_authority {
                 storage,
                 caller,
                 session,
+                expiry_open: tokio::sync::Mutex::new(false),
                 guard: Arc::new(Guard {
                     #[cfg(test)]
                     file: false,
@@ -2389,6 +2406,92 @@ pub(crate) mod restart_authority {
             }
             Ok(self.storage.clone())
         }
+        pub(crate) async fn open_expiry(
+            &self,
+            storage: Arc<orch_infra::sqlite::SqliteStorage>,
+        ) -> orch_core::store::Result<ExpiryWriter> {
+            let same: Arc<dyn Storage> = storage.clone();
+            if !Arc::ptr_eq(&self.storage, &same) {
+                return Err(StoreError::StaleEpoch);
+            }
+            let mut opened = self.expiry_open.lock().await;
+            if *opened {
+                return Err(StoreError::StaleEpoch);
+            }
+            self.sample()?;
+            let inner =
+                orch_infra::sqlite::ExpiryWriter::open((*storage).clone(), self.caller.clone())
+                    .await?;
+            *opened = true;
+            Ok(ExpiryWriter {
+                inner,
+                guard: self.guard.clone(),
+                roster: None,
+            })
+        }
+
+        pub(crate) fn owns_expiry(&self, writer: &ExpiryWriter) -> bool {
+            Arc::ptr_eq(&self.guard, &writer.guard)
+        }
+
+        pub(crate) fn local_boot_matches(&self, expected: &str) -> orch_core::store::Result<bool> {
+            self.sample()?;
+            let local = orch_infra::clock::observe_local_process(std::process::id())
+                .map_err(|error| StoreError::Backend(orch_core::Error::other(error.to_string())))?;
+            Ok(matches!(local, ExecutionIdentity::Local { boot_id, .. } if boot_id == expected))
+        }
+
+        pub(crate) async fn expire_row<F>(
+            &self,
+            writer: &mut ExpiryWriter,
+            work: F,
+        ) -> Result<bool, ExpirySubmitError>
+        where
+            F: FnOnce(
+                    &mut dyn UnitOfWork,
+                    i64,
+                )
+                    -> orch_core::store::Result<Option<orch_core::store::expiry::ExpiryStepKind>>
+                + Send
+                + 'static,
+        {
+            if !self.owns_expiry(writer) || self.stopped() {
+                return Err(ExpirySubmitError::Stopped);
+            }
+            let guard = self.guard.clone();
+            writer
+                .inner
+                .row(move |unit, at| {
+                    ordered(guard, Arc::new(AtomicBool::new(false)), move |unit| {
+                        work(unit, at)
+                    })(unit)
+                })
+                .await
+        }
+
+        pub(crate) async fn expire_complete(
+            &self,
+            writer: &mut ExpiryWriter,
+        ) -> Result<(), ExpirySubmitError> {
+            if !self.owns_expiry(writer) || self.stopped() {
+                return Err(ExpirySubmitError::Stopped);
+            }
+            let session = self.session.clone();
+            writer
+                .inner
+                .complete_checked(ordered(
+                    self.guard.clone(),
+                    Arc::new(AtomicBool::new(false)),
+                    move |unit| {
+                        if unit.get_restart_session()?.as_ref() != Some(&session) {
+                            return Err(StoreError::StaleEpoch);
+                        }
+                        Ok(())
+                    },
+                ))
+                .await
+        }
+
         /// Take one elapsed observation. Any failure (a regression, an origin
         /// change, a read error or a poisoned lock) stops this lifetime for
         /// good: it is recorded in `stopped()` and every later call fails.

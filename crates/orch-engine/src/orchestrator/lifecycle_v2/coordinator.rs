@@ -21,6 +21,7 @@ use crate::container::{
 };
 use crate::run_events::RunEventSequence;
 mod disposal;
+mod expiry;
 mod recovery;
 mod renewal;
 use disposal::{Disposals, PendingDisposal};
@@ -834,6 +835,10 @@ pub(super) struct Runtime {
     workers: Mutex<Workers>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
     continuations: Arc<Continuations>,
+    expiry_recovered: AtomicBool,
+    expiry_pass: Arc<Mutex<()>>,
+    #[cfg(test)]
+    before_expiry_capture: StartBarrier,
 }
 #[derive(Default)]
 struct Continuations {
@@ -921,6 +926,10 @@ impl Runtime {
             #[cfg(test)]
             claim_gate: ClaimGate::default(),
             authority: None,
+            expiry_recovered: AtomicBool::new(false),
+            expiry_pass: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            before_expiry_capture: StartBarrier::default(),
             continuations: Arc::new(Continuations::default()),
             deps: Arc::new(deps),
             finish,
@@ -1049,6 +1058,9 @@ impl Runtime {
         self.continuations
             .restart_remaining
             .store(remaining, Ordering::Release);
+        if settle_pending_starts && self.finish.examined().await {
+            self.expiry_recovered.store(true, Ordering::Release);
+        }
         Ok(Report {
             restart_remaining: remaining,
             finish,
@@ -1358,6 +1370,7 @@ impl Runtime {
                 token.cancel();
             }
         }
+        let _expiry = self.expiry_pass.lock().await;
         let mut report = self.drain().await;
         report.stopping = true;
         match self.finish.shutdown().await {

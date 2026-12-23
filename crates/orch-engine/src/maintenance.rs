@@ -5,3 +5,6 @@ pub mod finished_intents;
 pub mod prune;
 pub mod roster;
 pub mod timer;
+
+#[cfg(target_os = "linux")]
+pub(crate) mod expiry;

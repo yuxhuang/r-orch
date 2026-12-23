@@ -81,8 +81,17 @@ impl ExpiryWriter {
     /// The next due is `max(due, at) + 10 s`, or `at + 10 s` for a first pass.
     /// An overflow leaves the completion unrecorded and the due unchanged.
     pub async fn complete(&mut self) -> Result<(), ExpirySubmitError> {
+        self.complete_checked(|_| Ok(())).await
+    }
+
+    /// Complete with the caller's generation check in the same writer unit.
+    pub async fn complete_checked<F>(&mut self, check: F) -> Result<(), ExpirySubmitError>
+    where
+        F: FnOnce(&mut dyn UnitOfWork) -> store::Result<()> + Send + 'static,
+    {
         let due = self.due;
-        self.submit(move |_, at| {
+        self.submit(move |unit, at| {
+            check(unit)?;
             let next = due
                 .map_or(at, |due| due.max(at))
                 .checked_add(PERIOD_MS)
