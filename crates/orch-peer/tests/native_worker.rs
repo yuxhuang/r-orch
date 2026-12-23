@@ -41,6 +41,19 @@ struct Owner {
     messages: Mutex<Vec<(String, Message)>>,
     outgoing: Mutex<Vec<Message>>,
     agents: Mutex<Vec<Agent>>,
+    remotes: Mutex<Vec<RemoteConfig>>,
+    pause_poll: AtomicBool,
+    poll_entered: Semaphore,
+    poll_release: Semaphore,
+    poll_refusal: AtomicBool,
+    poll_refused: Semaphore,
+    outbox_refusal: AtomicBool,
+    outbox_refused: Semaphore,
+    ack_refusal: AtomicBool,
+    ack_refused: Semaphore,
+    ack_unknown: AtomicBool,
+    ack_refusal_delay: AtomicUsize,
+    durable_mail: Option<Arc<dyn PeerFacade>>,
     acks: Mutex<Vec<(String, String, Option<String>)>>,
     prepare_error: AtomicBool,
     block: AtomicBool,
@@ -70,9 +83,17 @@ impl PeerFacade for Owner {
         })
     }
     async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
-        Ok(vec![])
+        Ok(self.remotes.lock().unwrap().clone())
     }
     async fn local_agents(&self) -> Result<Vec<Agent>> {
+        if self.pause_poll.swap(false, Ordering::SeqCst) {
+            self.poll_entered.add_permits(1);
+            self.poll_release.acquire().await.unwrap().forget();
+        }
+        if self.poll_refusal.load(Ordering::SeqCst) {
+            self.poll_refused.add_permits(1);
+            return Err(Error::other("overloaded"));
+        }
         Ok(self.agents.lock().unwrap().clone())
     }
     async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
@@ -88,7 +109,14 @@ impl PeerFacade for Owner {
     fn report_error(&self, error: &str, _: &str) {
         self.errors.lock().unwrap().push(error.into());
     }
-    async fn outbox(&self, _: &str) -> Result<Vec<Message>> {
+    async fn outbox(&self, alias: &str) -> Result<Vec<Message>> {
+        if self.outbox_refusal.load(Ordering::SeqCst) {
+            self.outbox_refused.add_permits(1);
+            return Err(Error::other("overloaded"));
+        }
+        if let Some(mail) = &self.durable_mail {
+            return mail.outbox(alias).await;
+        }
         Ok(self.outgoing.lock().unwrap().clone())
     }
     async fn ingest(&self, alias: &str, message: Message) -> Result<Option<Option<String>>> {
@@ -97,10 +125,29 @@ impl PeerFacade for Owner {
         Ok(if id == "uncertain" { None } else { Some(None) })
     }
     async fn acknowledge_message(&self, alias: &str, id: &str, reason: Option<&str>) -> Result<()> {
-        self.outgoing
-            .lock()
-            .unwrap()
-            .retain(|message| message.id != id);
+        if self.ack_unknown.load(Ordering::SeqCst) {
+            return Err(Error::other("overloaded"));
+        }
+        if self.ack_refusal.load(Ordering::SeqCst) {
+            let delay = self.ack_refusal_delay.load(Ordering::SeqCst);
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
+            self.ack_refused.add_permits(1);
+            return Err(Error::Io {
+                context: "peer acknowledgement refused before start".into(),
+                path: None,
+                source: std::io::ErrorKind::WouldBlock.into(),
+            });
+        }
+        if let Some(mail) = &self.durable_mail {
+            mail.acknowledge_message(alias, id, reason).await?;
+        } else {
+            self.outgoing
+                .lock()
+                .unwrap()
+                .retain(|message| message.id != id);
+        }
         self.acks
             .lock()
             .unwrap()
@@ -269,6 +316,19 @@ impl Fixture {
             messages: Mutex::new(vec![]),
             outgoing: Mutex::new(vec![]),
             agents: Mutex::new(vec![]),
+            remotes: Mutex::new(vec![]),
+            pause_poll: AtomicBool::new(false),
+            poll_entered: Semaphore::new(0),
+            poll_release: Semaphore::new(0),
+            poll_refusal: AtomicBool::new(false),
+            poll_refused: Semaphore::new(0),
+            outbox_refusal: AtomicBool::new(false),
+            outbox_refused: Semaphore::new(0),
+            ack_refusal: AtomicBool::new(false),
+            ack_refused: Semaphore::new(0),
+            ack_unknown: AtomicBool::new(false),
+            ack_refusal_delay: AtomicUsize::new(0),
+            durable_mail: None,
             acks: Mutex::new(vec![]),
             prepare_error: AtomicBool::new(false),
             block: AtomicBool::new(false),
@@ -438,14 +498,13 @@ async fn native_listener_dispatches_original_operations_and_messages() {
     assert!(
         matches!(recv(&mut peer).await, Some(Frame::MsgAck { id, reason: None }) if id == "msg-original")
     );
-    send(
-        &mut peer,
-        Frame::MsgAck {
-            id: "outgoing-original".into(),
-            reason: None,
-        },
-    )
-    .await;
+    f.owner
+        .outgoing
+        .lock()
+        .unwrap()
+        .push(refusal_message("outgoing-original"));
+    expect_mail(&mut peer, "outgoing-original").await;
+    send_ack(&mut peer, "outgoing-original", None).await;
     send(&mut peer, Frame::Ping).await;
     assert!(matches!(recv(&mut peer).await, Some(Frame::Pong)));
     let calls = f.owner.calls.lock().unwrap().clone();
@@ -725,6 +784,637 @@ async fn native_snapshots_and_message_delivery_use_owner_ports_only() {
     // Execution state never creates a legacy task/run/state store.
     assert!(!f.paths.tasks_dir().exists());
     assert!(!f.paths.runs_dir().exists());
+}
+
+/// Use the same service fault fixture behind both native TCP session loops.
+async fn refusal_peer(f: &Fixture, outbound: bool) -> (NativePeerRuntime, BufReader<TcpStream>) {
+    if !outbound {
+        let runtime = f.start().await;
+        let peer = connect(&runtime, true).await;
+        return (runtime, peer);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    f.owner.remotes.lock().unwrap().push(RemoteConfig {
+        alias: "controller".into(),
+        addr: listener.local_addr().unwrap().to_string(),
+        added_at: "now".into(),
+    });
+    let mut runtime = NativePeerRuntime::prepare(f.owner.clone(), Box::new(Issuer))
+        .await
+        .unwrap();
+    runtime.start();
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut peer = BufReader::new(socket);
+    assert!(matches!(recv(&mut peer).await, Some(Frame::Hello { .. })));
+    send(
+        &mut peer,
+        Frame::Welcome {
+            proto: PROTOCOL,
+            instance_id: "synthetic-worker".into(),
+            name: "worker".into(),
+            os: "linux".into(),
+            agents: vec![],
+            version: None,
+            execution_authority: None,
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut peer).await, Some(Frame::Sync { .. })));
+    assert!(matches!(recv(&mut peer).await, Some(Frame::Ping)));
+    send(&mut peer, Frame::SyncState { items: vec![] }).await;
+    send(&mut peer, Frame::Pong).await;
+    (runtime, peer)
+}
+
+fn refusal_message(id: &str) -> Message {
+    Message {
+        id: id.into(),
+        channel: orch_domain::MessageChannel::Direct,
+        from_agent_id: "sender".into(),
+        to_agent_id: Some("recipient@controller".into()),
+        subject: "subject".into(),
+        body: "body".into(),
+        reply_to: None,
+        created_at: "now".into(),
+        expires_at: None,
+        status: orch_domain::MessageStatus::Pending,
+        delivered_at: None,
+        team_id: None,
+    }
+}
+
+async fn refused(semaphore: &Semaphore) {
+    tokio::time::timeout(Duration::from_secs(4), semaphore.acquire())
+        .await
+        .expect("refused operation reached")
+        .unwrap()
+        .forget();
+}
+
+async fn heartbeat(peer: &mut BufReader<TcpStream>) {
+    send(peer, Frame::Ping).await;
+    loop {
+        match recv(peer).await {
+            Some(Frame::Ping) => send(peer, Frame::Pong).await,
+            Some(Frame::Pong) => break,
+            other => panic!("expected heartbeat without an outbox batch, got {other:?}"),
+        }
+    }
+}
+
+async fn native_refusals_recover_on_the_same_socket(outbound: bool) {
+    let f = Fixture::new().await;
+    f.owner.outbox_refusal.store(true, Ordering::SeqCst);
+    let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+    refused(&f.owner.outbox_refused).await;
+
+    f.owner.poll_refusal.store(true, Ordering::SeqCst);
+    let agent = orch_core::test_support::make_agent();
+    f.owner.agents.lock().unwrap().push(agent.clone());
+    f.owner
+        .outgoing
+        .lock()
+        .unwrap()
+        .push(refusal_message("first"));
+    refused(&f.owner.poll_refused).await;
+    heartbeat(&mut peer).await;
+
+    f.owner.poll_refusal.store(false, Ordering::SeqCst);
+    f.owner.outbox_refusal.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(recv(&mut peer).await, Some(Frame::Agents { agents }) if agents[0].id == agent.id)
+    );
+    assert!(matches!(recv(&mut peer).await, Some(Frame::Msg { id, .. }) if id == "first"));
+
+    f.owner.ack_refusal.store(true, Ordering::SeqCst);
+    send(
+        &mut peer,
+        Frame::MsgAck {
+            id: "first".into(),
+            reason: Some("rejected".into()),
+        },
+    )
+    .await;
+    refused(&f.owner.ack_refused).await;
+    heartbeat(&mut peer).await;
+    // The next tick reaches the pending Ack again before it may return any
+    // newly queued mail or resend the acknowledged message.
+    f.owner
+        .outgoing
+        .lock()
+        .unwrap()
+        .push(refusal_message("second"));
+    refused(&f.owner.ack_refused).await;
+    heartbeat(&mut peer).await;
+    f.owner.ack_refusal.store(false, Ordering::SeqCst);
+    loop {
+        match recv(&mut peer).await {
+            Some(Frame::Ping) => send(&mut peer, Frame::Pong).await,
+            Some(Frame::Msg { id, .. }) => {
+                assert_eq!(id, "second");
+                break;
+            }
+            frame => panic!("unexpected frame while awaiting the recovered batch: {frame:?}"),
+        }
+    }
+    assert_eq!(
+        f.owner.acks.lock().unwrap().as_slice(),
+        &[("controller".into(), "first".into(), Some("rejected".into()))],
+    );
+    runtime.shutdown().await;
+}
+
+async fn send_ack(peer: &mut BufReader<TcpStream>, id: &str, reason: Option<&str>) {
+    send(
+        peer,
+        Frame::MsgAck {
+            id: id.into(),
+            reason: reason.map(str::to_owned),
+        },
+    )
+    .await;
+}
+
+async fn expect_mail(peer: &mut BufReader<TcpStream>, expected: &str) {
+    loop {
+        match recv(peer).await {
+            Some(Frame::Ping) => send(peer, Frame::Pong).await,
+            Some(Frame::Msg { id, .. }) => {
+                assert_eq!(id, expected);
+                return;
+            }
+            frame => panic!("expected outbox mail, got {frame:?}"),
+        }
+    }
+}
+
+async fn same_batch_acks_survive_refusal_and_expiry(outbound: bool) {
+    use orch_core::{
+        clock::{Clock, iso_from_epoch_ms},
+        store::{Caller, Entity, EntityKind, Principal, Storage},
+        test_support::FixedClock,
+    };
+    use orch_engine::{EngineSeams, NativeRuntime};
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        process::EnvSnapshot,
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = Fixture::new().await;
+    let dir = f._temp.path();
+    let data = Arc::new(
+        DataDir::acquire(
+            &dir.join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            },
+        )
+        .unwrap(),
+    );
+    let caller = Caller {
+        project: "native-owner".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let image = dir.join("held-image");
+    std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let clock = Arc::new(FixedClock::new());
+    let owner = NativeRuntime::build(
+        dir.into(),
+        data.clone(),
+        caller.clone(),
+        image,
+        EnvSnapshot {
+            base: vec![],
+            forced: vec![],
+        },
+        EngineSeams {
+            clock: clock.clone(),
+            global_config_path: Some(dir.join("global.yml")),
+            claude_prompt_directory: Some(dir.join("claude-prompts")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mail = owner.owner();
+    let ids = ["msg_first", "msg_second", "msg_third"];
+    for id in ids {
+        let mut message = refusal_message(id);
+        message.created_at = clock.now_iso();
+        message.expires_at = Some(iso_from_epoch_ms(clock.now_ms() + 1_000));
+        mail.enqueue_message(&message).await.unwrap();
+    }
+    Arc::get_mut(&mut f.owner).unwrap().durable_mail = Some(mail.clone());
+    let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+    for id in ids {
+        expect_mail(&mut peer, id).await;
+    }
+
+    f.owner.ack_refusal.store(true, Ordering::SeqCst);
+    send_ack(&mut peer, ids[0], None).await;
+    refused(&f.owner.ack_refused).await;
+    let first_reason = "é".repeat(127);
+    let raw_reason = format!("\n{first_reason}\u{2028}€discarded");
+    send_ack(&mut peer, ids[1], Some(&raw_reason)).await;
+    send_ack(&mut peer, ids[1], Some("duplicate reason")).await;
+    send_ack(&mut peer, ids[2], None).await;
+    heartbeat(&mut peer).await;
+    // A further outbox read for this alias would now expire all three rows.
+    clock.advance_ms(1_001);
+    assert!(mail.outbox("another").await.unwrap().is_empty());
+    let mut next = refusal_message("msg_next");
+    next.created_at = clock.now_iso();
+    mail.enqueue_message(&next).await.unwrap();
+    f.owner.ack_refusal.store(false, Ordering::SeqCst);
+    expect_mail(&mut peer, "msg_next").await;
+
+    assert_eq!(
+        f.owner.acks.lock().unwrap().as_slice(),
+        &[
+            ("controller".into(), ids[0].into(), None),
+            (
+                "controller".into(),
+                ids[1].into(),
+                Some(first_reason.clone())
+            ),
+            ("controller".into(), ids[2].into(), None),
+        ],
+    );
+    runtime.shutdown().await;
+    assert_eq!(owner.shutdown().await.failed, 0);
+    drop(mail);
+    drop(owner);
+    let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    let view = storage.read(caller).await.unwrap();
+    for (index, id) in ids.into_iter().enumerate() {
+        let row = view.get(EntityKind::Message, id).await.unwrap().unwrap();
+        let Entity::Message(message) = row.entity else {
+            panic!("expected message")
+        };
+        assert_eq!(message.status, orch_domain::MessageStatus::Delivered);
+        assert_eq!(
+            row.revision.get(),
+            2,
+            "exactly one durable acknowledgement for {id}"
+        );
+        let expected_body = if index == 1 {
+            format!("[rejected by controller: {first_reason}]\n\nbody")
+        } else {
+            "body".to_owned()
+        };
+        assert_eq!(message.body, expected_body);
+    }
+    drop(view);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn issue_838_controller_sends_mail_before_the_ordinary_backlog_clears() {
+    let f = Fixture::new().await;
+    f.owner
+        .outgoing
+        .lock()
+        .unwrap()
+        .push(refusal_message("first"));
+    let (runtime, mut peer) = refusal_peer(&f, true).await;
+    expect_mail(&mut peer, "first").await;
+
+    f.owner.pause_poll.store(true, Ordering::SeqCst);
+    jump_time(2).await;
+    refused(&f.owner.poll_entered).await;
+    f.owner
+        .outgoing
+        .lock()
+        .unwrap()
+        .push(refusal_message("next"));
+
+    // Queue the Ack ahead of enough ordinary frames to fill the existing
+    // receiver while the controller is parked in the agent poll.
+    peer.get_ref().set_nodelay(true).unwrap();
+    send(&mut peer, Frame::Ping).await;
+    send_ack(&mut peer, "first", None).await;
+    const PINGS: usize = 160;
+    for _ in 1..PINGS {
+        send(&mut peer, Frame::Ping).await;
+    }
+    tokio::task::yield_now().await;
+    f.owner.poll_release.add_permits(1);
+
+    let mut pongs = 0;
+    loop {
+        match recv(&mut peer).await {
+            Some(Frame::Pong) => {
+                pongs += 1;
+                assert!(pongs < PINGS, "outbox waited for the entire backlog");
+            }
+            Some(Frame::Msg { id, .. }) => {
+                assert_eq!(id, "next", "queued Ack must settle before the outbox read");
+                break;
+            }
+            frame => panic!("expected heartbeat or new mail, got {frame:?}"),
+        }
+    }
+    assert_eq!(
+        f.owner.acks.lock().unwrap().as_slice(),
+        &[("controller".into(), "first".into(), None)]
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn issue_838_outbound_settles_same_batch_acks_in_order_before_expiry() {
+    same_batch_acks_survive_refusal_and_expiry(true).await;
+}
+
+#[tokio::test]
+async fn issue_838_inbound_settles_same_batch_acks_in_order_before_expiry() {
+    same_batch_acks_survive_refusal_and_expiry(false).await;
+}
+
+#[tokio::test]
+async fn issue_838_late_proved_ack_refusal_ends_both_transports() {
+    for outbound in [true, false] {
+        let f = Fixture::new().await;
+        f.owner
+            .outgoing
+            .lock()
+            .unwrap()
+            .push(refusal_message("late"));
+        let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+        expect_mail(&mut peer, "late").await;
+        f.owner.ack_refusal.store(true, Ordering::SeqCst);
+        f.owner.ack_refusal_delay.store(225, Ordering::SeqCst);
+        send_ack(&mut peer, "late", None).await;
+        refused(&f.owner.ack_refused).await;
+        assert!(recv(&mut peer).await.is_none());
+        assert!(f.owner.acks.lock().unwrap().is_empty());
+        runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn issue_838_pending_ack_deadline_names_the_cause_on_both_transports() {
+    for outbound in [true, false] {
+        let f = Fixture::new().await;
+        f.owner
+            .outgoing
+            .lock()
+            .unwrap()
+            .push(refusal_message("pending"));
+        let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+        expect_mail(&mut peer, "pending").await;
+        f.owner.ack_refusal.store(true, Ordering::SeqCst);
+        send_ack(&mut peer, "pending", None).await;
+        refused(&f.owner.ack_refused).await;
+        for _ in 0..11 {
+            jump_time(5).await;
+            heartbeat(&mut peer).await;
+        }
+        jump_time(6).await;
+        while let Some(frame) = recv(&mut peer).await {
+            assert!(matches!(frame, Frame::Ping));
+        }
+        runtime.shutdown().await;
+        assert!(
+            f.owner
+                .errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|error| error == "Peer message acknowledgement overloaded for 60 s"),
+            "expiry must log the acknowledgement refusal cause",
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_838_listener_retries_and_expires_before_queued_ordinary_frames() {
+    for elapsed in [2, 61] {
+        let f = Fixture::new().await;
+        f.owner
+            .outgoing
+            .lock()
+            .unwrap()
+            .push(refusal_message("pending"));
+        let (runtime, mut peer) = refusal_peer(&f, false).await;
+        expect_mail(&mut peer, "pending").await;
+        f.owner.ack_refusal.store(true, Ordering::SeqCst);
+        send_ack(&mut peer, "pending", None).await;
+        refused(&f.owner.ack_refused).await;
+
+        f.owner.block.store(true, Ordering::SeqCst);
+        send(&mut peer, submit("ordinary-first", "worker")).await;
+        refused(&f.owner.entered).await;
+        for index in 0..32 {
+            send(&mut peer, submit(&format!("ordinary-{index}"), "worker")).await;
+        }
+        jump_time(elapsed).await;
+        f.owner.release.add_permits(1);
+        let retried_first = tokio::select! {
+            biased;
+            () = refused(&f.owner.ack_refused) => true,
+            () = refused(&f.owner.entered) => false,
+        };
+
+        f.owner.block.store(false, Ordering::SeqCst);
+        f.owner.release.add_permits(1);
+        if elapsed == 61 {
+            assert!(matches!(
+                recv(&mut peer).await,
+                Some(Frame::Submitted { .. })
+            ));
+            assert!(recv(&mut peer).await.is_none());
+        }
+        runtime.shutdown().await;
+        assert!(
+            retried_first,
+            "a ready Ack retry must precede ordinary dispatch"
+        );
+        if elapsed == 61 {
+            assert!(
+                f.owner
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|error| error == "Peer message acknowledgement overloaded for 60 s")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn issue_838_outbound_refusals_retry_before_the_next_batch() {
+    native_refusals_recover_on_the_same_socket(true).await;
+}
+
+#[tokio::test]
+async fn issue_838_inbound_refusals_retry_before_the_next_batch() {
+    native_refusals_recover_on_the_same_socket(false).await;
+}
+
+#[tokio::test]
+async fn issue_838_unproven_ack_overload_ends_both_transports() {
+    for outbound in [true, false] {
+        let f = Fixture::new().await;
+        f.owner
+            .outgoing
+            .lock()
+            .unwrap()
+            .push(refusal_message("unknown"));
+        let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+        expect_mail(&mut peer, "unknown").await;
+        f.owner.ack_unknown.store(true, Ordering::SeqCst);
+        send(
+            &mut peer,
+            Frame::MsgAck {
+                id: "unknown".into(),
+                reason: None,
+            },
+        )
+        .await;
+        assert!(recv(&mut peer).await.is_none());
+        assert!(f.owner.acks.lock().unwrap().is_empty());
+        runtime.shutdown().await;
+    }
+}
+
+async fn jump_time(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn issue_838_continuous_overload_ends_both_transports_after_sixty_seconds() {
+    for outbound in [true, false] {
+        let f = Fixture::new().await;
+        f.owner.outbox_refusal.store(true, Ordering::SeqCst);
+        let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+        refused(&f.owner.outbox_refused).await;
+        heartbeat(&mut peer).await;
+
+        for _ in 0..11 {
+            jump_time(5).await;
+            heartbeat(&mut peer).await;
+        }
+        jump_time(6).await;
+        loop {
+            match recv(&mut peer).await {
+                Some(Frame::Ping) => {}
+                None => break,
+                frame => panic!("expected outbox refusal to close the socket: {frame:?}"),
+            }
+        }
+        runtime.shutdown().await;
+        assert!(
+            f.owner
+                .errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|error| error == "Peer outbox read overloaded for 60 s"),
+            "expiry must log the refusal cause",
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_838_takeover_leaves_the_old_sessions_refused_ack_unwritten() {
+    let f = Fixture::new().await;
+    let runtime = f.start().await;
+    f.owner
+        .outgoing
+        .lock()
+        .unwrap()
+        .push(refusal_message("old"));
+    let mut original = connect(&runtime, true).await;
+    expect_mail(&mut original, "old").await;
+    f.owner.ack_refusal.store(true, Ordering::SeqCst);
+    send(
+        &mut original,
+        Frame::MsgAck {
+            id: "old".into(),
+            reason: None,
+        },
+    )
+    .await;
+    refused(&f.owner.ack_refused).await;
+
+    let mut replacement = connect(&runtime, true).await;
+    assert!(recv(&mut original).await.is_none());
+    f.owner.ack_refusal.store(false, Ordering::SeqCst);
+    *f.owner.outgoing.lock().unwrap() = vec![refusal_message("replacement")];
+    // The replacement may have polled before this swap and resent "old", which
+    // is still unacknowledged.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match recv(&mut replacement).await {
+                Some(Frame::Ping) => send(&mut replacement, Frame::Pong).await,
+                Some(Frame::Msg { id, .. }) if id == "old" => {}
+                Some(Frame::Msg { id, .. }) if id == "replacement" => break,
+                frame => panic!("expected the replacement mail, got {frame:?}"),
+            }
+        }
+    })
+    .await
+    .expect("replacement mail");
+    send(
+        &mut replacement,
+        Frame::MsgAck {
+            id: "replacement".into(),
+            reason: None,
+        },
+    )
+    .await;
+    heartbeat(&mut replacement).await;
+    assert_eq!(
+        f.owner.acks.lock().unwrap().as_slice(),
+        &[("controller".into(), "replacement".into(), None)]
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn issue_838_shutdown_ends_both_transports_with_a_refused_ack_pending() {
+    for outbound in [true, false] {
+        let f = Fixture::new().await;
+        f.owner
+            .outgoing
+            .lock()
+            .unwrap()
+            .push(refusal_message("pending"));
+        let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+        expect_mail(&mut peer, "pending").await;
+        f.owner.ack_refusal.store(true, Ordering::SeqCst);
+        send(
+            &mut peer,
+            Frame::MsgAck {
+                id: "pending".into(),
+                reason: None,
+            },
+        )
+        .await;
+        refused(&f.owner.ack_refused).await;
+        tokio::time::timeout(Duration::from_secs(3), runtime.shutdown())
+            .await
+            .unwrap();
+        assert!(recv(&mut peer).await.is_none());
+        assert!(f.owner.acks.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

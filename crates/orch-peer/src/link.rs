@@ -4,7 +4,7 @@ use crate::{
     AbortOnDrop, Context,
     codec::read_frame,
     protocol::{Frame, PROTOCOL},
-    transport::LinkContext,
+    transport::{LinkContext, PendingAcks, Refusals},
 };
 use async_trait::async_trait;
 use futures::stream;
@@ -1443,18 +1443,48 @@ async fn session(
     let mut last_ping = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut agent_refusals = Refusals::default();
+    let mut outbox_refusals = Refusals::default();
+    let mut pending_ack = PendingAcks::default();
+    let mut frames_before_outbox = None;
     let result = async {
         loop {
             if ctx.stop.is_stopping() {
                 return Ok(());
             }
+            if frames_before_outbox == Some(0) {
+                if pending_ack.is_empty() {
+                    let batch = ctx.outbox(&config.alias).await?;
+                    outbox_refusals.record(batch.is_none(), "outbox read")?;
+                    if let Some(batch) = batch {
+                        if ctx.is_native() {
+                            pending_ack.record_batch(&batch);
+                        }
+                        for frame in batch {
+                            ctx.write(&mut writer, &frame).await.map_err(net_error)?;
+                        }
+                    }
+                }
+                persist_status(ctx, config, status).await;
+                last_poll = Instant::now();
+                frames_before_outbox = None;
+            }
             tokio::select! {
                 () = ctx.stop.cancelled() => return Ok(()),
+                _ = pending_ack.retry_ready() => {
+                    if ctx.stop.is_stopping() {
+                        return Ok(());
+                    }
+                    pending_ack.settle_front(ctx, &config.alias).await?;
+                }
                 frame = frames.recv() => {
                     let frame = frame
                         .ok_or_else(|| Error::other("Peer reader stopped"))?
                         .map_err(net_error)?
                         .ok_or_else(|| Error::other("Peer closed connection"))?;
+                    if let Some(remaining) = &mut frames_before_outbox {
+                        *remaining -= 1;
+                    }
                     last_frame = Instant::now();
                     if matches!(&frame, Frame::Pong) && !sync_fenced {
                         sync_fenced = true;
@@ -1463,14 +1493,21 @@ async fn session(
                         if authority.generation(&config.alias) == Some(authority_generation) { authority.ready(&config.alias); }
                     }
                     status.last_seen = Some(ctx.now_iso());
-                    handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut synced).await?;
+                    match frame {
+                        Frame::MsgAck { id, reason } if ctx.is_native() => {
+                            pending_ack.receive(ctx, &config.alias, id, reason).await?;
+                        }
+                        frame => {
+                            handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut synced).await?;
+                        }
+                    }
                 }
                 _ = async {
                     tokio::select! {
                         _ = tick.tick() => {},
                         _ = connected.wake.notified() => {},
                     }
-                } => {
+                }, if frames_before_outbox.is_none() => {
                     if blocked().await {
                         return Err(Error::other("Peer link blocked by test hook"));
                     }
@@ -1492,16 +1529,24 @@ async fn session(
                         }
                     }
                     if last_poll.elapsed() >= Duration::from_secs(1) {
-                        let agents = ctx.local_agents().await?;
-                        if agents != local {
+                        let snapshot = ctx.poll_agents().await?;
+                        agent_refusals.record(snapshot.is_none(), "agent poll")?;
+                        if let Some(agents) = snapshot
+                            && agents != local
+                        {
                             local = agents.clone();
                             ctx.write(&mut writer, &Frame::Agents { agents }).await.map_err(net_error)?;
                         }
-                        for frame in ctx.outbox(&config.alias).await? {
-                            ctx.write(&mut writer, &frame).await.map_err(net_error)?;
+                        if ctx.stop.is_stopping() {
+                            return Ok(());
                         }
-                        persist_status(ctx, config, status).await;
-                        last_poll = Instant::now();
+                        // Service the prefix already buffered when the poll is
+                        // due. Later traffic must not move the outbox fence.
+                        frames_before_outbox = Some(if pending_ack.has_outstanding() {
+                            frames.len()
+                        } else {
+                            0
+                        });
                     }
                 }
             }
@@ -1648,7 +1693,9 @@ async fn handle_frame(
                 ctx.write(writer, &ack).await.map_err(net_error)?;
             }
         }
-        Frame::MsgAck { id, reason } => ctx.msg_ack(&config.alias, &id, reason.as_deref()).await?,
+        Frame::MsgAck { id, reason } => {
+            ctx.msg_ack(&config.alias, &id, reason.as_deref()).await?;
+        }
         Frame::State {
             exec_key,
             state,
