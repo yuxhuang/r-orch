@@ -1069,9 +1069,10 @@ with absent or unprojectable finish times, or a projected finish at or above
 `as_of_ms.saturating_sub(min(since_ms, i64::MAX) as i64)`. Combine it with any
 task and agent filters. Use this projection only for the new v3 run predicate.
 
-`Messages.participant` matches the exact sender or recipient. Return a
-self-addressed message once and match a broadcast only by its sender. Reject a
-filter with both `recipient` and `participant` as `InvalidPage` before reading.
+`Messages.participant` matches the exact sender or recipient, including on
+addressed broadcasts. A message without a recipient matches only its sender.
+Return a self-addressed message once. Reject a filter with both `recipient`
+and `participant` as `InvalidPage` before reading.
 
 `Context.live_at` is the captured time formatted as a UTC string. Apply
 Decision 1's inbox comparison to the stored expiry text. An absent expiry or
