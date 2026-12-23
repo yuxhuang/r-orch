@@ -590,13 +590,8 @@ impl FaultStorage {
             self.inner
                 .transaction(caller, Lane::Entities, move |u| {
                     if mode == 4 {
-                        assert_eq!(
-                            u.delete_finished_intents(
-                                1000 + orch_core::store::intents::DONE_RETENTION_MS,
-                                1000
-                            )?,
-                            1
-                        );
+                        // Whenever it completed, it is past retention now.
+                        assert_eq!(u.delete_finished_intents(i64::MAX, 1000)?, 1);
                     } else if mode == 6 {
                         let row = u.get(EntityKind::Agent, "agent")?.unwrap();
                         let Entity::Agent(mut agent) = row.entity else {
@@ -2895,6 +2890,397 @@ async fn join_retry_due_boundary_and_budget_are_typed_on_both_ports() {
                 sql.close().await.unwrap();
             }
         }
+    }
+}
+
+/// What a Running publication records as completion, and whether its own
+/// confirmation can still find it after intent retention has run (#985).
+#[cfg(target_os = "linux")]
+mod completion_clock {
+    use super::*;
+    use crate::maintenance::finished_intents;
+    use orch_core::{
+        clock::Clock,
+        store::{CommitEvidence, intents::DONE_RETENTION_MS},
+    };
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+    use std::sync::{Mutex, atomic::AtomicI64};
+
+    /// `request()`'s claim time, so the intent's creation time.
+    const CLAIMED_AT: i64 = 1000;
+    /// Completion of an intent that has been pending for longer than retention.
+    const COMPLETED_AT: i64 = CLAIMED_AT + DONE_RETENTION_MS + 60_000;
+    /// What the clock says until the writer is reached.
+    const BEFORE_THE_WRITER: i64 = CLAIMED_AT + 1;
+
+    /// Each answer is one millisecond later than the one before, so a second
+    /// reading can never stand in for the first.
+    struct CompletionClock {
+        now: AtomicI64,
+        reads: AtomicUsize,
+    }
+    impl Clock for CompletionClock {
+        fn now_ms(&self) -> i64 {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.now.fetch_add(1, Ordering::SeqCst)
+        }
+        fn now_iso(&self) -> String {
+            orch_core::clock::iso_from_epoch_ms(self.now.load(Ordering::SeqCst))
+        }
+    }
+
+    /// Commits the publication through the real writer, then does what may happen
+    /// before its acknowledgement is lost: a retention pass, or a damaged row.
+    struct LostAcknowledgement {
+        inner: Arc<dyn Storage>,
+        clock: Arc<CompletionClock>,
+        sweep_at: i64,
+        /// SQLite only: overwrite the stored completion time.
+        stored_done_at: Option<(Arc<orch_infra::data_dir::DataDir>, i64)>,
+        writes: AtomicUsize,
+        swept: AtomicUsize,
+        /// What the write's own commit evidence answered after all of that.
+        evidence: Mutex<Vec<orch_core::store::Result<bool>>>,
+    }
+    impl LostAcknowledgement {
+        fn new(inner: Arc<dyn Storage>, clock: Arc<CompletionClock>, sweep_at: i64) -> Self {
+            Self {
+                inner,
+                clock,
+                sweep_at,
+                stored_done_at: None,
+                writes: AtomicUsize::new(0),
+                swept: AtomicUsize::new(0),
+                evidence: Mutex::default(),
+            }
+        }
+
+        /// The claim's wait for the writer ends here, at `COMPLETED_AT`.
+        fn reach_writer(&self) {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            self.clock.now.store(COMPLETED_AT, Ordering::SeqCst);
+        }
+
+        async fn committed(&self) -> orch_core::store::Result<()> {
+            if let Some((data, done_at)) = &self.stored_done_at {
+                let conn =
+                    open_connection(data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+                assert_eq!(
+                    conn.execute("UPDATE intents SET done_at=?1", [done_at])
+                        .unwrap(),
+                    1
+                );
+            }
+            let swept =
+                finished_intents::delete(self.inner.as_ref(), caller(), self.sweep_at).await?;
+            self.swept.fetch_add(swept, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    #[async_trait]
+    impl Storage for LostAcknowledgement {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.inner.read(caller).await
+        }
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            self.reach_writer();
+            self.inner.write(caller, lane, work).await?;
+            self.committed().await?;
+            Err(StoreError::Backend(orch_core::Error::other(
+                "lost publication acknowledgement",
+            )))
+        }
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            // Claims is the publication; the barriers pass through.
+            if lane != Lane::Claims {
+                return self
+                    .inner
+                    .write_daemon_owned(caller, lane, work, evidence)
+                    .await;
+            }
+            self.reach_writer();
+            self.inner
+                .write_daemon_owned(caller.clone(), lane, work, evidence.clone())
+                .await?;
+            self.committed().await?;
+            let view = self.inner.read(caller).await?;
+            let answer = evidence.committed(view.as_ref()).await;
+            self.evidence.lock().unwrap().push(answer);
+            Err(StoreError::Backend(orch_core::Error::other(
+                "lost publication acknowledgement",
+            )))
+        }
+    }
+
+    struct Claimed {
+        prepared: PreparedStart,
+        child: HeldChild,
+        manager: Arc<FakeHeldProcessManager>,
+        clock: Arc<CompletionClock>,
+        intent: Intent,
+    }
+
+    /// A claimed, held start whose intent is still pending.
+    async fn claimed(storage: &dyn Storage) -> Claimed {
+        seed(storage, TaskStatus::Todo, 0, false).await;
+        let PrepareOutcome::Prepared(mut prepared) = prepare(storage, request()).await else {
+            panic!("prepare")
+        };
+        let manager = Arc::new(FakeHeldProcessManager::new());
+        let child = held(&mut prepared, &manager).await;
+        let clock = Arc::new(CompletionClock {
+            now: AtomicI64::new(BEFORE_THE_WRITER),
+            reads: AtomicUsize::new(0),
+        });
+        prepared.supervision_clock = Some(clock.clone());
+        let intent = prepared.intent.clone();
+        assert_eq!((intent.created_at, intent.done_at), (CLAIMED_AT, None));
+        Claimed {
+            prepared: *prepared,
+            child,
+            manager,
+            clock,
+            intent,
+        }
+    }
+
+    async fn publish(
+        storage: &dyn Storage,
+        prepared: PreparedStart,
+        child: HeldChild,
+        manager: Arc<FakeHeldProcessManager>,
+        owned: bool,
+    ) -> Result<ReleasedStart> {
+        commit_held_start_mode(
+            storage,
+            caller(),
+            prepared,
+            child,
+            manager,
+            HeldPublication {
+                branch: None,
+                prompt: "p".into(),
+                workspace_display: "d".into(),
+                events: events(),
+            },
+            CancellationToken::new(),
+            owned,
+        )
+        .await
+    }
+
+    async fn stored_intent(storage: &dyn Storage, id: u64) -> Option<Intent> {
+        let view = storage.read(caller()).await.unwrap();
+        view.read_intent(id).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_old_start_is_confirmed_by_its_completion_time_after_a_retention_pass() {
+        for kind in ["memory", "file", "sqlite"] {
+            for owned in [false, true] {
+                let fixture = Fixture::new(kind).await;
+                let storage = fixture.storage.as_ref();
+                let start = claimed(storage).await;
+                let id = start.intent.id;
+
+                // Pending rows are not retention's, however old they are.
+                let other = storage
+                    .transaction(caller(), Lane::Entities, |u| {
+                        u.add_intent(
+                            &IntentPayload::WorkspaceRemove {
+                                task: "other".into(),
+                            },
+                            0,
+                        )
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    finished_intents::delete(storage, caller(), COMPLETED_AT)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(stored_intent(storage, id).await, Some(start.intent.clone()));
+
+                let lost = LostAcknowledgement::new(
+                    fixture.storage.clone(),
+                    start.clock.clone(),
+                    COMPLETED_AT,
+                );
+                let released = publish(
+                    &lost,
+                    start.prepared,
+                    start.child,
+                    start.manager.clone(),
+                    owned,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{kind} owned={owned}: {e:?}"));
+                assert_eq!(start.manager.counts(), (1, 1, 0, 1), "one launch");
+                assert_eq!(lost.writes.load(Ordering::SeqCst), 1);
+                assert_eq!(lost.swept.load(Ordering::SeqCst), 0);
+                assert_eq!(start.clock.reads.load(Ordering::SeqCst), 1, "one sample");
+                assert_evidence(&lost, owned, |answer| matches!(answer, Ok(true)));
+
+                let done = Intent {
+                    done_at: Some(COMPLETED_AT),
+                    ..start.intent
+                };
+                assert_eq!(stored_intent(storage, id).await, Some(done.clone()));
+                let boundary = COMPLETED_AT + DONE_RETENTION_MS;
+                assert_eq!(
+                    finished_intents::delete(storage, caller(), boundary - 1)
+                        .await
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(stored_intent(storage, id).await, Some(done));
+                assert_eq!(
+                    finished_intents::delete(storage, caller(), boundary)
+                        .await
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(stored_intent(storage, id).await, None);
+                assert_eq!(stored_intent(storage, other.id).await, Some(other));
+                drop(released);
+                if let Some(sql) = fixture.sqlite {
+                    sql.close().await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completion_row_gone_before_confirmation_is_refused_without_a_second_launch() {
+        for kind in ["memory", "file", "sqlite"] {
+            for owned in [false, true] {
+                let fixture = Fixture::new(kind).await;
+                let start = claimed(fixture.storage.as_ref()).await;
+                // Retention has really elapsed by the time of the fresh snapshot.
+                let lost = LostAcknowledgement::new(
+                    fixture.storage.clone(),
+                    start.clock.clone(),
+                    COMPLETED_AT + DONE_RETENTION_MS,
+                );
+                let result = publish(
+                    &lost,
+                    start.prepared,
+                    start.child,
+                    start.manager.clone(),
+                    owned,
+                )
+                .await;
+                assert_refused(result);
+                assert_eq!(start.manager.counts(), (1, 0, 1, 1), "{kind} {owned}");
+                assert_eq!(lost.writes.load(Ordering::SeqCst), 1);
+                assert_eq!(lost.swept.load(Ordering::SeqCst), 1);
+                assert_stale(&lost, owned);
+                assert_eq!(
+                    stored_intent(fixture.storage.as_ref(), start.intent.id).await,
+                    None
+                );
+                if let Some(sql) = fixture.sqlite {
+                    sql.close().await.unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_completion_time_other_than_the_sampled_one_is_refused() {
+        for owned in [false, true] {
+            // A neighbour of the sample, and the claim time.
+            for wrong in [COMPLETED_AT + 1, COMPLETED_AT - 1, CLAIMED_AT] {
+                let (_root, data, storage) = sqlite_fixture();
+                let storage = Arc::new(storage);
+                let start = claimed(storage.as_ref()).await;
+                let mut lost = LostAcknowledgement::new(storage.clone(), start.clock.clone(), 0);
+                lost.stored_done_at = Some((data, wrong));
+                let result = publish(
+                    &lost,
+                    start.prepared,
+                    start.child,
+                    start.manager.clone(),
+                    owned,
+                )
+                .await;
+                assert_refused(result);
+                assert_eq!(start.manager.counts(), (1, 0, 1, 1), "{wrong} {owned}");
+                assert_eq!(lost.writes.load(Ordering::SeqCst), 1);
+                assert_stale(&lost, owned);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_without_an_injected_clock_completes_on_the_system_clock() {
+        for kind in ["memory", "file", "sqlite"] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            let mut start = claimed(storage).await;
+            start.prepared.supervision_clock = None;
+            let system = orch_infra::SystemClock::new();
+            let before = system.now_ms();
+            let released = publish(
+                storage,
+                start.prepared,
+                start.child,
+                start.manager.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+            let after = system.now_ms();
+            let done = stored_intent(storage, start.intent.id).await.unwrap();
+            assert_eq!(done.created_at, CLAIMED_AT);
+            assert!(
+                done.done_at
+                    .is_some_and(|at| (before..=after).contains(&at)),
+                "{kind}: {before} {:?} {after}",
+                done.done_at
+            );
+            drop(released);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+
+    fn assert_refused(result: Result<ReleasedStart>) {
+        let Err(StartError::AfterClaim(failure)) = result else {
+            panic!("unconfirmed child was released")
+        };
+        assert_eq!(failure.phase, StartPhase::CommitUnknown);
+    }
+
+    fn assert_stale(lost: &LostAcknowledgement, owned: bool) {
+        assert_evidence(lost, owned, |answer| {
+            matches!(answer, Err(StoreError::StaleEpoch))
+        });
+    }
+
+    /// Only an owned write asks for commit evidence, and it asks once.
+    fn assert_evidence(
+        lost: &LostAcknowledgement,
+        owned: bool,
+        expected: fn(&orch_core::store::Result<bool>) -> bool,
+    ) {
+        let evidence = lost.evidence.lock().unwrap();
+        assert_eq!(evidence.len(), usize::from(owned));
+        assert!(evidence.iter().all(expected), "{evidence:?}");
     }
 }
 

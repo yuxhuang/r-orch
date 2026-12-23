@@ -10,6 +10,8 @@ use orch_core::store::{Caller, Lane, Result, Storage, StorageExt};
 ///
 /// A pass takes at most [`MAX_ROWS`] (R27), lowest id first; a longer backlog
 /// leaves over later passes, and a return of `MAX_ROWS` says more may be due.
+/// The seven days run from completion on the wall clock: `now_ms` must come
+/// from the clock that stamped it, and a step of that clock moves the cutoff.
 /// Pending intents are kept however old they are. After an error the pass may
 /// simply be run again: it only ever takes what is still old enough.
 pub async fn delete(storage: &dyn Storage, caller: Caller, now_ms: i64) -> Result<usize> {
