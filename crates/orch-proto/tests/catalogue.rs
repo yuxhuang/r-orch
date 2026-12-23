@@ -9,6 +9,7 @@ use orch_proto::ops::{CATALOGUE, OpClass};
 use orch_proto::v3::key::{
     CREDENTIAL_OPERATIONS, KeyRule, RETRY_TABLE, Retry, Why, key_rule, may_resend, retry_of,
 };
+use orch_proto::v3::page::{NOT_A_LIST, PAGED_OPS, Sort, UNPAGED_LISTS, sorts_of};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::{FUTURE_OPERATIONS, class_of};
 use std::collections::BTreeSet;
@@ -38,6 +39,38 @@ fn all_operations() -> Vec<(&'static str, OpClass)> {
         .chain(FUTURE_OPERATIONS.iter())
         .copied()
         .collect()
+}
+
+#[test]
+fn every_read_operation_is_classified() {
+    let mut classified = BTreeSet::new();
+    for name in PAGED_OPS.iter().chain(UNPAGED_LISTS).chain(NOT_A_LIST) {
+        assert_eq!(
+            class_of(name),
+            Some(OpClass::Read),
+            "stale read entry: {name}"
+        );
+        assert!(classified.insert(*name), "duplicate read entry: {name}");
+    }
+    for (name, class) in all_operations() {
+        if class == OpClass::Read {
+            assert!(classified.contains(name), "unclassified read: {name}");
+        }
+        assert_eq!(
+            sorts_of(name).is_some(),
+            PAGED_OPS.contains(&name),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn inbox_uses_message_paging_sorts() {
+    assert!(PAGED_OPS.contains(&"message.inbox"));
+    assert_eq!(
+        sorts_of("message.inbox"),
+        Some([Sort::Default, Sort::Id].as_slice())
+    );
 }
 
 fn changes() -> Vec<(&'static str, OpClass)> {

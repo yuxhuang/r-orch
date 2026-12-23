@@ -793,6 +793,7 @@ fn every_paged_list_offers_the_sort_id() {
         }
         let mut args = match *op {
             "goal.tasks" => serde_json::json!({"id": "g"}),
+            "message.inbox" => serde_json::json!({"agent_id": "a"}),
             _ => serde_json::json!({}),
         };
         args["sort"] = serde_json::json!("id");
@@ -868,10 +869,10 @@ fn no_list_argument_struct_collides_with_a_page_argument() {
         if v3::FUTURE_OPERATIONS.iter().any(|(n, _)| n == op) {
             continue;
         }
-        let args = if *op == "goal.tasks" {
-            r#"{"id":"g"}"#
-        } else {
-            "{}"
+        let args = match *op {
+            "goal.tasks" => r#"{"id":"g"}"#,
+            "message.inbox" => r#"{"agent_id":"a"}"#,
+            _ => "{}",
         };
         let parsed = parse(&frame(&format!(r#"{{"op":"{op}","args":{args}}}"#))).unwrap();
         let serde_json::Value::Object(typed) = serde_json::to_value(&parsed.req).unwrap() else {
