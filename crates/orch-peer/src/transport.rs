@@ -1,10 +1,17 @@
 //! Shared outbound context; legacy state phases retain their original ordering.
-use std::sync::Arc;
+use std::{
+    collections::{HashSet, VecDeque},
+    future::pending,
+    sync::Arc,
+    time::Duration,
+};
 
 use orch_core::error::{Error, Result};
-use orch_domain::{Agent, Message, MessageChannel, MessageStatus, RemoteConfig, RemoteStatus};
+use orch_domain::{
+    Agent, DomainError, Message, MessageChannel, MessageStatus, RemoteConfig, RemoteStatus,
+};
 use orch_engine::peer_facade::PeerFacade;
-use tokio::io::AsyncWrite;
+use tokio::{io::AsyncWrite, time::Instant};
 
 use crate::{Context, Shutdown, protocol::Frame};
 
@@ -30,6 +37,110 @@ impl From<Context> for LinkContext {
             name: ctx.name.clone(),
             services: Services::Legacy(ctx),
         }
+    }
+}
+
+/// The budget belongs to a single operation in a single session.
+#[derive(Default)]
+pub(crate) struct Refusals(Option<Instant>);
+
+impl Refusals {
+    pub(crate) fn record(&mut self, refused: bool, operation: &str) -> Result<()> {
+        if !refused {
+            self.0 = None;
+        } else if self.0.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(60) {
+            return Err(Error::other(format!(
+                "Peer {operation} overloaded for 60 s"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PendingAcks {
+    outstanding: HashSet<String>,
+    writes: VecDeque<(String, Option<String>)>,
+    retry_at: Option<Instant>,
+    refusals: Refusals,
+}
+
+impl PendingAcks {
+    pub(crate) fn record_batch(&mut self, frames: &[Frame]) {
+        debug_assert!(self.is_empty());
+        self.outstanding.clear();
+        self.outstanding
+            .extend(frames.iter().filter_map(|frame| match frame {
+                Frame::Msg { id, .. } => Some(id.clone()),
+                _ => None,
+            }));
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.writes.is_empty()
+    }
+
+    pub(crate) fn has_outstanding(&self) -> bool {
+        !self.outstanding.is_empty()
+    }
+
+    pub(crate) async fn receive(
+        &mut self,
+        ctx: &LinkContext,
+        alias: &str,
+        id: String,
+        reason: Option<String>,
+    ) -> Result<()> {
+        if self.enqueue(id, reason) {
+            self.settle_front(ctx, alias).await?;
+        }
+        Ok(())
+    }
+
+    fn enqueue(&mut self, id: String, reason: Option<String>) -> bool {
+        // Each sent message contributes one slot. Duplicates cannot replace
+        // the original reason, and an Ack for unsent mail cannot fill a slot.
+        if !self.outstanding.remove(&id) {
+            return false;
+        }
+        let start = self.is_empty();
+        let reason = reason
+            .as_deref()
+            .map(|text| orch_infra::storage::remote::metadata_text(text, 256));
+        self.writes.push_back((id, reason));
+        start
+    }
+
+    pub(crate) async fn retry_ready(&self) {
+        match self.retry_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => pending().await,
+        }
+    }
+
+    /// Commit one acknowledgement, so the session checks stop and takeover
+    /// again before it can start the next write.
+    pub(crate) async fn settle_front(&mut self, ctx: &LinkContext, alias: &str) -> Result<()> {
+        let Some((id, reason)) = self.writes.front() else {
+            return Ok(());
+        };
+        let settled = ctx.msg_ack(alias, id, reason.as_deref()).await?;
+        self.refusals.record(!settled, "message acknowledgement")?;
+        let now = Instant::now();
+        if settled {
+            self.writes.pop_front();
+            self.retry_at = (!self.is_empty()).then_some(now);
+        } else {
+            self.retry_at = Some(now + Duration::from_secs(1));
+        }
+        Ok(())
+    }
+}
+
+fn read_reply<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(Error::Domain(DomainError::Other(message))) if message == "overloaded" => Ok(None),
+        result => result.map(Some),
     }
 }
 
@@ -153,12 +264,28 @@ impl LinkContext {
             }
         }
     }
-    pub(crate) async fn outbox(&self, alias: &str) -> Result<Vec<Frame>> {
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(&self.services, Services::Native(_))
+    }
+
+    pub(crate) async fn poll_agents(&self) -> Result<Option<Vec<Agent>>> {
+        let result = self.local_agents().await;
+        if self.is_native() {
+            read_reply(result)
+        } else {
+            result.map(Some)
+        }
+    }
+
+    pub(crate) async fn outbox(&self, alias: &str) -> Result<Option<Vec<Frame>>> {
         match &self.services {
-            Services::Legacy(ctx) => ctx.outbox(alias).await,
+            Services::Legacy(ctx) => ctx.outbox(alias).await.map(Some),
             Services::Native(owner) => {
+                let Some(messages) = read_reply(owner.outbox(alias).await)? else {
+                    return Ok(None);
+                };
                 let mut frames = Vec::new();
-                for message in owner.outbox(alias).await? {
+                for message in messages {
                     if message.status != MessageStatus::Pending {
                         continue;
                     }
@@ -192,7 +319,7 @@ impl LinkContext {
                             .await?;
                     }
                 }
-                Ok(frames)
+                Ok(Some(frames))
             }
         }
     }
@@ -235,23 +362,51 @@ impl LinkContext {
             }
         }
     }
-    pub(crate) async fn msg_ack(&self, alias: &str, id: &str, reason: Option<&str>) -> Result<()> {
+    pub(crate) async fn msg_ack(
+        &self,
+        alias: &str,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<bool> {
         match &self.services {
-            Services::Legacy(ctx) => ctx.msg_ack(alias, id, reason).await,
+            Services::Legacy(ctx) => ctx.msg_ack(alias, id, reason).await.map(|()| true),
             Services::Native(owner) => {
-                let reason =
-                    reason.map(|text| orch_infra::storage::remote::metadata_text(text, 256));
-                if let Err(error) = owner
-                    .acknowledge_message(alias, id, reason.as_deref())
-                    .await
-                {
-                    self.error(
-                        error.to_string(),
-                        format!("Peer {alias} message acknowledge; session remains connected"),
-                    );
+                let started = std::time::Instant::now();
+                match owner.acknowledge_message(alias, id, reason).await {
+                    Ok(()) => Ok(true),
+                    Err(Error::Io {
+                        context,
+                        path: None,
+                        source,
+                    }) if context == "peer acknowledgement refused before start"
+                        && source.kind() == std::io::ErrorKind::WouldBlock
+                        && started.elapsed() <= Duration::from_millis(200) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingAcks;
+
+    #[test]
+    fn issue_838_pending_ack_retains_only_the_bounded_utf8_reason() {
+        let mut pending = PendingAcks::default();
+        pending.outstanding.insert("mail".into());
+        let expected = "é".repeat(127);
+        let reason = format!("\n{expected}\u{2028}€extra");
+        assert!(pending.enqueue("mail".into(), Some(reason)));
+        assert!(!pending.enqueue("mail".into(), Some("duplicate".into())));
+
+        let (_, reason) = pending.writes.front().unwrap();
+        let reason = reason.as_ref().unwrap();
+        assert_eq!(reason, &expected);
+        assert!(reason.capacity() <= 256);
     }
 }

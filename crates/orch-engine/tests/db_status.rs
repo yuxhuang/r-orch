@@ -1,0 +1,331 @@
+//! The inactive `db.status` read handler over the SQLite storage (R72, R54).
+//! Synthetic rows in a private temporary directory; no daemon.
+#![allow(
+    clippy::unwrap_used,
+    reason = "helpers outside #[test] functions; clippy.toml allows unwrap only inside them"
+)]
+
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use orch_core::store::{
+    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
+    WriteWork, entity::Entity, wal::WalStore,
+};
+use orch_core::test_support::{assert_hermetic, make_task};
+use orch_domain::TaskStatus;
+use orch_engine::db_status::{self, DbStatus, DbStatusError, Missing, Origin};
+use orch_infra::{
+    data_dir::{DataDir, Holder, LockKind},
+    sqlite::{SqliteStorage, StorageOptions},
+};
+
+const SENTINEL: &str = "private-sentinel";
+
+fn caller_of(project: &str, principal: Principal) -> Caller {
+    Caller {
+        project: project.into(),
+        principal,
+    }
+}
+
+fn owner(project: &str) -> Caller {
+    caller_of(
+        project,
+        Principal::Owner {
+            identity: format!("{SENTINEL}-owner"),
+        },
+    )
+}
+
+fn open(root: &Path) -> SqliteStorage {
+    assert_hermetic(root);
+    let data = Arc::new(
+        DataDir::acquire(
+            &root.join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap(),
+    );
+    SqliteStorage::open(data, StorageOptions::default()).unwrap()
+}
+
+async fn add_task(storage: &SqliteStorage, project: &str, id: &str) {
+    add_task_as(storage, project, id, TaskStatus::Todo).await;
+}
+
+async fn add_task_as(storage: &SqliteStorage, project: &str, id: &str, status: TaskStatus) {
+    let mut task = make_task();
+    task.status = status;
+    task.id = id.into();
+    task.title = format!("{SENTINEL}-title");
+    task.created_at = "2026-01-01T00:00:00.000Z".into();
+    task.updated_at = task.created_at.clone();
+    storage
+        .transaction(owner(project), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(task))).map(|_| ())
+        })
+        .await
+        .unwrap();
+}
+
+async fn status(storage: &SqliteStorage) -> DbStatus {
+    db_status::execute(storage, storage, owner("synthetic"), Origin::Local)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_empty_project_reports_no_tasks() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+
+    let report = status(&storage).await;
+
+    assert_eq!(report.tasks, 0);
+    // An absent field must be named, so that it is never read as zero or healthy.
+    assert_eq!(
+        report.missing,
+        [
+            Missing::DatabasePath,
+            Missing::Sizes,
+            Missing::SchemaVersion,
+            Missing::Generation,
+            Missing::JournalAndSyncModes,
+            Missing::FreeSpaceAndFloor,
+            Missing::OtherRowCounts,
+            Missing::MaintenanceJobRuns,
+            Missing::ImportRecord,
+            Missing::LegacyChanges,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn counts_every_task_of_the_callers_project_and_no_other() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+    add_task(&storage, "synthetic", "tsk_a").await;
+    add_task_as(&storage, "synthetic", "tsk_b", TaskStatus::Done).await;
+    add_task_as(&storage, "synthetic", "tsk_c", TaskStatus::Failed).await;
+    add_task(&storage, "synthetic-other", "tsk_other").await;
+
+    let report = status(&storage).await;
+
+    assert_eq!(report.tasks, 3);
+}
+
+#[tokio::test]
+async fn the_report_carries_no_stored_id_title_or_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+    add_task(&storage, "synthetic", &format!("{SENTINEL}-id")).await;
+
+    let report = status(&storage).await;
+
+    assert_eq!(report.tasks, 1);
+    assert!(!format!("{report:?}").contains(SENTINEL), "{report:?}");
+}
+
+#[tokio::test]
+async fn the_statuss_own_snapshot_is_not_reported_as_the_oldest_read() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+
+    let alone = status(&storage).await;
+    let held = storage.read(owner("synthetic")).await.unwrap();
+    let beside_a_read = status(&storage).await;
+    drop(held);
+
+    assert_eq!(alone.oldest_read, None);
+    assert!(beside_a_read.oldest_read.is_some());
+}
+
+#[tokio::test]
+async fn the_log_backlog_is_the_one_the_port_reports() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+    add_task(&storage, "synthetic", "tsk_a").await;
+    let expected = storage.wal_backlog(owner("synthetic")).unwrap().bytes;
+
+    let report = status(&storage).await;
+
+    assert!(expected.is_some_and(|bytes| bytes > 0), "{expected:?}");
+    assert_eq!(report.wal_backlog_bytes, expected);
+}
+
+/// The real storage, which commits another task as soon as a snapshot is open and
+/// counts every other call a status read could make.
+struct Observed {
+    inner: SqliteStorage,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    checkpoints: AtomicUsize,
+}
+
+#[async_trait]
+impl Storage for Observed {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        let snapshot = self.inner.read(caller).await?;
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        add_task(&self.inner, "synthetic", "tsk_late").await;
+        Ok(snapshot)
+    }
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Err(StoreError::Unrepresentable)
+    }
+    async fn write_daemon_owned(
+        &self,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[async_trait]
+impl WalStore for Observed {
+    fn wal_backlog(&self, caller: Caller) -> Result<orch_core::store::wal::WalBacklog> {
+        self.inner.wal_backlog(caller)
+    }
+    async fn checkpoint_wal(&self, _: Caller) -> Result<orch_core::store::wal::CheckpointCall> {
+        self.checkpoints.fetch_add(1, Ordering::SeqCst);
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[tokio::test]
+async fn the_count_comes_from_one_snapshot_and_nothing_is_written() {
+    let root = tempfile::tempdir().unwrap();
+    let inner = open(root.path());
+    add_task(&inner, "synthetic", "tsk_a").await;
+    let storage = Observed {
+        inner,
+        reads: AtomicUsize::new(0),
+        writes: AtomicUsize::new(0),
+        checkpoints: AtomicUsize::new(0),
+    };
+
+    let report = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
+        .await
+        .unwrap();
+
+    assert_eq!(report.tasks, 1);
+    assert_eq!(storage.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(storage.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(storage.checkpoints.load(Ordering::SeqCst), 0);
+}
+
+/// A storage that only counts how often it is reached.
+#[derive(Default)]
+struct Untouched(AtomicUsize);
+
+impl Untouched {
+    fn reached<T>(&self) -> Result<T> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[async_trait]
+impl Storage for Untouched {
+    async fn read(&self, _: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        self.reached()
+    }
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
+        self.reached()
+    }
+    async fn write_daemon_owned(
+        &self,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        self.reached()
+    }
+}
+
+#[async_trait]
+impl WalStore for Untouched {
+    fn wal_backlog(&self, _: Caller) -> Result<orch_core::store::wal::WalBacklog> {
+        self.reached()
+    }
+    async fn checkpoint_wal(&self, _: Caller) -> Result<orch_core::store::wal::CheckpointCall> {
+        self.reached()
+    }
+}
+
+#[tokio::test]
+async fn anyone_but_the_local_owner_is_refused_before_storage_is_reached() {
+    let worker = caller_of(
+        "synthetic",
+        Principal::Worker {
+            identity: "worker".into(),
+        },
+    );
+    let task = caller_of(
+        "synthetic",
+        Principal::Task {
+            identity: "task".into(),
+            task: "tsk_a".into(),
+            run: "run_a".into(),
+            lineage: "lineage".into(),
+            epoch: 1,
+        },
+    );
+    let mut refused = Vec::new();
+    for origin in [Origin::Local, Origin::Mcp, Origin::Agent, Origin::Remote] {
+        refused.push((worker.clone(), origin));
+        refused.push((task.clone(), origin));
+    }
+    for origin in [Origin::Mcp, Origin::Agent, Origin::Remote] {
+        refused.push((owner("synthetic"), origin));
+    }
+    let storage = Untouched::default();
+
+    for (caller, origin) in refused {
+        let what = format!("{:?} {origin:?}", caller.principal);
+        let error = db_status::execute(&storage, &storage, caller, origin)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DbStatusError::NotPermitted), "{what}");
+        assert_eq!(
+            error.to_string(),
+            "database status is for the local owner only"
+        );
+    }
+
+    assert_eq!(storage.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_storage_failure_is_an_error_and_not_an_empty_report() {
+    let storage = Untouched::default();
+
+    let error = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        DbStatusError::Store(StoreError::Unrepresentable)
+    ));
+    assert_eq!(storage.0.load(Ordering::SeqCst), 1);
+}

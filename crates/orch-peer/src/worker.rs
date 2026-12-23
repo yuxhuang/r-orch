@@ -10,9 +10,10 @@
 //! is caught by class instead:
 //!
 //! - per key (`item`): report `unknown` with a reason, and warn once per fault;
-//! - per session (`mirrors`, `local_agents`, `outbox`, `updates`): log, emit a
+//! - per session (legacy `local_agents` and `outbox`, `mirrors`, `updates`): log, emit a
 //!   debounced `OrchestratorError`, skip this tick, keep the session;
-//! - fatal, closing the session: transport, the handshake, and "expected sync".
+//! - native periodic reads skip overloads within the refusal budget; other errors
+//!   close the session, as do transport, handshake, and sync errors.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -42,7 +43,10 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::codec::read_frame;
 use crate::protocol::{Frame, PROTOCOL, SyncItem};
-use crate::{AbortOnDrop, Context, Shutdown};
+use crate::{
+    AbortOnDrop, Context, Shutdown,
+    transport::{PendingAcks, Refusals},
+};
 
 const RING_CAPACITY: usize = 1000;
 /// The most bytes one execution's replay ring may charge. Each entry is
@@ -1029,10 +1033,6 @@ impl Listener {
             frame @ Frame::Msg { .. } => {
                 return Ok(self.ctx.ingest(name, &frame).await?.into_iter().collect());
             }
-            Frame::MsgAck { id, reason } => {
-                self.ctx.msg_ack(name, &id, reason.as_deref()).await?;
-                return Ok(vec![]);
-            }
             Frame::Ping => return Ok(vec![Frame::Pong]),
             Frame::Pong => return Ok(vec![]),
             _ => return Err(Error::other("unexpected controller frame")),
@@ -1277,12 +1277,23 @@ impl Listener {
             let mut last_ping = Instant::now();
             let mut synced = false;
             let mut sent = HashMap::<String, String>::new();
+            let native = self.ctx().is_native();
+            let mut agent_refusals = Refusals::default();
+            let mut outbox_refusals = Refusals::default();
+            let mut pending_ack = PendingAcks::default();
             let result = async {
                 loop {
                     tokio::select! {
                         biased;
                         () = self.ctx().stop.cancelled() => return Ok(()),
                         () = session_stop.cancelled() => return Ok(()),
+                        _ = pending_ack.retry_ready() => {
+                            let slot = self.session().lock().await;
+                            if !slot.is_current(generation) || session_stop.is_stopping() || self.ctx().stop.is_stopping() {
+                                return Ok(());
+                            }
+                            pending_ack.settle_front(self.ctx(), &name).await?;
+                        }
                         frame = frames.recv() => {
                             let Some(mut frame) = frame else {
                                 return Ok(());
@@ -1315,7 +1326,13 @@ impl Listener {
                                     synced = true;
                                     sent.clear();
                                 }
-                                self.handle_ordered(&instance_id, &name, frame).await?
+                                match frame {
+                                    Frame::MsgAck { id, reason } if native => {
+                                        pending_ack.receive(self.ctx(), &name, id, reason).await?;
+                                        vec![]
+                                    }
+                                    frame => self.handle_ordered(&instance_id, &name, frame).await?,
+                                }
                             };
                             // Reconnect Sync precedes the controller's Attach replay.
                             // Forwarding live output here can overtake that replay.
@@ -1342,10 +1359,9 @@ impl Listener {
                             if !synced {
                                 continue;
                             }
-                            // Everything below reads this instance's own records.
-                            // A fault there skips the tick, never the session.
-                            match self.ctx().local_agents().await {
-                                Ok(snapshot) if snapshot != agents => {
+                            match self.ctx().poll_agents().await {
+                                Ok(Some(snapshot)) if snapshot != agents => {
+                                    agent_refusals.record(false, "agent poll")?;
                                     self.write(
                                         &mut write,
                                         &Frame::Agents {
@@ -1355,8 +1371,9 @@ impl Listener {
                                     .await?;
                                     agents = snapshot;
                                 }
-                                Ok(_) => {}
-                                Err(error) => self.session_fault("read local agents", &error),
+                                Ok(snapshot) => agent_refusals.record(snapshot.is_none(), "agent poll")?,
+                                Err(error) if !native => self.session_fault("read local agents", &error),
+                                Err(error) => return Err(error),
                             }
                             let updates = {
                                 let slot = self.session().lock().await;
@@ -1366,13 +1383,28 @@ impl Listener {
                                 self.updates(&instance_id, &name, &mut sent).await
                             };
                             self.write_replies(&mut write, &instance_id, Some(&mut events), updates).await?;
-                            match self.ctx().outbox(&name).await {
-                                Ok(frames) => {
-                                    for frame in frames {
-                                        self.write(&mut write, &frame).await?;
-                                    }
+                            if native && (session_stop.is_stopping() || self.ctx().stop.is_stopping()) {
+                                return Ok(());
+                            }
+                            if pending_ack.is_empty() && (!native || frames.is_empty()) {
+                                let batch = self.ctx().outbox(&name).await;
+                                if native && (session_stop.is_stopping() || self.ctx().stop.is_stopping()) {
+                                    return Ok(());
                                 }
-                                Err(error) => self.session_fault("read outbox", &error),
+                                match batch {
+                                    Ok(Some(batch)) => {
+                                        outbox_refusals.record(false, "outbox read")?;
+                                        if native {
+                                            pending_ack.record_batch(&batch);
+                                        }
+                                        for frame in batch {
+                                            self.write(&mut write, &frame).await?;
+                                        }
+                                    }
+                                    Ok(None) => outbox_refusals.record(true, "outbox read")?,
+                                    Err(error) if !native => self.session_fault("read outbox", &error),
+                                    Err(error) => return Err(error),
+                                }
                             }
                             // A cancel that could not be applied when it arrived.
                             for frame in self.retry_cancels(&instance_id, &name).await {

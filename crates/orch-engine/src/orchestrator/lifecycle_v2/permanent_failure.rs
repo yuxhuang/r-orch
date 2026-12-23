@@ -1,9 +1,9 @@
-//! R39 prelaunch exhaustion. No process, new claim or extra attempt is made.
-//! The returned notifications are published only after the owned write settles.
+//! R39 permanent failure: prelaunch exhaustion, and the dependents of a task a
+//! running finish fails. No process, new claim or extra attempt is made. The
+//! returned notifications are published only after the owned write settles.
 use orch_core::store::{
     Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot,
-    Record, Storage, StoreError,
-    intents::{Intent, IntentPayload},
+    Record, Storage, StoreError, UnitOfWork,
 };
 use orch_domain::{OrchestratorEvent, TaskStatus};
 use std::{
@@ -15,7 +15,6 @@ type Result<T> = orch_core::store::Result<T>;
 struct Staged {
     before: Vec<Record>,
     after: Vec<Record>,
-    intents: Vec<Intent>,
 }
 struct Evidence {
     caller: Caller,
@@ -27,13 +26,9 @@ impl CommitEvidence for Evidence {
         if view.caller() != &self.caller {
             return Err(StoreError::StaleEpoch);
         }
-        let (before, after, intents) = {
+        let (before, after) = {
             let stage = self.staged.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                stage.before.clone(),
-                stage.after.clone(),
-                stage.intents.clone(),
-            )
+            (stage.before.clone(), stage.after.clone())
         };
         if after.is_empty() {
             return Ok(false);
@@ -46,9 +41,6 @@ impl CommitEvidence for Evidence {
             unchanged &= actual.as_ref() == Some(old);
             applied &= view.read_retry(new.entity.id()).await?.is_none()
                 && view.read_lease(new.entity.id()).await?.is_none();
-        }
-        for intent in &intents {
-            applied &= view.read_intent(intent.id).await?.as_ref() == Some(intent);
         }
         if applied {
             Ok(true)
@@ -96,6 +88,117 @@ pub(super) fn cascade<'a>(root: &'a Record, rows: &'a [Record]) -> Vec<&'a Recor
         }
     }
     changed
+}
+/// Every task of the project, read before a cascade's first write so no write
+/// moves a row under a cursor.
+fn tasks(unit: &dyn UnitOfWork) -> Result<Vec<Record>> {
+    let mut page = PageRequest::default();
+    let mut rows = Vec::new();
+    loop {
+        let next = unit.list(
+            &Filter::Tasks {
+                status: None,
+                goal: None,
+            },
+            &page,
+        )?;
+        rows.extend(next.items);
+        let Some(cursor) = next.next_cursor else {
+            return Ok(rows);
+        };
+        page.cursor = Some(cursor);
+    }
+}
+/// One row of a cascade, as stored after it failed.
+struct Fallen {
+    id: String,
+    from: TaskStatus,
+    row: Record,
+}
+/// Fails one row of a cascade and drops its retry. Its workspace is kept: a
+/// permanent failure asks for no removal (E464).
+fn fail(unit: &mut dyn UnitOfWork, row: &Record, now_ms: i64) -> Result<Fallen> {
+    let Entity::Task(mut task) = row.entity.clone() else {
+        return Err(StoreError::Unrepresentable);
+    };
+    let from = task.status;
+    task.status = TaskStatus::Failed;
+    task.updated_at = orch_core::clock::iso_from_epoch_ms(now_ms);
+    let id = task.id.clone();
+    let row = unit.update(Entity::Task(task), row.revision)?;
+    unit.delete_retry(&id)?;
+    Ok(Fallen { id, from, row })
+}
+/// 1.0's pair for a cascaded task; the root has no dependency to name.
+fn announce(
+    events: &mut Vec<OrchestratorEvent>,
+    task_id: String,
+    from: TaskStatus,
+    root: &str,
+    reason: &str,
+) {
+    events.push(OrchestratorEvent::TaskStatusChanged {
+        task_id: task_id.clone(),
+        from,
+        to: TaskStatus::Failed,
+    });
+    if task_id != root {
+        events.push(OrchestratorEvent::TaskCascadeFailed {
+            task_id,
+            failed_dependency_id: root.into(),
+            reason: reason.into(),
+        });
+    }
+}
+/// Why a finish's cascade failed.
+pub(super) enum CascadeError {
+    /// A dependent's own write refused its value, so the same write can never
+    /// succeed (E386).
+    Refused(StoreError),
+    /// Anything else, a read included, classified as the finish's own errors are.
+    Failed(StoreError),
+}
+impl From<StoreError> for CascadeError {
+    fn from(error: StoreError) -> Self {
+        Self::Failed(error)
+    }
+}
+impl CascadeError {
+    fn writing(error: StoreError) -> Self {
+        match error {
+            StoreError::InvalidFinish(_)
+            | StoreError::InvalidIntent(_)
+            | StoreError::Unrepresentable => Self::Refused(error),
+            error => Self::Failed(error),
+        }
+    }
+}
+/// Fails the dependents of `root`, which a running finish has just failed for
+/// good, in that finish's unit. A leased one is walked through and not written:
+/// its run keeps its own authority over it, and the tasks behind it fail all the
+/// same. No lease refuses the finish (E386).
+pub(super) fn dependents(
+    unit: &mut dyn UnitOfWork,
+    root: &Record,
+    now_ms: i64,
+) -> std::result::Result<Vec<OrchestratorEvent>, CascadeError> {
+    let rows = tasks(unit)?;
+    let mut events = Vec::new();
+    for row in &cascade(root, &rows)[1..] {
+        if unit.get_lease(row.entity.id())?.is_some() {
+            continue;
+        }
+        let fallen = fail(unit, row, now_ms).map_err(CascadeError::writing)?;
+        // Daemon-owned text: the run's error is unbounded and may hold anything.
+        announce(
+            &mut events,
+            fallen.id,
+            fallen.from,
+            root.entity.id(),
+            "dependency failed permanently",
+        );
+    }
+    Ok(events)
 }
 pub(super) async fn exhausted(
     storage: &dyn Storage,
@@ -150,22 +253,7 @@ pub(super) async fn exhausted(
                         "goal paused before exhaustion".into(),
                     ));
                 }
-                let mut page = PageRequest::default();
-                let mut rows = Vec::new();
-                loop {
-                    let next = unit.list(
-                        &Filter::Tasks {
-                            status: None,
-                            goal: None,
-                        },
-                        &page,
-                    )?;
-                    rows.extend(next.items);
-                    let Some(cursor) = next.next_cursor else {
-                        break;
-                    };
-                    page.cursor = Some(cursor);
-                }
+                let rows = tasks(unit)?;
                 let changed = cascade(&root, &rows);
                 // This prelaunch reservation carries no run/lease authority.
                 // Refuse the entire unit if an identified process needs T13
@@ -178,36 +266,10 @@ pub(super) async fn exhausted(
                 let mut stage = Staged::default();
                 let mut events = Vec::new();
                 for row in changed {
-                    let Entity::Task(mut task) = row.entity.clone() else {
-                        unreachable!()
-                    };
-                    let previous = task.status;
-                    task.status = TaskStatus::Failed;
-                    task.updated_at = orch_core::clock::iso_from_epoch_ms(now_ms);
-                    let task_id = task.id.clone();
+                    let fallen = fail(unit, row, now_ms)?;
                     stage.before.push(row.clone());
-                    stage
-                        .after
-                        .push(unit.update(Entity::Task(task), row.revision)?);
-                    unit.delete_retry(&task_id)?;
-                    stage.intents.push(unit.add_intent(
-                        &IntentPayload::WorkspaceRemove {
-                            task: task_id.clone(),
-                        },
-                        now_ms,
-                    )?);
-                    events.push(OrchestratorEvent::TaskStatusChanged {
-                        task_id: task_id.clone(),
-                        from: previous,
-                        to: TaskStatus::Failed,
-                    });
-                    if task_id != id {
-                        events.push(OrchestratorEvent::TaskCascadeFailed {
-                            task_id,
-                            failed_dependency_id: id.clone(),
-                            reason: reason.clone(),
-                        });
-                    }
+                    stage.after.push(fallen.row);
+                    announce(&mut events, fallen.id, fallen.from, &id, &reason);
                 }
                 // The original final-attempt path leaves the goal and
                 // unrelated siblings unchanged.

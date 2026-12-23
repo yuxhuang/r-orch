@@ -1,3 +1,5 @@
+mod leased;
+
 use std::{
     sync::{Mutex, mpsc},
     time::Duration,
@@ -650,7 +652,7 @@ async fn sqlite_commit_rollback_keeps_the_pause_unspent() {
 }
 
 #[tokio::test]
-async fn a_selected_task_that_holds_a_lease_refuses_the_whole_pause() {
+async fn a_lease_without_its_run_refuses_the_whole_pause() {
     for sqlite in [true, false] {
         // A live lease and one that expired long ago.
         for claimed_at in [NOW, 0] {

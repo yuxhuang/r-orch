@@ -4,13 +4,17 @@ pub(super) mod collector;
 mod evidence;
 pub(super) mod owner;
 mod replay;
+use super::permanent_failure;
 use crate::container::finish_spool::port::FinishRecord;
 use evidence::{Evidence, Staged};
 use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Principal, Storage, StoreError, UnitOfWork, finish::*,
     retries::Retry,
 };
-use orch_domain::{AgentLastError, AgentStatus, RunStatus, TaskProof, TaskStatus};
+use orch_domain::{
+    AgentLastError, AgentStatus, OrchestratorEvent, RunStatus, TaskProof, TaskStatus,
+};
+use std::sync::{Arc, OnceLock};
 type Result<T> = orch_core::store::Result<T>;
 
 /// No timeout or cancellation race surrounds the admitted write. Its owned
@@ -26,6 +30,8 @@ async fn finish_once(
 struct Attempt {
     outcome: FinishOutcome,
     restore_closed: bool,
+    /// What the R39 cascade changed, to publish now the write has settled.
+    events: Vec<OrchestratorEvent>,
 }
 
 async fn finish_attempt(
@@ -42,22 +48,53 @@ async fn finish_attempt_guarded(
     record: FinishRecord,
     runtime_policy: bool,
 ) -> Result<Attempt> {
+    match finish_unit(storage, caller, record, runtime_policy).await? {
+        Submission::Settled(attempt) => Ok(*attempt),
+        Submission::DependentRefused(error) => Err(error),
+    }
+}
+
+/// What one submission of a finish came to.
+enum Submission {
+    Settled(Box<Attempt>),
+    /// R39: the task would fail for good and a dependent's own write can never
+    /// succeed. The unit is rolled back and this is that write's error (E386).
+    DependentRefused(StoreError),
+}
+
+/// One submission of a finish with everything it implies.
+async fn finish_unit(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+    runtime_policy: bool,
+) -> Result<Submission> {
     if caller.project != record.project || !record.valid_decision() {
         return Err(StoreError::Unrepresentable);
     }
     let evidence = Evidence::new(caller.clone());
     let staged = evidence.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
-    storage
+    // The kind of a dependent's permanent refusal, noted by the write that met it.
+    let refused = Arc::new(OnceLock::new());
+    let note = refused.clone();
+    let written = storage
         .write_daemon_owned(
             caller,
             Lane::Entities,
             Box::new(move |unit| {
+                // Only a task that was running can fail by this finish.
+                let mut running = false;
                 let outcome = match evaluate(unit, &record) {
                     Ok(mut finish) => {
                         if runtime_policy {
                             historical_auto(unit, &record, &mut finish)?;
                         }
+                        running = matches!(
+                            unit.get(EntityKind::Task, &record.task)?,
+                            Some(orch_core::store::Record { entity: Entity::Task(task), .. })
+                                if task.status == TaskStatus::InProgress
+                        );
                         unit.finish_run(&finish, record.policy.now_ms)?
                     }
                     Err(error) => {
@@ -98,6 +135,22 @@ async fn finish_attempt_guarded(
                         unit.record_event_gap(&record.run, after, dropped)?;
                     }
                 }
+                // After the root's own writes, so its errors are answered first.
+                let mut events = Vec::new();
+                if running
+                    && let FinishOutcome::Finished(finished) = &outcome
+                    && let Some(root) = &finished.task
+                    && matches!(&root.entity, Entity::Task(task) if task.status == TaskStatus::Failed)
+                {
+                    match permanent_failure::dependents(unit, root, record.policy.now_ms) {
+                        Ok(failed) => events = failed,
+                        Err(permanent_failure::CascadeError::Failed(error)) => return Err(error),
+                        Err(permanent_failure::CascadeError::Refused(error)) => {
+                            let _ = note.set(std::mem::discriminant(&error));
+                            return Err(error);
+                        }
+                    }
+                }
                 // Stage evidence LAST, including any writes composed after finish_run.
                 let proof = match &outcome {
                     FinishOutcome::Finished(_) => run_evidence(unit, &record.run)?,
@@ -120,17 +173,27 @@ async fn finish_attempt_guarded(
                 let _ = send.send(Attempt {
                     outcome,
                     restore_closed,
+                    events,
                 });
                 Ok(())
             }),
             evidence,
         )
-        .await?;
-    receive.await.map_err(|_| {
+        .await;
+    match written {
+        // The write answers the refusal itself only once it has rolled the unit
+        // back. A rollback or writer failure answers its own error instead.
+        Err(error) if refused.get() == Some(&std::mem::discriminant(&error)) => {
+            return Ok(Submission::DependentRefused(error));
+        }
+        written => written?,
+    }
+    let attempt = receive.await.map_err(|_| {
         StoreError::Backend(orch_core::Error::other(
             "finish writer returned without its callback",
         ))
-    })
+    })?;
+    Ok(Submission::Settled(Box::new(attempt)))
 }
 /// A finish recorded without a decision under the Auto policy takes its outcome
 /// from the current project setting. Only the write that transitions this
@@ -587,6 +650,9 @@ mod owner_tests;
 
 #[cfg(test)]
 mod decision_tests;
+
+#[cfg(test)]
+mod transactions;
 
 #[cfg(test)]
 pub(super) use {

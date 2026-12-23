@@ -486,8 +486,8 @@ pub(super) struct Seams {
     pub(super) before_live_renewal: StartBarrier,
     pub(super) finish_submissions: std::sync::atomic::AtomicUsize,
     pub(super) before_hold: StartBarrier,
-    /// Parks an exhausted start before its removals are written, with the
-    /// admission gate held.
+    /// Parks an exhausted start before its exhaustion write, with the admission
+    /// gate held.
     pub(super) before_exhaustion: StartBarrier,
     pub(super) after_hold: StartBarrier,
     pub(super) ordinary_factory: std::sync::Mutex<Option<Arc<Factory>>>,
@@ -950,6 +950,7 @@ impl Runtime {
             return Err(Error::Stopped);
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);
+        finish.publish_to(deps.events.clone());
         Ok(Self {
             #[cfg(test)]
             bound_test: None,
@@ -1867,11 +1868,9 @@ async fn execute(
                 PrepareOutcome::Replay(receipt) => Outcome::Replay(receipt),
                 PrepareOutcome::AtCapacity => Outcome::AtCapacity,
                 PrepareOutcome::Exhausted(row) => {
-                    // Exhaustion commits pending removals that the inventory under
-                    // this gate did not see. Keep the gate until they are durable,
-                    // as the outbound claim does, so no admission can read the
-                    // inventory before the debt exists and claim after it does. It
-                    // is released before the events are published.
+                    // Keep the gate until the exhaustion write is durable, as the
+                    // outbound claim does. It is released before the events are
+                    // published. The write asks for no workspace removal (E464).
                     #[cfg(test)]
                     Control::start_barrier(&control.seams.before_exhaustion).await;
                     let events = super::permanent_failure::exhausted(

@@ -29,10 +29,16 @@ struct TestClock {
     now: AtomicI64,
     fuse: AtomicUsize,
     control: OnceLock<CommitControl>,
+    #[cfg(target_os = "linux")]
+    preview_cancel: OnceLock<tokio_util::sync::CancellationToken>,
 }
 
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
+        #[cfg(target_os = "linux")]
+        if let Some(token) = self.preview_cancel.get() {
+            token.cancel();
+        }
         let armed = self
             .fuse
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -376,4 +382,239 @@ async fn an_interrupted_prune_resumes() {
     );
     assert_eq!(fixture.events("p", "r").await, 0);
     assert_eq!(fixture.pass("p", Retention::default()).await, pruned(0, 0));
+}
+
+#[cfg(target_os = "linux")]
+mod owner_preview {
+    use super::*;
+    use orch_engine::container::{
+        PrunePreview, PrunePreviewError, PruneSession, preview_event_prune,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    async fn preview(
+        fixture: &Fixture,
+        policy: Retention,
+        older_than: Option<u32>,
+    ) -> PrunePreview {
+        preview_event_prune(
+            &fixture.pruner.0,
+            "p",
+            &owner("p"),
+            PruneSession::LocalSocket,
+            policy,
+            older_than,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn reopen(fixture: Fixture) -> Fixture {
+        let Fixture {
+            root,
+            clock,
+            pruner,
+        } = fixture;
+        pruner.0.close().await.unwrap();
+        let pruner = open(root.path(), &clock);
+        Fixture {
+            root,
+            clock,
+            pruner,
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_multiple_pages_and_preserves_runs_events_and_results_on_reopen() {
+        let fixture = Fixture::new();
+        // Cross the 64-run snapshot bound and the 1,000-row writer limit.
+        for index in 0..65 {
+            let events = if index == 64 { 1_001 } else { 2 };
+            fixture
+                .run("p", &format!("r-{index:02}"), RunStatus::Succeeded, events)
+                .await;
+        }
+        fixture.run("q", "r-64", RunStatus::Succeeded, 4).await;
+        fixture.at(FINISH + 400 * DAY);
+        let view = fixture.pruner.0.read(owner("p")).await.unwrap();
+        let before = view.get(EntityKind::Run, "r-64").await.unwrap().unwrap();
+        drop(view);
+
+        assert_eq!(
+            preview(&fixture, Retention::default(), None).await,
+            PrunePreview {
+                runs: 65,
+                events: 1_129,
+                explanations: vec![],
+            }
+        );
+
+        let fixture = reopen(fixture).await;
+        let view = fixture.pruner.0.read(owner("p")).await.unwrap();
+        let after = view.get(EntityKind::Run, "r-64").await.unwrap().unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            view.read_run_result("r-64").await.unwrap(),
+            Some(RunResult {
+                summary: "result of r-64".into(),
+            })
+        );
+        assert_eq!(fixture.events("p", "r-64").await, 1_001);
+        assert_eq!(fixture.events("q", "r-64").await, 4);
+        let again = preview(&fixture, Retention::default(), None).await;
+        assert_eq!((again.runs, again.events), (65, 1_129));
+    }
+
+    #[tokio::test]
+    async fn keeps_the_per_class_floors_and_explains_never() {
+        let fixture = Fixture::new();
+        fixture.run("p", "success", RunStatus::Succeeded, 2).await;
+        fixture.run("p", "failure", RunStatus::Failed, 3).await;
+        let policy = Retention {
+            success_days: Some(90),
+            failed_days: Some(365),
+        };
+
+        fixture.at(FINISH + 180 * DAY);
+        let at_cutoff = preview(&fixture, policy, Some(180)).await;
+        assert_eq!((at_cutoff.runs, at_cutoff.events), (0, 0));
+        fixture.at(FINISH + 180 * DAY + 1);
+        let after_cutoff = preview(&fixture, policy, Some(180)).await;
+        assert_eq!((after_cutoff.runs, after_cutoff.events), (1, 2));
+        assert_eq!(
+            after_cutoff.explanations,
+            [
+                "failed runs: kept for 365 days by configuration; --older-than 180 has no effect. To prune sooner, change retention.events.failed_days.",
+            ]
+        );
+
+        fixture.at(FINISH + 365 * DAY + 1);
+        let policy = Retention {
+            success_days: None,
+            ..policy
+        };
+        let mixed = preview(&fixture, policy, Some(30)).await;
+        assert_eq!((mixed.runs, mixed.events), (1, 3));
+        assert_eq!(
+            mixed.explanations,
+            [
+                "successful runs: events are kept forever by configuration (never); --older-than 30 has no effect. To prune sooner, change retention.events.success_days.",
+                "failed runs: kept for 365 days by configuration; --older-than 30 has no effect. To prune sooner, change retention.events.failed_days.",
+            ]
+        );
+        let max = preview(&fixture, policy, Some(u32::MAX)).await;
+        assert_eq!((max.runs, max.events), (0, 0));
+        assert_eq!(
+            max.explanations,
+            [format!(
+                "successful runs: events are kept forever by configuration (never); --older-than {} has no effect. To prune sooner, change retention.events.success_days.",
+                u32::MAX,
+            )]
+        );
+
+        let never = Retention {
+            success_days: None,
+            failed_days: None,
+        };
+        let report = preview(&fixture, never, None).await;
+        assert_eq!((report.runs, report.events), (0, 0));
+        assert_eq!(
+            report.explanations,
+            [
+                "successful runs: events are kept forever by configuration (never). To prune sooner, change retention.events.success_days.",
+                "failed runs: events are kept forever by configuration (never). To prune sooner, change retention.events.failed_days.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_wrong_project_principal_and_session_before_reading() {
+        let fixture = Fixture::new();
+        fixture.pruner.0.close().await.unwrap();
+        let worker = Caller {
+            principal: Principal::Worker {
+                identity: "synthetic".into(),
+            },
+            ..owner("p")
+        };
+        let task = Caller {
+            principal: Principal::Task {
+                identity: "synthetic".into(),
+                task: "t".into(),
+                run: "r".into(),
+                lineage: "l".into(),
+                epoch: 1,
+            },
+            ..owner("p")
+        };
+        let cancel = CancellationToken::new();
+        for (caller, session) in [
+            (worker, PruneSession::LocalSocket),
+            (task, PruneSession::LocalSocket),
+            (owner("q"), PruneSession::LocalSocket),
+            (owner("p"), PruneSession::Remote),
+            (owner("p"), PruneSession::Mcp),
+            (owner("p"), PruneSession::Agent),
+        ] {
+            let result = preview_event_prune(
+                &fixture.pruner.0,
+                "p",
+                &caller,
+                session,
+                Retention::default(),
+                None,
+                &cancel,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(PrunePreviewError::NotPermitted)),
+                "{caller:?} {session:?}: {result:?}"
+            );
+        }
+        let result = preview_event_prune(
+            &fixture.pruner.0,
+            "p",
+            &owner("p"),
+            PruneSession::LocalSocket,
+            Retention::default(),
+            None,
+            &cancel,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PrunePreviewError::Store(_))),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interruption_after_admission_leaves_a_fresh_preview_unchanged() {
+        let fixture = Fixture::new();
+        fixture.run("p", "r", RunStatus::Succeeded, 3).await;
+        fixture.at(FINISH + 100 * DAY);
+        let cancel = CancellationToken::new();
+        // The storage cutoff sample cancels before the first snapshot replies.
+        fixture.clock.preview_cancel.set(cancel.clone()).unwrap();
+        let result = preview_event_prune(
+            &fixture.pruner.0,
+            "p",
+            &owner("p"),
+            PruneSession::LocalSocket,
+            Retention::default(),
+            None,
+            &cancel,
+        )
+        .await;
+        assert!(cancel.is_cancelled());
+        assert!(
+            matches!(result, Err(PrunePreviewError::Interrupted)),
+            "{result:?}"
+        );
+
+        let fixture = reopen(fixture).await;
+        assert_eq!(fixture.events("p", "r").await, 3);
+        let report = preview(&fixture, Retention::default(), None).await;
+        assert_eq!((report.runs, report.events), (1, 3));
+    }
 }

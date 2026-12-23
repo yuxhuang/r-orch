@@ -94,6 +94,29 @@ impl SqliteStorage {
         Ok((report.pruned.runs, report.pruned.events))
     }
 
+    /// Counts candidate runs and events and returns retention explanations using
+    /// read snapshots. The caller supplies an authorized project and its policy.
+    pub async fn preview_run_event_prune(
+        &self,
+        caller: Caller,
+        success_days: Option<u32>,
+        failed_days: Option<u32>,
+        older_than: Option<u32>,
+    ) -> store::Result<(u64, u64, Vec<String>)> {
+        let configured = EventRetention {
+            success_days,
+            failed_days,
+        };
+        let report = self
+            .prune_run_events(caller, configured, older_than, true)
+            .await?;
+        Ok((
+            report.pruned.runs,
+            report.pruned.events,
+            report.explanations,
+        ))
+    }
+
     /// Deletes the events that the `configured` retention no longer keeps in the
     /// caller's project; `dry_run` only counts them. `older_than` can only
     /// lengthen an age for this invocation. Ages are judged at one time, read

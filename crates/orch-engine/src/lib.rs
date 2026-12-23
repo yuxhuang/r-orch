@@ -105,6 +105,7 @@ pub mod agent_factory;
 pub mod agent_service;
 pub mod attention_page;
 pub mod container;
+pub mod db_status;
 pub mod disk_floor;
 pub mod doctor_service;
 pub mod events;
