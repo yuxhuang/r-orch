@@ -202,7 +202,12 @@ impl Outbound {
             &request.key,
             &hash,
             self.clock.as_ref(),
-            async { self.lifecycle.admit_claim().await.map_err(Error) },
+            async {
+                self.lifecycle
+                    .admit_task_claim(&request.task)
+                    .await
+                    .map_err(Error)
+            },
         )
         .await?
         {

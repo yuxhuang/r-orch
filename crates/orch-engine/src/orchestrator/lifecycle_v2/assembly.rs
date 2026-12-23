@@ -551,7 +551,8 @@ impl Lifecycle {
         };
         Ok(self.pause.apply(request).await?)
     }
-    /// The serial claim gate for the outbound path; see the coordinator's `admit_claim`.
+    /// The serial claim gate alone, for tests that hold or contend it.
+    #[cfg(test)]
     pub(super) async fn admit_claim(
         &self,
     ) -> Result<
@@ -559,6 +560,17 @@ impl Lifecycle {
         coordinator::Error,
     > {
         self.inner.admit_claim().await
+    }
+    /// The serial claim gate for the outbound path's claim of `task`; see the
+    /// coordinator's `admit_task_claim`.
+    pub(super) async fn admit_task_claim(
+        &self,
+        task: &str,
+    ) -> Result<
+        std::result::Result<tokio::sync::OwnedMutexGuard<()>, coordinator::Blocked>,
+        coordinator::Error,
+    > {
+        self.inner.admit_task_claim(task).await
     }
     /// What this lifecycle supervises for `task` right now: none before its
     /// child is released, once a cancel has been asked, after the child is

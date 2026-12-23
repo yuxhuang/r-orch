@@ -723,3 +723,56 @@ async fn late_first_entities_lookup_queues_behind_the_staged_claim() {
 async fn pre_forward_pending_is_not_an_ordinary_writer_offer() {
     passage(Passage::LateFirst { forward: false }).await;
 }
+
+/// E451 on the path that launches no child: a task with a leftover removal is
+/// refused before any pin, claim or send, and an unrelated one is submitted.
+#[tokio::test]
+async fn a_leftover_removal_holds_only_its_own_outbound_claim() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let data = acquire(root);
+    let (owner, _) = open(root, data.clone()).await;
+    let link = install(&owner).await;
+    let held = seed(owner.storage.as_ref(), TASK).await;
+    seed(owner.storage.as_ref(), "tsk_b").await;
+    owner
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.add_intent(
+                &orch_core::store::intents::IntentPayload::WorkspaceRemove { task: TASK.into() },
+                NOW,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let dispatch = outbound(
+        &owner,
+        owner.storage.clone(),
+        Directory::new(vec![projection()]),
+    );
+
+    let refused = dispatch
+        .dispatch(request(TASK, REMOTE, "leftover", false))
+        .await
+        .unwrap();
+    assert_eq!(refused, Dispatched::Blocked("recovery"));
+    assert!(link.calls().is_empty());
+    let state = rows(owner.storage.as_ref(), TASK, "run_0000001").await;
+    assert_eq!(state.task, held);
+    assert!(state.run.is_none() && state.leases.is_empty());
+    assert!(state.reservation.is_none() && state.discovery.is_empty());
+
+    let outcome = dispatch
+        .dispatch(request("tsk_b", REMOTE, "unrelated", false))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, Dispatched::Submitted { task, run, .. }
+            if task == "tsk_b" && run == "run_0000001"),
+        "{outcome:?}"
+    );
+    assert_send(&link, "run_0000001", "w-agent");
+    drop(dispatch);
+    close(owner, link, data, root).await;
+}

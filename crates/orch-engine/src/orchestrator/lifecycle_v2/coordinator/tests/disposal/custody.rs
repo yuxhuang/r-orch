@@ -849,9 +849,10 @@ per_store!(
     mixed_tickets_retry_and_shutdown
 );
 
-/// Each kind of unresolved replay custody, and each unsettled inventory of older
-/// pending removals, closes claims by itself, whether or not a failed pass also
-/// marked recovery as required.
+/// Each kind of unresolved replay custody, and an unfinished inventory of pending
+/// removals, closes claims by itself, whether or not a failed pass also marked
+/// recovery as required. A counted removal does not: it holds only its own task
+/// (E451).
 #[test]
 fn each_unresolved_custody_count_closes_claims_on_its_own() {
     use crate::orchestrator::lifecycle_v2::finish::owner::Report;
@@ -872,7 +873,7 @@ fn each_unresolved_custody_count_closes_claims_on_its_own() {
         refused_replays: 1,
         ..clean.clone()
     };
-    let historical = Report {
+    let leftover = Report {
         unowned_removals: 1,
         ..clean.clone()
     };
@@ -884,11 +885,11 @@ fn each_unresolved_custody_count_closes_claims_on_its_own() {
         ("held", held),
         ("awaiting", awaiting),
         ("refused", refused),
-        ("historical", historical),
         ("incomplete", incomplete),
     ] {
         assert!(!report.claims_allowed(), "{kind}");
     }
+    assert!(leftover.claims_allowed());
 }
 
 /// Counts the pages of pending intents a snapshot serves and can fail one.
@@ -1137,7 +1138,8 @@ fn is_removal(intent: &Intent) -> bool {
 
 /// A finish that committed its removal intent and retired its spool record in an
 /// earlier process leaves a pending row and no ticket. A fresh Owner must still
-/// report it, keep claims closed and leave the row and the workspace alone.
+/// report it, refuse a claim of that task alone and leave the row and the
+/// workspace alone.
 async fn fresh_owner_after_a_retired_finish(kind: &str) {
     let mut case = Case::new(kind, Damage::WellFormed).await;
     let run = case.stage.record.run.clone();
@@ -1179,16 +1181,39 @@ async fn fresh_owner_after_a_retired_finish(kind: &str) {
         (0, 0, 0),
         "{kind}: no ticket exists, so no ticket is counted"
     );
-    assert!(finish.recovery_required && !finish.claims_allowed());
+    assert!(!finish.recovery_required && finish.claims_allowed());
     assert_eq!(report.pending_disposals, 0);
     assert!(
         fresh.finish.workspace_intent(&run).await.is_none(),
         "{kind}: a stored row is never a ticket"
     );
+    drop(
+        fresh
+            .admit_task_claim("tsk_unrelated")
+            .await
+            .unwrap()
+            .expect("an unrelated task is admitted"),
+    );
     assert!(matches!(
-        fresh.admit_claim().await.unwrap(),
+        fresh.admit_task_claim("tsk_custody").await.unwrap(),
         Err(Blocked::Recovery)
     ));
+    let result = fresh
+        .dispatch(Dispatch {
+            task: "tsk_custody".into(),
+            agent: "agt_custody".into(),
+            key: "synthetic-retired-removal".into(),
+            explicit: true,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{kind}: {result:?}"
+    );
     // Nothing was written or removed.
     assert_eq!(pending(case.f.storage.as_ref()).await, vec![intent]);
     assert_eq!(case.submits(), 1, "{kind}: the finish is not repeated");
@@ -1196,7 +1221,7 @@ async fn fresh_owner_after_a_retired_finish(kind: &str) {
     assert!(case.stage.path.is_dir());
     let report = fresh.shutdown().await;
     assert_eq!(report.finish.unowned_removals, 1);
-    assert!(!report.finish.claims_allowed());
+    assert!(report.finish.claims_allowed());
     case.close().await;
 }
 
@@ -1392,8 +1417,8 @@ impl Bare {
 /// With nothing pending the inventory is empty and claims are not held back by
 /// it. Then the real local exhaustion writer commits a pending removal and hands
 /// back events, not a ticket: the next admission of the same process counts it
-/// with no restart in between and later claims are refused, and so do the joined
-/// reports of a drain and of a shutdown for rows written after that admission.
+/// with no restart in between and refuses a claim of that task alone. The joined
+/// reports of a drain and of a shutdown count rows written after that admission.
 /// Counting writes nothing, and a restarted Owner agrees.
 async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
     let bare = Bare::new(kind).await;
@@ -1443,14 +1468,7 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
         "{kind}: the writer registered no disposal"
     );
 
-    // The next admission counts it: no restart, and claims are refused.
-    assert!(matches!(
-        runtime.admit_claim().await.unwrap(),
-        Err(Blocked::Recovery)
-    ));
-    let live = runtime.finish.report().await;
-    assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
-    assert!(live.recovery_required && !live.claims_allowed());
+    // The next admission counts it: no restart, and only its task is refused.
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             let mut task = orch_core::test_support::make_task();
@@ -1463,12 +1481,26 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
         })
         .await
         .unwrap();
-    let next = runtime
+    assert!(matches!(
+        runtime.admit_task_claim("tsk_exhausted").await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    let live = runtime.finish.report().await;
+    assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
+    assert!(!live.recovery_required && live.claims_allowed());
+    drop(
+        runtime
+            .admit_task_claim("tsk_next")
+            .await
+            .unwrap()
+            .expect("an unrelated task is admitted"),
+    );
+    let own = runtime
         .dispatch(Dispatch {
-            task: "tsk_next".into(),
+            task: "tsk_exhausted".into(),
             agent: "agent".into(),
             key: "synthetic-after-exhaustion".into(),
-            explicit: false,
+            explicit: true,
         })
         .await
         .unwrap()
@@ -1476,8 +1508,8 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
         .await
         .unwrap();
     assert!(
-        matches!(next.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
-        "{kind}: {next:?}"
+        matches!(own.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{kind}: {own:?}"
     );
     let view = storage.read(caller()).await.unwrap();
     assert!(
@@ -1504,12 +1536,12 @@ async fn clean_startup_then_real_exhaustion_is_counted_in_process(kind: &str) {
     let joined = runtime.drain().await;
     assert_eq!(joined.failed, 0);
     assert_eq!(joined.finish.unowned_removals, 2, "{kind}: joined");
-    assert!(!joined.finish.inventory_incomplete && !joined.finish.claims_allowed());
+    assert!(!joined.finish.inventory_incomplete && joined.finish.claims_allowed());
     assert_eq!(joined.pending_disposals, 0);
     writer("tsk_late").await;
     let report = runtime.shutdown().await;
     assert_eq!(report.finish.unowned_removals, 3, "{kind}: shutdown");
-    assert!(!report.finish.claims_allowed());
+    assert!(report.finish.claims_allowed());
     // The Owner's own shutdown re-reads the inventory too, rather than relying
     // on the drain the runtime ran just before it.
     writer("tsk_owner").await;
@@ -1586,7 +1618,7 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
     // A competing admission, polled once: it started and cannot make progress,
     // because the only thing it can wait on is the gate that is held above and
     // that this test alone releases.
-    let mut contender = Box::pin(runtime.admit_claim());
+    let mut contender = Box::pin(runtime.admit_task_claim("tsk_exhausted"));
     assert!(
         futures::poll!(contender.as_mut()).is_pending(),
         "{kind}: the competing admission waits behind the exhausted start"
@@ -1622,11 +1654,11 @@ async fn local_exhaustion_holds_the_admission_gate_until_its_removals_are_durabl
     );
     let live = runtime.finish.report().await;
     assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
-    assert!(!live.claims_allowed());
+    assert!(live.claims_allowed());
     let joined = runtime.drain().await;
     assert_eq!(joined.failed, 0);
     assert_eq!(joined.finish.unowned_removals, 1, "{kind}: joined");
-    assert!(!joined.finish.claims_allowed());
+    assert!(joined.finish.claims_allowed());
     runtime.shutdown().await;
     bare.close().await;
 }
@@ -1709,7 +1741,7 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
         gate.arrived.load(Ordering::SeqCst),
         gate.passed.load(Ordering::SeqCst),
     );
-    let mut contender = Box::pin(runtime.admit_claim());
+    let mut contender = Box::pin(runtime.admit_task_claim("tsk_exhausted"));
     for round in 0..3 {
         assert!(
             futures::poll!(contender.as_mut()).is_pending(),
@@ -1771,18 +1803,18 @@ async fn pending_local_exhaustion_write_keeps_the_competing_admission_at_the_gat
     );
     let live = runtime.finish.report().await;
     assert_eq!(live.unowned_removals, 1, "{kind}: counted once");
-    assert!(!live.claims_allowed());
+    assert!(live.claims_allowed());
     let joined = runtime.drain().await;
     assert_eq!(joined.failed, 0);
     assert_eq!(joined.finish.unowned_removals, 1, "{kind}: joined");
-    assert!(!joined.finish.claims_allowed());
+    assert!(joined.finish.claims_allowed());
     runtime.shutdown().await;
     bare.close().await;
 }
 
-/// The outbound claim keeps the guard `admit_claim` hands it through the same
+/// The outbound claim keeps the guard its admission hands it through the same
 /// writer (`outbound.rs`). With that guard held across the real writer a second
-/// admission waits, then reads the committed removal and refuses.
+/// claim of the task waits, then reads the committed removal and refuses.
 async fn claim_guard_held_through_the_exhaustion_writer_orders_the_next_admission(kind: &str) {
     let bare = Bare::new(kind).await;
     let runtime = &bare.runtime;
@@ -1796,7 +1828,7 @@ async fn claim_guard_held_through_the_exhaustion_writer_orders_the_next_admissio
         .await
         .unwrap()
         .expect("a clean startup admits a claim");
-    let mut contender = Box::pin(runtime.admit_claim());
+    let mut contender = Box::pin(runtime.admit_task_claim("tsk_outbound"));
     assert!(
         futures::poll!(contender.as_mut()).is_pending(),
         "{kind}: the competing admission waits behind the claim"
@@ -2146,9 +2178,9 @@ async fn failed_bound_startup_surfaces_redacted_counts(kind: &str) {
     let runtime = construct(authority.clone()).await.expect("retry");
     let report = runtime.finish.report().await;
     assert_eq!(report.unowned_removals, backlog, "{kind}: exact retry");
-    assert!(!report.inventory_incomplete && !report.claims_allowed());
+    assert!(!report.inventory_incomplete && report.claims_allowed());
     assert!(matches!(
-        runtime.admit_claim().await.unwrap(),
+        runtime.admit_task_claim("tsk_secret0").await.unwrap(),
         Err(Blocked::Recovery)
     ));
     runtime.shutdown().await;
@@ -2356,17 +2388,108 @@ async fn a_page_that_does_not_advance_is_incomplete_and_counts_each_row_once(kin
     bare.close().await;
 }
 
+/// E451: an inventory that did not finish cannot say whose removals are
+/// pending, so it stops every claim; a complete one holds only the named task.
+async fn an_incomplete_inventory_stops_every_claim(kind: &str) {
+    let pages = Arc::new(Pages::default());
+    let bare = Bare::over(kind, |inner| {
+        Arc::new(PagedStorage {
+            inner,
+            pages: pages.clone(),
+        })
+    })
+    .await;
+    let runtime = &bare.runtime;
+    let storage = bare.f.storage.as_ref();
+    seed_idle_agent(storage).await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            for id in ["tsk_left", "tsk_free"] {
+                let mut task = orch_core::test_support::make_task();
+                task.id = id.into();
+                task.status = TaskStatus::Todo;
+                task.assignee = None;
+                unit.create(Entity::Task(Box::new(task)))?;
+            }
+            unit.add_intent(
+                &IntentPayload::WorkspaceRemove {
+                    task: "tsk_left".into(),
+                },
+                1_000,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    pages.fail_at.store(1, Ordering::SeqCst);
+    assert!(
+        runtime.admit_task_claim("tsk_free").await.is_err(),
+        "{kind}: the pass fails"
+    );
+    let live = runtime.finish.report().await;
+    assert!(live.inventory_incomplete && !live.claims_allowed());
+
+    pages.fail_at.store(0, Ordering::SeqCst);
+    drop(
+        runtime
+            .admit_task_claim("tsk_free")
+            .await
+            .unwrap()
+            .expect("a complete inventory admits an unrelated task"),
+    );
+    assert!(matches!(
+        runtime.admit_task_claim("tsk_left").await.unwrap(),
+        Err(Blocked::Recovery)
+    ));
+    assert_eq!(runtime.finish.report().await.unowned_removals, 1);
+
+    // A dispatch whose own inventory fails claims nothing either.
+    let free = |view: Box<dyn ReadSnapshot>| async move {
+        let row = view.get(EntityKind::Task, "tsk_free").await.unwrap();
+        (row, view.read_leases().await.unwrap())
+    };
+    let before = free(storage.read(caller()).await.unwrap()).await;
+    pages.calls.store(0, Ordering::SeqCst);
+    pages.fail_at.store(1, Ordering::SeqCst);
+    let result = runtime
+        .dispatch(Dispatch {
+            task: "tsk_free".into(),
+            agent: "agent".into(),
+            key: "synthetic-incomplete-inventory".into(),
+            explicit: false,
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(
+        matches!(result.as_ref(), Err(Error::Finish { .. })),
+        "{kind}: {result:?}"
+    );
+    assert_eq!(free(storage.read(caller()).await.unwrap()).await, before);
+    assert!(before.1.is_empty(), "{kind}: no claim");
+    pages.fail_at.store(0, Ordering::SeqCst);
+    runtime.shutdown().await;
+    bare.close().await;
+}
+
+per_store!(
+    an_incomplete_inventory_stops_every_claim_beside_a_leftover,
+    an_incomplete_inventory_stops_every_claim
+);
 per_store!(
     a_page_that_does_not_advance_is_incomplete_and_counts_each_row_once,
     a_page_that_does_not_advance_is_incomplete_and_counts_each_row_once
 );
 
 per_store!(
-    a_fresh_owner_reports_a_pending_removal_left_by_a_retired_finish_and_keeps_claims_closed,
+    a_fresh_owner_reports_a_pending_removal_left_by_a_retired_finish_and_holds_only_its_task,
     fresh_owner_after_a_retired_finish
 );
 per_store!(
-    a_clean_startup_then_a_real_exhaustion_is_counted_in_process_and_refuses_claims,
+    a_clean_startup_then_a_real_exhaustion_is_counted_in_process_and_holds_its_task,
     clean_startup_then_real_exhaustion_is_counted_in_process
 );
 per_store!(
