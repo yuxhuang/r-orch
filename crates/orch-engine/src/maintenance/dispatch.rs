@@ -1,6 +1,9 @@
 //! Startup dispatch policy (R44). The caller supplies the saved setting and
 //! the facts of this startup after recovery and before dispatch begins.
 
+use async_trait::async_trait;
+use orch_core::store;
+
 /// How the current data was acquired. A migration can accompany any origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataOrigin {
@@ -39,10 +42,34 @@ pub struct StartupDispatch {
     pub reason: DispatchReason,
 }
 
+/// Where the effective dispatch setting is kept. Nothing implements it yet.
+#[async_trait]
+pub trait SavedDispatch: Send + Sync {
+    /// `None` when no setting was ever saved.
+    async fn load(&self) -> store::Result<Option<bool>>;
+
+    /// Durably replace the saved setting.
+    async fn save(&self, enabled: bool) -> store::Result<()>;
+}
+
+/// Decide this start's dispatch state and save it before the caller dispatches
+/// anything, so that the next ordinary start resumes it. An error establishes
+/// no state: the caller must not dispatch.
+pub async fn start(
+    saved: &dyn SavedDispatch,
+    origin: DataOrigin,
+    migrated: bool,
+    override_enabled: Option<bool>,
+) -> store::Result<StartupDispatch> {
+    let startup = decide(saved.load().await?, origin, migrated, override_enabled);
+    saved.save(startup.enabled).await?;
+    Ok(startup)
+}
+
 /// An explicit startup flag wins. Import and restore take precedence over an
 /// accompanying migration in the reported reason. An ordinary restart takes
 /// the last saved setting, or starts off when there has never been one.
-/// The caller owns saving the effective setting for the next restart.
+/// This saves nothing; [`start`] does.
 pub fn decide(
     saved: Option<bool>,
     origin: DataOrigin,
@@ -158,5 +185,114 @@ mod tests {
                 reason: DispatchReason::Saved,
             }
         );
+    }
+
+    use orch_core::store::StoreError;
+    use std::sync::Mutex;
+
+    /// One stored setting whose reads or writes can be refused.
+    #[derive(Default)]
+    struct Stored {
+        value: Mutex<Option<bool>>,
+        unreadable: bool,
+        read_only: bool,
+    }
+
+    impl Stored {
+        fn holding(value: bool) -> Self {
+            Self {
+                value: Mutex::new(Some(value)),
+                ..Self::default()
+            }
+        }
+
+        fn value(&self) -> Option<bool> {
+            *self.value.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl SavedDispatch for Stored {
+        async fn load(&self) -> store::Result<Option<bool>> {
+            if self.unreadable {
+                return Err(StoreError::Unrepresentable);
+            }
+            Ok(self.value())
+        }
+
+        async fn save(&self, enabled: bool) -> store::Result<()> {
+            if self.read_only {
+                return Err(StoreError::CounterExhausted);
+            }
+            *self.value.lock().unwrap() = Some(enabled);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_saves_its_effective_state_for_the_next_ordinary_start() {
+        for (origin, migrated, override_enabled, saved, effective) in [
+            (DataOrigin::Restore, false, None, true, false),
+            (DataOrigin::Import, false, None, true, false),
+            (DataOrigin::Existing, true, None, true, false),
+            (DataOrigin::Existing, false, Some(true), false, true),
+            (DataOrigin::Existing, false, Some(false), true, false),
+        ] {
+            let stored = Stored::holding(saved);
+            let first = start(&stored, origin, migrated, override_enabled)
+                .await
+                .unwrap();
+            let next = start(&stored, DataOrigin::Existing, false, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                (first.enabled, stored.value(), next),
+                (
+                    effective,
+                    Some(effective),
+                    StartupDispatch {
+                        enabled: effective,
+                        reason: DispatchReason::Saved
+                    }
+                ),
+                "{origin:?} migrated={migrated} override={override_enabled:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_start_resumes_what_was_stored() {
+        let stored = Stored::holding(true);
+        let startup = start(&stored, DataOrigin::Existing, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            startup,
+            StartupDispatch {
+                enabled: true,
+                reason: DispatchReason::Saved
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_that_cannot_save_establishes_no_state() {
+        let stored = Stored {
+            read_only: true,
+            ..Stored::holding(true)
+        };
+        let startup = start(&stored, DataOrigin::Restore, false, None).await;
+        assert!(startup.is_err(), "{startup:?}");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_cannot_read_the_saved_state_saves_nothing() {
+        let stored = Stored {
+            unreadable: true,
+            ..Stored::holding(true)
+        };
+        let startup = start(&stored, DataOrigin::Restore, false, None).await;
+        assert!(startup.is_err(), "{startup:?}");
+        assert_eq!(stored.value(), Some(true));
     }
 }
