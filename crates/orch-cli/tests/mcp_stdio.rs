@@ -2238,6 +2238,34 @@ fn differing_paths(
         .collect()
 }
 
+/// The daemon's answer to a call it did not start within its admission wait
+/// (`ADMISSION_TIMEOUT`): nothing ran, and a busy machine can get it from a
+/// lane that works.
+const NOT_ADMITTED: &str = "daemon operation queue is full or admission timed out";
+
+/// `response`, or, while it is [`NOT_ADMITTED`], the answer to the same call
+/// sent again. Fails if no call is admitted within [`TIMEOUT`].
+/// `ran_nothing` runs after each such refusal, before the call is resent.
+#[cfg(unix)]
+fn once_admitted(
+    server: &mut McpServer,
+    mut response: Value,
+    name: &str,
+    arguments: &Value,
+    ran_nothing: impl Fn(),
+) -> Value {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while response["result"]["isError"] == json!(true) && tool_text(&response) == NOT_ADMITTED {
+        ran_nothing();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} was not admitted within {TIMEOUT:?}: {response}"
+        );
+        response = server.call_tool(name, arguments.clone());
+    }
+    response
+}
+
 /// A `status` call stalls in the daemon on `config.yml`, holding its state
 /// permit; once that read has begun, sixteen `task_add` calls arrive. The
 /// bridge admits sixteen calls in all — the `status` and fifteen `task_add`s —
@@ -2246,6 +2274,11 @@ fn differing_paths(
 /// by response id. The refusal must have written nothing — the project bytes
 /// are identical when it arrives — and once the stall ends, exactly the
 /// fifteen admitted titles exist and the refused one does not.
+///
+/// The calls that show the lane serving again are resent while the daemon
+/// answers [`NOT_ADMITTED`] (`once_admitted`): the queued writes drain one at
+/// a time, so on a busy machine the last can outwait the daemon's admission
+/// limit.
 ///
 /// The stall is only a stall once something holds the permit. `task_add` does
 /// not read `config.yml` itself, so the test waits for the `status` read to
@@ -2278,8 +2311,10 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
     stall.release();
     let held = server.read_response(holder);
     let mut completed = Vec::new();
-    for id in ids.iter().filter(|id| **id != refused_id) {
-        completed.push(server.read_response(*id));
+    for (id, title) in ids.iter().zip(&titles) {
+        if *id != refused_id {
+            completed.push((title, server.read_response(*id)));
+        }
     }
     stall.finish();
 
@@ -2299,7 +2334,11 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
     );
     assert_ne!(held["result"]["isError"], json!(true), "{held}");
     assert_eq!(completed.len(), 15);
-    for response in &completed {
+    for (title, response) in completed {
+        let arguments = json!({"title": title});
+        let response = once_admitted(&mut server, response, "task_add", &arguments, || {
+            assert!(!task_titles(project.path()).contains(title), "{title} ran");
+        });
         assert_ne!(response["result"]["isError"], json!(true), "{response}");
     }
     let refused_title = &titles[ids
@@ -2316,14 +2355,21 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
     got.sort();
     assert_eq!(got, want, "only the fifteen admitted calls ran");
 
-    let after = tool_json(
-        &mut server,
-        "task_add",
-        json!({"title": "after the refusal"}),
-    );
+    let arguments = json!({"title": "after the refusal"});
+    let response = server.call_tool("task_add", arguments.clone());
+    let response = once_admitted(&mut server, response, "task_add", &arguments, || {
+        assert!(!task_titles(project.path()).contains(&"after the refusal".to_owned()));
+    });
+    assert_ne!(response["result"]["isError"], json!(true), "{response}");
+    let after: Value = serde_json::from_str(tool_text(&response)).expect("tool text is JSON");
     assert_eq!(after["title"], json!("after the refusal"));
     assert!(task_titles(project.path()).contains(&"after the refusal".to_owned()));
-    assert!(status_ok(&mut server)["tasks"].is_array());
+    let arguments = json!({});
+    let response = server.call_tool("status", arguments.clone());
+    let response = once_admitted(&mut server, response, "status", &arguments, || {});
+    assert_ne!(response["result"]["isError"], json!(true), "{response}");
+    let status: Value = serde_json::from_str(tool_text(&response)).expect("status text is JSON");
+    assert!(status["tasks"].is_array(), "{status}");
 }
 
 /// An answer this prompt cannot have waited for a stalled probe, which the
