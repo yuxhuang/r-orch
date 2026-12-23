@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc};
 use orch_core::{
     RunUsage,
     store::{
-        Caller, Entity, EntityKind, Lane, Principal, Storage, StorageExt,
+        Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt,
         finish::{FinishOutcome, ProjectTotals, RunFinish, RunOnlyWrite, RunOutcome, TotalsDelta},
         leases::ClaimedRunOutcome,
     },
@@ -32,7 +32,13 @@ fn open(path: &Path) -> SqliteStorage {
     SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap()
 }
 
-async fn backfill(storage: &SqliteStorage, caller: &Caller, finish: &RunFinish) {
+/// Delivers `finish` to an already ended run and returns the run record it answers with.
+async fn backfill(
+    storage: &SqliteStorage,
+    caller: &Caller,
+    finish: &RunFinish,
+    expected: RunOnlyWrite,
+) -> Record {
     let finish = finish.clone();
     let result = storage
         .transaction(caller.clone(), Lane::Entities, move |unit| {
@@ -40,20 +46,41 @@ async fn backfill(storage: &SqliteStorage, caller: &Caller, finish: &RunFinish) 
         })
         .await
         .unwrap();
-    assert!(
-        matches!(
-            result,
-            FinishOutcome::RunOnly {
-                wrote: RunOnlyWrite::Usage,
-                ..
-            }
-        ),
-        "expected a usage-only write, got {result:?}"
+    match result {
+        FinishOutcome::RunOnly { run, wrote } if wrote == expected => run,
+        other => panic!("expected a run-only answer that wrote {expected:?}, got {other:?}"),
+    }
+}
+
+/// Reads one fresh snapshot: the run's usage, its whole record and the project totals.
+async fn assert_stored(
+    storage: &SqliteStorage,
+    caller: &Caller,
+    usage: &RunUsage,
+    record: &Record,
+    when: &str,
+) {
+    let view = storage.read(caller.clone()).await.unwrap();
+    let id = record.entity.id();
+    assert_eq!(
+        view.read_run_usage(id).await.unwrap().as_ref(),
+        Some(usage),
+        "usage {when}"
+    );
+    assert_eq!(
+        view.get(EntityKind::Run, id).await.unwrap().as_ref(),
+        Some(record),
+        "terminal run record {when}"
+    );
+    assert_eq!(
+        view.read_totals().await.unwrap(),
+        ProjectTotals::default(),
+        "project totals {when}"
     );
 }
 
 #[tokio::test]
-async fn late_usage_after_sqlite_reopen_fills_unknown_fields_without_rewriting_the_finish() {
+async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_keeps_the_finish() {
     let root = tempfile::tempdir().unwrap();
     assert_hermetic(root.path());
     let path = root.path().join("data");
@@ -123,7 +150,7 @@ async fn late_usage_after_sqlite_reopen_fills_unknown_fields_without_rewriting_t
         },
         remove_workspace: false,
     };
-    backfill(&storage, &caller, &finish).await;
+    backfill(&storage, &caller, &finish, RunOnlyWrite::Usage).await;
     storage.close().await.unwrap();
     drop(storage);
 
@@ -148,28 +175,57 @@ async fn late_usage_after_sqlite_reopen_fills_unknown_fields_without_rewriting_t
     };
     finish.totals.tokens_input = Some(99);
     finish.totals.tokens_output = Some(8);
-    backfill(&reopened, &caller, &finish).await;
+    let filled_record = backfill(&reopened, &caller, &finish, RunOnlyWrite::Usage).await;
+    assert_eq!(
+        filled_record.entity, ended,
+        "backfill must preserve the terminal run"
+    );
+    let filled = RunUsage {
+        tokens_output: Some(8),
+        ..partial
+    };
+    assert_stored(
+        &reopened,
+        &caller,
+        &filled,
+        &filled_record,
+        "after backfill",
+    )
+    .await;
+    reopened.close().await.unwrap();
+    drop(reopened);
 
-    let after = reopened.read(caller).await.unwrap();
+    let reopened = open(&path);
+    assert_stored(
+        &reopened,
+        &caller,
+        &filled,
+        &filled_record,
+        "after the second reopen",
+    )
+    .await;
+
+    // Both counts and the model now conflict with a stored value, the explicit zero included.
+    finish.usage = RunUsage {
+        tokens_input: Some(123),
+        tokens_output: Some(77),
+        model: Some("synthetic-third-model".into()),
+        ..Default::default()
+    };
+    finish.totals.tokens_input = Some(123);
+    finish.totals.tokens_output = Some(77);
+    let repeated = backfill(&reopened, &caller, &finish, RunOnlyWrite::Nothing).await;
     assert_eq!(
-        after.read_run_usage(&finish.run).await.unwrap(),
-        Some(RunUsage {
-            tokens_output: Some(8),
-            ..partial
-        }),
-        "backfill must fill the unreported count and retain the first known count and model"
+        repeated, filled_record,
+        "a repeat with nothing left to fill must answer with the record as stored"
     );
-    let row = after
-        .get(EntityKind::Run, &finish.run)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.entity, ended, "backfill must preserve the terminal run");
-    assert_eq!(
-        after.read_totals().await.unwrap(),
-        ProjectTotals::default(),
-        "run-only updates must leave project totals untouched"
-    );
-    drop(after);
+    assert_stored(
+        &reopened,
+        &caller,
+        &filled,
+        &filled_record,
+        "after the repeated backfill",
+    )
+    .await;
     reopened.close().await.unwrap();
 }
