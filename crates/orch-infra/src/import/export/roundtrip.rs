@@ -14,13 +14,13 @@ use crate::data_dir::confined::{ConfinedDir, ConfinedError};
 use crate::import::export_chunks::{BlobChunks, CHUNK_BYTES, InvalidExportBlob};
 
 #[derive(Clone, Copy)]
-struct BlobEntry {
-    hash: BlobHash,
-    length: u64,
+pub(super) struct BlobEntry {
+    pub(super) hash: BlobHash,
+    pub(super) length: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum ChunkTransferError {
+pub(super) enum ChunkTransferError {
     #[error(transparent)]
     Sql(#[from] rusqlite::Error),
     #[error(transparent)]
@@ -41,12 +41,21 @@ enum ChunkTransferError {
     ExtraRows,
 }
 
-fn check_inventory(inventory: &[BlobEntry]) -> Result<(), ChunkTransferError> {
-    if inventory
-        .windows(2)
-        .any(|pair| pair[0].hash.as_bytes() >= pair[1].hash.as_bytes())
-    {
+pub(super) fn check_inventory_step(
+    previous: Option<BlobHash>,
+    current: BlobHash,
+) -> Result<(), ChunkTransferError> {
+    if previous.is_some_and(|hash| hash.as_bytes() >= current.as_bytes()) {
         return Err(ChunkTransferError::InventoryOrder);
+    }
+    Ok(())
+}
+
+fn check_inventory(inventory: &[BlobEntry]) -> Result<(), ChunkTransferError> {
+    let mut previous = None;
+    for entry in inventory {
+        check_inventory_step(previous, entry.hash)?;
+        previous = Some(entry.hash);
     }
     Ok(())
 }

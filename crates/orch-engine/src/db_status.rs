@@ -4,8 +4,11 @@
 //! [`MISSING`] so that an absent field is never read as zero or healthy, and
 //! serves the local owner alone (R54).
 
+mod combined;
+
 use std::time::Duration;
 
+pub use combined::{Facts, Outcome, Report, Unchecked, Verification, execute_verified};
 use orch_core::store::page::{Filter, PageRequest};
 use orch_core::store::wal::WalStore;
 use orch_core::store::{Caller, Principal, Storage, StoreError};
@@ -77,6 +80,14 @@ pub enum DbStatusError {
     Store(#[from] StoreError),
 }
 
+/// R54: the local owner alone, decided before anything is read.
+fn permit(caller: &Caller, origin: Origin) -> Result<(), DbStatusError> {
+    if origin != Origin::Local || !matches!(caller.principal, Principal::Owner { .. }) {
+        return Err(DbStatusError::NotPermitted);
+    }
+    Ok(())
+}
+
 /// Reads the status of the caller's project from one snapshot. The log facts are
 /// the process's own, not the snapshot's, and are sampled first so that this read
 /// is not reported as the oldest.
@@ -86,9 +97,7 @@ pub async fn execute(
     caller: Caller,
     origin: Origin,
 ) -> Result<DbStatus, DbStatusError> {
-    if origin != Origin::Local || !matches!(caller.principal, Principal::Owner { .. }) {
-        return Err(DbStatusError::NotPermitted);
-    }
+    permit(&caller, origin)?;
     let log = wal.wal_backlog(caller.clone())?;
     let snapshot = storage.read(caller).await?;
     let filter = Filter::Tasks {

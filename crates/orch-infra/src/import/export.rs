@@ -1,4 +1,5 @@
-//! R113's byte-level preflight for an export header.
+//! Inactive export header, manifest and blob projection checks.
+mod manifest;
 mod roundtrip;
 
 const HEADER_BYTES: usize = 100;

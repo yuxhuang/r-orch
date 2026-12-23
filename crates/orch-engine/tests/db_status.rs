@@ -23,7 +23,9 @@ use orch_core::store::{
 };
 use orch_core::test_support::{assert_hermetic, make_task};
 use orch_domain::TaskStatus;
-use orch_engine::db_status::{self, DbStatus, DbStatusError, Missing, Origin};
+use orch_engine::db_status::{
+    self, DbStatus, DbStatusError, Facts, Missing, Origin, Outcome, Report, Unchecked, Verification,
+};
 use orch_infra::{
     data_dir::{DataDir, Holder, LockKind},
     sqlite::{
@@ -183,6 +185,7 @@ enum OnSnapshot {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Stage {
+    Verify,
     Wal,
     OpenSnapshot,
     SnapshotOpened,
@@ -396,8 +399,8 @@ impl WalStore for Untouched {
     }
 }
 
-#[tokio::test]
-async fn anyone_but_the_local_owner_is_refused_before_storage_is_reached() {
+/// Every caller and origin that is not the local owner.
+fn refused_callers() -> Vec<(Caller, Origin)> {
     let worker = caller_of(
         "synthetic",
         Principal::Worker {
@@ -422,6 +425,12 @@ async fn anyone_but_the_local_owner_is_refused_before_storage_is_reached() {
     for origin in [Origin::Mcp, Origin::Agent, Origin::Remote] {
         refused.push((owner("synthetic"), origin));
     }
+    refused
+}
+
+#[tokio::test]
+async fn anyone_but_the_local_owner_is_refused_before_storage_is_reached() {
+    let refused = refused_callers();
     let storage = Untouched::default();
 
     for (caller, origin) in refused {
@@ -452,4 +461,216 @@ async fn a_storage_failure_is_an_error_and_not_an_empty_report() {
         DbStatusError::Store(StoreError::Unrepresentable)
     ));
     assert_eq!(storage.0.load(Ordering::SeqCst), 1);
+}
+
+/// The combined read with a supplied, synthetic verification outcome.
+async fn combined<S: Storage + WalStore>(storage: &S, verification: Verification) -> Report {
+    db_status::execute_verified(
+        storage,
+        storage,
+        owner("synthetic"),
+        Origin::Local,
+        move || async move { verification },
+    )
+    .await
+    .unwrap()
+}
+
+/// Status facts with nothing left out, which no handler reports yet.
+fn every_fact(wal_backlog_bytes: Option<u64>) -> Facts {
+    Facts::Read(DbStatus {
+        tasks: 1,
+        wal_backlog_bytes,
+        oldest_read: None,
+        missing: &[],
+    })
+}
+
+const COMPLETE_WALK: Verification = Verification::Finished {
+    findings: 0,
+    unchecked: &[],
+};
+
+#[tokio::test]
+async fn anyone_but_the_local_owner_is_refused_before_verification_and_storage() {
+    let storage = Untouched::default();
+    let verified = AtomicUsize::new(0);
+
+    for (caller, origin) in refused_callers() {
+        let what = format!("{:?} {origin:?}", caller.principal);
+        let error = db_status::execute_verified(&storage, &storage, caller, origin, || async {
+            verified.fetch_add(1, Ordering::SeqCst);
+            Verification::Damaged
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, DbStatusError::NotPermitted), "{what}");
+    }
+
+    assert_eq!(verified.load(Ordering::SeqCst), 0);
+    assert_eq!(storage.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn damage_is_reported_without_reading_any_status_fact() {
+    let storage = Untouched::default();
+
+    let report = combined(&storage, Verification::Damaged).await;
+
+    assert_eq!(report.outcome(), Outcome::Damaged);
+    assert_eq!(report.verification, Verification::Damaged);
+    assert!(matches!(report.status, Facts::NotRead), "{report:?}");
+    assert_eq!(storage.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_verification_ends_before_the_first_status_read() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = Observed::new(open(root.path()), OnSnapshot::Open);
+
+    db_status::execute_verified(
+        &storage,
+        &storage,
+        owner("synthetic"),
+        Origin::Local,
+        || async {
+            tokio::task::yield_now().await;
+            storage.record(Stage::Verify);
+            COMPLETE_WALK
+        },
+    )
+    .await
+    .unwrap();
+
+    storage.assert_stages(&[
+        Stage::Verify,
+        Stage::Wal,
+        Stage::OpenSnapshot,
+        Stage::SnapshotOpened,
+    ]);
+}
+
+#[tokio::test]
+async fn no_verification_is_clean_beside_the_status_reported_today() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+    add_task(&storage, "synthetic", "tsk_a").await;
+    let finished = |findings, unchecked| Verification::Finished {
+        findings,
+        unchecked,
+    };
+    let cases = [
+        (Verification::NotRun, Outcome::Incomplete),
+        (Verification::FindingLimit { findings: 0 }, Outcome::Faulty),
+        (Verification::FindingLimit { findings: 3 }, Outcome::Faulty),
+        (Verification::KeyLimit { findings: 0 }, Outcome::Incomplete),
+        (Verification::KeyLimit { findings: 1 }, Outcome::Faulty),
+        (
+            Verification::Unfinished { findings: 0 },
+            Outcome::Incomplete,
+        ),
+        (Verification::Unfinished { findings: 2 }, Outcome::Faulty),
+        (finished(1, &[]), Outcome::Faulty),
+        (finished(1, &[Unchecked::Blobs]), Outcome::Faulty),
+        (finished(0, &[Unchecked::Blobs]), Outcome::Incomplete),
+        // The walk is complete, but R72 fields are still missing.
+        (COMPLETE_WALK, Outcome::Incomplete),
+    ];
+
+    for (verification, expected) in cases {
+        let report = combined(&storage, verification).await;
+
+        assert_eq!(report.outcome(), expected, "{verification:?}");
+        assert_eq!(report.verification, verification);
+        let Facts::Read(status) = report.status else {
+            panic!("{verification:?}: {:?}", report.status);
+        };
+        assert_eq!(status.tasks, 1);
+        assert_eq!(status.missing, db_status::MISSING);
+    }
+}
+
+#[test]
+fn clean_needs_every_status_fact_and_a_complete_walk_without_findings() {
+    let outcome = |verification, status| {
+        Report {
+            verification,
+            status,
+        }
+        .outcome()
+    };
+    for wal in [Some(0), Some(4096)] {
+        assert_eq!(outcome(COMPLETE_WALK, every_fact(wal)), Outcome::Clean);
+    }
+
+    // Each control takes one thing away from the clean report.
+    assert_eq!(
+        outcome(COMPLETE_WALK, every_fact(None)),
+        Outcome::Incomplete
+    );
+    let Facts::Read(mut status) = every_fact(Some(0)) else {
+        unreachable!()
+    };
+    status.missing = &[Missing::Sizes];
+    assert_eq!(
+        outcome(COMPLETE_WALK, Facts::Read(status)),
+        Outcome::Incomplete
+    );
+    assert_eq!(
+        outcome(COMPLETE_WALK, Facts::Failed(StoreError::Unrepresentable)),
+        Outcome::Incomplete
+    );
+    assert_eq!(outcome(COMPLETE_WALK, Facts::NotRead), Outcome::Incomplete);
+    for unchecked in [
+        &[Unchecked::OtherRows],
+        &[Unchecked::ForeignKeys],
+        &[Unchecked::Invariants],
+        &[Unchecked::Blobs],
+    ] {
+        let walk = Verification::Finished {
+            findings: 0,
+            unchecked,
+        };
+        assert_eq!(outcome(walk, every_fact(Some(0))), Outcome::Incomplete);
+    }
+    for walk in [
+        Verification::NotRun,
+        Verification::KeyLimit { findings: 0 },
+        Verification::Unfinished { findings: 0 },
+    ] {
+        assert_eq!(outcome(walk, every_fact(Some(0))), Outcome::Incomplete);
+    }
+    assert_eq!(
+        outcome(
+            Verification::FindingLimit { findings: 0 },
+            every_fact(Some(0))
+        ),
+        Outcome::Faulty
+    );
+    assert_eq!(
+        outcome(Verification::Damaged, every_fact(Some(0))),
+        Outcome::Damaged
+    );
+}
+
+#[tokio::test]
+async fn a_failed_status_read_keeps_the_findings_and_is_never_clean() {
+    for (findings, expected) in [(0, Outcome::Incomplete), (2, Outcome::Faulty)] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = Observed::new(open(root.path()), OnSnapshot::Refuse);
+        let verification = Verification::Finished {
+            findings,
+            unchecked: &[],
+        };
+
+        let report = combined(&storage, verification).await;
+
+        assert_eq!(report.outcome(), expected);
+        assert_eq!(report.verification, verification);
+        let Facts::Failed(StoreError::Backend(error)) = &report.status else {
+            panic!("{report:?}");
+        };
+        assert_eq!(error.to_string(), "overloaded");
+        storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot]);
+    }
 }
