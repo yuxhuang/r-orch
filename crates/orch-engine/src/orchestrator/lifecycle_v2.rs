@@ -32,6 +32,12 @@ pub(crate) mod outbound;
 )]
 pub(crate) mod pause;
 mod permanent_failure;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "inactive R28 replay awaits restart ownership acceptance"
+)]
+pub(crate) mod process_stop;
 mod session;
 #[allow(
     dead_code,
