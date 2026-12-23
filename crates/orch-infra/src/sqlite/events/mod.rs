@@ -337,15 +337,51 @@ pub(super) fn read_event_gaps(
         "SELECT after_seq, dropped FROM run_event_gaps
          WHERE project_id = ?1 AND run_id = ?2 ORDER BY after_seq",
     )?;
-    let rows = select.query_map(params![project, run], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-    })?;
+    decode_gaps(select.query(params![project, run])?)
+}
+
+/// Reads at most `limit` gaps, ordered by start. Start with `None` and pass
+/// the last row's `after_seq` as the next exclusive cursor. A short page
+/// ends the scan. Zero requests no rows. Keep all pages on one snapshot.
+#[allow(
+    dead_code,
+    reason = "the bounded gap reader has no production caller yet"
+)]
+fn read_event_gap_page(
+    conn: &Connection,
+    project: &str,
+    run: &str,
+    after: Option<u64>,
+    limit: usize,
+) -> Result<Vec<EventGap>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = bound(limit)?;
+    if let Some(after) = after {
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(Vec::new());
+        };
+        let mut select = conn.prepare_cached(
+            "SELECT after_seq, dropped FROM run_event_gaps
+             WHERE project_id = ?1 AND run_id = ?2 AND after_seq > ?3
+             ORDER BY after_seq LIMIT ?4",
+        )?;
+        return decode_gaps(select.query(params![project, run, after, limit])?);
+    }
+    let mut select = conn.prepare_cached(
+        "SELECT after_seq, dropped FROM run_event_gaps
+         WHERE project_id = ?1 AND run_id = ?2 ORDER BY after_seq LIMIT ?3",
+    )?;
+    decode_gaps(select.query(params![project, run, limit])?)
+}
+
+fn decode_gaps(mut rows: rusqlite::Rows<'_>) -> Result<Vec<EventGap>> {
     let mut gaps = Vec::new();
-    for row in rows {
-        let (after_seq, dropped) = row?;
+    while let Some(row) = rows.next()? {
         gaps.push(EventGap {
-            after_seq: unsigned(after_seq, "gap start")?,
-            dropped: unsigned(dropped, "gap count")?,
+            after_seq: unsigned(row.get(0)?, "gap start")?,
+            dropped: unsigned(row.get(1)?, "gap count")?,
         });
     }
     Ok(gaps)
@@ -459,17 +495,34 @@ fn load_payload(
     if value.is_object() {
         return Ok(payload.to_owned());
     }
+    let hash = blob_reference(&value)?;
+    let size = blob_size(conn, project, &hash)?;
+    let bytes = disk
+        .ok_or_else(|| EventsError::Corrupt("event reference requires the blob store".into()))?
+        .get(&hash)?;
+    if bytes.len() as u64 != size {
+        return Err(EventsError::Corrupt(
+            "event blob size disagrees with metadata".into(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| EventsError::Corrupt("event blob is not UTF-8".into()))
+}
+
+fn blob_reference(value: &serde_json::Value) -> Result<BlobHash> {
     let reference = value
         .as_array()
         .filter(|items| items.len() == 2)
         .filter(|items| items[0].as_str() == Some(BLOB_TAG))
         .and_then(|items| items[1].as_str())
         .ok_or_else(|| EventsError::Corrupt("invalid event blob reference".into()))?;
-    let hash = reference.parse::<BlobHash>().map_err(BlobError::from)?;
+    Ok(reference.parse::<BlobHash>().map_err(BlobError::from)?)
+}
+
+fn blob_size(conn: &Connection, project: &str, hash: &BlobHash) -> Result<u64> {
     let metadata: Option<(i64, String)> = conn
         .query_row(
             "SELECT size,storage_location FROM blobs WHERE project_id=?1 AND sha256=?2",
-            params![project, reference],
+            params![project, hash.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -480,15 +533,7 @@ fn load_payload(
             "event blob metadata is invalid".into(),
         ));
     }
-    let bytes = disk
-        .ok_or_else(|| EventsError::Corrupt("event reference requires the blob store".into()))?
-        .get(&hash)?;
-    if bytes.len() as u64 != size as u64 {
-        return Err(EventsError::Corrupt(
-            "event blob size disagrees with metadata".into(),
-        ));
-    }
-    String::from_utf8(bytes).map_err(|_| EventsError::Corrupt("event blob is not UTF-8".into()))
+    Ok(size as u64)
 }
 
 fn decode_all(
@@ -524,7 +569,11 @@ pub(in crate::sqlite) fn decode_one(
 ) -> Result<SequencedEvent> {
     let seq = unsigned(seq, "event sequence")?;
     let payload = load_payload(conn, project, payload, disk)?;
-    let event: RunEvent = serde_json::from_str(&payload)
+    decode_payload(seq, kind, &payload)
+}
+
+fn decode_payload(seq: u64, kind: &str, payload: &str) -> Result<SequencedEvent> {
+    let event: RunEvent = serde_json::from_str(payload)
         .map_err(|e| EventsError::Corrupt(format!("event {seq}: payload is not an event: {e}")))?;
     if kind.parse::<RunEventType>() != Ok(event.event_type) {
         return Err(EventsError::Corrupt(format!(
@@ -551,6 +600,11 @@ mod tests;
 mod adapter;
 pub(in crate::sqlite) mod producer;
 pub(in crate::sqlite) mod retention;
+#[allow(
+    dead_code,
+    reason = "the bounded tail awaits its first authorized consumer"
+)]
+pub(in crate::sqlite) mod tail_bytes;
 
 pub(super) use adapter::execution;
 pub use producer::{

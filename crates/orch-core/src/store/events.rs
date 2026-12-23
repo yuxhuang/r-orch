@@ -45,9 +45,30 @@ pub trait EventRead: Send + Sync {
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<SequencedEvent>>;
-    /// Last `count` events, still oldest first. Zero returns an empty tail.
+    /// Last `count` events, still oldest first. The maximum is 1,000.
+    /// Zero returns an empty tail.
     async fn read_events_tail(&self, run: &str, count: usize) -> Result<Vec<SequencedEvent>>;
+    /// All recorded gaps in ascending `after_seq` order, including after pruning.
     async fn read_event_gaps(&self, run: &str) -> Result<Vec<EventGap>>;
+}
+
+/// The retained tail and durable gap evidence for one run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventTail {
+    pub events: Vec<SequencedEvent>,
+    pub gaps: Vec<EventGap>,
+}
+
+/// Read a bounded tail (0..=1,000) and all recorded gaps from the same snapshot.
+/// The gaps cover the whole run, even if the tail is empty or has been pruned.
+pub async fn read_event_tail_with_gaps(
+    snapshot: &dyn EventRead,
+    run: &str,
+    count: usize,
+) -> Result<EventTail> {
+    let events = snapshot.read_events_tail(run, count).await?;
+    let gaps = snapshot.read_event_gaps(run).await?;
+    Ok(EventTail { events, gaps })
 }
 
 /// Operations share the enclosing unit of work and its caller/project.

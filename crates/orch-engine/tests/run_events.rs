@@ -2,7 +2,9 @@ use std::{path::Path, sync::Arc};
 
 use orch_core::store::{
     Caller, Lane, Principal, Storage, StorageExt, StoreError,
-    events::{AppendResult, EventGap, SequencedEvent},
+    events::{
+        AppendResult, EventGap, EventTail, PruneResult, SequencedEvent, read_event_tail_with_gaps,
+    },
     leases::{ClaimOutcome, NewLease},
 };
 use orch_domain::{RunEvent, RunEventType};
@@ -235,5 +237,265 @@ async fn numbers_survive_rollback_retry_and_restart_on_sqlite() {
 
     let storage = sqlite(root.path());
     resume_from_stored_gap(&storage).await;
+    storage.close().await.unwrap();
+}
+
+async fn persist_tail_fixture(
+    storage: &SqliteStorage,
+    caller: Caller,
+    run: &'static str,
+    events: Vec<SequencedEvent>,
+    gaps: &'static [(u64, u64)],
+) {
+    let lease = storage
+        .transaction(caller.clone(), Lane::Claims, move |unit| {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: run.into(),
+                    agent: run.into(),
+                    run: run.into(),
+                },
+                0,
+            )?
+            else {
+                panic!("fresh fixture claim is blocked");
+            };
+            Ok(lease)
+        })
+        .await
+        .unwrap();
+    let lineage = lease.lineage.clone();
+    storage
+        .transaction(caller.clone(), Lane::Events, move |unit| {
+            let result = unit.append_events(run, &lineage, lease.epoch, &events)?;
+            assert_eq!(result.stored, events.len());
+            for &(after_seq, dropped) in gaps {
+                unit.record_event_gap(run, after_seq, dropped)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    storage
+        .transaction(caller, Lane::Claims, move |unit| {
+            unit.release_lease(run, &lease.lineage, lease.epoch)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+fn row(seq: u64, text: &str) -> SequencedEvent {
+    SequencedEvent {
+        seq,
+        event: event(text),
+    }
+}
+
+#[tokio::test]
+async fn persisted_event_tail_and_range_respect_row_bounds() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = sqlite(root.path());
+    let events = (1..=1_001)
+        .map(|seq| row(seq, "bounded"))
+        .collect::<Vec<_>>();
+    persist_tail_fixture(&storage, owner(), "run", events.clone(), &[]).await;
+
+    let snapshot = storage.read(owner()).await.unwrap();
+    // The upper bound accepts 1,000 rows even though another row exists.
+    let page = snapshot.read_events("run", 0, 1_000).await.unwrap();
+    assert_eq!(page, events[..1_000]);
+    assert_eq!(
+        snapshot
+            .read_events("run", page.last().unwrap().seq, 1_000)
+            .await
+            .unwrap(),
+        events[1_000..],
+    );
+    assert!(
+        snapshot
+            .read_events("run", 1_001, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let tail = read_event_tail_with_gaps(snapshot.as_ref(), "run", 1_000)
+        .await
+        .unwrap();
+    assert_eq!(tail.events, events[1..]);
+    assert!(tail.gaps.is_empty());
+
+    for invalid in [0, 1_001] {
+        assert!(matches!(
+            snapshot.read_events("run", 0, invalid).await,
+            Err(StoreError::InvalidEvents(_)),
+        ));
+    }
+    assert!(matches!(
+        read_event_tail_with_gaps(snapshot.as_ref(), "run", 1_001).await,
+        Err(StoreError::InvalidEvents(_)),
+    ));
+    drop(snapshot);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn persisted_tail_and_gaps_share_a_snapshot_through_prune_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = sqlite(root.path());
+    let other = Caller {
+        project: "other".into(),
+        ..owner()
+    };
+    let last = row(7, "target");
+    persist_tail_fixture(
+        &storage,
+        owner(),
+        "run",
+        vec![
+            last.clone(),
+            row(1, "target"),
+            row(4, "target"),
+            row(5, "target"),
+        ],
+        &[(5, 1), (1, 2)],
+    )
+    .await;
+    persist_tail_fixture(
+        &storage,
+        other.clone(),
+        "run",
+        vec![row(7, "other project")],
+        &[(2, 4)],
+    )
+    .await;
+    persist_tail_fixture(
+        &storage,
+        owner(),
+        "another",
+        vec![row(7, "other run")],
+        &[(4, 2)],
+    )
+    .await;
+
+    let original_gaps = vec![
+        EventGap {
+            after_seq: 1,
+            dropped: 2,
+        },
+        EventGap {
+            after_seq: 5,
+            dropped: 1,
+        },
+    ];
+    let mut final_gaps = original_gaps.clone();
+    final_gaps.push(EventGap {
+        after_seq: 7,
+        dropped: 3,
+    });
+    let before = storage.read(owner()).await.unwrap();
+    let original_tail = [row(4, "target"), row(5, "target"), last.clone()];
+    let first = read_event_tail_with_gaps(before.as_ref(), "run", 3)
+        .await
+        .unwrap();
+    assert_eq!(first.events, original_tail);
+    assert_eq!(first.gaps, original_gaps);
+
+    let partial = storage
+        .transaction(owner(), Lane::Maintenance, |unit| {
+            let pruned = unit.prune_events("run", 3)?;
+            unit.record_event_gap("run", 7, 3)?;
+            Ok(pruned)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        partial,
+        PruneResult {
+            deleted: 3,
+            complete: false
+        }
+    );
+
+    let pinned = read_event_tail_with_gaps(before.as_ref(), "run", 3)
+        .await
+        .unwrap();
+    assert_eq!(pinned, first);
+    drop(before);
+
+    let snapshot = storage.read(owner()).await.unwrap();
+    let partial = read_event_tail_with_gaps(snapshot.as_ref(), "run", 3)
+        .await
+        .unwrap();
+    assert_eq!(partial.events, [last]);
+    assert_eq!(partial.gaps, final_gaps);
+    let zero = read_event_tail_with_gaps(snapshot.as_ref(), "run", 0)
+        .await
+        .unwrap();
+    assert!(zero.events.is_empty());
+    assert_eq!(zero.gaps, final_gaps);
+    let absent = read_event_tail_with_gaps(snapshot.as_ref(), "absent", 3)
+        .await
+        .unwrap();
+    assert!(absent.events.is_empty());
+    assert!(absent.gaps.is_empty());
+    drop(snapshot);
+
+    let pruned = storage
+        .transaction(owner(), Lane::Maintenance, |unit| {
+            unit.prune_events("run", 3)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned,
+        PruneResult {
+            deleted: 1,
+            complete: true
+        }
+    );
+    let snapshot = storage.read(owner()).await.unwrap();
+    let empty = read_event_tail_with_gaps(snapshot.as_ref(), "run", 3)
+        .await
+        .unwrap();
+    assert!(empty.events.is_empty());
+    assert_eq!(empty.gaps, final_gaps);
+    drop(snapshot);
+    storage.close().await.unwrap();
+
+    let storage = sqlite(root.path());
+    for (caller, run, expected) in [
+        (owner(), "run", empty),
+        (
+            owner(),
+            "another",
+            EventTail {
+                events: vec![row(7, "other run")],
+                gaps: vec![EventGap {
+                    after_seq: 4,
+                    dropped: 2,
+                }],
+            },
+        ),
+        (
+            other,
+            "run",
+            EventTail {
+                events: vec![row(7, "other project")],
+                gaps: vec![EventGap {
+                    after_seq: 2,
+                    dropped: 4,
+                }],
+            },
+        ),
+    ] {
+        let snapshot = storage.read(caller).await.unwrap();
+        assert_eq!(
+            read_event_tail_with_gaps(snapshot.as_ref(), run, 3)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
     storage.close().await.unwrap();
 }
