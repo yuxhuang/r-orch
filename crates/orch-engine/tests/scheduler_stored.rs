@@ -17,12 +17,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use orch_core::RunUsage;
 use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::scheduler::{
     Decision, Held, HoldReason, LeasePhase, LeaseView, Request, RetryWait, Scheduler, SchedulerView,
 };
-use orch_core::store::leases::{LEASE_MS, Lease, NewLease};
-use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage};
+use orch_core::store::attention::{
+    Attention, AttentionCursor, AttentionFilter, AttentionPage, AttentionRead,
+};
+use orch_core::store::events::{EventGap, EventRead, SequencedEvent};
+use orch_core::store::expiry::ExpiryRead;
+use orch_core::store::finish::{FinishRead, ProjectTotals, RunResult};
+use orch_core::store::intents::{Intent, IntentRead};
+use orch_core::store::leases::{LEASE_MS, Lease, LeaseRead, NewLease};
+use orch_core::store::retries::stream::{self, RetryTextPage, RetryTextRead, RetryTextSink};
+use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage, RetryRead};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal, ReadSnapshot, Record,
     Revision, Sort, Storage, StorageExt, StoreError, WriteWork,
@@ -34,12 +43,13 @@ use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
     ClaimAttempt, Defect, MeasuredTick, PageSource, Selection, StoredInputError, TickContext,
-    TickSettings, TickSource, assemble_snapshot_view, select,
+    TickSettings, TickSource, select,
 };
 use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
+use tokio_util::sync::CancellationToken;
 
 const OPEN: [TaskStatus; 4] = [Todo, InProgress, Retrying, Review];
 
@@ -3211,21 +3221,156 @@ async fn tied_deadlines_are_claimed_one_by_one_in_stored_order(storage: &dyn Sto
     assert!(choose(storage, Request::Tick, DUE, 5).await.is_none());
 }
 
+/// Forwards the real store's selection reads, with a malformed first retry cursor.
+struct MalformedRetrySnapshot<'a>(&'a dyn ReadSnapshot);
+
+#[async_trait]
+impl ReadSnapshot for MalformedRetrySnapshot<'_> {
+    fn caller(&self) -> &Caller {
+        self.0.caller()
+    }
+
+    async fn get(&self, kind: EntityKind, id: &str) -> Result<Option<Record>, StoreError> {
+        self.0.get(kind, id).await
+    }
+
+    async fn list(&self, filter: &Filter, page: &PageRequest) -> Result<Page<Record>, StoreError> {
+        self.0.list(filter, page).await
+    }
+}
+
+#[async_trait]
+impl RetryRead for MalformedRetrySnapshot<'_> {
+    async fn read_retry(&self, task: &str) -> Result<Option<Retry>, StoreError> {
+        self.0.read_retry(task).await
+    }
+
+    async fn read_due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>, StoreError> {
+        self.0.read_due_retries(now_ms, limit).await
+    }
+
+    async fn read_retries(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryPage, StoreError> {
+        let mut page = self.0.read_retries(after, limit).await?;
+        if after.is_none() {
+            page.next.as_mut().expect("a second page").task = "tsk_zzz".into();
+        }
+        Ok(page)
+    }
+}
+
+#[async_trait]
+impl LeaseRead for MalformedRetrySnapshot<'_> {
+    async fn read_lease(&self, task: &str) -> Result<Option<Lease>, StoreError> {
+        self.0.read_lease(task).await
+    }
+
+    async fn read_agent_lease(&self, agent: &str) -> Result<Option<Lease>, StoreError> {
+        self.0.read_agent_lease(agent).await
+    }
+
+    async fn read_leases(&self) -> Result<Vec<Lease>, StoreError> {
+        self.0.read_leases().await
+    }
+}
+
+impl ExpiryRead for MalformedRetrySnapshot<'_> {}
+
+#[async_trait]
+impl FinishRead for MalformedRetrySnapshot<'_> {
+    async fn read_run_usage(&self, _: &str) -> Result<Option<RunUsage>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    async fn read_run_result(&self, _: &str) -> Result<Option<RunResult>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    async fn read_totals(&self) -> Result<ProjectTotals, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[async_trait]
+impl IntentRead for MalformedRetrySnapshot<'_> {
+    async fn read_intent(&self, _: u64) -> Result<Option<Intent>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    async fn read_pending_intents(&self, _: u64, _: usize) -> Result<Vec<Intent>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[async_trait]
+impl AttentionRead for MalformedRetrySnapshot<'_> {
+    async fn read_attention(&self, _: u64) -> Result<Option<Attention>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    async fn read_attention_page(
+        &self,
+        _: AttentionFilter,
+        _: Option<&AttentionCursor>,
+        _: usize,
+    ) -> Result<AttentionPage, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[async_trait]
+impl EventRead for MalformedRetrySnapshot<'_> {
+    async fn read_events(
+        &self,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<Vec<SequencedEvent>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    async fn read_events_tail(&self, _: &str, _: usize) -> Result<Vec<SequencedEvent>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    async fn read_event_gaps(&self, _: &str) -> Result<Vec<EventGap>, StoreError> {
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[async_trait]
+impl RetryTextRead for MalformedRetrySnapshot<'_> {
+    async fn read_retry_text(
+        &self,
+        _: Option<&RetryCursor>,
+        _: usize,
+        _: Box<dyn RetryTextSink>,
+        _: CancellationToken,
+    ) -> stream::Result<RetryTextPage> {
+        Err(stream::RetryStreamError::Resource)
+    }
+}
+
 /// A walk that cannot be trusted gives no selection, so there is nothing to claim.
-async fn a_malformed_continuation_refuses_the_selection_view(storage: &dyn Storage) {
+async fn a_malformed_continuation_refuses_selection_without_writing(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let before = claimable_state(storage).await;
     let snapshot = storage.read(caller()).await.unwrap();
-    let mut tap = Tap::of(snapshot.as_ref());
-    tap.reshape_retries = Some(|call, page| {
-        if call == 1 {
-            page.next.as_mut().expect("a second page").task = "tsk_zzz".into();
-        }
-    });
-    let settings = TickSettings::new(5);
-    let refused = assemble_snapshot_view(&tap, 1, DUE, settings).await;
+
+    let refused = select(
+        LegacyScheduler,
+        &MalformedRetrySnapshot(snapshot.as_ref()),
+        1,
+        Request::Tick,
+        DUE,
+        TickSettings::new(5),
+    )
+    .await;
     let Err(StoredInputError::Incomplete { list, defect }) = refused else {
-        panic!("the walk was not refused");
+        panic!("selection did not propagate the malformed retry page");
     };
     assert_eq!((list, defect), ("retries", Defect::NotContinued));
     assert_eq!(claimable_state(storage).await, before);
@@ -3721,7 +3866,7 @@ on_both_stores!(
     the_largest_retry_page_pages_a_thousand_and_one_rows,
     a_task_repeated_at_a_later_deadline_in_one_page_is_refused,
     tied_deadlines_are_claimed_one_by_one_in_stored_order,
-    a_malformed_continuation_refuses_the_selection_view,
+    a_malformed_continuation_refuses_selection_without_writing,
     competing_claims_of_one_pair_grant_it_once,
     a_claim_rechecks_the_deadline_and_the_rules_in_its_unit,
     an_explicit_override_skips_the_deadline_alone,
