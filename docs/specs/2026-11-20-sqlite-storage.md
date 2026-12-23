@@ -7062,7 +7062,7 @@ precedence still require separate decisions and evidence.
 |---|---|---|
 | `stale_revision` | 1 | `expected_revision` is not the stored revision. Execution `not_executed`. The message names the entity and both revisions. |
 | `quota_exceeded` | 1 | The disk floor refuses new work (R85). Execution `not_executed`. Reserved for later storage limits. |
-| `storage_unavailable` | 1 | The writer has failed (R128). Execution `not_executed`. The message names the connection and the cause (a SQLite result, or a rollback that left the connection inside a transaction) and says that a restart is needed. |
+| `storage_unavailable` | 1 | The writer has failed (R128). Execution `not_executed`. The approved AP5 amendment proposes [canonical connection and cause detail](../internal/retained-storage-diagnostics.md#message-format) only for a structured failure backed by a genuine retained writer reply, with a fixed restart message otherwise and the restart hint in both cases. |
 | `snapshot_expired` | 1 | A read was interrupted so that the write-ahead log could be shortened (R127), or a snapshot handle was released after 5 s with no call in flight ("Reader snapshots on SQLite"). The read may be run again; after an idle release the caller opens a new snapshot. |
 
 A reused key with another body is `conflict`; an operation the matrix denies is `not_permitted`. Exits 1 to 7

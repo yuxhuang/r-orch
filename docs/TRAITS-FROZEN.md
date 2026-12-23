@@ -495,6 +495,12 @@ impl Entity { pub fn validate_storage_input(&self) -> Result<()>; }        // Er
   that does not decode is not an input refusal: the file reference answers `Backend(Error::Serde)` and leaves the
   document unchanged, and SQLite's stored-data damage is the fatal logical-corruption cause that fails the writer and
   answers `Backend` with the message `storage_unavailable`.
+- **Approved AP5 amendment (proposed behavior).** [ADR 0036](decisions/0036-retained-storage-diagnostics.md)
+  permits the `storage_unavailable: ` prefix and the
+  [canonical failure detail](internal/retained-storage-diagnostics.md#message-format) only in the retained
+  result converter for a structured failure backed by a genuine typed writer reply. The shared converter,
+  availability check, submission refusal and lost-reply fallback retain their existing bare storage-unavailable
+  text. The retained outcome supplies execution independently. Runtime proof is pending.
 - **Not part of this record.** The identity of a claimed Run is not covered by decision 8's rules: a Run update that
   changes `task_id` or `agent_id` of a persisted claim is refused by SQLite's native guard (`Unrepresentable`, "claimed
   run identity"), and decision 8's change did not add the guard to the references. Decision 10 adds it, for a Run that
