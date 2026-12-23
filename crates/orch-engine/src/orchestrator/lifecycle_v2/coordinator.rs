@@ -2076,7 +2076,30 @@ async fn execute(
                 #[cfg(test)]
                 let renewed = control.seams.renewal.scope(renewed);
                 let submitted = tokio::time::Instant::now();
-                match grace.bounded(observe_not_started(renewed)).await {
+                let mut renewal_result = grace.bounded(observe_not_started(renewed)).await;
+                // The writer's live-process check can race the original reap.
+                // Keep the stale refusal unless that exact reaper proves exit.
+                if exit.is_none()
+                    && matches!(renewal_result, Ok((Err(RenewError::Store(StoreError::StaleEpoch)), _)))
+                {
+                    #[cfg(test)]
+                    control.observe_supervision(SupervisionEvent::AwaitingOriginalExit(grace.deadline));
+                    let remaining = grace.deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let completion = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => Ok(None),
+                        result = grace.bounded(supervised.wait_for_original_completion(remaining)) => result,
+                    };
+                    if let Ok(Some(outcome)) = completion
+                        && (outcome.code.is_some() || outcome.signal.is_some())
+                    {
+                        renewal_result = grace
+                            .bounded(confirm_original_completion(&deps, authority, &run, &lease, &evidence))
+                            .await
+                            .map(|confirmed| (confirmed.map(|()| false), false));
+                    }
+                }
+                match renewal_result {
                     Ok((Ok(true), _)) => {
                         grace.confirm_renewal(submitted);
                         renewal.reset_after(RENEWAL_TICK);
@@ -2566,6 +2589,7 @@ enum SupervisionEvent {
     InitialConfirmed(tokio::time::Instant),
     ReleaseChecked(tokio::time::Instant),
     LiveRefused(Lease, tokio::time::Instant),
+    AwaitingOriginalExit(tokio::time::Instant),
     LiveTerminal(tokio::time::Instant),
     Reaping(orch_core::process::ProcessIdentity, tokio::time::Instant),
     CompletionSubmitted(Lease),

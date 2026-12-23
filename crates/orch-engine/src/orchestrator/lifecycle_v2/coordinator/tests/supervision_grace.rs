@@ -8,6 +8,7 @@ enum AfterRefusal {
     Renew,
     Expire,
     Replace,
+    Cancel,
     Exit,
     ExitExpire,
 }
@@ -23,8 +24,13 @@ async fn not_started_refusals_cannot_extend_the_original_grant() {
 }
 
 #[tokio::test]
-async fn stale_epoch_after_a_not_started_refusal_reaps_the_child() {
+async fn live_renewal_stale_without_exit_proof_fails_closed_at_the_cutoff() {
     exercise(AfterRefusal::Replace).await;
+}
+
+#[tokio::test]
+async fn cancellation_while_awaiting_original_exit_reaps_before_the_cutoff() {
+    exercise(AfterRefusal::Cancel).await;
 }
 
 #[tokio::test]
@@ -67,7 +73,8 @@ async fn exercise(after: AfterRefusal) {
         let proof = proof.unwrap();
         marker(root, "original.ready", b"ready").await;
 
-        let revocation = matches!(after, AfterRefusal::Replace).then(|| lease.clone());
+        let stale_retry = matches!(after, AfterRefusal::Replace | AfterRefusal::Cancel);
+        let revocation = stale_retry.then(|| lease.clone());
         let (release, writer, queued) = park_writer(owner.storage.clone(), revocation).await;
         let result = job.wait();
         tokio::pin!(result);
@@ -76,7 +83,7 @@ async fn exercise(after: AfterRefusal) {
             ended = &mut result => panic!("child settled before grace: {:?}", ended.unwrap().typed()),
         };
         assert_eq!(refused_lease, lease);
-        let retry_barrier = if matches!(after, AfterRefusal::Replace) {
+        let retry_barrier = if stale_retry {
             let (entered, waiting) = oneshot::channel();
             let (proceed, release) = oneshot::channel();
             *control.seams.before_live_renewal.lock().unwrap() = Some((entered, release));
@@ -178,23 +185,62 @@ async fn exercise(after: AfterRefusal) {
                 unit.get_lease(ORIGINAL_TASK)
             }).await.unwrap().is_none());
             assert_eq!(proof.state(), Proof::Pending);
-            tokio::time::pause();
             proceed.send(()).unwrap();
-            let Some(SupervisionEvent::LiveTerminal(refused_at)) = refused.recv().await else {
-                panic!("expected the terminal live refusal");
+            let Some(SupervisionEvent::AwaitingOriginalExit(exit_cutoff)) = refused.recv().await else {
+                panic!("expected a passive wait for proof after StaleEpoch");
+            };
+            assert_eq!(exit_cutoff, cutoff);
+            assert_eq!(proof.state(), Proof::Pending);
+            assert_eq!(signals.signals_sent(), 0);
+            assert_eq!(control.seams.finish_submissions.load(Ordering::SeqCst), 0);
+            let cancelled = matches!(after, AfterRefusal::Cancel);
+            tokio::time::pause();
+            let terminal = if cancelled {
+                assert!(owner.lifecycle.cancel(ORIGINAL_TASK).await);
+                // Bound the observation in virtual time while the child stays live.
+                tokio::time::timeout(std::time::Duration::from_secs(1), refused.recv())
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                tokio::time::advance(cutoff.saturating_duration_since(tokio::time::Instant::now())).await;
+                refused.recv().await
+            };
+            let reap = if terminal.is_some() {
+                refused.recv().await
+            } else {
+                None
             };
             tokio::time::resume();
-            let Some(SupervisionEvent::Reaping(reaped, reap_started_at)) = refused.recv().await else {
+            let Some(SupervisionEvent::LiveTerminal(refused_at)) = terminal else {
+                panic!("expected the terminal live refusal before the cancellation observation timed out");
+            };
+            if cancelled {
+                assert!(refused_at < cutoff);
+            } else {
+                assert!(refused_at >= cutoff);
+            }
+            let Some(SupervisionEvent::Reaping(reaped, reap_started_at)) = reap else {
                 panic!("expected the immediate reap of the original");
             };
             assert_eq!(&reaped, proof.identity());
-            assert_eq!(reap_started_at, refused_at);
+            if cancelled {
+                assert!(reap_started_at < cutoff);
+            } else {
+                assert_eq!(reap_started_at, refused_at);
+            }
             let result = result.await.unwrap();
             assert_eq!(result.typed(), Settled::Failed(Failure::Store(Store::StaleEpoch)));
-            assert_eq!(signals.signals_sent(), 1);
+            if !cancelled {
+                assert_eq!(signals.signals_sent(), 1);
+            }
+            assert!(matches!(proof.state(), Proof::Reaped(_)));
+            assert_eq!(effects.load(Ordering::SeqCst), 0);
+            assert_eq!(control.seams.finish_submissions.load(Ordering::SeqCst), 0);
             let snapshot = control.seams.renewal.snapshot();
             assert_eq!(snapshot.attempts, 2);
             assert_eq!(snapshot.reaps.len(), 1);
+            assert_eq!(snapshot.reaps[0].cancelled, cancelled);
             assert_eq!(
                 snapshot.reaps[0].renewal,
                 Some(crate::container::restart_authority::renewal_witness::Cause::OtherStore),
