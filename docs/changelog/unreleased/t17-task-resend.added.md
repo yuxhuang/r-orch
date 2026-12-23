@@ -1,0 +1,1 @@
+Add inactive protocol 3 client entries that create, update, approve, complete the review of, reject and retry a task with the caller's request key, using the existing single resend of the same bytes after a lost reply. Nothing calls them yet.
