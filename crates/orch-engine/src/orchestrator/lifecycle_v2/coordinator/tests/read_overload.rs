@@ -221,6 +221,7 @@ async fn complete(scenario: Scenario) -> Ran {
                 &Filter::Runs {
                     task: Some(ORIGINAL_TASK.into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &PageRequest::default(),
             )
@@ -807,6 +808,7 @@ async fn prompt_after(refusals: usize) -> String {
             &Filter::Runs {
                 task: Some(ORIGINAL_TASK.into()),
                 agent: None,
+                finished_since: None,
             },
             &PageRequest::default(),
         )

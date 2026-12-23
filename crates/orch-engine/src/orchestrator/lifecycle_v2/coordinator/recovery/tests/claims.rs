@@ -456,6 +456,7 @@ impl Started {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
         ] {
             records.extend(rows(view.as_ref(), filter).await.unwrap());
