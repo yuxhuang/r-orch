@@ -1,5 +1,7 @@
 //! SQLite connection setup and forward-only schema migrations (T9).
 //! The file backend remains the product backend until the T24 switch.
+mod blob_delete;
+pub use blob_delete::{BlobDeleteOutcome, DeletionExclusion, DeletionHold, submit_blob_delete};
 mod connection;
 mod expiry;
 mod finish;
