@@ -1,0 +1,461 @@
+//! Inactive protocol-3 agent changes (spec R45 to R48, R51, R134).
+//! Active frontends still use the v2 client.
+//!
+//! Each change builds one request for [`protocol3::invoke`]. The caller supplies
+//! the key, and the existing transport owns resend, the budget and outcome
+//! classification. Its limits on keys that predate the call still apply.
+//! The result body is returned undecoded, including a replay with no result.
+//! Callers that decode a body must first refuse duplicate members.
+
+use crate::{ClientConfig, ClientError, Project, Transport, protocol3};
+use orch_proto::frame::RequestId;
+use orch_proto::handshake::{Caller, SessionMode};
+use orch_proto::ops::{
+    Request,
+    args::{
+        AgentAutonomousArgs, AgentCreateArgs, AgentDisableArgs, AgentEnableArgs, AgentRemoveArgs,
+        AgentUpdateFieldsArgs,
+    },
+};
+use orch_proto::v3::{
+    key::RequestKey, request::RequestFrame3, response::OkFrame3, revision::Revision,
+};
+
+/// One change to an agent. Changes to a stored agent may carry an expected
+/// revision. Creation has no stored revision to compare.
+#[derive(Debug, Clone)]
+pub enum AgentChange {
+    Create(AgentCreateArgs),
+    UpdateFields {
+        args: AgentUpdateFieldsArgs,
+        expected_revision: Option<Revision>,
+    },
+    Remove {
+        args: AgentRemoveArgs,
+        expected_revision: Option<Revision>,
+    },
+    Enable {
+        args: AgentEnableArgs,
+        expected_revision: Option<Revision>,
+    },
+    Disable {
+        args: AgentDisableArgs,
+        expected_revision: Option<Revision>,
+    },
+    Autonomous {
+        args: AgentAutonomousArgs,
+        expected_revision: Option<Revision>,
+    },
+}
+
+/// One keyed agent change, including the caller's correlation id.
+#[derive(Debug, Clone)]
+pub struct KeyedAgentChange {
+    pub id: RequestId,
+    pub change: AgentChange,
+    pub key: RequestKey,
+}
+
+impl KeyedAgentChange {
+    fn into_frame(self) -> RequestFrame3 {
+        let (req, expected_revision) = match self.change {
+            AgentChange::Create(args) => (Request::AgentCreate(args), None),
+            AgentChange::UpdateFields {
+                args,
+                expected_revision,
+            } => (Request::AgentUpdateFields(args), expected_revision),
+            AgentChange::Remove {
+                args,
+                expected_revision,
+            } => (Request::AgentRemove(args), expected_revision),
+            AgentChange::Enable {
+                args,
+                expected_revision,
+            } => (Request::AgentEnable(args), expected_revision),
+            AgentChange::Disable {
+                args,
+                expected_revision,
+            } => (Request::AgentDisable(args), expected_revision),
+            AgentChange::Autonomous {
+                args,
+                expected_revision,
+            } => (Request::AgentAutonomous(args), expected_revision),
+        };
+        RequestFrame3 {
+            id: self.id,
+            key: Some(self.key),
+            req,
+            expected_revision,
+            page: None,
+        }
+    }
+}
+
+/// [`protocol3::invoke`] for one agent change.
+pub async fn invoke(
+    config: &ClientConfig,
+    change: KeyedAgentChange,
+) -> Result<OkFrame3, ClientError> {
+    protocol3::invoke(config, change.into_frame()).await
+}
+
+/// [`protocol3::invoke_with_transport`] for one agent change.
+pub async fn invoke_with_transport<T: Transport + 'static>(
+    project: &Project,
+    caller: &Caller,
+    mode: SessionMode,
+    change: KeyedAgentChange,
+    connect: impl AsyncFnMut() -> Result<T, ClientError>,
+) -> Result<OkFrame3, ClientError> {
+    protocol3::invoke_with_transport(project, caller, mode, change.into_frame(), connect).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_proto::bounded::{BoundedString, Id, MAX_TEXT_BYTES, Text};
+    use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    use orch_proto::handshake::{
+        self, CallerKind, HandshakeReply, HelloFrame, ProjectId, Session, Welcome,
+    };
+    use orch_proto::ndjson::{self, FrameReader};
+    use orch_proto::v3::{PROTOCOL, response::ErrFrame3};
+    use std::collections::VecDeque;
+    use tokio::io::{BufReader, DuplexStream};
+
+    const KEY: &str = "fixture-agent-change-key";
+
+    fn keyed(change: AgentChange) -> KeyedAgentChange {
+        KeyedAgentChange {
+            id: RequestId(std::num::NonZeroU64::new(7).unwrap()),
+            change,
+            key: RequestKey::new(KEY).unwrap(),
+        }
+    }
+
+    // Independent wire expectations for every variant. One pass uses exact
+    // revisions where allowed, the other exercises the absent revision.
+    fn cases_with_revision(revision: Option<Revision>) -> Vec<(AgentChange, serde_json::Value)> {
+        use serde_json::json;
+        let id = Id::new("agt_fixture").unwrap();
+        let args = |value: serde_json::Value| {
+            let mut value = value;
+            if let Some(revision) = revision {
+                value["expected_revision"] = json!(revision.get());
+            }
+            value
+        };
+        let create = json!({
+            "name": "fixture agent", "adapter": "shell",
+            "role": "test role", "env": [{"name": "FIXTURE_FLAG", "value": "fixture value"}],
+            "skills": ["fixture-skill"], "max_turns": 2
+        });
+        let update = json!({
+            "id": "agt_fixture", "name": "renamed fixture",
+            "model": "clear", "role_summary": {"set": "test summary"}
+        });
+        vec![
+            (
+                AgentChange::Create(serde_json::from_value(create.clone()).unwrap()),
+                json!({"op": "agent.create", "args": create}),
+            ),
+            (
+                AgentChange::UpdateFields {
+                    args: serde_json::from_value(update.clone()).unwrap(),
+                    expected_revision: revision,
+                },
+                json!({"op": "agent.update_fields", "args": args(update)}),
+            ),
+            (
+                AgentChange::Remove {
+                    args: AgentRemoveArgs { id: id.clone() },
+                    expected_revision: revision,
+                },
+                json!({"op": "agent.remove", "args": args(json!({"id": "agt_fixture"}))}),
+            ),
+            (
+                AgentChange::Enable {
+                    args: AgentEnableArgs { id: id.clone() },
+                    expected_revision: revision,
+                },
+                json!({"op": "agent.enable", "args": args(json!({"id": "agt_fixture"}))}),
+            ),
+            (
+                AgentChange::Disable {
+                    args: AgentDisableArgs { id: id.clone() },
+                    expected_revision: revision,
+                },
+                json!({"op": "agent.disable", "args": args(json!({"id": "agt_fixture"}))}),
+            ),
+            (
+                AgentChange::Autonomous {
+                    args: AgentAutonomousArgs {
+                        id: id.clone(),
+                        enabled: Some(false),
+                    },
+                    expected_revision: revision,
+                },
+                json!({"op": "agent.autonomous", "args": args(json!({"id": "agt_fixture", "enabled": false}))}),
+            ),
+            (
+                AgentChange::Autonomous {
+                    args: AgentAutonomousArgs { id, enabled: None },
+                    expected_revision: revision,
+                },
+                json!({"op": "agent.autonomous", "args": args(json!({"id": "agt_fixture"}))}),
+            ),
+        ]
+    }
+
+    fn cases() -> impl Iterator<Item = (AgentChange, serde_json::Value)> {
+        cases_with_revision(Revision::new(12))
+            .into_iter()
+            .chain(cases_with_revision(None).into_iter().skip(1))
+    }
+
+    /// What the scripted daemon does with the one request of a connection.
+    #[derive(Debug, Clone, Copy)]
+    enum Reply {
+        Drop,
+        Applied,
+        Replay,
+        ReplayWithoutResult,
+        Refusal(ErrorCode, Execution),
+    }
+
+    /// One connection to a scripted daemon; the task returns the request line.
+    fn peer(
+        reply: Reply,
+        project_id: ProjectId,
+        caller: Caller,
+    ) -> (DuplexStream, tokio::task::JoinHandle<Vec<u8>>) {
+        let (client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut io = FrameReader::new(BufReader::new(reader));
+            let HelloFrame { hello } = io
+                .read(handshake::MAX_HANDSHAKE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hello.protocol, PROTOCOL);
+            assert_eq!(hello.project_id, project_id);
+            assert_eq!(
+                hello.session_identity().unwrap(),
+                Session {
+                    caller,
+                    mode: SessionMode::Normal
+                }
+            );
+            let welcome = Welcome {
+                protocol: PROTOCOL,
+                binary: BoundedString::new(orch_proto::BINARY_VERSION).unwrap(),
+                project_id: hello.project_id,
+                project_root: hello.project_root,
+                instance: Id::new("test-instance").unwrap(),
+                pid: 1,
+                compatible: true,
+                stop_state: None,
+            };
+            ndjson::write_frame(
+                &mut writer,
+                &HandshakeReply::welcome(welcome),
+                handshake::MAX_HANDSHAKE_BYTES,
+            )
+            .await
+            .unwrap();
+            let bytes = io.read_line(MAX_FRAME_BYTES).await.unwrap().unwrap();
+            let id = RequestFrame3::decode(&bytes).unwrap().id;
+            let body = || serde_json::value::to_raw_value(&"original result").unwrap();
+            let ok = match reply {
+                Reply::Drop => return bytes,
+                Reply::Refusal(code, execution) => {
+                    let frame = ErrFrame3 {
+                        id,
+                        err: ErrorBody::new(code, "fixture refusal", execution),
+                    };
+                    ndjson::write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
+                        .await
+                        .unwrap();
+                    return bytes;
+                }
+                Reply::Applied => OkFrame3::applied(id, body(), 42),
+                Reply::Replay => OkFrame3::replay(id, body(), 42),
+                Reply::ReplayWithoutResult => OkFrame3::replay_without_result(id, 42),
+            };
+            ndjson::write_frame(&mut writer, &ok, MAX_FRAME_BYTES)
+                .await
+                .unwrap();
+            bytes
+        });
+        (client, task)
+    }
+
+    /// Run one change against one scripted connection per reply. Exactly that
+    /// many dials must be made; the request line of each is returned.
+    async fn run(
+        change: KeyedAgentChange,
+        replies: &[Reply],
+    ) -> (Result<OkFrame3, ClientError>, Vec<Vec<u8>>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let project = Project::discover(root.path(), None).unwrap();
+        let caller = Caller {
+            kind: CallerKind::Cli,
+            agent_id: Some(Id::new("agt_fixture_caller").unwrap()),
+            pid: None,
+        };
+        let (mut connections, peers): (VecDeque<_>, Vec<_>) = replies
+            .iter()
+            .map(|&reply| peer(reply, project.id, caller.clone()))
+            .unzip();
+        let outcome =
+            invoke_with_transport(&project, &caller, SessionMode::Normal, change, async || {
+                Ok(connections.pop_front().expect("unexpected dial"))
+            })
+            .await;
+        assert!(
+            connections.is_empty(),
+            "a scripted attempt was not made: {outcome:?}"
+        );
+        let mut sent = Vec::new();
+        for peer in peers {
+            sent.push(peer.await.unwrap());
+        }
+        (outcome, sent)
+    }
+
+    fn assert_unknown(error: ClientError) {
+        assert!(
+            matches!(
+                error,
+                ClientError::Connection(crate::NoDaemon::NoDaemon {
+                    detail: orch_proto::error::NoDaemonDetail::RequestOutcomeUnknown,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_is_followed_by_one_identical_request() {
+        for (change, req) in cases() {
+            let wire = format!(r#"{{"id":7,"key":"{KEY}","req":{req}}}"#);
+            let (outcome, sent) = run(keyed(change), &[Reply::Drop, Reply::Replay]).await;
+            let ok = outcome.unwrap();
+            assert_eq!(
+                (ok.replayed, ok.result_truncated, ok.ok.get()),
+                (true, false, "\"original result\""),
+                "{wire}"
+            );
+            assert_eq!(sent[0], sent[1], "{wire}");
+            assert_eq!(
+                RequestFrame3::decode(&sent[0]).unwrap(),
+                RequestFrame3::parse(&wire).unwrap()
+            );
+            // Omitted means absent from the arguments, not sent as null.
+            assert_eq!(
+                std::str::from_utf8(&sent[0])
+                    .unwrap()
+                    .contains("expected_revision"),
+                wire.contains("expected_revision"),
+                "{wire}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_refusal_keeps_its_evidence_and_is_not_resent() {
+        for (change, _) in cases() {
+            for (code, execution) in [
+                (ErrorCode::StaleRevision, Execution::NotExecuted),
+                (ErrorCode::Conflict, Execution::NotExecuted),
+                (ErrorCode::NotPermitted, Execution::NotExecuted),
+                (ErrorCode::Overloaded, Execution::Unknown),
+                (ErrorCode::StorageUnavailable, Execution::Unknown),
+                (ErrorCode::General, Execution::Completed),
+            ] {
+                let reply = Reply::Refusal(code, execution);
+                let (outcome, _) = run(keyed(change.clone()), &[reply]).await;
+                let Err(ClientError::Remote(body)) = outcome else {
+                    panic!("{change:?} {code:?}: {outcome:?}");
+                };
+                assert_eq!(body, ErrorBody::new(code, "fixture refusal", execution));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn after_one_resend_only_an_application_or_a_replay_settles_it() {
+        for (change, _) in cases() {
+            for second in [
+                Reply::Drop,
+                Reply::Refusal(ErrorCode::StaleRevision, Execution::NotExecuted),
+                Reply::Refusal(ErrorCode::Conflict, Execution::NotExecuted),
+                Reply::Refusal(ErrorCode::NotPermitted, Execution::NotExecuted),
+            ] {
+                // A third dial would panic: two connections are queued.
+                let (outcome, sent) = run(keyed(change.clone()), &[Reply::Drop, second]).await;
+                assert_unknown(outcome.unwrap_err());
+                assert_eq!(sent[0], sent[1]);
+            }
+            let (outcome, _) = run(keyed(change), &[Reply::Drop, Reply::Applied]).await;
+            assert!(!outcome.unwrap().replayed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_without_its_result_stays_apart_from_a_result() {
+        for (change, _) in cases() {
+            for replies in [
+                &[Reply::ReplayWithoutResult][..],
+                &[Reply::Drop, Reply::ReplayWithoutResult][..],
+            ] {
+                let (outcome, _) = run(keyed(change.clone()), replies).await;
+                let ok = outcome.unwrap();
+                assert_eq!(
+                    (ok.replayed, ok.result_truncated, ok.ok.get()),
+                    (true, true, "null")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversize_agent_request_is_refused_before_dial() {
+        // Escaping the role expands it beyond the frame limit.
+        let (AgentChange::Create(mut args), _) = cases().next().unwrap() else {
+            panic!("expected create case");
+        };
+        args.role = Some(Text::new("\u{1}".repeat(MAX_TEXT_BYTES)).unwrap());
+        let (outcome, _) = run(keyed(AgentChange::Create(args)), &[]).await;
+        let Err(ClientError::InvalidArguments(message)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(message, "invalid protocol 3 request frame");
+    }
+
+    #[tokio::test]
+    async fn over_the_project_socket_an_absent_daemon_is_reported() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let config = ClientConfig {
+            cwd: root.path().to_path_buf(),
+            project_root: Some(root.path().to_path_buf()),
+            socket: Some(root.path().join("absent.sock")),
+            test_socket_root: None,
+            caller: Caller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+            mode: SessionMode::Normal,
+            agent_context: false,
+        };
+        let (change, _) = cases().next().unwrap();
+        let error = invoke(&config, keyed(change)).await.unwrap_err();
+        assert!(matches!(error, ClientError::Connection(_)), "{error:?}");
+    }
+}
