@@ -4985,6 +4985,12 @@ async fn criterion_custody_case(
     // For the agent branch, release publishes the Running row. Its explicit
     // marker proves the child reached supervision before we cancel.
     let authority_refused = stop == CriterionStop::AuthorityRefused;
+    let before_outcome = authority_refused.then(|| {
+        let (reached, returned) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        *control.seams.before_worker_outcome.lock().unwrap() = Some((reached, wait));
+        (returned, resume)
+    });
     if authority_refused {
         f.storage
             .transaction(caller(), Lane::Entities, |u| {
@@ -5080,6 +5086,17 @@ async fn criterion_custody_case(
             assert!(runtime.cancel(ORIGINAL).await);
         }
     }
+    let hold_before_fatal = if let Some((returned, resume)) = before_outcome {
+        criterion_within("criterion return before fatal classification", returned)
+            .await
+            .unwrap();
+        let held = runtime.continuations.claims_held();
+        let failed = runtime.admission_failed();
+        resume.send(()).unwrap();
+        Some((held, failed))
+    } else {
+        None
+    };
     let result = criterion_within("unresolved caller return", job.wait())
         .await
         .unwrap();
@@ -5409,6 +5426,13 @@ async fn criterion_custody_case(
         .await
         .unwrap();
     drop(seal);
+    if let Some(observed) = hold_before_fatal {
+        assert_eq!(
+            observed,
+            (true, false),
+            "criterion custody must hold claims before the fatal latch"
+        );
+    }
     eprintln!(
         "E251_CALLER stop={stop:?} lost={lost} finish_submissions=0 durable_rows_unchanged=true"
     );
