@@ -1341,7 +1341,6 @@ impl Owner {
             let mut state = self.state.lock().await;
             state.report.recovered = false;
             state.traversed = false;
-            state.examined = false;
             state.only_parked_pending = false;
             state.parked_leases.clear();
             state.durable_spent.clear();
