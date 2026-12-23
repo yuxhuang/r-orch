@@ -307,7 +307,7 @@ impl WalCheckpoint {
             }
             state.last_outcome = Some(outcome);
         }
-        self.watch_ceiling_after(&call, ended);
+        self.watch_ceiling_after(&call);
 
         let record = CallRecord {
             trigger,
@@ -339,7 +339,7 @@ impl WalCheckpoint {
     /// read again because the one before the call does not count what it copied
     /// and the port assumes the larger one where it cannot tell. A refused read
     /// keeps what is held and does not lose the call's record.
-    fn watch_ceiling_after(&self, call: &CheckpointCall, ended: Instant) {
+    fn watch_ceiling_after(&self, call: &CheckpointCall) {
         let mut state = self.state();
         if let CheckpointCall::Succeeded(facts) = call
             && facts.extent == CheckpointExtent::Complete
@@ -347,7 +347,7 @@ impl WalCheckpoint {
             state.over_ceiling = None;
         }
         if let Ok(backlog) = self.store.wal_backlog(self.caller.clone()) {
-            state.watch_ceiling(backlog, ended);
+            state.watch_ceiling(backlog, Instant::now());
         }
     }
 }
@@ -436,6 +436,9 @@ mod tests {
         leaves: Option<WalBacklog>,
         /// Reads of the backlog are refused once the next call has returned.
         refuses_backlog_after: bool,
+        /// Regrowth to expose during the first resample after the next call.
+        regrows_after_checkpoint: Option<WalBacklog>,
+        regrows_on_read: Option<WalBacklog>,
         /// The next call does not return until this is notified.
         held: Option<Arc<Notify>>,
         /// When each call reached the store.
@@ -483,6 +486,13 @@ mod tests {
             if state.backlog_refused {
                 return Err(StoreError::Unrepresentable);
             }
+            if let Some(regrown) = state.regrows_on_read.take() {
+                // The clock advances on the first poll, before advance yields.
+                // This models a synchronous read without sleeping in real time.
+                let _ = advance(LOOK_INTERVAL).now_or_never();
+                state.bytes = regrown.bytes;
+                state.oldest_read = regrown.oldest_read;
+            }
             Ok(WalBacklog {
                 bytes: state.bytes,
                 oldest_read: state.oldest_read,
@@ -511,6 +521,7 @@ mod tests {
                 state.oldest_read = left.oldest_read;
             }
             state.backlog_refused |= std::mem::take(&mut state.refuses_backlog_after);
+            state.regrows_on_read = state.regrows_after_checkpoint.take();
             state
                 .answers
                 .pop_front()
@@ -871,6 +882,95 @@ mod tests {
                 "{before:?}"
             );
         }
+    }
+
+    async fn delayed_regrowth_starts_at_observation(split_api: bool) {
+        let mut f = reporting_a_backlog().await;
+        const CALL_DURATION: Duration = Duration::from_secs(2);
+        let regrown = WalBacklog {
+            bytes: Some(CEILING_BYTES + 1),
+            oldest_read: Some(Duration::from_secs(41)),
+        };
+        {
+            let mut state = f.fake.state();
+            state.takes = CALL_DURATION;
+            state.leaves = Some(WalBacklog {
+                bytes: Some(0),
+                oldest_read: None,
+            });
+            state.regrows_after_checkpoint = Some(regrown);
+        }
+        f.answer(Ok(succeeded(
+            Some((9, 4)),
+            (9, 9),
+            CheckpointExtent::Complete,
+        )));
+        let ended = Instant::now() + CALL_DURATION;
+        let record = if split_api {
+            assert!(f.job.sample().unwrap().bytes.unwrap() > CEILING_BYTES);
+            f.job.call(Trigger::Size).await.unwrap().unwrap().record
+        } else {
+            f.called().await
+        };
+        assert_eq!(record.outcome, Outcome::CopiedAll);
+        assert_eq!(record.duration, CALL_DURATION);
+        assert_eq!(Instant::now(), ended + LOOK_INTERVAL);
+        assert_eq!(f.job.reports().backlog_stays, None);
+
+        f.fake.state().takes = Duration::ZERO;
+        f.wait(CEILING_GRACE - MS).await;
+        if split_api {
+            assert_eq!(f.job.sample().unwrap(), regrown);
+        } else {
+            f.answer(Ok(CheckpointCall::Busy));
+            assert_eq!(f.called().await.outcome, Outcome::Busy);
+        }
+        assert_eq!(
+            f.job.reports().backlog_stays,
+            None,
+            "a high observation before +301 s must stay silent"
+        );
+
+        f.wait(MS).await;
+        assert_eq!(Instant::now(), ended + Duration::from_secs(301));
+        if split_api {
+            assert_eq!(f.job.sample().unwrap(), regrown);
+        } else {
+            f.idle().await;
+        }
+        assert_eq!(f.job.reports().backlog_stays, None);
+
+        f.wait(MS).await;
+        // Polling the report alone does not extend the observed interval.
+        assert_eq!(f.job.reports().backlog_stays, None);
+        if split_api {
+            assert_eq!(f.job.sample().unwrap(), regrown);
+        } else {
+            f.idle().await;
+        }
+        assert_eq!(
+            f.job.reports().backlog_stays,
+            Some(BacklogStays {
+                bytes: CEILING_BYTES + 1,
+                over_for: CEILING_GRACE + MS,
+                oldest_read: regrown.oldest_read,
+                last_outcome: Some(if split_api {
+                    Outcome::CopiedAll
+                } else {
+                    Outcome::Busy
+                }),
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_regrowth_starts_at_observation_through_look() {
+        delayed_regrowth_starts_at_observation(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_regrowth_starts_at_observation_through_sample_and_call() {
+        delayed_regrowth_starts_at_observation(true).await;
     }
 
     #[tokio::test(start_paused = true)]
