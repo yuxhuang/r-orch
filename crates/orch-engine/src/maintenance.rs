@@ -1,9 +1,12 @@
 //! Daemon maintenance jobs. Inactive: nothing in the daemon calls them.
 
 pub mod dispatch;
+pub mod driver;
 pub mod finished_intents;
+pub mod handlers;
 pub mod jobs;
 pub mod prune;
+pub mod request_keys;
 pub mod roster;
 pub mod timer;
 

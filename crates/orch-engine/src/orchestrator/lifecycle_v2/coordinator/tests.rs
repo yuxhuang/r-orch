@@ -86,6 +86,100 @@ fn reopen_fixture(kind: &str, f: Fixture) -> std::result::Result<Reopened, Strin
     })
 }
 
+const BARRIER_HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// Retry only scenes whose test barrier was refused before entering the writer.
+pub(super) async fn retry_barrier_scene<T>(mut scene: impl AsyncFnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + BARRIER_HANG_GUARD;
+    tokio::time::timeout(BARRIER_HANG_GUARD, async {
+        loop {
+            if let Some(seen) = scene().await {
+                return seen;
+            }
+            // The renewal scenes pause Tokio time while the writer is held.
+            assert!(
+                Instant::now() < deadline,
+                "writer barriers kept being refused"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer barriers enter within the test hang guard")
+}
+
+/// Call only after the entry sender was dropped without signalling. A refusal
+/// alone cannot establish that a callback never ran.
+fn expect_barrier_refusal(receipt: orch_core::store::Result<()>) {
+    assert!(
+        matches!(
+            &receipt,
+            Err(StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::Other(message)
+            ))) if message == "overloaded"
+        ),
+        "writer barrier never entered: {receipt:?}"
+    );
+}
+
+/// Wait without polling the competing test futures. A disconnected entry
+/// channel is retryable only when the barrier confirms overload.
+pub(super) async fn entered_writer(
+    entered: std::sync::mpsc::Receiver<()>,
+    initial: std::task::Poll<orch_core::store::Result<()>>,
+    barrier: impl Future<Output = orch_core::store::Result<()>>,
+    guard: Duration,
+) -> bool {
+    use std::{sync::mpsc, task::Poll};
+
+    let receipt = match entered.recv_timeout(guard) {
+        Ok(()) => {
+            assert!(initial.is_pending(), "the queued barrier already completed");
+            return true;
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => match initial {
+            Poll::Ready(receipt) => receipt,
+            Poll::Pending => barrier.await,
+        },
+        Err(error) => panic!("the writer did not enter the queued barrier: {error}"),
+    };
+    expect_barrier_refusal(receipt);
+    false
+}
+
+/// Hold the writer before any competing test submits work.
+pub(super) async fn hold_writer(
+    storage: Arc<dyn Storage>,
+    caller: Caller,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    tokio::task::JoinHandle<orch_core::store::Result<()>>,
+) {
+    retry_barrier_scene(async || {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (open, release) = std::sync::mpsc::channel();
+        let storage = storage.clone();
+        let caller = caller.clone();
+        let holder = tokio::spawn(async move {
+            storage
+                .transaction(caller, Lane::Entities, move |_| {
+                    entered.send(()).expect("test waits for writer");
+                    release
+                        .recv_timeout(BARRIER_HANG_GUARD)
+                        .expect("release held writer");
+                    Ok(())
+                })
+                .await
+        });
+        if waiting.await.is_err() {
+            expect_barrier_refusal(holder.await.expect("join refused writer barrier"));
+            return None;
+        }
+        Some((open, holder))
+    })
+    .await
+}
+
 struct ObservedFinishSpool {
     inner: Arc<dyn FinishSpool>,
     submissions: AtomicUsize,

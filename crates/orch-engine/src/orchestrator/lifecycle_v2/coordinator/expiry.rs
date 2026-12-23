@@ -1,5 +1,8 @@
-//! Inactive expiry integration. The timer and its first claim ordering are
-//! downstream consumers. This entry has no power to open either claim gate.
+//! Inactive expiry integration. `binding` puts the pass behind the maintenance
+//! driver's port; the daemon builds neither. The first claim ordering is a
+//! downstream consumer. This entry has no power to open either claim gate.
+
+mod binding;
 
 use super::{Runtime, sampled};
 use crate::container::restart_authority::{ExpirySubmitError, ExpiryWriter};
@@ -21,6 +24,8 @@ use orch_domain::{AgentStatus, RunStatus, TaskStatus};
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Mutex;
 
+use binding::Fence;
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
     #[error("expiry recovery or renewal authority is unavailable")]
@@ -35,14 +40,34 @@ pub(super) enum Error {
     Submit(#[from] ExpirySubmitError),
 }
 
+/// What an admitted pass leaves committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Pass {
+    /// False when the pass was not yet due. It then completed nothing.
+    pub completed: bool,
+    /// The due time the writer holds committed.
+    pub due_at: i64,
+}
+
 impl Runtime {
-    /// Run a due pass with the writer opened by this runtime's authority. The
-    /// owned operation keeps custody through settlement even if its waiter
-    /// drops. A known rollback leaves D and the current roster position intact.
+    /// `expire_fenced` with no stop to observe.
     pub(super) async fn expire(
         self: &Arc<Self>,
         writer: Arc<Mutex<ExpiryWriter>>,
     ) -> Result<bool, Error> {
+        self.expire_fenced(writer, Arc::default())
+            .await
+            .map(|pass| pass.completed)
+    }
+
+    /// Run a due pass with the writer opened by this runtime's authority. The
+    /// owned operation keeps custody through settlement even if its waiter
+    /// drops. A known rollback leaves D and the current roster position intact.
+    async fn expire_fenced(
+        self: &Arc<Self>,
+        writer: Arc<Mutex<ExpiryWriter>>,
+        fence: Arc<Fence>,
+    ) -> Result<Pass, Error> {
         let pass = self
             .expiry_pass
             .clone()
@@ -51,46 +76,53 @@ impl Runtime {
         let owner = self.clone();
         tokio::spawn(async move {
             let _pass = pass;
-            owner.expire_pass(&mut *writer.lock().await).await
+            owner.expire_pass(&mut *writer.lock().await, &fence).await
         })
         .await
         .map_err(|_| Error::Unchecked)?
     }
 
-    async fn expire_pass(&self, writer: &mut ExpiryWriter) -> Result<bool, Error> {
+    async fn expire_pass(&self, writer: &mut ExpiryWriter, fence: &Fence) -> Result<Pass, Error> {
         let authority = self.authority.as_ref().ok_or(Error::Unchecked)?;
         if !authority.owns_expiry(writer)
             || !self.expiry_recovered.load(Ordering::Acquire)
             || self.closed.load(Ordering::Acquire)
+            || fence.closed()
             || self.admission_failed()
             || !self.finish.expiry_inventory_known().await
         {
             return Err(Error::Unchecked);
         }
         sampled(authority).map_err(|_| Error::Unchecked)?;
-        if writer
+        if let Some(due_at) = writer
             .due_at()
-            .is_some_and(|due| due > self.deps.clock.now_ms())
+            .filter(|&due| due > self.deps.clock.now_ms())
         {
-            return Ok(false);
+            return Ok(Pass {
+                completed: false,
+                due_at,
+            });
         }
         if writer.roster.is_none() {
             let captured = self
-                .after_supervised_renewal(async || {
-                    #[cfg(test)]
-                    {
-                        let barrier = self
-                            .before_expiry_capture
-                            .lock()
-                            .expect("expiry capture barrier")
-                            .take();
-                        if let Some((reached, release)) = barrier {
-                            let _ = reached.send(());
-                            let _ = release.await;
+                .after_supervised_renewal(
+                    || fence.closed(),
+                    async || {
+                        #[cfg(test)]
+                        {
+                            let barrier = self
+                                .before_expiry_capture
+                                .lock()
+                                .expect("expiry capture barrier")
+                                .take();
+                            if let Some((reached, release)) = barrier {
+                                let _ = reached.send(());
+                                let _ = release.await;
+                            }
                         }
-                    }
-                    roster::capture(self.deps.storage.as_ref(), self.deps.caller.clone()).await
-                })
+                        roster::capture(self.deps.storage.as_ref(), self.deps.caller.clone()).await
+                    },
+                )
                 .await
                 .map_err(Error::Renewal)?;
             writer.roster = Some(captured?.into());
@@ -101,7 +133,7 @@ impl Runtime {
             .and_then(|roster| roster.front())
             .cloned()
         {
-            self.expire_member(writer, lease).await?;
+            self.expire_member_fenced(writer, lease, fence).await?;
             writer.roster.as_mut().expect("captured roster").pop_front();
             tokio::task::yield_now().await;
         }
@@ -117,15 +149,32 @@ impl Runtime {
             writer.roster = None;
             return Err(Error::Unchecked);
         };
-        authority.expire_complete(writer).await?;
+        fence
+            .admit(authority.expire_complete(writer))
+            .await
+            .ok_or(Error::Unchecked)??;
         writer.roster = None;
-        Ok(true)
+        Ok(Pass {
+            completed: true,
+            due_at: writer.due_at().expect("a committed completion has a due"),
+        })
     }
 
+    /// `expire_member_fenced` with no stop to observe.
     pub(super) async fn expire_member(
         &self,
         writer: &mut ExpiryWriter,
         lease: Lease,
+    ) -> Result<(), Error> {
+        self.expire_member_fenced(writer, lease, &Fence::default())
+            .await
+    }
+
+    async fn expire_member_fenced(
+        &self,
+        writer: &mut ExpiryWriter,
+        lease: Lease,
+        fence: &Fence,
     ) -> Result<(), Error> {
         let authority = self.authority.as_ref().ok_or(Error::Unchecked)?;
         if !authority.owns_expiry(writer) || !self.expiry_recovered.load(Ordering::Acquire) {
@@ -157,8 +206,8 @@ impl Runtime {
         let session = authority.session.clone();
         let task = lease.task.clone();
         let run = lease.run.clone();
-        let read = authority
-            .fenced(
+        let read = fence
+            .admit(authority.fenced(
                 self.deps.storage.as_ref(),
                 self.deps.caller.clone(),
                 move |unit| {
@@ -170,8 +219,9 @@ impl Runtime {
                         unit.get_restart_binding(&task)?,
                     ))
                 },
-            )
-            .await;
+            ))
+            .await
+            .ok_or(Error::Unchecked)?;
         let (Some(record), Some(binding)) = (match read {
             Ok(rows) => rows,
             Err(crate::container::restart_authority::RenewError::Stopped) => {
@@ -211,11 +261,12 @@ impl Runtime {
         }
         let caller = self.deps.caller.clone();
         let session = authority.session.clone();
-        authority
-            .expire_row(writer, move |unit, at| {
+        fence
+            .admit(authority.expire_row(writer, move |unit, at| {
                 decide(unit, &caller, &session, &lease, &binding, &record, at)
-            })
-            .await?;
+            }))
+            .await
+            .ok_or(Error::Unchecked)??;
         Ok(())
     }
 }
