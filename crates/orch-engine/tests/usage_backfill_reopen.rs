@@ -3,7 +3,7 @@
 use std::{path::Path, sync::Arc};
 
 use orch_core::{
-    RunUsage,
+    RunUsage, UsageFeed,
     store::{
         Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt,
         finish::{FinishOutcome, ProjectTotals, RunFinish, RunOnlyWrite, RunOutcome, TotalsDelta},
@@ -16,6 +16,7 @@ use orch_infra::{
     data_dir::{DataDir, Holder, LockKind},
     sqlite::{SqliteStorage, StorageOptions},
 };
+use serde_json::json;
 
 fn open(path: &Path) -> SqliteStorage {
     let data = DataDir::acquire(
@@ -79,18 +80,18 @@ async fn assert_stored(
     );
 }
 
-#[tokio::test]
-async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_keeps_the_finish() {
-    let root = tempfile::tempdir().unwrap();
-    assert_hermetic(root.path());
-    let path = root.path().join("data");
-    let caller = Caller {
+fn owner() -> Caller {
+    Caller {
         project: "synthetic".into(),
         principal: Principal::Owner {
             identity: "test".into(),
         },
-    };
-    let storage = open(&path);
+    }
+}
+
+/// Claims a run, ends it as another writer would, and returns the finish its own
+/// supervisor still has to deliver, with no usage in it yet, and the ended record.
+async fn cancelled_run(storage: &SqliteStorage, caller: &Caller) -> (RunFinish, Entity) {
     let lease = storage
         .transaction(caller.clone(), Lane::Claims, |unit| {
             let ClaimedRunOutcome::Granted { lease, .. } =
@@ -121,12 +122,7 @@ async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_
         .await
         .unwrap();
 
-    let partial = RunUsage {
-        tokens_input: Some(0),
-        model: Some("synthetic-first-model".into()),
-        ..Default::default()
-    };
-    let mut finish = RunFinish {
+    let finish = RunFinish {
         run: lease.run,
         lineage: lease.lineage,
         epoch: lease.epoch,
@@ -137,7 +133,7 @@ async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_
             error_kind: None,
             tokens: None,
         },
-        usage: partial.clone(),
+        usage: RunUsage::default(),
         result: None,
         task: None,
         agent: None,
@@ -145,11 +141,29 @@ async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_
         totals: TotalsDelta {
             runs: 1,
             tasks_failed: 1,
-            tokens_input: Some(0),
             ..Default::default()
         },
         remove_workspace: false,
     };
+    (finish, ended)
+}
+
+#[tokio::test]
+async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_keeps_the_finish() {
+    let root = tempfile::tempdir().unwrap();
+    assert_hermetic(root.path());
+    let path = root.path().join("data");
+    let caller = owner();
+    let storage = open(&path);
+    let (mut finish, ended) = cancelled_run(&storage, &caller).await;
+
+    let partial = RunUsage {
+        tokens_input: Some(0),
+        model: Some("synthetic-first-model".into()),
+        ..Default::default()
+    };
+    finish.usage = partial.clone();
+    finish.totals.tokens_input = Some(0);
     backfill(&storage, &caller, &finish, RunOnlyWrite::Usage).await;
     storage.close().await.unwrap();
     drop(storage);
@@ -225,6 +239,113 @@ async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_
         &filled,
         &filled_record,
         "after the repeated backfill",
+    )
+    .await;
+    reopened.close().await.unwrap();
+}
+
+/// Lifecycle records as an adapter drops them, in arrival order.
+fn dropped_records() -> [serde_json::Value; 5] {
+    [
+        json!({"type": "thread.started", "model": "synthetic-first-model",
+               "version": "synthetic-unprobed-version"}),
+        json!({"type": "turn.started",
+               "usage": {"input_tokens": 5, "cached_input_tokens": 3}}),
+        // A later explicit zero replaces the earlier count.
+        json!({"type": "turn.started", "usage": {"input_tokens": 0}}),
+        // Neither an invalid count nor a nested one makes the output known.
+        json!({"type": "turn.started", "usage": {"output_tokens": -1}}),
+        json!({"type": "item.completed",
+               "item": {"type": "agent_message", "usage": {"output_tokens": 9}}}),
+    ]
+}
+
+#[tokio::test]
+async fn partial_feed_usage_survives_late_backfill_and_fills_only_unknown_fields() {
+    let feed = UsageFeed::new("codex");
+    let mut raw = RunUsage::default();
+    for record in dropped_records() {
+        feed.observe_dropped(&record);
+        raw.observe_output("codex", &record);
+    }
+    let mut partial = RunUsage::default();
+    feed.drain_into(&mut partial);
+    let expected = RunUsage {
+        tokens_input: Some(0),
+        tokens_cache_read: Some(3),
+        model: Some("synthetic-first-model".into()),
+        ..Default::default()
+    };
+    assert_eq!(partial, expected, "usage drained from the feed");
+    assert_eq!(raw, expected, "raw fold of the same records");
+    let mut drained_again = RunUsage::default();
+    feed.drain_into(&mut drained_again);
+    assert_eq!(drained_again, RunUsage::default(), "second drain");
+
+    let root = tempfile::tempdir().unwrap();
+    assert_hermetic(root.path());
+    let path = root.path().join("data");
+    let caller = owner();
+    let storage = open(&path);
+    let (mut finish, ended) = cancelled_run(&storage, &caller).await;
+    finish.usage = partial.clone();
+    finish.totals.tokens_input = Some(0);
+    let partial_record = backfill(&storage, &caller, &finish, RunOnlyWrite::Usage).await;
+    assert_eq!(
+        partial_record.entity, ended,
+        "the partial usage must preserve the terminal run"
+    );
+    storage.close().await.unwrap();
+    drop(storage);
+
+    let reopened = open(&path);
+    assert_stored(
+        &reopened,
+        &caller,
+        &partial,
+        &partial_record,
+        "after the reopen",
+    )
+    .await;
+
+    // Late totals disagree with every known field and alone supply the output.
+    finish.usage = RunUsage {
+        tokens_input: Some(99),
+        tokens_output: Some(8),
+        tokens_cache_read: Some(77),
+        model: Some("synthetic-late-model".into()),
+        ..Default::default()
+    };
+    finish.totals.tokens_input = Some(99);
+    finish.totals.tokens_output = Some(8);
+    let filled_record = backfill(&reopened, &caller, &finish, RunOnlyWrite::Usage).await;
+    assert_eq!(
+        filled_record.entity, ended,
+        "backfill must preserve the terminal run"
+    );
+    let filled = RunUsage {
+        tokens_output: Some(8),
+        ..partial
+    };
+    assert_stored(
+        &reopened,
+        &caller,
+        &filled,
+        &filled_record,
+        "after backfill",
+    )
+    .await;
+
+    finish.usage.tokens_output = Some(123);
+    finish.totals.tokens_output = Some(123);
+    let repeated = backfill(&reopened, &caller, &finish, RunOnlyWrite::Nothing).await;
+    assert_eq!(repeated, filled_record, "the output fills once");
+    assert_stored(
+        &reopened,
+        &caller,
+        &filled,
+        &filled_record,
+        "after a different output arrives",
     )
     .await;
     reopened.close().await.unwrap();

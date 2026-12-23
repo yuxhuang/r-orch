@@ -10,6 +10,7 @@ use orch_core::store::{
 use orch_domain::{RunEvent, RunEventType};
 use orch_engine::run_events::RunEventSequence;
 use orch_infra::{
+    blob::{BlobHash, DiskBlobStore},
     data_dir::{DataDir, Holder, LockKind},
     sqlite::{SqliteStorage, StorageOptions},
     storage::v2::FileStorage,
@@ -98,8 +99,8 @@ fn owner() -> Caller {
     }
 }
 
-fn sqlite(path: &Path) -> SqliteStorage {
-    let data = DataDir::acquire(
+fn data_dir(path: &Path) -> DataDir {
+    DataDir::acquire(
         &path.join("data"),
         &Holder {
             kind: LockKind::Daemon,
@@ -109,8 +110,11 @@ fn sqlite(path: &Path) -> SqliteStorage {
             executable: "/synthetic/orch".into(),
         },
     )
-    .unwrap();
-    SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap()
+    .unwrap()
+}
+
+fn sqlite(path: &Path) -> SqliteStorage {
+    SqliteStorage::open(Arc::new(data_dir(path)), StorageOptions::default()).unwrap()
 }
 
 async fn append_and_retry(storage: &dyn Storage) {
@@ -497,5 +501,159 @@ async fn persisted_tail_and_gaps_share_a_snapshot_through_prune_and_reopen() {
             expected
         );
     }
+    storage.close().await.unwrap();
+}
+
+/// An event serialized well past the 64 KiB inline limit. Every line carries its
+/// position and a two-byte character, so shortened or reordered bytes differ.
+fn blob_row(seq: u64, label: &str) -> SequencedEvent {
+    let text: String = (0..6_000)
+        .map(|line| format!("{label} {line:05} \u{e9}\n"))
+        .collect();
+    row(seq, &text)
+}
+
+/// Inline and blob-backed events on both sides of the loss `(3, 5]`. Pruning
+/// three rows removes the first blob and leaves the second one as the survivor.
+fn mixed_events() -> Vec<SequencedEvent> {
+    vec![
+        row(1, "first"),
+        blob_row(2, "pruned"),
+        row(3, "third"),
+        blob_row(6, "kept"),
+        row(7, "seventh"),
+    ]
+}
+
+const MIXED_GAP: EventGap = EventGap {
+    after_seq: 3,
+    dropped: 2,
+};
+
+/// Stores `events` out of order and proves that both large ones reached the blob store.
+async fn persist_mixed_events(root: &Path, events: &[SequencedEvent]) {
+    let storage = sqlite(root);
+    let appended = [4, 1, 3, 0, 2].map(|index| events[index].clone());
+    persist_tail_fixture(&storage, owner(), "run", appended.into(), &[(3, 2)]).await;
+    storage.close().await.unwrap();
+
+    let data = data_dir(root);
+    let blobs = DiskBlobStore::open(data.root()).unwrap();
+    for large in [&events[1], &events[3]] {
+        let bytes = serde_json::to_vec(&large.event).unwrap();
+        assert_eq!(blobs.get(&BlobHash::of(&bytes)).unwrap(), bytes);
+    }
+}
+
+async fn prune_three_rows(storage: &SqliteStorage) {
+    let pruned = storage
+        .transaction(owner(), Lane::Maintenance, |unit| {
+            unit.prune_events("run", 3)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pruned,
+        PruneResult {
+            deleted: 3,
+            complete: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn pinned_read_keeps_pruned_payloads_and_release_leaves_only_the_blob_survivor() {
+    let root = tempfile::tempdir().unwrap();
+    let events = mixed_events();
+    persist_mixed_events(root.path(), &events).await;
+    let storage = sqlite(root.path());
+
+    let before = storage.read(owner()).await.unwrap();
+    // Fix the snapshot without loading any payload before the prune.
+    assert_eq!(before.read_event_gaps("run").await.unwrap(), [MIXED_GAP]);
+    prune_three_rows(&storage).await;
+    assert_eq!(
+        before.read_events("run", 0, 1_000).await.unwrap(),
+        events,
+        "pinned read after the prune committed"
+    );
+    assert_eq!(
+        before.read_events("run", 2, 2).await.unwrap(),
+        events[2..4],
+        "pinned range across the gap"
+    );
+    assert_eq!(before.read_event_gaps("run").await.unwrap(), [MIXED_GAP]);
+    drop(before);
+
+    let retained = EventTail {
+        events: events[3..].to_vec(),
+        gaps: vec![MIXED_GAP],
+    };
+    let released = storage.read(owner()).await.unwrap();
+    assert_eq!(
+        read_event_tail_with_gaps(released.as_ref(), "run", 1_000)
+            .await
+            .unwrap(),
+        retained,
+        "new read after release"
+    );
+    drop(released);
+    storage.close().await.unwrap();
+
+    let storage = sqlite(root.path());
+    let reopened = storage.read(owner()).await.unwrap();
+    assert_eq!(
+        read_event_tail_with_gaps(reopened.as_ref(), "run", 1_000)
+            .await
+            .unwrap(),
+        retained,
+        "read after reopen"
+    );
+    drop(reopened);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn resume_after_prune_and_reopen_neither_repeats_nor_loses_the_blob_survivor() {
+    let root = tempfile::tempdir().unwrap();
+    let events = mixed_events();
+    persist_mixed_events(root.path(), &events).await;
+    let storage = sqlite(root.path());
+    prune_three_rows(&storage).await;
+    storage.close().await.unwrap();
+
+    let storage = sqlite(root.path());
+    let snapshot = storage.read(owner()).await.unwrap();
+    // A reader that stopped before, on or inside the pruned range and the gap.
+    for cursor in [0, 2, 3, 4, 5] {
+        assert_eq!(
+            snapshot.read_events("run", cursor, 1_000).await.unwrap(),
+            events[3..],
+            "resume after {cursor}"
+        );
+    }
+    assert_eq!(
+        snapshot.read_events("run", 6, 1_000).await.unwrap(),
+        events[4..],
+        "resume after the blob survivor"
+    );
+    let first = snapshot.read_events("run", 0, 1).await.unwrap();
+    assert_eq!(
+        first,
+        events[3..4],
+        "first page contains only the blob survivor"
+    );
+
+    let second = snapshot.read_events("run", first[0].seq, 1).await.unwrap();
+    assert_eq!(
+        second,
+        events[4..5],
+        "second page contains only the inline survivor"
+    );
+
+    let end = snapshot.read_events("run", second[0].seq, 1).await.unwrap();
+    assert!(end.is_empty(), "no events after the second page");
+    assert_eq!(snapshot.read_event_gaps("run").await.unwrap(), [MIXED_GAP]);
+    drop(snapshot);
     storage.close().await.unwrap();
 }
