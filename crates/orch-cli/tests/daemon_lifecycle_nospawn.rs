@@ -423,7 +423,7 @@ fn detector_sees_this_tests_detached_daemon_and_no_other_tests_orch() {
     let (out, client) = output_and_pid(start, CALL);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let detached = sandbox.status().expect("the detached daemon answers").pid;
-    let _kill = KillOnDrop(detached);
+    // The sandbox watchdog owns failure cleanup through a pidfd.
 
     let seen = watch.new_own_orch(sandbox.own());
     assert_eq!(
