@@ -660,8 +660,11 @@ fn checked_v2_seven_ids_reopen_and_preserve_independent_outcomes_and_canary() {
             drop(spool);
             let spool = FinishSpool::open(&data).unwrap();
             let pass = spool.traverse(&Default::default()).unwrap();
-            assert!(pass.exhausted());
+            assert!(!pass.exhausted());
             assert_eq!(pass.pending, 1);
+            let closing = spool.traverse(&pass.cursor).unwrap();
+            assert!(closing.entry.is_none());
+            assert!(closing.exhausted());
             let selected = pass.entry.unwrap().unwrap();
             assert_eq!(
                 spool.select_exact(&f).unwrap().unwrap().finish(),
