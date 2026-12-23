@@ -8,6 +8,7 @@ use crate::container::{
     restart_authority::Authority,
 };
 use crate::orchestrator::lifecycle_v2::{
+    assembly::Supervision,
     coordinator::{
         Blocked, Control, Dispatch, Outcome,
         recovery::tests::{
@@ -32,8 +33,15 @@ use orch_core::{
     },
     test_support::FixedClock,
 };
-use std::sync::{Mutex as StdMutex, atomic::AtomicBool};
+use std::collections::BTreeSet;
+use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicBool, AtomicI64},
+};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+mod binding;
 
 const PID: u32 = 12345;
 
@@ -122,6 +130,8 @@ impl FinishSpool for FaultSpool {
 /// samples it next.
 struct GateClock {
     time: Arc<FixedClock>,
+    /// How far the writer's clock runs ahead of the runtime's.
+    ahead_ms: AtomicI64,
     stop: StdMutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
@@ -157,7 +167,7 @@ impl Clock for GateClock {
             let _ = reached.send(());
             let _ = release.recv_timeout(std::time::Duration::from_secs(10));
         }
-        self.time.now_ms()
+        self.time.now_ms() + self.ahead_ms.load(Ordering::Acquire)
     }
 
     fn now_iso(&self) -> String {
@@ -245,6 +255,7 @@ impl Fixture {
         let clock = Arc::new(FixedClock::at(100));
         let storage_clock = Arc::new(GateClock {
             time: clock.clone(),
+            ahead_ms: AtomicI64::new(0),
             stop: Default::default(),
         });
         let (data, store) = open(fixture.root.path(), storage_clock.clone());

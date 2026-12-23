@@ -293,11 +293,14 @@ async fn a_clock_jump_does_not_expire_a_supervised_run() {
     // E449 owns the real expiry job and its writer-side decision.
     let (current, eligible) = rig
         .runtime
-        .after_supervised_renewal(async || {
-            let current = rig.lease(&before.task).await;
-            let eligible = current.expires_at < rig.clock.now_ms();
-            (current, eligible)
-        })
+        .after_supervised_renewal(
+            || false,
+            async || {
+                let current = rig.lease(&before.task).await;
+                let eligible = current.expires_at < rig.clock.now_ms();
+                (current, eligible)
+            },
+        )
         .await
         .unwrap();
     rig.close(keep_awake).await;
@@ -336,7 +339,7 @@ async fn a_stale_owner_cannot_renew_the_replacement_or_open_expiry() {
         .unwrap();
     let result = rig
         .runtime
-        .after_supervised_renewal(async || panic!("stale owner opened expiry"))
+        .after_supervised_renewal(|| false, async || panic!("stale owner opened expiry"))
         .await;
     assert!(
         matches!(&result, Err(RenewalBlocked::Member { task, cause: RenewError::Store(StoreError::StaleEpoch) })
@@ -359,7 +362,7 @@ async fn a_later_renewal_failure_keeps_prior_commit_and_blocks_expiry() {
 
     let result = rig
         .runtime
-        .after_supervised_renewal(async || panic!("partial renewal opened expiry"))
+        .after_supervised_renewal(|| false, async || panic!("partial renewal opened expiry"))
         .await;
     assert!(
         matches!(&result, Err(RenewalBlocked::Member { task, cause: RenewError::Store(StoreError::CounterExhausted) })
@@ -370,7 +373,7 @@ async fn a_later_renewal_failure_keeps_prior_commit_and_blocks_expiry() {
     assert_eq!(rig.lease(&second.task).await, second);
     rig.clock.now.store(WAKE, Ordering::SeqCst);
     rig.runtime
-        .after_supervised_renewal(async || {})
+        .after_supervised_renewal(|| false, async || {})
         .await
         .unwrap();
     assert_eq!(rig.lease(&second.task).await.expires_at, WAKE + LEASE_MS);
@@ -391,7 +394,10 @@ async fn a_custody_change_during_traversal_blocks_expiry() {
 
     let result = rig
         .runtime
-        .after_supervised_renewal(async || panic!("incomplete traversal opened expiry"))
+        .after_supervised_renewal(
+            || false,
+            async || panic!("incomplete traversal opened expiry"),
+        )
         .await;
     assert!(matches!(result, Err(RenewalBlocked::CustodyChanged)));
     assert_eq!(rig.lease(&before.task).await.expires_at, WAKE + LEASE_MS);
@@ -411,7 +417,10 @@ async fn a_second_clock_jump_invalidates_the_completed_renewals() {
 
     let result = rig
         .runtime
-        .after_supervised_renewal(async || panic!("an elapsed renewal opened expiry"))
+        .after_supervised_renewal(
+            || false,
+            async || panic!("an elapsed renewal opened expiry"),
+        )
         .await;
     assert!(matches!(result, Err(RenewalBlocked::DeadlineElapsed)));
     assert_eq!(rig.lease(&before.task).await.expires_at, WAKE + LEASE_MS);
@@ -461,7 +470,7 @@ async fn a_publication_after_its_roster_entry_was_read_blocks_handoff() {
                     assert!(pending.supervision().is_some());
                 }
             })),
-            rig.runtime.after_supervised_renewal(async || ()),
+            rig.runtime.after_supervised_renewal(|| false, async || ()),
         )
         .await;
     assert!(
@@ -492,6 +501,177 @@ async fn hold_writer(rig: &Rig) -> (std::sync::mpsc::Sender<()>, tokio::task::Jo
     (open, holder)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    None,
+    /// The real `shutdown`, polled up to its first wait.
+    Shutdown,
+    /// Only the closed flag, with every run token left alone.
+    ClosedFlag,
+    /// The second run's own token, cancelled without closing the runtime.
+    SecondToken,
+}
+
+/// Where the first renewal stands when the stop is raised. The gate has not
+/// seen its result in either case.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Queued,
+    Committed,
+}
+
+#[derive(Debug)]
+struct TwoMembers {
+    /// The gate's result, if it finished while the writer was held again.
+    early: Option<Result<(), RenewalBlocked>>,
+    later: Option<Result<(), RenewalBlocked>>,
+    /// Deadlines while the writer is held again.
+    first: i64,
+    second: i64,
+    /// The second deadline once nothing is held, where no run is being stopped.
+    second_after: Option<i64>,
+}
+
+async fn raise(rig: &Rig, stop: Stop, shutdown: std::pin::Pin<&mut impl Future>) {
+    match stop {
+        Stop::None => {}
+        Stop::Shutdown => assert!(futures::poll!(shutdown).is_pending()),
+        Stop::ClosedFlag => rig.runtime.closed.store(true, Ordering::SeqCst),
+        Stop::SecondToken => rig.runtime.cancels.lock().expect("roster")["tsk_second"]
+            .cancellation()
+            .cancel(),
+    }
+}
+
+/// Two supervised members and one gate. A second barrier queued behind the first
+/// renewal in its lane takes the writer as soon as that renewal settles, so a
+/// gate still pending then has handed over another.
+async fn renew_two_members(stop: Stop, at: At) -> TwoMembers {
+    let rig = Rig::new().await;
+    rig.start("tsk_first").await;
+    rig.start("tsk_second").await;
+    let keep_awake = rig.jump();
+    let seen = {
+        let (open, holder) = hold_writer(&rig).await;
+        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(|| false, async || ()));
+        assert!(futures::poll!(&mut gate).is_pending());
+        let (entered, taken) = std::sync::mpsc::channel();
+        let (reopen, release) = std::sync::mpsc::channel::<()>();
+        let mut barrier = std::pin::pin!(rig.fixture.storage.transaction(
+            rig.caller.clone(),
+            Lane::Claims,
+            move |_| {
+                entered.send(()).expect("test waits for writer");
+                let _ = release.recv_timeout(Duration::from_secs(10));
+                Ok(())
+            },
+        ));
+        assert!(futures::poll!(&mut barrier).is_pending());
+        let mut shutdown = std::pin::pin!(rig.runtime.shutdown());
+        if at == At::Queued {
+            raise(&rig, stop, shutdown.as_mut()).await;
+        }
+        open.send(()).expect("release held writer");
+        // Block the thread: nothing else runs before the renewal settles.
+        taken
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer is held again");
+        if at == At::Committed {
+            raise(&rig, stop, shutdown.as_mut()).await;
+        }
+        let early = match futures::poll!(&mut gate) {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        };
+        let first = rig.lease("tsk_first").await.expires_at;
+        let second = rig.lease("tsk_second").await.expires_at;
+        reopen.send(()).expect("release second barrier");
+        barrier.await.expect("second barrier commits");
+        holder.await.expect("writer barrier joined");
+        let later = match early {
+            Some(_) => None,
+            None => Some(gate.await),
+        };
+        let second_after = match stop {
+            Stop::None | Stop::ClosedFlag => Some(rig.lease("tsk_second").await.expires_at),
+            Stop::Shutdown | Stop::SecondToken => None,
+        };
+        if stop == Stop::Shutdown {
+            tokio::time::resume();
+            shutdown.await;
+            tokio::time::pause();
+        }
+        TwoMembers {
+            early,
+            later,
+            first,
+            second,
+            second_after,
+        }
+    };
+    rig.close(keep_awake).await;
+    seen
+}
+
+/// What an unrenewed two-member fixture still holds.
+const UNRENEWED: i64 = START + LEASE_MS;
+const RENEWED: i64 = WAKE + LEASE_MS;
+
+#[tokio::test]
+async fn with_no_stop_the_second_renewal_follows_the_first() {
+    let seen = renew_two_members(Stop::None, At::Committed).await;
+    assert!(seen.early.is_none(), "{seen:?}");
+    assert!(matches!(seen.later, Some(Ok(()))), "{seen:?}");
+    assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
+    assert_eq!(seen.second_after, Some(RENEWED));
+}
+
+#[tokio::test]
+async fn a_shutdown_after_the_first_commit_hands_over_no_second() {
+    let seen = renew_two_members(Stop::Shutdown, At::Committed).await;
+    assert!(
+        matches!(seen.early, Some(Err(RenewalBlocked::Unavailable))),
+        "{seen:?}"
+    );
+    assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
+}
+
+// The writer's own custody check refuses a cancelled run, so the renewal that
+// was still queued rolls back.
+#[tokio::test]
+async fn a_shutdown_while_the_first_renewal_is_queued_renews_nothing() {
+    let seen = renew_two_members(Stop::Shutdown, At::Queued).await;
+    assert!(
+        matches!(&seen.early, Some(Err(RenewalBlocked::Member {
+            task,
+            cause: RenewError::Store(StoreError::StaleEpoch),
+        })) if task == "tsk_first"),
+        "{seen:?}"
+    );
+    assert_eq!((seen.first, seen.second), (UNRENEWED, UNRENEWED));
+}
+
+#[tokio::test]
+async fn a_closed_runtime_settles_the_queued_renewal_and_hands_over_no_more() {
+    let seen = renew_two_members(Stop::ClosedFlag, At::Queued).await;
+    assert!(
+        matches!(seen.early, Some(Err(RenewalBlocked::Unavailable))),
+        "{seen:?}"
+    );
+    assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
+    assert_eq!(seen.second_after, Some(UNRENEWED));
+}
+
+#[tokio::test]
+async fn a_cancelled_member_token_is_not_handed_to_the_writer() {
+    let seen = renew_two_members(Stop::SecondToken, At::Committed).await;
+    assert!(
+        matches!(seen.early, Some(Err(RenewalBlocked::CustodyChanged))),
+        "{seen:?}"
+    );
+    assert_eq!((seen.first, seen.second), (RENEWED, UNRENEWED));
+}
+
 #[tokio::test]
 async fn supervised_renewal_precedes_an_already_queued_entity_write() {
     let rig = Rig::new().await;
@@ -511,7 +691,7 @@ async fn supervised_renewal_precedes_an_already_queued_entity_write() {
                 Ok(expiry)
             },
         ));
-        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(async || ()));
+        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(|| false, async || ()));
         // Both submissions reach SQLite's receipt await on the first poll.
         assert!(futures::poll!(&mut entity).is_pending());
         assert!(futures::poll!(&mut gate).is_pending());
@@ -550,7 +730,7 @@ async fn queued_periodic_renewal_uses_writer_time_after_the_gate_renewal() {
         let (open, holder) = hold_writer(&rig).await;
         let authority = rig.runtime.renewal_authority().expect("live authority");
         let clock = rig.clock.clone();
-        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(async || ()));
+        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(|| false, async || ()));
         let mut periodic =
             std::pin::pin!(
                 authority.renew_with_time(before.clone(), evidence, move || clock.now_ms(),)
@@ -587,7 +767,10 @@ async fn equality_preserves_the_lease_and_defers_the_handoff() {
     *rig.clock.on_sample.lock().expect("install clock hook") = Some(Box::new(move || {
         clock.now.store(WAKE + LEASE_MS, Ordering::SeqCst);
     }));
-    let result = rig.runtime.after_supervised_renewal(async || ()).await;
+    let result = rig
+        .runtime
+        .after_supervised_renewal(|| false, async || ())
+        .await;
     let deadline = rig.lease(&before.task).await.expires_at;
     let now = rig.clock.now_ms();
     assert_eq!(deadline, now);
