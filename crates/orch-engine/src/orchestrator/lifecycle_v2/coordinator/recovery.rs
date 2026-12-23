@@ -70,6 +70,14 @@ impl<'a> PendingStarts<'a> {
     pub(super) async fn recover(&self, owner: &Arc<Owner>) -> Result<FinishReport> {
         let startup = owner.first_use().await;
         let mut finish = replay(owner).await?;
+        // A retained finish ends a replay call at its bound. A start goes on,
+        // so that every finish it can apply is applied before R41 judges a run
+        // (R129). A call that examines nothing further ends it.
+        let mut left = usize::MAX;
+        while startup && !owner.examined().await && finish.unexamined < left {
+            left = finish.unexamined;
+            finish = replay(owner).await?;
+        }
         if finish.claims_allowed() && finish.pending == 0 {
             self.settle().await?;
         }
