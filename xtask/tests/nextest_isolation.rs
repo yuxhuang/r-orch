@@ -46,6 +46,10 @@ const SELF: &str = "xtask/tests/nextest_isolation.rs";
 enum Verdict {
     /// The owning test binary must be named by an override that gives it
     /// host-wide exclusivity. The string is the hazard, with line numbers.
+    #[expect(
+        dead_code,
+        reason = "no whole binary needs it today; the rules below still hold one to it"
+    )]
     Exclusive(&'static str),
     /// The owning test binary must be named by an override that puts it in a
     /// `max-threads` test group. The string is the hazard.
@@ -152,13 +156,10 @@ const LEDGER: &[(&str, Verdict)] = &[
     ),
     (
         "crates/orch-cli/tests/daemon_admission.rs",
-        Verdict::Exclusive(
-            "every cell calls assert_only_clients, which is \
-             daemon_support/frontends.rs:379 over the unscoped new_orch() of \
-             :336: it treats *any* new process whose exe is CARGO_BIN_EXE_orch \
-             as an offender, so a concurrent orch-cli test that starts the \
-             binary fails it. The static SERIAL at :33 is inert under nextest \
-             and is not the reason for this entry",
+        Verdict::Scoped(
+            "every cell calls assert_only_own_clients, which counts only processes that run \
+             from the cell's private hard link of the binary, or carry its sandbox's markers \
+             (daemon_support/frontends.rs `Own`). The static SERIAL is inert under nextest",
         ),
     ),
     (
@@ -171,13 +172,10 @@ const LEDGER: &[(&str, Verdict)] = &[
     ),
     (
         "crates/orch-cli/tests/daemon_lifecycle_nospawn.rs",
-        Verdict::Exclusive(
-            "the no-spawn proof compares the whole host process table before \
-             against after (process_table() at :81,:106,:129,:301,:328,:345,\
-             :357,:359) and requires that no new `orch` process exists at all; \
-             the file's own docs at :8-10 and :16-17 say it relies on cargo \
-             running test binaries one after another. The static SERIAL at :28 \
-             is inert under nextest and is not the reason for this entry",
+        Verdict::Scoped(
+            "every process_table() comparison is filtered through the case's `Own` (its \
+             private hard link of the binary, or its sandbox's markers), its client's pid and \
+             group, or its own temporary directories. The static SERIAL is inert under nextest",
         ),
     ),
     (
@@ -195,20 +193,19 @@ const LEDGER: &[(&str, Verdict)] = &[
     ),
     (
         "crates/orch-cli/tests/daemon_skew_two_binaries.rs",
-        Verdict::Exclusive(
-            "`assert!(watch.new_orch().is_empty())` at :187 is an emptiness \
-             assertion over every `orch` process on the host; the comment at \
-             :31-33 says the watch sees every such process \"including another \
-             test's daemon\". The static LOCK at :35 is inert under nextest and \
-             is not the reason for this entry",
+        Verdict::Scoped(
+            "the watch counts only processes that run from the pair's private hard links of \
+             the two binaries, or carry its sandbox's markers (`Own`). The static LOCK is inert \
+             under nextest; the build into the shared seam target is serialised by cargo's own \
+             lock",
         ),
     ),
     (
         "crates/orch-cli/tests/daemon_support/frontends.rs",
         Verdict::Scoped(
             "shared helpers, not a test. The scoped ones filter by scene \
-             identity; the unscoped new_orch and assert_only_clients are called \
-             only from the binaries this ledger marks Exclusive, and \
+             identity or by one test's `Own` names and markers; the unscoped \
+             new_orch is called only for pid membership, and \
              free_loopback_port at :472 releases the ephemeral port it returns \
              — both call-site rules below enforce who may use them",
         ),
@@ -892,7 +889,7 @@ fn configured() -> BTreeMap<&'static str, BTreeSet<String>> {
         );
     }
     assert!(
-        out.contains_key("exclusive") && out.contains_key("group"),
+        out.contains_key("exclusive-test") && out.contains_key("group"),
         "the configuration lost one of its two isolation forms"
     );
     out
@@ -1051,13 +1048,36 @@ fn an_unscoped_process_table_helper_is_only_called_with_host_wide_exclusivity() 
         let binary = owning_binary(path)
             .unwrap_or_else(|| panic!("{path}:{found:?} calls an unscoped helper from a module"));
         assert!(
-            config["exclusive"].contains(binary),
+            config
+                .get("exclusive")
+                .is_some_and(|names| names.contains(binary)),
             "{path}:{found:?} calls an unscoped process-table helper, which sees every orch \
              process on the host, but .config/nextest.toml does not give {binary} \
              threads-required = \"num-test-threads\""
         );
     }
-    assert!(callers >= 2, "found only {callers} callers; scan is broken");
+    assert!(callers >= 1, "found no caller; scan is broken");
+}
+
+/// These three ran alone because they watched every `orch` on the host. They
+/// run beside everything now, so they may find processes only through their
+/// own test's names (`daemon_support/frontends.rs` `Own`).
+#[test]
+fn the_no_spawn_binaries_never_match_the_shared_orch_binary() {
+    for name in [
+        "daemon_admission",
+        "daemon_lifecycle_nospawn",
+        "daemon_skew_two_binaries",
+    ] {
+        let path = workspace().join(format!("crates/orch-cli/tests/{name}.rs"));
+        let source = fs::read_to_string(&path).unwrap();
+        for shared in ["orch_processes(", "CARGO_BIN_EXE_orch"] {
+            assert!(
+                !source.contains(shared),
+                "{name} uses `{shared}`, which other tests' processes also match"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1103,7 +1123,9 @@ fn a_released_ephemeral_port_is_only_reused_with_host_wide_exclusivity() {
         let binary = owning_binary(path)
             .unwrap_or_else(|| panic!("{path}:{found:?} reuses a released port from a module"));
         assert!(
-            config["exclusive"].contains(binary)
+            config
+                .get("exclusive")
+                .is_some_and(|names| names.contains(binary))
                 || alone.contains(binary)
                 || exclusive_tests.contains_key(path.as_str()),
             "{path}:{found:?} rebinds a released ephemeral port, which races every other \

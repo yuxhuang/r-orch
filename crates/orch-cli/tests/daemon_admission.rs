@@ -14,8 +14,9 @@
 //!
 //! Hermetic: the listener is a plain `std` `UnixListener` on the sandbox's
 //! short socket path (0700 dir, 0600 socket, same uid); no daemon, no real
-//! project, no AI CLI. Every cell runs with the process-table watch used by
-//! the no-daemon matrix: no client may start anything.
+//! project, no AI CLI. Every cell runs with a process-table watch: no client
+//! may start anything. The watch sees this test's own processes only
+//! (`Sandbox::with_own_binary`), so other tests may run beside it.
 
 mod daemon_support;
 
@@ -111,7 +112,7 @@ impl Drop for Listener {
 
 /// An initialised project plus a listener in `mode` on its socket.
 fn busy_scene(mode: Mode) -> (Sandbox, Listener) {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::new().with_own_binary();
     sandbox.init_project();
     let listener = Listener::start(sandbox.socket(), mode, 0o600);
     (sandbox, listener)
@@ -174,7 +175,7 @@ fn check_cli_busy(mode: Mode, args: &[&str], env: &[(&str, &str)]) {
     if let Mode::ReadHelloThenClose = mode {
         assert!(listener.hellos() >= 1, "{who}: the client sent no hello");
     }
-    watch.assert_only_clients(&who, &[]);
+    watch.assert_only_own_clients(&who, sandbox.own(), &[]);
     assert!(
         process_group_empty(pid),
         "{who} left a process in its group"
@@ -259,7 +260,7 @@ fn check_mcp_busy(mode: Mode) {
     let response = mcp.call_tool("status", json!({}));
     let failure = mcp_failure("mcp tool call", &response);
     assert_busy("mcp tool call", &failure, &root);
-    watch.assert_only_clients(&who, &[pid]);
+    watch.assert_only_own_clients(&who, sandbox.own(), &[pid]);
     assert_eq!(mcp.finish(), Some(0), "stderr: {}", mcp.stderr());
     assert!(process_group_empty(pid));
     assert_eq!(tree(&root), before, "{who} changed the project tree");
@@ -279,7 +280,7 @@ fn mcp_initialize_against_a_listener_that_reads_the_hello_then_closes_returns_da
 
 fn check_control(prepare: impl FnOnce(&Sandbox) -> Option<Listener>, detail: &str) {
     let _serial = serial();
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::new().with_own_binary();
     sandbox.init_project();
     let listener = prepare(&sandbox);
     let root = sandbox.root();
@@ -310,7 +311,7 @@ fn check_control(prepare: impl FnOnce(&Sandbox) -> Option<Listener>, detail: &st
             "the client dialled an unsafe socket"
         );
     }
-    watch.assert_only_clients("control", &[]);
+    watch.assert_only_own_clients("control", sandbox.own(), &[]);
     assert!(process_group_empty(pid));
     assert_eq!(tree(&root), before);
 }
