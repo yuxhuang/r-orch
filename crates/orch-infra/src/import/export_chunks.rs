@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::blob::BlobHash;
 
-const CHUNK_BYTES: u64 = 1_048_576;
+pub(super) const CHUNK_BYTES: u64 = 1_048_576;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum InvalidExportBlob {
