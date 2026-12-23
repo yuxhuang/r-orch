@@ -2042,6 +2042,63 @@ async fn task_count_is_project_local_and_pinned_at_snapshot_open() {
 }
 
 #[tokio::test]
+async fn task_count_uses_the_project_import_marker_from_its_pinned_snapshot() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&storage, owner(), "task").await;
+
+    let before_import = storage.snapshot(owner()).await.unwrap();
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    fixture
+        .execute(
+            "INSERT INTO daemon_config VALUES (?1, ?2, 1)",
+            ["import:p", r#"{"status":"unfinished"}"#],
+        )
+        .unwrap();
+
+    assert_eq!(before_import.task_count().await.unwrap(), 1);
+    drop(before_import);
+
+    let task_read = storage.snapshot(owner()).await.unwrap();
+    let refusal = task_read
+        .get(EntityKind::Task, "task")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        backend("SQLite storage operation failed").to_string()
+    );
+    drop(task_read);
+
+    let marked = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(marked.task_count().await.unwrap_err().to_string(), refusal);
+    drop(marked);
+
+    let clean = Caller {
+        project: "other".into(),
+        ..owner()
+    };
+    let clean_snapshot = storage.snapshot(clean).await.unwrap();
+    assert_eq!(clean_snapshot.task_count().await.unwrap(), 0);
+    drop(clean_snapshot);
+
+    let marked = storage.snapshot(owner()).await.unwrap();
+    fixture
+        .execute("DELETE FROM daemon_config WHERE key = ?1", ["import:p"])
+        .unwrap();
+    assert_eq!(marked.task_count().await.unwrap_err().to_string(), refusal);
+    drop(marked);
+
+    let completed = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(completed.task_count().await.unwrap(), 1);
+    assert!(storage.admits_writes());
+    drop(completed);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn task_count_does_not_hydrate_damaged_details() {
     let (_temp, data) = crate::sqlite::test_data();
     let data = Arc::new(data);

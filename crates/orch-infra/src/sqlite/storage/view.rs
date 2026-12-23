@@ -2,6 +2,7 @@ use super::super::{
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
     expiry, leases, task_page,
+    task_sql::TaskSql,
 };
 use super::*;
 use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
@@ -335,8 +336,19 @@ impl Snapshot {
     /// Count Task headers without loading details or walking a page.
     #[allow(dead_code, reason = "private aggregate awaits T22 status wiring")]
     pub(super) async fn task_count(&self) -> store::Result<u64> {
-        self.call(|view| Ok(task_page::count_project(view.tx, &view.caller.project)?))
-            .await
+        self.call(|view| {
+            let project = &view.caller.project;
+            TaskSql {
+                tx: view.tx,
+                project,
+                state: view.shared.state.clone(),
+                source: FailureSource::Reader,
+                disk: &view.shared.disk,
+            }
+            .ensure_visible()?;
+            Ok(task_page::count_project(view.tx, project)?)
+        })
+        .await
     }
 }
 
