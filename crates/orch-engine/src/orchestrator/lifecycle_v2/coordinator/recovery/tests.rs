@@ -22,7 +22,11 @@ use orch_core::{
 };
 use orch_domain::{AgentStatus, TaskStatus};
 use orch_infra::{
-    data_dir::{DataDir, spool::finish_file_name},
+    data_dir::{
+        DataDir,
+        confined::ConfinedDir,
+        spool::{self as disk, finish_file_name},
+    },
     sqlite::{ConnectionRole, SqliteStorage, Synchronous, open_connection},
     storage::v2::{DiskBinding, DiskLease},
 };
@@ -113,6 +117,80 @@ impl HeldProcessManager for Processes {
     ) -> orch_core::Result<IdentifiedStop> {
         panic!("recovery attempted to signal a process");
     }
+}
+
+/// Refuses one daemon-owned write of a store when armed: a definite non-commit,
+/// whose callback never runs.
+#[derive(Default)]
+struct Gate {
+    refuse_next: AtomicBool,
+    exhaust_counter: AtomicBool,
+    submissions: AtomicUsize,
+    /// The run of each finish the owner published through the spool wrapper.
+    published: std::sync::Mutex<Vec<String>>,
+}
+
+impl Gate {
+    /// Shorter than the first retry wait, so one refusal spends the whole budget
+    /// and no later finish meets another.
+    const BUDGET: Duration = Duration::from_millis(40);
+
+    fn arm(&self) {
+        self.refuse_next.store(true, Ordering::SeqCst);
+    }
+}
+
+fn shorten(owner: &Owner) {
+    *owner.retry_budget.lock().unwrap() = Some(Gate::BUDGET);
+}
+
+struct Refusing {
+    inner: Arc<dyn Storage>,
+    gate: Arc<Gate>,
+}
+
+#[async_trait::async_trait]
+impl Storage for Refusing {
+    async fn read(
+        &self,
+        caller: Caller,
+    ) -> orch_core::store::Result<Box<dyn orch_core::store::ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: orch_core::store::WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: orch_core::store::WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.gate.submissions.fetch_add(1, Ordering::SeqCst);
+        if self.gate.refuse_next.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic refusal",
+            )));
+        }
+        if self.gate.exhaust_counter.load(Ordering::SeqCst) {
+            return Err(StoreError::CounterExhausted);
+        }
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+/// Two run numbers in the order a traversal of the spool meets their files.
+fn traversal_order(a: usize, b: usize) -> (usize, usize) {
+    let name = |n: usize| finish_file_name("proj", &format!("r{n}"));
+    if name(a) < name(b) { (a, b) } else { (b, a) }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -230,6 +308,23 @@ fn startup<'a>(
     PendingStarts::new(authority, caller, process, clock).unwrap()
 }
 
+impl PendingStarts<'_> {
+    async fn settle_without_spool(&self) -> Result<()> {
+        let root = tempfile::tempdir().unwrap();
+        let spool =
+            crate::container::finish_spool::open(real::data(&root.path().join("finish-data")))
+                .await
+                .unwrap();
+        let owner = Owner::new_runtime(
+            self.storage.clone(),
+            spool,
+            self.caller.clone(),
+            self.authority.session.lineage.clone(),
+        );
+        self.settle(&owner).await
+    }
+}
+
 fn assert_settled(actual: &Durable, original: &Durable, retain: bool, now: i64) {
     if retain {
         assert_eq!(actual, original);
@@ -271,7 +366,7 @@ async fn recovery_matches_1_0_for_dead_alive_and_preparing_runs() {
         let process = vector.process();
         let clock = FixedClock::at(100);
         startup(&owner, &process, &caller(), &clock)
-            .settle()
+            .settle_without_spool()
             .await
             .unwrap();
         assert_settled(
@@ -298,7 +393,7 @@ async fn an_unfinished_run_without_a_lease_is_ended_without_a_signal() {
         let before = readback(storage.as_ref()).await;
         let process = Vector::Unleased.process();
         startup(&authority, &process, &caller(), &FixedClock::at(100))
-            .settle()
+            .settle_without_spool()
             .await
             .unwrap();
         assert_settled(&readback(storage.as_ref()).await, &before, false, 100);
@@ -431,7 +526,7 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
                 Schedule::StaleScanAfterRecovery | Schedule::RepeatRecovery
             );
             if settled_before_restart {
-                initial.settle().await.unwrap();
+                initial.settle_without_spool().await.unwrap();
                 assert_settled(
                     &readback(storage.as_ref()).await,
                     &before,
@@ -441,7 +536,7 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
                 if schedule == Schedule::StaleScanAfterRecovery {
                     initial.settle_start(cached.clone()).await.unwrap();
                 } else {
-                    initial.settle().await.unwrap();
+                    initial.settle_without_spool().await.unwrap();
                 }
                 assert_eq!(
                     process.probes.load(Ordering::SeqCst),
@@ -451,7 +546,7 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
             if schedule == Schedule::RollbackThenRestart {
                 let cut = RollbackOnSettlement(&control);
                 let initial = startup(&authority, &process, &caller, &cut);
-                assert!(initial.settle().await.is_err());
+                assert!(initial.settle_without_spool().await.is_err());
                 assert_eq!(readback(storage.as_ref()).await, before);
                 assert_eq!(
                     process.probes.load(Ordering::SeqCst),
@@ -488,7 +583,7 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
                 assert_eq!(selected.intent, before.intent);
                 let cut = RollbackOnSettlement(&control);
                 let current = startup(&authority, &process, &caller, &cut);
-                assert!(current.settle().await.is_err());
+                assert!(current.settle_without_spool().await.is_err());
                 assert_eq!(readback(storage.as_ref()).await, selected);
                 assert_eq!(process.probes.load(Ordering::SeqCst), 0);
                 storage.close().await.unwrap();
@@ -499,14 +594,14 @@ async fn a_start_intent_of_an_earlier_generation_is_not_performed() {
                     .await
                     .unwrap();
                 let current = startup(&authority, &process, &caller, &clock);
-                current.settle().await.unwrap();
+                current.settle_without_spool().await.unwrap();
                 current.settle_start(cached).await.unwrap();
                 assert_settled(&readback(storage.as_ref()).await, &before, false, 200);
                 assert_eq!(process.probes.load(Ordering::SeqCst), 0);
                 storage.close().await.unwrap();
                 continue;
             }
-            current.settle().await.unwrap();
+            current.settle_without_spool().await.unwrap();
             let actual = readback(storage.as_ref()).await;
             assert_settled(
                 &actual,
@@ -725,7 +820,7 @@ async fn stale_process_identity_and_replacement_do_not_inherit_ownership() {
             assert_eq!(replacement.lease.as_ref(), Some(&successor));
             assert_eq!(replacement.intent.done_at, None);
             assert_eq!(replacement.status, RunStatus::Running);
-            recovery.settle().await.unwrap();
+            recovery.settle_without_spool().await.unwrap();
             let after = readback(storage.as_ref()).await;
             assert_eq!(after.lease, Some(successor));
             assert_eq!(after.task, initial.task);
@@ -734,7 +829,7 @@ async fn stale_process_identity_and_replacement_do_not_inherit_ownership() {
             assert_eq!(after.intent.done_at, Some(100));
             assert_eq!(process.probes.load(Ordering::SeqCst), 0);
         } else {
-            recovery.settle().await.unwrap();
+            recovery.settle_without_spool().await.unwrap();
             assert_settled(&readback(storage.as_ref()).await, &initial, false, 100);
             assert_eq!(
                 process.probes.load(Ordering::SeqCst),
@@ -768,7 +863,7 @@ async fn unowned_preparing_run_ends_without_updating_task_or_agent() {
             .unwrap();
         let process = Vector::HeldChild.process();
         startup(&authority, &process, &caller(), &FixedClock::at(100))
-            .settle()
+            .settle_without_spool()
             .await
             .unwrap();
         let after = readback(storage.as_ref()).await;
@@ -801,7 +896,7 @@ async fn assert_observation_error_changes_nothing(
     let caller = caller();
     let clock = FixedClock::at(100);
     let error = startup(authority, process, &caller, &clock)
-        .settle()
+        .settle_without_spool()
         .await
         .unwrap_err();
     assert!(
@@ -829,12 +924,12 @@ async fn assert_retry_converges_once(
     assert_eq!(&readback(storage).await, original);
     let clock = FixedClock::at(200);
     let recovery = startup(authority, process, &caller, &clock);
-    recovery.settle().await.unwrap();
+    recovery.settle_without_spool().await.unwrap();
     assert_eq!(process.probes.load(Ordering::SeqCst), 2);
     let settled = readback(storage).await;
     assert_settled(&settled, original, false, 200);
     clock.set_ms(300);
-    recovery.settle().await.unwrap();
+    recovery.settle_without_spool().await.unwrap();
     assert_eq!(readback(storage).await, settled);
     assert_eq!(process.probes.load(Ordering::SeqCst), 2);
 }
@@ -1540,7 +1635,7 @@ async fn assert_live_start_recovers_from_observation_error(
     let caller = caller();
     let clock = FixedClock::at(200);
     let recovery = startup(&authority, &process, &caller, &clock);
-    recovery.settle().await.unwrap();
+    recovery.settle_without_spool().await.unwrap();
     assert_eq!(process.probes.load(Ordering::SeqCst), 2);
     assert_eq!(
         readback(storage.as_ref()).await,
@@ -1554,14 +1649,14 @@ async fn assert_live_start_recovers_from_observation_error(
 
     process.set_observation(None);
     clock.set_ms(300);
-    recovery.settle().await.unwrap();
+    recovery.settle_without_spool().await.unwrap();
     assert_eq!(process.probes.load(Ordering::SeqCst), 3);
     let settled = readback(storage.as_ref()).await;
     assert_settled(&settled, &original, false, 300);
     let settled_binding = read_binding(storage.as_ref()).await;
 
     clock.set_ms(400);
-    recovery.settle().await.unwrap();
+    recovery.settle_without_spool().await.unwrap();
     assert_eq!(process.probes.load(Ordering::SeqCst), 3);
     assert_eq!(readback(storage.as_ref()).await, settled);
     assert_eq!(read_binding(storage.as_ref()).await, settled_binding);
@@ -1653,7 +1748,7 @@ async fn ineligible_restart_bindings_refuse_before_observing() {
                 // fixture, before recovery can read a candidate.
                 let path = file_restart_document(&holder);
                 let persisted = std::fs::read(&path).unwrap();
-                let error = recovery.settle().await.unwrap_err();
+                let error = recovery.settle_without_spool().await.unwrap_err();
                 assert!(
                     matches!(&error, Error::Store(StoreError::Backend(cause))
                         if cause.to_string().contains("is not local evidence")),
@@ -1667,7 +1762,7 @@ async fn ineligible_restart_bindings_refuse_before_observing() {
             assert_eq!(read_binding(storage.as_ref()).await, Some(binding.clone()));
             assert!(
                 matches!(
-                    recovery.settle().await,
+                    recovery.settle_without_spool().await,
                     Err(Error::Store(StoreError::StaleEpoch))
                 ),
                 "sqlite={sqlite}: {reason}"
@@ -1710,7 +1805,7 @@ async fn startup_preserves_a_closed_unleased_run_with_a_leftover_start_intent() 
         let caller = caller();
         let clock = FixedClock::at(100);
         let recovery = startup(&authority, &process, &caller, &clock);
-        recovery.settle().await.unwrap();
+        recovery.settle_without_spool().await.unwrap();
         let after = readback(storage.as_ref()).await;
         assert_eq!(after.records, before.records);
         assert!(after.lease.is_none());
@@ -1718,7 +1813,7 @@ async fn startup_preserves_a_closed_unleased_run_with_a_leftover_start_intent() 
         assert_eq!(after.intent.done_at, Some(100));
         assert_eq!(after.intent.payload, before.intent.payload);
         clock.set_ms(200);
-        recovery.settle().await.unwrap();
+        recovery.settle_without_spool().await.unwrap();
         assert_eq!(readback(storage.as_ref()).await, after);
         assert_eq!(process.probes.load(Ordering::SeqCst), 0);
         if let Some(store) = store {

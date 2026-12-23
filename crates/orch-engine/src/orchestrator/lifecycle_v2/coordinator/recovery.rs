@@ -64,7 +64,8 @@ impl<'a> PendingStarts<'a> {
             .insert(run);
     }
 
-    /// Any parked finish remains ahead of judging pending starts. Runs that no
+    /// Any parked finish remains ahead of judging pending starts, except one
+    /// parked for a spent budget, which holds its own run only (E456). Runs that no
     /// pending start names are judged one by one, and only by the first use of
     /// `owner`: this process has then claimed, launched and registered nothing,
     /// so every lease it reads is an earlier generation's (R41, E445).
@@ -80,10 +81,11 @@ impl<'a> PendingStarts<'a> {
             finish = replay(owner).await?;
         }
         if startup {
+            owner.note_parked().await;
             self.replay_stops().await?;
         }
-        if finish.claims_allowed() && finish.pending == 0 {
-            self.settle().await?;
+        if finish.claims_allowed() && owner.only_parked_pending().await {
+            self.settle(owner).await?;
         }
         // A replay that stopped short cannot vouch for any run's custody.
         if startup && owner.examined().await {
@@ -213,7 +215,7 @@ impl<'a> PendingStarts<'a> {
         .await
     }
 
-    async fn settle(&self) -> Result<()> {
+    async fn settle(&self, owner: &Owner) -> Result<()> {
         let mut after = 0;
         loop {
             let page = self
@@ -227,7 +229,9 @@ impl<'a> PendingStarts<'a> {
             }
             for intent in page {
                 after = intent.id;
-                if matches!(intent.payload, IntentPayload::ProcessStart { .. }) {
+                if let IntentPayload::ProcessStart { run } = &intent.payload
+                    && let Some(_serial) = owner.custody_free(run).await
+                {
                     self.settle_start(intent).await?;
                 }
             }

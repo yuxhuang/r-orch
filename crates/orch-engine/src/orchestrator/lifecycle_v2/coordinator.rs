@@ -232,6 +232,14 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
     }
     let typed_reap = |error: &orch_core::Error| ReapUnresolved::of(error).is_some();
     let custody_only = match error {
+        // The parked finish keeps its own run's lease (E456). What accompanies
+        // it is still judged on its own.
+        Error::Finish {
+            failure: FinishFailure::RetrySpent,
+            primary,
+        } => primary.as_deref().is_none_or(|primary| {
+            classify_worker_failure(primary, false) == WorkerFailure::CustodyOnly
+        }),
         Error::Reap { cleanup, .. } => {
             let abort = match cleanup {
                 orch_core::Error::Io { source, .. } => source
@@ -900,7 +908,8 @@ impl Continuations {
 struct EarlierRuns {
     /// The recorded process matched: each holds only its own task and agent.
     matched: BTreeSet<String>,
-    /// Not cleared: while one of these holds its lease, no claim is granted.
+    /// Earlier leases without a proven live process. A current exact parked
+    /// finish can exempt one from the project-wide admission hold.
     uncleared: BTreeSet<String>,
 }
 #[derive(Default)]
@@ -912,7 +921,7 @@ impl Continuations {
     /// The earlier leases still in place, read each time so that a removal
     /// counts without a restart. No earlier lease comes back, so a count of
     /// zero ends the reading.
-    async fn earlier_leases(&self, deps: &Dependencies) -> Result<EarlierLeases> {
+    async fn earlier_leases(&self, deps: &Dependencies, parked: &[Lease]) -> Result<EarlierLeases> {
         let mut found = EarlierLeases::default();
         if self.restart_remaining.load(Ordering::Acquire) == 0 {
             return Ok(found);
@@ -920,20 +929,28 @@ impl Continuations {
         let view = deps.storage.read(deps.caller.clone()).await?;
         let leases = view.read_leases().await?;
         let earlier = self.earlier.lock().unwrap_or_else(|e| e.into_inner());
-        let mut uncleared = 0;
+        let mut remaining = 0;
         for lease in leases {
             if earlier.matched.contains(&lease.run) {
                 found.matched.push(lease);
+                remaining += 1;
             } else if earlier.uncleared.contains(&lease.run) {
-                uncleared += 1;
+                remaining += 1;
+                found.uncleared |= !parked.iter().any(|held| same_claim(held, &lease));
             }
         }
-        found.uncleared = uncleared != 0;
-        self.restart_remaining
-            .store(found.matched.len() + uncleared, Ordering::Release);
+        self.restart_remaining.store(remaining, Ordering::Release);
         Ok(found)
     }
 }
+fn same_claim(a: &Lease, b: &Lease) -> bool {
+    a.run == b.run
+        && a.task == b.task
+        && a.agent == b.agent
+        && a.lineage == b.lineage
+        && a.epoch == b.epoch
+}
+
 impl Runtime {
     #[cfg(test)]
     pub(super) fn new(
@@ -1136,7 +1153,7 @@ impl Runtime {
         // long as its lease stands.
         let survivors = self
             .continuations
-            .earlier_leases(&self.deps)
+            .earlier_leases(&self.deps, &[])
             .await?
             .matched
             .len();
@@ -1307,22 +1324,20 @@ impl Runtime {
         if self.closed.load(Ordering::Acquire) || self.admission_failed() {
             return Err(Error::Stopped);
         }
-        // A matched survivor's task and agent are refused by the claim
-        // transaction, which finds their lease.
-        if self
-            .continuations
-            .earlier_leases(&self.deps)
-            .await?
-            .uncleared
-            || self.continuations.disposals.pending()
-        {
+        if self.continuations.disposals.pending() {
             return Ok(Err(Blocked::Recovery));
         }
         if let Some(authority) = &self.authority {
             // The admission sample is the typed stop (E148), not StaleEpoch.
             sampled(authority)?;
         }
-        if !replay(&self.finish).await?.claims_allowed() {
+        if !replay(&self.finish).await?.claims_allowed()
+            || self
+                .continuations
+                .earlier_leases(&self.deps, &self.finish.parked_leases().await)
+                .await?
+                .uncleared
+        {
             return Ok(Err(Blocked::Recovery));
         }
         Ok(Ok(gate))
@@ -1381,7 +1396,7 @@ impl Runtime {
             self.joined(&mut workers, result);
         }
         // A failed read leaves the last count standing.
-        let _ = self.continuations.earlier_leases(&self.deps).await;
+        let _ = self.continuations.earlier_leases(&self.deps, &[]).await;
         workers.report.restart_remaining =
             self.continuations.restart_remaining.load(Ordering::Acquire);
         workers.report.pending_disposals = self.continuations.disposals.len();
@@ -1573,10 +1588,12 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
             }
         };
         note_unowned(&report);
-        if report.claims_allowed() || report.recovery_required || report.failed {
-            return Ok(report);
-        }
-        if report.unexamined == 0 && report.counter_exhausted {
+        // No further pass moves a spent counter, so a completed one ends here.
+        if report.claims_allowed()
+            || report.recovery_required
+            || report.failed
+            || (report.counter_exhausted && report.recovered && report.active == 0)
+        {
             return Ok(report);
         }
         tokio::task::yield_now().await;
@@ -1631,14 +1648,18 @@ async fn execute(
         })
         .await
     };
-    let earlier = continuations.earlier_leases(&deps).await?;
-    if earlier.uncleared || continuations.disposals.pending() {
+    if continuations.disposals.pending() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     if let Some(authority) = &authority {
         sampled(authority)?;
     }
     if !replay(&finish).await?.claims_allowed() {
+        return Ok(Outcome::Blocked(Blocked::Recovery));
+    }
+    let parked = finish.parked_leases().await;
+    let earlier = continuations.earlier_leases(&deps, &parked).await?;
+    if earlier.uncleared {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let hash = request_hash(&request)?;
@@ -1662,6 +1683,7 @@ async fn execute(
     if earlier
         .matched
         .iter()
+        .chain(&parked)
         .any(|lease| lease.task == request.task || lease.agent == request.agent)
         || finish.removal_pending(&request.task).await
     {

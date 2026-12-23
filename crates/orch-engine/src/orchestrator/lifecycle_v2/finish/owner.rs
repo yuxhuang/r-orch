@@ -6,6 +6,7 @@ use crate::{
     },
     events::EventBus,
 };
+use orch_core::store::leases::Lease;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock, Weak},
@@ -31,6 +32,8 @@ pub(in crate::orchestrator::lifecycle_v2) enum Failure {
     Spool(SpoolError),
     Stopped,
     Full,
+    /// The finish's retry budget is spent: it stays parked (E456).
+    RetrySpent,
 }
 type OwnedResult<T> = std::result::Result<T, Failure>;
 
@@ -45,6 +48,11 @@ pub(in crate::orchestrator::lifecycle_v2) enum Withheld {
     /// a finish worker failed: no run can be ruled out.
     Unknown,
 }
+
+/// How long one finish is submitted again after it starts (R128).
+const RETRY_BUDGET: Duration = Duration::from_secs(60);
+
+type BudgetKey = (String, String, u64);
 
 /// Diagnostics contain counts/classes only, never error text, identities or paths.
 #[derive(Clone, Default, Debug)]
@@ -85,6 +93,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     /// Expiry members left to a later pass because publication held the finish
     /// `serial`. Cumulative, and no part of claim admission.
     pub contended_expiries: usize,
+    /// Finishes parked because their retry budget is spent. Each holds only its
+    /// own task and agent, so none of them closes admission (E456).
+    pub retry_spent: usize,
 }
 impl Report {
     pub(in crate::orchestrator::lifecycle_v2) fn claims_allowed(&self) -> bool {
@@ -119,6 +130,12 @@ struct Parked {
     kind: Disposition,
     next: Instant,
 }
+struct Spent {
+    record: FinishRecord,
+    /// A refused finish can enter a separate fenced closure. A spent closure
+    /// keeps its recovery hold even if the finish file still matches.
+    closing: bool,
+}
 /// A replayed finish the writer has settled, kept with the exact selected spool
 /// entry until its acknowledgement is durable. It is never submitted again.
 struct Settled {
@@ -141,14 +158,23 @@ struct State {
     workspace_intents: BTreeMap<String, WorkspaceDisposal>,
     settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
-    parked: BTreeMap<(String, String, u64), Parked>,
+    parked: BTreeMap<BudgetKey, Parked>,
     /// E386 protected refusals by run, lineage and epoch, with the refusing
     /// write's error. This process neither submits nor retires these records
     /// again, and claims stay closed while any stands.
-    refused: BTreeMap<(String, String, u64), StoreError>,
+    refused: BTreeMap<BudgetKey, StoreError>,
     cursor: FinishTraversal,
     pass_blocked: bool,
-    exhausted: BTreeSet<(String, String, u64)>,
+    // Suppression lasts for the life of the owner, even if custody is lost.
+    exhausted: BTreeMap<BudgetKey, Spent>,
+    /// Runs whose finish a pass read and left in place. Startup judgment keeps
+    /// them for the life of the owner, even if the file goes afterwards.
+    left_parked: BTreeSet<String>,
+    pass_spent: BTreeSet<BudgetKey>,
+    pass_counter: bool,
+    durable_spent: BTreeSet<BudgetKey>,
+    parked_leases: Vec<Lease>,
+    only_parked_pending: bool,
     /// A completed pass reached the end of the spool with nothing unexamined, so
     /// every committed finish in it has its ticket. This process's own finishes
     /// register theirs when they commit, so it stays true until a later
@@ -169,11 +195,12 @@ impl State {
         self.volatile.contains_key(run)
             || self.settled.contains_key(run)
             || self.workspace_intents.contains_key(run)
+            || self.left_parked.contains(run)
             || self
                 .parked
                 .keys()
                 .chain(self.refused.keys())
-                .chain(&self.exhausted)
+                .chain(self.exhausted.keys())
                 .any(|key| key.0 == run)
     }
 
@@ -190,10 +217,20 @@ impl State {
             && !self.report.failed
     }
 
+    fn unspooled(&self, v: &Volatile) -> bool {
+        let key = budget_key(&v.record);
+        if let Some(spent) = self.exhausted.get(&key) {
+            !v.published || spent.record != v.record || !self.durable_spent.contains(&key)
+        } else {
+            !v.published
+        }
+    }
+
     /// Counts derived from the tickets themselves, never carried across passes.
     fn tally(&mut self) {
-        self.report.unspooled = self.volatile.values().filter(|v| !v.published).count();
+        self.report.unspooled = self.volatile.values().filter(|v| self.unspooled(v)).count();
         self.report.held_acknowledgements = self.settled.len();
+        self.report.retry_spent = self.exhausted.len();
         self.report.awaiting_handoff = self
             .workspace_intents
             .values()
@@ -271,6 +308,10 @@ pub(in crate::orchestrator::lifecycle_v2) struct Owner {
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) finish_observer:
         std::sync::Mutex<Option<FinishObserver>>,
+    /// A test's shorter `RETRY_BUDGET`: advancing the tokio clock past the real
+    /// one would expire every SQLite read deadline after it.
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) retry_budget: std::sync::Mutex<Option<Duration>>,
     state: Mutex<State>,
     serial: Mutex<()>,
     capacity: Arc<Semaphore>,
@@ -293,6 +334,8 @@ impl Owner {
             events: OnceLock::new(),
             #[cfg(test)]
             finish_observer: Default::default(),
+            #[cfg(test)]
+            retry_budget: Default::default(),
             state: Mutex::new(State::default()),
             serial: Mutex::new(()),
             capacity: Arc::new(Semaphore::new(32)),
@@ -505,7 +548,8 @@ impl Owner {
             state.report.active -= 1;
             if let Err(error) = result {
                 state.report.last_error = Some(error);
-                state.report.recovery_required = true;
+                // A spent budget parks this finish alone (E456).
+                state.report.recovery_required |= error != Failure::RetrySpent;
             }
             let _ = send.send(result);
         });
@@ -683,13 +727,91 @@ impl Owner {
         Ok(disposition)
     }
 
+    fn budget(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(short) = *self.retry_budget.lock().unwrap() {
+            return short;
+        }
+        RETRY_BUDGET
+    }
+
+    /// The finish's retry budget is spent: it stays parked and this Owner never
+    /// submits it again. A later start applies its file afresh.
+    async fn spend(&self, key: BudgetKey, record: &FinishRecord, closing: bool) -> Failure {
+        let mut state = self.state.lock().await;
+        if let std::collections::btree_map::Entry::Vacant(entry) = state.exhausted.entry(key) {
+            entry.insert(Spent {
+                record: record.clone(),
+                closing,
+            });
+            tracing::warn!(
+                retry_spent = state.exhausted.len(),
+                "finish retry budget spent; the finish stays parked"
+            );
+        }
+        Failure::RetrySpent
+    }
+
+    /// These leases were matched to exact checked records on a completed pass.
+    pub(in crate::orchestrator::lifecycle_v2) async fn parked_leases(&self) -> Vec<Lease> {
+        self.state.lock().await.parked_leases.clone()
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) async fn only_parked_pending(&self) -> bool {
+        self.state.lock().await.only_parked_pending
+    }
+
+    async fn classify_spent(&self, seen: &BTreeSet<BudgetKey>) -> OwnedResult<Vec<Lease>> {
+        if seen.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = self
+            .storage
+            .read(self.caller.clone())
+            .await
+            .map_err(|_| Failure::Storage)?;
+        let leases = view.read_leases().await.map_err(|_| Failure::Storage)?;
+        let candidates: Vec<_> = {
+            let state = self.state.lock().await;
+            leases
+                .into_iter()
+                .filter(|lease| {
+                    let key = (lease.run.clone(), lease.lineage.clone(), lease.epoch);
+                    seen.contains(&key)
+                        && state.exhausted.get(&key).is_some_and(|spent| {
+                            let record = &spent.record;
+                            !spent.closing
+                                && record.project == self.caller.project
+                                && record.lineage == self.current_lineage
+                                && record.task == lease.task
+                                && record.agent == lease.agent
+                                && record.valid_decision()
+                        })
+                })
+                .collect()
+        };
+        let mut matched = Vec::new();
+        for lease in candidates {
+            let row = view
+                .get(EntityKind::Run, &lease.run)
+                .await
+                .map_err(|_| Failure::Storage)?;
+            if matches!(row.map(|row| row.entity), Some(Entity::Run(run))
+                if unfinished(run.status) && run.task_id == lease.task && run.agent_id == lease.agent)
+            {
+                matched.push(lease);
+            }
+        }
+        Ok(matched)
+    }
+
     async fn apply(&self, record: &FinishRecord) -> OwnedResult<Disposition> {
-        let key = (record.run.clone(), record.lineage.clone(), record.epoch);
+        let key = budget_key(record);
         if self.state.lock().await.refused.contains_key(&key) {
             return Ok(Disposition::RecoveryRequired);
         }
-        if self.state.lock().await.exhausted.contains(&key) {
-            return Err(Failure::Storage);
+        if self.state.lock().await.exhausted.contains_key(&key) {
+            return Err(Failure::RetrySpent);
         }
         let parked = self
             .state
@@ -710,7 +832,8 @@ impl Owner {
         {
             return Ok(Disposition::CounterExhausted);
         }
-        let start = Instant::now();
+        let budget = self.budget();
+        let mut deadline = None;
         let mut interval = Duration::from_millis(50);
         let mut closing = false;
         loop {
@@ -719,9 +842,8 @@ impl Owner {
             if *self.stopping.borrow() {
                 return Err(Failure::Stopped);
             }
-            if Instant::now() >= start + Duration::from_secs(60) {
-                self.state.lock().await.exhausted.insert(key);
-                return Err(Failure::Storage);
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(self.spend(key, record, closing).await);
             }
             // No timeout/select wraps the admitted call. An operation admitted
             // before the budget boundary is retained until settlement.
@@ -816,6 +938,7 @@ impl Owner {
                     return Ok(Disposition::CounterExhausted);
                 }
                 Err(StoreError::Backend(_) | StoreError::StaleRevision { .. }) => {
+                    deadline.get_or_insert_with(|| Instant::now() + budget);
                     self.state.lock().await.report.last_error = Some(Failure::Storage);
                 }
                 Err(
@@ -828,11 +951,8 @@ impl Owner {
                 }
                 Err(_) => return Err(Failure::Invalid),
             }
-            let next = Instant::now() + interval;
-            if next >= start + Duration::from_secs(60) {
-                self.state.lock().await.exhausted.insert(key);
-                return Err(Failure::Storage);
-            }
+            let end = deadline.expect("retry answer established a deadline");
+            let next = (Instant::now() + interval).min(end);
             let mut stopping = self.stopping.subscribe();
             if *stopping.borrow() {
                 return Err(Failure::Stopped);
@@ -842,9 +962,8 @@ impl Owner {
                 _ = stopping.changed() => return Err(Failure::Stopped),
                 _ = tokio::time::sleep_until(next) => {}
             }
-            if Instant::now() >= start + Duration::from_secs(60) {
-                self.state.lock().await.exhausted.insert(key);
-                return Err(Failure::Storage);
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(self.spend(key, record, closing).await);
             }
             // Retry a failed publication while the logical finish is still
             // pending. This owned I/O is settled before the next writer call.
@@ -1115,8 +1234,8 @@ impl Owner {
     }
 
     /// The serial guard, only while neither a ticket nor a spool file has
-    /// custody of `run`'s finish; a failed lookup keeps it too. Hold the guard
-    /// through the fenced write that judges the run.
+    /// custody of `run`'s finish and no pass left it parked; a failed lookup
+    /// keeps it too. Hold the guard through the fenced write that judges the run.
     pub(in crate::orchestrator::lifecycle_v2) async fn custody_free(
         &self,
         run: &str,
@@ -1144,6 +1263,13 @@ impl Owner {
     }
     pub(in crate::orchestrator::lifecycle_v2) async fn report_kept(&self, kept: usize) {
         self.state.lock().await.report.kept_runs = kept;
+    }
+    /// A count only, never an identity.
+    pub(in crate::orchestrator::lifecycle_v2) async fn note_parked(&self) {
+        let parked = self.state.lock().await.left_parked.len();
+        if parked != 0 {
+            tracing::warn!(parked_finishes = parked, "startup left finishes parked");
+        }
     }
     async fn restore_footprint(&self, run: &str) -> OwnedResult<bool> {
         let snapshot = self
@@ -1215,26 +1341,42 @@ impl Owner {
             let mut state = self.state.lock().await;
             state.report.recovered = false;
             state.traversed = false;
+            state.only_parked_pending = false;
+            state.parked_leases.clear();
+            state.durable_spent.clear();
         }
         let held: Vec<_> = self.state.lock().await.settled.keys().cloned().collect();
         for run in held {
             self.discharge(&run).await?;
         }
-        let retry: Vec<_> = self
-            .state
-            .lock()
-            .await
-            .volatile
-            .values()
-            .filter(|v| v.submitter.strong_count() == 0)
-            .map(|v| v.record.clone())
-            .collect();
-        for record in retry {
-            self.live(record).await?;
-        }
-        let (mut cursor, mut blocked) = {
+        let retry: Vec<_> = {
             let state = self.state.lock().await;
-            (state.cursor.clone(), state.pass_blocked)
+            state
+                .volatile
+                .values()
+                .filter(|v| v.submitter.strong_count() == 0)
+                // A published finish with a spent budget waits for a start. An
+                // unpublished one still needs its file.
+                .filter(|v| !(v.published && state.exhausted.contains_key(&budget_key(&v.record))))
+                .map(|v| v.record.clone())
+                .collect()
+        };
+        for record in retry {
+            match self.live(record).await {
+                Err(Failure::RetrySpent) => {}
+                answer => {
+                    answer?;
+                }
+            }
+        }
+        let (mut cursor, mut blocked, mut seen, mut counter) = {
+            let state = self.state.lock().await;
+            (
+                state.cursor.clone(),
+                state.pass_blocked,
+                state.pass_spent.clone(),
+                state.pass_counter,
+            )
         };
         // Bound work per call without restarting at the first parked file.
         for _ in 0..256 {
@@ -1257,21 +1399,60 @@ impl Owner {
                     Ok(selected) => {
                         let answer = match selected.record() {
                             StoredFinish::V2(record) if record.project == self.caller.project => {
-                                self.apply(record).await?
+                                self.apply(record).await
                             }
-                            StoredFinish::Damaged => Disposition::Closed,
+                            StoredFinish::Damaged => Ok(Disposition::Closed),
                             StoredFinish::Legacy {
                                 project,
                                 run,
                                 lineage,
                                 ..
-                            } => self.legacy(project, run, lineage).await?,
-                            StoredFinish::V2(_) => Disposition::RecoveryRequired,
+                            } => self.legacy(project, run, lineage).await,
+                            StoredFinish::V2(_) => Ok(Disposition::RecoveryRequired),
                         };
+                        if !matches!(
+                            answer,
+                            Ok(Disposition::Committed
+                                | Disposition::Closed
+                                | Disposition::RestoreClosed)
+                        ) {
+                            let left = match selected.record() {
+                                StoredFinish::V2(record) => Some((&record.project, &record.run)),
+                                StoredFinish::Legacy { project, run, .. } => Some((project, run)),
+                                StoredFinish::Damaged => None,
+                            };
+                            if let Some((project, run)) = left
+                                && *project == self.caller.project
+                            {
+                                self.state.lock().await.left_parked.insert(run.clone());
+                            }
+                        }
                         match answer {
-                            Disposition::Committed
-                            | Disposition::Closed
-                            | Disposition::RestoreClosed => {
+                            Err(Failure::RetrySpent) => {
+                                if let StoredFinish::V2(record) = selected.record() {
+                                    let key = budget_key(record);
+                                    let state = self.state.lock().await;
+                                    let exact = state
+                                        .exhausted
+                                        .get(&key)
+                                        .is_some_and(|spent| &spent.record == record.as_ref());
+                                    let published =
+                                        state.volatile.get(&record.run).is_none_or(|v| {
+                                            v.published && &v.record == record.as_ref()
+                                        });
+                                    if exact && published {
+                                        seen.insert(key);
+                                    } else {
+                                        blocked = true;
+                                    }
+                                }
+                            }
+                            Err(failure) => return Err(failure),
+                            Ok(
+                                answer @ (Disposition::Committed
+                                | Disposition::Closed
+                                | Disposition::RestoreClosed),
+                            ) => {
                                 if let StoredFinish::V2(record) = selected.record() {
                                     // The writer has settled this finish. Keep its
                                     // exact entry until the acknowledgement is durable.
@@ -1297,43 +1478,86 @@ impl Owner {
                                     }
                                 }
                             }
-                            Disposition::CounterExhausted => {
+                            Ok(Disposition::CounterExhausted) => {
+                                counter = true;
                                 self.state.lock().await.report.counter_exhausted = true;
                             }
-                            Disposition::RecoveryRequired | Disposition::NotSupervisor => {
+                            Ok(Disposition::RecoveryRequired | Disposition::NotSupervisor) => {
                                 blocked = true
                             }
                         }
                     }
                 }
             }
+            if terminal {
+                let parked_leases = if exhausted {
+                    self.classify_spent(&seen).await
+                } else {
+                    Ok(Vec::new())
+                };
+                let mut state = self.state.lock().await;
+                state.cursor = FinishTraversal::default();
+                state.pass_blocked = false;
+                state.pass_spent.clear();
+                state.pass_counter = false;
+                // Held even if this walk no longer finds its file.
+                blocked |= !state.refused.is_empty();
+                if exhausted {
+                    state.durable_spent = seen;
+                    state.parked_leases = parked_leases?;
+                    // Every historically spent finish must still be present
+                    // and classified; the lease match is independent of that
+                    // exact proof of durable custody.
+                    blocked |= state.exhausted.keys().any(|key| {
+                        !state.parked_leases.iter().any(|lease| {
+                            lease.run == key.0 && lease.lineage == key.1 && lease.epoch == key.2
+                        })
+                    });
+                    state.only_parked_pending = !blocked && !counter;
+                }
+                // Only now: a pass that could not classify its spent leases
+                // is a failed pass, and must not reopen expiry.
+                state.traversed = true;
+                state.report.recovered = exhausted;
+                state.report.recovery_required = blocked;
+                return Ok(true);
+            }
             let mut state = self.state.lock().await;
             state.cursor = cursor.clone();
             state.pass_blocked = blocked;
+            state.pass_spent.clone_from(&seen);
+            state.pass_counter = counter;
             state.report.recovery_required = blocked;
-            if terminal {
-                state.traversed = true;
-                // Held even if this walk no longer finds its file.
-                state.report.recovery_required |= !state.refused.is_empty();
-                state.report.recovered = exhausted;
-                state.cursor = FinishTraversal::default();
-                state.pass_blocked = false;
-                return Ok(true);
-            }
         }
         Ok(false)
     }
     /// The authorized stop renderer uses identities only for the explicitly
     /// requested loss inventory; routine diagnostics remain counts/classes.
     pub(in crate::orchestrator::lifecycle_v2) async fn unsafe_finishes(&self) -> Vec<String> {
-        self.state
-            .lock()
-            .await
-            .volatile
-            .iter()
-            .filter(|(_, v)| !v.published && v.disposition.is_none())
-            .map(|(id, _)| id.clone())
-            .collect()
+        let mut unsafe_runs = Vec::new();
+        let spent = {
+            let state = self.state.lock().await;
+            let mut spent = Vec::new();
+            for (id, v) in &state.volatile {
+                if v.disposition.is_some() {
+                    continue;
+                }
+                if !v.published {
+                    unsafe_runs.push(id.clone());
+                } else if state.exhausted.contains_key(&budget_key(&v.record)) {
+                    spent.push(v.record.clone());
+                }
+            }
+            spent
+        };
+        for record in spent {
+            let run = record.run.clone();
+            if !matches!(self.spool.select_exact(record).await, Ok(Some(_))) {
+                unsafe_runs.push(run);
+            }
+        }
+        unsafe_runs.sort();
+        unsafe_runs
     }
     pub(in crate::orchestrator::lifecycle_v2) async fn shutdown(&self) -> OwnedResult<Report> {
         self.stopping.send_replace(true);
@@ -1354,6 +1578,11 @@ impl Owner {
             Ok(report)
         }
     }
+}
+
+/// One finish's retry budget: its run and the claim it finishes.
+fn budget_key(record: &FinishRecord) -> BudgetKey {
+    (record.run.clone(), record.lineage.clone(), record.epoch)
 }
 
 /// R129 names a finish file by project and run alone, which is all this asks
@@ -1579,6 +1808,7 @@ mod rejection_tests {
         times: std::sync::Mutex<Vec<Instant>>,
         stale: bool,
         entered: tokio::sync::Notify,
+        delay: Option<fn(&[Instant]) -> Duration>,
     }
     #[async_trait::async_trait]
     impl Storage for Noncommit {
@@ -1596,8 +1826,15 @@ mod rejection_tests {
             _: Arc<dyn orch_core::store::CommitEvidence>,
         ) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.times.lock().unwrap().push(Instant::now());
+            let delay = {
+                let mut times = self.times.lock().unwrap();
+                times.push(Instant::now());
+                self.delay.map(|delay| delay(&times))
+            };
             self.entered.notify_one();
+            if let Some(delay) = delay.filter(|delay| !delay.is_zero()) {
+                tokio::time::sleep(delay).await;
+            }
             Err(if self.stale {
                 StoreError::StaleRevision {
                     kind: EntityKind::Run,
@@ -1629,6 +1866,7 @@ mod rejection_tests {
                 times: Default::default(),
                 stale,
                 entered: Default::default(),
+                delay: None,
             });
             let owner = Owner::new(
                 storage.clone(),
@@ -1638,7 +1876,7 @@ mod rejection_tests {
             );
             tokio::time::pause();
             let start = Instant::now();
-            assert_eq!(owner.apply(&r).await, Err(Failure::Storage));
+            assert_eq!(owner.apply(&r).await, Err(Failure::RetrySpent));
             let times = storage.times.lock().unwrap().clone();
             assert!(times.len() > 2);
             assert!(times.iter().all(|t| *t < start + Duration::from_secs(60)));
@@ -1647,8 +1885,9 @@ mod rejection_tests {
                     .windows(2)
                     .all(|t| t[1] - t[0] >= Duration::from_millis(50))
             );
-            assert!(Instant::now() < start + Duration::from_secs(60));
-            assert_eq!(owner.apply(&r).await, Err(Failure::Storage));
+            let elapsed = Instant::now() - start;
+            assert!((Duration::from_secs(60)..=Duration::from_millis(60_001)).contains(&elapsed));
+            assert_eq!(owner.apply(&r).await, Err(Failure::RetrySpent));
             assert_eq!(
                 storage.calls.load(std::sync::atomic::Ordering::SeqCst),
                 times.len()
@@ -1656,6 +1895,51 @@ mod rejection_tests {
             tokio::time::resume();
         }
     }
+    #[tokio::test]
+    async fn budget_starts_at_delayed_first_answer_and_retains_the_admitted_final_call() {
+        let f = Fixture::new("memory").await;
+        let record = seed(f.storage.as_ref()).await;
+        let storage = Arc::new(Noncommit {
+            inner: f.storage.clone(),
+            calls: Default::default(),
+            times: Default::default(),
+            stale: false,
+            entered: Default::default(),
+            delay: Some(|times| {
+                if times.len() == 1 {
+                    Duration::from_secs(70)
+                } else if times[times.len() - 1] - times[0] >= Duration::from_secs(128) {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::ZERO
+                }
+            }),
+        });
+        let owner = Owner::new(
+            storage.clone(),
+            spool(&f).await,
+            caller(),
+            record.lineage.clone(),
+        );
+        tokio::time::pause();
+        assert_eq!(owner.apply(&record).await, Err(Failure::RetrySpent));
+        let times = storage.times.lock().unwrap();
+        let first_answer = times[0] + Duration::from_secs(70);
+        let deadline = first_answer + RETRY_BUDGET;
+        assert!(
+            (Duration::from_millis(50)..=Duration::from_millis(52))
+                .contains(&(times[1] - first_answer))
+        );
+        let last = *times.last().unwrap();
+        assert!(last >= deadline - Duration::from_secs(2) && last < deadline);
+        assert!(
+            (Duration::from_secs(3)..=Duration::from_millis(3_001))
+                .contains(&(Instant::now() - last))
+        );
+        assert!(Instant::now() > deadline);
+        tokio::time::resume();
+    }
+
     #[tokio::test]
     async fn join_au2_finite_noncommit_script_retains_exact_owner_on_both_ports() {
         use crate::container::finish_spool::port::StoredFinish;
@@ -1671,6 +1955,7 @@ mod rejection_tests {
                 times: Default::default(),
                 stale: false,
                 entered: Default::default(),
+                delay: None,
             });
             let owner = Owner::new(
                 storage.clone(),
@@ -1691,24 +1976,21 @@ mod rejection_tests {
                 .read_lease(&record.task)
                 .await
                 .unwrap();
+            *owner.retry_budget.lock().unwrap() = Some(Duration::from_millis(40));
             let controller = async {
                 storage.entered.notified().await;
                 assert!(owner.holds_unconfirmed_finish(&record).await);
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(61)).await;
-                tokio::time::resume();
             };
-            let (_, outcome) =
-                tokio::time::timeout(Duration::from_secs(61) + Duration::from_secs(120), async {
-                    tokio::join!(controller, owner.submit(record.clone()))
-                })
-                .await
-                .expect("bounded owner script");
-            assert_eq!(outcome, Err(Failure::Storage));
+            let (_, outcome) = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(controller, owner.submit(record.clone()))
+            })
+            .await
+            .expect("bounded owner script");
+            assert_eq!(outcome, Err(Failure::RetrySpent));
             assert_eq!(storage.calls.load(SeqCst), 1);
             {
                 let state = owner.state.lock().await;
-                assert!(state.exhausted.contains(&(
+                assert!(state.exhausted.contains_key(&(
                     record.run.clone(),
                     record.lineage.clone(),
                     record.epoch
@@ -1720,7 +2002,7 @@ mod rejection_tests {
                 assert!(retained.published && retained.disposition.is_none());
                 assert_eq!(retained.record, record);
             }
-            assert_eq!(owner.apply(&record).await, Err(Failure::Storage));
+            assert_eq!(owner.apply(&record).await, Err(Failure::RetrySpent));
             assert_eq!(storage.calls.load(SeqCst), 1);
             assert!(matches!(events.lock().unwrap().as_slice(),
                 [FinishEvent::Published(body)] if body == &record));
@@ -1764,6 +2046,7 @@ mod rejection_tests {
             times: Default::default(),
             stale: false,
             entered: Default::default(),
+            delay: None,
         });
         let owner = Owner::new(storage.clone(), sp.clone(), caller(), r.lineage.clone());
         let worker = owner.clone();

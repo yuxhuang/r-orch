@@ -22,7 +22,7 @@ pub(in crate::orchestrator::lifecycle_v2) fn gated_processes()
 }
 
 mod cascade_events;
-mod disposal;
+pub(super) mod disposal;
 mod elapsed_stop;
 mod event_numbering;
 mod grace_waits;
@@ -369,6 +369,32 @@ fn live_collector_tail_bounds_bytes_and_marks_an_oversized_event_at_its_sequence
     assert_eq!(marker.event.data["truncated"], true);
     assert!(serde_json::to_vec(&marker.event).unwrap().len() <= 256);
     assert!(live.bytes <= 1024 * 1024);
+}
+
+#[test]
+fn a_spent_finish_budget_keeps_custody_without_failing_admission() {
+    let finish = |failure, primary: Option<Error>| Error::Finish {
+        failure,
+        primary: primary.map(Box::new),
+    };
+    assert!(matches!(
+        classify_worker_failure(&finish(FinishFailure::RetrySpent, None), false),
+        WorkerFailure::CustodyOnly
+    ));
+    // What accompanies the parked finish is still judged on its own, and no
+    // other finish failure is excused.
+    for error in [
+        finish(
+            FinishFailure::RetrySpent,
+            Some(Error::Store(StoreError::StaleEpoch)),
+        ),
+        finish(FinishFailure::Storage, None),
+    ] {
+        assert!(matches!(
+            classify_worker_failure(&error, false),
+            WorkerFailure::Fatal
+        ));
+    }
 }
 
 #[test]
@@ -1265,6 +1291,20 @@ pub(super) struct BoundProbe {
 }
 
 impl BoundProbe {
+    /// A probe that only replaces dependencies of the next bound runtime and
+    /// sees it before it recovers.
+    pub(super) fn installing(
+        install: impl FnOnce(&mut Dependencies, Arc<dyn FinishSpool>) -> Arc<dyn FinishSpool>
+        + Send
+        + 'static,
+        observe: impl FnOnce(&Runtime) + Send + 'static,
+    ) -> Arc<Self> {
+        let probe = Self::default();
+        *probe.install.lock().unwrap() = Some(Box::new(install));
+        *probe.observe.lock().unwrap() = Some(Box::new(observe));
+        Arc::new(probe)
+    }
+
     pub(super) fn install(
         &self,
         deps: &mut Dependencies,
