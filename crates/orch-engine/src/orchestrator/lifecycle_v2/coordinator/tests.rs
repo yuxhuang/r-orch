@@ -31,6 +31,7 @@ mod normal_finish_usage;
 mod preparing_overload;
 mod prespawn_usage;
 mod read_overload;
+mod refusal_receipts;
 mod regressions;
 mod renewal_overload;
 mod supervision_grace;

@@ -2159,8 +2159,8 @@ pub(crate) mod restart_authority {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct Stopped;
 
-    /// Observe a pre-start refusal on one fenced supervision write. The file
-    /// reference has no admission deadline or bounded write queue.
+    /// Observe a refusal before the callback on one fenced supervision write. The
+    /// file reference has no admission deadline or bounded write queue.
     pub(crate) async fn observe_not_started<T>(write: impl Future<Output = T>) -> (T, bool) {
         orch_infra::sqlite::SqliteStorage::observe_not_started(write).await
     }

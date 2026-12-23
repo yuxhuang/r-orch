@@ -485,13 +485,14 @@ async fn post_begin_equality(case: Case) {
     let runs = Arc::new(AtomicUsize::new(0));
     let mut expiring = rig.storage.retained_write(owner(), case.lane, Some(limit));
     armed.store(true, Ordering::SeqCst);
-    let attempt = await_test_result(
+    let (attempt, receipt) = await_test_result(
         &rig.storage,
         "post-BEGIN expired attempt result",
-        expiring.attempt(marker("marker-b", &runs)),
+        SqliteStorage::observe_not_started(expiring.attempt(marker("marker-b", &runs))),
     )
-    .await
-    .unwrap();
+    .await;
+    let attempt = attempt.unwrap();
+    assert!(receipt, "no body ran and the rollback was clean");
     armed.store(false, Ordering::SeqCst);
     assert!(overloaded(attempt.result.as_ref().unwrap_err()));
     assert_eq!(
@@ -527,13 +528,14 @@ async fn post_begin_equality(case: Case) {
         rig.storage
             .retained_write(owner(), case.lane, Some(limit + Duration::from_secs(1)));
     armed.store(true, Ordering::SeqCst);
-    let attempt = await_test_result(
+    let (attempt, receipt) = await_test_result(
         &rig.storage,
         "post-BEGIN live attempt result",
-        live.attempt(marker("marker-c", &runs)),
+        SqliteStorage::observe_not_started(live.attempt(marker("marker-c", &runs))),
     )
-    .await
-    .unwrap();
+    .await;
+    let attempt = attempt.unwrap();
+    assert!(!receipt);
     armed.store(false, Ordering::SeqCst);
     attempt.result.unwrap();
     assert_eq!(attempt.outcome, WriteOutcome::Committed);

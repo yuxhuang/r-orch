@@ -2092,10 +2092,13 @@ async fn execute(
                     if let Ok(Some(outcome)) = completion
                         && (outcome.code.is_some() || outcome.signal.is_some())
                     {
+                        // Its own write, so its own refusal receipt (#1020).
                         renewal_result = grace
-                            .bounded(confirm_original_completion(&deps, authority, &run, &lease, &evidence))
+                            .bounded(observe_not_started(confirm_original_completion(
+                                &deps, authority, &run, &lease, &evidence,
+                            )))
                             .await
-                            .map(|confirmed| (confirmed.map(|()| false), false));
+                            .map(|(confirmed, not_started)| (confirmed.map(|()| false), not_started));
                     }
                 }
                 match renewal_result {
