@@ -1,0 +1,1 @@
+Add an inactive decision for the disk-floor attention item from a supplied filesystem observation: open below the floor, resolve only above the floor plus 1 GiB, otherwise leave it; nothing calls it, so no disk is probed and no item is written.

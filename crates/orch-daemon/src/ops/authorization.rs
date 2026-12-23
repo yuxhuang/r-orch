@@ -14,6 +14,14 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::{CallerKind, SessionMode};
 use orch_proto::ops::Request;
 
+#[allow(dead_code, reason = "intent reads are inactive until T24")]
+mod intents;
+#[allow(dead_code, reason = "lease changes are inactive until T24")]
+mod leases;
+
+#[cfg(test)]
+mod tests;
+
 /// A storage-port operation that no request names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonOperation {

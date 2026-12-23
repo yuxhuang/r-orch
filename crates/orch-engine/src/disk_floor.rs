@@ -1,5 +1,9 @@
 //! R85 disk-floor decision over caller-supplied filesystem observations.
 
+use orch_core::store::attention::{AttentionFacts, DiskSubject, ResolutionReason};
+
+use crate::attention::AttentionStep;
+
 /// Space available to an unprivileged process and total filesystem capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilesystemSpace {
@@ -15,11 +19,35 @@ pub fn floor_bytes(total_bytes: u64) -> u64 {
 
 /// Whether either the data or project workspace filesystem is below its floor.
 ///
-/// Equality meets R85. The caller owns probing and freshness, admission checks,
-/// and attention-item recovery hysteresis (R82).
+/// Equality meets R85. The caller owns probing and freshness and admission
+/// checks. [`disk_floor_step`] decides the attention item (R82).
 pub fn below_disk_floor(data: FilesystemSpace, workspaces: FilesystemSpace) -> bool {
     data.available_bytes < floor_bytes(data.total_bytes)
         || workspaces.available_bytes < floor_bytes(workspaces.total_bytes)
+}
+
+/// The `disk_floor` item owed to one subject (R82).
+///
+/// A closed item opens below the floor. An open one resolves only when free
+/// space is strictly above the floor plus 1 GiB, so it does not flap.
+pub fn disk_floor_step(
+    subject: &DiskSubject,
+    space: FilesystemSpace,
+    item_open: bool,
+) -> AttentionStep {
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    let floor = floor_bytes(space.total_bytes);
+    if !item_open && space.available_bytes < floor {
+        AttentionStep::Open(AttentionFacts::DiskFloor {
+            subject: subject.clone(),
+            free_bytes: space.available_bytes,
+            floor_bytes: floor,
+        })
+    } else if item_open && space.available_bytes.saturating_sub(floor) > ONE_GIB {
+        AttentionStep::Resolve(ResolutionReason::DiskSpaceRecovered)
+    } else {
+        AttentionStep::Retain
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +135,88 @@ mod tests {
             assert!(!below_disk_floor(above, above));
             assert!(below_disk_floor(healthy, below));
             assert!(below_disk_floor(below, healthy));
+        }
+    }
+
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    /// Absolute floor, percentage floor with a fraction, and the largest one.
+    const FLOORS: [(u64, u64); 3] = [
+        (10 * FIVE_GIB, FIVE_GIB),
+        (20 * FIVE_GIB + 1, FIVE_GIB + 1),
+        (u64::MAX, 922_337_203_685_477_581),
+    ];
+
+    fn subjects() -> [DiskSubject; 2] {
+        [
+            DiskSubject::DataDirectory,
+            DiskSubject::ProjectWorkspaces {
+                project: "p1".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn a_closed_item_opens_only_below_the_floor() {
+        for subject in subjects() {
+            for (total, floor) in FLOORS {
+                for available in [0, floor - 1] {
+                    assert_eq!(
+                        disk_floor_step(&subject, space(available, total), false),
+                        AttentionStep::Open(AttentionFacts::DiskFloor {
+                            subject: subject.clone(),
+                            free_bytes: available,
+                            floor_bytes: floor,
+                        }),
+                        "total={total} available={available}"
+                    );
+                }
+                for available in [
+                    floor,
+                    floor + 1,
+                    floor + ONE_GIB,
+                    floor + ONE_GIB + 1,
+                    total,
+                ] {
+                    assert_eq!(
+                        disk_floor_step(&subject, space(available, total), false),
+                        AttentionStep::Retain,
+                        "total={total} available={available}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_item_resolves_only_above_the_floor_plus_one_gib() {
+        for subject in subjects() {
+            for (total, floor) in FLOORS {
+                for available in [0, floor - 1, floor, floor + 1, floor + ONE_GIB] {
+                    assert_eq!(
+                        disk_floor_step(&subject, space(available, total), true),
+                        AttentionStep::Retain,
+                        "total={total} available={available}"
+                    );
+                }
+                for available in [floor + ONE_GIB + 1, total, u64::MAX] {
+                    assert_eq!(
+                        disk_floor_step(&subject, space(available, total), true),
+                        AttentionStep::Resolve(ResolutionReason::DiskSpaceRecovered),
+                        "total={total} available={available}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opened_facts_pass_the_attention_port_check() {
+        for subject in subjects() {
+            let AttentionStep::Open(facts) = disk_floor_step(&subject, space(0, u64::MAX), false)
+            else {
+                panic!("an empty filesystem must open");
+            };
+            facts.validate("", 0).unwrap();
         }
     }
 }
