@@ -1,4 +1,5 @@
 use super::super::recovery::tests::expiry_storage::{FixtureStore, open};
+use super::super::tests::{entered_writer, hold_writer, retry_barrier_scene};
 use super::*;
 use crate::container::{
     diagnostic_fixture::{Fixture, native_runtime_ports},
@@ -481,26 +482,6 @@ async fn a_publication_after_its_roster_entry_was_read_blocks_handoff() {
     rig.close(keep_awake).await;
 }
 
-/// Hold the real writer while the test polls the competing submissions.
-async fn hold_writer(rig: &Rig) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (open, release) = std::sync::mpsc::channel();
-    let storage = rig.fixture.storage.clone();
-    let caller = rig.caller.clone();
-    let holder = tokio::spawn(async move {
-        storage
-            .transaction(caller, Lane::Entities, move |_| {
-                entered.send(()).expect("test waits for writer");
-                let _ = release.recv_timeout(Duration::from_secs(10));
-                Ok(())
-            })
-            .await
-            .expect("writer barrier transaction");
-    });
-    waiting.await.expect("writer entered the barrier");
-    (open, holder)
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Stop {
     None,
@@ -547,70 +528,83 @@ async fn raise(rig: &Rig, stop: Stop, shutdown: std::pin::Pin<&mut impl Future>)
 /// renewal in its lane takes the writer as soon as that renewal settles, so a
 /// gate still pending then has handed over another.
 async fn renew_two_members(stop: Stop, at: At) -> TwoMembers {
+    retry_barrier_scene(async || renew_two_members_once(stop, at).await).await
+}
+
+async fn renew_two_members_once(stop: Stop, at: At) -> Option<TwoMembers> {
     let rig = Rig::new().await;
     rig.start("tsk_first").await;
     rig.start("tsk_second").await;
     let keep_awake = rig.jump();
-    let seen = {
-        let (open, holder) = hold_writer(&rig).await;
-        let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(|| false, async || ()));
-        assert!(futures::poll!(&mut gate).is_pending());
-        let (entered, taken) = std::sync::mpsc::channel();
-        let (reopen, release) = std::sync::mpsc::channel::<()>();
-        let mut barrier = std::pin::pin!(rig.fixture.storage.transaction(
-            rig.caller.clone(),
-            Lane::Claims,
-            move |_| {
-                entered.send(()).expect("test waits for writer");
-                let _ = release.recv_timeout(Duration::from_secs(10));
-                Ok(())
-            },
-        ));
-        assert!(futures::poll!(&mut barrier).is_pending());
-        let mut shutdown = std::pin::pin!(rig.runtime.shutdown());
-        if at == At::Queued {
-            raise(&rig, stop, shutdown.as_mut()).await;
-        }
-        open.send(()).expect("release held writer");
-        // Block the thread: nothing else runs before the renewal settles.
-        taken
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the writer is held again");
-        if at == At::Committed {
-            raise(&rig, stop, shutdown.as_mut()).await;
-        }
-        let early = match futures::poll!(&mut gate) {
-            std::task::Poll::Ready(result) => Some(result),
-            std::task::Poll::Pending => None,
-        };
-        let first = rig.lease("tsk_first").await.expires_at;
-        let second = rig.lease("tsk_second").await.expires_at;
-        reopen.send(()).expect("release second barrier");
-        barrier.await.expect("second barrier commits");
-        holder.await.expect("writer barrier joined");
-        let later = match early {
-            Some(_) => None,
-            None => Some(gate.await),
-        };
-        let second_after = match stop {
-            Stop::None | Stop::ClosedFlag => Some(rig.lease("tsk_second").await.expires_at),
-            Stop::Shutdown | Stop::SecondToken => None,
-        };
-        if stop == Stop::Shutdown {
-            tokio::time::resume();
-            shutdown.await;
-            tokio::time::pause();
-        }
-        TwoMembers {
-            early,
-            later,
-            first,
-            second,
-            second_after,
-        }
-    };
+    let seen = observe_two_members(&rig, stop, at).await;
     rig.close(keep_awake).await;
     seen
+}
+
+async fn observe_two_members(rig: &Rig, stop: Stop, at: At) -> Option<TwoMembers> {
+    let (open, holder) = hold_writer(rig.fixture.storage.clone(), rig.caller.clone()).await;
+    let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(|| false, async || ()));
+    assert!(futures::poll!(&mut gate).is_pending());
+    let (entered, taken) = std::sync::mpsc::channel();
+    let (reopen, release) = std::sync::mpsc::channel::<()>();
+    let mut barrier = std::pin::pin!(rig.fixture.storage.transaction(
+        rig.caller.clone(),
+        Lane::Claims,
+        move |_| {
+            entered.send(()).expect("test waits for writer");
+            let _ = release.recv_timeout(Duration::from_secs(10));
+            Ok(())
+        },
+    ));
+    let initial = futures::poll!(&mut barrier);
+    let mut shutdown = std::pin::pin!(rig.runtime.shutdown());
+    if initial.is_pending() && at == At::Queued {
+        raise(rig, stop, shutdown.as_mut()).await;
+    }
+    open.send(()).expect("release held writer");
+    // Block the thread: nothing else runs before the renewal settles.
+    if !entered_writer(taken, initial, &mut barrier, Duration::from_secs(10)).await {
+        holder
+            .await
+            .expect("writer barrier joined")
+            .expect("writer barrier commits");
+        return None;
+    }
+    if at == At::Committed {
+        raise(rig, stop, shutdown.as_mut()).await;
+    }
+    let early = match futures::poll!(&mut gate) {
+        std::task::Poll::Ready(result) => Some(result),
+        std::task::Poll::Pending => None,
+    };
+    let first = rig.lease("tsk_first").await.expires_at;
+    let second = rig.lease("tsk_second").await.expires_at;
+    reopen.send(()).expect("release second barrier");
+    barrier.await.expect("second barrier commits");
+    holder
+        .await
+        .expect("writer barrier joined")
+        .expect("writer barrier commits");
+    let later = match early {
+        Some(_) => None,
+        None => Some(gate.await),
+    };
+    let second_after = match stop {
+        Stop::None | Stop::ClosedFlag => Some(rig.lease("tsk_second").await.expires_at),
+        Stop::Shutdown | Stop::SecondToken => None,
+    };
+    if stop == Stop::Shutdown {
+        tokio::time::resume();
+        shutdown.await;
+        tokio::time::pause();
+    }
+    Some(TwoMembers {
+        early,
+        later,
+        first,
+        second,
+        second_after,
+    })
 }
 
 /// What an unrenewed two-member fixture still holds.
@@ -678,7 +672,7 @@ async fn supervised_renewal_precedes_an_already_queued_entity_write() {
     let before = rig.start("tsk_original").await;
     let keep_awake = rig.jump();
     {
-        let (open, holder) = hold_writer(&rig).await;
+        let (open, holder) = hold_writer(rig.fixture.storage.clone(), rig.caller.clone()).await;
         let task = before.task.clone();
         let mut entity = std::pin::pin!(rig.fixture.storage.transaction(
             rig.caller.clone(),
@@ -698,7 +692,10 @@ async fn supervised_renewal_precedes_an_already_queued_entity_write() {
         open.send(()).expect("release held writer");
         let observed = entity.await.expect("entity write commits");
         gate.await.expect("handoff");
-        holder.await.expect("writer barrier joined");
+        holder
+            .await
+            .expect("writer barrier joined")
+            .expect("writer barrier commits");
         assert_eq!(
             observed,
             WAKE + LEASE_MS,
@@ -727,7 +724,7 @@ async fn queued_periodic_renewal_uses_writer_time_after_the_gate_renewal() {
         .await
         .expect("read the periodic renewal identity");
     {
-        let (open, holder) = hold_writer(&rig).await;
+        let (open, holder) = hold_writer(rig.fixture.storage.clone(), rig.caller.clone()).await;
         let authority = rig.runtime.renewal_authority().expect("live authority");
         let clock = rig.clock.clone();
         let mut gate = std::pin::pin!(rig.runtime.after_supervised_renewal(|| false, async || ()));
@@ -747,7 +744,10 @@ async fn queued_periodic_renewal_uses_writer_time_after_the_gate_renewal() {
         open.send(()).expect("release held writer");
         let periodic_result = periodic.await.expect("periodic renewal commits");
         gate.await.expect("handoff");
-        holder.await.expect("writer barrier joined");
+        holder
+            .await
+            .expect("writer barrier joined")
+            .expect("writer barrier commits");
         assert_eq!(
             periodic_result.expires_at,
             WAKE + 1 + LEASE_MS,

@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::container::held_launch::tests::{Seal, factory_for, real};
-use crate::orchestrator::lifecycle_v2::coordinator::Dependencies;
+use crate::orchestrator::lifecycle_v2::coordinator::{
+    Dependencies,
+    tests::{entered_writer, hold_writer, retry_barrier_scene},
+};
 use orch_core::{
     clock::iso_from_epoch_ms,
     process::NoopSpawnAdmission,
@@ -466,15 +469,24 @@ enum At {
 /// Two supervised members and a Driver pass whose first renewal is held in
 /// SQLite while `how` stops it.
 async fn stop_during_the_first_renewal(how: Stop, at: At) {
+    retry_barrier_scene(async || {
+        let native = Native::new().await;
+        let seen = observe_stop_during_the_first_renewal(&native, how, at).await;
+        native.close().await;
+        seen
+    })
+    .await;
+}
+
+async fn observe_stop_during_the_first_renewal(native: &Native, how: Stop, at: At) -> Option<()> {
     let case = format!("{how:?} with the first renewal {at:?}");
-    let native = Native::new().await;
     let first = native.start("tsk_a").await;
     let second = native.start("tsk_b").await;
     let stop = CancellationToken::new();
     let binding = native.binding(&stop);
     let saves = Arc::new(Saves::default());
     let handlers = handlers(
-        &native,
+        native,
         native.store.clone(),
         binding.clone(),
         &stop,
@@ -482,31 +494,18 @@ async fn stop_during_the_first_renewal(how: Stop, at: At) {
     );
 
     // Hold the writer: inside the first renewal, or in a unit ahead of it.
-    let (entered, held) = oneshot::channel();
-    let (release, hold) = std::sync::mpsc::channel::<()>();
-    let mut running = None;
-    let mut ahead = None;
-    match at {
+    let (release, running, ahead) = match at {
         At::Running => {
+            let (entered, held) = oneshot::channel();
+            let (release, hold) = std::sync::mpsc::channel();
             *native.clock.hold.lock().expect("renewal clock hold") = Some((entered, hold));
-            running = Some(held);
+            (release, Some(held), None)
         }
         At::Queued => {
-            let (store, caller) = (native.store.clone(), native.caller.clone());
-            ahead = Some(tokio::spawn(async move {
-                store
-                    .transaction(caller, Lane::Entities, move |_| {
-                        let _ = entered.send(());
-                        hold.recv_timeout(GRACE).expect("release the writer");
-                        Ok(())
-                    })
-                    .await
-            }));
-            within("the unit ahead", held)
-                .await
-                .expect("the unit ahead entered the writer");
+            let (release, ahead) = hold_writer(native.store.clone(), native.caller.clone()).await;
+            (release, None, Some(ahead))
         }
-    }
+    };
     let claims = native.handed.claims();
     native.clock.time.set_ms(WAKE);
 
@@ -555,15 +554,25 @@ async fn stop_during_the_first_renewal(how: Stop, at: At) {
                 Ok(())
             },)
         );
-    if at == At::Queued {
-        assert!(futures::poll!(&mut barrier).is_pending(), "{case}");
-    }
+    let initial = if at == At::Queued {
+        Some(futures::poll!(&mut barrier))
+    } else {
+        None
+    };
     release.send(()).expect("release the writer");
-    match at {
-        At::Running => within("the admitted renewal settles", &mut settled).await,
-        At::Queued => behind
-            .recv_timeout(GRACE)
-            .expect("the queued renewal left the writer"),
+    if let Some(initial) = initial {
+        if !entered_writer(behind, initial, &mut barrier, GRACE).await {
+            let (joined, ()) = tokio::join!(ahead.expect("unit ahead"), async {
+                shutdown.await;
+                settled.await;
+            });
+            joined
+                .expect("join the unit ahead")
+                .expect("the unit ahead commits");
+            return None;
+        }
+    } else {
+        within("the admitted renewal settles", &mut settled).await;
     }
     assert_eq!(
         native.handed.claims() - claims,
@@ -617,7 +626,7 @@ async fn stop_during_the_first_renewal(how: Stop, at: At) {
     );
     drop(snapshot);
     assert!(saves.0.lock().expect("saves").is_empty(), "{case}");
-    native.close().await;
+    Some(())
 }
 
 #[tokio::test]
