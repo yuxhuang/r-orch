@@ -97,6 +97,7 @@
 
 pub mod assign;
 pub mod task_change;
+pub mod team_change;
 
 use crate::{Client, ClientConfig, ClientError, Project, Transport, dial_project};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
