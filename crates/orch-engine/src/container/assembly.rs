@@ -25,6 +25,70 @@ use orch_infra::{
 
 use crate::orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource};
 
+/// The authenticated session source supplied by the command dispatcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneSession {
+    LocalSocket,
+    Remote,
+    Mcp,
+    Agent,
+}
+
+/// What the configured policy would prune on this invocation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrunePreview {
+    pub runs: u64,
+    pub events: u64,
+    pub explanations: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PrunePreviewError {
+    #[error("operation is not permitted for this session")]
+    NotPermitted,
+    #[error("event prune dry run interrupted")]
+    Interrupted,
+    #[error(transparent)]
+    Store(#[from] orch_core::store::StoreError),
+}
+
+/// Inactive owner command handler. The dispatcher supplies the served project,
+/// authenticated caller and session, and the served project's configured policy.
+/// Only `older_than` comes from the command.
+pub async fn preview_event_prune(
+    storage: &SqliteStorage,
+    project: &str,
+    caller: &Caller,
+    session: PruneSession,
+    configured: crate::maintenance::prune::Retention,
+    older_than: Option<u32>,
+    cancelled: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<PrunePreview, PrunePreviewError> {
+    if session != PruneSession::LocalSocket
+        || !matches!(caller.principal, Principal::Owner { .. })
+        || caller.project != project
+    {
+        return Err(PrunePreviewError::NotPermitted);
+    }
+
+    // Dropping the dry run leaves at most its outstanding read snapshot.
+    let (runs, events, explanations) = tokio::select! {
+        biased;
+        () = cancelled.cancelled() => return Err(PrunePreviewError::Interrupted),
+        report = storage.preview_run_event_prune(
+            caller.clone(),
+            configured.success_days,
+            configured.failed_days,
+            older_than,
+        ) => report?,
+    };
+    Ok(PrunePreview {
+        runs,
+        events,
+        explanations,
+    })
+}
+
 /// One inactive daemon owner. Its storage, authority, scratch and spool all
 /// retain the same acquired data lock. Only explicit shutdown drains its work.
 pub(crate) struct Inactive {
