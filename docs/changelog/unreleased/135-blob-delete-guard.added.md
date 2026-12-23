@@ -1,0 +1,1 @@
+Added an inactive SQLite step, `orch_infra::sqlite::submit_blob_delete`, that performs one `blob.delete` intent: it keeps a file that any project still registers, checks and unlinks within one writer transaction so a new registration cannot fall between, and defers while a deletion hold is out. Nothing calls it yet: the daemon runs no blob sweep and continues to use file storage.
