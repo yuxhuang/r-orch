@@ -2,6 +2,7 @@
 //! grants no launch or release authority, even if it remains across a restart.
 use super::{Error, FinishReport, Owner, Result, replay};
 use crate::container::restart_authority::{Authority, RenewError};
+use crate::orchestrator::lifecycle_v2::process_stop;
 use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
     process::HeldProcessManager,
@@ -78,6 +79,9 @@ impl<'a> PendingStarts<'a> {
             left = finish.unexamined;
             finish = replay(owner).await?;
         }
+        if startup {
+            self.replay_stops().await?;
+        }
         if finish.claims_allowed() && finish.pending == 0 {
             self.settle().await?;
         }
@@ -87,6 +91,28 @@ impl<'a> PendingStarts<'a> {
             owner.report_kept(finish.kept_runs).await;
         }
         Ok(finish)
+    }
+
+    /// Carry out committed stops before R41 changes any lease. Visit each page
+    /// once; a stop left pending, as unconfirmed or for a run that still holds
+    /// its lease, waits for a later restart.
+    async fn replay_stops(&self) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let page = process_stop::replay_page(
+                self.storage.as_ref(),
+                self.caller,
+                self.process,
+                self.clock,
+                after,
+                MAX_ROWS,
+            )
+            .await?;
+            let Some(next) = page.next else {
+                return Ok(());
+            };
+            after = next;
+        }
     }
 
     /// Returns how many runs stayed because they could not be cleared.

@@ -1,5 +1,6 @@
 //! Inactive R28 replay. The committed intent and its named run supply stop
-//! authority after the cancellation transaction releases the lease.
+//! authority after the cancellation transaction releases the lease. A run that
+//! still holds a lease is not signalled, and its intent stays pending.
 
 use std::time::Duration;
 
@@ -119,6 +120,16 @@ async fn recorded_identity(
     };
     if run.id != id {
         return Err("run ID mismatch");
+    }
+    // Every lease is asked, so the answer does not rest on the run's task ID.
+    if view
+        .read_leases()
+        .await
+        .map_err(|_| "leases unreadable")?
+        .iter()
+        .any(|lease| lease.run == id)
+    {
+        return Err("run still holds its lease");
     }
     let pid = run
         .pid
