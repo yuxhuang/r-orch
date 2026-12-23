@@ -9,6 +9,8 @@ enum AfterRefusal {
     Expire,
     Replace,
     Cancel,
+    /// The cancel arrives while the refused worker is still reading its row.
+    CancelDuringRead,
     Exit,
     ExitExpire,
 }
@@ -31,6 +33,13 @@ async fn live_renewal_stale_without_exit_proof_fails_closed_at_the_cutoff() {
 #[tokio::test]
 async fn cancellation_while_awaiting_original_exit_reaps_before_the_cutoff() {
     exercise(AfterRefusal::Cancel).await;
+}
+
+/// The read is never let through: a cancel that waited for it would let the
+/// paused clock run past the observation.
+#[tokio::test]
+async fn cancellation_during_the_advisory_read_reaps_without_waiting_for_it() {
+    exercise(AfterRefusal::CancelDuringRead).await;
 }
 
 #[tokio::test]
@@ -73,7 +82,10 @@ async fn exercise(after: AfterRefusal) {
         let proof = proof.unwrap();
         marker(root, "original.ready", b"ready").await;
 
-        let stale_retry = matches!(after, AfterRefusal::Replace | AfterRefusal::Cancel);
+        let stale_retry = matches!(
+            after,
+            AfterRefusal::Replace | AfterRefusal::Cancel | AfterRefusal::CancelDuringRead
+        );
         let revocation = stale_retry.then(|| lease.clone());
         let (release, writer, queued) = park_writer(owner.storage.clone(), revocation).await;
         let result = job.wait();
@@ -185,6 +197,12 @@ async fn exercise(after: AfterRefusal) {
                 unit.get_lease(ORIGINAL_TASK)
             }).await.unwrap().is_none());
             assert_eq!(proof.state(), Proof::Pending);
+            let held_read = matches!(after, AfterRefusal::CancelDuringRead).then(|| {
+                let (entered, waiting) = oneshot::channel();
+                let (proceed, release) = oneshot::channel();
+                *control.seams.before_cancel_advisory.lock().unwrap() = Some((entered, release));
+                (waiting, proceed)
+            });
             proceed.send(()).unwrap();
             let Some(SupervisionEvent::AwaitingOriginalExit(exit_cutoff)) = refused.recv().await else {
                 panic!("expected a passive wait for proof after StaleEpoch");
@@ -193,7 +211,18 @@ async fn exercise(after: AfterRefusal) {
             assert_eq!(proof.state(), Proof::Pending);
             assert_eq!(signals.signals_sent(), 0);
             assert_eq!(control.seams.finish_submissions.load(Ordering::SeqCst), 0);
-            let cancelled = matches!(after, AfterRefusal::Cancel);
+            // The sender is kept, so the read stays held until the worker drops it.
+            let _held_read = match held_read {
+                Some((waiting, proceed)) => {
+                    waiting.await.unwrap();
+                    Some(proceed)
+                }
+                None => None,
+            };
+            let cancelled = matches!(
+                after,
+                AfterRefusal::Cancel | AfterRefusal::CancelDuringRead
+            );
             tokio::time::pause();
             let terminal = if cancelled {
                 assert!(owner.lifecycle.cancel(ORIGINAL_TASK).await);

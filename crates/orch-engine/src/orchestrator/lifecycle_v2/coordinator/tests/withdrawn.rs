@@ -819,6 +819,20 @@ impl Entries {
         (job, control)
     }
 
+    /// A dispatch whose worker is now waiting for the claim gate.
+    async fn queued(&self, task: &str, agent: &str, key: &str) -> Job {
+        let (pending, waiting) = oneshot::channel();
+        let job = WORKER_GATE_PENDING
+            .scope(
+                std::cell::Cell::new(Some(pending)),
+                self.dispatch(task, agent, key),
+            )
+            .await
+            .unwrap();
+        within(key, waiting).await.unwrap();
+        job
+    }
+
     async fn up(&self, agent: &str) {
         within(agent, async {
             while !self.root.path().join(format!("up-{agent}")).exists() {
@@ -1129,4 +1143,178 @@ held_on_both_stores! {
         second_change(First::ReapPending, false);
     a_stop_refuses_a_second_change_while_the_first_reap_is_pending:
         second_change(First::ReapPending, true);
+}
+
+/// TASK's start now fails after its claim: the root is no Git repository to
+/// fill a worktree from.
+async fn unfillable(rig: &Entries) {
+    rig.held
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Task, TASK)?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                return Err(StoreError::Unrepresentable);
+            };
+            task.workspace_mode = Some(orch_domain::WorkspaceMode::Worktree);
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A claim already waiting for the gate still runs when another run fails with
+/// no child left, as a start whose workspace cannot be filled does (and as a
+/// shutdown's sealed custody makes one). The failure still closes admission.
+async fn queued_behind_a_failed_start(kind: &str) {
+    let rig = entries(kind, None, Duration::from_secs(20)).await;
+    unfillable(&rig).await;
+    std::fs::write(rig.root.path().join("release"), []).unwrap();
+    let gate = within(kind, rig.lifecycle.admit_claim())
+        .await
+        .unwrap()
+        .unwrap();
+    let failing = rig.queued(TASK, AGENT, "failing").await;
+    // Between the two workers, so the second cannot pass the gate before the
+    // first has ended.
+    let mut between = std::pin::pin!(rig.lifecycle.admit_claim());
+    assert!(futures::poll!(between.as_mut()).is_pending());
+    let waiting = rig.queued(NEXT, OTHER, "waiting").await;
+    drop(gate);
+
+    let failed = within(kind, failing.wait()).await.unwrap();
+    assert!(
+        matches!(failed.as_ref(), Err(Error::Start(start))
+            if matches!(start.as_ref(), StartError::AfterClaim(_))),
+        "{kind}: {failed:?}"
+    );
+    assert!(matches!(within(kind, between).await, Err(Error::Stopped)));
+    let ran = within(kind, waiting.wait()).await.unwrap();
+    assert!(
+        matches!(ran.as_ref(), Ok(Outcome::Finished(Disposition::Committed))),
+        "{kind}: {ran:?}"
+    );
+    assert!(matches!(
+        rig.dispatch(THIRD, IDLE, "closed").await,
+        Err(Error::Stopped)
+    ));
+    let report = within(kind, rig.lifecycle.runtime().shutdown()).await;
+    assert_eq!(
+        (report.completed, report.failed),
+        (1, 1),
+        "{kind}: {report:?}"
+    );
+}
+
+/// The other side: R37 withdrew a child whose reap then returns without proof.
+/// The claim already waiting for the gate is refused though that worker has
+/// ended, on a task and an agent the child never held.
+async fn queued_behind_an_unproven_withdrawn_child(kind: &str) {
+    let rig = entries(kind, None, Duration::from_secs(2)).await;
+    let latch = rig.manager.reap_faults().arm_publication_latch();
+    let _release = latch.release_on_drop();
+    let (job, _control) = rig.running(TASK, AGENT, "withdrawn").await;
+    rig.up(AGENT).await;
+    let gate = within(kind, rig.lifecycle.runtime().admit_transition())
+        .await
+        .unwrap()
+        .unwrap();
+    end(&rig.held, Ending::Cancel).await;
+    let waiting = rig.queued(NEXT, OTHER, "waiting").await;
+
+    let completion = within(kind, job.wait()).await.unwrap();
+    let Err(Error::RenewalReap { cleanup, .. }) = completion.as_ref() else {
+        panic!("{kind}: {completion:?}");
+    };
+    let unresolved = ReapUnresolved::of(cleanup).expect("definitive reap is still pending");
+    drop(gate);
+    let refused = within(kind, waiting.wait()).await.unwrap();
+    assert!(
+        matches!(refused.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{kind}: {refused:?}"
+    );
+
+    latch.release();
+    assert!(matches!(
+        unresolved.completion().wait_within(WAIT).await,
+        Proof::Reaped(_)
+    ));
+    within(kind, rig.lifecycle.runtime().shutdown()).await;
+    assert!(rig.work.is_idle(), "{kind}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_claim_runs_after_a_failed_start_that_left_no_child() {
+    for kind in ["file", "sqlite"] {
+        queued_behind_a_failed_start(kind).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_claim_is_refused_beside_an_unproven_withdrawn_child() {
+    for kind in ["file", "sqlite"] {
+        queued_behind_an_unproven_withdrawn_child(kind).await;
+    }
+}
+
+#[test]
+fn only_a_child_that_may_still_run_keeps_waiting_claims_held() {
+    let reap = || {
+        Err(Error::Reap {
+            primary: None,
+            cleanup: orch_core::Error::other("synthetic unreaped criterion"),
+        })
+    };
+    let store = || Err(Error::Store(StoreError::StaleEpoch));
+    let fatal = Some(WorkerFailure::Fatal);
+    assert!(keeps_claims_held(fatal, true, &store()));
+    assert!(keeps_claims_held(fatal, false, &reap()));
+    assert!(!keeps_claims_held(fatal, false, &store()));
+    assert!(!keeps_claims_held(
+        Some(WorkerFailure::CustodyOnly),
+        true,
+        &reap()
+    ));
+    assert!(!keeps_claims_held(None, true, &Ok(Outcome::Cancelled)));
+}
+
+/// A worker that unwinds proved nothing about its child: once it is joined, a
+/// claim already waiting for the gate is refused too.
+#[tokio::test]
+async fn a_queued_claim_is_refused_after_a_lost_worker() {
+    let rig = entries("sqlite", None, Duration::from_secs(20)).await;
+    unfillable(&rig).await;
+    std::fs::write(rig.root.path().join("release"), []).unwrap();
+    let gate = within("gate", rig.lifecycle.admit_claim())
+        .await
+        .unwrap()
+        .unwrap();
+    let lost = rig.queued(TASK, AGENT, "lost").await;
+    let control = rig.lifecycle.runtime().cancels.lock().unwrap()[TASK].clone();
+    *control.seams.worker_outcome.lock().unwrap() =
+        Some(Box::new(|_| panic!("synthetic worker loss")));
+    let mut between = std::pin::pin!(rig.lifecycle.admit_claim());
+    assert!(futures::poll!(between.as_mut()).is_pending());
+    let waiting = rig.queued(NEXT, OTHER, "waiting").await;
+    drop(gate);
+
+    assert!(matches!(
+        within("lost", lost.wait()).await,
+        Err(Error::WorkerLost)
+    ));
+    // The next dispatch joins the lost worker.
+    assert!(matches!(
+        rig.dispatch(THIRD, IDLE, "joining").await,
+        Err(Error::Stopped)
+    ));
+    assert!(matches!(
+        within("between", between).await,
+        Err(Error::Stopped)
+    ));
+    let refused = within("waiting", waiting.wait()).await.unwrap();
+    assert!(
+        matches!(refused.as_ref(), Ok(Outcome::Blocked(Blocked::Recovery))),
+        "{refused:?}"
+    );
+    within("shutdown", rig.lifecycle.runtime().shutdown()).await;
 }

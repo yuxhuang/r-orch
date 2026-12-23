@@ -295,6 +295,18 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
     }
 }
 
+/// Fatal closes new admission. A claim already waiting for the gate is refused
+/// too, for good, only if a child of the failed run may still run: the agent's,
+/// with no reap proof, or a criterion command's.
+fn keeps_claims_held(
+    failure: Option<WorkerFailure>,
+    agent_unreaped: bool,
+    result: &Result<Outcome>,
+) -> bool {
+    failure == Some(WorkerFailure::Fatal)
+        && (agent_unreaped || matches!(result, Err(Error::Reap { .. })))
+}
+
 /// What accompanies a stop: the adapter's own error when the child ended
 /// differently, the owned cleanup that is still unresolved when the reap
 /// failed, which is kept typed and never compensated, and the start failure a
@@ -425,6 +437,8 @@ pub(super) struct Control {
     token: CancellationToken,
     disposal_failed: AtomicBool,
     reap_admission_held: AtomicBool,
+    /// Set from supervision of the released child until its reap is proven.
+    child_unreaped: AtomicBool,
     phase: std::sync::Mutex<ControlPhase>,
     /// The original child while this lifecycle holds it: set when the child is
     /// released, cleared as soon as it is reaped. It is in memory only, so a
@@ -514,6 +528,8 @@ pub(super) struct Seams {
     grace_left: std::sync::Mutex<Option<std::time::Duration>>,
     /// The released child is supervised and its mail is not yet acknowledged.
     pub(super) before_acknowledgement: StartBarrier,
+    /// A refused renewal is about to read its run row.
+    pub(super) before_cancel_advisory: StartBarrier,
     after_acknowledgement_failure: StartBarrier,
     before_cancel_proof: StartBarrier,
     after_cancel_proof_refusal: StartBarrier,
@@ -600,6 +616,7 @@ impl Control {
             token: CancellationToken::new(),
             disposal_failed: AtomicBool::new(false),
             reap_admission_held: AtomicBool::new(false),
+            child_unreaped: AtomicBool::new(false),
             phase: std::sync::Mutex::new(ControlPhase::Open),
             supervision: std::sync::Mutex::new(None),
             live: std::sync::Mutex::new(LiveEvents::default()),
@@ -805,6 +822,7 @@ impl Control {
     /// when the guard is dropped. The guard must be dropped as soon as the
     /// child is reaped, on every path.
     fn supervise(self: &Arc<Self>, supervision: super::assembly::Supervision) -> Supervising {
+        self.child_unreaped.store(true, Ordering::Relaxed);
         *self.supervision.lock().unwrap_or_else(|e| e.into_inner()) = Some(supervision);
         Supervising(self.clone())
     }
@@ -871,7 +889,6 @@ pub(super) struct Runtime {
 #[derive(Default)]
 struct Continuations {
     controls: Controls,
-    failed: Arc<AtomicBool>,
     /// Workers whose failed supervision may have lost the lease before proving reap.
     reaps_pending: std::sync::atomic::AtomicUsize,
     /// Released children whose reap returned without proof. Until it arrives
@@ -920,8 +937,7 @@ impl Continuations {
 
     /// No claim starts while this holds. R37 and R38 are not claims.
     fn claims_held(&self) -> bool {
-        // The worker publishes fatal failure before releasing its hold.
-        self.reaps_pending.load(Ordering::Acquire) != 0 || self.failed.load(Ordering::Acquire)
+        self.reaps_pending.load(Ordering::Acquire) != 0
     }
 
     /// Whether a child with no reap proof holds `task` or `agent`.
@@ -1068,7 +1084,7 @@ impl Runtime {
             deps: Arc::new(deps),
             finish,
             serial: Arc::new(Mutex::new(())),
-            failed: continuations.failed.clone(),
+            failed: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
             cancels: continuations.controls.clone(),
             workers: Mutex::new(Workers {
@@ -1255,6 +1271,7 @@ impl Runtime {
         }
         let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::Acquire)
+            || self.admission_failed()
             || self.continuations.claims_held()
             || cancels.contains_key(&request.task)
             || workers.tasks.len() >= slots
@@ -1304,7 +1321,12 @@ impl Runtime {
             if failure == Some(WorkerFailure::Fatal) {
                 failed.store(true, Ordering::Release);
             }
-            continuations.release_reap_admission(&control);
+            let unreaped = control.child_unreaped.load(Ordering::Relaxed);
+            if keeps_claims_held(failure, unreaped, &result) {
+                continuations.hold_reap_admission(&control);
+            } else {
+                continuations.release_reap_admission(&control);
+            }
             let result = Arc::new(result);
             let _ = send.send(result.clone());
             Joined::Run {
@@ -1379,6 +1401,10 @@ impl Runtime {
                 }
                 workers.report.failed += 1;
                 self.failed.store(true, Ordering::Release);
+                // An unwound or aborted worker proved no reap.
+                self.continuations
+                    .reaps_pending
+                    .fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -2124,6 +2150,9 @@ async fn execute(
             Ok(result) => result,
             Err(expired) => {
                 let reaped = supervised.reap().await;
+                control
+                    .child_unreaped
+                    .store(reaped.is_err(), Ordering::Relaxed);
                 return Err(after_reap(reaped, Some(expired.into()), &None, false)
                     .expect("expired supervision always fails"));
             }
@@ -2229,20 +2258,28 @@ async fn execute(
                     control.observe_supervision(SupervisionEvent::AwaitingOriginalExit(grace.deadline));
                     // An advisory terminal row avoids waiting for a live child's
                     // natural exit after R37. It only chooses immediate reap.
-                    // Admission still needs fenced proof after that reap.
-                    let cancel_seen = grace.bounded(async {
-                        let view = deps.storage.read(deps.caller.clone()).await?;
-                        view.get(EntityKind::Run, &lease.run).await
-                    }).await.is_ok_and(|row| row.is_ok_and(|row| is_cancelled_run(row, &lease)));
-                    let remaining = grace.deadline.saturating_duration_since(tokio::time::Instant::now());
-                    let completion = if cancel_seen {
-                        Ok(None)
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = token.cancelled() => Ok(None),
-                            result = grace.bounded(supervised.wait_for_original_completion(remaining)) => result,
-                        }
+                    // Admission still needs fenced proof after that reap. A
+                    // cancel asked here waits for neither the read nor the exit.
+                    // `grace` bounds the exit wait below; the future owns its
+                    // proof and starts no clock until polled.
+                    let exit_wait = supervised.wait_for_original_completion(
+                        grace.deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    );
+                    let completion = tokio::select! {
+                        biased;
+                        _ = token.cancelled() => Ok(None),
+                        result = async {
+                            let cancel_seen = grace.bounded(async {
+                                #[cfg(test)]
+                                Control::start_barrier(&control.seams.before_cancel_advisory).await;
+                                let view = deps.storage.read(deps.caller.clone()).await?;
+                                view.get(EntityKind::Run, &lease.run).await
+                            }).await.is_ok_and(|row| row.is_ok_and(|row| is_cancelled_run(row, &lease)));
+                            if cancel_seen {
+                                return Ok(None);
+                            }
+                            grace.bounded(exit_wait).await
+                        } => result,
                     };
                     if let Ok(Some(outcome)) = completion
                         && (outcome.code.is_some() || outcome.signal.is_some())
@@ -2420,6 +2457,9 @@ async fn execute(
             error = Some(cause.message);
         }
     });
+    control
+        .child_unreaped
+        .store(reaped.is_err(), Ordering::Relaxed);
     // Without proof, the hold on this child's task and agent outlives its
     // published supervision: record it first, so no claim falls between them.
     if let Err(cleanup) = &reaped
