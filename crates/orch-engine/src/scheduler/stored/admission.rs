@@ -1,0 +1,195 @@
+//! What the daemon admits a stored claim on (#1057).
+//!
+//! The dispatcher that authenticated the owner builds one [`Admission`] over the
+//! store it opened, with the caller it authorized and the facts only the daemon
+//! can attest ([`AdmissionPolicy`]). A selection is bound to that admission as
+//! it stands, and [`Selection::claim`] grants only while it still stands. None
+//! of it is stored: a restarted daemon or a reopened store has a new admission,
+//! so nothing selected before it can be claimed. The admission's identity is
+//! the daemon generation a selection is held to; no number is compared.
+//!
+//! The daemon calls [`Admission::replace`] whenever a fact here changes and
+//! after anything that resets row identities under an open store. A store that
+//! is replaced gets [`Admission::retire`] and a new admission.
+//!
+//! Both are ordered against grants by the store's one writer: each takes a unit
+//! of its own, so it returns only after every claim already writing has
+//! committed or rolled back. A replacement's facts are admitted only once that
+//! unit is known to have committed, and only if no later replacement or
+//! retirement was asked for meanwhile. A retired admission stays retired.
+//!
+//! [`Selection::claim`]: super::Selection::claim
+
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use orch_core::scheduler::Request;
+use orch_core::store::{Caller, CommitEvidence, Lane, ReadSnapshot, Storage, StoreError};
+
+use super::TickSettings;
+
+/// What only the daemon can attest about a start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdmissionPolicy {
+    /// The pause policy, the controller and the local run limit of a tick.
+    pub tick: TickSettings,
+    /// The persistent dispatch switch. A tick needs it; an explicit launch, as
+    /// in 1.0, does not.
+    pub dispatch: bool,
+    /// Whether an explicit launch is admitted at all.
+    pub explicit_launch: bool,
+    /// Free space is under the disk floor, so nothing starts (R85).
+    pub below_disk_floor: bool,
+    /// The daemon's project run limit, over all leases. The owner's stored
+    /// `run_cap` applies as well.
+    pub run_cap: Option<usize>,
+}
+
+impl AdmissionPolicy {
+    /// Dispatch on, launches admitted and no project limit of the daemon's.
+    pub fn new(max_local_runs: usize) -> Self {
+        Self {
+            tick: TickSettings::new(max_local_runs),
+            dispatch: true,
+            explicit_launch: true,
+            below_disk_floor: false,
+            run_cap: None,
+        }
+    }
+
+    /// Whether `request` may start a run beside the `held` leases.
+    pub(super) fn admits(&self, request: &Request, held: usize) -> bool {
+        let asked = match request {
+            Request::Tick => self.dispatch,
+            Request::Launch { .. } => self.explicit_launch,
+        };
+        asked && !self.below_disk_floor && self.run_cap.is_none_or(|cap| held < cap)
+    }
+}
+
+/// One set of facts. Its allocation is its identity: a selection keeps it
+/// alive, so no later one can be mistaken for it.
+#[derive(Debug)]
+pub(super) struct Context {
+    pub(super) caller: Caller,
+    pub(super) policy: AdmissionPolicy,
+}
+
+#[derive(Debug)]
+struct Slot {
+    /// What claims are admitted on. `None` admits nothing.
+    current: Option<Arc<Context>>,
+    /// How many replacements have been asked for. Only the latest is admitted.
+    asked: u64,
+    /// Nothing is admitted again.
+    retired: bool,
+    /// The caller last bound, under which a retirement is fenced.
+    caller: Caller,
+}
+
+/// The daemon's admission of claims on one open store. `store` is any handle
+/// to it, such as an `Arc<dyn Storage>`.
+#[derive(Debug)]
+pub struct Admission<H> {
+    store: H,
+    slot: Arc<Mutex<Slot>>,
+}
+
+fn lock(slot: &Mutex<Slot>) -> MutexGuard<'_, Slot> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A unit that writes no row has nothing a lost commit could leave missing.
+struct NoRows;
+
+#[async_trait]
+impl CommitEvidence for NoRows {
+    async fn committed(&self, _: &dyn ReadSnapshot) -> Result<bool, StoreError> {
+        Ok(true)
+    }
+}
+
+impl<H, T> Admission<H>
+where
+    H: Deref<Target = T>,
+    T: Storage + ?Sized,
+{
+    /// Bind the authorized caller and its project to the opened store.
+    pub fn new(store: H, caller: Caller, policy: AdmissionPolicy) -> Self {
+        let slot = Slot {
+            current: Some(Arc::new(Context {
+                caller: caller.clone(),
+                policy,
+            })),
+            asked: 0,
+            retired: false,
+            caller,
+        };
+        Self {
+            store,
+            slot: Arc::new(Mutex::new(slot)),
+        }
+    }
+
+    /// The store this admission is bound to.
+    pub fn store(&self) -> &H {
+        &self.store
+    }
+
+    pub(super) fn current(&self) -> Option<Arc<Context>> {
+        lock(&self.slot).current.clone()
+    }
+
+    /// Whether `context` is still what claims are admitted on, asked by a unit
+    /// on the writer.
+    pub(super) fn stands(&self) -> impl Fn(&Arc<Context>) -> bool + Send + 'static {
+        let slot = Arc::clone(&self.slot);
+        move |context| {
+            lock(&slot)
+                .current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, context))
+        }
+    }
+
+    /// Put new facts in place of the current ones. A claim that reaches the
+    /// writer after this call grants no selection made before it, also when the
+    /// new facts equal the old. The new facts are admitted when this returns
+    /// `Ok`, unless a later replacement or a retirement was asked for first. An
+    /// error, or a call dropped before it returns, admits nothing of them.
+    pub async fn replace(&self, caller: Caller, policy: AdmissionPolicy) -> Result<(), StoreError> {
+        let asked = {
+            let mut slot = lock(&self.slot);
+            slot.current = None;
+            slot.caller = caller.clone();
+            slot.asked += 1;
+            slot.asked
+        };
+        self.fence(caller.clone()).await?;
+        let mut slot = lock(&self.slot);
+        if slot.asked == asked && !slot.retired {
+            slot.current = Some(Arc::new(Context { caller, policy }));
+        }
+        Ok(())
+    }
+
+    /// Admit nothing more, ever, for a store that is being closed or replaced.
+    pub async fn retire(&self) -> Result<(), StoreError> {
+        let caller = {
+            let mut slot = lock(&self.slot);
+            slot.current = None;
+            slot.retired = true;
+            slot.caller.clone()
+        };
+        self.fence(caller).await
+    }
+
+    /// Take a turn on the writer, behind every unit already there. The unit
+    /// does nothing: what it shows is that those before it have ended.
+    async fn fence(&self, caller: Caller) -> Result<(), StoreError> {
+        self.store
+            .write_daemon_owned(caller, Lane::Claims, Box::new(|_| Ok(())), Arc::new(NoRows))
+            .await
+    }
+}

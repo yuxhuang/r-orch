@@ -1,0 +1,1 @@
+The inactive stored claim now grants only while the daemon admission it was selected under still stands, so a changed policy or limit, another project, a restart or a replaced row refuses it before anything is written; no daemon path calls it yet.
