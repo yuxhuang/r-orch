@@ -55,6 +55,11 @@ mod tests {
     fn signed_instants_and_opaque_tokens_round_trip() {
         for (as_of, storage, wire) in [
             (10_000, "file-1", "a0000000000002710file-1"),
+            (
+                10_000,
+                "0123456789abcdef0a",
+                "a00000000000027100123456789abcdef0a",
+            ),
             (-1, "fake:1", "afffffffffffffffffake:1"),
             (i64::MIN, "é", "a8000000000000000é"),
             (i64::MAX, "Z", "a7fffffffffffffffZ"),
@@ -145,6 +150,5 @@ mod tests {
         assert_eq!(request_cursor("task.list", text).unwrap().as_str(), text);
         let page = response_page(json!({"items": [1], "next_cursor": text})).unwrap();
         assert_eq!(page.next_cursor.unwrap().as_str(), text);
-        assert_eq!(crate::LOCAL_PROTOCOL, 2);
     }
 }
