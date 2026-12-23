@@ -1,4 +1,5 @@
 //! Claim admission beside leases that startup left in place (R41, R35).
+mod joined;
 use super::*;
 use crate::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult, Refusal};
 use crate::orchestrator::lifecycle_v2::coordinator::{Blocked, Dispatch, Error, Outcome, rows};

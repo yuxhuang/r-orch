@@ -4,7 +4,11 @@ use crate::orchestrator::lifecycle_v2::assembly::recovery_fixture::{
 };
 use orch_core::{
     process::{HeldChild, HeldSpawn, SpawnReservation},
-    store::{Principal, intents::Intent, leases::ClaimedRunOutcome},
+    store::{
+        Principal,
+        intents::Intent,
+        leases::{ClaimOutcome, ClaimedRunOutcome, NewLease},
+    },
     test_support::{clock::FixedClock, make_agent, make_run, make_task},
 };
 use orch_domain::{RunStatus, TaskStatus};
@@ -88,6 +92,28 @@ async fn seed(
     pid: Option<u32>,
     start: Option<&'static str>,
 ) -> (Intent, Intent) {
+    let rows = seed_leased(store, name, pid, start).await;
+    release(store, name).await;
+    rows
+}
+
+async fn release(store: &dyn Storage, name: &'static str) {
+    store
+        .transaction(caller(), Lane::Entities, move |u| {
+            let lease = u.get_lease(&format!("tsk_{name}"))?.unwrap();
+            u.release_lease(&lease.task, &lease.lineage, lease.epoch)
+        })
+        .await
+        .unwrap();
+}
+
+/// A cancelled run with a committed stop whose lease was not released.
+async fn seed_leased(
+    store: &dyn Storage,
+    name: &'static str,
+    pid: Option<u32>,
+    start: Option<&'static str>,
+) -> (Intent, Intent) {
     store
         .transaction(caller(), Lane::Entities, move |u| {
             let mut task = make_task();
@@ -105,7 +131,7 @@ async fn seed(
             run.process_start = start.map(str::to_owned);
             u.create(Entity::Task(Box::new(task)))?;
             u.create(Entity::Agent(Box::new(agent)))?;
-            let ClaimedRunOutcome::Granted { lease, record } =
+            let ClaimedRunOutcome::Granted { record, .. } =
                 u.allocate_claimed_run(run.clone(), 0)?
             else {
                 panic!("fixture lease refused")
@@ -124,7 +150,6 @@ async fn seed(
             )?;
             run.status = RunStatus::Cancelled;
             u.update(Entity::Run(Box::new(run)), record.revision)?;
-            u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
             Ok((launch, stop))
         })
         .await
@@ -318,6 +343,137 @@ async fn refused_and_uncertain_stops_leave_later_pages_free_to_progress() {
     }
     script.assert_calls(6);
     store.close().await.unwrap();
+}
+
+async fn open(
+    path: &std::path::Path,
+    sqlite: bool,
+) -> (Arc<dyn Storage>, Option<Arc<SqliteStorage>>) {
+    let data = recovery_fixture::data(path);
+    if sqlite {
+        let (store, _) = recovery_fixture::sqlite(&data);
+        (store.clone(), Some(store))
+    } else {
+        let authority = recovery_fixture::file(&data, caller()).await;
+        (authority.storage(&caller()).unwrap(), None)
+    }
+}
+
+async fn close(store: Option<Arc<SqliteStorage>>) {
+    if let Some(store) = store {
+        store.close().await.unwrap();
+    }
+}
+
+async fn leases(store: &dyn Storage) -> Vec<orch_core::store::leases::Lease> {
+    store
+        .read(caller())
+        .await
+        .unwrap()
+        .read_leases()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_leased_run_is_not_signalled_until_its_lease_is_released() {
+    for sqlite in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data");
+        let (store, sql) = open(&path, sqlite).await;
+        let (_, held) = seed_leased(store.as_ref(), "held", Some(PID), Some(START)).await;
+        let (_, legacy) = seed_leased(store.as_ref(), "legacy", Some(PID), None).await;
+        let (_, moved) = seed_leased(store.as_ref(), "moved", Some(PID), Some(START)).await;
+        // Move this lease to another task, so that only the lease names the run.
+        store
+            .transaction(caller(), Lane::Entities, |u| {
+                let lease = u.get_lease("tsk_moved")?.unwrap();
+                u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                let mut task = make_task();
+                task.id = "tsk_elsewhere".into();
+                u.create(Entity::Task(Box::new(task)))?;
+                let moved = NewLease {
+                    task: "tsk_elsewhere".into(),
+                    agent: lease.agent,
+                    run: lease.run,
+                };
+                let ClaimOutcome::Granted(_) = u.claim_lease(&moved, 0)? else {
+                    panic!("fixture lease refused")
+                };
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_, released) = seed(store.as_ref(), "released", Some(PID), Some(START)).await;
+        let before = leases(store.as_ref()).await;
+        assert_eq!(before.len(), 3);
+
+        // Each page holds one stop, so the released one is three pages on.
+        let script = Script::new([Ok(IdentifiedStop::Stopped)]);
+        let mut after = 0;
+        for (finished, retained, calls) in [(0, 1, 0), (0, 1, 0), (0, 1, 0), (1, 0, 1)] {
+            let page = replay(store.as_ref(), &script, 10, after, 2).await;
+            assert_eq!((page.finished, page.retained), (finished, retained));
+            assert_eq!(script.calls.lock().unwrap().len(), calls);
+            after = page.next.unwrap();
+        }
+        script.assert_calls(1);
+        close(sql).await;
+        drop(store);
+
+        let (store, sql) = open(&path, sqlite).await;
+        let script = Script::new([]);
+        assert_eq!(
+            replay(store.as_ref(), &script, 20, 0, 20).await,
+            ReplayPage {
+                next: None,
+                finished: 0,
+                retained: 3
+            }
+        );
+        script.assert_calls(0);
+        for intent in [&held, &legacy, &moved] {
+            assert_eq!(&read(store.as_ref(), intent.id).await, intent);
+        }
+        assert_eq!(leases(store.as_ref()).await, before);
+        for name in ["held", "legacy", "elsewhere"] {
+            release(store.as_ref(), name).await;
+        }
+        // The legacy PID finishes without a signal.
+        let script = Script::new([
+            Ok(IdentifiedStop::NotRunning),
+            Ok(IdentifiedStop::NotRunning),
+        ]);
+        assert_eq!(
+            replay(store.as_ref(), &script, 30, 0, 20).await,
+            ReplayPage {
+                next: None,
+                finished: 3,
+                retained: 0
+            }
+        );
+        script.assert_calls(2);
+        close(sql).await;
+        drop(store);
+
+        let (store, sql) = open(&path, sqlite).await;
+        let script = Script::new([]);
+        assert_eq!(
+            replay(store.as_ref(), &script, 40, 0, 20).await,
+            ReplayPage::default()
+        );
+        script.assert_calls(0);
+        for (intent, done) in [(held, 30), (legacy, 30), (moved, 30), (released, 10)] {
+            assert_eq!(
+                read(store.as_ref(), intent.id).await,
+                Intent {
+                    done_at: Some(done),
+                    ..intent
+                }
+            );
+        }
+        close(sql).await;
+    }
 }
 
 #[tokio::test]

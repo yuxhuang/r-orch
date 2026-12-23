@@ -46,6 +46,97 @@ impl HeldProcessManager for MissingObservation {
     }
 }
 
+/// A PID above Linux's `pid_max`, so this identity can name no real process.
+const SYNTHETIC_PID: u32 = i32::MAX as u32;
+const SYNTHETIC_START: &str = "synthetic-start";
+
+fn synthetic_identity() -> orch_core::process::ProcessIdentity {
+    orch_core::process::ProcessIdentity {
+        pid: SYNTHETIC_PID,
+        start: orch_core::process::ProcessStart::from_recorded(SYNTHETIC_START).unwrap(),
+    }
+}
+
+/// Answers the seeded stop without signalling and records it. Everything else
+/// goes to the fixture's own process manager.
+struct SyntheticStop {
+    inner: Arc<dyn HeldProcessManager>,
+    calls: std::sync::Mutex<Vec<orch_core::process::ProcessIdentity>>,
+}
+#[async_trait::async_trait]
+impl HeldProcessManager for SyntheticStop {
+    async fn spawn_held(
+        &self,
+        admission: Box<dyn orch_core::process::SpawnReservation>,
+        request: orch_core::process::HeldSpawn<'_>,
+    ) -> orch_core::Result<orch_core::process::HeldChild> {
+        self.inner.spawn_held(admission, request).await
+    }
+    fn observe(&self, pid: u32) -> orch_core::Result<Option<orch_core::process::ProcessStart>> {
+        self.inner.observe(pid)
+    }
+    async fn stop_identified(
+        &self,
+        identity: &orch_core::process::ProcessIdentity,
+        grace: std::time::Duration,
+    ) -> orch_core::Result<orch_core::process::IdentifiedStop> {
+        if *identity != synthetic_identity() {
+            return self.inner.stop_identified(identity, grace).await;
+        }
+        self.calls.lock().unwrap().push(identity.clone());
+        Ok(orch_core::process::IdentifiedStop::Stopped)
+    }
+}
+
+/// A cancelled, unleased run whose committed stop an earlier process left
+/// pending. The store takes a stop only for a leased run, so the lease lives
+/// for this unit alone, as a cancel releases it after adding the intent.
+async fn seed_pending_stop(storage: &dyn Storage) -> u64 {
+    storage
+        .transaction(caller(), Lane::Entities, |u| {
+            let mut run = orch_core::test_support::make_run();
+            run.id = "run_synthetic_stop".into();
+            run.task_id = "tsk_synthetic_stop".into();
+            run.agent_id = "agt_synthetic_stop".into();
+            run.status = RunStatus::Cancelled;
+            run.pid = Some(SYNTHETIC_PID);
+            run.process_start = Some(SYNTHETIC_START.into());
+            let stop = orch_core::store::intents::IntentPayload::ProcessStop {
+                run: run.id.clone(),
+            };
+            let ClaimOutcome::Granted(lease) = u.claim_lease(
+                &NewLease {
+                    task: run.task_id.clone(),
+                    agent: run.agent_id.clone(),
+                    run: run.id.clone(),
+                },
+                0,
+            )?
+            else {
+                panic!("synthetic lease refused");
+            };
+            u.create(Entity::Run(Box::new(run)))?;
+            let intent = u.add_intent(&stop, 0)?.id;
+            u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+            Ok(intent)
+        })
+        .await
+        .unwrap()
+}
+
+/// The seeded stop was asked for exactly once and completed at `done_at`.
+async fn assert_stopped_once(
+    storage: &dyn Storage,
+    stops: &SyntheticStop,
+    intent: u64,
+    done_at: i64,
+) {
+    assert_eq!(*stops.calls.lock().unwrap(), [synthetic_identity()]);
+    let view = storage.read(caller()).await.unwrap();
+    let row = view.read_intent(intent).await.unwrap().unwrap();
+    assert_eq!(row.done_at, Some(done_at), "startup stop replay");
+}
+
 struct MergeGate {
     inner: Arc<dyn orch_core::workspace::TaskWorkspaceManager>,
     entered: tokio::sync::Notify,
@@ -196,6 +287,89 @@ async fn assert_marker_payload(path: &Path, expected: &[u8]) {
     assert_eq!(bytes, expected);
 }
 
+/// One non-blocking attempt to release the child reading the fixture FIFO;
+/// `None` while no reader has opened it. A blocking open would wait for one for
+/// ever, on a thread that no timeout reaches.
+fn try_release(
+    gate: &Path,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Option<std::result::Result<(), String>> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    // The engine has no libc dependency to name these.
+    const O_NONBLOCK: i32 = if cfg!(target_os = "linux") {
+        0o4000
+    } else {
+        0x4
+    };
+    const ENXIO: i32 = 6;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NONBLOCK)
+        .open(gate)
+    {
+        Ok(mut writer) => Some(
+            writer
+                .write_all(b"continue\n")
+                .map_err(|error| format!("gate write: {error}")),
+        ),
+        Err(error) if error.raw_os_error() != Some(ENXIO) => {
+            Some(Err(format!("gate open: {error}")))
+        }
+        // A dead child, zombie included, will never open it.
+        Err(_) if orch_infra::clock::observe_local_process(pid).is_err() => {
+            Some(Err("child exited before it opened the gate".into()))
+        }
+        Err(_) if std::time::Instant::now() >= deadline => {
+            Some(Err("no reader on the gate before the deadline".into()))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Releases without yielding, so this executor runs nothing before the write.
+fn release_now(
+    gate: &Path,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), String> {
+    loop {
+        if let Some(released) = try_release(gate, pid, deadline) {
+            return released;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Releases while yielding, so the executor keeps draining the child's output.
+async fn release_draining(
+    gate: &Path,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> std::result::Result<(), String> {
+    loop {
+        if let Some(released) = try_release(gate, pid, deadline) {
+            return released;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A failed release still reaches shutdown and SQLite close before it fails.
+async fn expect_released(
+    released: std::result::Result<(), String>,
+    case: &str,
+    runtime: &Runtime,
+    f: &Fixture,
+) {
+    let Err(reason) = released else { return };
+    eprintln!("{case}: {reason}");
+    let bound = std::time::Duration::from_secs(10);
+    let shutdown = tokio::time::timeout(bound, runtime.shutdown()).await;
+    let close = tokio::time::timeout(bound, f.sqlite.as_ref().unwrap().close()).await;
+    panic!("{case}: {reason}; shutdown={shutdown:?} close={close:?}");
+}
+
 pub(super) async fn run() {
     mailbox_faults(None).await;
     for case in [
@@ -234,7 +408,8 @@ pub(super) async fn run() {
         "restart_chatter",
         "restart_overflow",
     ] {
-        one(case, "sqlite").await;
+        // One bound over the whole case, so it covers early exits and close.
+        criterion_within(case, Box::pin(one(case, "sqlite"))).await;
     }
 }
 #[tokio::test]
@@ -244,7 +419,8 @@ async fn released_child_settles_once_after_late_cancel() {
 
 #[tokio::test]
 async fn independently_fatal_start_stops_admission_after_definitive_reap() {
-    one("restart_observation", "sqlite").await;
+    let case = "restart_observation";
+    criterion_within(case, Box::pin(one(case, "sqlite"))).await;
 }
 
 #[tokio::test]
@@ -588,6 +764,9 @@ async fn one_watched(
     watch: &PositionWatch,
 ) {
     use std::os::unix::fs::PermissionsExt;
+    // Half the hang guard that bounds a whole restart case, leaving the rest
+    // for teardown after a release that fails.
+    let release_by = std::time::Instant::now() + super::HANG_GUARD / 2;
     watch.stage.set("fixture setup");
     let f = Fixture::new(kind).await;
     let root = tempfile::tempdir().unwrap();
@@ -776,6 +955,15 @@ async fn one_watched(
             ports.workspace
         };
     let clock = Arc::new(FixedClock::new());
+    let stops = Arc::new(SyntheticStop {
+        inner: if case == "restart_observation" {
+            Arc::new(MissingObservation(manager.clone()))
+        } else {
+            manager.clone()
+        },
+        calls: Default::default(),
+    });
+    let mut startup_stop = None;
     let deps = Dependencies {
         normal: None,
         inbound: None,
@@ -784,11 +972,7 @@ async fn one_watched(
             .map_or_else(|| storage.clone() as Arc<dyn Storage>, |wire| wire.clone()),
         caller: caller(),
         scratch: f.scratch.clone(),
-        process: if case == "restart_observation" {
-            Arc::new(MissingObservation(manager.clone()))
-        } else {
-            manager.clone()
-        },
+        process: stops.clone(),
         factory: Arc::new(factory_for(ports.process, manager, 2)),
         admission: Arc::new(orch_core::process::NoopSpawnAdmission),
         workspace,
@@ -838,6 +1022,7 @@ async fn one_watched(
                 .await
                 .unwrap();
         }
+        let intent = seed_pending_stop(f.storage.as_ref()).await;
         let authority = Arc::new(
             crate::container::restart_authority::Authority::begin(
                 Arc::new(f.sqlite.as_ref().unwrap().clone()),
@@ -846,9 +1031,17 @@ async fn one_watched(
             .await
             .unwrap(),
         );
-        Runtime::new_bound(deps, spool.clone(), authority)
-            .await
-            .unwrap()
+        let runtime = tokio::time::timeout(
+            super::HANG_GUARD,
+            Runtime::new_bound_r41(deps, spool.clone(), authority),
+        )
+        .await
+        .expect("R41 startup")
+        .unwrap();
+        let done_at = clock.now_ms();
+        assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
+        startup_stop = Some((intent, done_at));
+        runtime
     } else {
         Runtime::new(deps, spool.clone(), lineage).unwrap()
     };
@@ -1012,6 +1205,8 @@ async fn one_watched(
             assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
             assert!(matches!(runtime.admit_claim().await, Err(Error::Stopped)));
             assert_eq!(runtime.shutdown().await.failed, 1);
+            let (intent, done_at) = startup_stop.expect("restart case");
+            assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
             f.sqlite.as_ref().unwrap().close().await.unwrap();
             eprintln!(
                 "BOUND_NATIVE restart_observation original_identity_retained=true never_released=true definitely_reaped=true failed_once=true admission_stopped=true"
@@ -1044,6 +1239,8 @@ async fn one_watched(
                     .exists()
             );
             assert_eq!(runtime.shutdown().await.failed, 0);
+            let (intent, done_at) = startup_stop.expect("restart case");
+            assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
             f.sqlite.as_ref().unwrap().close().await.unwrap();
             eprintln!("BOUND_NATIVE restart_prior refused_before_prepare=true remaining=1");
             return;
@@ -1213,6 +1410,8 @@ async fn one_watched(
             fresh.key.push_str("-new");
             assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
             assert_eq!(runtime.shutdown().await.failed, 1);
+            let (intent, done_at) = startup_stop.expect("restart case");
+            assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
             f.sqlite.as_ref().unwrap().close().await.unwrap();
             eprintln!(
                 "BOUND_NATIVE restart_overflow typed_primary=true original_reaped=true no_finish=true stopped=true"
@@ -1258,7 +1457,8 @@ async fn one_watched(
         if let Some(replacement) = replacement {
             assert!(replacement.epoch > before.epoch);
             if case == "restart_replaced_exit" {
-                std::fs::write(root.path().join("gate"), b"continue\n").unwrap();
+                let released = release_now(&root.path().join("gate"), *pid, release_by);
+                expect_released(released, case, &runtime, &f).await;
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
             let job = if case == "restart_lost" {
@@ -1281,7 +1481,8 @@ async fn one_watched(
                 .await;
                 // Keep this aggregate's clock aligned with the SQLite read
                 // deadlines used by its remaining cases.
-                std::fs::write(root.path().join("gate"), b"continue\n").unwrap();
+                let released = release_now(&root.path().join("gate"), *pid, release_by);
+                expect_released(released, case, &runtime, &f).await;
             }
             if let Some(job) = job {
                 let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), job.wait())
@@ -1318,6 +1519,8 @@ async fn one_watched(
             fresh.key.push_str("-new");
             assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
             assert_eq!(runtime.shutdown().await.failed, 1);
+            let (intent, done_at) = startup_stop.expect("restart case");
+            assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
             f.sqlite.as_ref().unwrap().close().await.unwrap();
             eprintln!(
                 "BOUND_NATIVE {case} original_reaped=true replacement_untouched=true no_finish=true stopped=true"
@@ -1354,16 +1557,14 @@ async fn one_watched(
             drop(job);
             assert!(runtime.cancel("tsk_review01").await);
         } else {
-            if case == "restart_chatter" {
+            let gate = root.path().join("gate");
+            let released = if case == "restart_chatter" {
                 // Keep draining stdout while the child reaches the FIFO reader.
-                let gate = root.path().join("gate");
-                tokio::task::spawn_blocking(move || std::fs::write(gate, b"continue\n"))
-                    .await
-                    .expect("gate writer task")
-                    .expect("gate write");
+                release_draining(&gate, *pid, release_by).await
             } else {
-                std::fs::write(root.path().join("gate"), b"continue\n").unwrap();
-            }
+                release_now(&gate, *pid, release_by)
+            };
+            expect_released(released, case, &runtime, &f).await;
             if case == "restart_exit_race" {
                 // Withhold only this current-thread executor. The actual child
                 // completes independently before both EOF and tick are serviced.
@@ -1390,7 +1591,9 @@ async fn one_watched(
                 "{result:?}"
             );
         }
-        let report = runtime.drain().await;
+        let report = tokio::time::timeout(super::HANG_GUARD, runtime.drain())
+            .await
+            .expect("drain");
         assert_eq!(report.failed, 0, "{report:?}");
         assert_eq!(report.restart_remaining, 0);
         assert!(work.is_idle());
@@ -1442,7 +1645,12 @@ async fn one_watched(
             assert!(view.read_leases().await.unwrap().is_empty());
             assert!(root.path().join("after-gate").exists());
         }
-        assert_eq!(runtime.shutdown().await.failed, 0);
+        let report = tokio::time::timeout(super::HANG_GUARD, runtime.shutdown())
+            .await
+            .expect("shutdown");
+        assert_eq!(report.failed, 0, "{report:?}");
+        let (intent, done_at) = startup_stop.expect("restart case");
+        assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
         f.sqlite.as_ref().unwrap().close().await.unwrap();
         eprintln!(
             "BOUND_NATIVE {case} original_binding=true renewed_after_old_utc_expiry=true same_child=true reaped=true"
