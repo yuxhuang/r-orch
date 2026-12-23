@@ -399,6 +399,13 @@ impl Refusal {
     }
 }
 
+/// Ends a wait for a write that a regression never makes.
+async fn within(wait: impl std::future::Future<Output = ()>) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .expect("the faulted write is made");
+}
+
 fn kind_of(error: &StoreError) -> std::mem::Discriminant<StoreError> {
     std::mem::discriminant(error)
 }
@@ -515,9 +522,7 @@ async fn a_protected_refusal_is_submitted_once_and_held_by_the_live_owner() {
             assert_eq!(storage.count(), 1, "{case}");
             // The owner keeps the write's own error with the protected record.
             let kept = owner.refusal(&root).await.expect("protected");
-            let kind_text = refusal.answer().to_string();
-            let kind_text = kind_text.split(':').next().unwrap();
-            assert!(kept.starts_with(kind_text), "{case}: {kept}");
+            assert_eq!(kept, refusal.answer().to_string(), "{case}");
             assert_eq!(state(s).await, before, "{case}");
             assert!(spooled(spool.as_ref()).await, "{case}");
             assert!(seen.lock().unwrap().is_empty(), "{case}");
@@ -731,9 +736,12 @@ async fn only_a_dependents_own_permanent_write_refusal_is_held() {
             let (bus, _) = listen();
             let owner = owner_over(storage.clone(), spool(&f).await, &root.lineage, &bus);
             let repair = async {
-                while storage.fired.load(Ordering::SeqCst) == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
+                within(async {
+                    while storage.fired.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                })
+                .await;
                 storage.repair();
             };
 
@@ -801,9 +809,12 @@ async fn an_unproven_rollback_keeps_the_writes_own_answer() {
         let owner = owner_over(storage.clone(), spool(&f).await, &root.lineage, &bus);
         let first = storage.count();
         let repair = async {
-            while storage.count() == first {
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            }
+            within(async {
+                while storage.count() == first {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await;
             storage.repair();
         };
 
@@ -812,10 +823,7 @@ async fn an_unproven_rollback_keeps_the_writes_own_answer() {
         assert_eq!(answer, Ok(Disposition::RecoveryRequired), "{kind}");
         assert!(storage.count() - first >= 2, "{kind}");
         let kept = owner.refusal(&root).await.expect("protected");
-        assert!(
-            kept.starts_with(&unrepresentable().to_string()),
-            "{kind}: {kept}"
-        );
+        assert_eq!(kept, unrepresentable().to_string(), "{kind}");
     }
 }
 
