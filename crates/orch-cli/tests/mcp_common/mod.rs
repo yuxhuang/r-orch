@@ -27,8 +27,15 @@ use serde_json::{Value, json};
 pub mod daemon;
 use daemon::TestDaemon;
 
+#[path = "../common/hang.rs"]
+mod hang;
+
 /// Deadline for every single read from, and wait on, the server.
-pub const TIMEOUT: Duration = Duration::from_secs(5);
+pub const TIMEOUT: Duration = hang::HANG_LIMIT;
+
+/// How long a finished process's pipes may stay open before a descendant
+/// counts as leaked. A measurement, not a hang guard.
+pub const LEAK_LIMIT: Duration = Duration::from_secs(5);
 
 /// A separate, explicit budget for gathering fixture evidence once a response
 /// read has already failed. It never extends [`TIMEOUT`]: the read has failed
@@ -266,7 +273,7 @@ pub fn output_within(command: &mut Command, limit: Duration) -> Output {
     };
     // The pipes close with the command; if a descendant still holds them, it
     // outlived its parent: kill the group (it still has members) and fail.
-    let drained = stdout_worker.finish_within(TIMEOUT) & stderr_worker.finish_within(TIMEOUT);
+    let drained = stdout_worker.finish_within(LEAK_LIMIT) & stderr_worker.finish_within(LEAK_LIMIT);
     if !drained {
         #[cfg(unix)]
         kill_group(child.id());
@@ -1021,7 +1028,7 @@ impl McpServer {
         self.stdin = None; // the server is gone; let the writer thread end
         let mut stuck = 0;
         for thread in self.threads.drain(..) {
-            if !thread.finish_within(TIMEOUT) {
+            if !thread.finish_within(LEAK_LIMIT) {
                 stuck += 1;
             }
         }
@@ -1029,7 +1036,7 @@ impl McpServer {
             #[cfg(unix)]
             kill_group(self.child.id());
             panic!(
-                "{stuck} of the server's pipe threads outlived it for {TIMEOUT:?}: a descendant still holds its pipes. stderr: {}",
+                "{stuck} of the server's pipe threads outlived it for {LEAK_LIMIT:?}: a descendant still holds its pipes. stderr: {}",
                 self.stderr()
             );
         }

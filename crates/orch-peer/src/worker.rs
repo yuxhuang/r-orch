@@ -2580,6 +2580,7 @@ fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOutcome> {
 mod tests {
     use super::*;
     use crate::codec::write_frame;
+    use crate::test_limits::{CLOSE_LIMIT, HANG_LIMIT};
     use orch_core::adapter::AgentEventKind;
     use orch_domain::{CreateAgentInput, ReviewCriterion, ReviewResult, TaskProof, TokenUsage};
     use orch_engine::{EngineSeams, build_full_with};
@@ -3510,10 +3511,18 @@ mod tests {
             BufReader::new(socket)
         }
         async fn next(reader: &mut BufReader<TcpStream>) -> Option<Frame> {
-            timeout(Duration::from_secs(2), read_frame(reader))
+            let began = std::time::Instant::now();
+            let frame = timeout(HANG_LIMIT, read_frame(reader))
                 .await
                 .unwrap()
-                .unwrap()
+                .unwrap();
+            // Takeover and refusal must close the socket themselves.
+            assert!(
+                frame.is_some() || began.elapsed() < CLOSE_LIMIT,
+                "closed only after {:?}",
+                began.elapsed()
+            );
+            frame
         }
         let mut first = hello(addr, "controller", "C").await;
         assert!(matches!(

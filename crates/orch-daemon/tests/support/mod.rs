@@ -21,6 +21,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+/// Only stops a hung test: a wait under this limit ends at its event, however busy the host is.
+pub const HANG_LIMIT: Duration = Duration::from_secs(60);
+
 /// Upper bound for any single wait. Never a pacing delay.
 pub const DEADLINE: Duration = Duration::from_secs(20);
 
