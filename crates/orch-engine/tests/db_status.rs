@@ -11,12 +11,15 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use orch_core::store::{
     Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
-    WriteWork, entity::Entity, wal::WalStore,
+    WriteWork,
+    entity::Entity,
+    wal::{WalBacklog, WalStore},
 };
 use orch_core::test_support::{assert_hermetic, make_task};
 use orch_domain::TaskStatus;
@@ -192,6 +195,7 @@ enum Stage {
 struct Observed {
     inner: SqliteStorage,
     on_snapshot: OnSnapshot,
+    wal_sample: Option<WalBacklog>,
     stages: Mutex<Vec<Stage>>,
 }
 
@@ -200,6 +204,7 @@ impl Observed {
         Self {
             inner,
             on_snapshot,
+            wal_sample: None,
             stages: Mutex::default(),
         }
     }
@@ -245,10 +250,12 @@ impl Storage for Observed {
 
 #[async_trait]
 impl WalStore for Observed {
-    fn wal_backlog(&self, caller: Caller) -> Result<orch_core::store::wal::WalBacklog> {
-        let backlog = self.inner.wal_backlog(caller)?;
+    fn wal_backlog(&self, caller: Caller) -> Result<WalBacklog> {
         self.record(Stage::Wal);
-        Ok(backlog)
+        match self.wal_sample {
+            Some(sample) => Ok(sample),
+            None => self.inner.wal_backlog(caller),
+        }
     }
     async fn checkpoint_wal(&self, _: Caller) -> Result<orch_core::store::wal::CheckpointCall> {
         self.record(Stage::Checkpoint);
@@ -269,6 +276,30 @@ async fn the_count_comes_from_one_snapshot_and_nothing_is_written() {
 
     assert_eq!(report.tasks, 1);
     storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+}
+
+#[tokio::test]
+async fn an_unknown_wal_backlog_stays_distinct_from_zero_regardless_of_oldest_read() {
+    for bytes in [None, Some(0)] {
+        for oldest_read in [None, Some(Duration::from_secs(3))] {
+            let root = tempfile::tempdir().unwrap();
+            let inner = open(root.path());
+            add_task(&inner, "synthetic", "tsk_a").await;
+            let mut storage = Observed::new(inner, OnSnapshot::Open);
+            storage.wal_sample = Some(WalBacklog { bytes, oldest_read });
+
+            let report = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                (report.wal_backlog_bytes, report.oldest_read),
+                (bytes, oldest_read)
+            );
+            assert_eq!(report.tasks, 1);
+            storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+        }
+    }
 }
 
 #[tokio::test]
