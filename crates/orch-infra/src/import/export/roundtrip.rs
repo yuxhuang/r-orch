@@ -367,7 +367,9 @@ mod tests {
             export.execute(damage, []).unwrap();
             drop(export);
             let export = open_trusted_projection(&fixture.export_path()).unwrap();
-            let error = read_rows(&export, &fixture.inventory, &fixture.scratch()).unwrap_err();
+            let Err(error) = read_rows(&export, &fixture.inventory, &fixture.scratch()) else {
+                panic!("{damage}: the damaged projection was accepted");
+            };
             assert!(expected(&error), "{damage}: {error:?}");
             fixture.assert_scratch_empty();
         }
@@ -410,6 +412,55 @@ mod tests {
         assert!(matches!(
             fixture.write(&mut export),
             Err(ChunkTransferError::SourceLength)
+        ));
+        let count: i64 = export
+            .query_row("SELECT count(*) FROM export_blob_chunks", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn refuses_an_inventory_out_of_hash_order_on_both_sides() {
+        let fixture = Fixture::new();
+        let mut unordered = fixture.inventory.clone();
+        unordered.swap(0, 1);
+        // The writer refuses before any row is inserted.
+        let mut export = fixture.new_projection();
+        assert!(matches!(
+            write_rows(&mut export, &unordered, |hash| File::open(
+                fixture.source(hash)
+            )),
+            Err(ChunkTransferError::InventoryOrder)
+        ));
+        let count: i64 = export
+            .query_row("SELECT count(*) FROM export_blob_chunks", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(export);
+        // The reader refuses before any row is read.
+        let export = open_trusted_projection(&fixture.export_path()).unwrap();
+        assert!(matches!(
+            read_rows(&export, &unordered, &fixture.scratch()),
+            Err(ChunkTransferError::InventoryOrder)
+        ));
+        fixture.assert_scratch_empty();
+    }
+
+    #[test]
+    fn a_source_shorter_than_its_inventory_length_rolls_back_all_rows() {
+        let fixture = Fixture::new();
+        // The second blob, so that the first one's rows are already inserted.
+        let short = fixture.source(fixture.inventory[1].hash);
+        let file = File::options().write(true).open(short).unwrap();
+        file.set_len(MIB as u64 - 1).unwrap();
+        let mut export = fixture.new_projection();
+        assert!(matches!(
+            fixture.write(&mut export),
+            Err(ChunkTransferError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof
         ));
         let count: i64 = export
             .query_row("SELECT count(*) FROM export_blob_chunks", [], |row| {
