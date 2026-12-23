@@ -115,6 +115,11 @@ on_both_stores!(
     an_acknowledgement_that_wins_the_race_is_kept,
     a_resolution_that_wins_the_race_refuses_the_stale_acknowledgement,
     a_stale_observation_cannot_resolve_a_replacement,
+    earlier_observation_cannot_resolve_a_replacement_with_equal_time,
+    earlier_observation_cannot_resolve_a_replacement_after_clock_rollback,
+    delayed_duplicate_open_cannot_reopen_a_resolved_condition,
+    delayed_first_open_cannot_follow_a_recovery,
+    acknowledging_a_resolved_item_does_not_block_a_recurrence,
     two_evaluations_of_one_condition_open_one_item,
     the_dispatch_item_is_found_past_the_first_page,
 );
@@ -163,6 +168,20 @@ impl Kind {
         }
     }
 
+    /// What an evaluator reads before it observes the condition.
+    async fn sight(self, storage: &dyn Storage) -> Result<Sighting> {
+        match self {
+            Self::Disk => {
+                persist::sight_disk_floor(storage, principal(), DiskSubject::DataDirectory)
+                    .await
+                    .map(Sighting::Disk)
+            }
+            Self::Dispatch => persist::sight_dispatch_off(storage, caller(PROJECT))
+                .await
+                .map(Sighting::Dispatch),
+        }
+    }
+
     /// Evaluate with the condition present (`true`) or gone, observed at `at`.
     async fn evaluate(
         self,
@@ -170,16 +189,8 @@ impl Kind {
         present: bool,
         at: i64,
     ) -> Result<Option<Attention>> {
-        match self {
-            Self::Disk => {
-                let space = space(if present { 1 } else { 50 });
-                persist::disk_floor(storage, principal(), DiskSubject::DataDirectory, space, at)
-                    .await
-            }
-            Self::Dispatch => {
-                persist::dispatch_off(storage, caller(PROJECT), !present, waiting(2), at).await
-            }
-        }
+        let seen = self.sight(storage).await?;
+        seen.apply(storage, present, at).await
     }
 
     fn recovery(self) -> ResolutionReason {
@@ -188,6 +199,71 @@ impl Kind {
             Self::Dispatch => ResolutionReason::DispatchEnabled,
         }
     }
+}
+
+enum Sighting {
+    Disk(persist::DiskSighting),
+    Dispatch(persist::DispatchSighting),
+}
+
+impl Sighting {
+    async fn apply(
+        self,
+        storage: &dyn Storage,
+        present: bool,
+        at: i64,
+    ) -> Result<Option<Attention>> {
+        match self {
+            Self::Disk(seen) => {
+                let space = space(if present { 1 } else { 50 });
+                persist::disk_floor(storage, seen, space, at).await
+            }
+            Self::Dispatch(seen) => {
+                persist::dispatch_off(storage, seen, !present, waiting(2), at).await
+            }
+        }
+    }
+}
+
+/// One disk evaluation with nothing between its sighting and its write.
+async fn disk(
+    storage: &dyn Storage,
+    subject: DiskSubject,
+    space: FilesystemSpace,
+    at: i64,
+) -> Result<Option<Attention>> {
+    let seen = persist::sight_disk_floor(storage, principal(), subject).await?;
+    persist::disk_floor(storage, seen, space, at).await
+}
+
+/// The same for dispatch.
+async fn dispatch(
+    storage: &dyn Storage,
+    project: &str,
+    enabled: bool,
+    work: Option<WaitingWork>,
+    at: i64,
+) -> Result<Option<Attention>> {
+    let seen = persist::sight_dispatch_off(storage, caller(project)).await?;
+    persist::dispatch_off(storage, seen, enabled, work, at).await
+}
+
+fn refused_out_of_date(result: &Result<Option<Attention>>) {
+    assert!(
+        matches!(result, Err(StoreError::InvalidAttention(m)) if m == "observation is out of date"),
+        "{result:?}"
+    );
+}
+
+fn refused_replaced(result: &Result<Option<Attention>>, seen: &Attention) {
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::StaleAttentionRevision { id, expected, actual })
+                if *id == seen.id && *expected == seen.revision && *actual != Some(seen.revision)
+        ),
+        "{result:?}"
+    );
 }
 
 async fn rows(storage: &dyn Storage, project: &str) -> Vec<Attention> {
@@ -254,15 +330,9 @@ async fn each_kind_opens_once_resolves_once_and_recurs(store: Store) {
     }
     // Only the decisions' own thresholds move a row: inside the disk band the
     // open item stays, and losing the waiting work resolves the dispatch one.
-    let disk = persist::disk_floor(
-        s,
-        principal(),
-        DiskSubject::DataDirectory,
-        space(6),
-        T + 600,
-    );
-    assert_eq!(disk.await.unwrap(), None);
-    let gone = persist::dispatch_off(s, caller(PROJECT), false, None, T + 600)
+    let inside = disk(s, DiskSubject::DataDirectory, space(6), T + 600);
+    assert_eq!(inside.await.unwrap(), None);
+    let gone = dispatch(s, PROJECT, false, None, T + 600)
         .await
         .unwrap()
         .unwrap();
@@ -294,12 +364,12 @@ async fn only_the_evaluated_disk_subject_changes(store: Store) {
     ];
     let mut opened = Vec::new();
     for subject in &subjects {
-        let row = persist::disk_floor(s, principal(), subject.clone(), space(1), T).await;
+        let row = disk(s, subject.clone(), space(1), T).await;
         opened.push(row.unwrap().unwrap());
     }
     assert_eq!(rows(s, "").await, opened);
 
-    let resolved = persist::disk_floor(s, principal(), subjects[1].clone(), space(50), T + 1)
+    let resolved = disk(s, subjects[1].clone(), space(50), T + 1)
         .await
         .unwrap()
         .unwrap();
@@ -313,10 +383,10 @@ async fn only_the_evaluated_disk_subject_changes(store: Store) {
 
 async fn projects_and_the_daemon_scope_are_separate(store: Store) {
     let s = store.port();
-    let disk = Kind::Disk.evaluate(s, true, T).await.unwrap().unwrap();
+    let on_disk = Kind::Disk.evaluate(s, true, T).await.unwrap().unwrap();
     let mut opened = Vec::new();
     for project in ["p1", "p2"] {
-        let row = persist::dispatch_off(s, caller(project), false, waiting(3), T).await;
+        let row = dispatch(s, project, false, waiting(3), T).await;
         let row = row.unwrap().unwrap();
         assert_eq!(
             row.facts,
@@ -327,13 +397,13 @@ async fn projects_and_the_daemon_scope_are_separate(store: Store) {
         );
         opened.push(row);
     }
-    persist::dispatch_off(s, caller("p1"), true, waiting(3), T + 1)
+    dispatch(s, "p1", true, waiting(3), T + 1)
         .await
         .unwrap()
         .unwrap();
     let store = store.reopen().await;
     let s = store.port();
-    assert_eq!(rows(s, "").await, vec![disk]);
+    assert_eq!(rows(s, "").await, vec![on_disk]);
     assert!(rows(s, "p1").await[0].resolution.is_some());
     assert_eq!(rows(s, "p2").await, vec![opened[1].clone()]);
 }
@@ -469,23 +539,24 @@ async fn interleaved<F: Future>(
 async fn an_acknowledgement_that_wins_the_race_is_kept(store: Store) {
     let s = store.port();
     for kind in KINDS {
-        // Acknowledged in the millisecond of the observation: resolve now.
-        let opened = kind.evaluate(s, true, T).await.unwrap().unwrap();
-        let ack = acknowledge(s, &opened, kind.scope(), T + 10);
-        let (resolved, acked) = interleaved(s, kind, false, T + 10, ack).await;
-        let (resolved, acked) = (resolved.unwrap().unwrap(), acked.unwrap());
-        assert_eq!(resolved.acknowledgement, acked.acknowledgement);
-        assert_eq!(resolved.revision.get(), 3);
+        // In the millisecond of the observation, and after it.
+        for (opened_at, acked_at) in [(T, T + 10), (T + 100, T + 111)] {
+            let opened = kind.evaluate(s, true, opened_at).await.unwrap().unwrap();
+            let ack = acknowledge(s, &opened, kind.scope(), acked_at);
+            let (stale, acked) = interleaved(s, kind, false, opened_at + 10, ack).await;
+            let acked = acked.unwrap();
+            refused_replaced(&stale, &opened);
+            assert_eq!(rows(s, kind.scope()).await.last(), Some(&acked));
 
-        // Acknowledged after the observation: the next evaluation resolves.
-        let opened = kind.evaluate(s, true, T + 20).await.unwrap().unwrap();
-        let ack = acknowledge(s, &opened, kind.scope(), T + 31);
-        let (stale, acked) = interleaved(s, kind, false, T + 30, ack).await;
-        let acked = acked.unwrap();
-        refused_backwards(stale);
-        assert_eq!(rows(s, kind.scope()).await.last(), Some(&acked));
-        let next = kind.evaluate(s, false, T + 60).await.unwrap().unwrap();
-        assert_eq!(next.acknowledgement, acked.acknowledgement);
+            // The next evaluation sees the acknowledgement and resolves.
+            let next = kind
+                .evaluate(s, false, opened_at + 60)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.acknowledgement, acked.acknowledgement);
+            assert_eq!(next.revision.get(), 3);
+        }
     }
 }
 
@@ -516,18 +587,83 @@ async fn a_resolution_that_wins_the_race_refuses_the_stale_acknowledgement(store
 }
 
 async fn a_stale_observation_cannot_resolve_a_replacement(store: Store) {
+    stale_recovery_is_refused(store, T + 30).await;
+}
+
+async fn earlier_observation_cannot_resolve_a_replacement_with_equal_time(store: Store) {
+    stale_recovery_is_refused(store, T + 10).await;
+}
+
+async fn earlier_observation_cannot_resolve_a_replacement_after_clock_rollback(store: Store) {
+    stale_recovery_is_refused(store, T + 5).await;
+}
+
+/// A recovery observed at `T + 10` while item 1 was open, written after item 1
+/// was resolved and item 2 opened at `replaced_at`.
+async fn stale_recovery_is_refused(store: Store, replaced_at: i64) {
+    let s = store.port();
+    for kind in KINDS {
+        let original = kind.evaluate(s, true, T).await.unwrap().unwrap();
+        let (stale, replacement) = interleaved(s, kind, false, T + 10, async {
+            kind.evaluate(s, false, T + 10).await.unwrap().unwrap();
+            kind.evaluate(s, true, replaced_at).await.unwrap().unwrap()
+        })
+        .await;
+        refused_replaced(&stale, &original);
+        let rows = rows(s, kind.scope()).await;
+        assert_eq!(rows.len(), 2, "{kind:?}");
+        assert_eq!(rows[1], replacement, "{kind:?}");
+    }
+}
+
+/// The condition was seen present while its item was open. Writing that after
+/// the recovery must not open the item again.
+async fn delayed_duplicate_open_cannot_reopen_a_resolved_condition(store: Store) {
     let s = store.port();
     for kind in KINDS {
         kind.evaluate(s, true, T).await.unwrap().unwrap();
-        let (stale, replacement) = interleaved(s, kind, false, T + 10, async {
-            kind.evaluate(s, false, T + 20).await.unwrap().unwrap();
-            kind.evaluate(s, true, T + 30).await.unwrap().unwrap()
-        })
-        .await;
-        refused_backwards(stale);
-        let rows = rows(s, kind.scope()).await;
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1], replacement);
+        let held = kind.sight(s).await.unwrap();
+        let resolved = kind.evaluate(s, false, T + 20).await.unwrap().unwrap();
+        assert_eq!(held.apply(s, true, T + 10).await.unwrap(), None, "{kind:?}");
+        assert_eq!(rows(s, kind.scope()).await, vec![resolved], "{kind:?}");
+    }
+}
+
+/// The observation saw no open item, but an item opened and resolved before it
+/// was written. That is told by the ids, with any times.
+async fn delayed_first_open_cannot_follow_a_recovery(store: Store) {
+    let s = store.port();
+    for kind in KINDS {
+        let mut expected = Vec::new();
+        // First with no history at all, then with a resolved item behind it.
+        for start in [T, T + 100] {
+            // Times of the delayed write: before, at and after the recovery.
+            let held = [
+                kind.sight(s).await.unwrap(),
+                kind.sight(s).await.unwrap(),
+                kind.sight(s).await.unwrap(),
+            ];
+            kind.evaluate(s, true, start).await.unwrap().unwrap();
+            expected.push(kind.evaluate(s, false, start + 10).await.unwrap().unwrap());
+            for (held, at) in held.into_iter().zip([start + 5, start + 10, start + 20]) {
+                refused_out_of_date(&held.apply(s, true, at).await);
+                assert_eq!(rows(s, kind.scope()).await, expected, "{kind:?} at={at}");
+            }
+        }
+    }
+}
+
+async fn acknowledging_a_resolved_item_does_not_block_a_recurrence(store: Store) {
+    let s = store.port();
+    for kind in KINDS {
+        kind.evaluate(s, true, T).await.unwrap().unwrap();
+        let resolved = kind.evaluate(s, false, T + 1).await.unwrap().unwrap();
+        let held = kind.sight(s).await.unwrap();
+        acknowledge(s, &resolved, kind.scope(), T + 2)
+            .await
+            .unwrap();
+        let again = held.apply(s, true, T + 3).await.unwrap().unwrap();
+        assert_eq!(again.id, 2, "{kind:?}");
     }
 }
 
@@ -568,8 +704,13 @@ async fn the_dispatch_item_is_found_past_the_first_page(store: Store) {
     })
     .await
     .unwrap();
+    let held = Kind::Dispatch.sight(s).await.unwrap();
     let opened = Kind::Dispatch.evaluate(s, true, T).await.unwrap().unwrap();
     assert_eq!(opened.id, MAX_ATTENTION_PAGE as u64 + 1);
     let resolved = Kind::Dispatch.evaluate(s, false, T + 1).await.unwrap();
     assert_eq!(resolved.map(|r| r.id), Some(opened.id));
+    // The write looks past the first page too.
+    refused_out_of_date(&held.apply(s, true, T + 2).await);
+    let again = Kind::Dispatch.evaluate(s, true, T + 3).await.unwrap();
+    assert_eq!(again.map(|r| r.id), Some(opened.id + 1));
 }
