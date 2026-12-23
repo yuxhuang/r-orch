@@ -337,15 +337,51 @@ pub(super) fn read_event_gaps(
         "SELECT after_seq, dropped FROM run_event_gaps
          WHERE project_id = ?1 AND run_id = ?2 ORDER BY after_seq",
     )?;
-    let rows = select.query_map(params![project, run], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-    })?;
+    decode_gaps(select.query(params![project, run])?)
+}
+
+/// Reads at most `limit` gaps, ordered by start. Start with `None` and pass
+/// the last row's `after_seq` as the next exclusive cursor. A short page
+/// ends the scan. Zero requests no rows. Keep all pages on one snapshot.
+#[allow(
+    dead_code,
+    reason = "the bounded gap reader has no production caller yet"
+)]
+fn read_event_gap_page(
+    conn: &Connection,
+    project: &str,
+    run: &str,
+    after: Option<u64>,
+    limit: usize,
+) -> Result<Vec<EventGap>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = bound(limit)?;
+    if let Some(after) = after {
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(Vec::new());
+        };
+        let mut select = conn.prepare_cached(
+            "SELECT after_seq, dropped FROM run_event_gaps
+             WHERE project_id = ?1 AND run_id = ?2 AND after_seq > ?3
+             ORDER BY after_seq LIMIT ?4",
+        )?;
+        return decode_gaps(select.query(params![project, run, after, limit])?);
+    }
+    let mut select = conn.prepare_cached(
+        "SELECT after_seq, dropped FROM run_event_gaps
+         WHERE project_id = ?1 AND run_id = ?2 ORDER BY after_seq LIMIT ?3",
+    )?;
+    decode_gaps(select.query(params![project, run, limit])?)
+}
+
+fn decode_gaps(mut rows: rusqlite::Rows<'_>) -> Result<Vec<EventGap>> {
     let mut gaps = Vec::new();
-    for row in rows {
-        let (after_seq, dropped) = row?;
+    while let Some(row) = rows.next()? {
         gaps.push(EventGap {
-            after_seq: unsigned(after_seq, "gap start")?,
-            dropped: unsigned(dropped, "gap count")?,
+            after_seq: unsigned(row.get(0)?, "gap start")?,
+            dropped: unsigned(row.get(1)?, "gap count")?,
         });
     }
     Ok(gaps)
