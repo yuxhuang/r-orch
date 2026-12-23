@@ -2329,8 +2329,8 @@ fn renewal_failure_keeps_typed_primary_and_cleanup() {
     ));
 }
 
-// Plain write injects only the new mail acknowledgment. All admitted lifecycle
-// writes retain the existing owned settlement entry point without interception.
+// Injects only the mail acknowledgment: the first daemon-owned Entities write
+// of a Running run. Every other write passes through.
 struct MailFault {
     inner: Arc<dyn Storage>,
     mode: &'static str,
@@ -2347,8 +2347,20 @@ impl Storage for MailFault {
         lane: Lane,
         work: WriteWork,
     ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
         if lane != Lane::Entities {
-            return self.inner.write(caller, lane, work).await;
+            return self
+                .inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await;
         }
         let view = self.inner.read(caller.clone()).await?;
         let running = matches!(view.get(EntityKind::Run, "run_0000001").await?,
@@ -2360,7 +2372,10 @@ impl Storage for MailFault {
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
         {
-            return self.inner.write(caller, lane, work).await;
+            return self
+                .inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await;
         }
         if self.mode == "before" {
             return Err(StoreError::Backend(orch_core::Error::other(
@@ -2395,7 +2410,9 @@ impl Storage for MailFault {
                 })
                 .await?;
         }
-        self.inner.write(caller, lane, work).await?;
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await?;
         if self.mode == "after" {
             return Err(StoreError::Backend(orch_core::Error::other(
                 "mail after callback",
@@ -2403,18 +2420,8 @@ impl Storage for MailFault {
         }
         Ok(())
     }
-    async fn write_daemon_owned(
-        &self,
-        caller: Caller,
-        lane: Lane,
-        work: WriteWork,
-        evidence: Arc<dyn CommitEvidence>,
-    ) -> orch_core::store::Result<()> {
-        self.inner
-            .write_daemon_owned(caller, lane, work, evidence)
-            .await
-    }
 }
+
 #[tokio::test]
 async fn independent_mail_write_failure_gates_admission_with_native_custody_retained() {
     mailbox_faults(Some(false)).await;

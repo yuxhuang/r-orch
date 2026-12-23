@@ -539,15 +539,32 @@ impl Storage for FaultStorage {
         work: WriteWork,
         evidence: Arc<dyn orch_core::store::CommitEvidence>,
     ) -> orch_core::store::Result<()> {
-        self.inner
-            .write_daemon_owned(caller, lane, work, evidence)
-            .await
+        // Claims is the owned Running publication: its answer is faulted like
+        // any other. The barriers pass through.
+        if lane != Lane::Claims {
+            return self
+                .inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await;
+        }
+        self.faulted(caller, lane, work, Some(evidence)).await
     }
     async fn write(
         &self,
         caller: Caller,
         lane: Lane,
         work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.faulted(caller, lane, work, None).await
+    }
+}
+impl FaultStorage {
+    async fn faulted(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Option<Arc<dyn orch_core::store::CommitEvidence>>,
     ) -> orch_core::store::Result<()> {
         self.writes.fetch_add(1, Ordering::SeqCst);
         let work: WriteWork = if self.mode == 2 {
@@ -560,7 +577,14 @@ impl Storage for FaultStorage {
         } else {
             work
         };
-        self.inner.write(caller.clone(), lane, work).await?;
+        match evidence {
+            Some(evidence) => {
+                self.inner
+                    .write_daemon_owned(caller.clone(), lane, work, evidence)
+                    .await?
+            }
+            None => self.inner.write(caller.clone(), lane, work).await?,
+        }
         if matches!(self.mode, 4..=6 | 8) {
             let mode = self.mode;
             self.inner
@@ -2607,11 +2631,7 @@ impl Storage for RunningReceiptGate {
         work: WriteWork,
     ) -> orch_core::store::Result<()> {
         self.inner.write(caller, lane, work).await?;
-        let settled = self.settled.lock().unwrap().take();
-        if let Some(settled) = settled {
-            settled.send(()).unwrap();
-            self.receipt.notified().await;
-        }
+        self.hold_receipt().await;
         Ok(())
     }
     async fn write_daemon_owned(
@@ -2623,7 +2643,19 @@ impl Storage for RunningReceiptGate {
     ) -> orch_core::store::Result<()> {
         self.inner
             .write_daemon_owned(caller, lane, work, evidence)
-            .await
+            .await?;
+        self.hold_receipt().await;
+        Ok(())
+    }
+}
+impl RunningReceiptGate {
+    /// Hold the answer of the first write, which is the publication.
+    async fn hold_receipt(&self) {
+        let settled = self.settled.lock().unwrap().take();
+        if let Some(settled) = settled {
+            settled.send(()).unwrap();
+            self.receipt.notified().await;
+        }
     }
 }
 

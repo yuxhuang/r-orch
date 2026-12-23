@@ -100,7 +100,8 @@ impl CountWrites {
         let cut = Arc::new(Cut {
             control,
             fault: CommitFault::CommittedUnknown,
-            submission: 1,
+            // The confirmation barrier is the first daemon-owned write.
+            submission: 2,
             finish: true,
             expect_removal: false,
             entered: Notify::new(),

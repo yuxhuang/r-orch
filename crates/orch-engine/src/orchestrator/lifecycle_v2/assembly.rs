@@ -8,8 +8,8 @@ use orch_core::{
     process::{HeldProcessManager, SpawnAdmission},
     storage::ConfigStore,
     store::{
-        Caller, Entity, EntityKind, Filter, Lane, PageRequest, ReadSnapshot, Record, Storage,
-        StorageExt, StoreError,
+        Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, ReadSnapshot,
+        Record, Storage, StoreError, UnitOfWork,
     },
     template::{GoalContext, GoalTaskRow, RetryContext},
     workspace::TaskWorkspaceManager,
@@ -22,8 +22,10 @@ use orch_infra::template::{
 use super::coordinator::{self, Dependencies};
 use super::{cancel, pause};
 use crate::container::{
-    RetryDiagnosticScratch, finish_spool::port::FinishSpool, held_launch::Factory,
-    restart_authority::Authority,
+    RetryDiagnosticScratch,
+    finish_spool::port::FinishSpool,
+    held_launch::Factory,
+    restart_authority::{Authority, RenewError},
 };
 
 pub(crate) struct TrustedNormalSource {
@@ -624,6 +626,7 @@ async fn rows(view: &dyn ReadSnapshot, filter: Filter) -> Result<Vec<Record>, St
 /// child exists. Reads never acknowledge mail or reconstruct process authority.
 pub(super) async fn prepare(
     deps: &Dependencies,
+    claimed: &super::coordinator::preparing::Claimed<'_>,
     task: &Task,
     agent: &Agent,
     workspace: &str,
@@ -655,8 +658,10 @@ pub(super) async fn prepare(
     if effective.prompt_mode == Some(PromptMode::Eco) {
         crate::prompt_mode::check_agent_candidate(&config, &agent.id, &agent.name, &effective)?;
     }
+    let view = claimed.snapshot("prompt").await?;
+    // Observed after the open, which can have waited: nothing that expired
+    // during the wait is put in the prompt (#935).
     let now = deps.clock.now_ms();
-    let view = deps.storage.read(deps.caller.clone()).await?;
     let mut context = indexmap::IndexMap::new();
     for row in rows(view.as_ref(), Filter::Context).await? {
         if let Entity::Context(entry) = row.entity {
@@ -846,16 +851,56 @@ pub(crate) fn effective_agent_config(agent: &Agent, config: &OrchestratorConfig)
     effective
 }
 
+/// The exact messages one acknowledgment staged, before and after.
+struct Acknowledgment {
+    caller: orch_core::store::Caller,
+    staged: std::sync::Mutex<Option<Vec<(Record, Record)>>>,
+}
+
+#[async_trait::async_trait]
+impl CommitEvidence for Acknowledgment {
+    async fn committed(&self, view: &dyn ReadSnapshot) -> orch_core::store::Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
+        let Some(staged) = self
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Ok(false);
+        };
+        // One unit: every row is as written, or every row is as it was. A unit
+        // that delivered nothing has nothing to lose.
+        let (mut written, mut untouched) = (0, 0);
+        for (before, after) in &staged {
+            let actual = view.get(EntityKind::Message, after.entity.id()).await?;
+            written += usize::from(actual.as_ref() == Some(after));
+            untouched += usize::from(actual.as_ref() == Some(before));
+        }
+        if written == staged.len() {
+            Ok(true)
+        } else if untouched == staged.len() {
+            Ok(false)
+        } else {
+            Err(StoreError::StaleEpoch)
+        }
+    }
+}
+
 /// Only the owner of a confirmed released launch acknowledges the exact prompt
 /// snapshot. A replaced message or a later arrival belongs to another prompt.
-/// Unknown write outcomes stop the lifecycle; never retry a possibly committed
-/// acknowledgment or turn it into permission to launch another child.
+/// One daemon-owned write, ordered with the stop of a bound runtime (#935): a
+/// busy writer is waited for, and the unit is never submitted twice, so it never
+/// turns into permission to launch another child.
 pub(super) async fn acknowledge(
     deps: &Dependencies,
     run: &Record,
     lease: &orch_core::store::leases::Lease,
     mail: Vec<Record>,
-) -> Result<(), StoreError> {
+    authority: Option<&Authority>,
+) -> Result<(), RenewError> {
     if mail.is_empty() {
         return Ok(());
     }
@@ -864,9 +909,17 @@ pub(super) async fn acknowledge(
     let task_id = lease.task.clone();
     let agent_id = lease.agent.clone();
     let lease = lease.clone();
-    let delivered = deps.storage.transaction(deps.caller.clone(), Lane::Entities, move |unit| {
+    let evidence = Arc::new(Acknowledgment {
+        caller: deps.caller.clone(),
+        staged: Default::default(),
+    });
+    let stage = evidence.clone();
+    let work = Box::new(move |unit: &mut dyn UnitOfWork| {
         if unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&run)
-            || unit.get_lease(&lease.task)?.as_ref().is_none_or(|current| !super::start::same_lease(current, &lease))
+            || unit
+                .get_lease(&lease.task)?
+                .as_ref()
+                .is_none_or(|current| !super::start::same_lease(current, &lease))
             || !matches!(unit.get(EntityKind::Task, &lease.task)?, Some(Record {entity:Entity::Task(task),..})
                 if task.status == orch_domain::TaskStatus::InProgress && task.assignee.as_deref() == Some(lease.agent.as_str()))
             || !matches!(unit.get(EntityKind::Agent, &lease.agent)?, Some(Record {entity:Entity::Agent(agent),..})
@@ -888,15 +941,41 @@ pub(super) async fn acknowledge(
             }
             message.status = orch_domain::MessageStatus::Delivered;
             message.delivered_at = Some(now.clone());
-            delivered.push(message.id.clone());
-            unit.update(Entity::Message(message), expected.revision)?;
+            let written = unit.update(Entity::Message(message), expected.revision)?;
+            delivered.push((expected, written));
         }
-        Ok(delivered)
-    }).await?;
-    for message_id in delivered {
+        *stage.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(delivered);
+        Ok(())
+    });
+    let caller = deps.caller.clone();
+    match authority {
+        Some(authority) => {
+            authority
+                .fenced_owned(
+                    deps.storage.as_ref(),
+                    caller,
+                    Lane::Entities,
+                    work,
+                    evidence.clone(),
+                )
+                .await?
+        }
+        None => {
+            deps.storage
+                .write_daemon_owned(caller, Lane::Entities, work, evidence.clone())
+                .await?
+        }
+    }
+    let delivered = evidence
+        .staged
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    for (_, written) in delivered {
         deps.events
             .emit(orch_domain::OrchestratorEvent::MessageDelivered {
-                message_id,
+                message_id: written.entity.id().to_owned(),
                 to_agent_id: agent_id.clone(),
                 task_id: task_id.clone(),
             });

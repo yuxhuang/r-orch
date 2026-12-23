@@ -1,6 +1,9 @@
 //! Live custody of an already-settled finish's workspace removal.
 use super::{Dependencies, Error, Owner, Result, StoreError};
-use crate::orchestrator::lifecycle_v2::completion::{Effects, cleanup};
+use crate::orchestrator::lifecycle_v2::{
+    completion::{Effects, cleanup},
+    read_open::{self, Window},
+};
 use orch_core::store::{intents::Intent, leases::Lease};
 use std::{
     collections::BTreeMap,
@@ -34,7 +37,13 @@ impl PendingDisposal {
         }
     }
 
-    async fn attempt(&self, deps: &Dependencies, finish: &Owner) -> Result<()> {
+    async fn attempt(
+        &self,
+        deps: &Dependencies,
+        finish: &Owner,
+        window: &mut Window,
+        stopping: &CancellationToken,
+    ) -> Result<()> {
         if self.ack_pending {
             finish
                 .acknowledge_workspace_finish(&self.lease.run, self.intent.id)
@@ -44,14 +53,25 @@ impl PendingDisposal {
                     primary: None,
                 })?;
         }
-        let view = deps.storage.read(deps.caller.clone()).await?;
+        let view = read_open::open(
+            deps.storage.as_ref(),
+            &deps.caller,
+            "intent",
+            window,
+            stopping,
+            None,
+        )
+        .await
+        .map_err(StoreError::from)?
+        .view;
         let actual = view
             .read_intent(self.intent.id)
             .await?
             .ok_or(StoreError::StaleEpoch)?;
         drop(view);
         if actual == self.intent {
-            cleanup(deps, &self.lease, &self.effects, Some(self.intent.clone())).await?;
+            let intent = Some(self.intent.clone());
+            cleanup(deps, &self.lease, &self.effects, intent, window, stopping).await?;
         } else if actual.done_at.is_none()
             || actual.created_at != self.intent.created_at
             || actual.payload != self.intent.payload
@@ -130,7 +150,9 @@ impl Disposals {
         finish: &Owner,
         resolution: Resolution,
     ) -> Result<()> {
-        self.attempt(deps, finish, &resolution.pending).await
+        let window = &mut Window::default();
+        self.attempt(deps, finish, &resolution.pending, window)
+            .await
     }
 
     async fn attempt(
@@ -138,11 +160,14 @@ impl Disposals {
         deps: &Dependencies,
         finish: &Owner,
         pending: &PendingDisposal,
+        window: &mut Window,
     ) -> Result<()> {
         if self.stopping.is_cancelled() {
             return Err(Error::Stopped);
         }
-        pending.attempt(deps, finish).await?;
+        pending
+            .attempt(deps, finish, window, &self.stopping)
+            .await?;
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -186,8 +211,10 @@ impl Disposals {
                 }
             }
         }
+        // One retry window for this disposal's opens, not one per attempt.
+        let mut window = Window::default();
         for attempt in 1..=ATTEMPTS {
-            match self.attempt(deps, finish, &pending).await {
+            match self.attempt(deps, finish, &pending, &mut window).await {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if attempt == ATTEMPTS
