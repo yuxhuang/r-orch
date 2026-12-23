@@ -158,6 +158,8 @@ impl<T> Schedule<T> {
 struct Gate {
     #[cfg(any(test, feature = "test-support"))]
     synthetic_commit: Arc<Mutex<Option<super::test_support::CommitFault>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    synthetic_expiry: Arc<AtomicBool>,
     /// Armed only around the executor's COMMIT. The commit hook turns every
     /// other commit into a rollback and the statement into an error.
     committing: Arc<AtomicBool>,
@@ -337,6 +339,8 @@ impl Gate {
         let gate = Arc::new(Self {
             #[cfg(any(test, feature = "test-support"))]
             synthetic_commit: Arc::new(Mutex::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
+            synthetic_expiry: Arc::default(),
             committing: Arc::default(),
             transactions: Arc::default(),
             rolled_back: AtomicBool::new(false),
@@ -487,16 +491,24 @@ fn execute_episode<T>(
     state.begin_transaction();
     episode.outcome(WriteOutcome::Unknown, None);
     transaction.set_drop_behavior(DropBehavior::Ignore);
-    if let Err(error) = episode.check(now()) {
-        return Err(finish_abandoned(
-            connection,
-            gate,
-            state,
-            episode,
-            transaction,
-            error,
-            now,
-        ));
+    let admitted = episode.check(now());
+    #[cfg(any(test, feature = "test-support"))]
+    let admitted = admitted.and_then(|()| {
+        if gate.synthetic_expiry.swap(false, Ordering::SeqCst) {
+            return Err(SqliteError::Overloaded);
+        }
+        Ok(())
+    });
+    if let Err(error) = admitted {
+        let error = finish_abandoned(connection, gate, state, episode, transaction, error, now);
+        // The callback was never entered. A failed rollback replaces the
+        // overload, and an unproven one leaves the outcome Unknown.
+        if matches!(error, SqliteError::Overloaded)
+            && episode.snapshot().0 == WriteOutcome::RolledBack
+        {
+            episode.mark_refused_unentered();
+        }
+        return Err(error);
     }
     // The guard accounts actual SQL changes even if adapter code unwinds. It
     // outlives transaction cleanup and counts a COMMIT retry only once.
@@ -985,7 +997,10 @@ impl<'a> Writer<'a> {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(in crate::sqlite) fn synthetic_control(&self) -> super::test_support::CommitControl {
-        super::test_support::CommitControl::new(self.gate.synthetic_commit.clone())
+        super::test_support::CommitControl::new(
+            self.gate.synthetic_commit.clone(),
+            self.gate.synthetic_expiry.clone(),
+        )
     }
 
     #[cfg(test)]

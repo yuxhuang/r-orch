@@ -72,6 +72,9 @@ struct Progress {
     code: Option<RetryCode>,
     accounting: WriteAccounting,
     commit_attempted: bool,
+    /// The recorded outcome is a clean rollback of a request refused at its
+    /// deadline before its callback. Every newer outcome withdraws it.
+    refused_unentered: bool,
     pending_delay: Option<Duration>,
     settlement_failed: bool,
 }
@@ -121,6 +124,7 @@ impl Episode {
                     code: None,
                     accounting: WriteAccounting::default(),
                     commit_attempted: false,
+                    refused_unentered: false,
                     pending_delay: None,
                     settlement_failed: false,
                 }),
@@ -182,6 +186,22 @@ impl Episode {
         p.code = None;
         p.accounting = WriteAccounting::default();
         p.commit_attempted = false;
+        p.refused_unentered = false;
+    }
+    /// Record that the rolled back attempt never entered its callback.
+    pub(super) fn mark_refused_unentered(&self) {
+        self.inner
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refused_unentered = true;
+    }
+    pub(in crate::sqlite) fn refused_unentered(&self) -> bool {
+        self.inner
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refused_unentered
     }
     pub(super) fn mark_commit_attempted(&self) {
         self.inner
@@ -215,6 +235,7 @@ impl Episode {
             return;
         }
         p.outcome = outcome;
+        p.refused_unentered = false;
         self.inner.phase.store(outcome as u8, Ordering::SeqCst);
         p.code = code;
     }
@@ -416,6 +437,22 @@ mod tests {
             drop(episode);
             state.check_retry_timeout(start + Duration::from_secs(61));
             assert!(state.claims_suppressed());
+        }
+    }
+
+    #[test]
+    fn an_unentered_refusal_does_not_outlive_its_outcome_or_attempt() {
+        let episode = Episode::new(FailureState::new(), None);
+        for newer in [true, false] {
+            episode.outcome(WriteOutcome::RolledBack, None);
+            episode.mark_refused_unentered();
+            assert!(episode.refused_unentered());
+            if newer {
+                episode.outcome(WriteOutcome::RolledBack, None);
+            } else {
+                episode.prepare();
+            }
+            assert!(!episode.refused_unentered());
         }
     }
 
