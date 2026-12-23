@@ -649,7 +649,7 @@ pub(super) struct NativePage {
 impl NativeSelection<'_> {
     fn family(&self) -> NativeResult<Family> {
         let family = match self.filter {
-            Filter::Context => Family::Context,
+            Filter::Context { .. } => Family::Context,
             Filter::Config => Family::Config,
             Filter::Templates => Family::Template,
             Filter::Goals { .. } => Family::Goal,
@@ -667,9 +667,15 @@ impl NativeSelection<'_> {
             (Entity::Goal(goal), Filter::Goals { status }) => {
                 status.is_none_or(|status| status == goal.status)
             }
-            (Entity::Context(_), Filter::Context)
-            | (Entity::Config(_), Filter::Config)
-            | (Entity::Template(_), Filter::Templates) => true,
+            (Entity::Context(entry), Filter::Context { live_at }) => {
+                live_at.as_deref().is_none_or(|now| {
+                    entry
+                        .expires_at
+                        .as_deref()
+                        .is_none_or(|deadline| deadline.as_bytes() >= now.as_bytes())
+                })
+            }
+            (Entity::Config(_), Filter::Config) | (Entity::Template(_), Filter::Templates) => true,
             _ => false,
         }
     }

@@ -555,6 +555,7 @@ pub async fn message_and_run_filters_stay_within_their_family(b: Backend) {
         let filter = Filter::Runs {
             task: task.map(str::to_owned),
             agent: agent.map(str::to_owned),
+            finished_since: None,
         };
         assert_size_one_pages(s, &filter, sort, &expected).await;
     }
@@ -578,7 +579,10 @@ pub async fn message_and_run_filters_stay_within_their_family(b: Backend) {
         ids(&list(
             s,
             owner("p"),
-            &Filter::Messages { recipient: None },
+            &Filter::Messages {
+                recipient: None,
+                participant: None
+            },
             &PageRequest::default()
         )
         .await),
@@ -589,7 +593,8 @@ pub async fn message_and_run_filters_stay_within_their_family(b: Backend) {
             s,
             owner("p"),
             &Filter::Messages {
-                recipient: Some("b".into())
+                recipient: Some("b".into()),
+                participant: None,
             },
             &PageRequest::default()
         )

@@ -201,7 +201,10 @@ fn a_damaged_message_is_stored_data_corruption() {
         // A page that meets the damage returns no partial page.
         let page = rig.reader("p").select(
             MessageSelection {
-                filter: &Filter::Messages { recipient: None },
+                filter: &Filter::Messages {
+                    recipient: None,
+                    participant: None,
+                },
                 sort: Sort::Default,
             },
             None,

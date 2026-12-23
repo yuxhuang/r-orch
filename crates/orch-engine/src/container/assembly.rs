@@ -1835,6 +1835,7 @@ mod tests {
                     &orch_core::store::Filter::Runs {
                         task: Some("tsk_asm0001".into()),
                         agent: None,
+                        finished_since: None,
                     },
                     &Default::default(),
                 )
@@ -2156,6 +2157,7 @@ defaults:
                 &orch_core::store::Filter::Runs {
                     task: Some("tsk_asm0001".into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &Default::default(),
             )
@@ -2460,6 +2462,7 @@ defaults:
                 &orch_core::store::Filter::Runs {
                     task: Some("tsk_asm0001".into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &Default::default(),
             )
@@ -3909,6 +3912,7 @@ mod inbound_tests {
                 &Filter::Runs {
                     task: Some(task.into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &PageRequest::default(),
             )
@@ -6332,7 +6336,13 @@ pub(crate) mod native_facade {
                             let mut messages = vec![];
                             // Exhaust the snapshot before updating rows: message status can
                             // change page membership, and no cursor crosses a write.
-                            for row in writer_rows(unit, Filter::Messages { recipient: None })? {
+                            for row in writer_rows(
+                                unit,
+                                Filter::Messages {
+                                    recipient: None,
+                                    participant: None,
+                                },
+                            )? {
                                 let Entity::Message(mut message) = row.entity else {
                                     return Err(StoreError::Unrepresentable);
                                 };
@@ -6855,9 +6865,15 @@ pub(crate) mod native_facade {
                 vec![message("msg_live001", "agent@worker")]
             );
             let view = facade.storage.read(facade.caller.clone()).await.unwrap();
-            let all = rows(view.as_ref(), Filter::Messages { recipient: None })
-                .await
-                .unwrap();
+            let all = rows(
+                view.as_ref(),
+                Filter::Messages {
+                    recipient: None,
+                    participant: None,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(
         all.iter()
             .filter(

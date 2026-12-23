@@ -17,6 +17,7 @@ fn runs(task: Option<&str>, agent: Option<&str>) -> Filter {
     Filter::Runs {
         task: task.map(str::to_owned),
         agent: agent.map(str::to_owned),
+        finished_since: None,
     }
 }
 

@@ -188,6 +188,7 @@ fn native_existing_run_usage_observations_survive_update_reorder_and_reopen() {
                 &Filter::Runs {
                     task: None,
                     agent: None,
+                    finished_since: None,
                 },
                 Sort::Id,
             ),

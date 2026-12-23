@@ -73,7 +73,7 @@ impl TestListener {
 }
 
 async fn socket_next(read: &mut BufReader<TcpStream>) -> Option<Frame> {
-    socket_next_within(read, Duration::from_secs(10)).await
+    socket_next_within(read, HANG_LIMIT).await
 }
 
 async fn socket_next_within(read: &mut BufReader<TcpStream>, limit: Duration) -> Option<Frame> {
@@ -84,7 +84,7 @@ async fn socket_next_within(read: &mut BufReader<TcpStream>, limit: Duration) ->
 }
 
 async fn socket_closed(read: &mut BufReader<TcpStream>) {
-    timeout(Duration::from_secs(10), async {
+    timeout(CLOSE_LIMIT, async {
         loop {
             match read_frame(read).await {
                 Ok(None) => return,
@@ -254,6 +254,11 @@ async fn incomplete_handshake_times_out_without_blocking_other_controllers() {
     hostile.write_all(b"{\"t\":").await.unwrap();
     // Establish a real controller while the hostile socket remains open.
     listener.healthy().await;
+    // Still open, so the controller did not wait for the hostile handshake to expire.
+    assert!(
+        matches!(hostile.try_read(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the healthy controller was served only after the incomplete hello was dropped"
+    );
     let mut read = BufReader::new(hostile);
     timeout(Duration::from_secs(17), async {
         assert!(read_frame(&mut read).await.unwrap().is_none());
@@ -323,7 +328,7 @@ async fn duplicate_message_after_reconnect_is_acked_without_reopening_delivered_
 }
 
 async fn socket_data(read: &mut BufReader<TcpStream>) -> Option<Frame> {
-    socket_data_within(read, Duration::from_secs(10)).await
+    socket_data_within(read, HANG_LIMIT).await
 }
 
 async fn socket_data_within(read: &mut BufReader<TcpStream>, limit: Duration) -> Option<Frame> {
@@ -754,8 +759,7 @@ async fn a_cancel_for_an_unreadable_mirror_is_retried_until_it_applies() {
     // acknowledges it, with no reconnect and no second cancel frame. Retries
     // back off 1 s, 2 s, 4 s, ... and on a loaded machine more than one may
     // have failed before the save above, so the ack can be several seconds
-    // away: wait longer than the 2 s per-frame deadline the rest of this file
-    // uses.
+    // away.
     listener
         .worker
         .ctx
@@ -765,7 +769,7 @@ async fn a_cancel_for_an_unreadable_mirror_is_retried_until_it_applies() {
         .await
         .unwrap();
     loop {
-        match socket_data_within(&mut read, Duration::from_secs(20)).await {
+        match socket_data(&mut read).await {
             Some(Frame::CancelAck { exec_key }) => {
                 assert_eq!(exec_key, "poison");
                 break;

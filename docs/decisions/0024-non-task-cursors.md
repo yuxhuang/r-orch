@@ -110,3 +110,27 @@
   vectors and the physical corpus (plan step 5) are not claimed.
 - The inline capacities are derived from the Task token's constants. The encoder (PR #376) confirms all nine rows of the
   spec's table, and the table needed no correction.
+
+## Amendment for T17 filter and time binding
+
+On 2026-12-23 (01:55:50 UTC), the owner approved E454 with “T17 - yes to both”.
+The AP1 approval covers three optional fields on existing storage filter variants for
+inactive protocol 3. The separate AP4 approval covers R51's write outcome rule.
+Protocol 2, activation, cursor limits, storage formats and any further port
+field, method or type fall outside the approval.
+
+Bind the presence and value of each [new filter
+field](0020-storage-consumer-contracts.md#amendment-for-t17-optional-filters) to
+the existing project, generation, family, filter and sort checks. Run cursors
+bind the original unsigned interval and captured instant independently of the
+derived cutoff. Context binds the captured lexical time, inbox binds its
+existing recipient and lexical time, and message lists bind the participant
+when supplied. Keep omitted-field bindings byte-identical. A changed filter
+returns `InvalidCursor`.
+
+Use the shared 17-byte protocol 3 time prefix for timed walks. It carries the
+captured instant and leaves the storage cursor opaque. A resumed run request
+supplies its original interval again. Take a fresh instant on a new walk.
+The storage cursor and complete wire cursor each have a 512-byte limit.
+Return a clear error if adding the prefix exceeds the wire limit. Keep the
+existing R10 cursor kind and valid same-query position rules.

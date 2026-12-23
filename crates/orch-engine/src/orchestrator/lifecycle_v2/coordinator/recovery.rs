@@ -127,6 +127,7 @@ impl<'a> PendingStarts<'a> {
         let filter = Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         };
         let mut request = PageRequest::default();
         let mut runs = Vec::new();

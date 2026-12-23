@@ -24,7 +24,9 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 
-const WAIT: Duration = Duration::from_secs(25);
+#[path = "common/hang.rs"]
+mod hang;
+const WAIT: Duration = hang::HANG_LIMIT;
 const POLL: Duration = Duration::from_millis(40);
 const TICK_MS: u64 = 100;
 

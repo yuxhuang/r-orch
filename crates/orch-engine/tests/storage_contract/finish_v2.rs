@@ -167,9 +167,13 @@ async fn state(storage: &dyn Storage, project: &str) -> State {
         Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         },
-        Filter::Messages { recipient: None },
-        Filter::Context,
+        Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
     ] {
@@ -237,9 +241,13 @@ fn unit_state(u: &dyn UnitOfWork) -> Result<State> {
         Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         },
-        Filter::Messages { recipient: None },
-        Filter::Context,
+        Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
     ] {

@@ -22,6 +22,10 @@ use tokio::{
     sync::Semaphore,
 };
 
+#[path = "support/hang.rs"]
+mod hang;
+use hang::{CLOSE_LIMIT, HANG_LIMIT};
+
 struct Issuer;
 impl PeerAuthority for Issuer {
     fn link(&self, _: &str) -> orch_core::store::Result<Box<dyn PeerLink>> {
@@ -308,10 +312,17 @@ impl Fixture {
     }
 }
 async fn recv(peer: &mut BufReader<TcpStream>) -> Option<Frame> {
-    tokio::time::timeout(Duration::from_secs(3), read_frame(peer))
+    let began = std::time::Instant::now();
+    let frame = tokio::time::timeout(HANG_LIMIT, read_frame(peer))
         .await
         .unwrap()
-        .unwrap()
+        .unwrap();
+    assert!(
+        frame.is_some() || began.elapsed() < CLOSE_LIMIT,
+        "closed only after {:?}",
+        began.elapsed()
+    );
+    frame
 }
 async fn send(peer: &mut BufReader<TcpStream>, frame: Frame) {
     write_frame(peer.get_mut(), &frame).await.unwrap();
@@ -592,7 +603,7 @@ async fn shutdown_joins_native_phase_before_owner_shutdown_or_metadata_cleanup()
     let mut peer = connect(&runtime, true).await;
     f.owner.block.store(true, Ordering::SeqCst);
     send(&mut peer, submit("retained", "local")).await;
-    tokio::time::timeout(Duration::from_secs(3), f.owner.entered.acquire())
+    tokio::time::timeout(HANG_LIMIT, f.owner.entered.acquire())
         .await
         .unwrap()
         .unwrap()
@@ -606,7 +617,7 @@ async fn shutdown_joins_native_phase_before_owner_shutdown_or_metadata_cleanup()
     assert!(!f.owner.stopped.load(Ordering::SeqCst));
     assert!(f.paths.remotes_dir().join("_listener.json").exists());
     f.owner.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(3), shutdown)
+    tokio::time::timeout(HANG_LIMIT, shutdown)
         .await
         .unwrap()
         .unwrap();
@@ -741,7 +752,7 @@ async fn direct_drop_revokes_and_drains_native_owner() {
     drop(runtime);
     assert!(!f.owner.admissions.lock().unwrap()[0].is_open());
     assert!(recv(&mut peer).await.is_none());
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while !f.owner.stopped.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -761,7 +772,7 @@ async fn cancelled_shutdown_retains_admitted_phase_and_revocation() {
     let mut peer = connect(&runtime, true).await;
     f.owner.block.store(true, Ordering::SeqCst);
     send(&mut peer, submit("pending", "local")).await;
-    tokio::time::timeout(Duration::from_secs(3), f.owner.entered.acquire())
+    tokio::time::timeout(HANG_LIMIT, f.owner.entered.acquire())
         .await
         .unwrap()
         .unwrap()
@@ -776,7 +787,7 @@ async fn cancelled_shutdown_retains_admitted_phase_and_revocation() {
     assert!(shutdown.await.unwrap_err().is_cancelled());
     assert!(!f.owner.admissions.lock().unwrap()[0].is_open());
     f.owner.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while !f.owner.stopped.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -799,7 +810,7 @@ async fn direct_drop_during_phase_revokes_immediately_without_aborting_write() {
     let mut peer = connect(&runtime, true).await;
     f.owner.block.store(true, Ordering::SeqCst);
     send(&mut peer, submit("pending", "local")).await;
-    tokio::time::timeout(Duration::from_secs(3), f.owner.entered.acquire())
+    tokio::time::timeout(HANG_LIMIT, f.owner.entered.acquire())
         .await
         .unwrap()
         .unwrap()
@@ -812,7 +823,7 @@ async fn direct_drop_during_phase_revokes_immediately_without_aborting_write() {
     assert!(f.paths.remotes_dir().join("_listener.json").exists());
     f.owner.release.add_permits(1);
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), cleanup.drain())
+        tokio::time::timeout(HANG_LIMIT, cleanup.drain())
             .await
             .unwrap()
             .is_empty()
@@ -829,7 +840,7 @@ async fn normal_disconnect_revokes_only_its_session() {
     let peer = connect(&runtime, true).await;
     let original = f.owner.admissions.lock().unwrap()[0].clone();
     drop(peer);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while f.owner.disconnected.lock().unwrap().is_empty() {
             tokio::task::yield_now().await;
         }
@@ -876,7 +887,7 @@ async fn cancelled_and_concurrent_cleanup_retain_all_typed_failures() {
     f.owner.block_shutdown.store(true, Ordering::SeqCst);
     let cleanup = f.owner.cleanup.lock().unwrap()[0].clone();
     let shutdown = tokio::spawn(runtime.shutdown());
-    tokio::time::timeout(Duration::from_secs(3), f.owner.shutdown_entered.acquire())
+    tokio::time::timeout(HANG_LIMIT, f.owner.shutdown_entered.acquire())
         .await
         .unwrap()
         .unwrap()
@@ -892,7 +903,7 @@ async fn cancelled_and_concurrent_cleanup_retain_all_typed_failures() {
     );
     drop(cancelled);
     f.owner.shutdown_release.add_permits(1);
-    let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (first, second) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(cleanup.drain(), cleanup.drain())
     })
     .await
@@ -936,7 +947,7 @@ async fn metadata_cleanup_failures_remain_typed_with_owner_failures() {
     tokio::fs::create_dir(&status).await.unwrap();
     let cleanup = f.owner.cleanup.lock().unwrap()[0].clone();
     drop(runtime);
-    let errors = tokio::time::timeout(Duration::from_secs(3), cleanup.drain())
+    let errors = tokio::time::timeout(HANG_LIMIT, cleanup.drain())
         .await
         .unwrap();
     assert_eq!(errors.len(), 4);
@@ -967,7 +978,7 @@ async fn native_session_cleanup_join_failure_is_retained_by_owner() {
     let cleanup = f.owner.cleanup.lock().unwrap()[0].clone();
     drop(runtime);
     assert!(!f.owner.admissions.lock().unwrap()[0].is_open());
-    let errors = tokio::time::timeout(Duration::from_secs(3), cleanup.drain())
+    let errors = tokio::time::timeout(HANG_LIMIT, cleanup.drain())
         .await
         .unwrap();
     assert_eq!(errors.len(), 1);
@@ -1004,7 +1015,7 @@ async fn prepared_drop_retains_owner_cleanup_without_accepting() {
     let runtime = f.prepare("127.0.0.1:0").await.unwrap();
     let addr = runtime.listen_addr().unwrap();
     drop(runtime);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(HANG_LIMIT, async {
         while !f.owner.stopped.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -1026,7 +1037,7 @@ async fn prepared_cancelled_shutdown_retains_pending_owner_and_errors() {
     f.owner.cleanup_error.store(true, Ordering::SeqCst);
     let runtime = f.prepare("127.0.0.1:0").await.unwrap();
     let shutdown = tokio::spawn(runtime.shutdown());
-    tokio::time::timeout(Duration::from_secs(3), f.owner.shutdown_entered.acquire())
+    tokio::time::timeout(HANG_LIMIT, f.owner.shutdown_entered.acquire())
         .await
         .expect("prepared shutdown must reach owner")
         .unwrap()
@@ -1042,7 +1053,7 @@ async fn prepared_cancelled_shutdown_retains_pending_owner_and_errors() {
     );
     drop(drain);
     f.owner.shutdown_release.add_permits(1);
-    let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (first, second) = tokio::time::timeout(HANG_LIMIT, async {
         tokio::join!(cleanup.drain(), cleanup.drain())
     })
     .await
@@ -1091,7 +1102,7 @@ async fn old_departure_and_cleanup_cannot_replace_new_listener_status() {
     let published = tokio::fs::read(&path).await.unwrap();
     f.owner.release.add_permits(1);
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), cleanup.drain())
+        tokio::time::timeout(HANG_LIMIT, cleanup.drain())
             .await
             .unwrap()
             .is_empty()
@@ -1109,7 +1120,7 @@ async fn bind_failure_after_worker_prepare_still_retains_cleanup() {
     assert!(result.is_err());
     let cleanup = f.owner.cleanup.lock().unwrap()[0].clone();
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), cleanup.drain())
+        tokio::time::timeout(HANG_LIMIT, cleanup.drain())
             .await
             .unwrap()
             .is_empty()
@@ -1127,7 +1138,7 @@ async fn owner_shutdown_panic_retains_join_but_not_task_local_errors() {
     f.owner.shutdown_panic.store(true, Ordering::SeqCst);
     let cleanup = f.owner.cleanup.lock().unwrap()[0].clone();
     drop(runtime);
-    let errors = tokio::time::timeout(Duration::from_secs(3), cleanup.drain())
+    let errors = tokio::time::timeout(HANG_LIMIT, cleanup.drain())
         .await
         .unwrap();
     // The completed disconnect error was local to the now-unwound task.

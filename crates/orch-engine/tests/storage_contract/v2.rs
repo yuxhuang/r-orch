@@ -94,14 +94,22 @@ pub async fn revisions_and_positions_for_every_entity_family(b: Backend) {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
         ),
         (
             Entity::Message(Box::new(message("b"))),
             Entity::Message(Box::new(message("a"))),
-            Filter::Messages { recipient: None },
+            Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
         ),
-        (context("b"), context("a"), Filter::Context),
+        (
+            context("b"),
+            context("a"),
+            Filter::Context { live_at: None },
+        ),
         (
             Entity::Config(ConfigEntry {
                 key: "b".into(),
@@ -519,6 +527,13 @@ macro_rules! entity_suite {
             case!(two_task_ids_that_differ_only_in_case_are_refused);
             case!(task_lookups_stay_exact_to_the_byte);
             case!(only_task_ids_fold_and_only_the_ascii_letters);
+
+            case!(optional_filters_omitted_preserve_encoding_and_results);
+            case!(finished_since_uses_native_projection_before_paging);
+            case!(message_participant_matches_once_before_paging);
+            case!(message_participant_matches_a_broadcast_by_sender_or_recipient);
+            case!(context_live_at_uses_inbox_lexical_expiry_before_paging);
+            case!(optional_filter_cursor_rejects_changed_query);
         }
     };
 }
@@ -553,6 +568,16 @@ pub use consumers::{
     run_attempt_order_is_numeric_task_scoped_and_keeps_default,
     run_attempt_pages_keep_snapshot_and_bind_every_query_field,
     run_attempt_sort_refuses_every_unscoped_or_other_family_filter,
+};
+
+#[path = "v2_filters.rs"]
+mod filters;
+pub use filters::{
+    context_live_at_uses_inbox_lexical_expiry_before_paging,
+    finished_since_uses_native_projection_before_paging,
+    message_participant_matches_a_broadcast_by_sender_or_recipient,
+    message_participant_matches_once_before_paging, optional_filter_cursor_rejects_changed_query,
+    optional_filters_omitted_preserve_encoding_and_results,
 };
 
 #[path = "v2_r142_public.rs"]

@@ -12,7 +12,7 @@
 //! - [`store_error`]: how a port error is worded on the wire (R51);
 //! - [`get_versioned`], [`update_entity`], [`ack_attention`]: `revision` and
 //!   `expected_revision` (R48);
-//! - [`list_page`]: the cursor-paged lists (R49).
+//! - [`list_page`] and [`list_page_at`]: the cursor-paged lists (R49).
 //!
 //! A dispatcher reaches storage through [`dispatch_change`], [`dispatch_get`]
 //! and [`dispatch_list`], which ask the authorization matrix
@@ -28,6 +28,7 @@ use super::write_evidence;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
+use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::store::attention::Attention;
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{
@@ -35,6 +36,7 @@ use orch_core::store::{
     UnitOfWork, WriteWork,
 };
 use orch_domain::DomainError;
+use orch_infra::clock::SystemClock;
 use orch_infra::sqlite::SqliteStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
@@ -42,6 +44,7 @@ use orch_proto::v3::page::{Cursor, Page, Sort, invalid_cursor_error};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use orch_proto::v3::revision::{Revision, Versioned};
+use orch_proto::v3::time;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -563,12 +566,19 @@ fn port_sort(sort: Sort) -> store::Sort {
     }
 }
 
-/// The port's filter for a list request, or why it cannot page yet.
-///
-/// `run.list`'s `since_ms` and `message.list`'s `agent_id` (sent *or* received)
-/// have no port filter, so a paged request that names one is refused rather than
-/// answered with rows that the filter would have dropped after the page was cut.
-fn filter_for(req: &Request) -> Result<Filter, ErrorBody> {
+/// Whether a list is a timed walk: its filter holds the instant captured on the
+/// first page, which the cursor carries to the later ones.
+fn is_timed(req: &Request) -> bool {
+    match req {
+        Request::ContextList(_) => true,
+        Request::RunList(a) => a.since_ms.is_some(),
+        _ => false,
+    }
+}
+
+/// The port's filter for a list request. `as_of` is the walk's captured instant
+/// in UTC milliseconds, read only by a timed walk.
+fn filter_for(req: &Request, as_of: i64) -> Result<Filter, ErrorBody> {
     Ok(match req {
         Request::TaskList(a) => Filter::Tasks {
             status: a.status,
@@ -581,22 +591,18 @@ fn filter_for(req: &Request) -> Result<Filter, ErrorBody> {
         Request::GoalList(a) => Filter::Goals { status: a.status },
         Request::AgentList(_) => Filter::Agents,
         Request::TeamList(_) => Filter::Teams,
-        Request::ContextList(_) => Filter::Context,
-        Request::RunList(a) => {
-            if a.since_ms.is_some() {
-                return Err(refuse("run.list cannot combine since_ms with a page"));
-            }
-            Filter::Runs {
-                task: a.task_id.as_ref().map(|t| t.as_str().to_owned()),
-                agent: a.agent_id.as_ref().map(|t| t.as_str().to_owned()),
-            }
-        }
-        Request::MessageList(a) => {
-            if a.agent_id.is_some() {
-                return Err(refuse("message.list cannot combine agent_id with a page"));
-            }
-            Filter::Messages { recipient: None }
-        }
+        Request::ContextList(_) => Filter::Context {
+            live_at: Some(iso_from_epoch_ms(as_of)),
+        },
+        Request::RunList(a) => Filter::Runs {
+            task: a.task_id.as_ref().map(|t| t.as_str().to_owned()),
+            agent: a.agent_id.as_ref().map(|t| t.as_str().to_owned()),
+            finished_since: a.since_ms.map(|since| (as_of, since)),
+        },
+        Request::MessageList(a) => Filter::Messages {
+            recipient: None,
+            participant: a.agent_id.as_ref().map(|a| a.as_str().to_owned()),
+        },
         _ => return Err(refuse("this operation is not a paged list")),
     })
 }
@@ -605,17 +611,39 @@ fn filter_for(req: &Request) -> Result<Filter, ErrorBody> {
 /// revisions, a cursor while more remain, and the count when it was asked for. A
 /// cursor of another filter or sort, or one the adapter no longer holds, is the
 /// refusal a walker restarts on ([`orch_proto::v3::page::is_invalid_cursor`]).
+///
+/// A timed walk takes its instant from the system clock on the first page.
 pub async fn list_page<S: Storage + ?Sized>(
     storage: &S,
     caller: Caller,
     request: &RequestFrame3,
 ) -> Result<Page<Versioned<Value>>, ErrorBody> {
-    let filter = filter_for(&request.req)?;
+    list_page_at(storage, caller, request, SystemClock.now_ms()).await
+}
+
+/// [`list_page`] with the time of the request. A first page captures `now_ms`;
+/// a later page of a timed walk takes the instant its cursor carries instead. A
+/// next cursor that cannot carry the instant within the wire limit refuses the
+/// whole page, so the walk ends there.
+pub async fn list_page_at<S: Storage + ?Sized>(
+    storage: &S,
+    caller: Caller,
+    request: &RequestFrame3,
+    now_ms: i64,
+) -> Result<Page<Versioned<Value>>, ErrorBody> {
     let args = request.page.clone().unwrap_or_default();
-    let cursor = match &args.cursor {
-        None => None,
-        Some(c) => Some(store::Cursor::new(c.as_str().to_owned()).map_err(|e| store_error(&e))?),
+    let timed = is_timed(&request.req);
+    let (as_of, token) = match &args.cursor {
+        Some(c) if timed => {
+            let (as_of, token) = time::open(c).map_err(|_| invalid_cursor_error())?;
+            (as_of, Some(token))
+        }
+        c => (now_ms, c.as_ref().map(Cursor::as_str)),
     };
+    let filter = filter_for(&request.req, as_of)?;
+    let cursor = token
+        .map(|c| store::Cursor::new(c.to_owned()).map_err(|e| store_error(&e)))
+        .transpose()?;
     let page = PageRequest {
         limit: args.limit as usize,
         cursor,
@@ -635,8 +663,12 @@ pub async fn list_page<S: Storage + ?Sized>(
     let next_cursor = found
         .next_cursor
         .map(|c| {
-            Cursor::new(c.as_str().to_owned())
-                .ok_or_else(|| refuse("the adapter issued a cursor over 512 bytes"))
+            if timed {
+                time::seal(as_of, c.as_str()).map_err(|e| refuse(&e.to_string()))
+            } else {
+                Cursor::new(c.as_str().to_owned())
+                    .ok_or_else(|| refuse("the adapter issued a cursor over 512 bytes"))
+            }
         })
         .transpose()?;
     Ok(Page {
@@ -720,4 +752,329 @@ pub async fn dispatch_get<S: Storage + ?Sized>(
         _ => return Err(refuse("this operation does not read one entity")),
     };
     get_versioned(storage, authority.caller.clone(), kind, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_core::storage::ContextEntry;
+    use orch_core::store::{CommitEvidence, Principal, ReadSnapshot, StorageExt};
+    use orch_domain::{Message, MessageChannel, MessageStatus, Run, RunStatus};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::StorageOptions;
+    use orch_proto::v3::page::is_invalid_cursor;
+    use std::sync::Arc;
+
+    // 2026-01-10T00:00:00.000Z
+    const NOW: i64 = 1_768_003_200_000;
+
+    fn owner() -> Caller {
+        Caller {
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+            project: "p".into(),
+        }
+    }
+
+    async fn sqlite(rows: Vec<Entity>) -> (SqliteStorage, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let data = DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+        for row in rows {
+            storage
+                .transaction(owner(), Lane::Entities, move |unit| {
+                    unit.create(row).map(|_| ())
+                })
+                .await
+                .unwrap();
+        }
+        (storage, root)
+    }
+
+    fn at(offset_ms: i64) -> String {
+        iso_from_epoch_ms(NOW + offset_ms)
+    }
+
+    fn run(id: &str, finished_at: Option<String>) -> Entity {
+        Entity::Run(Box::new(Run {
+            id: id.into(),
+            task_id: "tsk_1".into(),
+            agent_id: "agt_1".into(),
+            attempt: 1,
+            status: RunStatus::Preparing,
+            started_at: at(-60_000),
+            finished_at,
+            workspace_path: "workspace".into(),
+            prompt: "synthetic".into(),
+            pid: None,
+            process_start: None,
+            error: None,
+            error_kind: None,
+            tokens: None,
+        }))
+    }
+
+    fn context(key: &str, expires_at: Option<String>) -> Entity {
+        Entity::Context(ContextEntry {
+            key: key.into(),
+            value: key.into(),
+            created_at: at(-60_000),
+            updated_at: at(-60_000),
+            ttl_ms: None,
+            expires_at,
+        })
+    }
+
+    fn message(id: &str, from: &str, to: Option<&str>) -> Entity {
+        Entity::Message(Box::new(Message {
+            id: id.into(),
+            channel: MessageChannel::Direct,
+            from_agent_id: from.into(),
+            to_agent_id: to.map(str::to_owned),
+            subject: id.into(),
+            body: "synthetic".into(),
+            created_at: at(-60_000),
+            expires_at: None,
+            status: MessageStatus::Pending,
+            delivered_at: None,
+            team_id: None,
+            reply_to: None,
+        }))
+    }
+
+    /// A list by the sort `id`, one row a page, with the count.
+    fn request(op: &str, args: &str, cursor: Option<&Cursor>) -> RequestFrame3 {
+        let cursor = cursor.map_or_else(String::new, |c| format!(r#","cursor":"{}""#, c.as_str()));
+        RequestFrame3::parse(&format!(
+            r#"{{"id":1,"req":{{"op":"{op}","args":{{{args}"limit":1,"sort":"id","with_count":true{cursor}}}}}}}"#
+        ))
+        .expect("a valid frame")
+    }
+
+    async fn page(
+        storage: &SqliteStorage,
+        op: &str,
+        args: &str,
+        cursor: Option<&Cursor>,
+        now_ms: i64,
+    ) -> Result<Page<Versioned<Value>>, ErrorBody> {
+        list_page_at(storage, owner(), &request(op, args, cursor), now_ms).await
+    }
+
+    /// Every row from `cursor` on, and the count each page reported.
+    async fn rest(
+        storage: &SqliteStorage,
+        op: &str,
+        args: &str,
+        mut cursor: Option<Cursor>,
+        now_ms: i64,
+    ) -> (Vec<String>, Vec<u64>) {
+        let (mut ids, mut totals) = (Vec::new(), Vec::new());
+        loop {
+            let found = page(storage, op, args, cursor.as_ref(), now_ms)
+                .await
+                .unwrap();
+            totals.push(found.total.unwrap());
+            for item in &found.items {
+                let id = item.entity.get("id").or_else(|| item.entity.get("key"));
+                ids.push(id.and_then(Value::as_str).unwrap().to_owned());
+            }
+            cursor = found.next_cursor;
+            if cursor.is_none() {
+                return (ids, totals);
+            }
+        }
+    }
+
+    fn assert_invalid(result: Result<Page<Versioned<Value>>, ErrorBody>, what: &str) {
+        let error = result.expect_err(what);
+        assert!(is_invalid_cursor(&error), "{what}: {error:?}");
+        assert_eq!(error.execution, Execution::NotExecuted, "{what}");
+    }
+
+    #[tokio::test]
+    async fn a_since_walk_keeps_the_instant_of_its_first_page() {
+        let (storage, _root) = sqlite(vec![
+            run("run_1", Some(at(-3_600_000))),
+            run("run_2", Some(at(-500))),
+            run("run_3", None),
+            run("run_4", Some(at(-999))),
+        ])
+        .await;
+        let args = r#""since_ms":1000,"#;
+        let first = page(&storage, "run.list", args, None, NOW).await.unwrap();
+        let cursor = first.next_cursor.unwrap();
+        let (instant, _) = time::open(&cursor).expect("a timed cursor");
+        assert_eq!(instant, NOW);
+        assert_eq!(first.total, Some(3));
+
+        // Ten seconds later a new cut would drop run_2 and run_4.
+        let later = NOW + 10_000;
+        let (ids, totals) = rest(&storage, "run.list", args, Some(cursor.clone()), later).await;
+        assert_eq!(ids, ["run_3", "run_4"]);
+        assert_eq!(totals, [3, 3]);
+        let (fresh, _) = rest(&storage, "run.list", args, None, later).await;
+        assert_eq!(fresh, ["run_3"]);
+
+        for (changed, what) in [
+            (r#""since_ms":1001,"#, "another interval"),
+            ("", "no interval"),
+            (r#""since_ms":1000,"task_id":"tsk_1","#, "an added task"),
+        ] {
+            let resumed = page(&storage, "run.list", changed, Some(&cursor), NOW).await;
+            assert_invalid(resumed, what);
+        }
+        // The same storage position under another instant is another query.
+        let (_, token) = time::open(&cursor).unwrap();
+        let moved = time::seal(NOW + 1, token).unwrap();
+        assert_invalid(
+            page(&storage, "run.list", args, Some(&moved), NOW).await,
+            "another instant",
+        );
+
+        // Without an interval the cursor is the storage's own.
+        let untimed = page(&storage, "run.list", "", None, NOW).await.unwrap();
+        let untimed = untimed.next_cursor.unwrap();
+        assert!(time::open(&untimed).is_err());
+        let (ids, _) = rest(&storage, "run.list", "", Some(untimed.clone()), later).await;
+        assert_eq!(ids, ["run_2", "run_3", "run_4"]);
+        assert_invalid(
+            page(&storage, "run.list", args, Some(&untimed), NOW).await,
+            "an added interval",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_context_walk_judges_expiry_at_the_instant_of_its_first_page() {
+        let (storage, _root) = sqlite(vec![
+            context("k1", None),
+            context("k2", Some(at(5_000))),
+            context("k3", Some(at(0))),
+            context("k4", Some(at(-1))),
+        ])
+        .await;
+        let first = page(&storage, "context.list", "", None, NOW).await.unwrap();
+        assert_eq!(first.total, Some(3));
+        let later = NOW + 10_000;
+        let (ids, totals) = rest(&storage, "context.list", "", first.next_cursor, later).await;
+        assert_eq!(ids, ["k2", "k3"]);
+        assert_eq!(totals, [3, 3]);
+        let (fresh, _) = rest(&storage, "context.list", "", None, later).await;
+        assert_eq!(fresh, ["k1"]);
+    }
+
+    #[tokio::test]
+    async fn a_message_list_of_an_agent_pages_what_it_sent_or_received() {
+        let (storage, _root) = sqlite(vec![
+            message("msg_1", "agt_1", Some("agt_2")),
+            message("msg_2", "agt_2", Some("agt_3")),
+            message("msg_3", "agt_2", Some("agt_1")),
+            message("msg_4", "agt_1", Some("agt_1")),
+        ])
+        .await;
+        let args = r#""agent_id":"agt_1","#;
+        let first = page(&storage, "message.list", args, None, NOW)
+            .await
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert!(time::open(&cursor).is_err(), "not a timed walk");
+        let (ids, totals) = rest(&storage, "message.list", args, None, NOW).await;
+        assert_eq!(ids, ["msg_1", "msg_3", "msg_4"]);
+        assert_eq!(totals, [3, 3, 3]);
+        for changed in [r#""agent_id":"agt_2","#, ""] {
+            let resumed = page(&storage, "message.list", changed, Some(&cursor), NOW).await;
+            assert_invalid(resumed, changed);
+        }
+    }
+
+    /// A storage that must not be reached.
+    struct Unread;
+
+    #[async_trait::async_trait]
+    impl Storage for Unread {
+        async fn read(&self, _: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+            unreachable!("a refused cursor reads nothing")
+        }
+        async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> store::Result<()> {
+            unreachable!("a list writes nothing")
+        }
+        async fn write_daemon_owned(
+            &self,
+            _: Caller,
+            _: Lane,
+            _: WriteWork,
+            _: Arc<dyn CommitEvidence>,
+        ) -> store::Result<()> {
+            unreachable!("a list writes nothing")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_timed_cursor_is_refused_before_the_storage_is_read() {
+        for text in [
+            "file-1",
+            "a",
+            "a0000000000002710",
+            "a000000000000271-1",
+            "b0000000000002710file-1",
+            "a000000000000271Afile-1",
+        ] {
+            let cursor = Cursor::new(text).unwrap();
+            for (op, args) in [("context.list", ""), ("run.list", r#""since_ms":1,"#)] {
+                let request = request(op, args, Some(&cursor));
+                assert_invalid(list_page_at(&Unread, owner(), &request, NOW).await, text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_next_cursor_over_wire_limit_is_refused() {
+        // By the sort `id` a storage token holds its identity inline as two
+        // characters a byte: 221 bytes seal to 511 and 222 to 513.
+        let fits = "b".repeat(221);
+        let over = "c".repeat(222);
+        let (storage, _root) = sqlite(vec![
+            run("a", None),
+            run(&fits, None),
+            run(&over, None),
+            run("d", None),
+        ])
+        .await;
+        let args = r#""since_ms":1000,"#;
+        let first = page(&storage, "run.list", args, None, NOW).await.unwrap();
+        let second = page(&storage, "run.list", args, first.next_cursor.as_ref(), NOW)
+            .await
+            .unwrap();
+        let cursor = second.next_cursor.unwrap();
+        assert_eq!(cursor.as_str().len(), 511);
+
+        let error = page(&storage, "run.list", args, Some(&cursor), NOW)
+            .await
+            .expect_err("no page, so no rows");
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+        assert_eq!(
+            error.message.as_str(),
+            "the next cursor would exceed 512 bytes"
+        );
+        // A walker restarts only on the invalid cursor, so this ends the walk.
+        assert!(!is_invalid_cursor(&error));
+
+        // The storage's own cursor is within its limit: untimed, the walk ends.
+        let (ids, _) = rest(&storage, "run.list", "", None, NOW).await;
+        assert_eq!(ids, ["a", fits.as_str(), over.as_str(), "d"]);
+    }
 }

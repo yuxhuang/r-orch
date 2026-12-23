@@ -58,7 +58,8 @@ fn pending_filter_finds_the_exact_65536_byte_recipient() {
 fn messages_filter_finds_the_exact_65536_byte_recipient() {
     assert_eq!(
         recipient_page(|recipient| Filter::Messages {
-            recipient: Some(recipient)
+            recipient: Some(recipient),
+            participant: None,
         }),
         (vec!["m".into()], 1, false)
     );

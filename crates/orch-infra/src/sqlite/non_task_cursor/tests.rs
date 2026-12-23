@@ -2,7 +2,7 @@
 //! the inline arm can show without a table, a leaf or a database: C7, P-B1 (its
 //! inline half), I-T1 to I-T4, Q7', P-S2, P-X2 and P-X3. Everything is synthetic.
 use super::layout::Kind;
-use super::token::{INLINE_SKEW_MS, INLINE_TTL_MS};
+use super::token::{INLINE_SKEW_MS, INLINE_TTL_MS, hex};
 use super::*;
 use orch_core::store::{Cursor, Filter, PageRequest, Sort, StoreError};
 use orch_domain::GoalStatus;
@@ -20,13 +20,17 @@ fn runs(task: Option<&str>) -> Filter {
     Filter::Runs {
         task: task.map(str::to_owned),
         agent: None,
+        finished_since: None,
     }
 }
 fn goals() -> Filter {
     Filter::Goals { status: None }
 }
 fn messages() -> Filter {
-    Filter::Messages { recipient: None }
+    Filter::Messages {
+        recipient: None,
+        participant: None,
+    }
 }
 fn pending() -> Filter {
     Filter::PendingMessages {
@@ -62,11 +66,21 @@ fn table() -> Vec<Row> {
         row("runs of a task id", runs(Some("t")), Sort::Id, 230),
         row("messages id", messages(), Sort::Id, 230),
         row("pending messages id", pending(), Sort::Id, 230),
-        row("context id", Filter::Context, Sort::Id, 230),
+        row(
+            "context id",
+            Filter::Context { live_at: None },
+            Sort::Id,
+            230,
+        ),
         row("config id", Filter::Config, Sort::Id, 230),
         row("templates id", Filter::Templates, Sort::Id, 230),
         row("goals id", goals(), Sort::Id, 230),
-        row("context default", Filter::Context, Sort::Default, 230),
+        row(
+            "context default",
+            Filter::Context { live_at: None },
+            Sort::Default,
+            230,
+        ),
         row("config default", Filter::Config, Sort::Default, 230),
         row("templates default", Filter::Templates, Sort::Default, 230),
         row("agents default", Filter::Agents, Sort::Default, 222),
@@ -524,7 +538,7 @@ fn the_families_offer_the_sorts_the_leaves_accept_and_no_others() {
     none(runs(None), Sort::Attempt);
     none(messages(), Sort::Name);
     none(messages(), Sort::CreatedAt);
-    none(Filter::Context, Sort::CreatedAt);
+    none(Filter::Context { live_at: None }, Sort::CreatedAt);
     none(goals(), Sort::Name);
     none(goals(), Sort::UpdatedAt);
     none(goals(), Sort::Attempt);
@@ -651,7 +665,7 @@ fn a_tuple_of_another_layout_is_refused_at_issue_not_encoded() {
         "teams tuple under id",
     );
     // Too few components; the id tuple of a context under the agents' order.
-    let id = Layout::of(&Filter::Context, Sort::Id).unwrap();
+    let id = Layout::of(&Filter::Context { live_at: None }, Sort::Id).unwrap();
     let one = Tuple::new(&id, vec![s("ctx")]).unwrap();
     unrepresentable(issue(&Filter::Agents, Sort::Default, &one), "one under two");
     // The right count and the wrong kinds.
@@ -937,7 +951,7 @@ fn a_token_is_refused_for_another_sort_project_generation_family_or_filter() {
             runs(Some("t")),
             messages(),
             pending(),
-            Filter::Context,
+            Filter::Context { live_at: None },
             Filter::Config,
             Filter::Templates,
             goals(),
@@ -954,6 +968,51 @@ fn a_token_is_refused_for_another_sort_project_generation_family_or_filter() {
                 );
             }
         }
+    }
+}
+
+/// A filter without the optional fields binds to the digest it had before they
+/// existed (computed from that layout, not from this code), and each present
+/// field, or part of it, to another.
+#[test]
+fn absent_optional_filter_fields_keep_their_binding() {
+    let c = cursors();
+    let binding = |filter: Filter| hex(&c.binding(PROJECT, &filter).unwrap());
+    let context = |live_at: Option<&str>| Filter::Context {
+        live_at: live_at.map(str::to_owned),
+    };
+    let since = |finished_since| Filter::Runs {
+        task: None,
+        agent: None,
+        finished_since,
+    };
+    let participant = |participant: &str| Filter::Messages {
+        recipient: None,
+        participant: Some(participant.into()),
+    };
+    let absent = [
+        (runs(None), "ad15644d4f460dbf9b7b0bf6b4c88b34"),
+        (messages(), "c76bb260324926350a3ba3880d2b4e0b"),
+        (context(None), "167e607253696d80b5a91bc270db8f1f"),
+    ];
+    let mut seen = Vec::new();
+    for (filter, pinned) in absent {
+        assert_eq!(binding(filter), pinned);
+        seen.push(pinned.to_owned());
+    }
+    for filter in [
+        since(Some((0, 0))),
+        since(Some((1, 0))),
+        since(Some((0, 1))),
+        since(Some((-1, u64::MAX))),
+        participant(""),
+        participant("a"),
+        context(Some("")),
+        context(Some("a")),
+    ] {
+        let digest = binding(filter.clone());
+        assert!(!seen.contains(&digest), "{filter:?}");
+        seen.push(digest);
     }
 }
 
@@ -974,26 +1033,32 @@ fn the_filters_values_are_bound() {
         Filter::Runs {
             task: Some("a".into()),
             agent: Some("b".into()),
+            finished_since: None,
         },
         Filter::Runs {
             task: None,
             agent: Some("ab".into()),
+            finished_since: None,
         },
         Filter::Runs {
             task: Some(String::new()),
             agent: None,
+            finished_since: None,
         },
         messages(),
         // The same text in the same position of another family.
         Filter::Runs {
             task: Some("agent".into()),
             agent: None,
+            finished_since: None,
         },
         Filter::Messages {
             recipient: Some("agent".into()),
+            participant: None,
         },
         Filter::Messages {
             recipient: Some(String::new()),
+            participant: None,
         },
         pending(),
         Filter::PendingMessages {
@@ -1006,7 +1071,7 @@ fn the_filters_values_are_bound() {
         },
         Filter::Agents,
         Filter::Teams,
-        Filter::Context,
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
     ];
@@ -1142,7 +1207,12 @@ fn a_malformed_token_is_refused_whatever_is_wrong_with_it() {
     absent[26 + 16 + 1] = b'x';
     assert!(refused_raw(&goal, &absent), "absent time with a text");
     // An id-only token has no fixed part: any valid UTF-8 is a position.
-    let id = row("context id", Filter::Context, Sort::Id, 230);
+    let id = row(
+        "context id",
+        Filter::Context { live_at: None },
+        Sort::Id,
+        230,
+    );
     let anchor = Tuple::new(&layout(&id), vec![Component::Text("ctx".into())]).unwrap();
     assert!(refused_raw(&id, &raw(&id, &anchor)[..25]));
 }

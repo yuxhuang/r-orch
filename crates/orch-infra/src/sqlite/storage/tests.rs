@@ -222,20 +222,23 @@ async fn layout_order_and_leaf_pages_agree_for_every_non_task_shape() {
         Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         },
         Filter::Runs {
             task: Some("t".into()),
             agent: Some("a".into()),
+            finished_since: None,
         },
         Filter::Messages {
             recipient: Some("recipient".into()),
+            participant: None,
         },
         Filter::PendingMessages {
             recipient: "recipient".into(),
             now: "z".into(),
         },
         Filter::Goals { status: None },
-        Filter::Context,
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
     ] {

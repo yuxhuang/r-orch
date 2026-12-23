@@ -29,7 +29,10 @@ fn message_pages_order_on_original_created_at_then_position() {
     for m in &rows {
         rig.create("p", m);
     }
-    let filter = Filter::Messages { recipient: None };
+    let filter = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     let expected = ["m9", "m2", "m5", "m1", "m4", &long_id, "m8", "m3", "m6"];
     let (all, total, more) = rig.ids(&filter, Sort::Default, None, 100);
     assert_eq!(all, expected);
@@ -159,7 +162,10 @@ fn a_snapshot_walk_is_not_disturbed_by_a_later_commit() {
             &stamped(&format!("m{i}"), &format!("2026-11-20T10:00:0{i}Z")),
         );
     }
-    let filter = Filter::Messages { recipient: None };
+    let filter = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     let first = rig.ids(&filter, Sort::Default, None, 2).0;
     assert_eq!(first, ["m0", "m1"]);
     // A reader on its own connection keeps its snapshot across a later commit.
@@ -446,6 +452,14 @@ fn a_digest_is_never_an_identity_and_a_long_identity_is_found_by_its_original_by
     // Another long id of the same length and prefix is not found.
     let near = format!("{}-lonG", "i".repeat(65_540));
     assert!(rig.get("p", &near).is_none());
-    let (all, total, _) = rig.ids(&Filter::Messages { recipient: None }, Sort::Id, None, 10);
+    let (all, total, _) = rig.ids(
+        &Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
+        Sort::Id,
+        None,
+        10,
+    );
     assert_eq!((all.len(), total), (2, 2));
 }

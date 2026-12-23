@@ -1,0 +1,887 @@
+//! The `wal.checkpoint` job (R43, R126, R137, R139, R140): when to call the
+//! write-ahead-log port, what a call's outcome is named and what is reported.
+//!
+//! [`WalCheckpoint::look`] is one step: it makes at most one call and never
+//! sleeps. Whoever runs the job awaits each look to its end and looks again
+//! within [`LOOK_INTERVAL`]. A look reads the backlog before it decides, and
+//! again after a call that it made.
+//!
+//! The due time is held in memory and nothing stores it, so it survives a
+//! restart only where the caller hands a saved one to [`WalCheckpoint::new`].
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use orch_core::clock::Clock;
+use orch_core::store::wal::{
+    CheckpointCall, CheckpointExtent, CheckpointFacts, WalBacklog, WalStore,
+};
+use orch_core::store::{Caller, Result};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::maintenance::timer::next_due_at;
+
+/// From the end of a completed call to the next timer call (R126, R137).
+pub const PERIOD_MS: NonZeroU64 = NonZeroU64::new(5 * 60 * 1000).expect("five minutes is not zero");
+
+/// A backlog of this size or more starts a call (R126).
+pub const SIZE_TRIGGER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A backlog that stays over this is reported (R127, R140).
+pub const CEILING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The longest time between two looks (R126), the shortest between the starts of
+/// two calls and the shortest wait after a call that did not complete (R137).
+pub const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+
+const CEILING_GRACE: Duration = Duration::from_secs(5 * 60);
+const FAILED_CALLS_REPORTED: u32 = 3;
+
+/// What started a call (R137). R137 also names `shutdown`: a stop starts no
+/// call (R139), so this job never records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Timer,
+    Size,
+}
+
+impl Trigger {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Size => "size",
+        }
+    }
+}
+
+/// The one outcome of a call (R137).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    CopiedAll,
+    CopiedPart,
+    NothingToCopy,
+    HeldBack,
+    Busy,
+    Failed,
+    /// The call succeeded and what it copied cannot be told.
+    Unknown,
+}
+
+impl Outcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CopiedAll => "copied_all",
+            Self::CopiedPart => "copied_part",
+            Self::NothingToCopy => "nothing_to_copy",
+            Self::HeldBack => "held_back",
+            Self::Busy => "busy",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Whether the call succeeded, which is what moves the timer (R137).
+    const fn completed(self) -> bool {
+        !matches!(self, Self::Busy | Self::Failed)
+    }
+}
+
+/// One call that was made (R126, R137).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallRecord {
+    pub trigger: Trigger,
+    /// UTC milliseconds.
+    pub started_at: i64,
+    pub duration: Duration,
+    pub outcome: Outcome,
+    /// Frames this call copied. `None`: no copy is credited.
+    pub copied: Option<u64>,
+    /// The result as the port gave it, frame counts included.
+    pub call: CheckpointCall,
+}
+
+/// What R140 reports from memory, as of the last look.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalReports {
+    /// Calls in a row that ended `busy` or `failed`, once there are three.
+    pub failing_calls: Option<u32>,
+    pub backlog_stays: Option<BacklogStays>,
+}
+
+/// A backlog that has stayed over [`CEILING_BYTES`] for more than 5 minutes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BacklogStays {
+    pub bytes: u64,
+    pub over_for: Duration,
+    pub oldest_read: Option<Duration>,
+    pub last_outcome: Option<Outcome>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverCeiling {
+    since: Instant,
+    seen: Instant,
+    bytes: u64,
+    oldest_read: Option<Duration>,
+}
+
+/// The job's state between looks. Inactive: nothing builds one.
+pub struct WalCheckpoint {
+    store: Arc<dyn WalStore>,
+    caller: Caller,
+    clock: Arc<dyn Clock>,
+    stop: CancellationToken,
+    due_at: i64,
+    not_before: Option<Instant>,
+    failed_calls: u32,
+    last_outcome: Option<Outcome>,
+    over_ceiling: Option<OverCeiling>,
+}
+
+impl WalCheckpoint {
+    /// `due_at` is the saved due time of the timer call, in UTC milliseconds.
+    /// Once `stop` is cancelled no call starts; one in progress is left to
+    /// return (R139).
+    pub fn new(
+        store: Arc<dyn WalStore>,
+        caller: Caller,
+        clock: Arc<dyn Clock>,
+        stop: CancellationToken,
+        due_at: i64,
+    ) -> Self {
+        Self {
+            store,
+            caller,
+            clock,
+            stop,
+            due_at,
+            not_before: None,
+            failed_calls: 0,
+            last_outcome: None,
+            over_ceiling: None,
+        }
+    }
+
+    /// The due time of the next timer call, in UTC milliseconds.
+    pub fn due_at(&self) -> i64 {
+        self.due_at
+    }
+
+    pub fn reports(&self) -> WalReports {
+        WalReports {
+            failing_calls: (self.failed_calls >= FAILED_CALLS_REPORTED)
+                .then_some(self.failed_calls),
+            backlog_stays: self.over_ceiling.and_then(|over| {
+                let over_for = over.seen.duration_since(over.since);
+                (over_for > CEILING_GRACE).then_some(BacklogStays {
+                    bytes: over.bytes,
+                    over_for,
+                    oldest_read: over.oldest_read,
+                    last_outcome: self.last_outcome,
+                })
+            }),
+        }
+    }
+
+    /// Read the backlog, and make one call if its size or the due time asks for
+    /// one. `Ok(None)`: no call was due or allowed. `Err`: the backlog could
+    /// not be read or the port refused the call, so none was made and the due
+    /// time stays.
+    pub async fn look(&mut self) -> Result<Option<CallRecord>> {
+        if self.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let backlog = self.store.wal_backlog(self.caller.clone())?;
+        let started = Instant::now();
+        self.watch_ceiling(backlog, started);
+        if self.not_before.is_some_and(|at| started < at) {
+            return Ok(None);
+        }
+        let started_at = self.clock.now_ms();
+        let trigger = if backlog
+            .bytes
+            .is_some_and(|bytes| bytes >= SIZE_TRIGGER_BYTES)
+        {
+            Trigger::Size
+        } else if self.due_at <= started_at {
+            Trigger::Timer
+        } else {
+            return Ok(None);
+        };
+
+        // A stop can arrive during the reads above. Asked again here, with no
+        // await between this and the call (R139).
+        if self.stop.is_cancelled() {
+            return Ok(None);
+        }
+        // Set before the call, so that a dropped look does not lift the limit.
+        self.not_before = Some(started + LOOK_INTERVAL);
+        let result = self.store.checkpoint_wal(self.caller.clone()).await;
+        let ended = Instant::now();
+        if !matches!(result, Ok(CheckpointCall::Succeeded(_))) {
+            self.not_before = Some(ended + LOOK_INTERVAL);
+        }
+        let call = result?;
+
+        let (outcome, copied) = outcome_of(&call);
+        if outcome.completed() {
+            self.failed_calls = 0;
+            // An unrepresentable deadline is refused and the old one stays.
+            if let Some(next) = next_due_at(self.clock.now_ms(), PERIOD_MS) {
+                self.due_at = next;
+            }
+        } else {
+            self.failed_calls = self.failed_calls.saturating_add(1);
+        }
+        self.last_outcome = Some(outcome);
+        self.watch_ceiling_after(&call, ended);
+
+        let record = CallRecord {
+            trigger,
+            started_at,
+            duration: ended.duration_since(started),
+            outcome,
+            copied,
+            call,
+        };
+        tracing::debug!(
+            trigger = trigger.as_str(),
+            outcome = outcome.as_str(),
+            ?record,
+            "wal.checkpoint"
+        );
+        Ok(Some(record))
+    }
+
+    /// The ceiling after a call. A complete one left no frame, so the stay over
+    /// is ended whether or not a copy can be credited: a backlog found over
+    /// afterwards is counted anew. Any other extent leaves that to the backlog,
+    /// read again because the one before the call does not count what it copied
+    /// and the port assumes the larger one where it cannot tell. A refused read
+    /// keeps what is held and does not lose the call's record.
+    fn watch_ceiling_after(&mut self, call: &CheckpointCall, ended: Instant) {
+        if let CheckpointCall::Succeeded(facts) = call
+            && facts.extent == CheckpointExtent::Complete
+        {
+            self.over_ceiling = None;
+        }
+        if let Ok(backlog) = self.store.wal_backlog(self.caller.clone()) {
+            self.watch_ceiling(backlog, ended);
+        }
+    }
+
+    fn watch_ceiling(&mut self, backlog: WalBacklog, now: Instant) {
+        self.over_ceiling = backlog
+            .bytes
+            .filter(|&bytes| bytes > CEILING_BYTES)
+            .map(|bytes| OverCeiling {
+                since: self.over_ceiling.map_or(now, |over| over.since),
+                seen: now,
+                bytes,
+                oldest_read: backlog.oldest_read,
+            });
+    }
+}
+
+/// R137's name for a call, and the frames to credit to it.
+fn outcome_of(call: &CheckpointCall) -> (Outcome, Option<u64>) {
+    match call {
+        CheckpointCall::Busy => (Outcome::Busy, None),
+        CheckpointCall::Failed => (Outcome::Failed, None),
+        CheckpointCall::Succeeded(facts) => match copied_frames(facts) {
+            None => (Outcome::Unknown, None),
+            Some(copied) => {
+                let all = facts.extent == CheckpointExtent::Complete;
+                let outcome = match (all, copied > 0) {
+                    (true, true) => Outcome::CopiedAll,
+                    (true, false) => Outcome::NothingToCopy,
+                    (false, true) => Outcome::CopiedPart,
+                    (false, false) => Outcome::HeldBack,
+                };
+                (outcome, Some(copied))
+            }
+        },
+    }
+}
+
+/// The difference of the call's own counts within one generation of the log.
+fn copied_frames(facts: &CheckpointFacts) -> Option<u64> {
+    if facts.extent == CheckpointExtent::Uncertain {
+        return None;
+    }
+    facts.after.copied.checked_sub(facts.before?.copied)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, MutexGuard};
+
+    use async_trait::async_trait;
+    use orch_core::store::wal::WalFrames;
+    use orch_core::store::{Principal, StoreError};
+    use orch_core::test_support::{FIXED_NOW_MS, FixedClock};
+    use tokio::time::advance;
+
+    use super::*;
+
+    const DUE_LATER: i64 = FIXED_NOW_MS + 60_000;
+    const PERIOD: i64 = 300_000;
+    const MS: Duration = Duration::from_millis(1);
+
+    #[derive(Default)]
+    struct State {
+        bytes: Option<u64>,
+        oldest_read: Option<Duration>,
+        backlog_refused: bool,
+        /// Answers in order. When empty, a call finds nothing to copy.
+        answers: VecDeque<Result<CheckpointCall>>,
+        calls: usize,
+        /// How long each call takes, on both clocks.
+        takes: Duration,
+        /// Cancelled while the next call is in progress.
+        stop_during: Option<CancellationToken>,
+        /// Cancelled during the next read of the backlog.
+        stop_during_backlog: Option<CancellationToken>,
+        /// Cancelled during the next read of the wall clock.
+        stop_during_now: Option<CancellationToken>,
+        /// The backlog that the next call leaves behind.
+        leaves: Option<WalBacklog>,
+        /// Reads of the backlog are refused once the next call has returned.
+        refuses_backlog_after: bool,
+    }
+
+    struct Fake {
+        clock: Arc<FixedClock>,
+        state: Mutex<State>,
+    }
+
+    impl Fake {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap()
+        }
+    }
+
+    impl Clock for Fake {
+        fn now_ms(&self) -> i64 {
+            if let Some(stop) = self.state().stop_during_now.take() {
+                stop.cancel();
+            }
+            self.clock.now_ms()
+        }
+
+        fn now_iso(&self) -> String {
+            self.clock.now_iso()
+        }
+    }
+
+    #[async_trait]
+    impl WalStore for Fake {
+        fn wal_backlog(&self, _caller: Caller) -> Result<WalBacklog> {
+            let mut state = self.state();
+            if let Some(stop) = state.stop_during_backlog.take() {
+                stop.cancel();
+            }
+            if state.backlog_refused {
+                return Err(StoreError::Unrepresentable);
+            }
+            Ok(WalBacklog {
+                bytes: state.bytes,
+                oldest_read: state.oldest_read,
+            })
+        }
+
+        async fn checkpoint_wal(&self, _caller: Caller) -> Result<CheckpointCall> {
+            let takes = {
+                let mut state = self.state();
+                state.calls += 1;
+                if let Some(stop) = state.stop_during.take() {
+                    stop.cancel();
+                }
+                state.takes
+            };
+            advance(takes).await;
+            self.clock
+                .advance_ms(i64::try_from(takes.as_millis()).unwrap());
+            let mut state = self.state();
+            if let Some(left) = state.leaves.take() {
+                state.bytes = left.bytes;
+                state.oldest_read = left.oldest_read;
+            }
+            state.backlog_refused |= std::mem::take(&mut state.refuses_backlog_after);
+            state
+                .answers
+                .pop_front()
+                .unwrap_or_else(|| Ok(succeeded(Some((0, 0)), (0, 0), CheckpointExtent::Complete)))
+        }
+    }
+
+    fn succeeded(
+        before: Option<(u64, u64)>,
+        after: (u64, u64),
+        extent: CheckpointExtent,
+    ) -> CheckpointCall {
+        let frames = |(log, copied)| WalFrames { log, copied };
+        CheckpointCall::Succeeded(CheckpointFacts {
+            before: before.map(frames),
+            after: frames(after),
+            extent,
+            oldest_read: None,
+            interrupted_reads: 0,
+        })
+    }
+
+    struct Fixture {
+        fake: Arc<Fake>,
+        clock: Arc<FixedClock>,
+        stop: CancellationToken,
+        job: WalCheckpoint,
+    }
+
+    impl Fixture {
+        fn due(due_at: i64) -> Self {
+            let clock = Arc::new(FixedClock::new());
+            let fake = Arc::new(Fake {
+                clock: clock.clone(),
+                state: Mutex::default(),
+            });
+            let stop = CancellationToken::new();
+            let caller = Caller {
+                project: "p".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            };
+            let job = WalCheckpoint::new(fake.clone(), caller, fake.clone(), stop.clone(), due_at);
+            Self {
+                fake,
+                clock,
+                stop,
+                job,
+            }
+        }
+
+        fn backlog(&self, bytes: u64) {
+            self.fake.state().bytes = Some(bytes);
+        }
+
+        fn answer(&self, answer: Result<CheckpointCall>) {
+            self.fake.state().answers.push_back(answer);
+        }
+
+        fn calls(&self) -> usize {
+            self.fake.state().calls
+        }
+
+        /// Move both clocks.
+        async fn wait(&self, by: Duration) {
+            advance(by).await;
+            self.clock
+                .advance_ms(i64::try_from(by.as_millis()).unwrap());
+        }
+
+        async fn called(&mut self) -> CallRecord {
+            self.job.look().await.unwrap().expect("a call")
+        }
+
+        async fn idle(&mut self) {
+            let calls = self.calls();
+            assert_eq!(self.job.look().await.unwrap(), None);
+            assert_eq!(self.calls(), calls);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_timer_calls_at_its_due_time_and_counts_from_the_end() {
+        let mut f = Fixture::due(DUE_LATER);
+        f.fake.state().takes = Duration::from_secs(7);
+        f.wait(Duration::from_millis(59_999)).await;
+        f.idle().await;
+        f.wait(MS).await;
+        let record = f.called().await;
+        assert_eq!(record.trigger, Trigger::Timer);
+        assert_eq!(record.started_at, DUE_LATER);
+        assert_eq!(record.duration, Duration::from_secs(7));
+        assert_eq!(f.job.due_at(), DUE_LATER + 7_000 + PERIOD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overdue_saved_time_runs_once() {
+        let mut f = Fixture::due(FIXED_NOW_MS - 10 * PERIOD);
+        assert_eq!(f.called().await.trigger, Trigger::Timer);
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS + PERIOD);
+        f.wait(LOOK_INTERVAL).await;
+        f.idle().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_of_64_mib_starts_a_call_and_one_byte_less_does_not() {
+        let mut f = Fixture::due(DUE_LATER);
+        f.idle().await;
+        f.backlog(SIZE_TRIGGER_BYTES - 1);
+        f.idle().await;
+        f.backlog(SIZE_TRIGGER_BYTES);
+        assert_eq!(f.called().await.trigger, Trigger::Size);
+        // A size call moves the next timer call.
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS + PERIOD);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_timer_at_64_mib_is_a_size_call() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        let record = f.called().await;
+        assert_eq!(record.trigger, Trigger::Size);
+        assert_eq!(record.trigger.as_str(), "size");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_backlog_gets_one_call_a_look_and_no_more_than_one_a_second() {
+        let mut f = Fixture::due(DUE_LATER);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        f.called().await;
+        assert_eq!(f.calls(), 1);
+        f.idle().await;
+        f.wait(LOOK_INTERVAL - MS).await;
+        f.idle().await;
+        f.wait(MS).await;
+        f.called().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_or_failed_call_keeps_the_due_time_and_waits_from_its_end() {
+        for (answer, outcome) in [
+            (CheckpointCall::Busy, Outcome::Busy),
+            (CheckpointCall::Failed, Outcome::Failed),
+        ] {
+            let mut f = Fixture::due(FIXED_NOW_MS);
+            f.fake.state().takes = Duration::from_secs(5);
+            f.answer(Ok(answer));
+            let record = f.called().await;
+            assert_eq!((record.outcome, record.copied), (outcome, None));
+            assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+            // A backlog over the trigger does not shorten the wait.
+            f.backlog(SIZE_TRIGGER_BYTES);
+            f.wait(LOOK_INTERVAL - MS).await;
+            f.idle().await;
+            f.wait(MS).await;
+            f.called().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wall_clock_step_back_does_not_stall_a_retry() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        f.answer(Ok(CheckpointCall::Busy));
+        f.called().await;
+        f.clock.advance_ms(-3_600_000);
+        advance(LOOK_INTERVAL).await;
+        f.called().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_call_is_no_call_and_is_tried_again_after_a_second() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.fake.state().takes = Duration::from_secs(5);
+        for _ in 0..FAILED_CALLS_REPORTED {
+            f.answer(Err(StoreError::Unrepresentable));
+            assert!(matches!(
+                f.job.look().await,
+                Err(StoreError::Unrepresentable)
+            ));
+            assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+            f.wait(LOOK_INTERVAL - MS).await;
+            f.idle().await;
+            f.wait(MS).await;
+        }
+        assert_eq!(f.job.reports(), WalReports::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_backlog_makes_no_call() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.fake.state().backlog_refused = true;
+        assert!(matches!(
+            f.job.look().await,
+            Err(StoreError::Unrepresentable)
+        ));
+        assert_eq!(f.calls(), 0);
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_result_has_one_outcome_and_only_a_known_copy_is_credited() {
+        use CheckpointExtent::{Complete, Remaining, Uncertain};
+        use Outcome::{CopiedAll, CopiedPart, HeldBack, NothingToCopy, Unknown};
+        let cases = [
+            (Some((9, 4)), (9, 9), Complete, CopiedAll, Some(5)),
+            (Some((9, 4)), (9, 7), Remaining, CopiedPart, Some(3)),
+            (Some((9, 9)), (9, 9), Complete, NothingToCopy, Some(0)),
+            (Some((9, 4)), (9, 4), Remaining, HeldBack, Some(0)),
+            // Commits arrived during the call: equal counts, and frames are left.
+            (Some((9, 4)), (9, 9), Remaining, CopiedPart, Some(5)),
+            (None, (9, 9), Complete, Unknown, None),
+            (None, (9, 7), Remaining, Unknown, None),
+            (Some((9, 4)), (9, 9), Uncertain, Unknown, None),
+            (Some((9, 9)), (9, 4), Remaining, Unknown, None),
+        ];
+        for (before, after, extent, outcome, copied) in cases {
+            let mut f = Fixture::due(FIXED_NOW_MS);
+            f.answer(Ok(succeeded(before, after, extent)));
+            let record = f.called().await;
+            assert_eq!(
+                (record.outcome, record.copied),
+                (outcome, copied),
+                "{before:?} {after:?} {extent:?}"
+            );
+            // Whatever it copied, a call that succeeded moves the timer.
+            assert_eq!(f.job.due_at(), FIXED_NOW_MS + PERIOD);
+        }
+    }
+
+    #[test]
+    fn the_recorded_names_are_those_of_r137() {
+        let outcomes = [
+            Outcome::CopiedAll,
+            Outcome::CopiedPart,
+            Outcome::NothingToCopy,
+            Outcome::HeldBack,
+            Outcome::Busy,
+            Outcome::Failed,
+            Outcome::Unknown,
+        ];
+        assert_eq!(
+            outcomes.map(Outcome::as_str),
+            [
+                "copied_all",
+                "copied_part",
+                "nothing_to_copy",
+                "held_back",
+                "busy",
+                "failed",
+                "unknown"
+            ]
+        );
+        assert_eq!(Trigger::Timer.as_str(), "timer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_calls_in_a_row_that_did_not_complete_are_reported_until_one_does() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        let answers = [
+            (Ok(CheckpointCall::Busy), None),
+            (Ok(CheckpointCall::Failed), None),
+            // A refusal is not a call: it neither counts nor clears.
+            (Err(StoreError::Unrepresentable), None),
+            (Ok(CheckpointCall::Busy), Some(3)),
+            (Ok(CheckpointCall::Failed), Some(4)),
+            (
+                Ok(succeeded(None, (1, 0), CheckpointExtent::Remaining)),
+                None,
+            ),
+        ];
+        for (answer, reported) in answers {
+            f.answer(answer);
+            let _ = f.job.look().await;
+            assert_eq!(f.job.reports().failing_calls, reported);
+            f.wait(LOOK_INTERVAL).await;
+        }
+        assert_eq!(f.calls(), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_over_256_mib_for_more_than_5_minutes_is_reported_until_it_is_under() {
+        let mut f = Fixture::due(DUE_LATER);
+        // At the ceiling is not over it, however long it stays.
+        f.backlog(CEILING_BYTES);
+        f.called().await;
+        f.wait(CEILING_GRACE * 2).await;
+        f.called().await;
+        assert_eq!(f.job.reports().backlog_stays, None);
+
+        f.wait(LOOK_INTERVAL).await;
+        f.backlog(CEILING_BYTES + 1);
+        f.fake.state().oldest_read = Some(Duration::from_secs(40));
+        f.answer(Ok(CheckpointCall::Busy));
+        f.called().await;
+        f.wait(CEILING_GRACE).await;
+        f.answer(Ok(CheckpointCall::Busy));
+        f.called().await;
+        assert_eq!(f.job.reports().backlog_stays, None);
+        f.wait(MS).await;
+        f.idle().await;
+        assert_eq!(
+            f.job.reports().backlog_stays,
+            Some(BacklogStays {
+                bytes: CEILING_BYTES + 1,
+                over_for: CEILING_GRACE + MS,
+                oldest_read: Some(Duration::from_secs(40)),
+                last_outcome: Some(Outcome::Busy),
+            })
+        );
+
+        f.backlog(CEILING_BYTES);
+        f.idle().await;
+        assert_eq!(f.job.reports().backlog_stays, None);
+        // Over again is counted from nothing.
+        f.backlog(CEILING_BYTES + 1);
+        f.idle().await;
+        assert_eq!(f.job.reports().backlog_stays, None);
+    }
+
+    /// A job whose report of a backlog that stays over the ceiling is on, one
+    /// second after its last call.
+    async fn reporting_a_backlog() -> Fixture {
+        let mut f = Fixture::due(DUE_LATER);
+        f.backlog(CEILING_BYTES + 1);
+        f.answer(Ok(CheckpointCall::Busy));
+        f.called().await;
+        f.wait(CEILING_GRACE + MS).await;
+        f.answer(Ok(CheckpointCall::Busy));
+        f.called().await;
+        assert!(f.job.reports().backlog_stays.is_some());
+        f.wait(LOOK_INTERVAL).await;
+        f
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_complete_result_ends_the_report_and_a_regrown_backlog_is_counted_anew() {
+        // With a copy to credit, and without one.
+        for before in [Some((9, 4)), None] {
+            let mut f = reporting_a_backlog().await;
+            // The backlog is over again when the call returns: nothing finds it under.
+            f.fake.state().takes = Duration::from_secs(2);
+            f.answer(Ok(succeeded(before, (9, 9), CheckpointExtent::Complete)));
+            f.called().await;
+            assert_eq!(f.job.reports().backlog_stays, None, "{before:?}");
+
+            f.fake.state().takes = Duration::ZERO;
+            f.wait(CEILING_GRACE).await;
+            f.answer(Ok(CheckpointCall::Busy));
+            f.called().await;
+            assert_eq!(f.job.reports().backlog_stays, None, "{before:?}");
+            f.wait(MS).await;
+            f.idle().await;
+            assert_eq!(
+                f.job.reports().backlog_stays.map(|stays| stays.over_for),
+                Some(CEILING_GRACE + MS),
+                "{before:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_result_that_leaves_frames_or_cannot_tell_keeps_the_report() {
+        for extent in [CheckpointExtent::Remaining, CheckpointExtent::Uncertain] {
+            let mut f = reporting_a_backlog().await;
+            // Equal counts do not say that nothing is left: the extent does.
+            f.answer(Ok(succeeded(None, (9, 9), extent)));
+            f.called().await;
+            assert_eq!(
+                f.job.reports().backlog_stays.map(|stays| stays.over_for),
+                Some(CEILING_GRACE + MS + LOOK_INTERVAL),
+                "{extent:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backlog_that_a_call_leaves_is_what_is_reported_after_it() {
+        let mut f = reporting_a_backlog().await;
+        let partial = || Ok(succeeded(Some((9, 4)), (9, 7), CheckpointExtent::Remaining));
+        let left = |bytes| {
+            Some(WalBacklog {
+                bytes: Some(bytes),
+                oldest_read: Some(Duration::from_secs(7)),
+            })
+        };
+        f.fake.state().leaves = left(CEILING_BYTES + 9);
+        f.answer(partial());
+        f.called().await;
+        assert_eq!(
+            f.job.reports().backlog_stays,
+            Some(BacklogStays {
+                bytes: CEILING_BYTES + 9,
+                over_for: CEILING_GRACE + MS + LOOK_INTERVAL,
+                oldest_read: Some(Duration::from_secs(7)),
+                last_outcome: Some(Outcome::CopiedPart),
+            })
+        );
+
+        f.wait(LOOK_INTERVAL).await;
+        f.fake.state().leaves = left(CEILING_BYTES);
+        f.answer(partial());
+        f.called().await;
+        assert_eq!(f.job.reports().backlog_stays, None);
+
+        // Over again is counted from nothing, though no look found it under.
+        f.wait(LOOK_INTERVAL).await;
+        f.backlog(CEILING_BYTES + 1);
+        f.answer(Ok(CheckpointCall::Busy));
+        f.called().await;
+        assert_eq!(f.job.reports().backlog_stays, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_read_refused_after_a_call_loses_neither_record_nor_report() {
+        let mut f = reporting_a_backlog().await;
+        f.fake.state().refuses_backlog_after = true;
+        f.answer(Ok(succeeded(
+            Some((9, 4)),
+            (9, 7),
+            CheckpointExtent::Remaining,
+        )));
+        assert_eq!(f.called().await.outcome, Outcome::CopiedPart);
+        assert!(f.job.reports().backlog_stays.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_backlog_read_starts_no_call() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        f.fake.state().stop_during_backlog = Some(f.stop.clone());
+        f.idle().await;
+        assert!(f.stop.is_cancelled());
+        assert_eq!(f.calls(), 0);
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_wall_clock_read_starts_no_call() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.fake.state().stop_during_now = Some(f.stop.clone());
+        f.idle().await;
+        assert!(f.stop.is_cancelled());
+        assert_eq!(f.calls(), 0);
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_stop_no_call_starts() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        f.stop.cancel();
+        f.idle().await;
+        assert_eq!(f.calls(), 0);
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_in_progress_at_a_stop_returns_and_is_recorded() {
+        let mut f = Fixture::due(FIXED_NOW_MS);
+        f.backlog(SIZE_TRIGGER_BYTES);
+        {
+            let mut state = f.fake.state();
+            state.takes = Duration::from_secs(2);
+            state.stop_during = Some(f.stop.clone());
+        }
+        let record = f.called().await;
+        assert_eq!(record.duration, Duration::from_secs(2));
+        assert_eq!(f.job.due_at(), FIXED_NOW_MS + 2_000 + PERIOD);
+        f.wait(Duration::from_secs(600)).await;
+        f.idle().await;
+    }
+}

@@ -229,7 +229,7 @@ fn identity_only_families_resume_by_bytes_and_ignore_the_sort() {
     }
     for sort in [Sort::Default, Sort::Id] {
         let at = |id: &str| OrderKey::Id(Cow::Owned(id.into()));
-        let all = page(&db, q(&Filter::Context, sort), None, 10);
+        let all = page(&db, q(&Filter::Context { live_at: None }, sort), None, 10);
         assert_eq!(all, ["Z", "a", "a1", "é"]);
         for (after, expected) in [
             ("", vec!["Z", "a", "a1", "é"]),
@@ -240,7 +240,12 @@ fn identity_only_families_resume_by_bytes_and_ignore_the_sort() {
             ("a1", vec!["é"]),
             ("é", vec![]),
         ] {
-            let got = page(&db, q(&Filter::Context, sort), Some(&at(after)), 10);
+            let got = page(
+                &db,
+                q(&Filter::Context { live_at: None }, sort),
+                Some(&at(after)),
+                10,
+            );
             assert_eq!(got, expected, "{sort:?} after {after:?}");
         }
     }
@@ -274,7 +279,11 @@ fn identity_only_families_resume_by_bytes_and_ignore_the_sort() {
             Err(NativeError::Store(StoreError::InvalidCursor))
         ));
     }
-    for filter in [Filter::Context, Filter::Config, Filter::Templates] {
+    for filter in [
+        Filter::Context { live_at: None },
+        Filter::Config,
+        Filter::Templates,
+    ] {
         assert!(matches!(
             db.select_after(q(&filter, Sort::Default), Some(&default), 1),
             Err(NativeError::Store(StoreError::InvalidCursor))
@@ -283,12 +292,20 @@ fn identity_only_families_resume_by_bytes_and_ignore_the_sort() {
     // The limits and the families keep their refusals, and the limit comes first.
     for limit in [0, 1001] {
         assert!(matches!(
-            db.select_after(q(&Filter::Context, Sort::Id), Some(&default), limit),
+            db.select_after(
+                q(&Filter::Context { live_at: None }, Sort::Id),
+                Some(&default),
+                limit
+            ),
             Err(NativeError::Store(StoreError::InvalidPage(_)))
         ));
     }
     assert!(matches!(
-        db.select_after(q(&Filter::Context, Sort::CreatedAt), None, 1),
+        db.select_after(
+            q(&Filter::Context { live_at: None }, Sort::CreatedAt),
+            None,
+            1
+        ),
         Err(NativeError::Store(StoreError::InvalidPage(_)))
     ));
 }
@@ -457,7 +474,7 @@ fn damage_in_any_candidate_fails_the_page_whatever_the_tuple() {
         .unwrap();
     // "a" sorts before the tuple and is not returned, but it is hydrated.
     let result = db.select_after(
-        q(&Filter::Context, Sort::Id),
+        q(&Filter::Context { live_at: None }, Sort::Id),
         Some(&OrderKey::Id(Cow::Borrowed("b"))),
         10,
     );
