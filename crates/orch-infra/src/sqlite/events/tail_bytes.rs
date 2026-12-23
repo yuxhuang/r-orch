@@ -358,4 +358,123 @@ mod tests {
             Err(EventsError::Corrupt(reason)) if reason == "event blob size disagrees with metadata"
         ));
     }
+
+    #[tokio::test]
+    async fn writer_utf8_spill_boundary_survives_reopen_with_exact_tail_budget() {
+        use crate::sqlite::{
+            EventBatch, EventProducer, EventProducerOptions, SqliteStorage, StorageOptions,
+        };
+        use orch_core::store::events::AppendResult;
+        use orch_core::store::leases::{ClaimOutcome, NewLease};
+        use orch_core::store::{Caller, Lane, Principal, StorageExt};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (temp, data) = crate::sqlite::test_data();
+        let path = temp.path().join("data");
+        let text_bytes = 65_536 - payload("").len();
+        let text = "é".repeat(text_bytes / 2) + &"x".repeat(text_bytes % 2);
+        let inline = payload(&text);
+        let spill = payload(&(text + "x"));
+        assert_eq!((inline.len(), spill.len()), (65_536, 65_537));
+        assert!(spill.chars().count() < 65_536);
+        let expected = [
+            SequencedEvent {
+                seq: 1,
+                event: serde_json::from_str(&inline).unwrap(),
+            },
+            SequencedEvent {
+                seq: 2,
+                event: serde_json::from_str(&spill).unwrap(),
+            },
+        ];
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+            let caller = Caller {
+                project: "p".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            };
+            let (lineage, epoch) = storage
+                .transaction(caller.clone(), Lane::Claims, |unit| {
+                    let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                        &NewLease {
+                            task: "task".into(),
+                            agent: "agent".into(),
+                            run: "run".into(),
+                        },
+                        0,
+                    )?
+                    else {
+                        panic!("fresh synthetic run did not receive a lease");
+                    };
+                    Ok((lease.lineage, lease.epoch))
+                })
+                .await
+                .unwrap();
+
+            let producer = EventProducer::new(storage.clone(), EventProducerOptions::default());
+            let submitted = producer
+                .submit(EventBatch {
+                    caller,
+                    run: "run".into(),
+                    lineage,
+                    epoch,
+                    // Submission order differs from the persisted tail's sequence order.
+                    events: expected.iter().rev().cloned().collect(),
+                })
+                .unwrap();
+            assert_eq!(
+                submitted.await.unwrap(),
+                AppendResult {
+                    stored: 2,
+                    skipped: 0
+                },
+            );
+            producer.close().await;
+            storage.close().await.unwrap();
+            drop(storage);
+        })
+        .await
+        .expect("event writer did not finish");
+
+        let reopened = DataDir::acquire(
+            &path,
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        let disk = DiskBlobStore::open_read_only(reopened.root()).unwrap();
+        let mut reader =
+            open_connection(&reopened, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        let tx = reader.transaction().unwrap();
+        let stored_payload = |seq: i64| -> String {
+            tx.query_row(
+                "SELECT payload FROM run_events WHERE project_id='p' AND run_id='run' AND seq=?1",
+                [seq],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(stored_payload(1), inline);
+        blob_reference(&serde_json::from_str(&stored_payload(2)).unwrap())
+            .expect("the 65,537-byte event must be stored as a blob reference");
+
+        let ordinary = super::super::tail_with_blobs(&tx, "p", "run", 2, Some(&disk)).unwrap();
+        assert_eq!(ordinary, expected);
+        let exact = (inline.len() + spill.len()) as u64;
+        assert_eq!(
+            read(&tx, "p", "run", 2, exact, Some(&disk)).unwrap(),
+            ordinary
+        );
+        budget_refused(read(&tx, "p", "run", 2, exact - 1, Some(&disk)));
+    }
 }
