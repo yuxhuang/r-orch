@@ -5,8 +5,8 @@ use orch_proto::frame::RequestId;
 use orch_proto::handshake::{self, CallerKind, HandshakeReply, HelloFrame, Welcome};
 use orch_proto::ndjson::FrameReader;
 use orch_proto::ops::args::{
-    TaskApproveArgs, TaskAssignArgs, TaskCreateArgs, TaskRejectArgs, TaskRetryArgs,
-    TaskReviewCompleteArgs, TaskUpdateFieldsArgs,
+    TaskApproveArgs, TaskAssignArgs, TaskCancelArgs, TaskCreateArgs, TaskDeleteArgs,
+    TaskRejectArgs, TaskRetryArgs, TaskReviewCompleteArgs, TaskUpdateFieldsArgs,
 };
 use orch_proto::v3::revision::Revision;
 use std::collections::VecDeque;
@@ -1890,9 +1890,9 @@ async fn assign_over_the_project_socket_reports_that_no_daemon_answers() {
 // -- the task change entry ---------------------------------------------------
 
 const CHANGE_KEY: &str = "fixture-change-key";
-const CHANGES: usize = 6;
+const CHANGES: usize = 8;
 
-/// The six changes, each with the request it must send. The wire text is written
+/// The eight changes, each with the request it must send. The wire text is written
 /// out here, so the expectation does not come from the code under test. Creation
 /// has no stored revision, so it never carries one.
 fn task_changes(revision: Option<u64>) -> [(task_change::TaskChange, String); CHANGES] {
@@ -1979,6 +1979,20 @@ fn task_changes(revision: Option<u64>) -> [(task_change::TaskChange, String); CH
                 expected_revision,
             },
             id_only("task.retry"),
+        ),
+        (
+            TaskChange::Cancel {
+                args: TaskCancelArgs { id: id() },
+                expected_revision,
+            },
+            id_only("task.cancel"),
+        ),
+        (
+            TaskChange::Delete {
+                args: TaskDeleteArgs { id: id() },
+                expected_revision,
+            },
+            id_only("task.delete"),
         ),
     ]
 }

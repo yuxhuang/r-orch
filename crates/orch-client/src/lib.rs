@@ -38,6 +38,7 @@
     clippy::print_stderr
 )]
 
+pub mod agent_change;
 mod api;
 mod call;
 pub mod collaboration_change;

@@ -1,7 +1,7 @@
 //! The inactive task change entry of protocol 3 (spec R45 to R48, R51, R134):
 //! `task.create`, `task.update_fields`, `task.approve`, `task.review_complete`,
-//! `task.reject` and `task.retry`. Nothing calls it: active frontends still use
-//! the v2 client.
+//! `task.reject`, `task.retry`, `task.cancel` and `task.delete`. Nothing calls
+//! it: active frontends still use the v2 client.
 //!
 //! As in [`super::assign`], one request is built from typed arguments and handed
 //! to the parent's send engine, so its resend rules, budget and limits apply
@@ -9,6 +9,12 @@
 //! here. To reconcile an unknown outcome the caller needs that key and the same
 //! arguments and revision, and the parent's limits on a key that predates a
 //! call apply.
+//!
+//! `task.cancel` and `task.delete` are destructive, and are built and resent as
+//! the other changes are. A replay gives what the daemon stored under the key,
+//! not what the task is now. A key the daemon has dropped, after the hour, is a
+//! new request that acts on the task as it is then: an old cancellation could
+//! cancel a task that was retried since.
 //!
 //! A reply to the only or first attempt is passed on as it came: a refusal keeps
 //! its code and execution, which may itself be unknown. The result body of an
@@ -21,8 +27,8 @@ use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{
     Request,
     args::{
-        TaskApproveArgs, TaskCreateArgs, TaskRejectArgs, TaskRetryArgs, TaskReviewCompleteArgs,
-        TaskUpdateFieldsArgs,
+        TaskApproveArgs, TaskCancelArgs, TaskCreateArgs, TaskDeleteArgs, TaskRejectArgs,
+        TaskRetryArgs, TaskReviewCompleteArgs, TaskUpdateFieldsArgs,
     },
 };
 use orch_proto::v3::{
@@ -53,6 +59,14 @@ pub enum TaskChange {
     },
     Retry {
         args: TaskRetryArgs,
+        expected_revision: Option<Revision>,
+    },
+    Cancel {
+        args: TaskCancelArgs,
+        expected_revision: Option<Revision>,
+    },
+    Delete {
+        args: TaskDeleteArgs,
         expected_revision: Option<Revision>,
     },
 }
@@ -89,6 +103,14 @@ impl KeyedTaskChange {
                 args,
                 expected_revision,
             } => (Request::TaskRetry(args), expected_revision),
+            TaskChange::Cancel {
+                args,
+                expected_revision,
+            } => (Request::TaskCancel(args), expected_revision),
+            TaskChange::Delete {
+                args,
+                expected_revision,
+            } => (Request::TaskDelete(args), expected_revision),
         };
         RequestFrame3 {
             id: self.id,
