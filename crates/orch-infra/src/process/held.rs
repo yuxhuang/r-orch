@@ -37,6 +37,15 @@ const TICK: Duration = Duration::from_millis(5);
 /// its admission until its own `wait` succeeds, so the same attempt can be
 /// asked again.
 const REAP_RETURN: Duration = Duration::from_secs(10);
+tokio::task_local! {
+    static RELEASE_DEADLINE: tokio::time::Instant;
+}
+
+/// Carry the supervision deadline across the synchronous held-owner port.
+pub fn with_release_deadline<T>(deadline: tokio::time::Instant, release: impl FnOnce() -> T) -> T {
+    RELEASE_DEADLINE.sync_scope(deadline, release)
+}
+
 type Registry = Arc<Mutex<BTreeMap<u32, Weak<Control>>>>;
 
 /// Explicitly supplied installed image and launch budget. No PATH discovery or
@@ -2098,6 +2107,12 @@ impl HeldOwner for Owner {
         payload.extend(self.identity.pid.to_le_bytes());
         payload.extend(std::process::id().to_le_bytes());
         let frame = frame(5, &payload);
+        if RELEASE_DEADLINE
+            .try_with(|deadline| tokio::time::Instant::now() >= *deadline)
+            .unwrap_or(false)
+        {
+            return Err(Error::other("supervised lease renewal deadline elapsed"));
+        }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(faults) = &self.faults {
             faults
@@ -3122,6 +3137,40 @@ open('marker','w').write('one')"#;
         );
         assert!(held.release().is_err());
     }
+    #[tokio::test]
+    async fn native_release_at_deadline_sends_no_frame_and_reaps_original() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&manager);
+        let held = spawn(
+            &manager,
+            cleanup.root().path(),
+            "/bin/true",
+            &[],
+            StdioMode::Ignore,
+        )
+        .await
+        .unwrap();
+        let identity = held.identity().clone();
+
+        tokio::time::pause();
+        let deadline = tokio::time::Instant::now();
+        let result = with_release_deadline(deadline, || held.release());
+        tokio::time::resume();
+
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "supervised lease renewal deadline elapsed"
+        );
+        assert!(manager.reap_faults().release_frames().is_empty());
+        tokio::time::timeout(Duration::from_secs(3), work.wait_idle())
+            .await
+            .unwrap();
+        assert!(manager.observe(identity.pid).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn native_parent_fixture() {
         let Some(root) = std::env::var_os("ORCH_HELD_FIXTURE_ROOT") else {

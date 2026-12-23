@@ -2090,6 +2090,7 @@ pub(crate) mod restart_authority {
         /// readable record of that, since `StoreError` carries no such cause.
         /// Stored only while holding `publish`.
         stopped: Arc<AtomicBool>,
+        stop_notification: tokio_util::sync::CancellationToken,
         /// Serializes the publication of `stopped` with the COMMIT of every
         /// request that armed the writer's commit fence: such a COMMIT either
         /// sees the latch and is refused, or finishes before it is published.
@@ -2143,6 +2144,7 @@ pub(crate) mod restart_authority {
                     !self.stopped.swap(true, Ordering::AcqRel)
                 };
                 if first {
+                    self.stop_notification.cancel();
                     tracing::error!(
                         "elapsed observation stopped: no run is renewed, confirmed, published or acknowledged until restart; only a write that committed before the stop stands"
                     );
@@ -2156,6 +2158,12 @@ pub(crate) mod restart_authority {
     /// The elapsed observation stopped. Never a storage or custody failure.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) struct Stopped;
+
+    /// Observe a pre-start refusal on one fenced supervision write. The file
+    /// reference has no admission deadline or bounded write queue.
+    pub(crate) async fn observe_not_started<T>(write: impl Future<Output = T>) -> (T, bool) {
+        orch_infra::sqlite::SqliteStorage::observe_not_started(write).await
+    }
 
     /// Why a renewal or confirmation did not settle. The origin is decided by
     /// the failing call itself, never by reading the latch afterwards, so a
@@ -2337,6 +2345,7 @@ pub(crate) mod restart_authority {
                     file: true,
                     elapsed: Mutex::new(elapsed),
                     stopped: Arc::new(AtomicBool::new(false)),
+                    stop_notification: tokio_util::sync::CancellationToken::new(),
                     publish: Arc::new(Mutex::new(())),
                 }),
             })
@@ -2366,6 +2375,7 @@ pub(crate) mod restart_authority {
                     file: false,
                     elapsed: Mutex::new(elapsed),
                     stopped: Arc::new(AtomicBool::new(false)),
+                    stop_notification: tokio_util::sync::CancellationToken::new(),
                     publish: Arc::new(Mutex::new(())),
                 }),
             }
@@ -2398,6 +2408,9 @@ pub(crate) mod restart_authority {
         /// True once any sample has failed. Expiry and takeover must consult it.
         pub(crate) fn stopped(&self) -> bool {
             self.guard.stopped.load(Ordering::Acquire)
+        }
+        pub(crate) async fn wait_stopped(&self) {
+            self.guard.stop_notification.cancelled().await;
         }
         pub(crate) fn observe(
             &self,
@@ -3129,7 +3142,7 @@ pub(crate) mod held_launch {
     // here because the crate graph keeps `orch_infra` out of the lifecycle modules;
     // the one classifier stays with the lifecycle owner.
     pub(crate) use orch_infra::process::held::{
-        LaunchRecord, LaunchRefused, LaunchSettlement, ReapUnresolved,
+        LaunchRecord, LaunchRefused, LaunchSettlement, ReapUnresolved, with_release_deadline,
     };
     use tokio::sync::{Semaphore, oneshot};
     use tokio::task::JoinHandle;

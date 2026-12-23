@@ -4,6 +4,23 @@ use crate::sqlite::writer::policy::Episode;
 use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
 use std::future::Future;
 
+tokio::task_local! {
+    static NOT_STARTED_REFUSAL: std::cell::Cell<bool>;
+}
+
+impl SqliteStorage {
+    /// Observe the receipt of one ordinary SQLite port write. The scope is
+    /// local to the polling task, and must contain at most one write.
+    pub async fn observe_not_started<T>(write: impl Future<Output = T>) -> (T, bool) {
+        NOT_STARTED_REFUSAL
+            .scope(std::cell::Cell::new(false), async {
+                let result = write.await;
+                (result, NOT_STARTED_REFUSAL.with(std::cell::Cell::get))
+            })
+            .await
+    }
+}
+
 pub(in crate::sqlite) type UnitWork =
     Box<dyn FnOnce(&mut Unit<'_, '_>) -> store::Result<()> + Send>;
 
@@ -122,6 +139,9 @@ impl RetainedWrite {
             Err(error) => {
                 // Admission refused before invoking the new callback. Retain
                 // daemon-owned input and its original episode on queue pressure.
+                if matches!(error, SqliteError::Overloaded) {
+                    let _ = NOT_STARTED_REFUSAL.try_with(|receipt| receipt.set(true));
+                }
                 self.may_submit = matches!(error, SqliteError::Overloaded)
                     && self.episode.deadline.is_none_or(|d| Instant::now() < d);
                 if !self.may_submit {
@@ -225,10 +245,17 @@ impl RetainedWrite {
             && result.is_err()
             && retry_code.is_some()
             && matches!(outcome, WriteOutcome::RolledBack | WriteOutcome::NotStarted);
+        let refused = outcome == WriteOutcome::NotStarted
+            && matches!(result, Err(SqliteError::Overloaded))
+            && self.storage.owner.shared.state.ensure_available().is_ok();
         let result = match result {
             Ok(()) => Ok(()),
+            Err(error) if refused => port(Err(error)),
             Err(error) => public_result(&self.storage.owner.shared.state, port(Err(error))),
         };
+        if refused {
+            let _ = NOT_STARTED_REFUSAL.try_with(|receipt| receipt.set(true));
+        }
         let attempt = WriteAttempt {
             result,
             outcome,

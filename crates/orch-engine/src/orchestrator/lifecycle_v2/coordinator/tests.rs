@@ -7,6 +7,10 @@ use orch_core::store::{
     leases::{ClaimOutcome, NewLease},
 };
 use orch_core::test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator};
+use orch_infra::{
+    sqlite::{SqliteStorage, StorageOptions, WriteOutcome},
+    storage::v2::FileStorage,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod disposal;
@@ -16,6 +20,7 @@ mod interrupted_usage;
 mod prespawn_usage;
 mod regressions;
 mod renewal_overload;
+mod supervision_grace;
 
 pub(super) use regressions::OriginalProof;
 use regressions::{BlobHash, BoundFixture, Proof, SettleStage, finish_file_name};

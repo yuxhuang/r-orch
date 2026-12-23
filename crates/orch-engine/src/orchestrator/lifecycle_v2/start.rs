@@ -227,6 +227,8 @@ pub(super) struct PreparedStart {
     pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
     pub(super) control: Option<Arc<super::coordinator::Control>>,
     #[cfg(target_os = "linux")]
+    pub(super) supervision_clock: Option<Arc<dyn orch_core::clock::Clock>>,
+    #[cfg(target_os = "linux")]
     launch_record: Arc<Mutex<Option<LaunchRecord>>>,
     delivery_owns_cleanup: bool,
     pub(super) task: Record,
@@ -414,6 +416,8 @@ async fn prepare_start_mode(
                 restart: None,
                 control: None,
                 #[cfg(target_os = "linux")]
+                supervision_clock: None,
+                #[cfg(target_os = "linux")]
                 launch_record: Arc::new(Mutex::new(None)),
                 delivery_owns_cleanup: false,
                 task,
@@ -478,6 +482,8 @@ fn fence(unit: &dyn UnitOfWork, lease: &Lease) -> orch_core::store::Result<()> {
 }
 
 pub(super) struct ReleasedStart {
+    #[cfg(target_os = "linux")]
+    supervision_grace: Option<super::coordinator::SupervisionGrace>,
     pub(super) restart: Option<RestartStart>,
     pub(super) run: Record,
     pub(super) lease: Lease,
@@ -815,16 +821,54 @@ async fn commit_held_start_mode(
     if let Err(error) = checked {
         return Err(abort_held(child, &claim, StartPhase::RunningConfirmed, error.into()).await);
     }
+    #[cfg(target_os = "linux")]
+    let (supervision_grace, lease) =
+        match (&prepared.restart, &restart, &prepared.supervision_clock) {
+            (Some(authority), Some(binding), Some(clock)) => {
+                #[cfg(test)]
+                if let Some(control) = &prepared.control {
+                    control.before_start_renewal().await;
+                }
+                match super::coordinator::SupervisionGrace::confirm_start(
+                    authority,
+                    &prepared.lease,
+                    &binding.evidence,
+                    clock,
+                    &cancellation,
+                    #[cfg(test)]
+                    prepared.control.as_deref(),
+                )
+                .await
+                {
+                    Ok((grace, lease)) => (Some(grace), lease),
+                    Err(cause) => {
+                        return Err(
+                            abort_held(child, &claim, StartPhase::RunningConfirmed, cause).await,
+                        );
+                    }
+                }
+            }
+            _ => (None, prepared.lease),
+        };
+    #[cfg(not(target_os = "linux"))]
+    let lease = prepared.lease;
     #[cfg(test)]
     if let Some(control) = &prepared.control {
         control.before_release().await;
     }
+    #[cfg(target_os = "linux")]
     let release = |child: HeldChild| match &prepared.control {
-        Some(control) => control
-            .release(child)
-            .map_err(|child| (child, StartError::Cancelled)),
+        Some(control) => control.release(child, supervision_grace.as_ref()),
         None if cancellation.is_cancelled() => Err((child, StartError::Cancelled)),
-        None => Ok(child.release()),
+        None => super::coordinator::SupervisionGrace::release(supervision_grace.as_ref(), child),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let release = |child: HeldChild| {
+        if cancellation.is_cancelled() {
+            Err((child, StartError::Cancelled))
+        } else {
+            Ok(child.release())
+        }
     };
     // Match the failed-start order: publication lock, then the cancel lock.
     // Neither guard stays held when the original child is aborted and reaped.
@@ -879,9 +923,11 @@ async fn commit_held_start_mode(
         }
     };
     Ok(ReleasedStart {
+        #[cfg(target_os = "linux")]
+        supervision_grace,
         restart,
         run: expected,
-        lease: prepared.lease,
+        lease,
         child,
     })
 }
@@ -895,6 +941,7 @@ pub(super) struct PreparedAdapterLaunch {
 
 #[cfg(target_os = "linux")]
 pub(super) struct AdapterStart {
+    pub(super) supervision_grace: Option<super::coordinator::SupervisionGrace>,
     pub(super) restart: Option<RestartStart>,
     pub(super) run: Record,
     pub(super) lease: Lease,
@@ -1004,6 +1051,7 @@ where
                 control.after_delivery().await;
             }
             Ok(AdapterLifecycleOutcome::Released(Box::new(AdapterStart {
+                supervision_grace: started.supervision_grace,
                 restart: started.restart,
                 run: started.run,
                 lease: started.lease,
