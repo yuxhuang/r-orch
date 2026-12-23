@@ -1,11 +1,14 @@
 //! Owned lifecycle operations, inactive until the executable acceptance gate.
 use super::*;
-use crate::container::finish_spool::port::{
-    FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
+use crate::{
+    container::finish_spool::port::{
+        FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
+    },
+    events::EventBus,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 use tokio::sync::{Mutex, Semaphore, oneshot};
@@ -69,7 +72,8 @@ pub(in crate::orchestrator::lifecycle_v2) struct Report {
     /// accounts for, whatever their age, as of the last completed inventory
     /// (#834 resolves them). Rows left by an earlier process and rows a writer
     /// of this process committed without handing back custody (the prelaunch
-    /// exhaustion writers) count alike. A failed inventory never lowers it.
+    /// exhaustion writers, a finish's cascade) count alike. A failed inventory
+    /// never lowers it.
     /// They leave claims open: each holds back only a claim of its own task
     /// (E451, `Owner::removal_pending`).
     pub unowned_removals: usize,
@@ -258,6 +262,7 @@ pub(in crate::orchestrator::lifecycle_v2) struct Owner {
     caller: Caller,
     current_lineage: String,
     runtime_policy: bool,
+    events: OnceLock<Arc<EventBus>>,
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) finish_observer:
         std::sync::Mutex<Option<FinishObserver>>,
@@ -280,6 +285,7 @@ impl Owner {
             caller,
             current_lineage,
             runtime_policy: false,
+            events: OnceLock::new(),
             #[cfg(test)]
             finish_observer: Default::default(),
             state: Mutex::new(State::default()),
@@ -303,6 +309,11 @@ impl Owner {
             .expect("new owner is unshared")
             .runtime_policy = true;
         owner
+    }
+    /// Where a finish's cascade is announced once it has committed.
+    pub(in crate::orchestrator::lifecycle_v2) fn publish_to(&self, events: Arc<EventBus>) {
+        // Only the runtime that builds this Owner calls it, once.
+        let _ = self.events.set(events);
     }
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) fn observe_finish(
@@ -696,7 +707,7 @@ impl Owner {
                     .await
                     .map(|()| Disposition::Closed)
             } else {
-                match finish_attempt_guarded(
+                match finish_unit(
                     self.storage.as_ref(),
                     self.caller.clone(),
                     record.clone(),
@@ -705,7 +716,20 @@ impl Owner {
                 .await
                 {
                     Err(error) => Err(error),
-                    Ok(attempt) => {
+                    // Held by R39. It is not parked: a parked record is never
+                    // submitted again, and this one must be, from its spool
+                    // file, by each recovery pass until the dependent can fail
+                    // with it.
+                    Ok(None) => {
+                        self.state.lock().await.parked.remove(&key);
+                        return Ok(Disposition::RecoveryRequired);
+                    }
+                    Ok(Some(attempt)) => {
+                        if let Some(events) = self.events.get() {
+                            for event in attempt.events {
+                                events.emit(event);
+                            }
+                        }
                         if let FinishOutcome::Finished(finished) = &attempt.outcome
                             && let Some(intent) = &finished.workspace_intent
                         {
@@ -883,8 +907,8 @@ impl Owner {
             // given every committed finish its ticket, so only then can the
             // store's pending removals be reconciled with this Owner's tickets.
             // Every pass reads them again: a writer of this process that keeps no
-            // ticket (the prelaunch exhaustion writers) is seen by the next
-            // admission, with no restart in between.
+            // ticket (the prelaunch exhaustion writers, a finish's cascade) is
+            // seen by the next admission, with no restart in between.
             let examined =
                 matches!(result, Ok(true)) && owner.state.lock().await.report.unexamined == 0;
             let inventory = if examined {

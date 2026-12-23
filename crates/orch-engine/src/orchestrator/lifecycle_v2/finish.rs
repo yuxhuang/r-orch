@@ -4,13 +4,20 @@ pub(super) mod collector;
 mod evidence;
 pub(super) mod owner;
 mod replay;
+use super::permanent_failure;
 use crate::container::finish_spool::port::FinishRecord;
 use evidence::{Evidence, Staged};
 use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Principal, Storage, StoreError, UnitOfWork, finish::*,
     retries::Retry,
 };
-use orch_domain::{AgentLastError, AgentStatus, RunStatus, TaskProof, TaskStatus};
+use orch_domain::{
+    AgentLastError, AgentStatus, OrchestratorEvent, RunStatus, TaskProof, TaskStatus,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 type Result<T> = orch_core::store::Result<T>;
 
 /// No timeout or cancellation race surrounds the admitted write. Its owned
@@ -26,6 +33,8 @@ async fn finish_once(
 struct Attempt {
     outcome: FinishOutcome,
     restore_closed: bool,
+    /// What the R39 cascade changed, to publish now the write has settled.
+    events: Vec<OrchestratorEvent>,
 }
 
 async fn finish_attempt(
@@ -42,22 +51,45 @@ async fn finish_attempt_guarded(
     record: FinishRecord,
     runtime_policy: bool,
 ) -> Result<Attempt> {
+    finish_unit(storage, caller, record, runtime_policy)
+        .await?
+        .ok_or(StoreError::StaleEpoch)
+}
+
+/// One submission of a finish with everything it implies. `None` when R39 holds
+/// it: its task would fail for good and a dependent cannot be failed with it.
+/// Nothing was written, and the same record settles once that is resolved.
+async fn finish_unit(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+    runtime_policy: bool,
+) -> Result<Option<Attempt>> {
     if caller.project != record.project || !record.valid_decision() {
         return Err(StoreError::Unrepresentable);
     }
     let evidence = Evidence::new(caller.clone());
     let staged = evidence.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
-    storage
+    let held = Arc::new(AtomicBool::new(false));
+    let hold = held.clone();
+    let written = storage
         .write_daemon_owned(
             caller,
             Lane::Entities,
             Box::new(move |unit| {
+                // Only a task that was running can fail by this finish.
+                let mut running = false;
                 let outcome = match evaluate(unit, &record) {
                     Ok(mut finish) => {
                         if runtime_policy {
                             historical_auto(unit, &record, &mut finish)?;
                         }
+                        running = matches!(
+                            unit.get(EntityKind::Task, &record.task)?,
+                            Some(orch_core::store::Record { entity: Entity::Task(task), .. })
+                                if task.status == TaskStatus::InProgress
+                        );
                         unit.finish_run(&finish, record.policy.now_ms)?
                     }
                     Err(error) => {
@@ -75,6 +107,27 @@ async fn finish_attempt_guarded(
                         }
                     }
                 };
+                let mut events = Vec::new();
+                if running
+                    && let FinishOutcome::Finished(finished) = &outcome
+                    && let Some(root) = &finished.task
+                    && matches!(&root.entity, Entity::Task(task) if task.status == TaskStatus::Failed)
+                {
+                    match permanent_failure::dependents(unit, root, record.policy.now_ms) {
+                        Ok(failed) => events = failed,
+                        // These errors would otherwise close the finish, which
+                        // cancels its task and strands the dependents.
+                        Err(
+                            StoreError::InvalidFinish(_)
+                            | StoreError::InvalidIntent(_)
+                            | StoreError::Unrepresentable,
+                        ) => {
+                            hold.store(true, Ordering::Release);
+                            return Err(StoreError::StaleEpoch);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 let restore_closed = if matches!(
                     outcome,
                     FinishOutcome::Refused(FinishRefusal::EarlierLineage)
@@ -120,13 +173,18 @@ async fn finish_attempt_guarded(
                 let _ = send.send(Attempt {
                     outcome,
                     restore_closed,
+                    events,
                 });
                 Ok(())
             }),
             evidence,
         )
-        .await?;
-    receive.await.map_err(|_| {
+        .await;
+    if written.is_err() && held.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    written?;
+    receive.await.map(Some).map_err(|_| {
         StoreError::Backend(orch_core::Error::other(
             "finish writer returned without its callback",
         ))
@@ -587,6 +645,9 @@ mod owner_tests;
 
 #[cfg(test)]
 mod decision_tests;
+
+#[cfg(test)]
+mod transactions;
 
 #[cfg(test)]
 pub(super) use {

@@ -403,13 +403,14 @@ fn the_cascade_matches_the_clone_per_edge_reference_on_pseudo_random_graphs() {
 fn the_cascade_source_holds_no_row_copy_per_edge() {
     let source = include_str!("permanent_failure.rs");
     let start = source.find("pub(super) fn cascade").unwrap();
-    let end = source.find("pub(super) async fn exhausted").unwrap();
-    let helper = &source[start..end];
+    let end = source.find("fn tasks(").unwrap();
     let from = source
         .find("let mut page = PageRequest::default()")
         .unwrap();
-    let to = source.find("let changed = cascade(&root, &rows);").unwrap();
+    let to = source.find("struct Fallen").unwrap();
+    let helper = &source[start..end];
     let listing = &source[from..to];
+    assert!(listing.contains("unit.list("), "the row listing moved");
     for (what, text) in [("cascade", helper), ("row listing", listing)] {
         // Match direct copy spellings in these slices, including whitespace
         // variants. Comments and strings can match, and copies through aliases,

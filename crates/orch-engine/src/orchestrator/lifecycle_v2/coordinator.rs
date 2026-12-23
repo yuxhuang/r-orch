@@ -950,6 +950,7 @@ impl Runtime {
             return Err(Error::Stopped);
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);
+        finish.publish_to(deps.events.clone());
         Ok(Self {
             #[cfg(test)]
             bound_test: None,
