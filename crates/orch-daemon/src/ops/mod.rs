@@ -13,6 +13,7 @@ mod control;
 mod core;
 mod get_reply;
 mod lifetime;
+mod metrics;
 mod peripheral;
 pub mod protocol3;
 mod transport;

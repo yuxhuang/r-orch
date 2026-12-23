@@ -1,0 +1,1 @@
+Add an inactive daemon read of the last recorded scheduler tick, its duration and open tasks by status, admitted by the existing authorization matrix before the recorder is read; no operation reaches it, `metrics.get` is not registered, the running daemon records no tick and it continues to use file storage.

@@ -1,3 +1,4 @@
+use super::view::DatabaseFacts;
 use super::*;
 use orch_core::store::{Principal, Storage, StorageExt};
 
@@ -1988,3 +1989,331 @@ async fn an_idle_owned_snapshot_expires_and_releases_backlog_before_its_idle_tim
 
 #[path = "operational_guard_tests.rs"]
 mod operational_guard_tests;
+
+async fn create_count_task(storage: &SqliteStorage, caller: Caller, id: &'static str) {
+    storage
+        .transaction(caller, store::Lane::Entities, move |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = id.into();
+            unit.create(Entity::Task(Box::new(task)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn task_count_is_project_local_and_pinned_at_snapshot_open() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let storage = SqliteStorage::open(Arc::new(data), without_admission_expiry()).unwrap();
+    let other = Caller {
+        project: "other".into(),
+        ..owner()
+    };
+    create_count_task(&storage, owner(), "shared").await;
+    create_count_task(&storage, other.clone(), "shared").await;
+    create_count_task(&storage, other.clone(), "other-only").await;
+
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    create_count_task(&storage, owner(), "late").await;
+    assert_eq!(snapshot.task_count().await.unwrap(), 1);
+    drop(snapshot);
+    let current = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(current.task_count().await.unwrap(), 2);
+    drop(current);
+
+    let other_snapshot = storage.snapshot(other).await.unwrap();
+    assert_eq!(other_snapshot.task_count().await.unwrap(), 2);
+    drop(other_snapshot);
+    let empty = Caller {
+        project: "empty".into(),
+        ..owner()
+    };
+    assert_eq!(
+        storage
+            .snapshot(empty)
+            .await
+            .unwrap()
+            .task_count()
+            .await
+            .unwrap(),
+        0
+    );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_count_uses_the_project_import_marker_from_its_pinned_snapshot() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&storage, owner(), "task").await;
+
+    let before_import = storage.snapshot(owner()).await.unwrap();
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    fixture
+        .execute(
+            "INSERT INTO daemon_config VALUES (?1, ?2, 1)",
+            ["import:p", r#"{"status":"unfinished"}"#],
+        )
+        .unwrap();
+
+    assert_eq!(before_import.task_count().await.unwrap(), 1);
+    drop(before_import);
+
+    let task_read = storage.snapshot(owner()).await.unwrap();
+    let refusal = task_read
+        .get(EntityKind::Task, "task")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        backend("SQLite storage operation failed").to_string()
+    );
+    drop(task_read);
+
+    let marked = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(marked.task_count().await.unwrap_err().to_string(), refusal);
+    drop(marked);
+
+    let clean = Caller {
+        project: "other".into(),
+        ..owner()
+    };
+    let clean_snapshot = storage.snapshot(clean).await.unwrap();
+    assert_eq!(clean_snapshot.task_count().await.unwrap(), 0);
+    drop(clean_snapshot);
+
+    let marked = storage.snapshot(owner()).await.unwrap();
+    fixture
+        .execute("DELETE FROM daemon_config WHERE key = ?1", ["import:p"])
+        .unwrap();
+    assert_eq!(marked.task_count().await.unwrap_err().to_string(), refusal);
+    drop(marked);
+
+    let completed = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(completed.task_count().await.unwrap(), 1);
+    assert!(storage.admits_writes());
+    drop(completed);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_count_does_not_hydrate_damaged_details() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&storage, owner(), "damaged").await;
+    create_count_task(&storage, owner(), "healthy").await;
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    assert_eq!(
+        fixture
+            .execute(
+                "DELETE FROM task_details WHERE project_id = ? AND task_id = ?",
+                ["p", "damaged"]
+            )
+            .unwrap(),
+        1
+    );
+    drop(fixture);
+
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(snapshot.task_count().await.unwrap(), 2);
+    assert!(storage.failure_state().failure().is_none());
+
+    // The same snapshot proves that its detail is actually damaged.
+    assert_eq!(
+        snapshot
+            .get(EntityKind::Task, "damaged")
+            .await
+            .unwrap_err()
+            .to_string(),
+        backend("storage_unavailable").to_string()
+    );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_count_sql_failure_returns_a_bounded_error_without_latching() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    fixture
+        .execute_batch("ALTER TABLE tasks RENAME TO fixture_tasks")
+        .unwrap();
+
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(
+        snapshot.task_count().await.unwrap_err().to_string(),
+        backend("SQLite storage operation failed").to_string()
+    );
+    assert!(storage.admits_writes());
+    fixture
+        .execute_batch("ALTER TABLE fixture_tasks RENAME TO tasks")
+        .unwrap();
+    drop(fixture);
+    assert_eq!(
+        storage
+            .snapshot(owner())
+            .await
+            .unwrap()
+            .task_count()
+            .await
+            .unwrap(),
+        0
+    );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_count_detected_corruption_latches_the_writer() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let seed = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&seed, owner(), "task").await;
+    seed.close().await.unwrap();
+
+    // Damage only the Task b-trees of the closed fixture. Snapshot pinning
+    // reads sqlite_schema, and the aggregate then encounters real corruption
+    // regardless of which Task index the planner selects.
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    let roots = fixture
+        .prepare("SELECT name FROM sqlite_schema WHERE tbl_name = 'tasks'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(fixture);
+    assert!(roots.iter().any(|name| name == "tasks"));
+    for name in roots {
+        crate::sqlite::corrupt_root_page(&data, &name);
+    }
+
+    let storage = SqliteStorage::open(data, without_admission_expiry()).unwrap();
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    assert!(storage.admits_writes());
+    assert_eq!(
+        snapshot.task_count().await.unwrap_err().to_string(),
+        backend("storage_unavailable").to_string()
+    );
+    let failure = storage.failure_state().failure().unwrap();
+    assert_eq!(failure.source, FailureSource::Reader);
+    assert_eq!(
+        failure.causes,
+        vec![(
+            super::super::Role::Operation,
+            super::super::FatalCause::SqliteCorrupt
+        )]
+    );
+    assert!(!storage.admits_writes());
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_facts_match_an_independent_connection_and_stay_pinned() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    let version: u32 = fixture
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let mode: String = fixture
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let expected = DatabaseFacts {
+        schema_version: version,
+        journal_mode: mode.clone(),
+    };
+
+    let pinned = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(pinned.database_facts().await.unwrap(), expected);
+    // Another number than the binary's shows that the persisted one is read.
+    let later = version + 1;
+    fixture.pragma_update(None, "user_version", later).unwrap();
+    assert_eq!(pinned.database_facts().await.unwrap(), expected);
+    drop(pinned);
+
+    let current = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(
+        current.database_facts().await.unwrap(),
+        DatabaseFacts {
+            schema_version: later,
+            journal_mode: mode,
+        }
+    );
+    drop(current);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_facts_only_query_pragmas_and_bound_each_failure() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    for denied in ["user_version", "journal_mode"] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let deny = Arc::new(AtomicBool::new(false));
+        let denying = deny.clone();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let seen = actions.clone();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                read_connections: 1,
+                reader_setup: Some(Box::new(move |connection| {
+                    let denying = denying.clone();
+                    let seen = seen.clone();
+                    connection
+                        .authorizer(Some(move |ctx: AuthContext<'_>| {
+                            seen.lock().unwrap().push(format!("{:?}", ctx.action));
+                            match ctx.action {
+                                AuthAction::Pragma { pragma_name, .. }
+                                    if pragma_name == denied && denying.load(Ordering::SeqCst) =>
+                                {
+                                    Authorization::Deny
+                                }
+                                _ => Authorization::Allow,
+                            }
+                        }))
+                        .unwrap();
+                })),
+                ..without_admission_expiry()
+            },
+        )
+        .unwrap();
+
+        let snapshot = storage.snapshot(owner()).await.unwrap();
+        actions.lock().unwrap().clear();
+        snapshot.database_facts().await.unwrap();
+        // Two queries without a value: no setter, write or other statement.
+        // Copy first, so that a failed assertion cannot poison the hook's lock.
+        let observed = actions.lock().unwrap().clone();
+        assert_eq!(
+            observed,
+            ["user_version", "journal_mode"].map(|pragma_name| format!(
+                "{:?}",
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value: None
+                }
+            ))
+        );
+
+        deny.store(true, Ordering::SeqCst);
+        assert_eq!(
+            snapshot.database_facts().await.unwrap_err().to_string(),
+            backend("SQLite storage operation failed").to_string(),
+            "denied {denied}"
+        );
+        assert!(storage.failure_state().failure().is_none());
+        assert!(storage.admits_writes());
+        drop(snapshot);
+        // The failed connection is retired and its replacement answers.
+        let next = storage.snapshot(owner()).await.unwrap();
+        next.database_facts().await.unwrap();
+        drop(next);
+        storage.close().await.unwrap();
+    }
+}
