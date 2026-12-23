@@ -734,6 +734,28 @@ pub async fn dispatch_list<S: Storage + ?Sized>(
     list_page(storage, authority.caller.clone(), request).await
 }
 
+/// The inactive terminal reply for `run.list` and `message.list`. The caller
+/// supplies the trusted authority and the daemon's observed commit ordinal.
+pub async fn dispatch_list_reply<S: Storage + ?Sized>(
+    storage: &S,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    commit_seq: u64,
+) -> Result<OkFrame3, ErrorBody> {
+    if !matches!(request.req, Request::RunList(_) | Request::MessageList(_)) {
+        return Err(refuse("this operation has no run or message list reply"));
+    }
+    let page = dispatch_list(storage, authority, request).await?;
+    let body = serde_json::value::to_raw_value(&page).map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "list page could not be encoded",
+            Execution::NotExecuted,
+        )
+    })?;
+    Ok(OkFrame3::applied(request.id, body, commit_seq))
+}
+
 /// [`get_versioned`] behind the authorization matrix. The entity is the one the
 /// authorized request names, so the two cannot differ.
 pub async fn dispatch_get<S: Storage + ?Sized>(
@@ -762,8 +784,12 @@ mod tests {
     use orch_domain::{Message, MessageChannel, MessageStatus, Run, RunStatus};
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::StorageOptions;
+    use orch_proto::frame::RequestId;
+    use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
     use orch_proto::v3::page::is_invalid_cursor;
     use std::sync::Arc;
+
+    use super::super::OpContext;
 
     // 2026-01-10T00:00:00.000Z
     const NOW: i64 = 1_768_003_200_000;
@@ -998,13 +1024,213 @@ mod tests {
         }
     }
 
+    fn cli() -> OpContext {
+        OpContext::new(Session {
+            caller: SessionCaller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+            mode: SessionMode::Normal,
+        })
+    }
+
+    fn list_authority<'a>(caller: &'a Caller, cli: &'a OpContext) -> Authority<'a> {
+        Authority {
+            project: "p",
+            caller,
+            session: Some(cli),
+            lease: None,
+        }
+    }
+
+    fn reply_body(reply: OkFrame3, request_id: u64, commit_seq: u64) -> Value {
+        let wire = serde_json::to_value(reply).unwrap();
+        assert_eq!(wire["id"], request_id);
+        assert_eq!(wire["commit_seq"], commit_seq);
+        assert!(wire.get("replayed").is_none());
+        assert!(wire.get("result_truncated").is_none());
+        wire["ok"].clone()
+    }
+
+    #[tokio::test]
+    async fn run_list_reply_resumes_the_filtered_timed_page() {
+        // 2026-01-09T23:59:59.500Z in a native offset spelling.
+        let offset_finish = "2026-01-10T00:59:59.500+01:00";
+        let (storage, _root) = sqlite(vec![
+            run("run_0", Some(at(-3_600_000))),
+            run("run_1", Some(at(-5_000))),
+            run("run_2", Some(offset_finish.into())),
+            run("run_3", None),
+        ])
+        .await;
+        let (caller, cli) = (owner(), cli());
+        let authority = list_authority(&caller, &cli);
+        // Place the cutoff near the fixture times while using the real first
+        // request clock. The decoy and included rows are well apart.
+        let since = SystemClock.now_ms().abs_diff(NOW - 60_000);
+        let args = |since| format!(r#""since_ms":{since},"task_id":"tsk_1","agent_id":"agt_1","#);
+        let mut first = request("run.list", &args(since), None);
+        first.id = RequestId(19.try_into().unwrap());
+        let body = reply_body(
+            dispatch_list_reply(&storage, &authority, &first, 41)
+                .await
+                .unwrap(),
+            19,
+            41,
+        );
+        let page: Page<Versioned<Value>> = serde_json::from_value(body).unwrap();
+        assert_eq!(page.total, Some(3));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].entity["id"], "run_1");
+        let cursor = page.next_cursor.unwrap();
+        let (as_of, _) = time::open(&cursor).unwrap();
+
+        let mut second = request("run.list", &args(since), Some(&cursor));
+        second.id = RequestId(53.try_into().unwrap());
+        let body = reply_body(
+            dispatch_list_reply(&storage, &authority, &second, 67)
+                .await
+                .unwrap(),
+            53,
+            67,
+        );
+        let page: Page<Versioned<Value>> = serde_json::from_value(body).unwrap();
+        assert_eq!(page.total, Some(3));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].entity["id"], "run_2");
+        assert_eq!(page.items[0].entity["finished_at"], offset_finish);
+        assert_eq!(page.items[0].revision.get(), 1);
+        let (resumed_as_of, _) = time::open(&page.next_cursor.unwrap()).unwrap();
+        assert_eq!(resumed_as_of, as_of);
+
+        let wrong = request("run.list", &args(since + 1), Some(&cursor));
+        assert_eq!(
+            dispatch_list_reply(&storage, &authority, &wrong, 67)
+                .await
+                .unwrap_err(),
+            invalid_cursor_error()
+        );
+    }
+
+    #[tokio::test]
+    async fn message_list_reply_pages_both_participant_directions_and_counts_on_request() {
+        let (storage, _root) = sqlite(vec![
+            message("msg_1", "agt_1", Some("agt_2")),
+            message("msg_2", "agt_2", Some("agt_3")),
+            message("msg_3", "agt_2", Some("agt_1")),
+        ])
+        .await;
+        let revision = storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                let before = unit.get(EntityKind::Message, "msg_3")?.unwrap();
+                let updated =
+                    unit.update(message("msg_3", "agt_2", Some("agt_1")), before.revision)?;
+                Ok(updated.revision.get())
+            })
+            .await
+            .unwrap();
+        assert!(revision > 1);
+        let (caller, cli) = (owner(), cli());
+        let authority = list_authority(&caller, &cli);
+        let args = r#""agent_id":"agt_1","#;
+        let first = request("message.list", args, None);
+        let body = reply_body(
+            dispatch_list_reply(&storage, &authority, &first, 71)
+                .await
+                .unwrap(),
+            1,
+            71,
+        );
+        let page: Page<Versioned<Value>> = serde_json::from_value(body).unwrap();
+        assert_eq!(page.total, Some(2));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].entity["id"], "msg_1");
+        let cursor = page.next_cursor.unwrap();
+
+        let mut second = request("message.list", args, Some(&cursor));
+        second.page.as_mut().unwrap().with_count = false;
+        let body = reply_body(
+            dispatch_list_reply(&storage, &authority, &second, 72)
+                .await
+                .unwrap(),
+            1,
+            72,
+        );
+        assert!(body.get("total").is_none());
+        assert!(body.get("next_cursor").is_none());
+        let page: Page<Versioned<Value>> = serde_json::from_value(body).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].entity["id"], "msg_3");
+        assert_eq!(page.items[0].revision.get(), revision);
+
+        let wrong = request("message.list", r#""agent_id":"agt_2","#, Some(&cursor));
+        assert_eq!(
+            dispatch_list_reply(&storage, &authority, &wrong, 72)
+                .await
+                .unwrap_err(),
+            invalid_cursor_error()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_reply_refuses_unauthorized_and_out_of_scope_requests_before_reads() {
+        let (caller, cli) = (owner(), cli());
+        let authority = list_authority(&caller, &cli);
+        let worker = Caller {
+            principal: Principal::Worker {
+                identity: "worker".into(),
+            },
+            ..owner()
+        };
+        let foreign = Caller {
+            project: "other".into(),
+            ..owner()
+        };
+        for op in ["run.list", "message.list"] {
+            let read = request(op, "", None);
+            for denied in [&worker, &foreign] {
+                let error = dispatch_list_reply(&Unread, &list_authority(denied, &cli), &read, 0)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    (error.code, error.execution),
+                    (ErrorCode::NotPermitted, Execution::NotExecuted)
+                );
+            }
+        }
+        for outside in [
+            request("task.list", "", None),
+            request("context.list", "", None),
+            request("message.inbox", r#""agent_id":"agt_1","#, None),
+        ] {
+            let error = dispatch_list_reply(&Unread, &authority, &outside, 0)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code, error.execution),
+                (ErrorCode::InvalidArguments, Execution::NotExecuted)
+            );
+            assert!(!is_invalid_cursor(&error));
+        }
+
+        let malformed = Cursor::new("file-1").unwrap();
+        let timed = request("run.list", r#""since_ms":1,"#, Some(&malformed));
+        assert_eq!(
+            dispatch_list_reply(&Unread, &authority, &timed, 0)
+                .await
+                .unwrap_err(),
+            invalid_cursor_error()
+        );
+    }
+
     /// A storage that must not be reached.
     struct Unread;
 
     #[async_trait::async_trait]
     impl Storage for Unread {
         async fn read(&self, _: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
-            unreachable!("a refused cursor reads nothing")
+            unreachable!("a refused list reads nothing")
         }
         async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> store::Result<()> {
             unreachable!("a list writes nothing")
