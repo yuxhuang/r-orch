@@ -663,7 +663,7 @@ pub(super) async fn prepare(
     // during the wait is put in the prompt (#935).
     let now = deps.clock.now_ms();
     let mut context = indexmap::IndexMap::new();
-    for row in rows(view.as_ref(), Filter::Context).await? {
+    for row in rows(view.as_ref(), Filter::Context { live_at: None }).await? {
         if let Entity::Context(entry) = row.entity {
             let live = match &entry.expires_at {
                 Some(at) => orch_core::clock::epoch_ms_from_iso(at).is_some_and(|at| at > now),
@@ -747,6 +747,7 @@ pub(super) async fn prepare(
             Filter::Runs {
                 task: Some(task.id.clone()),
                 agent: None,
+                finished_since: None,
             },
         )
         .await?

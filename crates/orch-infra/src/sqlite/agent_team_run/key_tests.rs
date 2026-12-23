@@ -137,6 +137,7 @@ fn key_walks_equal_anchor_walks_in_every_order_of_agents_teams_and_runs() {
     let started = Filter::Runs {
         task: None,
         agent: None,
+        finished_since: None,
     };
     // No task in the filter: started_at descending, then the id.
     assert_eq!(
@@ -151,6 +152,7 @@ fn key_walks_equal_anchor_walks_in_every_order_of_agents_teams_and_runs() {
     let by_task = Filter::Runs {
         task: Some("k".into()),
         agent: None,
+        finished_since: None,
     };
     for sort in [Sort::Default, Sort::Attempt] {
         assert_eq!(
@@ -166,6 +168,7 @@ fn key_walks_equal_anchor_walks_in_every_order_of_agents_teams_and_runs() {
     let by_agent = Filter::Runs {
         task: None,
         agent: Some("a".into()),
+        finished_since: None,
     };
     assert_eq!(
         key_walk(&sql, &by_agent, Sort::Default, None, None),
@@ -293,6 +296,7 @@ fn key_resume_from_a_tuple_that_names_no_row_is_by_bytes_not_by_locale() {
     let by_task = Filter::Runs {
         task: Some("k".into()),
         agent: None,
+        finished_since: None,
     };
     let attempt = |attempt| OrderKey::RunAttempt {
         attempt,
@@ -313,6 +317,7 @@ fn key_resume_from_a_tuple_that_names_no_row_is_by_bytes_not_by_locale() {
     let all = Filter::Runs {
         task: None,
         agent: None,
+        finished_since: None,
     };
     let started = |at: &str| OrderKey::RunStarted {
         started_at: key_text(at),
@@ -383,6 +388,7 @@ fn key_resume_does_not_check_the_filter_so_an_anchor_that_left_it_still_names_it
     let filter = Filter::Runs {
         task: None,
         agent: Some("a".into()),
+        finished_since: None,
     };
     let first = sql
         .select(selection(&filter, Sort::Default), None, 2)
@@ -514,10 +520,12 @@ fn key_resume_refuses_a_tuple_of_another_shape_and_validates_limit_and_selection
     let task_runs = Filter::Runs {
         task: Some("k".into()),
         agent: None,
+        finished_since: None,
     };
     let runs = Filter::Runs {
         task: None,
         agent: None,
+        finished_since: None,
     };
     // Each selection takes exactly one shape, and every other shape is refused.
     let shapes = [
@@ -570,7 +578,7 @@ fn key_resume_refuses_a_tuple_of_another_shape_and_validates_limit_and_selection
         Err(NativeError::Store(StoreError::InvalidPage(_)))
     ));
     assert!(matches!(
-        sql.select_after(selection(&Filter::Context, Sort::Id), None, 1),
+        sql.select_after(selection(&Filter::Context { live_at: None }, Sort::Id), None, 1),
         Err(NativeError::Store(StoreError::InvalidPage(_)))
     ));
 }

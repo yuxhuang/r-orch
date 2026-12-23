@@ -6,6 +6,16 @@ pub(super) const MIN_MILLIS: i64 = -62_167_219_200_000;
 /// UTC milliseconds of `9999-12-30T22:00:00.999Z`, the upper end of the range.
 pub(super) const MAX_MILLIS: i64 = 253_402_207_200_999;
 
+/// The run predicate `Filter::Runs::finished_since`: the captured instant and
+/// the original interval, both in milliseconds. A finish that is absent or does
+/// not project is kept.
+pub(crate) fn finished_within(finished_at: Option<&str>, (as_of, since): (i64, u64)) -> bool {
+    let cutoff = as_of.saturating_sub(i64::try_from(since).unwrap_or(i64::MAX));
+    finished_at
+        .and_then(rfc3339_millis)
+        .is_none_or(|finished| finished >= cutoff)
+}
+
 /// The millisecond projection of `text`: `Some` only when it is an RFC 3339
 /// section 5.6 `date-time` naming an instant that is a whole number of
 /// milliseconds inside the range, and `None` (NULL) otherwise. A fraction is

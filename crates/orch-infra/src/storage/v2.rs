@@ -74,7 +74,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use events::Events;
 use intents::Intents;
 use leases::{Allocations, By, Leases};
-use order::{Key, check_sort, key, matches};
+use order::{Key, check_filter, check_sort, key, matches};
 use request_keys::RequestKeys;
 use retries::Retries;
 
@@ -525,6 +525,7 @@ impl Session {
 
     fn page(&self, filter: &Filter, request: &PageRequest) -> Result<Page<Record>> {
         request.validate()?;
+        check_filter(filter)?;
         check_sort(filter, request.sort)?;
         let after = match &request.cursor {
             Some(cursor) => Some(self.resume(cursor, filter, request.sort)?),

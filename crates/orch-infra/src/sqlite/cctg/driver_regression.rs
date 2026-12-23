@@ -190,7 +190,7 @@ fn assert_invalid_limit(limit: usize) {
     let who = owner("o");
     let db = sql(&tx, &disk, &who);
     for filter in [
-        Filter::Context,
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
         Filter::Goals { status: None },
@@ -228,7 +228,11 @@ fn created_at_sort_on_each_non_goal_family_is_invalid_page() {
     let tx = conn.transaction().unwrap();
     let who = owner("o");
     let db = sql(&tx, &disk, &who);
-    for filter in [Filter::Context, Filter::Config, Filter::Templates] {
+    for filter in [
+        Filter::Context { live_at: None },
+        Filter::Config,
+        Filter::Templates,
+    ] {
         assert!(matches!(
             db.select(
                 NativeSelection {
@@ -270,7 +274,7 @@ fn an_anchor_outside_the_four_families_is_unrepresentable() {
         position: 1,
     };
     for filter in [
-        Filter::Context,
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
         Filter::Goals { status: None },
@@ -309,7 +313,7 @@ fn a_second_page_total_counts_matches_before_the_anchor() {
         Family::Goal,
     ] {
         let filter = match family {
-            Family::Context => Filter::Context,
+            Family::Context => Filter::Context { live_at: None },
             Family::Config => Filter::Config,
             Family::Template => Filter::Templates,
             Family::Goal => Filter::Goals { status: None },

@@ -252,9 +252,17 @@ impl MessageSelection<'_> {
             return false;
         };
         match self.filter {
-            Filter::Messages { recipient } => recipient
-                .as_deref()
-                .is_none_or(|r| message.to_agent_id.as_deref() == Some(r)),
+            Filter::Messages {
+                recipient,
+                participant,
+            } => {
+                recipient
+                    .as_deref()
+                    .is_none_or(|r| message.to_agent_id.as_deref() == Some(r))
+                    && participant.as_deref().is_none_or(|p| {
+                        message.from_agent_id == p || message.to_agent_id.as_deref() == Some(p)
+                    })
+            }
             Filter::PendingMessages { recipient, now } => {
                 message.to_agent_id.as_deref() == Some(recipient.as_str())
                     && message.status == MessageStatus::Pending
@@ -312,7 +320,7 @@ impl MessageSelection<'_> {
                 sql.push_str(" AND status='pending'");
                 Some(recipient)
             }
-            Filter::Messages { recipient } => recipient.as_ref(),
+            Filter::Messages { recipient, .. } => recipient.as_ref(),
             _ => None,
         };
         if let Some(recipient) = recipient {

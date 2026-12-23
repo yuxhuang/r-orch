@@ -55,16 +55,29 @@ pub enum Filter {
     Runs {
         task: Option<String>,
         agent: Option<String>,
+        /// A captured instant in UTC milliseconds and the original interval in
+        /// milliseconds: the run finished within the interval before the instant,
+        /// or has no finish time that names one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finished_since: Option<(i64, u64)>,
     },
     Messages {
         recipient: Option<String>,
+        /// Sent or received by this agent. Refused together with `recipient`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant: Option<String>,
     },
     /// Pending for one exact recipient, at a caller-captured lexical time.
     PendingMessages {
         recipient: String,
         now: String,
     },
-    Context,
+    Context {
+        /// A captured time: keep entries whose expiry text is absent or not
+        /// lexically before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_at: Option<String>,
+    },
     Config,
     Templates,
 }
@@ -78,7 +91,7 @@ impl Filter {
             Self::Teams => EntityKind::Team,
             Self::Runs { .. } => EntityKind::Run,
             Self::Messages { .. } | Self::PendingMessages { .. } => EntityKind::Message,
-            Self::Context => EntityKind::Context,
+            Self::Context { .. } => EntityKind::Context,
             Self::Config => EntityKind::Config,
             Self::Templates => EntityKind::Template,
         }

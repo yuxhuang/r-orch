@@ -272,7 +272,7 @@ mod task_sql;
     dead_code,
     reason = "the shared time projection serves the inactive entity mappings"
 )]
-mod time_projection;
+pub(crate) mod time_projection;
 
 #[allow(
     dead_code,

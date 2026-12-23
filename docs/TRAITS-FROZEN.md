@@ -209,9 +209,16 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub type WriteWork = Box<dyn FnOnce(&mut dyn UnitOfWork) -> Result<()> + Send + 'static>;   // owned: invoked once, on the writer
 
 // The only entry points (async_trait). Backends serialize writers.
+// Existing daemon-owned settlement contract (ADR 0020, R36).
+trait CommitEvidence: Send + Sync + 'static {
+    async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool>;
+}
 trait Storage: Send + Sync {
     async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>>;
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()>;
+    async fn write_daemon_owned(
+        &self, caller: Caller, lane: Lane, work: WriteWork, evidence: Arc<dyn CommitEvidence>,
+    ) -> Result<()>;
 }
 // Blanket-implemented for every Storage: the typed result is returned only after commit.
 trait StorageExt: Storage {
@@ -266,10 +273,10 @@ pub enum Filter {                             // serde: tag "kind", snake_case
     Goals { status: Option<GoalStatus> },
     Agents,
     Teams,
-    Runs { task: Option<String>, agent: Option<String> },
-    Messages { recipient: Option<String> },
+    Runs { task: Option<String>, agent: Option<String>, finished_since: Option<(i64, u64)> },
+    Messages { recipient: Option<String>, participant: Option<String> },
     PendingMessages { recipient: String, now: String },    // serde kind "pending_messages"; kind() = Message
-    Context,
+    Context { live_at: Option<String> },
     Config,
     Templates,
 }                                             // Filter::kind() -> EntityKind
@@ -415,6 +422,7 @@ pub enum StoreError {
     InvalidRetry(String), InvalidRequestKey(String),  InvalidAttention(String),
     StaleAttentionRevision { id: u64, expected: Revision, actual: Option<Revision> },
     Unrepresentable,                          // issue 441: a unit variant, no payload (see "Added for issue 441")
+    InvalidFinish(String),
     CounterExhausted,  Backend(orch_core::Error),
 }
 ```
@@ -1804,3 +1812,26 @@ Findings from the early work that still shape the code. Each is pinned by a test
     thread still holds a dup of the master, so the child's tty never hangs up
     before it exits and the flag path was always reached. That path is now
     pinned by a test of its own in the same file.
+
+### T17 AP1 amendment (ADR 0020 and ADR 0024)
+
+On 2026-12-23 (01:55:50 UTC), the owner approved E454 with “T17 - yes to both”.
+The AP1 approval covers three optional fields on existing storage filter variants for
+inactive protocol 3. The separate AP4 approval covers R51's write outcome rule.
+Protocol 2, activation, cursor limits, storage formats and any further port
+field, method or type fall outside the approval.
+
+Only the three optional fields in the filter listing are added. The
+`finished_since` pair holds the captured UTC milliseconds and original unsigned
+interval in milliseconds, in that order. Omission preserves the existing
+serialized bytes and behavior, including the old Context form. Existing
+constructors pass `None`. The ADRs define the predicates and cursor binding.
+
+The listing also records the existing `Storage::write_daemon_owned`,
+`CommitEvidence` and `StoreError::InvalidFinish` for the retained-write contract
+in ADR 0020. It reflects the shipped signatures. Daemon-owned work has no
+request deadline. After an unknown commit, evidence observes the unit's own rows
+in a fresh committed snapshot of the original caller while write lanes are held.
+`true` proves all writes durable, `false` proves none durable, and an error leaves
+settlement undecided. Evidence must be repeatable and cancel-safe. Dropping the
+caller's future leaves an admitted operation in the writer's care.

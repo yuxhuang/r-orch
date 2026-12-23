@@ -3767,6 +3767,7 @@ mod reconciliation {
                     Filter::Runs {
                         task: None,
                         agent: None,
+                        finished_since: None,
                     },
                 )
                 .await

@@ -102,7 +102,7 @@ impl Layout {
             (Filter::Messages { .. } | Filter::PendingMessages { .. }, Sort::Default) => {
                 &TEXT_POSITION_ID
             }
-            (Filter::Context | Filter::Config | Filter::Templates, Sort::Default) => &ID,
+            (Filter::Context { .. } | Filter::Config | Filter::Templates, Sort::Default) => &ID,
             (Filter::Goals { .. }, Sort::Default) => &GOAL,
             (Filter::Goals { .. }, Sort::CreatedAt) => &TEXT_POSITION_ID,
             _ => return None,

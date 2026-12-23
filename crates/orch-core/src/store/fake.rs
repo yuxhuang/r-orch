@@ -13,6 +13,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::attention::*;
 use super::*;
+use crate::clock::{epoch_ms_from_iso, iso_from_epoch_ms};
 
 mod finish;
 
@@ -266,6 +267,7 @@ impl View {
 
     fn page(&self, filter: &Filter, request: &PageRequest) -> Result<Page<Record>> {
         request.validate()?;
+        validate_filter(filter)?;
         validate_sort(filter, request.sort)?;
         let after = if let Some(cursor) = &request.cursor {
             let bookmarks = self
@@ -441,16 +443,43 @@ fn matches_filter(entity: &Entity, filter: &Filter) -> bool {
         (Entity::Goal(v), Filter::Goals { status }) => status.is_none_or(|s| s == v.status),
         (Entity::Agent(_), Filter::Agents)
         | (Entity::Team(_), Filter::Teams)
-        | (Entity::Context(_), Filter::Context)
         | (Entity::Config(_), Filter::Config)
         | (Entity::Template(_), Filter::Templates) => true,
-        (Entity::Run(v), Filter::Runs { task, agent }) => {
+        (
+            Entity::Run(v),
+            Filter::Runs {
+                task,
+                agent,
+                finished_since,
+            },
+        ) => {
             task.as_ref().is_none_or(|t| t == &v.task_id)
                 && agent.as_ref().is_none_or(|a| a == &v.agent_id)
+                && finished_since.is_none_or(|(as_of, since)| {
+                    let cutoff = as_of.saturating_sub(i64::try_from(since).unwrap_or(i64::MAX));
+                    v.finished_at
+                        .as_deref()
+                        .and_then(finish_instant)
+                        .is_none_or(|finished| finished >= cutoff)
+                })
         }
-        (Entity::Message(v), Filter::Messages { recipient }) => recipient
+        (
+            Entity::Message(v),
+            Filter::Messages {
+                recipient,
+                participant,
+            },
+        ) => {
+            recipient
+                .as_ref()
+                .is_none_or(|r| v.to_agent_id.as_ref() == Some(r))
+                && participant
+                    .as_ref()
+                    .is_none_or(|p| &v.from_agent_id == p || v.to_agent_id.as_ref() == Some(p))
+        }
+        (Entity::Context(v), Filter::Context { live_at }) => live_at
             .as_ref()
-            .is_none_or(|r| v.to_agent_id.as_ref() == Some(r)),
+            .is_none_or(|now| v.expires_at.as_ref().is_none_or(|expiry| expiry >= now)),
         (Entity::Message(v), Filter::PendingMessages { recipient, now }) => {
             v.status == MessageStatus::Pending
                 && v.to_agent_id.as_ref() == Some(recipient)
@@ -458,6 +487,65 @@ fn matches_filter(entity: &Entity, filter: &Filter) -> bool {
         }
         _ => false,
     }
+}
+
+/// The storage projection of a time string (spec "Time and unsigned integers"),
+/// restated for the double: UTC milliseconds for an RFC 3339 `date-time` of whole
+/// milliseconds in years 0000 to 9999-12-30T22:00:00.999Z, else `None`. The
+/// arithmetic is [`epoch_ms_from_iso`], which accepts a wider grammar, so the
+/// narrower shape and the calendar are checked first. The conformance suite
+/// holds this to the SQLite codec's answer.
+fn finish_instant(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    let digits = |part: Option<&[u8]>| part.is_some_and(|part| part.iter().all(u8::is_ascii_digit));
+    let shaped = b.len() >= 20
+        && [(4, b'-'), (7, b'-'), (13, b':'), (16, b':')]
+            .iter()
+            .all(|&(at, c)| b[at] == c)
+        && matches!(b[10], b'T' | b't')
+        && [0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
+            .into_iter()
+            .all(|at| digits(b.get(at)))
+        && &b[11..13] <= b"23".as_slice();
+    if !shaped {
+        return None;
+    }
+    let mut offset = &b[19..];
+    if let Some(rest) = offset.strip_prefix(b".") {
+        let len = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+        if rest[..len].iter().skip(3).any(|c| *c != b'0') {
+            return None;
+        }
+        offset = &rest[len..];
+    }
+    if !(matches!(offset, b"Z" | b"z") || (offset.len() == 6 && offset[3] == b':')) {
+        return None;
+    }
+    // A day the month lacks rolls forward, so it does not format back.
+    let date = text.get(..10)?;
+    if !iso_from_epoch_ms(epoch_ms_from_iso(date)?).starts_with(date) {
+        return None;
+    }
+    let instant = epoch_ms_from_iso(text)?;
+    (-62_167_219_200_000..=253_402_207_200_999)
+        .contains(&instant)
+        .then_some(instant)
+}
+
+/// Refusals that need no row.
+fn validate_filter(filter: &Filter) -> Result<()> {
+    if matches!(
+        filter,
+        Filter::Messages {
+            recipient: Some(_),
+            participant: Some(_),
+        }
+    ) {
+        return Err(StoreError::InvalidPage(
+            "recipient and participant cannot be combined".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_sort(filter: &Filter, sort: Sort) -> Result<()> {

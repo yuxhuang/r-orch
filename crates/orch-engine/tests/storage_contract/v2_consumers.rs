@@ -174,6 +174,7 @@ pub async fn pending_messages_page_matches_before_count_cursor_and_bound(b: Back
         pending("agt_b", "2030"),
         Filter::Messages {
             recipient: Some("agt_b".into()),
+            participant: None,
         },
     ] {
         assert!(matches!(
@@ -203,6 +204,7 @@ fn task_runs(task: Option<&str>, agent: Option<&str>) -> Filter {
     Filter::Runs {
         task: task.map(str::to_owned),
         agent: agent.map(str::to_owned),
+        finished_since: None,
     }
 }
 
@@ -387,9 +389,12 @@ pub async fn run_attempt_sort_refuses_every_unscoped_or_other_family_filter(b: B
         Filter::Goals { status: None },
         Filter::Agents,
         Filter::Teams,
-        Filter::Messages { recipient: None },
+        Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
         pending("agt_b", STAMP),
-        Filter::Context,
+        Filter::Context { live_at: None },
         Filter::Config,
         Filter::Templates,
     ];

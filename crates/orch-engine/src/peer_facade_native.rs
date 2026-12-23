@@ -1459,6 +1459,7 @@ async fn latest_run(view: &dyn ReadSnapshot, task: &str) -> StoreResult<Option<R
                 &Filter::Runs {
                     task: Some(task.into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &request,
             )

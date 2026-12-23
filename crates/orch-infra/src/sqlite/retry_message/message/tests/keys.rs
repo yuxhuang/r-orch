@@ -62,7 +62,10 @@ fn a_walk_by_recorded_tuples_equals_the_walk_by_anchor_records_in_every_order() 
     ] {
         rig.create("p", &stamped(id, at));
     }
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     for sort in [Sort::Default, Sort::Id] {
         let whole = rig.ids(&all, sort, None, 100).0;
         for limit in 1..=3 {
@@ -104,7 +107,10 @@ fn rows_tied_on_created_at_and_position_order_resume_exactly_after_a_deleted_anc
     for id in ["a", "b", "c", "d", "e"] {
         rig.create("p", &stamped(id, "2026-11-20T10:00:00Z"));
     }
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     let (page, ..) = rig.ids(&all, Sort::Default, None, 2);
     assert_eq!(page, ["a", "b"]);
     let tuple = recorded(&all, Sort::Default, &rig.get("p", "b").unwrap());
@@ -127,7 +133,10 @@ fn a_tuple_that_names_no_row_resumes_at_its_place_by_bytes() {
     for (id, at) in [("a", "A"), ("b", "Z"), ("c", "z"), ("d", "é")] {
         rig.create("p", &stamped(id, at));
     }
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     // Bytes, not locale or character count: "Z" < "z" < "é" (0xC3 0xA9).
     assert_eq!(
         rig.ids(&all, Sort::Default, None, 10).0,
@@ -167,7 +176,10 @@ fn the_identity_sort_compares_bytes_and_not_characters() {
     for id in ["b", "é", "ab", "a1"] {
         rig.create("p", &stamped(id, "t"));
     }
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     assert_eq!(rig.ids(&all, Sort::Id, None, 10).0, ["a1", "ab", "b", "é"]);
     for (at, expected) in [
         ("a1", vec!["ab", "b", "é"]),
@@ -240,7 +252,10 @@ fn a_changed_anchor_is_resumed_from_its_original_tuple() {
     for (id, at) in [("a", "01"), ("b", "02"), ("c", "03")] {
         rig.create("p", &stamped(id, at));
     }
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     let anchor = rig.get("p", "a").unwrap();
     let tuple = recorded(&all, Sort::Default, &anchor);
     // The anchor is re-timed past the other rows: its new place is after them.
@@ -262,7 +277,10 @@ fn a_changed_anchor_is_resumed_from_its_original_tuple() {
 #[test]
 fn a_tuple_of_another_shape_or_a_bad_limit_is_refused_before_any_page() {
     let rig = rig();
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     let run = |sort, k: Option<&OrderKey<'_>>, limit| {
         rig.reader("p")
             .select_after(MessageSelection { filter: &all, sort }, k, limit)
@@ -309,7 +327,10 @@ fn hydration_is_in_the_view_the_page_is_selected_from() {
     for (id, at) in [("a", "01"), ("b", "02"), ("c", "03")] {
         rig.create("p", &stamped(id, at));
     }
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     let path = rig.temp.path().join("view.db");
     let mut writer = Connection::open(&path).unwrap();
     writer.pragma_update(None, "journal_mode", "WAL").unwrap();
@@ -396,7 +417,10 @@ fn damage_in_any_candidate_fails_the_page_whatever_the_tuple() {
     rig.conn
         .execute("UPDATE messages SET channel='lead' WHERE id='a'", [])
         .unwrap();
-    let all = Filter::Messages { recipient: None };
+    let all = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
     // "a" sorts before the tuple and is not returned, but it is hydrated.
     let result = rig.reader("p").select_after(
         MessageSelection {

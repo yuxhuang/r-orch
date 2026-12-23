@@ -1125,31 +1125,19 @@ mod sqlite_context_keys {
 }
 
 #[tokio::test]
-async fn a_page_that_cannot_be_exact_is_refused_before_the_storage_is_read() {
+async fn an_operation_that_does_not_list_is_refused_before_the_storage_is_read() {
     let storage = Counting::new();
-    let me = owner("me", "p");
-    for (op, args) in [
-        ("run.list", r#"{"since_ms":1000}"#),
-        ("message.list", r#"{"agent_id":"agt_1"}"#),
-    ] {
-        let error = list_page(&*storage, me.clone(), &list(op, args))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            (error.code, error.execution),
-            (ErrorCode::InvalidArguments, Execution::NotExecuted),
-            "{op}"
-        );
-    }
-    // An operation that does not list is not a page.
     let error = list_page(
         &*storage,
-        me,
+        owner("me", "p"),
         &frame(r#"{"op":"task.get","args":{"id":"t"}}"#),
     )
     .await
     .unwrap_err();
-    assert_eq!(error.code, ErrorCode::InvalidArguments);
+    assert_eq!(
+        (error.code, error.execution),
+        (ErrorCode::InvalidArguments, Execution::NotExecuted)
+    );
     assert_eq!(storage.touches(), 0);
 }
 

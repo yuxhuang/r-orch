@@ -122,6 +122,7 @@ async fn task_runs(storage: &SqliteStorage) -> Vec<orch_domain::Run> {
                 &Filter::Runs {
                     task: Some(ORIGINAL_TASK.into()),
                     agent: None,
+                    finished_since: None,
                 },
                 &PageRequest::default(),
             )

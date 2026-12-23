@@ -31,6 +31,7 @@ pub mod page;
 pub mod request;
 pub mod response;
 pub mod revision;
+pub mod time;
 
 use crate::ops::OpClass;
 

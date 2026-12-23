@@ -298,7 +298,7 @@ fn family(filter: &Filter) -> Option<(&'static str, &'static str, &'static str)>
         Filter::Teams => ("team", "teams", "id"),
         Filter::Runs { .. } => ("run", "runs", "id"),
         Filter::Messages { .. } | Filter::PendingMessages { .. } => ("message", "messages", "id"),
-        Filter::Context => ("context", "context_entries", "key"),
+        Filter::Context { .. } => ("context", "context_entries", "key"),
         Filter::Config => ("config", "project_config", "key"),
         Filter::Templates => ("template", "templates", "name"),
         Filter::Goals { .. } => ("goal", "goals", "id"),
@@ -446,17 +446,22 @@ mod tests {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
             Filter::Runs {
                 task: Some("t".into()),
                 agent: Some("a".into()),
+                finished_since: None,
             },
-            Filter::Messages { recipient: None },
+            Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
             Filter::PendingMessages {
                 recipient: "a".into(),
                 now: "n".into(),
             },
-            Filter::Context,
+            Filter::Context { live_at: None },
             Filter::Config,
             Filter::Templates,
             Filter::Goals { status: None },
@@ -582,8 +587,20 @@ mod tests {
     #[test]
     fn p_b2_p_b3_q1_q9_d3_a_d2_t_select_whole_tuple_arm_and_exact_charge() {
         let cases = vec![
-            (Filter::Context, Sort::Id, vec![id(65_536)], 2, 65_536),
-            (Filter::Context, Sort::Id, vec![id(65_537)], 3, 40),
+            (
+                Filter::Context { live_at: None },
+                Sort::Id,
+                vec![id(65_536)],
+                2,
+                65_536,
+            ),
+            (
+                Filter::Context { live_at: None },
+                Sort::Id,
+                vec![id(65_537)],
+                3,
+                40,
+            ),
             (Filter::Agents, Sort::Default, vec![id(65_536)], 3, 48),
             (
                 Filter::Teams,
@@ -654,7 +671,7 @@ mod tests {
     #[test]
     fn p_l1_count_eviction_does_not_refresh_on_resume() {
         let (c, _) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let t = make(&f, Sort::Id, &[&id(300)]);
         let first = issue(&c, &f, Sort::Id, &t);
         let second = issue(&c, &f, Sort::Id, &t);
@@ -671,7 +688,7 @@ mod tests {
     #[test]
     fn p_l2_both_bounds_apply_to_shared_table_and_lookup_is_charged_by_components() {
         let (c, _) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let t = make(&f, Sort::Id, &[&id(65_536)]);
         let tokens: Vec<_> = (0..128).map(|_| issue(&c, &f, Sort::Id, &t)).collect();
         assert_eq!(state(&c), (128, 8_388_608));
@@ -705,7 +722,7 @@ mod tests {
     #[test]
     fn p_t1_p_t2_monotonic_age_equality_and_wall_clock_steps() {
         let (c, time) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let t = make(&f, Sort::Id, &[&id(300)]);
         let token = issue(&c, &f, Sort::Id, &t);
         for wall in [-30_000, 30_000, 48 * 60 * 60 * 1000, i64::MIN, i64::MAX] {
@@ -721,7 +738,7 @@ mod tests {
     #[test]
     fn expired_lookup_entries_are_removed_on_insert_and_on_resume() {
         let (c, time) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let db = database();
         let t = make(&f, Sort::Id, &[&id(65_537)]);
         put(&db, "p", &f, &t);
@@ -739,7 +756,7 @@ mod tests {
     #[test]
     fn c3_c4_p_x1_p_s1_p_t3_bindings_nonce_versions_and_edited_handles() {
         let (c, _) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let t = make(&f, Sort::Id, &[&id(300)]);
         let token = issue(&c, &f, Sort::Id, &t);
         for f in [Filter::Config, Filter::Templates] {
@@ -820,7 +837,7 @@ mod tests {
     fn invalid_token_checks_precede_clock_table_and_database_access() {
         let c =
             NonTaskCursors::with_clock("g", || panic!("invalid token must not touch clock/table"));
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         for token in ["zz", "00", &"00".repeat(34), &"02".repeat(34)] {
             refused(no_read(
                 &c,
@@ -958,7 +975,7 @@ mod tests {
     #[test]
     fn poison_recovery_keeps_old_positions_and_admits_new_ones() {
         let (c, _) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let t = make(&f, Sort::Id, &[&id(300)]);
         let token = issue(&c, &f, Sort::Id, &t);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1095,6 +1112,7 @@ mod tests {
                 Filter::Runs {
                     task: Some("t".into()),
                     agent: Some("a".into()),
+                    finished_since: None,
                 },
                 Sort::Attempt,
                 vec![id(70_000)],
@@ -1114,21 +1132,33 @@ mod tests {
         let (c, _) = clock();
         let team = make(&Filter::Teams, Sort::Name, &["name", "id"]);
         assert!(matches!(
-            c.issue("p", &Filter::Context, Sort::Id, &team, 0),
+            c.issue("p", &Filter::Context { live_at: None }, Sort::Id, &team, 0),
             Err(SqliteError::Unrepresentable(_))
         ));
         assert_eq!(state(&c), (0, 0));
         let malformed: Cursor =
             serde_json::from_value(serde_json::Value::String("01".repeat(257))).unwrap();
-        refused(no_read(&c, &malformed, &Filter::Context, Sort::Id, 0));
+        refused(no_read(
+            &c,
+            &malformed,
+            &Filter::Context { live_at: None },
+            Sort::Id,
+            0,
+        ));
         let malformed: Cursor =
             serde_json::from_value(serde_json::Value::String(String::new())).unwrap();
-        refused(no_read(&c, &malformed, &Filter::Context, Sort::Id, 0));
+        refused(no_read(
+            &c,
+            &malformed,
+            &Filter::Context { live_at: None },
+            Sort::Id,
+            0,
+        ));
     }
     #[test]
     fn handle_wrap_never_reuses_a_live_position() {
         let (c, _) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let a = make(&f, Sort::Id, &[&id(300)]);
         let first = issue(&c, &f, Sort::Id, &a);
         c.held.state.lock().unwrap().next = u64::MAX - 1;
@@ -1146,7 +1176,7 @@ mod tests {
     #[test]
     fn p_t3_live_handles_of_the_same_binding_and_sort_resume_across_arms() {
         let (c, _) = clock();
-        let f = Filter::Context;
+        let f = Filter::Context { live_at: None };
         let db = database();
         let retained = make(&f, Sort::Id, &[&id(300)]);
         let lookup = make(&f, Sort::Id, &[&id(70_000)]);

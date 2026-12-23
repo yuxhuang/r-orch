@@ -944,6 +944,21 @@ finish or import acceptance. Linux is the release gate through 2.0 by the owner'
 
 The contract of deliverable F. Rust signatures are fixed by the port PR and recorded in `docs/TRAITS-FROZEN.md`.
 
+T17 AP1 applies only to the inactive protocol 3 path. The [ADR 0020
+amendment](../decisions/0020-storage-consumer-contracts.md#amendment-for-t17-optional-filters)
+defines the three optional filters and their absent-field compatibility.
+SQLite, the file reference and the in-memory fake shall agree on membership,
+ordering, counts, page boundaries and changed-filter refusal. They shall apply
+the predicate before the count and page cut within the read snapshot. Preserve
+existing storage formats and use the native projection solely for the new
+run finish predicate. Imported finish text outside that projection is treated
+as an absent finish for this predicate. Context and inbox compare stored
+expiry text lexically, including imported strings, and keep equality live.
+
+The [ADR 0024 amendment](../decisions/0024-non-task-cursors.md#amendment-for-t17-filter-and-time-binding)
+and [wire reference](../reference/protocol-3-timed-pages.md) specify binding
+and the 512-byte limits. The T17 AP1 plan names the Linux checks.
+
 | Name | Meaning |
 |---|---|
 | `Caller` | `{ principal, project }`, passed to both entry points. `Principal` is `Owner { identity }`, `Worker { identity }` or `Task { identity, task, run, lineage, epoch }`. The lineage is the restore lineage of R77; a caller holds it with its epoch (R132). |

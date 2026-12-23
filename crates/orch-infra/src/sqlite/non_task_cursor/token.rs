@@ -82,20 +82,46 @@ impl NonTaskCursors {
         field(&mut hash, 2, Some(self.generation.as_bytes()));
         // The family is the filter's variant: `Messages` and `PendingMessages`
         // are two filters of one family and are told apart by the variant.
+        // Optional fields are hashed only when present, so a filter without
+        // them binds as it did before they existed.
+        let mut since = [0; 16];
+        let mut extra = None;
         let (family, a, b): (u8, Option<&[u8]>, Option<&[u8]>) = match filter {
             Filter::Tasks { .. } => return Err(StoreError::InvalidCursor.into()),
             Filter::Agents => (1, None, None),
             Filter::Teams => (2, None, None),
-            Filter::Runs { task, agent } => (
-                3,
-                task.as_deref().map(str::as_bytes),
-                agent.as_deref().map(str::as_bytes),
-            ),
-            Filter::Messages { recipient } => (4, recipient.as_deref().map(str::as_bytes), None),
+            Filter::Runs {
+                task,
+                agent,
+                finished_since,
+            } => {
+                // The instant and the interval as they are, not the cutoff they
+                // derive: equal cutoffs do not make equal queries.
+                if let Some((as_of, interval)) = finished_since {
+                    since[..8].copy_from_slice(&as_of.to_be_bytes());
+                    since[8..].copy_from_slice(&interval.to_be_bytes());
+                    extra = Some((6, &since[..]));
+                }
+                (
+                    3,
+                    task.as_deref().map(str::as_bytes),
+                    agent.as_deref().map(str::as_bytes),
+                )
+            }
+            Filter::Messages {
+                recipient,
+                participant,
+            } => {
+                extra = participant.as_deref().map(|p| (7, p.as_bytes()));
+                (4, recipient.as_deref().map(str::as_bytes), None)
+            }
             Filter::PendingMessages { recipient, now } => {
                 (5, Some(recipient.as_bytes()), Some(now.as_bytes()))
             }
-            Filter::Context => (6, None, None),
+            Filter::Context { live_at } => {
+                extra = live_at.as_deref().map(|at| (8, at.as_bytes()));
+                (6, None, None)
+            }
             Filter::Config => (7, None, None),
             Filter::Templates => (8, None, None),
             Filter::Goals { status } => (9, status.map(|s| s.as_str().as_bytes()), None),
@@ -103,6 +129,9 @@ impl NonTaskCursors {
         field(&mut hash, 3, Some(&[family]));
         field(&mut hash, 4, a);
         field(&mut hash, 5, b);
+        if let Some((tag, bytes)) = extra {
+            field(&mut hash, tag, Some(bytes));
+        }
         Ok(finish(hash))
     }
 

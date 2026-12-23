@@ -445,8 +445,11 @@ fn text_of(entity: &Entity) -> &str {
 
 fn filter_of(kind: EntityKind) -> Filter {
     match kind {
-        EntityKind::Message => Filter::Messages { recipient: None },
-        EntityKind::Context => Filter::Context,
+        EntityKind::Message => Filter::Messages {
+            recipient: None,
+            participant: None,
+        },
+        EntityKind::Context => Filter::Context { live_at: None },
         EntityKind::Config => Filter::Config,
         EntityKind::Template => Filter::Templates,
         EntityKind::Task => tasks(),

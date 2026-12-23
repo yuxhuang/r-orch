@@ -1143,6 +1143,7 @@ mod stored {
             Filter::Runs {
                 task: None,
                 agent: None,
+                finished_since: None,
             },
             Sort::Id,
         )

@@ -2005,6 +2005,7 @@ mod owner {
         let runs = rows(Filter::Runs {
             task: None,
             agent: None,
+            finished_since: None,
         })
         .await;
         let mut retries = Vec::new();
@@ -3886,6 +3887,7 @@ mod r39 {
                         &Filter::Runs {
                             task: None,
                             agent: None,
+                            finished_since: None,
                         },
                         &request,
                     )
