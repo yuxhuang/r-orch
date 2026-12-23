@@ -50,11 +50,13 @@
 //! `NotExecuted`: nothing ran). That is its documented answer to a busy host,
 //! so the in-process `orch-client` clients send the same request again, with
 //! backoff, until the run's deadline (`Shared::retry_until`). A refusal that
-//! outlasts it, and every other error, fails the run as before. `orch`, `orch
-//! mcp` and the TUI show their callers no execution, so nothing retries them:
-//! a refusal there fails the run.
+//! outlasts it, and every other error, fails the run as before. The harness
+//! also restarts a TUI that exits with the exact admission refusal, without
+//! replaying a wizard or discarding any previously recorded task title.
 
 mod daemon_support;
+#[path = "common/hang.rs"]
+mod hang;
 
 use daemon_support::frontends::*;
 use daemon_support::*;
@@ -124,6 +126,7 @@ struct Shared {
     creator_stage: Mutex<(String, Instant)>,
     /// The same for the TUI driver: the step it is waiting for and since when.
     tui_stage: Mutex<(String, Instant)>,
+    tui_restarts: AtomicU64,
     /// `(n, sent, acked)` of the last acknowledged renewal of `live`: the
     /// renewal number and the instants it was sent and acknowledged.
     live_times: Mutex<Option<(u64, Instant, Instant)>>,
@@ -1063,42 +1066,128 @@ fn spawn_tui_driver(pane: Arc<TuiPane>, shared: Arc<Shared>) -> JoinHandle<()> {
     })
 }
 
+const TUI_ADMISSION_REFUSAL: &str = "✕ daemon operation queue is full or admission timed out";
+
+fn tui_admission_refused(code: i32, screen: &str) -> bool {
+    code == 7
+        && screen
+            .lines()
+            .any(|line| line.trim() == TUI_ADMISSION_REFUSAL)
+}
+
+/// An exit takes precedence over a screen match, including when the wizard
+/// disappears because the client died. The exit is classified by the driver.
+fn wait_tui_screen(
+    pane: &TuiPane,
+    what: &str,
+    deadline: Instant,
+    ready: impl Fn(&str) -> bool,
+) -> Option<()> {
+    let mut screen = String::new();
+    loop {
+        if pane.has_exited() {
+            return None;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; screen:\n{screen}"
+        );
+        screen = pane.screen_until(deadline);
+        if !pane.has_exited() && ready(&screen) {
+            return Some(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn drive_tui(pane: &TuiPane, shared: &Shared) {
+    let mut n = 0;
+    let mut restart_until = None;
+    loop {
+        let quit = drive_tui_session(pane, shared, &mut n, restart_until);
+        let code = pane.exit_code();
+        let screen = pane.screen();
+        if code == 0 && quit.is_some() {
+            return;
+        }
+        assert!(
+            tui_admission_refused(code, &screen),
+            "the TUI exited unexpectedly with status {code}; screen:\n{screen}"
+        );
+        let deadline = *restart_until.get_or_insert_with(|| Instant::now() + hang::HANG_LIMIT);
+        assert!(
+            Instant::now() < deadline,
+            "the TUI exhausted its {:?} admission restart budget; screen:\n{screen}",
+            hang::HANG_LIMIT
+        );
+        if !pane.restart(deadline) {
+            return;
+        }
+        let restarts = shared.tui_restarts.fetch_add(1, Ordering::SeqCst) + 1;
+        eprintln!("TUI restart #{restarts} after daemon admission refusal");
+    }
+}
+
+fn drive_tui_session(
+    pane: &TuiPane,
+    shared: &Shared,
+    n: &mut u64,
+    restart_until: Option<Instant>,
+) -> Option<()> {
     let stage = |what: String| *shared.tui_stage.lock().unwrap() = (what, Instant::now());
+    stage("waiting for the dashboard".into());
+    let deadline = Instant::now() + READY;
+    wait_tui_screen(
+        pane,
+        "the dashboard",
+        restart_until.map_or(deadline, |until| until.min(deadline)),
+        |s| s.contains("ORCH") && !s.contains("No orch daemon"),
+    )?;
     stage("sending t".into());
     pane.keys(&["t"]);
-    let mut n = 0_u64;
     while !shared.stopped() {
-        n += 1;
+        *n += 1;
         let title = format!("tui-{n}");
         let wait = |ready: &dyn Fn(&str) -> bool, what: &str| {
             stage(format!("#{n} waiting for {what}"));
-            pane.wait_screen(what, ready)
+            wait_tui_screen(pane, what, Instant::now() + READY, ready)
         };
         let send = |what: &str, keys: &[&str]| {
             stage(format!("#{n} sending {what}"));
             pane.keys(keys);
         };
         send("n", &["n"]);
-        wait(&|s| s.contains("Task title"), "the title step");
+        wait(&|s| s.contains("Task title"), "the title step")?;
         stage(format!("#{n} typing the title"));
         pane.type_text(&title);
-        wait(&|s| s.contains(&format!("> {title}")), "the typed title");
+        wait(&|s| s.contains(&format!("> {title}")), "the typed title")?;
         send("Enter", &["Enter"]);
-        wait(&|s| s.contains("Priority"), "the priority step");
+        wait(&|s| s.contains("Priority"), "the priority step")?;
         send("Enter", &["Enter"]);
-        wait(&|s| s.contains("Assignee"), "the assignee step");
+        wait(&|s| s.contains("Assignee"), "the assignee step")?;
         send("Enter", &["Enter"]);
-        wait(&|s| s.contains("Description"), "the description step");
+        wait(&|s| s.contains("Description"), "the description step")?;
         send("Tab", &["Tab"]);
         wait(
-            &|s| !s.contains("NEW TASK — step") && !s.contains("No orch daemon"),
+            &|s| {
+                s.contains("ORCH")
+                    && !s.contains("NEW TASK — step")
+                    && !s.contains("No orch daemon")
+            },
             "the wizard to close",
-        );
+        )?;
         shared.created.lock().unwrap().tui_titles.push(title);
         stage(format!("#{n} created, pausing"));
         std::thread::sleep(Duration::from_millis(800));
     }
+    stage("quitting the TUI".into());
+    let screen = pane.screen();
+    assert!(
+        !screen.contains("No orch daemon"),
+        "the TUI lost the daemon:\n{screen}"
+    );
+    pane.keys(&["q"]);
+    Some(())
 }
 
 /// The least evidence a run must collect before it may end: hot-task reads by
@@ -1119,7 +1208,7 @@ fn evidence_missing(shared: &Shared) -> Option<String> {
 }
 
 /// How long a leg may take to get going before the run is declared broken.
-const LEGS_READY: Duration = Duration::from_secs(60);
+const LEGS_READY: Duration = hang::HANG_LIMIT;
 
 /// Block until the run has evidence from every leg its assertions speak
 /// about: the TUI has created a task (processes fleet), a never-renewed short
@@ -1149,15 +1238,6 @@ fn wait_until_every_leg_works(
             failures.is_empty(),
             "a client failed before every leg was running: {failures:#?}"
         );
-        if let Some(pane) = pane
-            && pane.has_exited()
-        {
-            panic!(
-                "the TUI exited with status {} before it created a task; screen:\n{}",
-                pane.exit_code(),
-                pane.screen()
-            );
-        }
         assert!(
             Instant::now() < deadline,
             "after {LEGS_READY:?} not every leg was working (tui created a task: {tui}, \
@@ -1460,6 +1540,7 @@ fn stress_shared() -> Arc<Shared> {
         priority_acks: Mutex::default(),
         creator_stage: Mutex::new(("not started".into(), Instant::now())),
         tui_stage: Mutex::new(("not started".into(), Instant::now())),
+        tui_restarts: AtomicU64::new(0),
         live_times: Mutex::new(None),
         retry_until: Instant::now() + LEGS_READY + stress_duration() + EXTENSION_CAP,
         failures: Mutex::default(),
@@ -1496,9 +1577,6 @@ fn run_stress(fleet: Fleet) {
                 &[],
             ));
             guard.pane = Some(tui.clone());
-            tui.wait_screen("the dashboard", |s| {
-                s.contains("ORCH") && !s.contains("No orch daemon")
-            });
             for (field, counter) in [
                 ("title", (|s: &Shared| &s.title) as fn(&Shared) -> &Writer),
                 ("description", |s| &s.description),
@@ -1607,22 +1685,6 @@ fn run_stress(fleet: Fleet) {
     let (live_checks, live_violations) = live_observer.join().unwrap();
     marks.note("clients_joined");
 
-    // The TUI survived the whole run on the daemon.
-    if let Some(pane) = &guard.pane {
-        let screen = pane.screen();
-        assert!(
-            !screen.contains("No orch daemon"),
-            "the TUI lost the daemon:\n{screen}"
-        );
-        pane.keys(&["q"]);
-        assert_eq!(
-            pane.exit_code(),
-            0,
-            "the TUI did not quit cleanly:\n{}",
-            pane.screen()
-        );
-    }
-
     marks.note("tui_quit");
 
     // The renewer ran through all of the above; stop it only now so `live`
@@ -1703,7 +1765,7 @@ fn run_stress(fleet: Fleet) {
     // runs is the evidence that the assertion is not vacuous.
     eprintln!(
         "STRESS_SUMMARY fleet={} elapsed_ms={} reads={} priority_wide={} priority_writes={} \
-         live_checks={} strong_branch={strong}",
+         live_checks={} tui_restarts={} strong_branch={strong}",
         if fleet == Fleet::Processes {
             "processes"
         } else {
@@ -1713,7 +1775,8 @@ fn run_stress(fleet: Fleet) {
         report.reads,
         report.priority_wide,
         shared.priority.acked.load(Ordering::SeqCst),
-        live_checks
+        live_checks,
+        shared.tui_restarts.load(Ordering::SeqCst)
     );
     let log = daemon.stderr();
     let bad: Vec<_> = log
@@ -2437,7 +2500,7 @@ fn private_tmux_commands_launch_without_searching_the_childs_path() {
 }
 
 #[test]
-fn tui_driver_reports_a_first_send_error_with_its_stage_before_startup_can_pass() {
+fn tui_driver_reports_a_startup_error_with_its_stage_before_startup_can_pass() {
     let sandbox = Sandbox::new();
     sandbox.init_project();
     let pane = Arc::new(TuiPane::launch_at(
@@ -2452,7 +2515,20 @@ fn tui_driver_reports_a_first_send_error_with_its_stage_before_startup_can_pass(
     spawn_tui_driver(pane, shared.clone()).join().unwrap();
     let failures = shared.failures.lock().unwrap();
     assert!(
-        failures.len() == 1 && failures[0].contains("tui driver died at `sending t`"),
-        "a failed first send must fail the run with its exact stage: {failures:?}"
+        failures.len() == 1
+            && failures[0].contains("tui driver died at `waiting for the dashboard`"),
+        "a failed startup must fail the run with its exact stage: {failures:?}"
     );
+}
+
+#[test]
+fn tui_driver_restarts_only_the_exact_queue_refusal() {
+    let screen = format!("\n  {TUI_ADMISSION_REFUSAL}\n");
+    assert!(tui_admission_refused(7, &screen));
+    assert!(!tui_admission_refused(1, &screen));
+    assert!(!tui_admission_refused(7, "  ✕ No orch daemon is running"));
+    assert!(!tui_admission_refused(
+        7,
+        &format!("earlier: {TUI_ADMISSION_REFUSAL}")
+    ));
 }
