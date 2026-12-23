@@ -2,10 +2,15 @@
 //! and stderr failures use the daemon harness's paused-time seam instead.
 
 mod daemon_support;
+#[path = "common/hang.rs"]
+mod hang;
 
 use daemon_support::*;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
+use std::process::Output;
+use std::time::{Instant, SystemTime};
 
 const LINE: &str = "  ⚠ ownership lost: the project PID lock is missing or names another process; dispatch is off and this daemon is still running";
 
@@ -90,7 +95,63 @@ fn detached_default_notice_in_daemon_log() {
     assert_eq!(fs::read_to_string(log).unwrap(), format!("{LINE}\n"));
 }
 
-const PROGRESS: std::time::Duration = std::time::Duration::from_secs(3);
+// Not a speed bound. A daemon blocked on its full stderr never answers, so any
+// finite wait catches it, while 3 s also failed a slow, working one (#440).
+const PROGRESS: std::time::Duration = hang::HANG_LIMIT;
+
+/// Run one client call. If it does not finish, print the times #440 asks for,
+/// as far as a test outside the daemon can see them.
+fn call(sandbox: &Sandbox, daemon: u32, args: &[&str]) -> Output {
+    let mut command = sandbox.orch();
+    command.args(args);
+    let spawned = SystemTime::now();
+    let started = Instant::now();
+    catch_unwind(AssertUnwindSafe(move || {
+        output_with_deadline(command, PROGRESS)
+    }))
+    .unwrap_or_else(|panic| {
+        report_unfinished(sandbox, daemon, args, spawned, started);
+        resume_unwind(panic)
+    })
+}
+
+fn report_unfinished(
+    sandbox: &Sandbox,
+    daemon: u32,
+    args: &[&str],
+    spawned: SystemTime,
+    started: Instant,
+) {
+    let applied = match args {
+        ["context", "set", key, ..] => {
+            let entry = sandbox.state_dir().join(format!("context/{key}.json"));
+            match fs::metadata(entry).and_then(|entry| entry.modified()) {
+                Ok(at) => match at.duration_since(spawned) {
+                    Ok(after) => format!("entry written {after:?} after the CLI spawn"),
+                    Err(e) => format!("entry written {:?} before the CLI spawn", e.duration()),
+                },
+                Err(e) => format!("no entry ({e})"),
+            }
+        }
+        ["daemon", "stop"] => format!("socket still present: {}", sandbox.socket().exists()),
+        _ => "nothing to apply, the call only reads".to_owned(),
+    };
+    // Linux only; elsewhere the line says the state is unknown.
+    let state = fs::read_to_string(format!("/proc/{daemon}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit_once(") ")?.1.chars().next())
+        .map_or_else(|| "unknown".to_owned(), String::from);
+    eprintln!(
+        "`orch {}` did not finish, {:?} after its spawn\n\
+         \x20 daemon received: not visible outside the daemon (its stderr is the full pipe)\n\
+         \x20 daemon applied: {applied}\n\
+         \x20 daemon replied: unknown, the CLI never finished\n\
+         \x20 CLI exited: no, killed at the {PROGRESS:?} limit\n\
+         \x20 daemon process state: {state}",
+        args.join(" "),
+        started.elapsed(),
+    );
+}
 
 // Each child is ours, including on an assertion's unwind. Unlike DaemonChild,
 // this fixture leaves stderr unread until the test explicitly drains it.
@@ -123,7 +184,6 @@ fn full_stderr(workers: usize, drain_later: bool) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Stdio;
     use std::sync::mpsc;
-    use std::time::Instant;
 
     let started = Instant::now();
     let sandbox = Sandbox::new();
@@ -152,17 +212,8 @@ fn full_stderr(workers: usize, drain_later: bool) {
         ready_rx.recv_timeout(READY).unwrap(),
         format!("listening {}", sandbox.socket().display())
     );
-    let call = |args: &[&str]| {
-        let mut command = sandbox.orch();
-        command.args(args);
-        let started = Instant::now();
-        let output = output_with_deadline(command, PROGRESS);
-        assert!(
-            started.elapsed() < PROGRESS,
-            "{args:?} exceeded {PROGRESS:?}"
-        );
-        output
-    };
+    let pid = daemon.0.id();
+    let call = |args: &[&str]| call(&sandbox, pid, args);
     let status = call(&["--json", "daemon", "status"]);
     assert!(status.status.success(), "{status:?}");
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -206,8 +257,13 @@ fn full_stderr(workers: usize, drain_later: bool) {
         assert!(Instant::now() < deadline, "ownership did not become lost");
         std::thread::yield_now();
     }
-    eprintln!("workers={workers}: LOST/OFF; context request next");
+    eprintln!(
+        "workers={workers}: LOST/OFF at {:?}; context request next",
+        started.elapsed()
+    );
+    let request_started = Instant::now();
     let request = call(&["context", "set", "notice-probe", "accepted"]);
+    let request_took = request_started.elapsed();
     assert!(request.status.success(), "{request:?}");
 
     // Keep ownership of the reader explicit across the two drain choices.
@@ -234,10 +290,14 @@ fn full_stderr(workers: usize, drain_later: bool) {
     } else {
         None
     };
-    eprintln!("workers={workers}: request succeeded; stop next");
+    eprintln!(
+        "workers={workers}: request CLI exited after {:?}; stop next",
+        request_took
+    );
     let stop_started = Instant::now();
     let stop = call(&["daemon", "stop"]);
     assert!(stop.status.success(), "{stop:?}");
+    let stop_replied = stop_started.elapsed();
     let deadline = stop_started + PROGRESS;
     loop {
         if let Some(status) = daemon.0.try_wait().unwrap() {
@@ -246,7 +306,10 @@ fn full_stderr(workers: usize, drain_later: bool) {
         }
         assert!(
             Instant::now() < deadline,
-            "clean stop exceeded {PROGRESS:?}"
+            "clean stop exceeded {PROGRESS:?}: the stop CLI had its reply and exited \
+             {stop_replied:?} after its spawn, the daemon process has not exited, \
+             socket still present: {}",
+            sandbox.socket().exists()
         );
         std::thread::yield_now();
     }
