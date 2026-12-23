@@ -4,7 +4,8 @@
 //! Each subject is serialized from before the sighting through settlement.
 //! Even a healthy observation that writes nothing participates in this order.
 //! The store still compares the sighted row when applying a mutation because
-//! acknowledgement and retention can change it independently of evaluation.
+//! acknowledgement can change its revision independently of evaluation. Retention
+//! takes an exclusive gate against sensing or applying any observation.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -15,7 +16,7 @@ use orch_core::store::attention::{
     Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE,
 };
 use orch_core::store::{
-    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StoreError,
+    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
 };
 use orch_domain::DomainError;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
@@ -26,13 +27,15 @@ use crate::disk_floor::{FilesystemSpace, disk_floor_step};
 
 /// One evaluator owned by the trusted caller for the lifetime of a store
 /// generation. Share this instance across all attention evaluations. The
-/// storage handle must remain bound to that generation. Before replacing or
-/// restoring it, retire this evaluator and await its drain.
+/// storage handle must remain bound to that generation. Route all resolved-row
+/// expiry through this instance too. Before replacing or restoring it, retire
+/// this evaluator and await its drain.
 pub struct Evaluator {
     storage: Arc<dyn Storage>,
     principal: Principal,
     subjects: Mutex<HashMap<Subject, Weak<AsyncMutex<()>>>>,
     retired: CancellationToken,
+    activity: Arc<RwLock<()>>,
     settling: Arc<RwLock<()>>,
 }
 
@@ -73,6 +76,7 @@ impl Evaluator {
             principal,
             subjects: Mutex::new(HashMap::new()),
             retired: CancellationToken::new(),
+            activity: Arc::new(RwLock::new(())),
             settling: Arc::new(RwLock::new(())),
         }
     }
@@ -84,14 +88,51 @@ impl Evaluator {
         let _drained = self.settling.write().await;
     }
 
+    /// Expire one bounded batch in the named queue (empty project for the
+    /// daemon-wide queue). Hold evaluations before sighting until expiry settles.
+    pub async fn expire(&self, project: &str, cutoff: i64, limit: usize) -> Result<usize> {
+        let exclusive = tokio::select! {
+            biased;
+            _ = self.retired.cancelled() => return Err(generation_retired()),
+            guard = self.activity.clone().write_owned() => guard,
+        };
+        let caller = Caller {
+            project: project.into(),
+            principal: self.principal.clone(),
+        };
+        let settling = self.settling.clone().read_owned().await;
+        if self.retired.is_cancelled() {
+            return Err(generation_retired());
+        }
+        let storage = self.storage.clone();
+        let retired = self.retired.clone();
+        // Even when maintenance stops waiting, keep the gate until this
+        // submission returns. Never resubmit a deletion with an unknown result.
+        tokio::spawn(async move {
+            let _exclusive = exclusive;
+            let _settling = settling;
+            storage
+                .transaction(caller, Lane::Maintenance, move |unit| {
+                    if retired.is_cancelled() {
+                        return Err(generation_retired());
+                    }
+                    unit.expire_attention(cutoff, limit)
+                })
+                .await
+        })
+        .await
+        .map_err(settlement_stopped)?
+    }
+
     /// Sample the filesystem and its observation time after sighting this subject.
     ///
-    /// If storage refuses a stale sighting, the next call takes a new sighting
-    /// and invokes a fresh sampler. The refused observation cannot be replayed.
+    /// If the sighted history has disappeared, take a new sighting and sample
+    /// once more within this evaluation. The sampler must not re-enter this
+    /// evaluator.
     pub async fn disk_floor(
         &self,
         subject: DiskSubject,
-        sample: impl AsyncFnOnce() -> Result<(FilesystemSpace, i64)>,
+        mut sample: impl AsyncFnMut() -> Result<(FilesystemSpace, i64)>,
     ) -> Result<Option<Attention>> {
         let key = match &subject {
             DiskSubject::DataDirectory => Subject::DataDirectory,
@@ -106,11 +147,12 @@ impl Evaluator {
         .await
     }
 
-    /// Sample dispatch, eligible work and observation time after sighting the project.
+    /// Sample dispatch, eligible work and observation time after sighting the
+    /// project, with the same resampling rules as [Self::disk_floor].
     pub async fn dispatch_off(
         &self,
         project: &str,
-        sample: impl AsyncFnOnce() -> Result<(bool, Option<WaitingWork>, i64)>,
+        mut sample: impl AsyncFnMut() -> Result<(bool, Option<WaitingWork>, i64)>,
     ) -> Result<Option<Attention>> {
         self.evaluate(Subject::Dispatch(project.into()), async |open| {
             let (enabled, waiting, at) = sample().await?;
@@ -136,9 +178,8 @@ impl Evaluator {
     async fn evaluate(
         &self,
         subject: Subject,
-        sample: impl AsyncFnOnce(bool) -> Result<(AttentionStep, i64)>,
+        mut sample: impl AsyncFnMut(bool) -> Result<(AttentionStep, i64)>,
     ) -> Result<Option<Attention>> {
-        let lock = self.subject_lock(&subject);
         let caller = Caller {
             project: match &subject {
                 Subject::Dispatch(project) => project.clone(),
@@ -147,50 +188,57 @@ impl Evaluator {
             },
             principal: self.principal.clone(),
         };
-        let (subject_guard, seen, step, at) = tokio::select! {
+        let mut guards = tokio::select! {
             biased;
             _ = self.retired.cancelled() => return Err(generation_retired()),
-            result = async {
-                let guard = lock.lock_owned().await;
-                let seen = sight(self.storage.as_ref(), caller.clone(), &subject).await?;
-                if self.retired.is_cancelled() {
-                    return Err(generation_retired());
-                }
-                let (step, at) = sample(is_open(seen.as_ref())).await?;
-                Ok::<_, StoreError>((guard, seen, step, at))
-            } => result?,
+            guards = async {
+                let subject = self.subject_lock(&subject).lock_owned().await;
+                let activity = self.activity.clone().read_owned().await;
+                (subject, activity)
+            } => guards,
         };
-        if step == AttentionStep::Retain {
-            return Ok(None);
-        }
-
-        let settlement = self.settling.clone().read_owned().await;
-        if self.retired.is_cancelled() {
-            return Err(generation_retired());
-        }
-        let storage = self.storage.clone();
-        let retired = self.retired.clone();
-        // The waiter can disappear after the backend accepted the write.
-        // The owned task keeps both guards until the writer settles it.
-        tokio::spawn(async move {
-            let _settlement = settlement;
-            let _subject = subject_guard;
-            let observation = Observation { caller, subject, seen, step, at };
-            let result = apply(storage.as_ref(), &observation, &retired).await;
-            if matches!(&result, Err(StoreError::Backend(orch_core::Error::Domain(DomainError::Other(message)))) if message == "overloaded") {
-                // Admission refused before running the callback. Keep the
-                // subject while giving a busy writer one more opportunity.
-                tokio::select! {
-                    biased;
-                    _ = retired.cancelled() => return Err(generation_retired()),
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
-                }
-                return apply(storage.as_ref(), &observation, &retired).await;
+        let mut may_reobserve = true;
+        loop {
+            let observation = tokio::select! {
+                biased;
+                _ = self.retired.cancelled() => return Err(generation_retired()),
+                result = async {
+                    let seen = sight(self.storage.as_ref(), caller.clone(), &subject).await?;
+                    if self.retired.is_cancelled() {
+                        return Err(generation_retired());
+                    }
+                    let (step, at) = sample(is_open(seen.as_ref())).await?;
+                    Ok::<_, StoreError>(Observation {
+                        caller: caller.clone(), subject: subject.clone(), seen, step, at,
+                    })
+                } => result?,
+            };
+            if observation.step == AttentionStep::Retain {
+                return Ok(None);
             }
-            result
-        })
-        .await
-        .map_err(|error| orch_core::Error::other(format!("attention settlement stopped: {error}")))?
+
+            let settling = self.settling.clone().read_owned().await;
+            if self.retired.is_cancelled() {
+                return Err(generation_retired());
+            }
+            let storage = self.storage.clone();
+            let retired = self.retired.clone();
+            // If the waiter disappears after admission, the task still holds
+            // both guards. Otherwise hand them back for a possible re-sighting.
+            let (held, result) = tokio::spawn(async move {
+                let _settling = settling;
+                let result = settle(storage.as_ref(), &observation, &retired).await;
+                (guards, result)
+            })
+            .await
+            .map_err(settlement_stopped)?;
+            guards = held;
+            match result? {
+                AppliedObservation::Settled(row) => return Ok(row),
+                AppliedObservation::SightingExpired if may_reobserve => may_reobserve = false,
+                AppliedObservation::SightingExpired => return Err(stale_observation()),
+            }
+        }
     }
 }
 
@@ -198,6 +246,34 @@ impl Drop for Evaluator {
     fn drop(&mut self) {
         self.retired.cancel();
     }
+}
+
+async fn settle(
+    storage: &dyn Storage,
+    observation: &Observation,
+    retired: &CancellationToken,
+) -> Result<AppliedObservation> {
+    let result = apply(storage, observation, retired).await;
+    if matches!(&result, Err(StoreError::Backend(orch_core::Error::Domain(DomainError::Other(message)))) if message == "overloaded")
+    {
+        // Admission refused before running the callback. Keep the subject
+        // and expiry gate while giving the writer one more opportunity.
+        tokio::select! {
+            biased;
+            _ = retired.cancelled() => return Err(generation_retired()),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+        }
+        return apply(storage, observation, retired).await;
+    }
+    result
+}
+
+fn settlement_stopped(error: tokio::task::JoinError) -> StoreError {
+    orch_core::Error::other(format!("attention settlement stopped: {error}")).into()
+}
+
+fn stale_observation() -> StoreError {
+    StoreError::InvalidAttention("observation is out of date".into())
 }
 
 fn generation_retired() -> StoreError {
@@ -242,15 +318,23 @@ struct Observation {
     at: i64,
 }
 
+#[derive(Clone)]
+enum AppliedObservation {
+    Settled(Option<Attention>),
+    SightingExpired,
+}
+
 #[derive(Default)]
-struct Applied(OnceLock<Option<Attention>>);
+struct Applied(OnceLock<AppliedObservation>);
 
 #[async_trait]
 impl CommitEvidence for Applied {
     async fn committed(&self, snapshot: &dyn ReadSnapshot) -> Result<bool> {
         match self.0.get() {
-            Some(Some(row)) => Ok(snapshot.read_attention(row.id).await?.as_ref() == Some(row)),
-            Some(None) => Ok(true), // The callback completed without a mutation.
+            Some(AppliedObservation::Settled(Some(row))) => {
+                Ok(snapshot.read_attention(row.id).await?.as_ref() == Some(row))
+            }
+            Some(_) => Ok(true), // The callback completed without a mutation.
             None => Ok(false),
         }
     }
@@ -260,7 +344,7 @@ async fn apply(
     storage: &dyn Storage,
     observation: &Observation,
     generation: &CancellationToken,
-) -> Result<Option<Attention>> {
+) -> Result<AppliedObservation> {
     let Observation {
         caller,
         subject,
@@ -271,7 +355,7 @@ async fn apply(
     let applied = Arc::new(Applied::default());
     let staged = applied.clone();
     let generation = generation.clone();
-    storage
+    let result = storage
         .write_daemon_owned(
             caller,
             Lane::Maintenance,
@@ -299,14 +383,17 @@ async fn apply(
                             after = page.next;
                         }
                         // By id only: acknowledging a resolved item is not news.
-                        if newest.as_ref().map(|row| row.id) == seen.map(|row| row.id) {
+                        if newest.as_ref().map(|row| row.id) == seen.as_ref().map(|row| row.id) {
                             Some(unit.open_attention(&facts, at)?)
                         } else if is_open(newest.as_ref()) {
                             None
+                        } else if let Some(seen) = seen
+                            && unit.get_attention(seen.id)?.is_none()
+                        {
+                            let _ = staged.0.set(AppliedObservation::SightingExpired);
+                            return Ok(());
                         } else {
-                            return Err(StoreError::InvalidAttention(
-                                "observation is out of date".into(),
-                            ));
+                            return Err(stale_observation());
                         }
                     }
                     AttentionStep::Resolve(reason) => seen
@@ -314,12 +401,19 @@ async fn apply(
                         .transpose()?,
                     AttentionStep::Retain => None,
                 };
-                let _ = staged.0.set(row);
+                let _ = staged.0.set(AppliedObservation::Settled(row));
                 Ok(())
             }),
             applied.clone(),
         )
-        .await?;
+        .await;
+    if matches!(
+        result,
+        Err(StoreError::StaleAttentionRevision { actual: None, .. })
+    ) {
+        return Ok(AppliedObservation::SightingExpired);
+    }
+    result?;
     applied.0.get().cloned().ok_or_else(|| {
         orch_core::Error::other("writer returned without executing attention work").into()
     })

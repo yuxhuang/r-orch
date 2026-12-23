@@ -131,7 +131,10 @@ on_both_stores!(
     earlier_observation_cannot_resolve_a_replacement_after_clock_rollback,
     abandoned_waiter_keeps_subject_through_retry_and_settlement,
     healthy_observation_cannot_pass_a_delayed_first_open,
-    a_refusal_requires_a_fresh_sighting_and_probe,
+    expiry_refusal_resights_and_samples_again,
+    expiry_of_a_resolved_row_refuses_its_old_recovery,
+    expiry_waits_through_evaluation_retry_and_receipt,
+    abandoned_expiry_holds_sighting_until_rollback,
     retirement_discards_pending_work_and_fences_a_replacement,
     retirement_cancels_sampling_and_queued_work,
     same_subject_waits_before_sighting_while_other_subjects_progress,
@@ -529,7 +532,7 @@ struct Held {
     committed: Semaphore,
     receipt: Semaphore,
     overload_once: AtomicBool,
-    refuse_after_work: bool,
+    refuse_after_work: AtomicBool,
 }
 
 impl Held {
@@ -542,8 +545,19 @@ impl Held {
             committed: Semaphore::new(0),
             receipt: Semaphore::new(0),
             overload_once: AtomicBool::new(false),
-            refuse_after_work: false,
+            refuse_after_work: AtomicBool::new(false),
         }
+    }
+
+    fn with_rollback(&self, work: WriteWork) -> WriteWork {
+        let refuse = self.refuse_after_work.swap(false, Ordering::SeqCst);
+        Box::new(move |unit| {
+            work(unit)?;
+            if refuse {
+                return Err(orch_core::Error::other("test rollback").into());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -562,8 +576,16 @@ impl Storage for Held {
         self.inner.read(caller).await
     }
 
-    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
-        panic!("expected a daemon-owned write");
+    async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()> {
+        self.arrived.add_permits(1);
+        self.release.acquire().await.unwrap().forget();
+        let result = self
+            .inner
+            .write(caller, lane, self.with_rollback(work))
+            .await;
+        self.committed.add_permits(1);
+        self.receipt.acquire().await.unwrap().forget();
+        result
     }
 
     async fn write_daemon_owned(
@@ -578,21 +600,9 @@ impl Storage for Held {
         if self.overload_once.swap(false, Ordering::SeqCst) {
             return Err(orch_core::Error::other("overloaded").into());
         }
-        let refuse = self.refuse_after_work;
         let result = self
             .inner
-            .write_daemon_owned(
-                caller,
-                lane,
-                Box::new(move |unit| {
-                    work(unit)?;
-                    if refuse {
-                        return Err(orch_core::Error::other("test rollback").into());
-                    }
-                    Ok(())
-                }),
-                evidence,
-            )
+            .write_daemon_owned(caller, lane, self.with_rollback(work), evidence)
             .await;
         self.committed.add_permits(1);
         self.receipt.acquire().await.unwrap().forget();
@@ -765,37 +775,267 @@ async fn healthy_observation_cannot_pass_a_delayed_first_open(store: Store) {
     }
 }
 
-async fn a_refusal_requires_a_fresh_sighting_and_probe(store: Store) {
+async fn expiry_refusal_resights_and_samples_again(store: Store) {
     let s = store.port();
     for kind in KINDS {
-        let evaluator = store.evaluator();
-        kind.evaluate(&evaluator, true, T).await.unwrap().unwrap();
-        let resolved = kind
-            .evaluate(&evaluator, false, T + 1)
+        for still_present in [false, true] {
+            let evaluator = store.evaluator();
+            kind.evaluate(&evaluator, true, T).await.unwrap().unwrap();
+            let resolved = kind
+                .evaluate(&evaluator, false, T + 1)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(evaluator);
+
+            let held = Arc::new(Held::new(store.shared()));
+            let evaluator = persist::Evaluator::new(held.clone(), principal());
+            let probes = AtomicUsize::new(0);
+            let observe = async {
+                match kind {
+                    Kind::Disk => {
+                        evaluator
+                            .disk_floor(DiskSubject::DataDirectory, async || {
+                                let n = probes.fetch_add(1, Ordering::SeqCst);
+                                let space = if n == 0 || still_present {
+                                    space(1)
+                                } else {
+                                    hysteresis_band()
+                                };
+                                Ok((space, T + 3 + n as i64))
+                            })
+                            .await
+                    }
+                    Kind::Dispatch => {
+                        evaluator
+                            .dispatch_off(PROJECT, async || {
+                                let n = probes.fetch_add(1, Ordering::SeqCst);
+                                Ok((n != 0 && !still_present, waiting(2), T + 3 + n as i64))
+                            })
+                            .await
+                    }
+                }
+            };
+            let mut pending = Box::pin(observe);
+            tokio::select! {
+                () = signal(&held.arrived) => {},
+                result = &mut pending => panic!("open did not wait: {result:?}"),
+            }
+            // Force a refusal by exercising the storage port directly. A
+            // production expiry producer has to use the shared evaluator.
+            let expired = s
+                .transaction(caller(kind.scope()), Lane::Maintenance, |unit| {
+                    unit.expire_attention(T + 2, 1)
+                })
+                .await
+                .unwrap();
+            assert_eq!(expired, 1);
+            held.release.add_permits(2);
+            held.receipt.add_permits(2);
+            let observed = tokio::time::timeout(PATIENCE, pending)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.reads.load(Ordering::SeqCst), 2);
+            assert_eq!(probes.load(Ordering::SeqCst), 2);
+            if still_present {
+                let fresh = observed.unwrap();
+                assert_eq!(fresh.id, resolved.id + 1);
+                assert_eq!(fresh.opened_at, T + 4);
+                assert_eq!(rows(s, kind.scope()).await, vec![fresh]);
+            } else {
+                assert!(observed.is_none());
+                assert!(rows(s, kind.scope()).await.is_empty());
+            }
+        }
+    }
+}
+
+async fn expiry_of_a_resolved_row_refuses_its_old_recovery(store: Store) {
+    let s = store.port();
+    for kind in KINDS {
+        let opened = kind
+            .evaluate(&store.evaluator(), true, T)
             .await
             .unwrap()
             .unwrap();
-        drop(evaluator);
-        let expired = s.transaction(caller(kind.scope()), Lane::Maintenance, move |unit| {
-            unit.expire_attention(T + 2, 1)
+        let held = Arc::new(Held::new(store.shared()));
+        let evaluator = persist::Evaluator::new(held.clone(), principal());
+        let probes = AtomicUsize::new(0);
+        let mut pending = Box::pin(async {
+            match kind {
+                Kind::Disk => {
+                    evaluator
+                        .disk_floor(DiskSubject::DataDirectory, async || {
+                            let n = probes.fetch_add(1, Ordering::SeqCst);
+                            Ok((space(if n == 0 { 50 } else { 1 }), T + 1 + n as i64))
+                        })
+                        .await
+                }
+                Kind::Dispatch => {
+                    evaluator
+                        .dispatch_off(PROJECT, async || {
+                            let n = probes.fetch_add(1, Ordering::SeqCst);
+                            Ok((n == 0, waiting(2), T + 1 + n as i64))
+                        })
+                        .await
+                }
+            }
         });
-        let (refused, expired) = interleaved(&store, kind, true, T + 3, expired).await;
-        assert_eq!(expired.unwrap(), 1);
-        assert!(
-            matches!(refused, Err(StoreError::InvalidAttention(message)) if message == "observation is out of date")
-        );
-        assert!(rows(s, kind.scope()).await.is_empty());
-
-        let evaluator = store.evaluator();
-        assert_eq!(kind.evaluate(&evaluator, false, T + 4).await.unwrap(), None);
-        assert!(rows(s, kind.scope()).await.is_empty());
-        let fresh = kind
-            .evaluate(&evaluator, true, T + 5)
+        tokio::select! {
+            () = signal(&held.arrived) => {},
+            result = &mut pending => panic!("resolution did not wait: {result:?}"),
+        }
+        let (id, revision) = (opened.id, opened.revision);
+        assert_eq!(
+            s.transaction(caller(kind.scope()), Lane::Maintenance, move |unit| {
+                unit.resolve_attention(id, revision, kind.recovery(), T + 1)?;
+                unit.expire_attention(T + 2, 1)
+            })
             .await
+            .unwrap(),
+            1
+        );
+        held.release.add_permits(2);
+        held.receipt.add_permits(2);
+        let fresh = tokio::time::timeout(PATIENCE, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(fresh.id, opened.id + 1);
+        assert_eq!(fresh.opened_at, T + 2);
+        assert_eq!(rows(s, kind.scope()).await, vec![fresh]);
+    }
+}
+
+async fn expiry_waits_through_evaluation_retry_and_receipt(store: Store) {
+    for kind in KINDS {
+        let initial = store.evaluator();
+        kind.evaluate(&initial, true, T).await.unwrap().unwrap();
+        let resolved = kind
+            .evaluate(&initial, false, T + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(initial);
+
+        let held = Arc::new(Held::new(store.shared()));
+        held.overload_once.store(true, Ordering::SeqCst);
+        let evaluator = persist::Evaluator::new(held.clone(), principal());
+        let mut pending = Box::pin(kind.evaluate(&evaluator, true, T + 2));
+        tokio::select! {
+            () = signal(&held.arrived) => {},
+            result = &mut pending => panic!("open did not wait: {result:?}"),
+        }
+        let mut expiry = Box::pin(evaluator.expire(kind.scope(), T + 5, 1));
+        assert!(futures::poll!(&mut expiry).is_pending());
+        assert_eq!(held.arrived.available_permits(), 0);
+
+        held.release.add_permits(1);
+        signal(&held.arrived).await; // Retry after the admission refusal.
+        assert!(futures::poll!(&mut expiry).is_pending());
+        assert_eq!(held.arrived.available_permits(), 0);
+        held.release.add_permits(1);
+        signal(&held.committed).await;
+        assert!(futures::poll!(&mut expiry).is_pending());
+        assert_eq!(held.arrived.available_permits(), 0);
+        assert_eq!(rows(store.port(), kind.scope()).await[0], resolved);
+
+        held.receipt.add_permits(1);
+        let opened = tokio::time::timeout(PATIENCE, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        held.release.add_permits(1);
+        held.receipt.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(PATIENCE, expiry)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        assert_eq!(rows(store.port(), kind.scope()).await, vec![opened.clone()]);
+
+        held.release.add_permits(2);
+        held.receipt.add_permits(2);
+        let recovery = kind
+            .evaluate(&evaluator, false, T + 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovery.id, opened.id);
+        assert_eq!(evaluator.expire(kind.scope(), T + 5, 1).await.unwrap(), 1);
+        if matches!(kind, Kind::Disk) {
+            assert_eq!(
+                disk(
+                    &evaluator,
+                    DiskSubject::DataDirectory,
+                    hysteresis_band(),
+                    T + 6
+                )
+                .await
+                .unwrap(),
+                None
+            );
+        }
+        assert!(rows(store.port(), kind.scope()).await.is_empty());
+    }
+}
+
+async fn abandoned_expiry_holds_sighting_until_rollback(store: Store) {
+    for kind in KINDS {
+        let initial = store.evaluator();
+        kind.evaluate(&initial, true, T).await.unwrap().unwrap();
+        let resolved = kind
+            .evaluate(&initial, false, T + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(initial);
+
+        let held = Arc::new(Held::new(store.shared()));
+        held.refuse_after_work.store(true, Ordering::SeqCst);
+        let evaluator = persist::Evaluator::new(held.clone(), principal());
+        let mut expiry = Box::pin(evaluator.expire(kind.scope(), T + 2, 1));
+        tokio::select! {
+            () = signal(&held.arrived) => {},
+            result = &mut expiry => panic!("expiry did not wait: {result:?}"),
+        }
+        drop(expiry);
+        let mut fresh = Box::pin(kind.evaluate(&evaluator, true, T + 3));
+        assert!(futures::poll!(&mut fresh).is_pending());
+        assert_eq!(held.reads.load(Ordering::SeqCst), 0);
+        held.release.add_permits(1);
+        signal(&held.committed).await;
+        assert_eq!(
+            rows(store.port(), kind.scope()).await,
+            vec![resolved.clone()]
+        );
+        assert!(futures::poll!(&mut fresh).is_pending());
+        assert_eq!(held.reads.load(Ordering::SeqCst), 0);
+        held.receipt.add_permits(1);
+
+        held.release.add_permits(1);
+        held.receipt.add_permits(1);
+        let fresh = tokio::time::timeout(PATIENCE, fresh)
+            .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(fresh.id, resolved.id + 1);
-        assert_eq!(fresh.opened_at, T + 5);
+        assert_eq!(
+            rows(store.port(), kind.scope()).await,
+            vec![resolved.clone(), fresh.clone()]
+        );
+        held.release.add_permits(1);
+        held.receipt.add_permits(1);
+        assert_eq!(evaluator.expire(kind.scope(), T + 2, 1).await.unwrap(), 1);
+        assert_eq!(rows(store.port(), kind.scope()).await, vec![fresh]);
     }
 }
 
@@ -996,8 +1236,8 @@ async fn same_subject_waits_before_sighting_while_other_subjects_progress(store:
 }
 
 async fn refused_write_rolls_back_before_next_observation(store: Store) {
-    let mut held = Held::new(store.shared());
-    held.refuse_after_work = true;
+    let held = Held::new(store.shared());
+    held.refuse_after_work.store(true, Ordering::SeqCst);
     held.release.add_permits(1);
     held.receipt.add_permits(1);
     let evaluator = persist::Evaluator::new(Arc::new(held), principal());
