@@ -1,3 +1,4 @@
+use super::view::DatabaseFacts;
 use super::*;
 use orch_core::store::{Principal, Storage, StorageExt};
 
@@ -2209,4 +2210,110 @@ async fn task_count_detected_corruption_latches_the_writer() {
     );
     assert!(!storage.admits_writes());
     storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_facts_match_an_independent_connection_and_stay_pinned() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    let version: u32 = fixture
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let mode: String = fixture
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let expected = DatabaseFacts {
+        schema_version: version,
+        journal_mode: mode.clone(),
+    };
+
+    let pinned = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(pinned.database_facts().await.unwrap(), expected);
+    // Another number than the binary's shows that the persisted one is read.
+    let later = version + 1;
+    fixture.pragma_update(None, "user_version", later).unwrap();
+    assert_eq!(pinned.database_facts().await.unwrap(), expected);
+    drop(pinned);
+
+    let current = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(
+        current.database_facts().await.unwrap(),
+        DatabaseFacts {
+            schema_version: later,
+            journal_mode: mode,
+        }
+    );
+    drop(current);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_facts_only_query_pragmas_and_bound_each_failure() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    for denied in ["user_version", "journal_mode"] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let deny = Arc::new(AtomicBool::new(false));
+        let denying = deny.clone();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let seen = actions.clone();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                read_connections: 1,
+                reader_setup: Some(Box::new(move |connection| {
+                    let denying = denying.clone();
+                    let seen = seen.clone();
+                    connection
+                        .authorizer(Some(move |ctx: AuthContext<'_>| {
+                            seen.lock().unwrap().push(format!("{:?}", ctx.action));
+                            match ctx.action {
+                                AuthAction::Pragma { pragma_name, .. }
+                                    if pragma_name == denied && denying.load(Ordering::SeqCst) =>
+                                {
+                                    Authorization::Deny
+                                }
+                                _ => Authorization::Allow,
+                            }
+                        }))
+                        .unwrap();
+                })),
+                ..without_admission_expiry()
+            },
+        )
+        .unwrap();
+
+        let snapshot = storage.snapshot(owner()).await.unwrap();
+        actions.lock().unwrap().clear();
+        snapshot.database_facts().await.unwrap();
+        // Two queries without a value: no setter, write or other statement.
+        // Copy first, so that a failed assertion cannot poison the hook's lock.
+        let observed = actions.lock().unwrap().clone();
+        assert_eq!(
+            observed,
+            ["user_version", "journal_mode"].map(|pragma_name| format!(
+                "{:?}",
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value: None
+                }
+            ))
+        );
+
+        deny.store(true, Ordering::SeqCst);
+        assert_eq!(
+            snapshot.database_facts().await.unwrap_err().to_string(),
+            backend("SQLite storage operation failed").to_string(),
+            "denied {denied}"
+        );
+        assert!(storage.failure_state().failure().is_none());
+        assert!(storage.admits_writes());
+        drop(snapshot);
+        // The failed connection is retired and its replacement answers.
+        let next = storage.snapshot(owner()).await.unwrap();
+        next.database_facts().await.unwrap();
+        drop(next);
+        storage.close().await.unwrap();
+    }
 }

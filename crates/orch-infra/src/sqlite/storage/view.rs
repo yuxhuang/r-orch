@@ -332,7 +332,33 @@ impl SqliteStorage {
     }
 }
 
+/// Database-wide facts for `orch db status` (R72), as one snapshot observes them.
+#[allow(dead_code, reason = "private facts await T22 status wiring")]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DatabaseFacts {
+    /// The persisted number of the last applied migration (R21).
+    pub(super) schema_version: u32,
+    /// The journal mode, as SQLite names it.
+    pub(super) journal_mode: String,
+}
+
 impl Snapshot {
+    /// Query the schema version and journal mode. Neither is set or assumed.
+    #[allow(dead_code, reason = "private facts await T22 status wiring")]
+    pub(super) async fn database_facts(&self) -> store::Result<DatabaseFacts> {
+        self.call(|view| {
+            Ok(DatabaseFacts {
+                schema_version: view
+                    .tx
+                    .pragma_query_value(None, "user_version", |r| r.get(0))?,
+                journal_mode: view
+                    .tx
+                    .pragma_query_value(None, "journal_mode", |r| r.get(0))?,
+            })
+        })
+        .await
+    }
+
     /// Count Task headers without loading details or walking a page.
     #[allow(dead_code, reason = "private aggregate awaits T22 status wiring")]
     pub(super) async fn task_count(&self) -> store::Result<u64> {
