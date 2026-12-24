@@ -1,11 +1,12 @@
 //! Q1 chronology is independent of source list position and millisecond projections.
 //! Variable-length planning values live in one anonymous file, not in the inventory.
-use super::ImportRun;
+use super::{ImportRun, preflight::PreflightError};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
@@ -36,76 +37,105 @@ impl Planned {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Planner {
     scratch: Option<Arc<File>>,
     len: u64,
     inputs: Vec<Input>,
     // Task IDs here have already matched their bounded filesystem stems.
     branches: BTreeMap<String, Span>,
-    exclusions: Vec<std::path::PathBuf>,
+    exclusions: Vec<PathBuf>,
+    candidates: [PathBuf; 3],
+}
+
+// Open an unnamed inode with mode 0600 at creation. An anonymous handle
+// needs no private directory and cannot leave an artifact on abrupt death.
+#[cfg(target_os = "linux")]
+fn open_anonymous(parent: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_TMPFILE | nix::libc::O_EXCL)
+        .open(parent)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_anonymous(parent: &Path) -> io::Result<File> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?
+        .into_file())
 }
 
 impl Planner {
-    pub(super) fn new(exclusions: Vec<std::path::PathBuf>) -> Self {
+    pub(super) fn new(exclusions: Vec<PathBuf>, candidates: [PathBuf; 3]) -> Self {
         Self {
+            scratch: None,
+            len: 0,
+            inputs: Vec::new(),
+            branches: BTreeMap::new(),
             exclusions,
-            ..Default::default()
+            candidates,
         }
     }
 
-    pub(super) fn create_scratch(&self) -> io::Result<File> {
-        use std::os::unix::fs::MetadataExt;
-        // An anonymous handle needs no private directory and cannot leave an
-        // artifact on abrupt death. Canonical parents exclude source/project and
-        // destination, including aliases resolved by the offline caller.
-        for parent in [std::env::temp_dir(), "/var/tmp".into(), "/tmp".into()] {
-            let Ok(parent) = parent.canonicalize() else {
-                continue;
+    fn select_scratch(
+        &self,
+        open: impl Fn(&Path) -> io::Result<File>,
+        metadata: impl Fn(&File) -> io::Result<Metadata>,
+    ) -> Result<File, PreflightError> {
+        // Report the first eligible I/O failure, if any. A later absent or
+        // excluded fallback should not hide why the preferred location failed.
+        let mut resolve_failure = None;
+        let mut eligible_failure = None;
+        for parent in &self.candidates {
+            let parent = match parent.canonicalize() {
+                Ok(path) => path,
+                Err(error) => {
+                    resolve_failure.get_or_insert(("cannot resolve directory", error.kind()));
+                    continue;
+                }
             };
             if self.exclusions.iter().any(|path| parent.starts_with(path)) {
                 continue;
             }
-            // tempfile's Linux O_TMPFILE path uses OpenOptions' default 0666.
-            // The owner exception requires 0600 at creation, so use the same
-            // OS primitive through std with an explicit mode (no named fallback).
-            #[cfg(target_os = "linux")]
-            let file = {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .mode(0o600)
-                    .custom_flags(nix::libc::O_TMPFILE | nix::libc::O_EXCL)
-                    .open(parent)?
+            let file = match open(&parent) {
+                Ok(file) => file,
+                Err(error) => {
+                    eligible_failure.get_or_insert(("cannot open an anonymous file", error.kind()));
+                    continue;
+                }
             };
-            #[cfg(not(target_os = "linux"))]
-            let file = {
-                use std::os::unix::fs::PermissionsExt;
-                tempfile::Builder::new()
-                    .permissions(std::fs::Permissions::from_mode(0o600))
-                    .tempfile_in(parent)?
-                    .into_file()
-            };
-            let metadata = file.metadata()?;
-            if metadata.nlink() != 0 || metadata.mode() & 0o777 != 0o600 {
-                return Err(io::Error::other(
-                    "planner scratch is not private and anonymous",
-                ));
+            match metadata(&file) {
+                Ok(meta) if meta.nlink() == 0 && meta.mode() & 0o777 == 0o600 => return Ok(file),
+                Ok(_) => {
+                    eligible_failure.get_or_insert((
+                        "file is not anonymous with mode 0600",
+                        io::ErrorKind::PermissionDenied,
+                    ));
+                }
+                Err(error) => {
+                    eligible_failure.get_or_insert(("cannot inspect anonymous file", error.kind()));
+                }
             }
-            return Ok(file);
         }
-        Err(io::Error::other(
-            "no scratch directory outside import boundaries",
-        ))
+        let (reason, kind) = eligible_failure.or(resolve_failure).unwrap_or((
+            "all candidate directories are inside protected import roots",
+            io::ErrorKind::PermissionDenied,
+        ));
+        Err(PreflightError::ScratchUnavailable { reason, kind })
     }
 
-    fn append(&mut self, text: &str) -> io::Result<Span> {
+    fn append(&mut self, text: &str) -> Result<Span, PreflightError> {
         if self.scratch.is_none() {
             // Create an exclusive mode-0600 anonymous file. No sidecars or cleanup on
             // cancellation/SIGKILL are needed. Owner's dated R65/R112 exception
             // admits this derived scratch; it is never resumable provenance.
-            self.scratch = Some(Arc::new(self.create_scratch()?));
+            self.scratch = Some(Arc::new(
+                self.select_scratch(open_anonymous, File::metadata)?,
+            ));
         }
         let span = Span {
             offset: self.len,
@@ -117,7 +147,7 @@ impl Planner {
         Ok(span)
     }
 
-    pub(super) fn branch(&mut self, id: &str, branch: &str) -> io::Result<()> {
+    pub(super) fn branch(&mut self, id: &str, branch: &str) -> Result<(), PreflightError> {
         let span = self.append(branch)?;
         self.branches.insert(id.to_owned(), span);
         Ok(())
@@ -153,7 +183,7 @@ impl Planner {
         Ok(())
     }
 
-    pub(super) fn run(&mut self, run: &orch_domain::Run) -> io::Result<()> {
+    pub(super) fn run(&mut self, run: &orch_domain::Run) -> Result<(), PreflightError> {
         let task = self.append(&run.task_id)?;
         let offset = self.len;
         self.field(run.task_id.as_bytes())?;
@@ -448,6 +478,10 @@ fn instant(text: &str) -> Option<(jiff::Timestamp, &str)> {
 mod tests {
     use super::*;
 
+    fn planner() -> Planner {
+        Planner::new(Vec::new(), std::array::from_fn(|_| std::env::temp_dir()))
+    }
+
     fn run(id: &str, task: &str, started: &str, attempt: u32) -> orch_domain::Run {
         serde_json::from_value(serde_json::json!({
             "id":id,"task_id":task,"agent_id":"missing","attempt":attempt,
@@ -458,7 +492,7 @@ mod tests {
 
     #[test]
     fn finish_releases_input_storage_and_keeps_stable_ties_in_source_order() {
-        let mut plan = Planner::default();
+        let mut plan = planner();
         plan.branch("task", "last-branch").unwrap();
         // Equal complete keys must retain source order, including which
         // duplicate attempt counts and which row receives the final branch.
@@ -504,7 +538,7 @@ mod tests {
         let opaque_first = format!("{text}a");
         let opaque_last = format!("{text}z");
         let long_task = format!("{text}missing");
-        let mut plan = Planner::default();
+        let mut plan = planner();
         for i in 0..TASKS {
             let id = format!("task_{i:02}");
             plan.branch(&id, &format!("{text}branch-{i:02}")).unwrap();
@@ -517,18 +551,28 @@ mod tests {
             .unwrap();
 
         // Keep these patterns exhaustive. A new resident owner must be included
-        // in the accounting. The only owned variable-length keys here are the
-        // bounded Task file stems in the branch map, independent of value sizes.
+        // in the accounting. Candidate paths are fixed per invocation.
+        // The only owned variable-length planning keys here are the bounded
+        // Task file stems in the branch map, independent of value sizes.
         let Planner {
             scratch,
             len,
             inputs,
             branches,
             exclusions,
+            candidates,
         } = &plan;
         let _: &Vec<Input> = inputs;
         let _: &BTreeMap<String, Span> = branches;
         assert!(exclusions.is_empty());
+        assert_eq!(
+            candidates,
+            &[
+                std::env::temp_dir(),
+                std::env::temp_dir(),
+                std::env::temp_dir()
+            ]
+        );
         assert_eq!(branches.keys().map(String::len).sum::<usize>(), TASKS * 7);
         assert_eq!(
             branches.values().map(|span| span.len).sum::<usize>(),
@@ -590,7 +634,7 @@ mod tests {
         let zeros = "0".repeat(80_000);
         let fraction_a = format!("2026-01-01T00:00:00.{zeros}1Z");
         let fraction_b = format!("2026-01-01T01:00:00.{zeros}10+01:00");
-        let mut plan = Planner::default();
+        let mut plan = planner();
         plan.branch(&a, &format!("{prefix}branch\n")).unwrap();
         for (id, task, started, attempt) in [
             ("run_z", a.as_str(), fraction_b.as_str(), 0),
@@ -629,7 +673,7 @@ mod tests {
 
     #[test]
     fn radix_delimiters_preserve_embedded_nul_prefixes_and_full_id_ties() {
-        let mut plan = Planner::default();
+        let mut plan = planner();
         for (id, task, started) in [
             ("run_z", "task", "\0"),
             ("run_a", "task", "\0"),
@@ -660,7 +704,7 @@ mod tests {
     #[test]
     fn every_branch_is_checked_even_without_a_matching_run() {
         for with_run in [false, true] {
-            let mut plan = Planner::default();
+            let mut plan = planner();
             if with_run {
                 plan.run(&run("run_a", "different_task", "opaque", 0))
                     .unwrap();
@@ -677,7 +721,7 @@ mod tests {
 
     #[test]
     fn branch_len_is_the_exact_span_length_without_reading_scratch() {
-        let mut plan = Planner::default();
+        let mut plan = planner();
         // Distinct Tasks: a multi-byte branch (bytes, not chars), an empty
         // branch, and a Task whose Run has no recorded branch.
         plan.branch("task_utf8", "é\u{1F980}x").unwrap();
@@ -712,7 +756,7 @@ mod tests {
     #[test]
     fn branch_len_reports_a_branch_longer_than_the_scratch_chunk_exactly() {
         let long = "é".repeat(40_000) + "z";
-        let mut plan = Planner::default();
+        let mut plan = planner();
         plan.branch("task", &long).unwrap();
         plan.run(&run("run_a", "task", "opaque", 0)).unwrap();
         let rows = plan.finish().unwrap();
@@ -721,9 +765,74 @@ mod tests {
     }
 
     #[test]
+    fn scratch_falls_through_open_and_metadata_errors() {
+        use std::cell::{Cell, RefCell};
+
+        let root = tempfile::tempdir().unwrap();
+        let candidates = ["not-a-directory", "metadata-unavailable", "usable"]
+            .map(|name| root.path().join(name));
+        std::fs::write(&candidates[0], "synthetic").unwrap();
+        for directory in &candidates[1..] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        let attempts = RefCell::new(Vec::new());
+        let first_metadata = Cell::new(true);
+        let plan = Planner::new(Vec::new(), candidates.clone());
+        let file = plan
+            .select_scratch(
+                |parent| {
+                    attempts.borrow_mut().push(parent.to_owned());
+                    open_anonymous(parent)
+                },
+                |file| {
+                    if first_metadata.replace(false) {
+                        return Err(io::Error::other("synthetic metadata failure"));
+                    }
+                    file.metadata()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            attempts.into_inner(),
+            candidates.map(|p| p.canonicalize().unwrap())
+        );
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.nlink(), 0);
+        assert_eq!(metadata.mode() & 0o777, 0o600);
+        for directory in &plan.candidates[1..] {
+            assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn scratch_never_opens_candidates_aliasing_protected_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let mut exclusions = Vec::new();
+        let candidates = ["source", "destination", "data-home"].map(|name| {
+            let protected = root.path().join(name);
+            let child = protected.join("scratch");
+            std::fs::create_dir_all(&child).unwrap();
+            exclusions.push(protected.canonicalize().unwrap());
+            let alias = root.path().join(format!("{name}-alias"));
+            std::os::unix::fs::symlink(child, &alias).unwrap();
+            alias
+        });
+        let plan = Planner::new(exclusions, candidates);
+        let error = plan
+            .select_scratch(|_| panic!("opened a protected directory"), File::metadata)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PreflightError::ScratchUnavailable {
+                reason: "all candidate directories are inside protected import roots",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn scratch_is_anonymous_mode_0600_and_short_reads_fail_planning() {
-        use std::os::unix::fs::MetadataExt;
-        let mut plan = Planner::default();
+        let mut plan = planner();
         plan.run(&run("run_a", "task", "long-prefix-a", 0)).unwrap();
         plan.run(&run("run_b", "task", "long-prefix-b", 0)).unwrap();
         let file = plan.file().unwrap();

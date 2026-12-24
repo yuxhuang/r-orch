@@ -77,10 +77,17 @@ pub struct Options {
     /// Canonical destination boundaries excluded from anonymous planner scratch.
     /// The source/project boundary is always added by this module.
     pub scratch_exclusions: Vec<PathBuf>,
+    /// Ordered candidate parents for the anonymous run planner file.
+    pub scratch_candidates: [PathBuf; 3],
     /// The invocation's one selected ledger. Every owner the check and the event
     /// stream create is reserved on it before it allocates, and a clone of it
     /// reaches every site that will join (`Check`, `PreparedImport`, the stream).
     pub budget: super::memory::Budget,
+}
+
+/// The caller's preferred scratch directory, followed by the system fallbacks.
+pub fn planning_scratch_candidates(preferred: PathBuf) -> [PathBuf; 3] {
+    [preferred, "/var/tmp".into(), "/tmp".into()]
 }
 
 impl Options {
@@ -90,6 +97,7 @@ impl Options {
             entry_limit: ENTRY_LIMIT,
             metadata_limit: source::METADATA_LIMIT,
             scratch_exclusions: Vec::new(),
+            scratch_candidates: planning_scratch_candidates(std::env::temp_dir()),
             assume_stopped: BTreeSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             budget,
@@ -115,6 +123,11 @@ pub enum PreflightError {
     Source(String),
     #[error("input or output error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("cannot create import planner scratch ({reason}: {kind})")]
+    ScratchUnavailable {
+        reason: &'static str,
+        kind: std::io::ErrorKind,
+    },
     #[error("the check was cancelled")]
     Cancelled,
     /// The invocation's selected memory budget refused a reservation. Distinct from
