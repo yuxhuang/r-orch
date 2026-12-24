@@ -4,16 +4,6 @@ pub mod completion;
 pub mod content;
 pub(crate) mod document;
 pub(crate) mod event;
-#[allow(
-    dead_code,
-    reason = "T23 activation owns the export reader and its wiring"
-)]
-mod export;
-#[allow(
-    dead_code,
-    reason = "T23 activation owns the export reader and its wiring"
-)]
-mod export_chunks;
 mod legacy_run;
 mod literal;
 pub mod memory;

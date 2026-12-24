@@ -6,7 +6,6 @@ use std::fmt;
 
 /// Budget the original bytes, remove only the legacy-unknown top-level identity,
 /// then use the typed Run decoder. Callers hash the original bytes, never this view.
-/// Native export decoding must not use this reader.
 pub(super) fn decode(bytes: &[u8]) -> Result<(orch_domain::Run, bool), Refusal> {
     check_json(bytes, Limits::JSON)?;
     let document: LegacyDocument =
