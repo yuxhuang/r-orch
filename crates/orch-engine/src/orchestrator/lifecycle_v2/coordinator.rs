@@ -438,7 +438,7 @@ pub(super) struct Control {
     disposal_failed: AtomicBool,
     reap_admission_held: AtomicBool,
     reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
-    /// Set from supervision of the released child until its reap is proven.
+    /// Set from physical release until reap proof or failed-start handoff.
     child_unreaped: AtomicBool,
     phase: std::sync::Mutex<ControlPhase>,
     /// The original child while this lifecycle holds it: set when the child is
@@ -730,6 +730,9 @@ impl Control {
             return Err((child, StartError::Cancelled));
         }
         let released = SupervisionGrace::release(grace, child);
+        if matches!(&released, Ok(Ok(_))) {
+            self.child_unreaped.store(true, Ordering::Relaxed);
+        }
         #[cfg(test)]
         self.observe_supervision(SupervisionEvent::ReleaseChecked(tokio::time::Instant::now()));
         released
@@ -858,6 +861,28 @@ impl Control {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+/// The gate owns admission exclusion until supervision is published. On
+/// worker loss during delivery, take the hold before the gate field unlocks.
+struct StartingChild<'a> {
+    _gate: tokio::sync::MutexGuard<'a, ()>,
+    control: &'a Control,
+    armed: bool,
+}
+
+impl StartingChild<'_> {
+    fn release(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartingChild<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.control.child_unreaped.load(Ordering::Relaxed) {
+            self.control.hold_reap_admission();
+        }
     }
 }
 
@@ -1916,6 +1941,11 @@ async fn execute(
         .as_ref()
         .map(|authority| authority.fence(deps.storage.clone()));
     let completions_waiting = &continuations.completions_waiting;
+    let gate = StartingChild {
+        _gate: gate,
+        control: &control,
+        armed: true,
+    };
     let started = start::start_adapter_lifecycle(
         start::StartContext {
             storage: match &fence {
@@ -2120,8 +2150,10 @@ async fn execute(
             });
         }
         Err(StartError::AfterClaim(failure)) => {
-            // Settlement takes the gate itself.
-            drop(gate);
+            // A returned delivery failure already carries its cleanup result.
+            // Keep its existing settlement and custody rules.
+            control.child_unreaped.store(false, Ordering::Relaxed);
+            gate.release();
             return settle_failed_start(
                 &deps,
                 &finish,
@@ -2170,7 +2202,7 @@ async fn execute(
             session: crate::peer_facade::inbound::session_of(&task).map(str::to_owned),
         },
     );
-    drop(gate);
+    gate.release();
     let supervision_started = tokio::time::Instant::now();
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(test)]
