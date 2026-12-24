@@ -549,7 +549,7 @@ fn a_synced_protected_finish_survives_each_cut_keeps_custody_and_settles_once_af
         let published = std::fs::read(scene.spool_data().join("spool/finish").join(&name)).unwrap();
         assert_eq!(published, scene.synced_copy(&inode));
         let unclassified = cold(&scene);
-        assert_eq!(unclassified.finish_files, [name.clone()]);
+        assert_eq!(unclassified.finish_files, std::slice::from_ref(&name));
         assert_eq!(unclassified.protected, seeded.protected);
         assert_eq!(unclassified.other, seeded.other);
         assert!(published_exactly(&scene, &unclassified));
@@ -568,7 +568,7 @@ fn a_synced_protected_finish_survives_each_cut_keeps_custody_and_settles_once_af
         assert_eq!(submissions(&scene, &start), 1);
         let held = cold(&scene);
         assert_eq!(held.protected, seeded.protected);
-        assert_eq!(held.finish_files, [name.clone()]);
+        assert_eq!(held.finish_files, std::slice::from_ref(&name));
         assert!(matches!(
             &held.other.run.entity,
             Entity::Run(run) if run.status == RunStatus::Cancelled
@@ -596,7 +596,7 @@ fn a_synced_protected_finish_survives_each_cut_keeps_custody_and_settles_once_af
         assert_eq!(settled.totals.runs, held.totals.runs + 1);
         assert_eq!(settled.totals.tasks_failed, held.totals.tasks_failed + 1);
         assert_eq!(settled.other, held.other);
-        assert_eq!(settled.finish_files, [name.clone()]);
+        assert_eq!(settled.finish_files, std::slice::from_ref(&name));
         scene.take_witness();
 
         // The replay changes nothing and retires the file durably.
