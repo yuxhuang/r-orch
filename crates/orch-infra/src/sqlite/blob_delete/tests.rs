@@ -1,5 +1,5 @@
-//! Issue 135 on the real writer, intent rows, registration upsert and disk store. Rows are removed
-//! and intents added as the T15 sweep will do in one unit; no sweep runs and no grace is computed.
+//! Issue 135 on the real writer, intent rows, registration upsert and disk store. These tests
+//! seed authority for the inactive performer. The T15 sweep and its eligibility policy are separate.
 use super::*;
 use crate::blob::{BlobReferences, DiskBlobStore};
 use crate::data_dir::DataDir;
@@ -9,7 +9,7 @@ use crate::sqlite::{
 use orch_core::store::Principal;
 use orch_core::store::intents::DONE_RETENTION_MS;
 use rusqlite::params;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, TryLockError, mpsc};
 use std::time::Duration;
 
 const OLD: &str = "old-project";
@@ -55,12 +55,12 @@ impl Fixture {
     }
 
     /// The handle is owned by `work`, so a failed assertion drops it and the writer ends.
-    fn with_writer(&self, work: impl FnOnce(WriterHandle)) {
+    fn with_writer<T>(&self, work: impl FnOnce(WriterHandle) -> T) -> T {
         let (writer, handle) = Writer::open(&self.data, Synchronous::Normal, 8).unwrap();
         std::thread::scope(|scope| {
             scope.spawn(|| writer.run());
-            work(handle);
-        });
+            work(handle)
+        })
     }
 
     /// As production publishes: bytes first, then the row, inside one writer unit.
@@ -110,12 +110,14 @@ impl Fixture {
         let hash = self.hash.to_string();
         writer
             .submit(Lane::Maintenance, None, move |tx| {
-                for table in ["task_attachments", "blobs"] {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE project_id=?1 AND sha256=?2"),
-                        params![project, hash],
-                    )?;
-                }
+                tx.execute(
+                    "DELETE FROM task_attachments WHERE project_id=?1 AND sha256=?2",
+                    params![project, hash],
+                )?;
+                tx.execute(
+                    "DELETE FROM blobs WHERE project_id=?1 AND sha256=?2",
+                    params![project, hash],
+                )?;
                 Ok(())
             })
             .unwrap()
@@ -123,11 +125,70 @@ impl Fixture {
             .unwrap();
     }
 
-    /// OLD registers the bytes, its last row goes and the intent is left pending.
+    fn mark_unreferenced(&self, writer: &WriterHandle, since: i64) {
+        let hash = self.hash.to_string();
+        writer
+            .submit(Lane::Maintenance, None, move |tx| {
+                assert_eq!(
+                    tx.execute(
+                        "DELETE FROM task_attachments WHERE project_id=?1 AND sha256=?2",
+                        params![OLD, hash],
+                    )?,
+                    1
+                );
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE blobs SET unreferenced_since=?3 WHERE project_id=?1 AND sha256=?2",
+                        params![OLD, hash, since],
+                    )?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+
+    /// Exact cutoff for this one-project fixture. The product sweep must also validate all
+    /// names and projects and make the removal durable before it releases the intent.
+    fn retire_marked(&self, writer: &WriterHandle, now: i64, commit: bool) -> Result<Option<u64>> {
+        let hash = self.hash.to_string();
+        let payload = self.delete_intent();
+        writer
+            .submit(Lane::Maintenance, None, move |tx| {
+                let removed = tx.execute(
+                    "DELETE FROM blobs WHERE project_id=?1 AND sha256=?2 AND unreferenced_since<=?3",
+                    params![OLD, hash, now - GRACE_MS],
+                )?;
+                if removed == 0 {
+                    return Ok(None);
+                }
+                let id = Intents::new(tx, &caller(OLD)).add_intent(&payload, now)?.id;
+                if commit {
+                    Ok(Some(id))
+                } else {
+                    Err(SqliteError::TransactionAborted)
+                }
+            })?
+            .wait()
+    }
+
     fn pending_delete(&self, writer: &WriterHandle) -> u64 {
         self.register(writer, OLD, true).wait().unwrap();
-        self.unregister(writer, OLD);
-        self.enqueue(writer, self.delete_intent())
+        self.mark_unreferenced(writer, NOW - GRACE_MS);
+        self.retire_marked(writer, NOW, true).unwrap().unwrap()
+    }
+
+    fn intent_count(&self) -> i64 {
+        let conn =
+            open_connection(&self.data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM intents WHERE project_id=?1",
+            [OLD],
+            |r| r.get(0),
+        )
+        .unwrap()
     }
 
     fn submit_delete<S>(
@@ -249,6 +310,100 @@ fn an_unregistered_hash_is_unlinked_and_its_intent_finished() {
 }
 
 #[test]
+fn fixture_cutoff_and_aborted_enqueue_survive_writer_reopen() {
+    let f = Fixture::new();
+    let since = NOW - GRACE_MS;
+    f.with_writer(|writer| {
+        f.register(&writer, OLD, true).wait().unwrap();
+        f.mark_unreferenced(&writer, since);
+
+        assert_eq!(f.retire_marked(&writer, NOW - 1, true).unwrap(), None);
+        assert_eq!(f.registrations(), vec![(OLD.into(), Some(since))]);
+        assert_eq!(f.intent_count(), 0);
+        f.assert_file_whole();
+
+        assert!(matches!(
+            f.retire_marked(&writer, NOW, false),
+            Err(SqliteError::TransactionAborted)
+        ));
+    });
+    let intent = f.with_writer(|writer| {
+        assert_eq!(f.registrations(), vec![(OLD.into(), Some(since))]);
+        assert_eq!(f.intent_count(), 0);
+        f.assert_file_whole();
+        f.retire_marked(&writer, NOW + 1, true).unwrap().unwrap()
+    });
+    f.with_writer(|writer| {
+        assert!(f.registrations().is_empty());
+        assert_eq!(f.intent_count(), 1);
+        assert_eq!(f.done_at(intent), None);
+        assert_eq!(f.delete(&writer, intent), BlobDeleteOutcome::Deleted);
+        f.assert_file_gone();
+    });
+}
+
+#[test]
+fn a_pinned_snapshot_reads_the_original_attachment_after_registration_retirement() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        f.register(&writer, OLD, true).wait().unwrap();
+        let exclusion = DeletionExclusion::default();
+        let pin = exclusion.hold();
+        let mut conn =
+            open_connection(&f.data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        let snapshot = conn.transaction().unwrap();
+        let references = BlobReferences::new(&f.disk, OLD);
+        assert_eq!(
+            references
+                .load_attachment(&snapshot, "task", "payload")
+                .unwrap(),
+            Some(f.bytes.clone())
+        );
+
+        f.mark_unreferenced(&writer, NOW - GRACE_MS);
+        let intent = f.retire_marked(&writer, NOW, true).unwrap().unwrap();
+        assert!(f.registrations().is_empty());
+        let perform = || {
+            f.submit_delete(&writer, f.disk.clone(), &exclusion, OLD, intent)
+                .wait()
+                .unwrap()
+        };
+        assert_eq!(perform(), BlobDeleteOutcome::Deferred);
+        assert_eq!(f.done_at(intent), None);
+        let hydrated = references
+            .load_attachment(&snapshot, "task", "payload")
+            .unwrap()
+            .unwrap();
+        drop(snapshot);
+        // A backup can still be copying an object after its SQL snapshot closes.
+        assert_eq!(perform(), BlobDeleteOutcome::Deferred);
+        assert_eq!(hydrated, f.bytes);
+        f.assert_file_whole();
+        drop(pin);
+        assert_eq!(perform(), BlobDeleteOutcome::Deleted);
+        f.assert_file_gone();
+    });
+}
+
+#[test]
+fn a_fresh_rolled_back_publication_reopens_without_an_intent() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        assert!(matches!(
+            f.register(&writer, OLD, false).wait(),
+            Err(SqliteError::TransactionAborted)
+        ));
+    });
+    f.with_writer(|writer| {
+        assert!(f.registrations().is_empty());
+        assert_eq!(f.intent_count(), 0);
+        f.assert_file_whole();
+        f.register(&writer, NEW, true).wait().unwrap();
+        f.assert_readable(NEW);
+    });
+}
+
+#[test]
 fn another_project_registering_after_enqueue_keeps_the_bytes() {
     let f = Fixture::new();
     f.with_writer(|writer| {
@@ -308,7 +463,7 @@ fn a_finished_intent_never_regains_authority_on_replay() {
         assert_eq!(f.delete(&writer, intent), BlobDeleteOutcome::AlreadyDone);
         f.assert_file_whole();
         // And after intent retention has deleted the finished row.
-        writer
+        let removed = writer
             .submit(Lane::Maintenance, None, |tx| {
                 Intents::new(tx, &caller(OLD))
                     .delete_finished_intents(NOW + 1 + DONE_RETENTION_MS, 1)
@@ -316,6 +471,8 @@ fn a_finished_intent_never_regains_authority_on_replay() {
             .unwrap()
             .wait()
             .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(f.intent_count(), 0);
         assert_eq!(f.delete(&writer, intent), BlobDeleteOutcome::AlreadyDone);
         f.assert_file_whole();
     });
@@ -413,6 +570,50 @@ fn a_backup_hold_defers_until_every_holder_releases() {
 }
 
 #[test]
+fn a_deferred_attachment_publisher_holds_the_deduplicated_bytes_until_commit() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        let intent = f.pending_delete(&writer);
+        let exclusion = DeletionExclusion::default();
+        let hold = exclusion.hold();
+        let conn =
+            open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project_id,id,title,description,status,priority,attempts,max_attempts,
+                                position,created_by_kind,created_at,updated_at,revision)
+             VALUES (?1,'task','t','','todo',1,0,3,0,'owner',0,0,1)",
+            [NEW],
+        )
+        .unwrap();
+        let mut deferred =
+            Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred).unwrap();
+
+        // This staged put uses the existing file before the transaction has written a row.
+        f.assert_file_whole();
+        assert_eq!(f.disk.put(&f.bytes).unwrap(), f.hash);
+        let perform = || {
+            f.submit_delete(&writer, f.disk.clone(), &exclusion, OLD, intent)
+                .wait()
+                .unwrap()
+        };
+        assert_eq!(perform(), BlobDeleteOutcome::Deferred);
+        assert!(f.registrations().is_empty());
+        assert_eq!(f.done_at(intent), None);
+        f.assert_file_whole();
+
+        let hash = BlobReferences::new(&f.disk, NEW)
+            .store_attachment(&mut deferred, "task", "payload", &f.bytes, NOW)
+            .unwrap();
+        assert_eq!(hash, f.hash);
+        deferred.commit().unwrap();
+        drop(hold);
+
+        assert_eq!(perform(), BlobDeleteOutcome::Retained);
+        f.assert_readable(NEW);
+    });
+}
+
+#[test]
 fn neither_a_registration_nor_a_hold_enters_between_the_recheck_and_the_unlink() {
     let f = Fixture::new();
     f.with_writer(|writer| {
@@ -443,17 +644,17 @@ fn neither_a_registration_nor_a_hold_enters_between_the_recheck_and_the_unlink()
         );
         drop(other);
         let registration = f.register(&writer, NEW, true);
-        let (held, taken) = mpsc::channel();
-        let holder = exclusion.clone();
-        std::thread::spawn(move || {
-            let _ = held.send(holder.hold());
-        });
-        assert!(taken.recv_timeout(Duration::from_millis(200)).is_err());
+        // The holder uses this same mutex. Probe it from this thread while remove is paused,
+        // so a thread that has yet to be scheduled cannot make this assertion pass.
+        assert!(matches!(
+            exclusion.0.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
         f.assert_file_whole();
 
         release.send(()).unwrap();
         assert_eq!(deletion.wait().unwrap(), BlobDeleteOutcome::Deleted);
-        drop(taken.recv_timeout(PATIENCE).unwrap());
+        drop(exclusion.hold());
         registration.wait().unwrap();
         // The registration ran after the unlink, so it wrote the bytes again.
         f.assert_readable(NEW);
