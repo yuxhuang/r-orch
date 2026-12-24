@@ -1,50 +1,229 @@
-//! Inactive protocol 3 replies for single stored entities.
+//! Inactive protocol 3 replies for single stored entities. `goal.get` and
+//! `agent.get` keep the shape protocol 2 gives them, read from one snapshot.
 
-use super::{authorization::Authority, encode, protocol3::dispatch_get};
+use super::authorization::Authority;
+use super::protocol3::{dispatch_get, display_entity_id, permit, read_error, versioned};
+use super::read_reply::{ReadReply, too_large};
+use crate::session::MAX_STREAMED_RESULT_BYTES;
 use orch_core::clock::Clock;
-use orch_core::store::Storage;
+use orch_core::store::{Entity, EntityKind, Filter, PageRequest, ReadSnapshot, Sort, Storage};
+use orch_domain::{PromptMode, PromptModeSource, default_config};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
+use orch_proto::ops::results::EffectiveConfig;
+use orch_proto::v3::page::MAX_LIMIT;
+use orch_proto::v3::revision::Versioned;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
+use serde::Serialize;
+use serde_json::Value;
+use serde_json::value::RawValue;
+
+/// `goal.get`: the goal, all of its tasks and its progress note.
+#[derive(Serialize)]
+struct GoalView {
+    goal: Versioned<Value>,
+    tasks: Vec<Versioned<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<String>,
+}
+
+/// `agent.get`; `effective_config` only when requested.
+#[derive(Serialize)]
+struct AgentView {
+    agent: Versioned<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_config: Option<EffectiveConfig>,
+}
 
 /// Answer a stored-entity get using the caller and commit ordinal observed by
-/// the dispatcher. Agent effective configuration and remote agent resolution
-/// require a separate projection before this can serve those caller paths.
-#[allow(
-    dead_code,
-    reason = "protocol 3 get replies have no live caller before activation"
-)]
-pub(super) async fn get_reply<S: Storage + ?Sized>(
+/// the dispatcher. A remote agent id is not resolved: only stored rows are read.
+pub async fn get_reply<S: Storage + ?Sized>(
     storage: &S,
     authority: &Authority<'_>,
     request: &RequestFrame3,
     observed_commit_seq: u64,
-) -> Result<OkFrame3, ErrorBody> {
-    let mut result = dispatch_get(storage, authority, request).await?;
-    // Match the context point read's cutoff without purging the stored row.
-    if matches!(request.req, Request::ContextGet(_))
-        && result
-            .as_ref()
-            .and_then(|row| row.entity.get("expires_at"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|expiry| expiry < SystemClock.now_iso().as_str())
-    {
-        result = None;
+) -> Result<ReadReply, ErrorBody> {
+    let (body, family, id) = match &request.req {
+        Request::GoalGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = goal_view(snapshot.as_ref(), &args.id).await?;
+            (encode(&view)?, "goal", &args.id)
+        }
+        Request::AgentGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = agent_view(snapshot.as_ref(), &args.id, args.effective).await?;
+            (encode(&view)?, "agent", &args.id)
+        }
+        _ => {
+            let mut result = dispatch_get(storage, authority, request).await?;
+            let (family, id) = match &request.req {
+                Request::TaskGet(args) => ("task", &args.id),
+                Request::TeamGet(args) => ("team", &args.id),
+                Request::RunGet(args) => ("run", &args.id),
+                Request::ContextGet(args) => ("context", &args.key),
+                // `dispatch_get` has refused every other request.
+                _ => return Err(not_found()),
+            };
+            // Match the context point read's cutoff without purging the stored row.
+            if matches!(request.req, Request::ContextGet(_))
+                && result.as_ref().is_some_and(|row| expired(&row.entity))
+            {
+                result = None;
+            }
+            // Only run.get and context.get represent absence as a successful null.
+            if result.is_none()
+                && !matches!(request.req, Request::RunGet(_) | Request::ContextGet(_))
+            {
+                return Err(not_found());
+            }
+            (encode(&result)?, family, id)
+        }
+    };
+    ReadReply::new(
+        OkFrame3::applied(request.id, body, observed_commit_seq),
+        || format!("{family} {}", display_entity_id(id)),
+    )
+}
+
+async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, ErrorBody> {
+    let goal = stored(snapshot, EntityKind::Goal, id)
+        .await?
+        .ok_or_else(not_found)?;
+    // Every linked task, in the order the list of protocol 2 gives them.
+    let filter = Filter::Tasks {
+        status: None,
+        goal: Some(id.to_owned()),
+    };
+    let mut page = PageRequest {
+        limit: MAX_LIMIT as usize,
+        cursor: None,
+        sort: Sort::Default,
+        with_count: false,
+    };
+    let mut tasks = Vec::new();
+    let mut bytes = 0;
+    loop {
+        let found = snapshot
+            .list(&filter, &page)
+            .await
+            .map_err(|e| read_error(&e))?;
+        for record in &found.items {
+            let task = versioned(record)?;
+            bytes += encode(&task)?.get().len();
+            // Stop before holding more than any reply could carry.
+            if bytes > MAX_STREAMED_RESULT_BYTES {
+                return Err(too_large(&format!("goal {}", display_entity_id(id))));
+            }
+            tasks.push(task);
+        }
+        match found.next_cursor {
+            Some(next) => page.cursor = Some(next),
+            None => break,
+        }
     }
-    // Only run.get and context.get represent absence as a successful null.
-    if result.is_none() && !matches!(request.req, Request::RunGet(_) | Request::ContextGet(_)) {
-        return Err(ErrorBody::new(
-            ErrorCode::NotFound,
-            "entity not found",
+    let progress = stored(snapshot, EntityKind::Context, &format!("{id}-progress"))
+        .await?
+        .filter(|row| !expired(&row.entity))
+        .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned));
+    Ok(GoalView {
+        goal,
+        tasks,
+        progress,
+    })
+}
+
+async fn agent_view(
+    snapshot: &dyn ReadSnapshot,
+    id: &str,
+    effective: bool,
+) -> Result<AgentView, ErrorBody> {
+    let record = snapshot
+        .get(EntityKind::Agent, id)
+        .await
+        .map_err(|e| read_error(&e))?
+        .ok_or_else(not_found)?;
+    let effective_config = match &record.entity {
+        Entity::Agent(agent) if effective => Some(match agent.config.prompt_mode {
+            Some(prompt_mode) => EffectiveConfig {
+                prompt_mode,
+                prompt_mode_source: PromptModeSource::Agent,
+            },
+            None => EffectiveConfig {
+                prompt_mode: project_prompt_mode(snapshot).await?,
+                prompt_mode_source: PromptModeSource::Project,
+            },
+        }),
+        _ => None,
+    };
+    Ok(AgentView {
+        agent: versioned(&record)?,
+        effective_config,
+    })
+}
+
+/// The project's prompt mode: its config row, or the default when it has none.
+async fn project_prompt_mode(snapshot: &dyn ReadSnapshot) -> Result<PromptMode, ErrorBody> {
+    let Some(row) = snapshot
+        .get(EntityKind::Config, "defaults.agent.prompt_mode")
+        .await
+        .map_err(|e| read_error(&e))?
+    else {
+        return Ok(default_config().defaults.agent.prompt_mode);
+    };
+    match &row.entity {
+        Entity::Config(entry) => serde_json::from_str(&entry.value).ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "the stored project prompt mode is not valid",
             Execution::NotExecuted,
-        ));
-    }
-    Ok(OkFrame3::applied(
-        request.id,
-        encode(result)?,
-        observed_commit_seq,
-    ))
+        )
+    })
+}
+
+async fn stored(
+    snapshot: &dyn ReadSnapshot,
+    kind: EntityKind,
+    id: &str,
+) -> Result<Option<Versioned<Value>>, ErrorBody> {
+    let record = snapshot.get(kind, id).await.map_err(|e| read_error(&e))?;
+    record.as_ref().map(versioned).transpose()
+}
+
+fn expired(context: &Value) -> bool {
+    context
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .is_some_and(|expiry| expiry < SystemClock.now_iso().as_str())
+}
+
+fn not_found() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::NotFound,
+        "entity not found",
+        Execution::NotExecuted,
+    )
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Box<RawValue>, ErrorBody> {
+    serde_json::value::to_raw_value(value).map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "result could not be encoded",
+            Execution::NotExecuted,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -52,7 +231,8 @@ mod tests {
     use super::*;
     use crate::ops::OpContext;
     use orch_core::store::{
-        Caller, CommitEvidence, Entity, Lane, Principal, ReadSnapshot, StorageExt, WriteWork,
+        Caller, CommitEvidence, Entity, EntityKind, Lane, Principal, ReadSnapshot, StorageExt,
+        WriteWork,
     };
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -202,9 +382,11 @@ mod tests {
         }
     }
 
-    fn assert_frame(reply: OkFrame3, request: &RequestFrame3, payload: Value) {
+    fn assert_frame(reply: ReadReply, request: &RequestFrame3, payload: Value) {
+        let lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 1, "a small reply is one frame");
         assert_eq!(
-            serde_json::to_value(reply).unwrap(),
+            serde_json::from_slice::<Value>(&lines[0]).unwrap(),
             json!({"id": request.id, "ok": payload, "commit_seq": OBSERVED}),
             "{}",
             request.req.name(),
@@ -230,6 +412,12 @@ mod tests {
 
             let mut payload = json!(before.entity)["value"].clone();
             payload["revision"] = json!(2);
+            // `goal.get` and `agent.get` keep the shape protocol 2 gives them.
+            let payload = match kind {
+                EntityKind::Goal => json!({"goal": payload, "tasks": []}),
+                EntityKind::Agent => json!({"agent": payload}),
+                _ => payload,
+            };
             let request = frame(req);
             let reply = get_reply(&Reads(Some(&storage)), &authority, &request, OBSERVED)
                 .await
