@@ -80,6 +80,9 @@ async fn walk(
 }
 
 #[cfg(test)]
+mod snapshot_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
