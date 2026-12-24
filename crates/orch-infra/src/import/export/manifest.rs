@@ -695,6 +695,21 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_inventory_end_before_the_last_declared_blob_refuses_without_publication() {
+        let fixture = Populated::new();
+        // The whole final inventory row and its chunk are absent. Both streams
+        // end cleanly and every delivered blob is complete.
+        let mut blobs = fixture.inventory().into_iter().take(1);
+        let mut chunks = fixture.chunks().into_iter().take(2);
+        // The declared byte total still matches: the omitted blob is empty, so
+        // only the declared row count can expose the loss.
+        assert_refused(
+            fixture.run(CHUNK_BYTES + 1, || Ok(blobs.next()), || Ok(chunks.next())),
+            |e| matches!(e, Refusal::Short(BLOBS)),
+        );
+    }
+
+    #[test]
     fn refuses_late_read_errors_on_the_blob_inventory_and_chunk_stream() {
         let fixture = Populated::new();
         let mut blobs = fixture.inventory().into_iter();
