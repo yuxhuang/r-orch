@@ -600,7 +600,7 @@ mod bounded_replies {
     use orch_domain::{Goal, Task};
     use orch_infra::sqlite::SqliteStorage;
     use orch_proto::bounded::{BoundedString, Id};
-    use orch_proto::error::{ErrorBody, ErrorCode};
+    use orch_proto::error::{ErrorBody, ErrorCode, Execution};
     use orch_proto::frame::MAX_FRAME_BYTES;
     use orch_proto::handshake::{
         self, CallerKind, HandshakeReply, HelloFrame, Session, SessionMode, Welcome,
@@ -808,6 +808,139 @@ mod bounded_replies {
             serde_json::to_value(view).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+
+    async fn typed_context_page(
+        harness: &Harness,
+        limit: u32,
+        cursor: Option<&Cursor>,
+    ) -> Result<Page<Versioned<ContextEntry>>, ErrorBody> {
+        let mut args = json!({"limit": limit, "sort": "id"});
+        if let Some(cursor) = cursor {
+            args["cursor"] = json!(cursor.as_str());
+        }
+        let ok = harness
+            .read(json!({"id": 1, "req": {"op": "context.list", "args": args}}))
+            .await?;
+        Ok(serde_json::from_str(&ok).unwrap())
+    }
+
+    #[tokio::test]
+    async fn shortened_context_walk_restarts_after_real_cursor_eviction() {
+        let entry = |key, value| ContextEntry {
+            key,
+            value,
+            created_at: "2026-01-10T00:00:00.000Z".into(),
+            updated_at: "2026-01-10T00:00:00.000Z".into(),
+            ttl_ms: None,
+            expires_at: None,
+        };
+        // A and B exceed one frame together. A and the terminal B,Z suffix
+        // each fit. Z makes the first limit-two page issue a B cursor.
+        let rows = [
+            entry("a".repeat(65_536), "a".into()),
+            entry("b".repeat(65_536), "b".repeat(950_000)),
+            entry("z".into(), "z".into()),
+        ];
+        let harness = Harness::new(rows.iter().cloned().map(Entity::Context).collect()).await;
+        let check_rows = |actual: &[Versioned<ContextEntry>], expected: &[ContextEntry]| {
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert!(actual.entity == *expected, "Context row changed");
+            }
+        };
+        let first_cursor = |page: &Page<Versioned<ContextEntry>>| {
+            check_rows(&page.items, &rows[..1]);
+            let cursor = page.next_cursor.as_ref().expect("A has a successor");
+            let (_, native) = time::open(cursor).expect("a timed Context cursor");
+            assert!(native.starts_with("02"), "a retained native cursor");
+            cursor.clone()
+        };
+        let check_suffix = |page: &Page<Versioned<ContextEntry>>| {
+            check_rows(&page.items, &rows[1..]);
+            assert!(page.next_cursor.is_none(), "B,Z is terminal");
+        };
+        let check_refusal = |error: &ErrorBody| {
+            assert_eq!(error.code, ErrorCode::InvalidArguments);
+            assert_eq!(error.message.as_str(), "invalid cursor");
+            assert_eq!(error.execution, Execution::NotExecuted);
+        };
+
+        let control = first_cursor(&typed_context_page(&harness, 1, None).await.unwrap());
+        let mut victim = None;
+        let mut restarted = None;
+        let mut fetches = 0;
+        let walked = walk_all(
+            async |cursor: Option<Cursor>| {
+                fetches += 1;
+                match fetches {
+                    1 => {
+                        assert!(cursor.is_none());
+                        let page = typed_context_page(&harness, 2, None).await.unwrap();
+                        victim = Some(first_cursor(&page));
+                        Ok(page)
+                    }
+                    2 => {
+                        let cursor = cursor.as_ref().expect("resume the shortened page");
+                        assert_eq!(Some(cursor), victim.as_ref());
+
+                        // C, hidden B, V, then 125 fillers use all 8 MiB.
+                        let first_filler =
+                            first_cursor(&typed_context_page(&harness, 1, None).await.unwrap());
+                        for _ in 1..125 {
+                            first_cursor(&typed_context_page(&harness, 1, None).await.unwrap());
+                        }
+                        check_suffix(
+                            &typed_context_page(&harness, 2, Some(&control))
+                                .await
+                                .unwrap(),
+                        );
+
+                        // One admission evicts C while V still resumes.
+                        first_cursor(&typed_context_page(&harness, 1, None).await.unwrap());
+                        check_refusal(
+                            &typed_context_page(&harness, 2, Some(&control))
+                                .await
+                                .unwrap_err(),
+                        );
+                        check_suffix(&typed_context_page(&harness, 2, Some(cursor)).await.unwrap());
+
+                        // Shortening admits B and A, evicting hidden B and V.
+                        // F is next in issue order and must still resume.
+                        first_cursor(&typed_context_page(&harness, 2, None).await.unwrap());
+                        check_suffix(
+                            &typed_context_page(&harness, 2, Some(&first_filler))
+                                .await
+                                .unwrap(),
+                        );
+                        let error = typed_context_page(&harness, 2, Some(cursor))
+                            .await
+                            .unwrap_err();
+                        check_refusal(&error);
+                        Err(error)
+                    }
+                    3 => {
+                        assert!(cursor.is_none(), "restart from the first page");
+                        let page = typed_context_page(&harness, 2, None).await.unwrap();
+                        restarted = Some(first_cursor(&page));
+                        Ok(page)
+                    }
+                    4 => {
+                        let cursor = cursor.as_ref().expect("resume the restarted walk");
+                        assert_eq!(Some(cursor), restarted.as_ref());
+                        let page = typed_context_page(&harness, 2, Some(cursor)).await.unwrap();
+                        check_suffix(&page);
+                        Ok(page)
+                    }
+                    _ => panic!("expected exactly four walker fetches"),
+                }
+            },
+            |row| &row.entity.key,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetches, 4);
+        check_rows(&walked, &rows);
     }
 
     /// A walk that meets a row over the reply ceiling at `position` shows the
