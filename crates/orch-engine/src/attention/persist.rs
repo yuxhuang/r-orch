@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::store::attention::{
-    Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE,
+    Attention, AttentionFacts, AttentionFilter, AttentionRead, DiskSubject, MAX_ATTENTION_PAGE,
 };
 use orch_core::store::{
     Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 #[allow(dead_code, reason = "inactive until doctor is wired to it")]
 mod doctor;
+mod progress;
 
 use super::{AttentionStep, WaitingWork, dispatch_off_step};
 use crate::disk_floor::{FilesystemSpace, disk_floor_step};
@@ -294,11 +295,20 @@ async fn sight(
     subject: &Subject,
 ) -> Result<Option<Attention>> {
     let snapshot = storage.read(caller).await?;
+    newest_in(snapshot.as_ref(), &snapshot.caller().project, subject).await
+}
+
+async fn newest_in(
+    items: &dyn AttentionRead,
+    project: &str,
+    subject: &Subject,
+) -> Result<Option<Attention>> {
     let (mut newest, mut after) = (None, None);
     loop {
-        let page = snapshot
+        let page = items
             .read_attention_page(AttentionFilter::All, after.as_ref(), MAX_ATTENTION_PAGE)
             .await?;
+        progress::check(&page, project, after.as_ref())?;
         // Pages ascend by id, so the last match is the newest.
         newest = page
             .items
@@ -375,6 +385,7 @@ async fn apply(
                                 after.as_ref(),
                                 MAX_ATTENTION_PAGE,
                             )?;
+                            progress::check(&page, &unit.caller().project, after.as_ref())?;
                             newest = page
                                 .items
                                 .into_iter()
