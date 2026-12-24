@@ -1,27 +1,34 @@
-//! Switched-off T23 backup copy. The manifest entries are kept in memory.
+//! Switched-off T23 backup copy. `manifest.json` is published last, after every
+//! payload is synced. A directory without a valid manifest is unfinished.
 use super::{ConnectionRole, DeletionExclusion, Result, SqliteError, Synchronous, open_connection};
 use crate::{
     blob::{BlobHash, MAX_BLOB_BYTES},
     data_dir::{
         DataDir,
-        confined::{ConfinedDir, FileAccess},
+        backup::{match_fixed, validate_produced_inventory},
+        confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess, identity_changed},
     },
 };
 use jiff::Timestamp;
+use nix::sys::stat::Mode;
 use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
 };
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
+    fs::File,
     io::{self, Read, Write},
     time::{Duration, Instant},
 };
 
 // Keep the inventory tied to the schema whose references it checks.
 const SUPPORTED_SCHEMA: u32 = 11;
+const MANIFEST: &str = "manifest.json";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct BackupFile {
     pub name: String,
     pub size: u64,
@@ -35,14 +42,52 @@ pub(super) struct BackupCopy {
     pub files: Vec<BackupFile>,
 }
 
+/// The shape of the migration copy's manifest, listing every payload.
+#[derive(Serialize)]
+struct Manifest<'a> {
+    kind: &'static str,
+    schema_version: u32,
+    files: &'a [BackupFile],
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// The attempt directory exists and is held.
+    Created,
+    BeforeShards,
+    BeforeBlobShard,
+    BeforeBlobFile,
+    /// Every payload is synced; the manifest is not published.
+    Synced,
+    /// The manifest is published and not yet read back.
+    Published,
+    CleanupManifestSync,
+}
+
+#[cfg(test)]
+type Probe = Box<dyn FnMut(Phase) -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn probe(phase: Phase) -> io::Result<()> {
+    PROBE.with_borrow_mut(|probe| probe.as_mut().map_or(Ok(()), |probe| probe(phase)))
+}
+
 /// Call with the daemon's shared deletion exclusion and the generation of its
 /// locked data directory. Publishers must sync immutable objects before their
 /// rows commit. Every unlink must respect the exclusion from before the read
 /// snapshot until the copy finishes, including deferred deletion intents.
 /// Daemon operations must also keep the private root and backup hierarchy
 /// stable, which SQLite's fixed-name open and attempt cleanup rely on.
-/// Repositories must be empty in 1.1. A caller can use the returned entries to
-/// write a manifest once its full-backup format is admitted.
+/// Repositories must be empty in 1.1. Success means the published manifest and
+/// every file it names were read back. A returned failure cleans up this call's
+/// own entries and reports any cleanup failure. Process exit can leave an
+/// unfinished attempt for the owner.
 pub(super) fn copy(
     data: &DataDir,
     exclusion: &DeletionExclusion,
@@ -67,15 +112,18 @@ fn copy_at(
 ) -> Result<BackupCopy> {
     let _hold = exclusion.hold();
     let mut source = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)?;
-    if !data.root().open_dir("repos")?.list()?.is_empty() {
-        return Err(refused("expected empty 1.1 repositories"));
-    }
+    match_fixed(&data.root().open_dir("repos")?, &[])
+        .map_err(|error| refused(format!("expected empty 1.1 repositories: {error}")))?;
 
     let name = format!("{}-g{generation}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
     let backups = data.root().open_dir("backups")?;
-    let dir = backups.create_dir(&name)?;
+    let mut attempt = Attempt::new(&backups, &name)?;
     let result = (|| -> Result<BackupCopy> {
-        dir.create_file("orch.db")?;
+        #[cfg(test)]
+        probe(Phase::Created)?;
+        attempt.check_root()?;
+        let (database, database_identity) = attempt.create_file(0, "orch.db")?;
+        drop(database);
         // As in the migration backup, SQLite opens the fixed, precreated file
         // itself. All other access uses the held directory descriptors.
         let path = data
@@ -132,17 +180,20 @@ fn copy_at(
         drop(rows);
         drop(check);
 
-        let mut files = copy_blobs(&dest, data.root(), &dir)?;
+        let mut files = copy_blobs(&dest, data.root(), &mut attempt)?;
         dest.close().map_err(|(_, error)| error)?;
-        let repos = dir.create_dir("repos")?;
-        repos.sync()?;
+        attempt.create_dir(0, "repos")?;
 
-        if dir.list()? != ["blobs", "orch.db", "repos"].map(std::ffi::OsString::from) {
-            return Err(refused("unexpected entry beside SQLite copy"));
-        }
+        let dir = &attempt.root;
+        match_fixed(dir, &["blobs", "orch.db", "repos"])
+            .map_err(|error| refused(format!("unexpected entry beside SQLite copy: {error}")))?;
         let mut database = dir.open_file("orch.db", FileAccess::Untrusted)?;
+        if EntryIdentity::of(&database)? != database_identity {
+            return Err(identity_changed("orch.db".as_ref()).into());
+        }
         database.sync_all()?;
         let (size, hash) = transfer(&mut database, &mut io::sink())?;
+        drop(database);
         files.push(BackupFile {
             name: "orch.db".into(),
             size,
@@ -150,6 +201,18 @@ fn copy_at(
         });
         dir.sync()?;
         backups.sync()?;
+        #[cfg(test)]
+        probe(Phase::Synced)?;
+        let manifest = serde_json::to_vec(&Manifest {
+            kind: "full",
+            schema_version,
+            files: &files,
+        })
+        .map_err(io::Error::other)?;
+        attempt.publish_manifest(&manifest)?;
+        #[cfg(test)]
+        probe(Phase::Published)?;
+        verify_published(&attempt, &manifest, &files)?;
         Ok(BackupCopy {
             directory: name.clone(),
             schema_version,
@@ -157,13 +220,7 @@ fn copy_at(
         })
     })();
     if let Err(operation) = result {
-        let cleanup = || {
-            backups.check_child_dir(&name, &dir)?;
-            dir.remove_contents()?;
-            backups.remove_empty_child(&name, &dir)?;
-            backups.sync()
-        };
-        if let Err(cleanup) = cleanup() {
+        if let Err(cleanup) = attempt.discard() {
             return Err(refused(format!(
                 "{operation}; cleanup of {name} failed: {cleanup}"
             )));
@@ -171,6 +228,250 @@ fn copy_at(
         return Err(operation);
     }
     result
+}
+
+/// Read the finished attempt back through new descriptors. The manifest must be
+/// the bytes published, the tree exactly the files it lists, and the name still
+/// this attempt's.
+fn verify_published(attempt: &Attempt<'_>, manifest: &[u8], files: &[BackupFile]) -> Result<()> {
+    let root = attempt.parent.open_dir(attempt.name)?;
+    root.check_same_dir(&attempt.root)?;
+    let mut read = Vec::new();
+    root.open_file(MANIFEST, FileAccess::Untrusted)?
+        .take(manifest.len() as u64 + 1)
+        .read_to_end(&mut read)?;
+    if read != manifest {
+        return Err(refused("published manifest does not match the copy"));
+    }
+    validate_produced_inventory(&root, files.iter().map(|file| file.name.as_str()))
+        .map_err(|error| refused(error.to_string()))?;
+    for file in files {
+        // These names came from this copy, and the observed inventory matched.
+        let input = if let Some((first, mut rest)) = file.name.split_once('/') {
+            let mut parent = root.open_dir(first)?;
+            while let Some((dir, tail)) = rest.split_once('/') {
+                (parent, rest) = (parent.open_dir(dir)?, tail);
+            }
+            parent.open_file(rest, FileAccess::Untrusted)?
+        } else {
+            root.open_file(&file.name, FileAccess::Untrusted)?
+        };
+        let (size, hash) = transfer(&mut input.take(file.size + 1), &mut io::sink())?;
+        if size != file.size || hash.to_string() != file.sha256 {
+            return Err(refused(format!("{} failed readback", file.name)));
+        }
+    }
+    attempt.check_entries()?;
+    Ok(())
+}
+
+struct RecordedDir {
+    parent: usize,
+    name: String,
+    identity: EntryIdentity,
+    children: std::collections::BTreeMap<String, usize>,
+    files: Vec<RecordedFile>,
+}
+
+struct RecordedFile {
+    name: String,
+    identity: EntryIdentity,
+}
+
+/// Hold the attempt root and reopen only the verified directory path in use.
+/// Children are recorded after parents so cleanup can work in reverse order.
+struct Attempt<'a> {
+    parent: &'a ConfinedDir,
+    name: &'a str,
+    root: ConfinedDir,
+    dirs: Vec<RecordedDir>,
+    manifest: Option<EntryIdentity>,
+}
+
+impl<'a> Attempt<'a> {
+    fn new(parent: &'a ConfinedDir, name: &'a str) -> Result<Self> {
+        let (root, identity) = parent.create_dir_owned(name)?;
+        Ok(Self {
+            parent,
+            name,
+            root,
+            dirs: vec![RecordedDir {
+                parent: 0,
+                name: name.into(),
+                identity,
+                children: Default::default(),
+                files: Vec::new(),
+            }],
+            manifest: None,
+        })
+    }
+
+    fn create_dir(&mut self, parent: usize, name: &str) -> Result<usize> {
+        let (_, identity) = self.with_dir(parent, |dir| dir.create_dir_owned(name))?;
+        let index = self.dirs.len();
+        self.dirs.push(RecordedDir {
+            parent,
+            name: name.into(),
+            identity,
+            children: Default::default(),
+            files: Vec::new(),
+        });
+        self.dirs[parent].children.insert(name.into(), index);
+        Ok(index)
+    }
+
+    fn shard(&mut self, parent: usize, name: &str) -> Result<usize> {
+        match self.dirs[parent].children.get(name) {
+            Some(&index) => Ok(index),
+            None => self.create_dir(parent, name),
+        }
+    }
+
+    fn create_file(&mut self, parent: usize, name: &str) -> Result<(File, EntryIdentity)> {
+        const MODE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
+        let file = self.with_dir(parent, |dir| dir.create_held_file(name.as_ref(), MODE))?;
+        let identity = EntryIdentity::of(&file)?;
+        self.dirs[parent].files.push(RecordedFile {
+            name: name.into(),
+            identity,
+        });
+        ConfinedDir::set_file_mode(&file, MODE)?;
+        Ok((file, identity))
+    }
+
+    fn publish_manifest(&mut self, bytes: &[u8]) -> Result<()> {
+        self.check_entries()?;
+        let name = OsStr::new(MANIFEST);
+        let staged = self
+            .root
+            .stage_publication(bytes, Mode::S_IRUSR | Mode::S_IWUSR)?;
+        let identity = EntryIdentity::of(&staged)?;
+        self.root.link_publication(&staged, name)?;
+        self.manifest = Some(identity);
+        drop(staged);
+        self.root.sync_publication(bytes)?;
+        Ok(())
+    }
+
+    fn check_root(&self) -> std::result::Result<(), ConfinedError> {
+        self.parent.check_held_dir(self.name.as_ref(), &self.root)
+    }
+
+    fn with_dir<T>(
+        &self,
+        index: usize,
+        use_dir: impl FnOnce(&ConfinedDir) -> std::result::Result<T, ConfinedError>,
+    ) -> std::result::Result<T, ConfinedError> {
+        let dir = self.open_dir(index)?;
+        use_dir(dir.as_ref().unwrap_or(&self.root))
+    }
+
+    fn open_dir(&self, index: usize) -> std::result::Result<Option<ConfinedDir>, ConfinedError> {
+        if index == 0 {
+            self.check_root()?;
+            return Ok(None);
+        }
+        let entry = &self.dirs[index];
+        let parent = self.open_dir(entry.parent)?;
+        parent
+            .as_ref()
+            .unwrap_or(&self.root)
+            .open_recorded_dir(entry.name.as_ref(), entry.identity)
+            .map(Some)
+    }
+
+    fn check_entries(&self) -> std::result::Result<(), ConfinedError> {
+        for (index, entry) in self.dirs.iter().enumerate() {
+            self.with_dir(index, |dir| {
+                for file in &entry.files {
+                    dir.check_recorded_entry(file.name.as_ref(), file.identity)?;
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(manifest) = self.manifest {
+            self.root
+                .check_recorded_entry(MANIFEST.as_ref(), manifest)?;
+        }
+        Ok(())
+    }
+
+    fn discard(&self) -> std::result::Result<(), ConfinedError> {
+        self.check_root()?;
+        // Invalidate our publication before removing any payloads. If its
+        // absence cannot be established, keep the payloads with it.
+        let mut failure = None;
+        let mut manifest_sync = None;
+        if let Some(manifest) = self.manifest {
+            let name = OsStr::new(MANIFEST);
+            if !self.root.remove_recorded_file(name, manifest)? {
+                failure = Some(identity_changed(name));
+            }
+            manifest_sync = self.sync_after_manifest_removal().err();
+        }
+        for (index, entry) in self.dirs.iter().enumerate().rev() {
+            let result = self.with_dir(index, |dir| {
+                for file in entry.files.iter().rev() {
+                    let name = file.name.as_ref();
+                    match dir.remove_recorded_file(name, file.identity) {
+                        Ok(true) => (),
+                        Ok(false) => {
+                            failure.get_or_insert_with(|| identity_changed(name));
+                        }
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            }
+            if index != 0 {
+                let removed = self.with_dir(entry.parent, |dir| {
+                    dir.remove_recorded_dir(entry.name.as_ref(), entry.identity)
+                });
+                if let Err(error) = removed {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        let final_sync = match self.parent.remove_held_dir(self.name.as_ref(), &self.root) {
+            Ok(()) => self
+                .parent
+                .sync()
+                .err()
+                .map(|error| ("sync backups directory", error)),
+            Err(error) => {
+                failure.get_or_insert(error);
+                self.root
+                    .sync()
+                    .err()
+                    .map(|error| ("sync remaining attempt", error))
+            }
+        };
+        let diagnostics = [
+            manifest_sync.map(|error| ("sync after manifest removal", error)),
+            failure.map(|error| ("remove owned entries", error)),
+            final_sync,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(step, error)| format!("{step}: {error}"))
+        .collect::<Vec<_>>();
+        if diagnostics.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(diagnostics.join("; ")).into())
+        }
+    }
+
+    fn sync_after_manifest_removal(&self) -> std::result::Result<(), ConfinedError> {
+        #[cfg(test)]
+        probe(Phase::CleanupManifestSync)?;
+        self.root.sync()
+    }
 }
 
 /// The snapshot keeps its whole blob table, including registrations awaiting
@@ -209,11 +510,14 @@ fn check_blob_references(db: &Connection) -> Result<()> {
 fn copy_blobs(
     db: &Connection,
     source: &ConfinedDir,
-    dest: &ConfinedDir,
+    dest: &mut Attempt<'_>,
 ) -> Result<Vec<BackupFile>> {
     check_blob_references(db)?;
     let source = source.open_dir("blobs")?.open_dir("sha256")?;
-    let dest = dest.create_dir("blobs")?.create_dir("sha256")?;
+    let blobs = dest.create_dir(0, "blobs")?;
+    #[cfg(test)]
+    probe(Phase::BeforeShards)?;
+    let hashes = dest.create_dir(blobs, "sha256")?;
     let mut statement = db.prepare(
         "SELECT sha256, min(size), max(size), min(storage_location)='disk' AND max(storage_location)='disk'
          FROM blobs GROUP BY sha256 ORDER BY sha256 COLLATE BINARY",
@@ -239,8 +543,13 @@ fn copy_blobs(
             .open_dir(ab)?
             .open_dir(cd)?
             .open_file(&name, FileAccess::Read)?;
-        let shard = dest.ensure_dir(ab)?.ensure_dir(cd)?;
-        let mut output = shard.create_file(&name)?;
+        #[cfg(test)]
+        probe(Phase::BeforeBlobShard)?;
+        let first = dest.shard(hashes, ab)?;
+        let shard = dest.shard(first, cd)?;
+        #[cfg(test)]
+        probe(Phase::BeforeBlobFile)?;
+        let (mut output, _) = dest.create_file(shard, &name)?;
         let (seen, copied_hash) = transfer(&mut input.take(size + 1), &mut output)?;
         if seen != size || copied_hash != hash {
             return Err(refused(format!(
@@ -248,7 +557,8 @@ fn copy_blobs(
             )));
         }
         output.sync_all()?;
-        shard.sync()?;
+        drop(output);
+        dest.with_dir(shard, ConfinedDir::sync)?;
         files.push(BackupFile {
             name: format!("blobs/sha256/{ab}/{cd}/{name}"),
             size,

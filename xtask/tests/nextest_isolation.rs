@@ -360,6 +360,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::PerProcess("SCENARIOS at :13 serialises mutations of process-global spawn hooks"),
     ),
     (
+        "crates/orch-infra/src/sqlite/backup/tests.rs",
+        Verdict::Scoped(
+            "cfg(test) backup fixtures wait for exact libtest re-execs using private temporary \
+             directories and a cleared environment. The descriptor limit is set only in the \
+             exec child, which reads its own /proc/self/limits to verify the bound. No parent \
+             limit changes and no other processes are observed.",
+        ),
+    ),
+    (
         "crates/orch-infra/src/sqlite/storage/mod.rs",
         Verdict::Scoped(
             "ConstructionProbe::enter (cfg(test), cfg(linux)) at :842 reads this \

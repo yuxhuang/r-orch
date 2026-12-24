@@ -57,6 +57,45 @@ fn error(name: &OsStr, e: nix::errno::Errno) -> ConfinedError {
     }
 }
 
+pub(crate) fn identity_changed(name: &OsStr) -> ConfinedError {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("entry identity changed: {name:?}"),
+    )
+    .into()
+}
+
+fn check_identity(name: &OsStr, file: &File, named: &nix::sys::stat::FileStat) -> Result<()> {
+    let held = fstat(file).map_err(io::Error::from)?;
+    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
+        return Err(identity_changed(name));
+    }
+    Ok(())
+}
+
+/// Identity captured from a descriptor opened by this attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EntryIdentity {
+    device: nix::libc::dev_t,
+    inode: nix::libc::ino_t,
+    // An unlinked inode number can be reused by a different entry type.
+    kind: SFlag,
+}
+
+impl EntryIdentity {
+    pub(crate) fn of(file: &impl AsFd) -> Result<Self> {
+        Ok(Self::from_stat(fstat(file).map_err(io::Error::from)?))
+    }
+
+    fn from_stat(stat: nix::sys::stat::FileStat) -> Self {
+        Self {
+            device: stat.st_dev,
+            inode: stat.st_ino,
+            kind: SFlag::from_bits_truncate(stat.st_mode),
+        }
+    }
+}
+
 // Includes the duplicated root descriptor. Ancestors stay open until their
 // descendants are removed; reaching this bound fails rather than reopening.
 const REMOVAL_DESCRIPTOR_BOUND: usize = 64;
@@ -207,6 +246,195 @@ impl ConfinedDir {
         dir.sync()?;
         self.sync()?;
         Ok(dir)
+    }
+
+    /// Exclusive private directory creation that keeps custody of the new entry
+    /// until the caller holds it, whatever the umask left of its mode. After a
+    /// later failure, remove the held directory while empty. If it never
+    /// opened, fall back to an empty-only rmdir after the successful mkdir.
+    /// The caller keeps this directory's names stable, as for cleanup: a
+    /// substitute made before that first look cannot be told apart. Linux only.
+    pub(crate) fn create_dir_owned(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<(Self, EntryIdentity)> {
+        self.create_dir_owned_with(
+            name.as_ref(),
+            #[cfg(test)]
+            &mut |step| {
+                if step == OwnedDirStep::Observe && OWNED_DIR_EXIT_AFTER_MKDIR.get() {
+                    std::process::exit(73);
+                }
+                if OWNED_DIR_FAULT.get() != Some(step) {
+                    return Ok(());
+                }
+                OWNED_DIR_FAULT.set(None);
+                Err(io::Error::other("injected directory failure"))
+            },
+        )
+    }
+
+    fn create_dir_owned_with(
+        &self,
+        name: &OsStr,
+        #[cfg(test)] step: &mut dyn FnMut(OwnedDirStep) -> io::Result<()>,
+    ) -> Result<(Self, EntryIdentity)> {
+        component(name)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "owned directory creation requires Linux O_PATH",
+            )
+            .into())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            mkdirat(&self.file, name, Mode::S_IRWXU).map_err(|e| error(name, e))?;
+            let mut observed = None;
+            let mut opened = None;
+            let result = (|| -> Result<(Self, EntryIdentity)> {
+                #[cfg(test)]
+                step(OwnedDirStep::Observe)?;
+                let made = fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .map_err(|e| error(name, e))?;
+                observed = Some(made);
+                #[cfg(test)]
+                step(OwnedDirStep::Open)?;
+                // O_PATH can hold the inode even under an owner-bit-masking umask.
+                let entry = openat(
+                    &self.file,
+                    name,
+                    OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| error(name, e))?;
+                let held = fstat(&entry).map_err(io::Error::from)?;
+                if (held.st_dev, held.st_ino) != (made.st_dev, made.st_ino)
+                    || held.st_uid != nix::unistd::geteuid().as_raw()
+                    || SFlag::from_bits_truncate(held.st_mode) != SFlag::S_IFDIR
+                {
+                    return Err(identity_changed(name));
+                }
+                let entry = opened.insert(File::from(entry));
+                #[cfg(test)]
+                step(OwnedDirStep::Chmod)?;
+                std::fs::set_permissions(
+                    format!("/proc/self/fd/{}", entry.as_raw_fd()),
+                    std::os::unix::fs::PermissionsExt::from_mode(0o700),
+                )?;
+                let dir = self.open_dir(name)?;
+                self.check_held_entry(name, entry)?;
+                check_identity(name, &dir.file, &held)?;
+                #[cfg(test)]
+                step(OwnedDirStep::Sync)?;
+                dir.sync()?;
+                #[cfg(test)]
+                step(OwnedDirStep::ParentSync)?;
+                self.sync()?;
+                Ok((dir, EntryIdentity::from_stat(held)))
+            })();
+            result.map_err(|failure| {
+                let remove = || -> Result<()> {
+                    if let Some(held) = opened.as_ref() {
+                        self.check_held_entry(name, held)?;
+                    } else if let Some(made) = observed.as_ref() {
+                        let now = fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                            .map_err(|e| error(name, e))?;
+                        if (now.st_dev, now.st_ino) != (made.st_dev, made.st_ino) {
+                            return Err(identity_changed(name));
+                        }
+                    }
+                    // After mkdir, an unopened directory gets only an empty-only rmdir.
+                    unlinkat(&self.file, name, UnlinkatFlags::RemoveDir)
+                        .map_err(|e| error(name, e))?;
+                    self.sync()
+                };
+                match remove() {
+                    Ok(()) => failure,
+                    Err(cleanup) => io::Error::other(format!(
+                        "{failure}; cleanup of {name:?} failed: {cleanup}"
+                    ))
+                    .into(),
+                }
+            })
+        }
+    }
+
+    /// Compare a fixed or generated name with a held inode without listing its parent.
+    pub(crate) fn check_held_entry(&self, name: &OsStr, held: &File) -> Result<()> {
+        component(name)?;
+        let named =
+            fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| error(name, e))?;
+        check_identity(name, held, &named)
+    }
+
+    pub(crate) fn check_held_dir(&self, name: &OsStr, dir: &Self) -> Result<()> {
+        self.check_held_entry(name, &dir.file)
+    }
+
+    pub(crate) fn check_same_dir(&self, other: &Self) -> Result<()> {
+        check_identity(
+            OsStr::new("backup root"),
+            &self.file,
+            &fstat(other).map_err(io::Error::from)?,
+        )
+    }
+
+    pub(crate) fn identity(&self) -> Result<EntryIdentity> {
+        EntryIdentity::of(&self.file)
+    }
+
+    fn named_identity(&self, name: &OsStr) -> Result<EntryIdentity> {
+        component(name)?;
+        let stat =
+            fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| error(name, e))?;
+        Ok(EntryIdentity::from_stat(stat))
+    }
+
+    pub(crate) fn check_recorded_entry(&self, name: &OsStr, expected: EntryIdentity) -> Result<()> {
+        if self.named_identity(name)? != expected {
+            return Err(identity_changed(name));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_recorded_dir(&self, name: &OsStr, expected: EntryIdentity) -> Result<Self> {
+        self.check_recorded_entry(name, expected)?;
+        let dir = self.open_dir(name)?;
+        if dir.identity()? != expected {
+            return Err(identity_changed(name));
+        }
+        Ok(dir)
+    }
+
+    /// Returns false for an existing substitute. The caller serializes name
+    /// changes across identity observation and unlink.
+    pub(crate) fn remove_recorded_file(
+        &self,
+        name: &OsStr,
+        expected: EntryIdentity,
+    ) -> Result<bool> {
+        match self.named_identity(name) {
+            Ok(named) if named == expected => {
+                unlinkat(&self.file, name, UnlinkatFlags::NoRemoveDir)
+                    .map_err(|e| error(name, e))?;
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn remove_recorded_dir(&self, name: &OsStr, expected: EntryIdentity) -> Result<()> {
+        self.check_recorded_entry(name, expected)?;
+        unlinkat(&self.file, name, UnlinkatFlags::RemoveDir).map_err(|e| error(name, e))
+    }
+
+    pub(crate) fn remove_held_dir(&self, name: &OsStr, held: &Self) -> Result<()> {
+        self.check_held_dir(name, held)?;
+        unlinkat(&self.file, name, UnlinkatFlags::RemoveDir).map_err(|e| error(name, e))
     }
 
     /// Exclusively create a private directory without repairing permissions or
@@ -674,6 +902,34 @@ impl ConfinedDir {
         }
         #[cfg(target_os = "linux")]
         {
+            let staged = self.stage_publication(bytes, mode)?;
+            match self.link_publication(&staged, name) {
+                Ok(()) => {}
+                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let mut existing = Vec::new();
+                    let file = self.open_file(name, FileAccess::Untrusted)?;
+                    (&file).take(4097).read_to_end(&mut existing)?;
+                    validate_existing(&existing)?;
+                    file.sync_all()?;
+                }
+                Err(e) => return Err(e),
+            }
+            self.sync_publication(bytes)
+        }
+    }
+
+    pub(crate) fn stage_publication(&self, bytes: &[u8], mode: Mode) -> Result<File> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (bytes, mode);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "atomic publication requires Linux O_TMPFILE",
+            )
+            .into())
+        }
+        #[cfg(target_os = "linux")]
+        {
             let fd = openat(
                 &self.file,
                 ".",
@@ -689,35 +945,40 @@ impl ConfinedDir {
             staged.sync_all()?;
             #[cfg(test)]
             publication_fault(PublicationPhase::BeforeLink, None, bytes)?;
-            // /proc/self/fd permits unprivileged linking of our still-open
-            // unnamed inode; AT_EMPTY_PATH would require CAP_DAC_READ_SEARCH.
-            let source = format!("/proc/self/fd/{}", staged.as_raw_fd());
-            match nix::unistd::linkat(
-                &self.file,
-                source.as_str(),
-                &self.file,
-                name,
-                AtFlags::AT_SYMLINK_FOLLOW,
-            ) {
-                Ok(()) => {}
-                Err(nix::errno::Errno::EEXIST) => {
-                    let mut existing = Vec::new();
-                    let file = self.open_file(name, FileAccess::Untrusted)?;
-                    (&file).take(4097).read_to_end(&mut existing)?;
-                    validate_existing(&existing)?;
-                    file.sync_all()?;
-                }
-                Err(e) => return Err(error(name, e)),
-            }
-            #[cfg(test)]
-            publication_fault(PublicationPhase::AfterLink, None, bytes)?;
-            #[cfg(test)]
-            publication_fault(PublicationPhase::DirectorySync, None, bytes)?;
-            self.sync()
+            Ok(staged)
         }
     }
 
+    pub(crate) fn link_publication(&self, staged: &File, name: &OsStr) -> Result<()> {
+        component(name)?;
+        // /proc/self/fd permits unprivileged linking of our still-open
+        // unnamed inode; AT_EMPTY_PATH would require CAP_DAC_READ_SEARCH.
+        let source = format!("/proc/self/fd/{}", staged.as_raw_fd());
+        nix::unistd::linkat(
+            &self.file,
+            source.as_str(),
+            &self.file,
+            name,
+            AtFlags::AT_SYMLINK_FOLLOW,
+        )
+        .map_err(|e| error(name, e))
+    }
+
+    pub(crate) fn sync_publication(&self, _bytes: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        publication_fault(PublicationPhase::AfterLink, None, _bytes)?;
+        #[cfg(test)]
+        publication_fault(PublicationPhase::DirectorySync, None, _bytes)?;
+        self.sync()
+    }
+
     fn create_file_mode(&self, name: &OsStr, mode: Mode) -> Result<File> {
+        let file = self.create_held_file(name, mode)?;
+        Self::set_file_mode(&file, mode)?;
+        Ok(file)
+    }
+
+    pub(crate) fn create_held_file(&self, name: &OsStr, mode: Mode) -> Result<File> {
         component(name)?;
         let fd = openat(
             &self.file,
@@ -726,8 +987,12 @@ impl ConfinedDir {
             mode,
         )
         .map_err(|e| error(name, e))?;
-        fchmod(&fd, mode).map_err(io::Error::from)?;
         Ok(File::from(fd))
+    }
+
+    pub(crate) fn set_file_mode(file: &File, mode: Mode) -> Result<()> {
+        fchmod(file, mode).map_err(io::Error::from)?;
+        Ok(())
     }
 
     /// A fresh descriptor-confined stream. Names remain untrusted components.
@@ -804,8 +1069,25 @@ impl AsFd for ConfinedDir {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedDirStep {
+    Observe,
+    Open,
+    Chmod,
+    Sync,
+    ParentSync,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OWNED_DIR_EXIT_AFTER_MKDIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fails the next `create_dir_owned` at this step after its mkdir.
+    pub(crate) static OWNED_DIR_FAULT: std::cell::Cell<Option<OwnedDirStep>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PublicationPhase {
+pub(crate) enum PublicationPhase {
     Write,
     BeforeLink,
     AfterLink,
@@ -814,7 +1096,7 @@ enum PublicationPhase {
 
 #[cfg(test)]
 thread_local! {
-    static PUBLICATION_FAULT: std::cell::Cell<Option<(PublicationPhase, bool)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static PUBLICATION_FAULT: std::cell::Cell<Option<(PublicationPhase, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -2122,5 +2404,111 @@ mod tests {
         ));
         drop(held);
         probe.try_lock().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_creation_removes_its_own_entry_and_nothing_else() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let path = root.path().join("task");
+        let (made, _) = parent.create_dir_owned("task").unwrap();
+        parent.check_child_dir("task", &made).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o700);
+        std::fs::write(path.join("canary"), b"collision").unwrap();
+        let before = snapshot(&path);
+        assert!(matches!(parent.create_dir_owned("task"),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+        assert_eq!(snapshot(&path), before);
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            assert!(matches!(
+                parent.create_dir_owned(name),
+                Err(ConfinedError::InvalidName(_))
+            ));
+        }
+
+        for failing in [
+            OwnedDirStep::Open,
+            OwnedDirStep::Chmod,
+            OwnedDirStep::Sync,
+            OwnedDirStep::ParentSync,
+        ] {
+            let result = parent.create_dir_owned_with(OsStr::new("attempt"), &mut |step| {
+                if step == failing {
+                    return Err(io::Error::other("injected"));
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "{failing:?}");
+            assert_eq!(parent.list().unwrap(), ["task"], "{failing:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unopened_directory_cleanup_is_empty_only() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let path = root.path().join("task");
+        let result = parent.create_dir_owned_with(OsStr::new("task"), &mut |step| {
+            if step == OwnedDirStep::Observe {
+                std::fs::write(path.join("canary"), b"collision")?;
+                return Err(io::Error::other("injected observation failure"));
+            }
+            Ok(())
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cleanup of"), "{error}");
+        assert_eq!(std::fs::read(path.join("canary")).unwrap(), b"collision");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_creation_never_changes_or_removes_a_substitute() {
+        // A swap before the handle exists is seen. A later one leaves the mode
+        // change on the held inode, and the name is then refused.
+        use std::os::unix::fs::PermissionsExt;
+        for substitute in ["link", "file", "directory"] {
+            for at in [OwnedDirStep::Open, OwnedDirStep::Chmod] {
+                let root = tempfile::tempdir().unwrap();
+                let outside = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let parent = ConfinedDir::open(root.path()).unwrap();
+                let path = root.path().join("task");
+                let mut before = None;
+                let result = parent.create_dir_owned_with(OsStr::new("task"), &mut |step| {
+                    if step != at {
+                        return Ok(());
+                    }
+                    std::fs::rename(&path, root.path().join("saved"))?;
+                    match substitute {
+                        "link" => symlink(outside.path(), &path)?,
+                        "file" => std::fs::write(&path, b"substitute")?,
+                        _ => {
+                            std::fs::create_dir(&path)?;
+                            std::fs::set_permissions(
+                                &path,
+                                std::fs::Permissions::from_mode(0o750),
+                            )?;
+                        }
+                    }
+                    before = Some((
+                        std::fs::symlink_metadata(&path)?.mode(),
+                        std::fs::metadata(outside.path())?.mode(),
+                    ));
+                    Ok(())
+                });
+                assert!(result.is_err(), "{substitute} {at:?}");
+                assert_eq!(
+                    before.unwrap(),
+                    (
+                        std::fs::symlink_metadata(&path).unwrap().mode(),
+                        std::fs::metadata(outside.path()).unwrap().mode()
+                    ),
+                    "{substitute} {at:?}"
+                );
+            }
+        }
     }
 }
