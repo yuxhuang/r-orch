@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use orch_core::store::attention::{Attention, AttentionFacts, ResolutionReason};
 use orch_core::store::fake::FakeStorage;
-use orch_core::store::{Caller, Lane, Principal, Storage, StorageExt};
+use orch_core::store::{Caller, Lane, Principal, Revision, Storage, StorageExt};
 
 use super::*;
 
@@ -107,7 +109,7 @@ async fn no_count_reads_only_the_requested_page() {
         fail_on_read: Some(2),
     };
 
-    let result = read_page(&observed, AttentionFilter::Open, None, 1, false)
+    let result = read_page(&observed, "p1", AttentionFilter::Open, None, 1, false)
         .await
         .unwrap();
     assert_eq!(ids(&result.page), [1]);
@@ -129,9 +131,16 @@ async fn resumed_page_counts_its_filter_in_the_same_snapshot_after_a_write() {
     };
     let after = AttentionCursor::after("p1", AttentionFilter::Open, 1);
 
-    let result = read_page(&observed, AttentionFilter::Open, Some(&after), 1, true)
-        .await
-        .unwrap();
+    let result = read_page(
+        &observed,
+        "p1",
+        AttentionFilter::Open,
+        Some(&after),
+        1,
+        true,
+    )
+    .await
+    .unwrap();
     assert_eq!(ids(&result.page), [2]);
     assert_eq!(result.total, Some(3));
     assert_eq!(observed.reads.load(Ordering::Relaxed), 2);
@@ -157,7 +166,7 @@ async fn a_count_read_error_refuses_the_whole_response() {
     };
 
     assert!(matches!(
-        read_page(&observed, AttentionFilter::Open, None, 1, true).await,
+        read_page(&observed, "p1", AttentionFilter::Open, None, 1, true).await,
         Err(StoreError::CounterExhausted)
     ));
 }
@@ -274,4 +283,185 @@ async fn count_is_zero_for_an_empty_filter_and_nonzero_for_an_empty_tail() {
     assert!(result.page.items.is_empty());
     assert!(result.page.next.is_none());
     assert_eq!(result.total, Some(1));
+}
+
+type Request = (Option<AttentionCursor>, usize);
+
+/// Answers with the scripted pages in order. A request past the script panics.
+struct Scripted {
+    pages: Mutex<VecDeque<AttentionPage>>,
+    requests: Mutex<Vec<Request>>,
+}
+
+impl Scripted {
+    fn new(pages: impl IntoIterator<Item = AttentionPage>) -> Self {
+        Self {
+            pages: Mutex::new(pages.into_iter().collect()),
+            requests: Mutex::default(),
+        }
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AttentionRead for Scripted {
+    async fn read_attention(&self, _id: u64) -> Result<Option<Attention>> {
+        Ok(None)
+    }
+
+    async fn read_attention_page(
+        &self,
+        filter: AttentionFilter,
+        after: Option<&AttentionCursor>,
+        limit: usize,
+    ) -> Result<AttentionPage> {
+        assert_eq!(filter, AttentionFilter::Open);
+        self.requests.lock().unwrap().push((after.cloned(), limit));
+        let page = self.pages.lock().unwrap().pop_front();
+        Ok(page.expect("unexpected attention page request: script exhausted"))
+    }
+}
+
+fn page(ids: impl IntoIterator<Item = u64>, next: Option<AttentionCursor>) -> AttentionPage {
+    let items = ids
+        .into_iter()
+        .map(|id| Attention {
+            id,
+            facts: AttentionFacts::DispatchOffWithWork {
+                waiting_tasks: 1,
+                oldest_waiting_at: 0,
+            },
+            opened_at: 0,
+            acknowledgement: None,
+            resolution: None,
+            revision: Revision::ONE,
+        })
+        .collect();
+    AttentionPage { items, next }
+}
+
+fn at(id: u64) -> AttentionCursor {
+    AttentionCursor::after("p1", AttentionFilter::Open, id)
+}
+
+/// Pages that break progress after the anchor `last`, whatever the page limit.
+fn faulty_pages(last: u64, limit: usize) -> Vec<(&'static str, AttentionPage)> {
+    let (a, b) = (last + 1, last + 2);
+    let other_project = AttentionCursor::after("p2", AttentionFilter::Open, a);
+    let other_filter = AttentionCursor::after("p1", AttentionFilter::All, a);
+    vec![
+        ("over limit", page(a..=a + limit as u64, None)),
+        ("empty continuing", page([], Some(at(a)))),
+        ("empty continuing at the anchor", page([], Some(at(last)))),
+        ("repeated id", page([a, a], None)),
+        ("descending ids", page([b, a], None)),
+        ("id not past the anchor", page([last], None)),
+        ("next behind the last item", page([b], Some(at(a)))),
+        ("next ahead of the last item", page([a], Some(at(b)))),
+        ("next of another project", page([a], Some(other_project))),
+        ("next of another filter", page([a], Some(other_filter))),
+    ]
+}
+
+/// The read is refused at the last scripted bad page. The page behind it in the
+/// script, which would end a walk, is never asked for.
+async fn assert_refused(
+    case: &str,
+    pages: Vec<AttentionPage>,
+    after: Option<u64>,
+    limit: usize,
+    with_count: bool,
+) {
+    let reads = pages.len();
+    let source = Scripted::new(pages.into_iter().chain([page([], None)]));
+    let after = after.map(at);
+
+    let result = read_page(
+        &source,
+        "p1",
+        AttentionFilter::Open,
+        after.as_ref(),
+        limit,
+        with_count,
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(StoreError::InvalidCursor)),
+        "{case}, after {after:?}, count {with_count}: accepted"
+    );
+    assert_eq!(source.requests().len(), reads, "{case}: extra reads");
+}
+
+#[tokio::test]
+async fn a_faulty_requested_page_is_refused_before_another_read() {
+    for after in [None, Some(4)] {
+        for with_count in [false, true] {
+            for (case, bad) in faulty_pages(after.unwrap_or(0), 2) {
+                assert_refused(case, vec![bad], after, 2, with_count).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_faulty_later_count_page_gives_no_total() {
+    // The requested first page starts the count.
+    for (case, bad) in faulty_pages(1, MAX_ATTENTION_PAGE) {
+        let pages = vec![page([1], Some(at(1))), bad];
+        assert_refused(case, pages, None, 1, true).await;
+    }
+    // A resumed page counts from a first page of its own, then walks on.
+    for (case, bad) in faulty_pages(1, MAX_ATTENTION_PAGE) {
+        let pages = vec![page([5], None), page([1], Some(at(1))), bad];
+        assert_refused(case, pages, Some(4), 1, true).await;
+    }
+    // A store hands out a cursor only after seeing a row past the page, in the
+    // same snapshot, so the page it leads to cannot be empty.
+    let pages = vec![page([1], Some(at(1))), page([], None)];
+    assert_refused("first page then nothing", pages, None, 1, true).await;
+    let pages = vec![page([5], None), page([1], Some(at(1))), page([], None)];
+    assert_refused("count page then nothing", pages, Some(4), 1, true).await;
+}
+
+#[tokio::test]
+async fn a_faulty_first_count_page_gives_no_total() {
+    for (case, bad) in faulty_pages(0, MAX_ATTENTION_PAGE) {
+        // No id is below the start of the list except zero, which this covers.
+        let pages = vec![page([5], None), bad];
+        assert_refused(case, pages, Some(4), 1, true).await;
+    }
+}
+
+#[tokio::test]
+async fn an_empty_resumed_page_keeps_the_total_of_an_advancing_walk() {
+    let script = || [page([], None), page([2, 5], Some(at(5))), page([9], None)];
+    let after = at(9);
+
+    let source = Scripted::new(script());
+    let result = read_page(&source, "p1", AttentionFilter::Open, Some(&after), 1, true)
+        .await
+        .unwrap();
+    assert!(result.page.items.is_empty());
+    assert!(result.page.next.is_none());
+    assert_eq!(result.total, Some(3));
+    assert_eq!(
+        source.requests(),
+        [
+            (Some(after.clone()), 1),
+            (None, MAX_ATTENTION_PAGE),
+            (Some(at(5)), MAX_ATTENTION_PAGE),
+        ]
+    );
+
+    let source = Scripted::new(script());
+    let result = read_page(&source, "p1", AttentionFilter::Open, Some(&after), 1, false)
+        .await
+        .unwrap();
+    assert!(result.page.items.is_empty());
+    assert_eq!(result.total, None);
+    assert_eq!(source.requests(), [(Some(after), 1)]);
 }
