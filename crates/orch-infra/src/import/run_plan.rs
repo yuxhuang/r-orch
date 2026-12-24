@@ -922,6 +922,66 @@ mod tests {
     }
 
     #[test]
+    fn scratch_skips_linked_metadata_and_returns_the_next_safe_inode() {
+        use std::cell::{Cell, RefCell};
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let candidates = ["linked", "usable", "unused"].map(|name| {
+            let directory = root.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            directory.canonicalize().unwrap()
+        });
+        let linked = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o600))
+            .tempfile_in(&candidates[0])
+            .unwrap();
+        let linked_metadata = linked.as_file().metadata().unwrap();
+        assert_eq!(
+            (linked_metadata.nlink(), linked_metadata.mode() & 0o777),
+            (1, 0o600)
+        );
+
+        let fallback = open_anonymous(&candidates[1]).unwrap();
+        let fallback_metadata = fallback.metadata().unwrap();
+        let attempts = RefCell::new(Vec::new());
+        let first_metadata = Cell::new(true);
+        let plan = Planner::new(Vec::new(), candidates.clone());
+        let selected = plan
+            .select_scratch(
+                |parent| {
+                    attempts.borrow_mut().push(parent.to_owned());
+                    if parent == candidates[1].as_path() {
+                        fallback.try_clone()
+                    } else {
+                        open_anonymous(parent)
+                    }
+                },
+                |file| {
+                    // Report successful metadata from a linked file on the first attempt.
+                    if first_metadata.replace(false) {
+                        linked.as_file().metadata()
+                    } else {
+                        file.metadata()
+                    }
+                },
+            )
+            .unwrap();
+
+        assert_eq!(attempts.into_inner().as_slice(), &candidates[..2]);
+        let actual = selected.metadata().unwrap();
+        assert_eq!(
+            (
+                actual.dev(),
+                actual.ino(),
+                actual.nlink(),
+                actual.mode() & 0o777
+            ),
+            (fallback_metadata.dev(), fallback_metadata.ino(), 0, 0o600)
+        );
+    }
+
+    #[test]
     fn scratch_never_opens_candidates_aliasing_protected_roots() {
         let root = tempfile::tempdir().unwrap();
         let mut exclusions = Vec::new();
