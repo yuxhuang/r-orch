@@ -1,5 +1,10 @@
 //! The offline import's durable closure of 1.0 peer runs with no Agent document,
-//! and of the runs the owner named with `--assume-stopped` (R119).
+//! and of the runs the owner named with `--assume-stopped` (R119), with what the
+//! inactive native peer discovery reads back afterwards (R120).
+#[cfg(target_os = "linux")]
+#[path = "../../orch-engine/tests/common/held_image.rs"]
+mod held_image;
+
 use orch_daemon::{ImportOutcome, ImportRequest, import_offline};
 use orch_infra::data_dir::{DataDir, Holder, LockKind, paths::default_name};
 use orch_infra::sqlite::{
@@ -839,4 +844,175 @@ async fn assert_refused(fixture: &Fixture, names: &[&str], rule: &str, message: 
     assert!(!fixture.data_home.exists());
     assert!(!fixture.source.join(".orch-project").exists());
     assert_eq!(fixture.snapshot(), source);
+}
+
+/// The same import, read back by the admitted native owner after a cold reopen.
+#[cfg(target_os = "linux")]
+mod admitted_discovery {
+    use super::*;
+    use orch_core::remote::RemoteRecovery;
+    use orch_core::store::{
+        Caller, Entity, Lane, Principal, StorageExt,
+        leases::{
+            ClaimOutcome, NewLease,
+            restart::{PeerReservation, ReservationOutcome},
+        },
+    };
+    use orch_core::test_support::{make_run, make_task};
+    use orch_domain::{RunStatus, TaskStatus};
+    use orch_engine::container::{EngineSeams, NativeRuntime};
+    use orch_engine::peer_facade::PeerFacade;
+    use orch_infra::process::EnvSnapshot;
+
+    const BRANCH: &str = "orch/tsk_remote";
+
+    /// Every column of the imported Task, its detail and Run, of the manifest
+    /// that holds their recovery evidence, and of any intent that names them, a
+    /// branch delete included.
+    fn imported_rows(data: &DataDir) -> Vec<String> {
+        let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        let mut rows = Vec::new();
+        for query in [
+            "SELECT * FROM tasks WHERE id='tsk_remote'",
+            "SELECT * FROM task_details WHERE task_id='tsk_remote'",
+            "SELECT * FROM runs WHERE id='run_remote'",
+            "SELECT * FROM import_manifest ORDER BY entity,entity_id",
+            "SELECT * FROM intents WHERE run_id='run_remote'
+               OR instr(payload,'run_remote') OR instr(payload,'tsk_remote')",
+        ] {
+            let mut statement = conn.prepare(query).unwrap();
+            let mut found = statement.query([]).unwrap();
+            while let Some(row) = found.next().unwrap() {
+                let columns: Vec<String> = (0..row.as_ref().column_count())
+                    .map(|column| {
+                        let name = row.as_ref().column_name(column).unwrap();
+                        let value = row.get_ref(column).unwrap();
+                        match value.as_str() {
+                            Ok(text) => format!("{name}={text:?}"),
+                            Err(_) => format!("{name}={value:?}"),
+                        }
+                    })
+                    .collect();
+                rows.push(columns.join(" "));
+            }
+        }
+        rows
+    }
+
+    /// One execution this database does hold, under the closed run's own alias,
+    /// made by the store's claim and reservation. Without it an empty discovery
+    /// would pass for the exclusion.
+    async fn hold_execution(storage: &SqliteStorage, caller: &Caller) {
+        storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                let session = unit.begin_restart_session()?;
+                let mut task = make_task();
+                task.id = "tsk_held".into();
+                task.status = TaskStatus::InProgress;
+                let mut run = make_run();
+                run.id = "run_held".into();
+                run.task_id = task.id.clone();
+                run.agent_id = "agt_held@peer".into();
+                run.status = RunStatus::Running;
+                let request = NewLease {
+                    task: task.id.clone(),
+                    agent: run.agent_id.clone(),
+                    run: run.id.clone(),
+                };
+                unit.create(Entity::Task(Box::new(task)))?;
+                unit.create(Entity::Run(Box::new(run)))?;
+                let ClaimOutcome::Granted(lease) = unit.claim_lease(&request, 0)? else {
+                    panic!("claim of the held execution was refused");
+                };
+                let reservation = PeerReservation {
+                    lease,
+                    session: session.sequence,
+                    controller_id: "controller".into(),
+                    alias: "peer".into(),
+                    execution_key: "run_held".into(),
+                };
+                assert_eq!(
+                    unit.reserve_peer(&session, &reservation)?,
+                    ReservationOutcome::Created
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_discovery_offers_only_the_leased_peer_beside_a_missing_agent_closed_run() {
+        let fixture = Fixture::new();
+        let mut document = task(TASK);
+        document["proof"] = json!({"branch": BRANCH, "files_changed": []});
+        fixture.put("tasks/tsk_remote.yml", &document);
+        report(&fixture.import(&[RUN], false, false).await, 0);
+        // The import has returned and released its lock. `observe` also holds
+        // that it stored no Agent, lease or intent.
+        assert_closed(&fixture.observe());
+        let imported = imported_rows(&fixture.lock());
+        // A stored branch, so that the last comparison has one to hold unchanged.
+        let branch = format!("branch={BRANCH:?}");
+        assert!(
+            imported.iter().any(|row| row.contains(&branch)),
+            "{imported:?}"
+        );
+
+        let project = fs::read_to_string(fixture.source.join(".orch-project")).unwrap();
+        let caller = Caller {
+            project: project.trim().to_owned(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        };
+        let data = Arc::new(fixture.lock());
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        hold_execution(&storage, &caller).await;
+        storage.close().await.unwrap();
+        drop((storage, data));
+
+        let root = fixture.root.path();
+        let image = root.join("held-image");
+        super::held_image::place(&image);
+        let data = Arc::new(fixture.lock());
+        let runtime = NativeRuntime::build(
+            fixture.source.clone(),
+            data.clone(),
+            caller,
+            image,
+            EnvSnapshot {
+                base: vec![
+                    ("HOME".into(), root.as_os_str().into()),
+                    ("PATH".into(), root.as_os_str().into()),
+                ],
+                forced: vec![],
+            },
+            EngineSeams {
+                global_config_path: Some(root.join("global.yml")),
+                ..EngineSeams::default()
+            },
+        )
+        .await
+        .unwrap();
+        let owner = runtime.owner();
+        let startup = PeerFacade::prepare(owner.as_ref()).await.unwrap();
+        let shutdown = runtime.shutdown().await;
+        drop((owner, runtime));
+
+        let offered: Vec<String> = startup
+            .recovered
+            .iter()
+            .map(|row| match row {
+                RemoteRecovery::Uncertain { alias, exec_key } => format!("{alias} {exec_key}"),
+                RemoteRecovery::Bound(_) => "bound".into(),
+            })
+            .collect();
+        assert_eq!(offered, ["peer run_held"]);
+        assert_eq!(
+            shutdown.restart_remaining, 1,
+            "the held execution stays held"
+        );
+        assert_eq!(imported_rows(&data), imported);
+    }
 }
