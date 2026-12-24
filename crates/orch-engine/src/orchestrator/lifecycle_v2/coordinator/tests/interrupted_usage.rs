@@ -1067,7 +1067,13 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
             case.model.as_deref().or(Some(REQUESTED)),
             "{label}"
         );
-        assert_eq!(usage.tokens_input, case.input, "{label}");
+        // A report in this fixture states no token count or an input count only,
+        // so the other four stay unknown: never zero, never a copy of the input.
+        assert_eq!(
+            counters(&usage),
+            [case.input, None, None, None, None],
+            "{label}: input, output, reasoning, cache read, cache write"
+        );
     }
 }
 
