@@ -587,10 +587,12 @@ async fn a_timed_walk_ends_on_an_oversize_cursor_without_a_restart_or_any_row() 
 /// decoded values are the types 1.0 renders as text and `--json`. No command
 /// speaks protocol 3 yet, so rendering and a live socket are not covered.
 mod bounded_replies {
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     use orch_cli::list_paging::{WalkError, walk_all};
     use orch_client::{ClientError, Project, protocol3::invoke_with_transport};
+    use orch_core::storage::ContextEntry;
     use orch_core::store::{Caller, Entity, Lane, StorageExt};
     use orch_daemon::ops::OpContext;
     use orch_daemon::ops::authorization::Authority;
@@ -598,7 +600,7 @@ mod bounded_replies {
     use orch_domain::{Goal, Task};
     use orch_infra::sqlite::SqliteStorage;
     use orch_proto::bounded::{BoundedString, Id};
-    use orch_proto::error::ErrorBody;
+    use orch_proto::error::{ErrorBody, ErrorCode};
     use orch_proto::frame::MAX_FRAME_BYTES;
     use orch_proto::handshake::{
         self, CallerKind, HandshakeReply, HelloFrame, Session, SessionMode, Welcome,
@@ -608,7 +610,7 @@ mod bounded_replies {
     use orch_proto::v3::page::{Cursor, Page};
     use orch_proto::v3::response::ErrFrame3;
     use orch_proto::v3::revision::Versioned;
-    use orch_proto::v3::{PROTOCOL, request::RequestFrame3};
+    use orch_proto::v3::{PROTOCOL, request::RequestFrame3, time};
     use serde_json::{Value, json};
     use tokio::io::{AsyncWriteExt as _, BufReader, DuplexStream};
 
@@ -843,5 +845,91 @@ mod bounded_replies {
     #[tokio::test]
     async fn an_over_ceiling_last_row_ends_the_walk_with_exit_1_and_no_rows() {
         over_the_ceiling(2).await;
+    }
+
+    fn context_row(key: &str, value: &str) -> Entity {
+        Entity::Context(ContextEntry {
+            key: key.into(),
+            value: value.into(),
+            created_at: "2026-01-10T00:00:00.000Z".into(),
+            updated_at: "2026-01-10T00:00:00.000Z".into(),
+            ttl_ms: None,
+            expires_at: None,
+        })
+    }
+
+    /// `context.list` by the sort `id`, asking for two rows.
+    async fn context_page(
+        harness: &Harness,
+        cursor: Option<&Cursor>,
+    ) -> Result<Page<Versioned<Value>>, ErrorBody> {
+        let mut args = json!({"limit": 2, "sort": "id"});
+        if let Some(cursor) = cursor {
+            args["cursor"] = json!(cursor.as_str());
+        }
+        let ok = harness
+            .read(json!({"id": 1, "req": {"op": "context.list", "args": args}}))
+            .await?;
+        Ok(serde_json::from_str(&ok).unwrap())
+    }
+
+    /// The daemon cuts each first page to one row and holds its position. Every
+    /// resume goes to a second store with the same rows that never held it, which
+    /// stands for an adapter that lost the cursor. It is not a restart or an
+    /// eviction of a running daemon.
+    #[tokio::test]
+    async fn shortened_context_walk_exhausts_on_lost_held_cursors() {
+        let long = "a".repeat(2_000);
+        let value = "a".repeat(600_000);
+        // Both rows do not fit one frame, so a page of two is cut to one.
+        assert!(2 * value.len() > MAX_FRAME_BYTES);
+        let rows = || vec![context_row(&long, &value), context_row("z", &value)];
+        let issuer = Harness::new(rows()).await;
+        let other = Harness::new(rows()).await;
+
+        let log = RefCell::new(Vec::new());
+        let walked = walk_all(
+            async |cursor: Option<Cursor>| {
+                assert!(log.borrow().len() < 8, "a ninth request");
+                let harness = if cursor.is_none() { &issuer } else { &other };
+                let answer = context_page(harness, cursor.as_ref()).await;
+                log.borrow_mut().push((cursor, answer.clone()));
+                answer
+            },
+            |row: &Versioned<Value>| row.entity["key"].as_str().expect("a row has a key"),
+        )
+        .await;
+
+        assert_eq!(
+            walked.map(|rows| rows.len()),
+            Err(WalkError::RestartsExhausted { attempts: 4 })
+        );
+        let log = log.into_inner();
+        assert_eq!(log.len(), 8);
+        for (attempt, pair) in log.chunks_exact(2).enumerate() {
+            let (first, resume) = (&pair[0], &pair[1]);
+            assert_eq!(first.0, None, "attempt {attempt}");
+            let page = first.1.as_ref().expect("a first page");
+            assert_eq!(page.items.len(), 1, "attempt {attempt}");
+            assert!(page.items[0].entity["key"] == long, "attempt {attempt}");
+            assert!(page.items[0].entity["value"] == value, "attempt {attempt}");
+            let next = page.next_cursor.as_ref().expect("the page continues");
+            let (_, held) = time::open(next).expect("a timed cursor");
+            assert_eq!(held.get(..2), Some("02"), "attempt {attempt}");
+
+            assert_eq!(resume.0.as_ref(), Some(next), "attempt {attempt}");
+            let refusal = resume.1.as_ref().expect_err("the other store refuses");
+            assert_eq!(refusal.code, ErrorCode::InvalidArguments);
+            assert_eq!(refusal.message.as_str(), "invalid cursor");
+
+            // The same request succeeds where the cursor was issued.
+            let rest = context_page(&issuer, Some(next))
+                .await
+                .expect("the issuing store still holds it");
+            assert_eq!(rest.items.len(), 1, "attempt {attempt}");
+            assert_eq!(rest.items[0].entity["key"], "z", "attempt {attempt}");
+            assert!(rest.items[0].entity["value"] == value, "attempt {attempt}");
+            assert_eq!(rest.next_cursor, None, "attempt {attempt}");
+        }
     }
 }
