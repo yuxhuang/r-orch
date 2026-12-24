@@ -1,6 +1,6 @@
 //! The owner's read of the last scheduler tick (R57), **inactive**: `metrics.get`
-//! is not registered, no session reaches this and nothing in the daemon runs a
-//! recorded tick yet.
+//! is not registered, no connection reaches this and nothing in the daemon runs a
+//! recorded tick yet. The inactive session entry composes it.
 //!
 //! It adds no rule of its own. [`authorize`] decides under
 //! [`DaemonOperation::ReadMetrics`] (R52 to R54), and only an admitted call reads
