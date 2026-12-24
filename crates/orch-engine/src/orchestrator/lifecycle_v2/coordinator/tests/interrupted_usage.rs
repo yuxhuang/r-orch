@@ -1,10 +1,11 @@
 //! What a run durably keeps when its Pi child reports part of its usage and
-//! then fails (spec R86 and R87, issue 123).
+//! then fails or is interrupted (spec R86 and R87, issue 123).
 //!
 //! The real native coordinator supervises a real child on the file and the
 //! SQLite stores. The child is a synthetic Pi executable written into the
-//! test's own directory: it emits one `message_end` record and exits with an
-//! error. No finish is built by hand and no real agent CLI runs. The evidence
+//! test's own directory: it emits one `message_end` record and then exits with
+//! an error, or stays up until the run is stopped from outside. No finish is
+//! built by hand and no real agent CLI runs. The evidence
 //! is `read_run_usage`, `read_totals` and the leases after the coordinator's
 //! own finish, and again after the same dispatch key is replayed.
 //!
@@ -32,6 +33,25 @@ const CLEANUP_WAIT: Duration = Duration::from_secs(15);
 const JOIN_GRACE: Duration = Duration::from_secs(15);
 
 type Check<T> = std::result::Result<T, String>;
+
+/// The line a child that stays up prints after its report. Seeing it as an
+/// event proves the report before it was observed.
+const UP: &str = "synthetic-up";
+
+/// What ends a run from outside its child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interrupt {
+    /// Nothing: the child ends itself.
+    Never,
+    /// No further event within the agent's stall limit.
+    Stall,
+    /// The agent's total time limit.
+    Timeout,
+    /// The coordinator's own cancel, which its shutdown asks of every run.
+    Stop,
+    /// The R37 cancel of the task, committed while the run holds its claim.
+    Cancel,
+}
 
 /// A partial report: input and cache read counted, output an explicit zero,
 /// reasoning and cache write never named. The run was aborted after it.
@@ -197,7 +217,7 @@ async fn reopened(kind: &str, f: Fixture) -> Check<Landed> {
 /// One dispatched run of `adapter`, whose synthetic child `command` runs the
 /// shell `body`.
 pub(super) async fn run_once(kind: &str, adapter: &str, command: &str, body: &str) -> Seen {
-    run_with_attempts(kind, adapter, command, body, 1).await
+    run_with_attempts(kind, adapter, command, body, 1, Interrupt::Never).await
 }
 
 async fn run_with_attempts(
@@ -206,6 +226,7 @@ async fn run_with_attempts(
     command: &str,
     body: &str,
     max_attempts: u32,
+    interrupt: Interrupt,
 ) -> Seen {
     let root = tempfile::tempdir().unwrap();
     orch_core::test_support::assert_hermetic(root.path());
@@ -218,8 +239,24 @@ async fn run_with_attempts(
     let env: indexmap::IndexMap<String, String> = [("PATH".to_owned(), sealed_path(&bin))].into();
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
     let f = Fixture::new(kind).await;
+    // Only the cancel transaction needs a restart authority. The file kind
+    // then has a native store of its own, so every access goes through this.
+    let held = match interrupt {
+        Interrupt::Cancel => Some(steady_authority(&f, kind).await),
+        _ => None,
+    };
+    let storage = held
+        .as_ref()
+        .map_or_else(|| f.storage.clone(), |held| held.storage.clone());
+    // A limit under test is short. The others only stop a run that never ends,
+    // and not by the wait that watches it.
+    let (stall_ms, timeout_ms) = match interrupt {
+        Interrupt::Stall => (5_000, 20_000),
+        Interrupt::Timeout => (15_000, 5_000),
+        _ => (15_000, 20_000),
+    };
     let adapter = adapter.to_owned();
-    let seed = f.storage.transaction(caller(), Lane::Entities, move |u| {
+    let seed = storage.transaction(caller(), Lane::Entities, move |u| {
         let mut task = orch_core::test_support::make_task();
         task.id = TASK.into();
         task.status = TaskStatus::Todo;
@@ -235,10 +272,8 @@ async fn run_with_attempts(
         agent.current_task = None;
         agent.config.model = Some(REQUESTED.into());
         agent.config.env = Some(env);
-        // Explicit limits: a run that never ends is stopped by the limit
-        // and not by the wait that watches it.
-        agent.config.stall_timeout_ms = Some(15_000);
-        agent.config.timeout_ms = Some(20_000);
+        agent.config.stall_timeout_ms = Some(stall_ms);
+        agent.config.timeout_ms = Some(timeout_ms);
         u.create(Entity::Agent(Box::new(agent)))?;
         let ClaimOutcome::Granted(lease) = u.claim_lease(
             &NewLease {
@@ -270,29 +305,32 @@ async fn run_with_attempts(
         }
     };
     let (proof_tx, mut proof_rx) = oneshot::channel();
-    let runtime = lineage.and_then(|lineage| {
-        let mut runtime = Runtime::new(
-            Dependencies {
-                normal: None,
-                inbound: None,
-                storage: f.storage.clone(),
-                caller: caller(),
-                scratch: f.scratch.clone(),
-                process: manager.clone(),
-                factory: Arc::new(factory_for(ports.process, manager.clone(), 2)),
-                workspace: ports.workspace,
-                admission: Arc::new(orch_core::process::NoopSpawnAdmission),
-                config: orch_domain::default_config(),
-                templates: ports.templates,
-                skills: Arc::new(FakeSkillLoader::new()),
-                clock: Arc::new(FixedClock::new()),
-                ids: Arc::new(SeqIdGenerator::new()),
-                events: Arc::new(crate::events::EventBus::new()),
-                drop_completion_workspace: false,
-            },
-            ports.spool,
-            lineage,
-        )
+    let runtime = async {
+        let lineage = lineage?;
+        let dependencies = Dependencies {
+            normal: None,
+            inbound: None,
+            storage: storage.clone(),
+            caller: caller(),
+            scratch: f.scratch.clone(),
+            process: manager.clone(),
+            factory: Arc::new(factory_for(ports.process, manager.clone(), 2)),
+            workspace: ports.workspace,
+            admission: Arc::new(orch_core::process::NoopSpawnAdmission),
+            config: orch_domain::default_config(),
+            templates: ports.templates,
+            skills: Arc::new(FakeSkillLoader::new()),
+            clock: Arc::new(FixedClock::new()),
+            ids: Arc::new(SeqIdGenerator::new()),
+            events: Arc::new(crate::events::EventBus::new()),
+            drop_completion_workspace: false,
+        };
+        let mut runtime = match &held {
+            Some(held) => {
+                Runtime::new_bound(dependencies, ports.spool, held.authority.clone()).await
+            }
+            None => Runtime::new(dependencies, ports.spool, lineage),
+        }
         .map_err(|_| "construct coordinator failed".to_owned())?;
         let probe = Arc::new(BoundProbe::default());
         probe.controls.lock().unwrap().insert(
@@ -302,8 +340,9 @@ async fn run_with_attempts(
             }),
         );
         runtime.bound_test = Some(probe);
-        Ok(runtime)
-    });
+        Ok::<_, String>(runtime)
+    }
+    .await;
     let request = || Dispatch {
         task: TASK.into(),
         agent: AGENT.into(),
@@ -324,13 +363,31 @@ async fn run_with_attempts(
         )
         .await?
         .map_err(|_| "dispatch failed".to_owned())?;
+        if matches!(interrupt, Interrupt::Stop | Interrupt::Cancel) {
+            within("the child's report", STAGE_WAIT, async {
+                while !runtime.live_events(TASK, RUN).iter().any(is_up) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+        }
+        if interrupt == Interrupt::Stop && !runtime.cancel(TASK).await {
+            return Err("the run refused its cancel".into());
+        }
+        if let Some(held) = &held {
+            cancel_claimed(runtime, held).await?;
+        }
         // The coordinator owns the worker. Timing out this receiver leaves
         // the worker registered for checked shutdown.
         let completion = checked("run completion", COMPLETION_WAIT, job.wait()).await?;
-        if !matches!(
-            completion.as_ref(),
-            Ok(Outcome::Finished(Disposition::Committed))
-        ) {
+        // A cancelled task's finish only fills in the run's usage, and the
+        // worker answers that its run was cancelled.
+        let finished = match completion.as_ref() {
+            Ok(Outcome::Cancelled) => interrupt == Interrupt::Cancel,
+            Ok(Outcome::Finished(Disposition::Committed)) => interrupt != Interrupt::Cancel,
+            _ => false,
+        };
+        if !finished {
             return Err("the finish was not committed".into());
         }
         let report = owned_within(kind, "drain", STAGE_WAIT, runtime.drain(), &mut retain).await?;
@@ -341,7 +398,7 @@ async fn run_with_attempts(
             kind,
             "settled storage readback",
             STORAGE_WAIT,
-            read(f.storage.as_ref()),
+            read(storage.as_ref()),
             &mut retain,
         )
         .await??;
@@ -363,7 +420,7 @@ async fn run_with_attempts(
             kind,
             "replayed storage readback",
             STORAGE_WAIT,
-            read(f.storage.as_ref()),
+            read(storage.as_ref()),
             &mut retain,
         )
         .await??;
@@ -471,15 +528,85 @@ async fn run_with_attempts(
     let (settled, replayed) = primary.unwrap_or_else(|error| panic!("{kind}: {error}"));
     assert!(cleanup.is_empty(), "{kind}: cleanup failed: {cleanup:?}");
     drop(runtime);
-    let reopened = reopened(kind, f)
-        .await
-        .unwrap_or_else(|error| panic!("{kind}: {error}"));
+    drop(storage);
+    let reopened = match held {
+        // The native file store is not the fixture's own: open it again over
+        // the data directory the authority's fixture still holds.
+        Some(held) if kind == "file" => {
+            let reopened = held.reopen_file();
+            owned_within(
+                kind,
+                "reopened storage readback",
+                STORAGE_WAIT,
+                read(reopened.storage.as_ref()),
+                || {
+                    eprintln!(
+                        "{kind}: reopened storage fixture retained after an unjoined operation"
+                    )
+                },
+            )
+            .await
+            .and_then(|read| read)
+        }
+        held => {
+            drop(held);
+            reopened(kind, f).await
+        }
+    }
+    .unwrap_or_else(|error| panic!("{kind}: {error}"));
     Seen {
         settled,
         replayed,
         reopened,
         exit: proof.expect("cleanup checked original child proof"),
     }
+}
+
+fn is_up(entry: &SequencedEvent) -> bool {
+    entry
+        .event
+        .data
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        == Some(UP)
+}
+
+/// The task's R37 cancel, under the gate the coordinator's own transitions
+/// take.
+async fn cancel_claimed(runtime: &Runtime, held: &SteadyAuthority) -> Check<()> {
+    let _gate = within("cancel gate", STAGE_WAIT, runtime.admit_transition())
+        .await?
+        .map_err(|_| "the cancel gate was refused".to_owned())?
+        .map_err(|_| "the cancel was blocked".to_owned())?;
+    let view = checked(
+        "open cancel snapshot",
+        STORAGE_WAIT,
+        held.storage.read(caller()),
+    )
+    .await?;
+    let task = checked("read task", STORAGE_WAIT, view.get(EntityKind::Task, TASK))
+        .await?
+        .ok_or("the task was not stored")?;
+    drop(view);
+    let transaction = super::super::super::cancel::Transaction::new(
+        held.authority.clone(),
+        caller(),
+        Arc::new(FixedClock::new()),
+    );
+    let answer = checked(
+        "cancel transaction",
+        STORAGE_WAIT,
+        transaction.apply(super::super::super::cancel::Request {
+            task: TASK.into(),
+            revision: task.revision,
+            key: "synthetic-interrupted-cancel".into(),
+        }),
+    )
+    .await?;
+    if answer != super::super::super::cancel::Outcome::Cancelled {
+        return Err("the task was not cancelled".into());
+    }
+    Ok(())
 }
 
 /// A Pi child that prints `report`, then fails.
@@ -650,7 +777,7 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
             replayed,
             exit,
             ..
-        } = run_with_attempts(backend, &case.adapter, command, &body, 2).await;
+        } = run_with_attempts(backend, &case.adapter, command, &body, 2, Interrupt::Never).await;
         let label = format!("{backend}: {}", case.name);
         let status = if case.failed {
             RunStatus::Failed
@@ -680,4 +807,112 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
         );
         assert_eq!(usage.tokens_input, case.input, "{label}");
     }
+}
+
+/// A Pi child that prints `report` and stays up, ended by `interrupt`. The run
+/// keeps what was reported, or the requested model and unknown counters when
+/// nothing was, and is settled once.
+async fn assert_interrupted(kind: &str, interrupt: Interrupt) {
+    let reports = [
+        (PARTIAL, [Some(17), Some(0), None, Some(4), None], REPORTED),
+        (SILENT, [None; 5], REQUESTED),
+    ];
+    for (report, counts, model) in reports {
+        let label = format!("{kind} {interrupt:?} {model}");
+        // Ends with its own test directory if nothing else stops it.
+        let body = format!(
+            "{report}\nprintf '%s\\n' '{UP}'\nwhile [ -f \"$0\" ]; do /bin/sleep 0.02; done"
+        );
+        let Seen {
+            settled,
+            replayed,
+            reopened,
+            exit,
+        } = run_with_attempts(kind, "pi", "pi", &body, 1, interrupt).await;
+
+        // A cancel is asked only after the report was seen live, and its run
+        // no longer holds the lease that storing events takes.
+        assert!(
+            interrupt == Interrupt::Cancel || settled.events.iter().any(is_up),
+            "{label}: the run ended before its child had reported"
+        );
+        assert!(
+            exit.signal.is_some(),
+            "{label}: the child was not interrupted: {exit:?}"
+        );
+        let (status, error) = match interrupt {
+            Interrupt::Never => unreachable!("the child of this scene stays up"),
+            Interrupt::Stall => (RunStatus::Failed, Some("Agent stalled (no events)")),
+            Interrupt::Timeout => (RunStatus::TimedOut, Some("Agent execution timed out")),
+            Interrupt::Stop | Interrupt::Cancel => (RunStatus::Cancelled, None),
+        };
+        assert_eq!(settled.status, status, "{label}");
+        assert_eq!(settled.error.as_deref(), error, "{label}");
+        assert_eq!(settled.leases, 0, "{label}");
+        assert_eq!(
+            settled.usage,
+            Some(orch_core::RunUsage {
+                tokens_input: counts[0],
+                tokens_output: counts[1],
+                tokens_reasoning: counts[2],
+                tokens_cache_read: counts[3],
+                tokens_cache_write: counts[4],
+                model: Some(model.into()),
+                adapter_version: None,
+            }),
+            "{label}: counted, explicit zero and unknown are three values"
+        );
+        // A finish after the task's cancel writes only the run's row (R36).
+        // Every other finish charges the run's own usage, once.
+        let (runs, total) = if interrupt == Interrupt::Cancel {
+            (0, [None; 5])
+        } else {
+            (1, counts.map(|count| count.map(i64::unsigned_abs)))
+        };
+        assert_eq!(settled.totals.runs, runs, "{label}");
+        assert_eq!(charged(&settled.totals), total, "{label}");
+        assert!(!settled.second_run, "{label}: a second run appeared");
+        assert_eq!(replayed, settled, "{label}: the replay changed a record");
+        assert_eq!(reopened, settled, "{label}: the reopen changed a record");
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_run_keeps_its_partial_usage_once_file() {
+    assert_interrupted("file", Interrupt::Stall).await;
+}
+
+#[tokio::test]
+async fn a_stalled_run_keeps_its_partial_usage_once_sqlite() {
+    assert_interrupted("sqlite", Interrupt::Stall).await;
+}
+
+#[tokio::test]
+async fn a_timed_out_run_keeps_its_partial_usage_once_file() {
+    assert_interrupted("file", Interrupt::Timeout).await;
+}
+
+#[tokio::test]
+async fn a_timed_out_run_keeps_its_partial_usage_once_sqlite() {
+    assert_interrupted("sqlite", Interrupt::Timeout).await;
+}
+
+#[tokio::test]
+async fn a_stopped_run_keeps_its_partial_usage_once_file() {
+    assert_interrupted("file", Interrupt::Stop).await;
+}
+
+#[tokio::test]
+async fn a_stopped_run_keeps_its_partial_usage_once_sqlite() {
+    assert_interrupted("sqlite", Interrupt::Stop).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_task_keeps_its_runs_partial_usage_file() {
+    assert_interrupted("file", Interrupt::Cancel).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_task_keeps_its_runs_partial_usage_sqlite() {
+    assert_interrupted("sqlite", Interrupt::Cancel).await;
 }

@@ -224,6 +224,26 @@ pub(in crate::orchestrator::lifecycle_v2) struct SteadyAuthority {
     _hold: Option<(tempfile::TempDir, Arc<orch_infra::data_dir::DataDir>)>,
 }
 
+impl SteadyAuthority {
+    /// The file kind's native store, opened anew once every other handle to it
+    /// is gone. The data directory stays held for as long as the result is
+    /// read.
+    fn reopen_file(self) -> Reopened {
+        let Self {
+            authority,
+            storage,
+            _hold,
+        } = self;
+        drop((authority, storage));
+        let (root, data) = _hold.expect("only the file kind holds its own directory");
+        Reopened {
+            storage: Arc::new(orch_infra::storage::v2::FileStorage::native(&data).unwrap()),
+            sqlite: None,
+            _root: root,
+        }
+    }
+}
+
 pub(in crate::orchestrator::lifecycle_v2) async fn steady_authority(
     f: &Fixture,
     kind: &str,

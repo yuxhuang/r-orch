@@ -52,7 +52,12 @@ async fn walk(
         let page = items
             .read_attention_page(AttentionFilter::Open, after.as_ref(), MAX_ATTENTION_PAGE)
             .await?;
-        let empty = page.items.is_empty();
+        // A store hands out a cursor only after seeing an item past the page, in
+        // the same snapshot. An empty page on either side of one could undercount
+        // the queue or never end the walk.
+        if page.items.is_empty() && (after.is_some() || page.next.is_some()) {
+            return Err(StoreError::InvalidCursor);
+        }
         for row in page.items {
             if row.id <= last {
                 return Err(StoreError::InvalidCursor);
@@ -66,9 +71,8 @@ async fn walk(
         let Some(next) = page.next else {
             return Ok(found);
         };
-        // A cursor anywhere else could pass over an open item, and a page with
-        // nothing in it would never end the walk.
-        if empty || next != AttentionCursor::after(project, AttentionFilter::Open, last) {
+        // A cursor anywhere else could pass over an open item.
+        if next != AttentionCursor::after(project, AttentionFilter::Open, last) {
             return Err(StoreError::InvalidCursor);
         }
         after = Some(next);
@@ -245,16 +249,18 @@ mod tests {
 
     #[tokio::test]
     async fn items_past_the_first_page_are_counted_in_id_order() {
-        let total = MAX_ATTENTION_PAGE as u64 + 1;
-        let store = FakeStorage::default();
-        let facts = (1..=total).map(|n| workspaces(&format!("p{n}"))).collect();
-        open(&store, DAEMON, facts).await;
+        // A full last page must end the walk, and one more item must extend it.
+        for total in [MAX_ATTENTION_PAGE as u64, MAX_ATTENTION_PAGE as u64 + 1] {
+            let store = FakeStorage::default();
+            let facts = (1..=total).map(|n| workspaces(&format!("p{n}"))).collect();
+            open(&store, DAEMON, facts).await;
 
-        let (result, seen) = reading(&store, DAEMON).await;
-        assert_eq!(result, found(total, total));
-        assert!(result.blocked());
-        assert!(seen.iter().map(|(id, _)| *id).eq(1..=total));
-        assert_eq!(seen.last().unwrap().1, workspaces(&format!("p{total}")));
+            let (result, seen) = reading(&store, DAEMON).await;
+            assert_eq!(result, found(total, total));
+            assert!(result.blocked());
+            assert!(seen.iter().map(|(id, _)| *id).eq(1..=total));
+            assert_eq!(seen.last().unwrap().1, workspaces(&format!("p{total}")));
+        }
     }
 
     #[tokio::test]
@@ -420,7 +426,10 @@ mod tests {
                 "other filter",
                 vec![page(vec![item(2)], Some(resolved_cursor)), end()],
             ),
-            ("more, no items", vec![page(vec![], next("p1", 0)), end()]),
+            (
+                "more, no items",
+                vec![page(vec![], next("p1", 0)), page(vec![item(2)], None)],
+            ),
             (
                 "more, then no items",
                 vec![
@@ -446,6 +455,22 @@ mod tests {
                 "{case}: {result:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_after_a_cursor_gives_no_reading() {
+        let source = Scripted::new([
+            page(vec![row(2, stranded("run_2"))], next("p1", 2)),
+            page(vec![], None),
+        ]);
+
+        let (result, seen) = scripted(&source, "p1").await;
+        assert!(
+            matches!(result, Err(StoreError::InvalidCursor)),
+            "{result:?}"
+        );
+        assert_eq!(seen, [2]);
+        assert_eq!(source.requests.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
