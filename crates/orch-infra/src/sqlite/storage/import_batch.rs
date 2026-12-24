@@ -7094,13 +7094,19 @@ mod import_custody_tests {
                 .await
                 .unwrap();
             // pending receipt settlement can retain Shared briefly after join.
+            // The last holder's strong count reaches zero before Shared's fields
+            // drop, so also wait for what they release.
             tokio::time::timeout(Duration::from_secs(10), async {
-                while shared.upgrade().is_some() {
+                while shared.upgrade().is_some()
+                    || weak.upgrade().is_some()
+                    || weak_window.upgrade().is_some()
+                    || budget.remaining().unwrap() != baseline
+                {
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .unwrap();
+            .expect("Shared, codec, window or charge still retained after the worker joined");
             assert!(
                 charged,
                 "codec charge released before blocked worker on outcome {outcome}"
