@@ -516,6 +516,40 @@ fn verification_requires_one_callers_snapshot() {
 }
 
 #[test]
+fn verification_refuses_a_read_only_snapshot_before_the_retry_walk() {
+    let (_temp, data) = test_data();
+    let writer = crate::sqlite::open_connection(
+        &data,
+        crate::sqlite::ConnectionRole::Writer,
+        crate::sqlite::Synchronous::Normal,
+    )
+    .unwrap();
+    writer.execute_batch(migrations::INITIAL_SCHEMA).unwrap();
+    writer
+        .execute_batch(include_str!("../../migrations/007_retry_occurrences.sql"))
+        .unwrap();
+    // The walk would report this row, so no finding means it did not start.
+    insert(&writer, "p", "t", 0, 1, Some(INLINE));
+
+    let reader = crate::sqlite::open_connection(
+        &data,
+        crate::sqlite::ConnectionRole::Reader,
+        crate::sqlite::Synchronous::Normal,
+    )
+    .unwrap();
+    let snapshot = reader.unchecked_transaction().unwrap();
+    let result = RetryReader::with_objects(&snapshot, "p", &NoObjects)
+        .verify_retries(usize::MAX, |finding| {
+            panic!("unexpected retry finding: {finding:?}")
+        });
+    assert_eq!(
+        result.unwrap(),
+        ControlFlow::Break(RetryVerifyStop::ReadOnly)
+    );
+    assert!(!snapshot.is_autocommit());
+}
+
+#[test]
 fn a_report_failure_on_any_kind_of_finding_stops_the_walk_and_is_returned() {
     let rig = rig();
     insert(&rig.conn, "p", "a", 0, 1, Some(INLINE));
