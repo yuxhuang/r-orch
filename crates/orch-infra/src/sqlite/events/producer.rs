@@ -555,6 +555,29 @@ impl EventProducer {
         }
     }
 
+    /// `close`, bounded for the ordered stop (R139). What the task has not
+    /// answered by `deadline` is answered as it is ended, and whatever of it
+    /// does not commit is left to the stop record. `false` says that the task
+    /// had to be ended.
+    pub(in crate::sqlite) async fn close_by(&self, deadline: Instant) -> bool {
+        self.stop();
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(mut task) = task else {
+            return true;
+        };
+        let ended = tokio::time::timeout_at(deadline.into(), &mut task)
+            .await
+            .is_ok();
+        if !ended {
+            task.abort();
+        }
+        ended
+    }
+
     /// Waiting batches and whether a transaction is in flight, for tests that
     /// need the producer to have taken its first transaction before more arrive.
     #[cfg(test)]

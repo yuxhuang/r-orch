@@ -101,7 +101,7 @@ impl Plan {
     }
 }
 
-fn gap(after: i64, count: i64) -> Result<Span> {
+pub(super) fn gap(after: i64, count: i64) -> Result<Span> {
     if after < 0 || count <= 0 {
         return Err(damaged("invalid stored gap"));
     }

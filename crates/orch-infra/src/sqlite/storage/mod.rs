@@ -40,8 +40,9 @@ pub use retained::{RetainedWrite, WriteAttempt};
 #[cfg(test)]
 use super::open_connection;
 use super::{
-    ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError, SqliteMemory,
-    Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
+    ConnectionHandle, ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError,
+    SqliteMemory, Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
+    writer::WriterEnded,
     writer::wal::{Counted, WalLog},
 };
 use super::{non_task_cursor::NonTaskCursors, task_adapter::TaskCursors};
@@ -526,6 +527,8 @@ struct Owner {
     reads: mpsc::SyncSender<OpenRead>,
     stop: mpsc::SyncSender<()>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// See `SqliteStorage::stop_record_turn`.
+    publication: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
@@ -857,6 +860,7 @@ impl SqliteStorage {
                     reads,
                     stop,
                     thread: Mutex::new(Some(thread)),
+                    publication: Arc::default(),
                     #[cfg(test)]
                     close_control,
                 });
@@ -901,6 +905,47 @@ impl SqliteStorage {
     }
     pub fn failure_state(&self) -> FailureState {
         self.owner.shared.state.clone()
+    }
+    /// The writer's part of the ordered stop (R139). Admission is closed before
+    /// the first wait and no blocking slot is waited for, so a busy executor
+    /// delays neither past `bound`. `None`: the writer may still commit.
+    pub(in crate::sqlite) async fn end_writer_by(
+        &self,
+        drain: Instant,
+        bound: Instant,
+    ) -> Option<WriterEnded> {
+        self.owner.writer.begin_end(drain);
+        self.owner.writer.ended_by(bound).await
+    }
+    /// One publication of the stop record at a time, from its reads to its
+    /// directory sync. The publication keeps the turn when its stop gives up, so
+    /// a repeated stop cannot write beside it. `None`: still held at `bound`.
+    pub(in crate::sqlite) async fn stop_record_turn(
+        &self,
+        bound: Instant,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let turn = self.owner.publication.clone().lock_owned();
+        tokio::time::timeout_at(bound.into(), turn).await.ok()
+    }
+    /// `close`, bounded. `false`: a worker was still running at `bound`, or
+    /// failed; it keeps its own hold on the directory until it ends.
+    pub(in crate::sqlite) async fn close_by(&self, bound: Instant) -> bool {
+        matches!(
+            tokio::time::timeout_at(bound.into(), self.close()).await,
+            Ok(Ok(()))
+        )
+    }
+    /// A read connection of the stop itself, which closing does not interrupt.
+    pub(in crate::sqlite) fn stop_reader<'a>(
+        &self,
+        data: &'a DataDir,
+    ) -> Result<ConnectionHandle<'a>> {
+        open_connection_with_memory(
+            data,
+            ConnectionRole::Reader,
+            self.owner.sync,
+            &self.owner.shared.memory,
+        )
     }
     /// Stop admission, interrupt readers, drain admitted writes and join every
     /// worker off the runtime. Safe even when other handles still exist. External

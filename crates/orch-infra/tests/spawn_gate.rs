@@ -202,6 +202,65 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ),
 ];
 
+// Files that start a process through a constructor counted above but build no
+// `Command`, so hold no count there: the file, the helper that reaches the
+// constructor (data_dir/spool.rs `crash_command`, sqlite/writer/tests/mod.rs
+// `in_scenario_child`) and the header of the module holding the tests, empty
+// when they sit at file level. BORROWED must name every call to the helper in
+// the file, so a missing row fails even when it was the file's last.
+const BORROWERS: &[(&str, &str, &[&str])] = &[
+    (
+        "orch-infra/src/data_dir/stop_record.rs",
+        "crash_command",
+        &["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests"],
+    ),
+    (WRITER_STOP, "in_scenario_child", &[]),
+];
+
+const WRITER_STOP: &str = "orch-infra/src/sqlite/writer/tests/stop.rs";
+const WRITER_SCENARIO: &str = "cfg(test) writer stop scenario in a re-executed test binary; \
+     in_scenario_child bounds, kills and reaps it";
+
+// Each row is a BORROWERS file, a test in it and its true number of calls.
+const BORROWED: &[(&str, &str, usize, &str)] = &[
+    (
+        "orch-infra/src/data_dir/stop_record.rs",
+        "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
+        1,
+        "cfg(test) synthetic self-killing child; a bounded wait reaps each one, killing it first at the bound",
+    ),
+    (
+        WRITER_STOP,
+        "the_transaction_in_progress_commits_and_queued_work_is_not_run_after_the_drain_deadline",
+        1,
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "queued_work_is_drained_before_the_deadline",
+        1,
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "a_retried_commit_is_given_up_at_the_drain_deadline",
+        1,
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "a_retried_begin_is_given_up_at_the_drain_deadline",
+        1,
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "a_writer_still_running_at_the_bound_gives_no_proof_until_it_has_ended",
+        1,
+        WRITER_SCENARIO,
+    ),
+];
+
 fn sources(dir: &Path, paths: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -646,6 +705,50 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
             ("orch-infra/src/sqlite/heap.rs".into(), 1),
         ])
     );
+}
+
+#[test]
+fn a_test_that_borrows_a_counted_constructor_is_named() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for (file, test, _, _) in BORROWED {
+        assert!(
+            BORROWERS.iter().any(|(borrower, _, _)| borrower == file),
+            "{file}: {test} has a row but the file is not in BORROWERS"
+        );
+    }
+    for (file, helper, module) in BORROWERS {
+        let t = tokens(&std::fs::read_to_string(crates.join(file)).unwrap());
+        let scope = if module.is_empty() {
+            0..t.len()
+        } else {
+            let [body] = &direct_bodies(&t, 0..t.len(), module)[..] else {
+                panic!("{file}: no single cfg(test) tests module");
+            };
+            body.clone()
+        };
+        let count = |t: &[String]| t.iter().filter(|s| s.as_str() == *helper).count();
+        let mut named = BTreeMap::new();
+        for (_, test, calls, reason) in BORROWED.iter().filter(|row| row.0 == *file) {
+            let header = ["#", "[", "test", "]", "fn", test, "(", ")"];
+            let [body] = &direct_bodies(&t, scope.clone(), &header)[..] else {
+                panic!("{file}: {test} is not a test there: {reason}");
+            };
+            assert_eq!(
+                count(&t[body.clone()]),
+                *calls,
+                "{file}: calls to {helper} in {test}: {reason}"
+            );
+            assert!(
+                named.insert(*test, *calls).is_none(),
+                "{file}: {test} has two rows"
+            );
+        }
+        assert_eq!(
+            count(&t),
+            named.values().sum::<usize>(),
+            "{file}: every call to {helper} must be named in BORROWED, which names {named:?}"
+        );
+    }
 }
 
 #[test]

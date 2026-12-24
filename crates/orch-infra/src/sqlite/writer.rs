@@ -67,8 +67,9 @@ use rusqlite::{DropBehavior, Transaction, hooks::Wal};
 use std::cell::RefCell;
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
@@ -169,6 +170,8 @@ struct Gate {
     /// A transaction ended by rollback since the request began. A rollback
     /// hook does not run for `ROLLBACK TO`, so a savepoint's rollback is not one.
     rolled_back: AtomicBool,
+    /// The stop's drain deadline (R139), set once by `WriterHandle::end_by`.
+    drain: Arc<OnceLock<Instant>>,
     #[cfg(test)]
     commit_probe: Mutex<Option<CommitProbe>>,
     #[cfg(test)]
@@ -275,6 +278,16 @@ impl Gate {
         std::thread::sleep(duration);
     }
 
+    /// Refuses once the stop's drain deadline has passed (R139): a queued request
+    /// is not started and a retried transaction is given up. A statement and a
+    /// first COMMIT that are already running are not interrupted.
+    fn draining(&self) -> Result<()> {
+        match self.drain.get() {
+            Some(deadline) if self.now() >= *deadline => Err(SqliteError::WriterClosed),
+            _ => Ok(()),
+        }
+    }
+
     /// One COMMIT attempt. When the request armed a fence, the attempt holds
     /// its publication lock from the latch read through the return of COMMIT
     /// (and of the test seams below), so a publisher cannot slip between them.
@@ -344,6 +357,7 @@ impl Gate {
             committing: Arc::default(),
             transactions: Arc::default(),
             rolled_back: AtomicBool::new(false),
+            drain: Arc::default(),
             #[cfg(test)]
             commit_probe: Mutex::new(None),
             #[cfg(test)]
@@ -473,6 +487,7 @@ fn execute_episode<T>(
     // the next attempt. No statement runs concurrently on the sole writer.
     let mut transaction = loop {
         episode.check(now())?;
+        gate.draining()?;
         connection.admit_growth()?;
         match Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate) {
             Ok(transaction) => break transaction,
@@ -612,7 +627,9 @@ fn execute_episode<T>(
                 if safe {
                     let delay = episode.failed(RetryCode::Busy, now());
                     let waiting = Instant::now();
-                    let paused = delay.and_then(|delay| episode.pause(delay, now, wait));
+                    let paused = delay
+                        .and_then(|delay| episode.pause(delay, now, wait))
+                        .and_then(|()| gate.draining());
                     accounting.waiting += waiting.elapsed();
                     if let Err(error) = paused {
                         return Err(finish_abandoned(
@@ -741,6 +758,20 @@ fn abandon(
     Abandoned::after_rollback(state, error, transaction.rollback())
 }
 
+/// Proof that the writer has ended its last transaction and closed its
+/// connection: nothing admitted to it can commit any more.
+pub(in crate::sqlite) struct WriterEnded(());
+
+/// Raised when the worker is dropped. It is `Writer`'s last field, so that the
+/// connection is closed before anyone is told.
+struct EndSignal(Arc<Shared>);
+
+impl Drop for EndSignal {
+    fn drop(&mut self) {
+        self.0.ended.send_replace(true);
+    }
+}
+
 type Job = Box<dyn FnOnce(&mut ConnectionHandle<'_>, &Gate) + Send>;
 
 struct State {
@@ -760,6 +791,10 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     available: Condvar,
+    /// Turns true once the worker and its connection are gone.
+    ended: watch::Sender<bool>,
+    /// The gate's drain deadline, set from a handle.
+    drain: Arc<OnceLock<Instant>>,
 }
 
 /// Owns the sole writing connection of this executor. Run it on a dedicated,
@@ -774,6 +809,7 @@ pub struct Writer<'a> {
     _queue_reservation: crate::import::memory::Reservation,
     #[cfg(test)]
     admission: std::sync::Weak<Admission>,
+    _end: EndSignal,
 }
 
 #[derive(Clone)]
@@ -892,7 +928,10 @@ impl<'a> Writer<'a> {
                 custody: None,
             }),
             available: Condvar::new(),
+            ended: watch::Sender::new(false),
+            drain: Arc::clone(&gate.drain),
         });
+        let end = EndSignal(Arc::clone(&shared));
         let handle = WriterHandle {
             admission: Arc::new(Admission {
                 shared: Arc::clone(&shared),
@@ -908,6 +947,7 @@ impl<'a> Writer<'a> {
                 _queue_reservation: queue_reservation,
                 #[cfg(test)]
                 admission: Arc::downgrade(&handle.admission),
+                _end: end,
             },
             handle,
         ))
@@ -1316,6 +1356,25 @@ impl WriterHandle {
     /// Close admission and drain previously accepted transactions. Idempotent.
     pub fn close(&self) {
         self.admission.close();
+    }
+
+    /// The ordered stop of the writer (R139), first: close admission and give what
+    /// is queued until `drain`, after which it is given up. Waits for nothing. The
+    /// first drain deadline stands, so a repeated stop can only wait again.
+    pub(in crate::sqlite) fn begin_end(&self, drain: Instant) {
+        let _ = self.admission.shared.drain.set(drain);
+        self.close();
+    }
+
+    /// Then wait until `bound` for the worker to end, holding no thread. `None`
+    /// is a failed proof: the writer may still commit.
+    pub(in crate::sqlite) async fn ended_by(&self, bound: Instant) -> Option<WriterEnded> {
+        let mut ended = self.admission.shared.ended.subscribe();
+        tokio::time::timeout_at(bound.into(), ended.wait_for(|ended| *ended))
+            .await
+            .ok()?
+            .ok()?;
+        Some(WriterEnded(()))
     }
 }
 
