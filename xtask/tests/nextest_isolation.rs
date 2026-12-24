@@ -510,6 +510,16 @@ const LEDGER: &[(&str, Verdict)] = &[
     ),
 ];
 
+/// Tests that start a process from a file that matches no pattern below, so a
+/// LEDGER row for it would be stale: `(file, test, why it needs no entry)`.
+const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[(
+    "crates/orch-infra/src/data_dir/stop_record.rs",
+    "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
+    "Scoped: it re-executes its own test binary with an exact selector, a cleared \
+     environment and a private temporary root, waits for each child with a bound, kills \
+     and reaps one that outlives it, and observes no other process",
+)];
+
 /// Helpers whose meaning is host-wide: a call to one sees every `orch` process
 /// on the host, so its caller needs host-wide exclusivity.
 const UNSCOPED: &[&str] = &[
@@ -1036,6 +1046,38 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 "{kind} entry for {name} has no LEDGER row explaining it"
             );
         }
+    }
+}
+
+#[test]
+fn a_spawning_test_that_matches_no_pattern_is_named() {
+    let files = sources(&workspace());
+    for (path, test, _) in UNMATCHED_SPAWNERS {
+        let (_, lines) = files
+            .iter()
+            .find(|(file, _)| file == path)
+            .unwrap_or_else(|| panic!("{path} is gone"));
+        let header = format!("    fn {test}() {{");
+        let start = lines
+            .windows(2)
+            .position(|pair| pair[0] == "    #[test]" && pair[1] == header)
+            .unwrap_or_else(|| panic!("{path}: {test} is not a test there"));
+        let body: Vec<_> = lines[start..]
+            .iter()
+            .take_while(|line| *line != "    }")
+            .collect();
+        assert!(
+            body.iter().any(|line| line.contains("::crash_command(")),
+            "{path}: {test} no longer starts a process, so its row is stale"
+        );
+        assert!(
+            hits(lines).is_empty(),
+            "{path} now matches a pattern: classify it in LEDGER instead"
+        );
+        assert!(
+            !CONFIG.contains(test),
+            "{path}: {test} is Scoped, so .config/nextest.toml must not name it"
+        );
     }
 }
 

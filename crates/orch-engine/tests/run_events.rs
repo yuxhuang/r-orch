@@ -11,7 +11,10 @@ use orch_domain::{RunEvent, RunEventType};
 use orch_engine::run_events::RunEventSequence;
 use orch_infra::{
     blob::{BlobHash, DiskBlobStore},
-    data_dir::{DataDir, Holder, LockKind},
+    data_dir::{
+        DataDir, Holder, LockKind,
+        stop_record::{self, StopRange},
+    },
     sqlite::{SqliteStorage, StorageOptions},
     storage::v2::FileStorage,
 };
@@ -654,6 +657,65 @@ async fn resume_after_prune_and_reopen_neither_repeats_nor_loses_the_blob_surviv
     let end = snapshot.read_events("run", second[0].seq, 1).await.unwrap();
     assert!(end.is_empty(), "no events after the second page");
     assert_eq!(snapshot.read_event_gaps("run").await.unwrap(), [MIXED_GAP]);
+    drop(snapshot);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn numbers_resume_above_the_highs_of_a_stop_record_after_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = sqlite(root.path());
+    append_and_retry(&storage).await;
+    // Another claim of the same project reports the database's lineage.
+    let lineage = storage
+        .transaction(owner(), Lane::Claims, |unit| {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: "other".into(),
+                    agent: "other".into(),
+                    run: "other".into(),
+                },
+                0,
+            )?
+            else {
+                panic!("fresh fixture claim is blocked");
+            };
+            Ok(lease.lineage)
+        })
+        .await
+        .unwrap();
+    storage.close().await.unwrap();
+    drop(storage);
+
+    // Numbers 7 to 9 were given and left only in the stop record.
+    let data = data_dir(root.path());
+    stop_record::publish(
+        data.root(),
+        &lineage,
+        vec![StopRange {
+            project: "p".into(),
+            run: "run".into(),
+            first: 7,
+            last: 9,
+        }],
+    )
+    .unwrap();
+    drop(data);
+
+    let data = data_dir(root.path());
+    let record = stop_record::load(data.root(), &lineage)
+        .unwrap()
+        .record
+        .expect("the published record");
+    drop(data);
+    let storage = sqlite(root.path());
+    let snapshot = storage.read(owner()).await.unwrap();
+    for (stop_high, next) in [(record.recorded_high("p", "run"), 10), (0, 7)] {
+        let mut sequence = RunEventSequence::restart(snapshot.as_ref(), "run", stop_high)
+            .await
+            .unwrap();
+        assert_eq!(sequence.handover(event("resumed")).unwrap().seq, next);
+    }
     drop(snapshot);
     storage.close().await.unwrap();
 }

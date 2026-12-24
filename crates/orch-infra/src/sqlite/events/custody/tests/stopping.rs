@@ -1,0 +1,636 @@
+//! The ordered stop and the start after it (R139) on the real custody, producer
+//! and storage. Every fault is injected at the writer's commit seam, in the
+//! database or in the record file; nothing here waits for a sleep to prove an
+//! order.
+
+use super::super::stop::{
+    BeforeStep, Recovery, StopReport, recover, recover_stop_record, stop, stop_with,
+};
+use super::*;
+use crate::data_dir::stop_record::{self, Step, StopRange};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Instant;
+
+/// Long enough for every step of a stop that nothing holds back.
+pub(super) const AMPLE: Duration = Duration::from_secs(10);
+/// A deadline that a held or refused writer is meant to pass.
+pub(super) const SHORT: Duration = Duration::from_millis(200);
+
+pub(super) fn open(fx: &Fixture, options: StorageOptions) -> (SqliteStorage, EventProducer) {
+    let storage = SqliteStorage::open(fx.data.clone(), options).unwrap();
+    let producer = EventProducer::new(storage.clone(), EventProducerOptions::default());
+    (storage, producer)
+}
+
+pub(super) async fn halt(
+    fx: &Fixture,
+    storage: &SqliteStorage,
+    producer: &EventProducer,
+    claims: &mut [Custody],
+    drain: Duration,
+    bound: Duration,
+) -> StopReport {
+    let now = Instant::now();
+    let stopping = stop(
+        storage,
+        producer,
+        claims,
+        fx.data.clone(),
+        now + drain,
+        now + bound,
+    );
+    tokio::time::timeout(WATCHDOG, stopping)
+        .await
+        .expect("the stop is bounded")
+}
+
+/// `halt` with `before` run ahead of each step of the publication.
+async fn halt_with(
+    fx: &Fixture,
+    storage: &SqliteStorage,
+    producer: &EventProducer,
+    claims: &mut [Custody],
+    bound: Duration,
+    before: BeforeStep,
+) -> StopReport {
+    let now = Instant::now();
+    let stopping = stop_with(
+        storage,
+        producer,
+        claims,
+        fx.data.clone(),
+        now + SHORT,
+        now + bound,
+        before,
+    );
+    tokio::time::timeout(WATCHDOG, stopping)
+        .await
+        .expect("the stop is bounded")
+}
+
+/// A gap row that no read accepts, so nothing is proven about the run.
+fn damage(fx: &Fixture, run: &'static str) {
+    fx.write(move |tx| {
+        tx.execute("INSERT INTO run_event_gaps VALUES ('p',?1,0,-1)", [run])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn repair(fx: &Fixture, run: &'static str) {
+    fx.write(move |tx| {
+        tx.execute("DELETE FROM run_event_gaps WHERE run_id=?1", [run])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Occupies the only blocking slot of the runtime until the returned sender
+/// is used or dropped.
+async fn hold_blocking_slot() -> mpsc::Sender<()> {
+    let (release, released) = mpsc::channel::<()>();
+    let (entering, entered) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = entering.send(());
+        let _ = released.recv_timeout(WATCHDOG * 2);
+    });
+    entered.await.unwrap();
+    // The control of this fixture: further blocking work only queues.
+    let queued = tokio::task::spawn_blocking(|| ());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), queued)
+            .await
+            .is_err()
+    );
+    release
+}
+
+/// A stop of claims whose numbers never left their collector.
+async fn halted(fx: &Fixture, claims: &mut [Custody]) -> StopReport {
+    let (storage, producer) = open(fx, StorageOptions::default());
+    let report = halt(fx, &storage, &producer, claims, AMPLE, AMPLE).await;
+    assert!(report.closed);
+    report
+}
+
+pub(super) fn given(claim: &mut Custody, count: u64) {
+    for _ in 0..count {
+        assert!(claim.number().1.is_some());
+    }
+}
+
+pub(super) fn ranges(found: &[StopRange]) -> Vec<(&str, &str, u64, u64)> {
+    found
+        .iter()
+        .map(|r| (r.project.as_str(), r.run.as_str(), r.first, r.last))
+        .collect()
+}
+
+fn named(runs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+    runs.iter()
+        .map(|(project, run)| ((*project).into(), (*run).into()))
+        .collect()
+}
+
+pub(super) fn record_path(fx: &Fixture) -> std::path::PathBuf {
+    fx.data
+        .database_path()
+        .parent()
+        .unwrap()
+        .join("spool/events-at-stop")
+}
+
+pub(super) fn record_bytes(fx: &Fixture) -> Option<Vec<u8>> {
+    std::fs::read(record_path(fx)).ok()
+}
+
+fn plant(fx: &Fixture, bytes: &[u8]) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(record_path(fx))
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+}
+
+fn start(fx: &Fixture) -> Recovery {
+    recover_stop_record(&fx.data).unwrap()
+}
+
+/// Every COMMIT of the storage writer answers BUSY while the switch is on.
+fn busy_commits() -> (StorageOptions, Arc<AtomicBool>) {
+    let busy = Arc::new(AtomicBool::new(false));
+    let armed = busy.clone();
+    let options = StorageOptions {
+        writer_commit_probe: Some(Box::new(move |_| {
+            armed.load(Ordering::SeqCst).then(|| {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            })
+        })),
+        ..StorageOptions::default()
+    };
+    (options, busy)
+}
+
+/// The next COMMIT waits for the returned sender.
+pub(super) struct HeldCommit {
+    pub(super) arm: Arc<AtomicBool>,
+    pub(super) entered: mpsc::Receiver<()>,
+    pub(super) release: mpsc::SyncSender<()>,
+}
+
+pub(super) fn held_commit() -> (StorageOptions, HeldCommit) {
+    let arm = Arc::new(AtomicBool::new(false));
+    let armed = arm.clone();
+    let (entering, entered) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel::<()>(1);
+    let options = StorageOptions {
+        writer_commit_probe: Some(Box::new(move |_| {
+            if armed.swap(false, Ordering::SeqCst) {
+                entering.send(()).unwrap();
+                released.recv_timeout(WATCHDOG).unwrap();
+            }
+            None
+        })),
+        ..StorageOptions::default()
+    };
+    (
+        options,
+        HeldCommit {
+            arm,
+            entered,
+            release,
+        },
+    )
+}
+
+#[tokio::test]
+async fn events_queued_at_stop_are_committed_or_left_as_a_gap() {
+    for refused in [false, true] {
+        let fx = Fixture::new();
+        let (options, busy) = busy_commits();
+        let (storage, producer) = open(&fx, options);
+        let mut claims = [fx.custody()];
+        busy.store(refused, Ordering::SeqCst);
+        push(&mut claims[0], 3, &EventProducerOptions::default());
+        claims[0].drive(&producer);
+        let drain = if refused { SHORT } else { AMPLE };
+        let report = halt(&fx, &storage, &producer, &mut claims, drain, AMPLE).await;
+        assert!(report.closed);
+        assert!(report.unrecorded.is_empty(), "{:?}", report.cause);
+        assert_eq!(claims[0].number(), (Intake::Counted, None));
+        if refused {
+            assert_eq!(ranges(&report.recorded), [("p", "run", 1, 3)]);
+            assert_eq!(fx.coverage(), (vec![], vec![]));
+        } else {
+            assert!(report.recorded.is_empty());
+            assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![]));
+            assert_eq!(record_bytes(&fx), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_gap_recorded_at_stop_is_written_at_the_next_start_before_new_numbers() {
+    let fx = Fixture::new();
+    let mut claims = [fx.custody()];
+    given(&mut claims[0], 4);
+    let report = halted(&fx, &mut claims).await;
+    assert_eq!(ranges(&report.recorded), [("p", "run", 1, 4)]);
+    assert_eq!(fx.coverage(), (vec![], vec![]));
+    let recovery = start(&fx);
+    assert_eq!((recovery.written, recovery.retired), (1, true));
+    assert_eq!(recovery.record.unwrap().recorded_high("p", "run"), 4);
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    assert_eq!(record_bytes(&fx), None);
+}
+
+#[tokio::test]
+async fn events_neither_committed_nor_recorded_are_named_by_the_stop() {
+    let fx = Fixture::new();
+    // A record of a later format: it is kept, so nothing can be published.
+    let later = br#"{"version":2}"#;
+    plant(&fx, later);
+    let mut claims = [fx.custody()];
+    given(&mut claims[0], 2);
+    let report = halted(&fx, &mut claims).await;
+    assert_eq!(report.unrecorded, named(&[("p", "run")]));
+    assert!(report.recorded.is_empty());
+    assert!(report.cause.unwrap().contains("version 2"));
+    assert_eq!(record_bytes(&fx).as_deref(), Some(&later[..]));
+    let refused = recover_stop_record(&fx.data).unwrap_err().to_string();
+    assert!(
+        refused.contains("spool/events-at-stop") && refused.contains("version 2"),
+        "{refused}"
+    );
+    assert_eq!(record_bytes(&fx).as_deref(), Some(&later[..]));
+    assert_eq!(fx.coverage(), (vec![], vec![]));
+}
+
+#[tokio::test]
+async fn a_run_whose_rows_cannot_be_read_is_named_and_the_others_are_recorded() {
+    let fx = Fixture::new();
+    fx.write(|tx| {
+        tx.execute("INSERT INTO run_event_gaps VALUES ('p','run',0,-1)", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let mut other = fx.claim.clone();
+    other.lease.run = "other-run".into();
+    let mut claims = [fx.custody(), Custody::from_stored(other, 0)];
+    given(&mut claims[0], 1);
+    given(&mut claims[1], 2);
+    let report = halted(&fx, &mut claims).await;
+    assert_eq!(report.unrecorded, named(&[("p", "run")]));
+    assert_eq!(ranges(&report.recorded), [("p", "other-run", 1, 2)]);
+}
+
+#[tokio::test]
+async fn a_claim_of_another_lineage_is_named_and_not_recorded() {
+    let fx = Fixture::new();
+    let mut other = fx.claim.clone();
+    other.lease.lineage = "0".repeat(32);
+    let mut claims = [Custody::from_stored(other, 0)];
+    given(&mut claims[0], 1);
+    let report = halted(&fx, &mut claims).await;
+    assert_eq!(report.unrecorded, named(&[("p", "run")]));
+    assert_eq!(record_bytes(&fx), None);
+}
+
+#[tokio::test]
+async fn a_committed_release_leaves_nothing_to_record() {
+    let fx = Fixture::new();
+    let mut claims = [fx.custody()];
+    lose(&mut claims[0], 2);
+    let holder = join(&mut claims[0]);
+    fx.settle_fragment(&mut claims[0]);
+    fx.settle(&mut claims[0]);
+    let release = claims[0].release(holder, Route::Finish).unwrap();
+    fx.write(move |tx| release.apply(tx, mark_released))
+        .unwrap();
+    claims[0].resolve(holder, Outcome::Committed).unwrap();
+    // As pruning would: the run has no rows left, and none of it was lost.
+    fx.write(|tx| {
+        tx.execute("DELETE FROM run_event_gaps", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let report = halted(&fx, &mut claims).await;
+    assert!(report.recorded.is_empty() && report.unrecorded.is_empty());
+    assert_eq!(record_bytes(&fx), None);
+}
+
+#[tokio::test]
+async fn a_second_stop_keeps_the_ranges_of_the_first() {
+    let fx = Fixture::new();
+    let mut first = [fx.custody()];
+    given(&mut first[0], 3);
+    halted(&fx, &mut first).await;
+    let mut second = [Custody::from_stored(fx.claim.clone(), 5)];
+    given(&mut second[0], 2);
+    let report = halted(&fx, &mut second).await;
+    assert_eq!(ranges(&report.recorded), [("p", "run", 6, 7)]);
+    assert_eq!(start(&fx).written, 2);
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 3), (5, 2)]));
+}
+
+#[tokio::test]
+async fn the_stop_record_is_removed_only_after_its_gap_rows_are_durable() {
+    let fx = Fixture::new();
+    let mut claims = [fx.custody()];
+    given(&mut claims[0], 4);
+    halted(&fx, &mut claims).await;
+    let stopped = record_bytes(&fx).unwrap();
+    // An older snapshot: no checkpoint can copy what is committed after it.
+    let older = open_connection(&fx.data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+    older.execute_batch("BEGIN").unwrap();
+    older
+        .query_row("SELECT count(*) FROM run_event_gaps", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+    let mut normal =
+        open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    let recovery = recover(&fx.data, &mut normal).unwrap();
+    drop(normal);
+    assert_eq!((recovery.written, recovery.retired), (1, false));
+    assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+
+    // A FULL start writes no row, so its commit syncs nothing, and the rows of
+    // the weaker commit are not yet in the database: the record stays.
+    let recovery = start(&fx);
+    assert_eq!((recovery.written, recovery.retired), (0, false));
+    assert_eq!(record_bytes(&fx), Some(stopped));
+
+    older.execute_batch("ROLLBACK").unwrap();
+    let recovery = start(&fx);
+    assert_eq!((recovery.written, recovery.retired), (0, true));
+    assert_eq!(record_bytes(&fx), None);
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    // The rows are in the database file itself, without its log.
+    let copy = tempfile::tempdir().unwrap();
+    let database = copy.path().join("copy.db");
+    std::fs::copy(fx.data.database_path(), &database).unwrap();
+    let gaps: i64 = Connection::open(&database)
+        .unwrap()
+        .query_row("SELECT count(*) FROM run_event_gaps", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(gaps, 1);
+}
+
+#[tokio::test]
+async fn a_start_repeated_after_a_kill_writes_each_gap_once() {
+    let fx = Fixture::new();
+    let mut claims = [fx.custody()];
+    given(&mut claims[0], 4);
+    halted(&fx, &mut claims).await;
+    let stopped = record_bytes(&fx).unwrap();
+    assert_eq!(start(&fx).written, 1);
+    // The process ended after the commit and before the removal.
+    plant(&fx, &stopped);
+    let repeated = start(&fx);
+    assert_eq!((repeated.written, repeated.retired), (0, true));
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+}
+
+#[tokio::test]
+async fn a_start_that_fails_leaves_the_stop_record_unchanged() {
+    let fx = Fixture::new();
+    let mut other = fx.claim.clone();
+    other.lease.run = "other-run".into();
+    let mut claims = [fx.custody(), Custody::from_stored(other, 0)];
+    given(&mut claims[0], 1);
+    given(&mut claims[1], 1);
+    halted(&fx, &mut claims).await;
+    let stopped = record_bytes(&fx).unwrap();
+    // The first gap row is written and the second is refused.
+    fx.write(|tx| {
+        tx.execute_batch(
+            "CREATE TRIGGER refuse AFTER INSERT ON run_event_gaps
+             WHEN NEW.run_id='run' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(recover_stop_record(&fx.data).is_err());
+    assert_eq!(record_bytes(&fx), Some(stopped));
+    fx.reopen(|db| {
+        let gaps: i64 = db
+            .query_row("SELECT count(*) FROM run_event_gaps", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(gaps, 0, "one unit: no range of a failed start remains");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ranges_of_a_stop_are_taken_after_the_writers_last_transaction() {
+    let fx = Fixture::new();
+    let (options, held) = held_commit();
+    let (storage, producer) = open(&fx, options);
+    let writer = composed::writer_of(&storage, &fx).await;
+    let mut claims = [fx.custody()];
+    held.arm.store(true, Ordering::SeqCst);
+    push(&mut claims[0], 3, &EventProducerOptions::default());
+    claims[0].drive(&producer);
+    held.entered.recv_timeout(WATCHDOG).unwrap();
+    given(&mut claims[0], 1);
+    // The held COMMIT ends only after the stop has closed the writer.
+    let release = async {
+        while !matches!(
+            writer.submit(Lane::Maintenance, None, |_| Ok(())),
+            Err(SqliteError::WriterClosed)
+        ) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        held.release.send(()).unwrap();
+    };
+    let halting = halt(&fx, &storage, &producer, &mut claims, SHORT, AMPLE);
+    let (report, ()) = tokio::join!(halting, release);
+    assert!(report.unrecorded.is_empty(), "{:?}", report.cause);
+    assert_eq!(ranges(&report.recorded), [("p", "run", 4, 4)]);
+    assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![]));
+}
+
+#[tokio::test]
+async fn no_gap_row_covers_a_committed_event() {
+    let fx = Fixture::new();
+    fx.write(|tx| {
+        seed_events(tx, &[2, 4])?;
+        tx.execute("INSERT INTO run_event_gaps VALUES ('p','run',5,1)", [])?;
+        Ok(())
+    })
+    .unwrap();
+    // A record may name numbers that are covered: an earlier start was killed.
+    let range = StopRange {
+        project: "p".into(),
+        run: "run".into(),
+        first: 1,
+        last: 7,
+    };
+    stop_record::publish(fx.data.root(), &fx.claim.lease.lineage, vec![range]).unwrap();
+    assert_eq!(start(&fx).written, 4);
+    assert_eq!(
+        fx.coverage(),
+        (vec![2, 4], vec![(0, 1), (2, 1), (4, 1), (5, 1), (6, 1)])
+    );
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_blocking_slot() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // A writer that can end is proven ended, and the numbers are recorded.
+        let fx = Fixture::new();
+        let (storage, producer) = open(&fx, StorageOptions::default());
+        let mut claims = [fx.custody()];
+        given(&mut claims[0], 3);
+        let slot = hold_blocking_slot().await;
+        let report = halt(&fx, &storage, &producer, &mut claims, SHORT, SHORT * 25).await;
+        assert!(report.unrecorded.is_empty(), "{:?}", report.cause);
+        assert_eq!(ranges(&report.recorded), [("p", "run", 1, 3)]);
+        // The workers are joined on a blocking slot, so closing is not confirmed.
+        assert!(!report.closed);
+        drop(slot);
+        assert!(storage.close_by(Instant::now() + AMPLE).await);
+
+        // A writer that is held: admission closes and the bound holds with no proof.
+        let fx = Fixture::new();
+        let (options, held) = held_commit();
+        let (storage, producer) = open(&fx, options);
+        let writer = composed::writer_of(&storage, &fx).await;
+        let mut claims = [fx.custody()];
+        // Taken first: the producer's own wait for its commit then queues too.
+        let slot = hold_blocking_slot().await;
+        held.arm.store(true, Ordering::SeqCst);
+        push(&mut claims[0], 3, &EventProducerOptions::default());
+        claims[0].drive(&producer);
+        held.entered.recv_timeout(WATCHDOG).unwrap();
+        given(&mut claims[0], 1);
+        let report = halt(&fx, &storage, &producer, &mut claims, SHORT, SHORT * 2).await;
+        assert!(report.recorded.is_empty());
+        assert_eq!(report.unrecorded, named(&[("p", "run")]));
+        assert_eq!(record_bytes(&fx), None);
+        assert!(matches!(
+            writer.submit(Lane::Maintenance, None, |_| Ok(())),
+            Err(SqliteError::WriterClosed)
+        ));
+        held.release.send(()).unwrap();
+        drop(slot);
+        let report = halt(&fx, &storage, &producer, &mut claims, AMPLE, AMPLE).await;
+        assert_eq!(ranges(&report.recorded), [("p", "run", 4, 4)]);
+        assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![]));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_that_outlives_its_stop_is_not_overwritten_by_a_repeated_stop() {
+    let fx = Fixture::new();
+    let (storage, producer) = open(&fx, StorageOptions::default());
+    let mut other = fx.claim.clone();
+    other.lease.run = "other-run".into();
+    let mut claims = [fx.custody(), Custody::from_stored(other, 0)];
+    given(&mut claims[0], 1);
+    given(&mut claims[1], 2);
+    // The first publication is held before the sync of its scratch file.
+    let (entering, entered) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let hold = Mutex::new(Some((entering, released)));
+    let before: BeforeStep = Arc::new(move |step| {
+        if step != Step::SyncFile {
+            return Ok(());
+        }
+        let first = hold.lock().unwrap().take();
+        if let Some((entering, released)) = first {
+            entering.send(()).unwrap();
+            released
+                .recv_timeout(WATCHDOG)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+    damage(&fx, "other-run");
+    let first = halt_with(&fx, &storage, &producer, &mut claims, SHORT * 10, before).await;
+    entered
+        .recv_timeout(WATCHDOG)
+        .expect("the first publication is held");
+    assert!(first.recorded.is_empty());
+    assert_eq!(first.unrecorded, named(&[("p", "run"), ("p", "other-run")]));
+
+    // The retry proves another subset. It can neither write beside the first
+    // publication nor claim success while that one is outstanding.
+    repair(&fx, "other-run");
+    damage(&fx, "run");
+    let second = halt(&fx, &storage, &producer, &mut claims, SHORT, SHORT * 10).await;
+    assert!(second.recorded.is_empty(), "{:?}", second.recorded);
+    assert!(
+        second
+            .unrecorded
+            .contains(&("p".into(), "other-run".into()))
+    );
+    assert_eq!(record_bytes(&fx), None);
+
+    release.send(()).unwrap();
+    let third = halt(&fx, &storage, &producer, &mut claims, AMPLE, AMPLE).await;
+    assert_eq!(ranges(&third.recorded), [("p", "other-run", 1, 2)]);
+    assert_eq!(third.unrecorded, named(&[("p", "run")]));
+
+    // Reopened: the late publication and the retry are both there.
+    repair(&fx, "run");
+    let recovery = start(&fx);
+    assert_eq!((recovery.written, recovery.retired), (2, true));
+    let record = recovery.record.unwrap();
+    assert_eq!(record.recorded_high("p", "run"), 1);
+    assert_eq!(record.recorded_high("p", "other-run"), 2);
+}
+
+#[tokio::test]
+async fn a_failed_publication_is_reported_and_a_second_stop_records_it() {
+    // The first three fail before the rename, the last after it.
+    for step in [Step::Write, Step::SyncFile, Step::Rename, Step::SyncDir] {
+        let fx = Fixture::new();
+        let mut earlier = [fx.custody()];
+        given(&mut earlier[0], 2);
+        halted(&fx, &mut earlier).await;
+        let bytes = record_bytes(&fx).unwrap();
+        let mut claims = [Custody::from_stored(fx.claim.clone(), 3)];
+        given(&mut claims[0], 2);
+        let (storage, producer) = open(&fx, StorageOptions::default());
+        let before: BeforeStep = Arc::new(move |at| {
+            if at == step {
+                Err(std::io::Error::other("synthetic"))
+            } else {
+                Ok(())
+            }
+        });
+        let report = halt_with(&fx, &storage, &producer, &mut claims, AMPLE, before).await;
+        assert!(report.recorded.is_empty(), "{step:?}");
+        assert_eq!(report.unrecorded, named(&[("p", "run")]), "{step:?}");
+        let cause = report.cause.unwrap();
+        if step == Step::SyncDir {
+            // Visible, but nothing is claimed for it.
+            assert!(cause.contains("could not be synced"), "{cause}");
+            assert_ne!(record_bytes(&fx), Some(bytes), "{step:?}");
+        } else {
+            assert!(cause.contains("could not be written"), "{cause}");
+            assert_eq!(record_bytes(&fx), Some(bytes), "{step:?}");
+        }
+        let second = halt(&fx, &storage, &producer, &mut claims, AMPLE, AMPLE).await;
+        assert_eq!(ranges(&second.recorded), [("p", "run", 4, 5)], "{step:?}");
+        assert_eq!(start(&fx).written, 2, "{step:?}");
+        assert_eq!(fx.coverage(), (vec![], vec![(0, 2), (3, 2)]), "{step:?}");
+    }
+}

@@ -27,6 +27,7 @@ use super::{
 use crate::sqlite::{Result, SqliteError};
 
 mod settlement;
+mod stop;
 
 const BATCH_ROWS: usize = 256;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -221,6 +222,10 @@ struct Custody {
     coverage: Option<settlement::Coverage>,
     reopening: Option<Span>,
     defect: bool,
+    /// The stored high this process started from: it gave what is above.
+    base: u64,
+    /// The ordered stop has begun; no number is given any more.
+    stopped: bool,
 }
 
 impl Custody {
@@ -238,13 +243,15 @@ impl Custody {
             coverage: None,
             reopening: None,
             defect: false,
+            base: high,
+            stopped: false,
         }
     }
 
     /// A sealed number carries no bytes. Once the release samples N, output
     /// is counted until commit or reopen. Returning None also covers exhaustion.
     fn number(&mut self) -> (Intake, Option<u64>) {
-        if self.ended || self.high == MAX_STORED {
+        if self.stopped || self.ended || self.high == MAX_STORED {
             return (Intake::Counted, None);
         }
         if let Some(seal) = &mut self.seal

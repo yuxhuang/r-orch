@@ -482,7 +482,7 @@ impl FinishSpool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::data_dir) mod tests {
     use super::*;
     use std::sync::Arc;
 
@@ -523,7 +523,7 @@ mod tests {
 
     // Both v1 and v2 kill/reopen fixtures use this one reviewed test-only
     // constructor. No production spawn capability or exception is added.
-    pub(super) fn crash_command(root: &std::path::Path) -> std::process::Command {
+    pub(in crate::data_dir) fn crash_command(root: &std::path::Path) -> std::process::Command {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .env_clear()

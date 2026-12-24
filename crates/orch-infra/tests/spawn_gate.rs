@@ -194,6 +194,16 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
     ),
 ];
 
+// Tests that start a process through data_dir/spool.rs `crash_command`, counted
+// above, from a file that builds no `Command` and so holds no count there.
+// Each row is the file, the test and its true number of calls.
+const BORROWED: &[(&str, &str, usize, &str)] = &[(
+    "orch-infra/src/data_dir/stop_record.rs",
+    "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
+    1,
+    "cfg(test) synthetic aborting child; a bounded wait reaps each one, killing it first at the bound",
+)];
+
 fn sources(dir: &Path, paths: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -588,6 +598,28 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
             ("orch-infra/src/sqlite/heap.rs".into(), 1),
         ])
     );
+}
+
+#[test]
+fn a_test_that_borrows_a_counted_constructor_is_named() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for (file, test, calls, reason) in BORROWED {
+        let t = tokens(&std::fs::read_to_string(crates.join(file)).unwrap());
+        let module = ["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests"];
+        let header = ["#", "[", "test", "]", "fn", test, "(", ")"];
+        let [module] = &direct_bodies(&t, 0..t.len(), &module)[..] else {
+            panic!("{file}: no single cfg(test) tests module: {reason}");
+        };
+        let [body] = &direct_bodies(&t, module.clone(), &header)[..] else {
+            panic!("{file}: {test} is not a test of that module: {reason}");
+        };
+        let count = |t: &[String]| t.iter().filter(|s| *s == "crash_command").count();
+        assert_eq!(
+            (count(&t[body.clone()]), count(&t)),
+            (*calls, *calls),
+            "{file}: calls in {test} and in the whole file: {reason}"
+        );
+    }
 }
 
 #[test]
