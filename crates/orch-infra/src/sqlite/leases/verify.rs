@@ -754,6 +754,28 @@ mod tests {
     }
 
     #[test]
+    fn equal_epoch_wrong_task_terminal_run_reports_both_lease_findings() {
+        let mut conn = db();
+        let tx = conn.transaction().unwrap();
+        lease(&tx, "p", "lease-task", "run");
+        run(&tx, "p", "run", "other-task", Some(1));
+        set_status(&tx, "run", "succeeded");
+        set_counter(&tx, "p", "lease-task", 2);
+        set_counter(&tx, "p", "other-task", 2);
+
+        assert_eq!(
+            collect(&tx, "p"),
+            (
+                Outcome::Faulty,
+                vec![
+                    named(Source::Lease, "lease-task", Problem::NoMatchingRun),
+                    named(Source::Lease, "lease-task", Problem::FinishedRun),
+                ]
+            )
+        );
+    }
+
+    #[test]
     fn leased_run_with_an_unrecognized_status_is_incomplete_not_clean() {
         let mut conn = db();
         let tx = conn.transaction().unwrap();
