@@ -1,0 +1,1 @@
+The inactive lease check for database verification now names a lease that still refers to a finished claimed run, even when its task and epoch match, and reports incomplete when that run's status cannot be read. No command calls it.

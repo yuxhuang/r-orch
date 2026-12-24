@@ -38,9 +38,17 @@ const RUNS: &str = "SELECT
     END
     FROM main.runs WHERE project_id=?1 ORDER BY id_form,id";
 
-const MATCHING_RUN: &str = "SELECT EXISTS (
-    SELECT 1 FROM main.runs WHERE project_id=?1 AND id_form=0 AND id=?2
-    AND task_id_form=0 AND task_id=?3 AND typeof(epoch)='integer' AND epoch=?4)";
+// The run a lease names, read by its primary key: whether the lease's task and
+// epoch match its claim, and whether a claimed run has finished. A finished run
+// holds no lease, whatever epoch a surviving one carries. NULL is a status
+// that says neither.
+const LEASED_RUN: &str = "SELECT
+    task_id_form IS 0 AND task_id IS ?3 AND typeof(epoch)='integer' AND epoch IS ?4,
+    CASE
+      WHEN typeof(epoch)<>'integer' OR status IN ('preparing','running') THEN 0
+      WHEN status IN ('succeeded','failed','timed_out','cancelled') THEN 1
+    END
+    FROM main.runs WHERE project_id=?1 AND id_form=0 AND id=?2";
 
 const COUNTER: &str = "SELECT CASE WHEN typeof(next_epoch)='integer' THEN next_epoch END
     FROM main.task_epochs WHERE project_id=?1 AND task_id=?2";
@@ -97,6 +105,8 @@ pub(in crate::sqlite) enum Source {
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::sqlite) enum Problem {
     NoMatchingRun,
+    FinishedRun,
+    UnreadableStatus,
     CounterBelowOne(i64),
     EpochBelowMinimum(i64),
     EpochAtOrAboveNext { epoch: i64, next_epoch: i64 },
@@ -252,16 +262,30 @@ fn leases(
         };
         let Some(task) = task else { continue };
         if let Some(run) = run {
-            let matched: bool =
-                tx.query_row(MATCHING_RUN, params![project, run, task, epoch], |r| {
-                    r.get(0)
-                })?;
-            if !matched {
+            let named: Option<(bool, Option<bool>)> = tx
+                .query_row(LEASED_RUN, params![project, run, task, epoch], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            if !named.is_some_and(|(matched, _)| matched) {
                 scan.emit(Finding {
                     source: Source::Lease,
                     name: Some(Name::inline(task)),
                     problem: Problem::NoMatchingRun,
                 })?;
+            }
+            match named {
+                Some((_, Some(true))) => scan.emit(Finding {
+                    source: Source::Lease,
+                    name: Some(Name::inline(task)),
+                    problem: Problem::FinishedRun,
+                })?,
+                Some((_, None)) => scan.unreadable(
+                    Source::Lease,
+                    Some(Name::inline(task)),
+                    Problem::UnreadableStatus,
+                )?,
+                _ => (),
             }
         }
         scan.epoch(
@@ -430,6 +454,7 @@ pub(in crate::sqlite) fn verify(
 mod tests {
     use std::collections::BTreeSet;
 
+    use orch_domain::RunStatus;
     use rusqlite::Connection;
 
     use super::*;
@@ -452,10 +477,17 @@ mod tests {
     fn run(conn: &Connection, project: &str, id: &str, task: &str, epoch: Option<i64>) {
         conn.execute(
             "INSERT INTO runs(project_id,id,task_id,agent_id,run_no,counted,epoch,status,revision)
-             VALUES (?1,?2,?3,'synthetic-agent',?4,CASE WHEN ?4 IS NOT NULL THEN 0 END,?4,'done',1)",
+             VALUES (?1,?2,?3,'synthetic-agent',?4,CASE WHEN ?4 IS NOT NULL THEN 0 END,?4,'running',1)",
             params![project, id, task, epoch],
         )
         .unwrap();
+    }
+
+    fn set_status(conn: &Connection, id: &str, status: &str) {
+        let changed = conn
+            .execute("UPDATE runs SET status=?2 WHERE id=?1", params![id, status])
+            .unwrap();
+        assert_eq!(changed, 1, "{id}");
     }
 
     fn set_counter(conn: &Connection, project: &str, task: &str, next_epoch: i64) {
@@ -498,6 +530,7 @@ mod tests {
         run(&tx, "p", "legacy", "never-issued", None);
         run(&tx, "p", "historical-zero", "unallocated", Some(0));
         run(&tx, "p", "released-run", "released", Some(7));
+        set_status(&tx, "released-run", "succeeded");
         set_counter(&tx, "p", "released", 19);
         set_counter(&tx, "p", "pruned", i64::MAX);
         set_counter(&tx, "p", "first", 1);
@@ -626,7 +659,7 @@ mod tests {
         tx.execute(
             "INSERT INTO runs(project_id,id,task_id,task_id_form,task_id_sha256,task_id_bytes,
                               agent_id,run_no,counted,epoch,status,revision)
-             VALUES ('p','indirect-run',?1,1,?1,?2,'agent',1,0,3,'done',1)",
+             VALUES ('p','indirect-run',?1,1,?1,?2,'agent',1,0,3,'running',1)",
             params![digest, long_task.len() as i64],
         )
         .unwrap();
@@ -665,6 +698,155 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn lease_that_outlives_a_finished_claimed_run_is_a_named_finding() {
+        let mut conn = db();
+        let tx = conn.transaction().unwrap();
+        lease(&tx, "p", "task", "run");
+        run(&tx, "p", "run", "task", Some(1));
+        for status in RunStatus::ALL {
+            set_status(&tx, "run", status.as_str());
+            let expected = match status {
+                RunStatus::Preparing | RunStatus::Running => (Outcome::Clean, vec![]),
+                RunStatus::Succeeded
+                | RunStatus::Failed
+                | RunStatus::TimedOut
+                | RunStatus::Cancelled => (
+                    Outcome::Faulty,
+                    vec![named(Source::Lease, "task", Problem::FinishedRun)],
+                ),
+            };
+            assert_eq!(collect(&tx, "p"), expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn finished_run_finding_follows_the_named_run_and_keeps_identity_findings() {
+        let mut conn = db();
+        let tx = conn.transaction().unwrap();
+        // What a closure at row 9 can leave: the claim holds epoch 1, the lease epoch 2.
+        set_counter(&tx, "p", "other-epoch", 2);
+        lease(&tx, "p", "other-epoch", "other-epoch-run");
+        run(&tx, "p", "other-epoch-run", "other-epoch", Some(1));
+        set_status(&tx, "other-epoch-run", "cancelled");
+        lease(&tx, "p", "missing", "missing-run");
+        lease(&tx, "p", "unclaimed", "unclaimed-run");
+        run(&tx, "p", "unclaimed-run", "unclaimed", None);
+        set_status(&tx, "unclaimed-run", "succeeded");
+        lease(&tx, "p", "foreign", "foreign-run");
+        run(&tx, "q", "foreign-run", "foreign", Some(1));
+        set_status(&tx, "foreign-run", "succeeded");
+        assert_eq!(
+            collect(&tx, "p"),
+            (
+                Outcome::Faulty,
+                vec![
+                    named(Source::Lease, "foreign", Problem::NoMatchingRun),
+                    named(Source::Lease, "missing", Problem::NoMatchingRun),
+                    named(Source::Lease, "other-epoch", Problem::NoMatchingRun),
+                    named(Source::Lease, "other-epoch", Problem::FinishedRun),
+                    named(Source::Lease, "unclaimed", Problem::NoMatchingRun),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn leased_run_with_an_unrecognized_status_is_incomplete_not_clean() {
+        let mut conn = db();
+        let tx = conn.transaction().unwrap();
+        lease(&tx, "p", "task", "run");
+        run(&tx, "p", "run", "task", Some(1));
+        set_status(&tx, "run", "private-payload");
+        assert_eq!(
+            collect(&tx, "p"),
+            (
+                Outcome::Incomplete(Stop::Unreadable),
+                vec![named(Source::Lease, "task", Problem::UnreadableStatus)]
+            )
+        );
+    }
+
+    #[test]
+    fn indirect_counter_map_completes_at_4096_entries_and_stops_at_the_next() {
+        // A file database: the long keys then stay out of the process-wide
+        // SQLite heap. WITHOUT ROWID stores each of them once.
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("boundary.db")).unwrap();
+        schema(&conn);
+        conn.execute_batch(
+            "PRAGMA synchronous=OFF;
+             DROP TABLE task_epochs;
+             CREATE TABLE task_epochs (
+               project_id TEXT NOT NULL, task_id TEXT NOT NULL,
+               next_epoch INTEGER NOT NULL, lost_streak INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (project_id, task_id)
+             ) STRICT, WITHOUT ROWID;",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let width = INLINE_TEXT_MAX_BYTES + 1;
+        // As SQL builds it below; wider than the padding `format!` allows.
+        let long = |number: usize| format!("{}{number:04}", "0".repeat(width - 4));
+        let imported = |first: usize, last: usize| {
+            tx.execute(
+                "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2)
+                 INSERT INTO task_epochs(project_id,task_id,next_epoch)
+                 SELECT 'p', printf('%0*d',?3,i), 7 FROM n",
+                params![first as i64, last as i64, width as i64],
+            )
+            .unwrap();
+        };
+        // Both findings precede the long keys, which sort after "0".
+        lease(&tx, "p", "orphan", "absent");
+        set_counter(&tx, "p", "0", 0);
+        imported(1, 4096);
+
+        // The last retained key, an imported history row and a literal id that
+        // has the same text as its digest, each with its own watermark.
+        let digest = BlobHash::of(long(4096).as_bytes()).to_string();
+        tx.execute(
+            "INSERT INTO runs(project_id,id,task_id,task_id_form,task_id_sha256,task_id_bytes,
+                              agent_id,run_no,counted,epoch,status,revision)
+             VALUES ('p','imported-run',?1,1,?1,?2,'agent',1,0,7,'succeeded',1)",
+            params![digest, width as i64],
+        )
+        .unwrap();
+        run(&tx, "p", "literal-run", &digest, Some(9));
+        set_counter(&tx, "p", &digest, 10);
+
+        let walk = || {
+            let mut findings = Vec::new();
+            let outcome = verify(&tx, "p", 10_000, 10, |finding| {
+                findings.push(finding);
+                ControlFlow::Continue(())
+            });
+            (outcome, findings)
+        };
+        let earlier = || {
+            vec![
+                named(Source::Lease, "orphan", Problem::NoMatchingRun),
+                named(Source::Counter, "0", Problem::CounterBelowOne(0)),
+            ]
+        };
+        let mut complete = earlier();
+        complete.push(named(
+            Source::Run,
+            "imported-run",
+            Problem::EpochAtOrAboveNext {
+                epoch: 7,
+                next_epoch: 7,
+            },
+        ));
+        assert_eq!(walk(), (Outcome::Faulty, complete));
+
+        imported(4097, 4097);
+        assert_eq!(
+            walk(),
+            (Outcome::Incomplete(Stop::IndirectCounterLimit), earlier())
+        );
     }
 
     #[test]
@@ -719,7 +901,7 @@ mod tests {
               VALUES ('p','private-payload'||char(10),0);
              PRAGMA ignore_check_constraints=ON;
              INSERT INTO runs(project_id,id,task_id,agent_id,run_no,counted,status,revision)
-              VALUES ('p','broken','other','agent',1,0,'done',1);",
+              VALUES ('p','broken','other','agent',1,0,'failed',1);",
         )
         .unwrap();
         set_counter(&tx, "p", "z-counter", 0);
