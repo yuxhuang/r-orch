@@ -196,7 +196,7 @@ impl Outbound {
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Dispatched> {
         start::dispatcher(&self.caller)?;
         let hash = request_hash(&request)?;
-        let _gate = match enter(
+        let gate = match enter(
             self.storage.as_ref(),
             &self.caller,
             &request.key,
@@ -346,59 +346,76 @@ impl Outbound {
                 Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
             )
             .map_err(peer)?;
-        let phase = job.wait().await.map_err(peer)?;
-        match phase.as_ref() {
-            Ok(Phase::Claimed(Claimed::Created(created))) => Ok(submitted(created)),
-            Ok(Phase::Claimed(Claimed::Replay(receipt))) => Ok(Dispatched::Replay(receipt.clone())),
-            Ok(Phase::Claimed(Claimed::Refused(reason))) => Ok(Dispatched::Refused(reason.clone())),
-            Ok(Phase::Claimed(Claimed::AtCapacity)) => Ok(Dispatched::AtCapacity),
-            Ok(Phase::Claimed(Claimed::KeyConflict)) => Err(StartError::RequestKeyConflict.into()),
-            Ok(Phase::Claimed(Claimed::Exhausted(row))) => {
-                let events = permanent_failure::exhausted(
-                    self.storage.as_ref(),
-                    self.caller.clone(),
-                    row.clone(),
-                    "retry budget exhausted".into(),
-                    self.clock.now_ms(),
-                )
-                .await?;
-                let affected = events
-                    .iter()
-                    .filter(|event| {
-                        matches!(
-                            event,
-                            orch_domain::OrchestratorEvent::TaskStatusChanged { .. }
-                        )
-                    })
-                    .count();
-                for event in events {
-                    self.events.emit(event);
+        // The peer phase is already retained. Hand off the gate in the same
+        // poll so losing the reply cannot interrupt settlement or publication.
+        let storage = self.storage.clone();
+        let caller = self.caller.clone();
+        let clock = self.clock.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let _gate = gate;
+            let phase = job.wait().await.map_err(peer)?;
+            match phase.as_ref() {
+                Ok(Phase::Claimed(Claimed::Created(created))) => Ok(submitted(created)),
+                Ok(Phase::Claimed(Claimed::Replay(receipt))) => {
+                    Ok(Dispatched::Replay(receipt.clone()))
                 }
-                Ok(Dispatched::Exhausted(affected))
+                Ok(Phase::Claimed(Claimed::Refused(reason))) => {
+                    Ok(Dispatched::Refused(reason.clone()))
+                }
+                Ok(Phase::Claimed(Claimed::AtCapacity)) => Ok(Dispatched::AtCapacity),
+                Ok(Phase::Claimed(Claimed::KeyConflict)) => {
+                    Err(StartError::RequestKeyConflict.into())
+                }
+                Ok(Phase::Claimed(Claimed::Exhausted(row))) => {
+                    let notices = permanent_failure::exhausted(
+                        storage.as_ref(),
+                        caller,
+                        row.clone(),
+                        "retry budget exhausted".into(),
+                        clock.now_ms(),
+                    )
+                    .await?;
+                    let affected = notices
+                        .iter()
+                        .filter(|event| {
+                            matches!(
+                                event,
+                                orch_domain::OrchestratorEvent::TaskStatusChanged { .. }
+                            )
+                        })
+                        .count();
+                    for event in notices {
+                        events.emit(event);
+                    }
+                    Ok(Dispatched::Exhausted(affected))
+                }
+                // The link refused its pin before anything committed.
+                Ok(Phase::Claimed(Claimed::LinkRefused(_))) => blocked(Blocked::Remote),
+                // The transport would not carry the request: nothing committed.
+                Ok(Phase::Claimed(Claimed::Unsendable(reason))) => {
+                    Ok(Dispatched::Unsendable(reason.clone()))
+                }
+                // Committed, then refused at the enqueue: held, not sent.
+                Err(runtime::Error::Unsent { lease, reason }) => Ok(Dispatched::Held {
+                    task: lease.task.clone(),
+                    run: lease.run.clone(),
+                    agent: lease.agent.clone(),
+                    alias: remote_alias,
+                    epoch: lease.epoch,
+                    reason: reason.clone(),
+                }),
+                Err(runtime::Error::ElapsedStopped) => {
+                    Err(Error(coordinator::Error::elapsed_stopped(None, None)))
+                }
+                Err(error) => Err(Error(coordinator::Error::Peer(error.to_string()))),
+                Ok(other) => Err(Error(coordinator::Error::Peer(format!(
+                    "unexpected claim phase {other:?}"
+                )))),
             }
-            // The link refused its pin before anything committed.
-            Ok(Phase::Claimed(Claimed::LinkRefused(_))) => blocked(Blocked::Remote),
-            // The transport would not carry the request: nothing committed.
-            Ok(Phase::Claimed(Claimed::Unsendable(reason))) => {
-                Ok(Dispatched::Unsendable(reason.clone()))
-            }
-            // Committed, then refused at the enqueue: held, not sent.
-            Err(runtime::Error::Unsent { lease, reason }) => Ok(Dispatched::Held {
-                task: lease.task.clone(),
-                run: lease.run.clone(),
-                agent: lease.agent.clone(),
-                alias: remote_alias,
-                epoch: lease.epoch,
-                reason: reason.clone(),
-            }),
-            Err(runtime::Error::ElapsedStopped) => {
-                Err(Error(coordinator::Error::elapsed_stopped(None, None)))
-            }
-            Err(error) => Err(Error(coordinator::Error::Peer(error.to_string()))),
-            Ok(other) => Err(Error(coordinator::Error::Peer(format!(
-                "unexpected claim phase {other:?}"
-            )))),
-        }
+        })
+        .await
+        .map_err(|_| Error(coordinator::Error::WorkerLost))?
     }
 
     /// Resolve the request's agent to exactly one eligible, online projection,
