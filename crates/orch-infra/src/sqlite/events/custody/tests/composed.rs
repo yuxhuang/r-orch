@@ -8,6 +8,7 @@ use super::*;
 )]
 #[path = "../../../../../../orch-engine/src/orchestrator/collect/custody/buffer.rs"]
 mod buffer;
+mod failed_settlement;
 
 use buffer::{Budget, ClaimBuffer, MAX_RANGES, Offered, Piece};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -53,6 +54,25 @@ async fn proof(plan: settlement::Plan, writer: &WriterHandle) -> Result<settleme
         .unwrap()
 }
 
+enum Charge {
+    Rows(buffer::Held),
+    Loss(buffer::Loss),
+}
+
+impl Charge {
+    fn release(self) {
+        match self {
+            Self::Rows(held) => drop(held),
+            Self::Loss(loss) => drop(loss),
+        }
+    }
+}
+
+struct FailedTransfer {
+    error: SqliteError,
+    charge: Charge,
+}
+
 async fn transfer(
     claim: &mut Custody,
     piece: Piece,
@@ -60,36 +80,51 @@ async fn transfer(
     producer: &EventProducer,
     writer: &WriterHandle,
     offers: &mut Vec<u64>,
-) -> Result<()> {
-    match piece {
+) -> std::result::Result<(), FailedTransfer> {
+    // Keep the charge outside the fallible work, including the settlement
+    // await. An error returns it to the scripted owner with the pending claim.
+    let (charge, result) = match piece {
         Piece::Rows(batch) => {
             let (rows, held) = batch.into_parts();
-            claim.collect(envelope, rows)?;
-            while !claim.pending.is_empty() {
-                claim.offer_next(|batch| {
-                    offers.extend(batch.events.iter().map(|row| row.seq));
-                    producer.submit(batch)
-                });
-                receipt(claim).await;
-                if let Some(plan) = claim.fragment_plan() {
-                    claim.fragment_settled(proof(plan, writer).await?)?;
+            let result = async {
+                claim.collect(envelope, rows)?;
+                while !claim.pending.is_empty() {
+                    claim.offer_next(|batch| {
+                        offers.extend(batch.events.iter().map(|row| row.seq));
+                        producer.submit(batch)
+                    });
+                    receipt(claim).await;
+                    if let Some(plan) = claim.fragment_plan() {
+                        claim.fragment_settled(proof(plan, writer).await?)?;
+                    }
+                    assert!(!claim.defect);
                 }
-                assert!(!claim.defect);
+                Ok(())
             }
-            drop(held);
+            .await;
+            (Charge::Rows(held), result)
         }
         Piece::Loss(loss) => {
-            let (first, last) = loss.range();
-            claim.loss(Span::new(first, last)?)?;
-            claim.offer_next(|_| panic!("closed loss is never offered"));
-            let plan = claim
-                .fragment_plan()
-                .expect("one closed loss is settleable");
-            claim.fragment_settled(proof(plan, writer).await?)?;
-            drop(loss);
+            let result = async {
+                let (first, last) = loss.range();
+                claim.loss(Span::new(first, last)?)?;
+                claim.offer_next(|_| panic!("closed loss is never offered"));
+                let plan = claim
+                    .fragment_plan()
+                    .expect("one closed loss is settleable");
+                claim.fragment_settled(proof(plan, writer).await?)
+            }
+            .await;
+            (Charge::Loss(loss), result)
         }
+    };
+    match result {
+        Ok(()) => {
+            charge.release();
+            Ok(())
+        }
+        Err(error) => Err(FailedTransfer { error, charge }),
     }
-    Ok(())
 }
 
 fn append_other(tx: &Transaction<'_>, seq: i64) -> Result<()> {
@@ -177,6 +212,7 @@ async fn joined_cap() {
         &mut offers,
     )
     .await
+    .map_err(|failure| failure.error)
     .unwrap();
     let Some(Piece::Loss(loss)) = buffer.take_handover() else {
         panic!("loss 2 must precede row 3");
@@ -270,6 +306,7 @@ async fn joined_cap() {
         .expect("pre-seal resume after durable proof");
     transfer(&mut claim, next, &envelope, &producer, &writer, &mut offers)
         .await
+        .map_err(|failure| failure.error)
         .unwrap();
     assert_eq!(offers, [1, 3, 4]);
     let first = join(&mut claim);
@@ -288,6 +325,7 @@ async fn joined_cap() {
             &mut offers,
         )
         .await
+        .map_err(|failure| failure.error)
         .unwrap();
     }
     assert_eq!(buffer.pending_losses(), 0);
@@ -374,6 +412,7 @@ async fn joined_resumed_sealed_sparse_handover_keeps_exact_coverage() {
             &mut offers,
         )
         .await
+        .map_err(|failure| failure.error)
         .expect("sealed sparse fragments must settle in sequence order");
     }
     assert!(buffer.take_handover().is_none());
