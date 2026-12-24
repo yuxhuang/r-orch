@@ -1053,6 +1053,48 @@ async fn remote_in_flight_facts_survive_long_and_hostile_aliases_and_ids() {
 }
 
 #[tokio::test]
+async fn a_named_remote_alias_stays_on_the_selected_memory_budget() {
+    use crate::import::memory::{Budget, Mechanism, Phase};
+
+    let src = Src::new();
+    let mut entry = remote_entry("run_r1");
+    entry["agent_id"] = json!("agt_peer@peer-a");
+    entry["remote"]["alias"] = json!("A".repeat(128 * 1024));
+    running_source(&src, std::slice::from_ref(&entry));
+    let mut run = orch_core::test_support::make_run();
+    run.id = "run_r1".into();
+    run.task_id = "tsk_run_r1".into();
+    run.agent_id = "agt_peer@peer-a".into();
+    src.put("runs/run_r1.json", serde_json::to_string(&run).unwrap());
+
+    for limit in [512 * 1024, 8 * 1024 * 1024] {
+        let budget = Budget::new(limit.to_string().parse().unwrap());
+        let options = Options {
+            budget: budget.clone(),
+            assume_stopped: ["run_r1".to_owned()].into(),
+            ..Options::default()
+        };
+        let report = run_with(&src, options, Arc::new(SystemProbe)).await;
+        if limit == 512 * 1024 {
+            let finding = report.memory_refusal().expect("the state must be admitted");
+            assert_eq!(finding.path, "state.json");
+            assert_eq!(finding.mechanism, Some(Mechanism::Orch));
+            assert_eq!(finding.phase, Some(Phase::PreWrite));
+            assert!(budget.failure().unwrap().observed.unwrap() > limit);
+        } else {
+            assert_eq!(
+                refusals(&report),
+                [("state.json", "state_running_identity")]
+            );
+            assert!(report.refusals.listed[0].detail.len() <= 256);
+            assert!(budget.failure().is_none());
+        }
+        drop(report);
+        assert_eq!(budget.remaining().unwrap(), limit);
+    }
+}
+
+#[tokio::test]
 async fn signed_q3_totals_and_retry_conflicts_refuse_during_preflight() {
     for (state, rule) in [
         (

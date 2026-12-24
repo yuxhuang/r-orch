@@ -223,16 +223,20 @@ fn short_hostname(name: &str) -> Option<String> {
     }
 }
 
-/// Registry aliases are also safe, unambiguous filename components.
-pub fn validate_alias(alias: &str) -> Result<()> {
-    if alias
+/// The registry's alias grammar, without building a diagnostic for invalid input.
+pub(crate) fn is_valid_alias(alias: &str) -> bool {
+    alias
         .as_bytes()
         .first()
         .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         && alias
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
+}
+
+/// Registry aliases are also safe, unambiguous filename components.
+pub fn validate_alias(alias: &str) -> Result<()> {
+    if is_valid_alias(alias) {
         Ok(())
     } else {
         Err(Error::invalid_arguments(format!(
