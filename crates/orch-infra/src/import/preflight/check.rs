@@ -413,7 +413,10 @@ impl<'a> Check<'a> {
             ),
             templates: Vec::new(),
             native: Vec::new(),
-            run_plan: crate::import::run_plan::Planner::new(options.scratch_exclusions.clone()),
+            run_plan: crate::import::run_plan::Planner::new(
+                options.scratch_exclusions.clone(),
+                options.scratch_candidates.clone(),
+            ),
             config: super::ConfigSource::default(),
             identities: Default::default(),
             identity_tasks: super::admission::Identity::new(

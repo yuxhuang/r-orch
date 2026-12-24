@@ -86,7 +86,8 @@ pub struct ImportOutcome {
 /// Set cancellation and keep awaiting this future. The owned task also drains
 /// blocking work, admitted writes and storage shutdown if its waiter is dropped.
 pub async fn import_offline(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutcome {
-    match tokio::spawn(execute(request, cancel)).await {
+    let scratch_candidates = preflight::planning_scratch_candidates(request.tmp_dir.clone());
+    match tokio::spawn(execute(request, cancel, scratch_candidates)).await {
         Ok(outcome) => outcome,
         Err(_) => {
             let mut result = outcome(1, "offline import worker failed; write outcome unknown");
@@ -836,7 +837,11 @@ async fn validate_native_source(
     Ok(())
 }
 
-async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutcome {
+async fn execute(
+    request: ImportRequest,
+    cancel: Arc<AtomicBool>,
+    scratch_candidates: [PathBuf; 3],
+) -> ImportOutcome {
     if std::env::var_os("ORCH_TASK_ID").is_some() || std::env::var_os("ORCH_AGENT_ID").is_some() {
         return outcome(2, "import is an owner-only offline operation");
     }
@@ -899,9 +904,10 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
     if resolved_dest.starts_with(&source) {
         return outcome(2, "destination must be outside the source project");
     }
+    let mut scratch_exclusions = vec![resolved_dest];
     for record_path in [&request.data_home, &request.data_home.join("projects")] {
         match future_destination(record_path) {
-            Ok(home) if !home.starts_with(&source) => (),
+            Ok(home) if !home.starts_with(&source) => scratch_exclusions.push(home),
             _ => return outcome(2, "project record home must be outside the source project"),
         }
     }
@@ -918,19 +924,6 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         Ok(_) => return outcome(2, "project record conflicts with the import destination"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return outcome(2, "cannot inspect project record"),
-    }
-    match request.tmp_dir.canonicalize() {
-        Ok(scratch)
-            if !scratch.starts_with(&source)
-                && !scratch.starts_with(&resolved_dest)
-                && !future_destination(&request.data_home)
-                    .is_ok_and(|home| scratch.starts_with(home)) => {}
-        _ => {
-            return outcome(
-                2,
-                "import scratch must be outside source and destination state",
-            );
-        }
     }
     if source.to_str().is_none() {
         return outcome(
@@ -1160,7 +1153,8 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
         }
     }
     let mut options = preflight::Options::new(budget.clone());
-    options.scratch_exclusions = vec![resolved_dest];
+    options.scratch_exclusions = scratch_exclusions;
+    options.scratch_candidates = scratch_candidates;
     options.assume_stopped = request.assume_stopped.iter().cloned().collect();
     options.cancel = cancel.clone();
     let prepared =
@@ -1173,6 +1167,11 @@ async fn execute(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutco
             // one's refusal is only where the missing room showed.
             Err(preflight::PreflightError::Memory(failure)) => {
                 return memory_outcome(budget.failure().unwrap_or(failure));
+            }
+            Err(error @ preflight::PreflightError::ScratchUnavailable { .. })
+                if !cancel.load(Ordering::Relaxed) =>
+            {
+                return outcome(2, &format!("{error}; no import batches admitted"));
             }
             Err(_) => {
                 return outcome(
@@ -2615,7 +2614,7 @@ mod native_tests {
                 source: source.clone(),
                 data_home: root.path().join("home"),
                 data_dir: Some(destination.clone()),
-                tmp_dir: tmp,
+                tmp_dir: tmp.clone(),
                 socket: None,
                 dry_run: false,
                 resume: false,
@@ -2624,6 +2623,7 @@ mod native_tests {
                 memory_limit: None,
             },
             cancel.clone(),
+            std::array::from_fn(|_| tmp.clone()),
         ));
         let codec = tokio::time::timeout(FRESH_COMPLETION_HOOK_TIMEOUT, codec)
             .await
@@ -2951,7 +2951,12 @@ mod native_tests {
         let replay = request();
         // Abort the owned worker directly to model runtime shutdown; dropping
         // import_offline alone already leaves that worker draining.
-        let task = tokio::spawn(execute(replay, Arc::new(AtomicBool::new(false))));
+        let candidates = std::array::from_fn(|_| replay.tmp_dir.clone());
+        let task = tokio::spawn(execute(
+            replay,
+            Arc::new(AtomicBool::new(false)),
+            candidates,
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(5), observed)
             .await
             .unwrap()
@@ -3030,6 +3035,67 @@ mod native_tests {
     }
     async fn run(request: ImportRequest) -> ImportOutcome {
         import_offline(request, Arc::new(AtomicBool::new(false))).await
+    }
+
+    #[tokio::test]
+    async fn import_scratch_falls_through_a_missing_or_protected_preferred_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_a", "run_a", 5);
+        let alias = root.path().join("source-alias");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+
+        for preferred in [root.path().join("missing"), alias] {
+            let mut request = ledger_request(root.path(), &source, None, true, false);
+            request.tmp_dir = preferred.clone();
+            let candidates = [
+                preferred,
+                root.path().join("also-missing"),
+                root.path().join("tmp"),
+            ];
+            let result = execute(request, Arc::new(AtomicBool::new(false)), candidates).await;
+            assert_eq!(result.exit_code, 0, "{}", result.detail);
+            assert_eq!(
+                std::fs::read_dir(root.path().join("tmp")).unwrap().count(),
+                0
+            );
+        }
+
+        assert!(!root.path().join("destination").exists());
+        assert!(!root.path().join("unused").exists());
+        assert!(!source.join(".orch-project").exists());
+    }
+
+    #[tokio::test]
+    async fn import_scratch_exhaustion_refuses_before_writing_and_redacts_the_cause() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_a", "run_a", 5);
+        let file = root.path().join("synthetic-private-scratch-name");
+        std::fs::write(&file, "synthetic-private-scratch-bytes").unwrap();
+        let home = root.path().join("unused");
+        std::fs::create_dir(&home).unwrap();
+        let home_alias = root.path().join("home-alias");
+        std::os::unix::fs::symlink(&home, &home_alias).unwrap();
+
+        for dry_run in [true, false] {
+            let mut request = ledger_request(root.path(), &source, None, dry_run, false);
+            request.tmp_dir = file.clone();
+            let candidates = [file.clone(), source.clone(), home_alias.clone()];
+            let result = execute(request, Arc::new(AtomicBool::new(false)), candidates).await;
+
+            assert_eq!(result.exit_code, 2);
+            assert_eq!(
+                result.detail,
+                "cannot create import planner scratch (cannot open an anonymous file: not a directory); no import batches admitted"
+            );
+            assert!(!result.report_json.contains("synthetic-private-scratch"));
+            assert_eq!(result.imported, 0);
+            assert!(!result.unfinished);
+            assert!(!root.path().join("destination").exists());
+            assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+            assert!(!source.join(".orch-project").exists());
+        }
     }
 
     #[tokio::test]
@@ -5258,7 +5324,6 @@ mod native_tests {
     /// The files are JSON, which the YAML readers accept.
     fn recoverable_source(root: &Path, groups: usize) -> (PathBuf, PathBuf) {
         let orch = root.join("source/.orchestry");
-        // The offline import canonicalises its scratch directory, so it must exist.
         std::fs::create_dir_all(root.join("tmp")).unwrap();
         let mut running = serde_json::Map::new();
         for i in 0..groups {
