@@ -12,6 +12,11 @@ mod expiry;
 mod finish;
 pub mod import_integrity;
 mod memory;
+#[allow(
+    dead_code,
+    reason = "T23 restore staging stays switched off pending first-use admission"
+)]
+pub(crate) mod restore;
 pub(crate) mod statement_cache;
 pub use memory::SqliteMemory;
 mod growth;

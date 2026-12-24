@@ -1,0 +1,1 @@
+Lay more groundwork for restoring SQLite backups: build the restored state under a private scratch name, with a new generation and lineage and no run left leased, without reading or writing live blobs or changing the live state; a backup at an older known schema is migrated on the staged copy first.

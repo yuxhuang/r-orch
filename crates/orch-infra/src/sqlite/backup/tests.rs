@@ -3,7 +3,7 @@ use crate::{
     blob::DiskBlobStore,
     data_dir::{
         Holder, LockKind,
-        backup::validate_backup_inventory,
+        backup::{restore, validate_backup_inventory},
         confined::{
             OWNED_DIR_EXIT_AFTER_MKDIR, OWNED_DIR_FAULT, OwnedDirStep, PUBLICATION_FAULT,
             PublicationPhase,
@@ -1108,4 +1108,30 @@ fn a_later_copy_preserves_lookalikes_and_damaged_prior_backups() {
     assert_eq!(fs::read(invalid.join(MANIFEST)).unwrap(), b"incomplete");
     manifest_matches(&backups.join(&healthy.directory), &healthy);
     manifest_matches(&backups.join(&later.directory), &later);
+}
+
+/// The restore's check takes exactly what the copy returns and publishes.
+#[test]
+fn the_restore_check_takes_the_copys_entries() {
+    let f = Fixture::new();
+    let hash = f.create_blob(b"synthetic attachment");
+    let writer = f.writer();
+    register(&writer, "p", &hash, b"synthetic attachment".len());
+    attachment(&writer, &hash);
+    let copy = f.copy().unwrap();
+    let root = f.backups().join(&copy.directory);
+    let dir = ConfinedDir::open(&root).unwrap();
+    let files: Vec<_> = copy
+        .files
+        .iter()
+        .map(|file| restore::Entry {
+            name: &file.name,
+            size: file.size,
+            sha256: &file.sha256,
+        })
+        .collect();
+    let verify = || restore::verify(&dir, restore::Kind::Full, copy.schema_version, &files);
+    verify().unwrap();
+    fs::write(root.join(blob_name(&hash)), b"synthetic attachmenT").unwrap();
+    assert!(verify().is_err());
 }

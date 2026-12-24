@@ -1,0 +1,430 @@
+//! Switched-off T23 restore staging: R138 step 2. Nothing calls this.
+//!
+//! The whole restored state is built below `restore-staging-<random>/` in the
+//! data directory, and the empty directory for the replaced state is made. No
+//! marker is written, nothing is moved and no database at a live name is opened.
+//! A failure leaves what was built: R138 has the next command or start remove it
+//! unread, and that is not built.
+//!
+//! The staged copy is the one database written and the scratch directory holds
+//! the one blob tree written. No live blob is read or written (R124).
+use super::{
+    ConnectionRole, Result, SqliteError, Synchronous, migrations::migrate, open_connection,
+};
+use crate::{
+    blob::BlobHash,
+    data_dir::{
+        DataDir, Holder, LockKind,
+        backup::restore::{self, Entry, Kind},
+        confined::{ConfinedDir, ConfinedError, FileAccess},
+    },
+};
+use jiff::Timestamp;
+use orch_core::{clock::iso_from_epoch_ms, store::leases::Lease};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, types::ValueRef};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    io::{self, Read, Write},
+    os::fd::{AsFd, BorrowedFd},
+    path::Path,
+    time::Duration,
+};
+
+mod close;
+
+/// The staged file and the `daemon_config` key that hold the generation.
+const GENERATION: &str = "generation";
+/// The most that is read of either before it is refused.
+const GENERATION_BYTES: u64 = 64;
+
+/// What restore step 1 established. Staging takes it as given, apart from the
+/// backup's files, which it checks again, and writes nothing unless all holds.
+pub(crate) struct Preconditions<'a> {
+    /// R76: the backup, and what its manifest says it holds.
+    pub backup: &'a ConfinedDir,
+    pub kind: Kind,
+    pub schema_version: u32,
+    pub files: &'a [Entry<'a>],
+    /// R117: no two task ids of one fold key, the index that keeps them so, and
+    /// no workspace a task may not own; the adopted ones listed and disclosed.
+    pub task_ids_and_workspaces_checked: bool,
+    /// R100: no process that either state records is alive.
+    pub no_recorded_process_alive: bool,
+    /// R78, R133 and D-1: disclosed and confirmed.
+    pub confirmed: bool,
+    /// B11: the backup's size fits above the disk floor.
+    pub space_checked: bool,
+    /// R77.
+    pub generations: Generations,
+}
+
+/// R77: the highest generation number each record holds, 0 where it holds none.
+/// The stored generation is a fresh id and not this number.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Generations {
+    pub replaced_file: u64,
+    pub replaced_database: u64,
+    pub backup: u64,
+}
+
+impl Generations {
+    fn next(self) -> Result<u64> {
+        self.replaced_file
+            .max(self.replaced_database)
+            .max(self.backup)
+            .checked_add(1)
+            .ok_or_else(|| refused("no generation is left above the highest recorded"))
+    }
+}
+
+/// What a marker (R138 step 3) and the restore's report need from staging.
+#[derive(Debug)]
+pub(crate) struct Staged {
+    /// The scratch directory's name in the data directory.
+    pub directory: String,
+    /// The empty directory's name below `backups/`.
+    pub pre_restore: String,
+    /// R77: one above the highest number recorded. Nothing stores it.
+    pub number: u64,
+    /// The new generation, as `daemon_config` and the `generation` file hold it.
+    pub generation: String,
+    pub lineage: String,
+    pub database_sha256: String,
+    /// Each ended lease with its project.
+    pub ended: Vec<(String, Lease)>,
+}
+
+/// The points at which a test changes or fails the staging.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Point {
+    Verified,
+    Stamped,
+    Hashed,
+    ReadBack,
+    Written,
+}
+
+/// Every sync staging itself owes goes through one of these, so that a test can
+/// see which descriptors were synced and fail any one of them.
+type Fsync<'a> = &'a mut dyn FnMut(BorrowedFd<'_>) -> io::Result<()>;
+
+/// The caller holds `data` under the restore lock from step 1 on.
+pub(crate) fn stage(data: &DataDir, pre: &Preconditions<'_>, now_ms: i64) -> Result<Staged> {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    stage_at(
+        data,
+        pre,
+        now_ms,
+        format!("restore-staging-{}", nanoid::nanoid!(32, &HEX)),
+        &mut |fd| nix::unistd::fsync(fd).map_err(io::Error::from),
+        #[cfg(test)]
+        &mut |_, _| Ok(()),
+    )
+}
+
+fn stage_at(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    now_ms: i64,
+    directory: String,
+    fsync: Fsync<'_>,
+    #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
+) -> Result<Staged> {
+    if !(pre.task_ids_and_workspaces_checked
+        && pre.no_recorded_process_alive
+        && pre.confirmed
+        && pre.space_checked)
+    {
+        return Err(refused("a check of restore step 1 is not established"));
+    }
+    let number = pre.generations.next()?;
+    let at = Timestamp::from_millisecond(now_ms).map_err(|e| refused(e.to_string()))?;
+    let pre_restore = format!("pre-restore-{}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
+    restore::verify(pre.backup, pre.kind, pre.schema_version, pre.files)
+        .map_err(|e| refused(e.to_string()))?;
+
+    let root = data.root();
+    let staging = root.create_dir(&directory)?;
+    let path = data.database_path().with_file_name(&directory);
+    #[cfg(test)]
+    probe(Point::Verified, &path)?;
+    restore::copy_into(pre.backup, pre.kind, pre.files, &staging)
+        .map_err(|e| refused(e.to_string()))?;
+    upgrade(&staging, &path, now_ms)?;
+
+    let full = pre.kind == Kind::Full;
+    let database = path.join("orch.db");
+    root.check_child_dir(&directory, &staging)?;
+    let (lineage, generation, ended) = stamp(&database, now_ms, full.then_some(pre.files))?;
+    #[cfg(test)]
+    probe(Point::Stamped, &path)?;
+
+    // SQLite has closed the database. Read it back between two equal hashes,
+    // with nothing but staged members beside it both times.
+    let members: &[&str] = if full {
+        &["blobs", "orch.db", "repos"]
+    } else {
+        &["orch.db"]
+    };
+    let seal = || -> Result<String> {
+        root.check_child_dir(&directory, &staging)?;
+        if staging.list()? != members.iter().map(OsString::from).collect::<Vec<_>>() {
+            return Err(refused("an entry that is not a staged member is left"));
+        }
+        hash_database(&staging)
+    };
+    let database_sha256 = seal()?;
+    #[cfg(test)]
+    probe(Point::Hashed, &path)?;
+    read_back(&database, &lineage, &generation)?;
+    #[cfg(test)]
+    probe(Point::ReadBack, &path)?;
+    if seal()? != database_sha256 {
+        return Err(refused("the staged database changed between its hashes"));
+    }
+
+    staging
+        .create_file(GENERATION)?
+        .write_all(generation.as_bytes())?;
+    staging.create_dir("spool")?;
+    #[cfg(test)]
+    probe(Point::Written, &path)?;
+    if read_generation(&staging)? != generation {
+        return Err(refused(
+            "the generation file does not hold what was written",
+        ));
+    }
+    sync_tree(&staging, fsync)?;
+    fsync(root.as_fd())?;
+
+    let backups = root.ensure_dir("backups")?;
+    // Exclusive creation, so it is empty.
+    let replaced = backups.create_dir(&pre_restore)?;
+    for dir in [&replaced, &backups, root] {
+        fsync(dir.as_fd())?;
+    }
+    Ok(Staged {
+        directory,
+        pre_restore,
+        number,
+        generation,
+        lineage,
+        database_sha256,
+        ended,
+    })
+}
+
+/// Bring the staged copy up with the shipped migrations. The runner works on a
+/// data directory, so the copy is lent one of its own inside the scratch
+/// directory. The runner's lock and its copy from before the migration land
+/// there, and all of it is removed again. A copy at the current schema has its
+/// recorded history checked and nothing else.
+fn upgrade(staging: &ConfinedDir, path: &Path, now_ms: i64) -> Result<()> {
+    const WORK: &str = "upgrade";
+    let work = staging.create_dir(WORK)?;
+    staging.rename("orch.db", &work, "orch.db")?;
+    {
+        let data = DataDir::acquire(
+            &path.join(WORK),
+            &Holder {
+                kind: LockKind::Restore,
+                pid: std::process::id(),
+                started_at: iso_from_epoch_ms(now_ms),
+                binary_version: env!("CARGO_PKG_VERSION").into(),
+                executable: "restore-staging".into(),
+            },
+        )
+        .map_err(|e| refused(e.to_string()))?;
+        // SQLite opens the database by name.
+        staging.check_child_dir(WORK, data.root())?;
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Full)?;
+        migrate(&data, &mut conn)?;
+        single_file(&conn)?;
+    }
+    work.rename("orch.db", staging, "orch.db")?;
+    work.remove_contents()?;
+    Ok(staging.remove_empty_child(WORK, &work)?)
+}
+
+/// A rollback journal, gone at commit: the one file is then the whole database.
+fn single_file(conn: &Connection) -> Result<()> {
+    let journal: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+    if journal != "delete" {
+        return Err(refused("the staged database kept its log"));
+    }
+    Ok(())
+}
+
+/// The lineage, the generation and the ended leases, each with its project.
+type Stamp = (String, String, Vec<(String, Lease)>);
+
+/// In one transaction: every lease ended and its run closed, a new lineage and a
+/// new generation. Then the checks, and a close that leaves no log.
+fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Stamp> {
+    let mut conn = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    single_file(&conn)?;
+    conn.pragma_update(None, "synchronous", 2)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Before the lineage changes, so an error leaves the copy as it was.
+    let ended = close::end_leases(&tx, now_ms)?;
+    let lineage: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    let replaced = tx.execute(
+        "UPDATE daemon_config SET value=?1, revision=revision+1 WHERE key='lineage'",
+        [&lineage],
+    )?;
+    if replaced != 1 {
+        return Err(refused("the backup's database holds no lineage"));
+    }
+    let generation = nanoid::nanoid!();
+    tx.execute(
+        "INSERT INTO daemon_config(key,value,revision) VALUES('generation',?1,1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=revision+1",
+        [&generation],
+    )?;
+    tx.commit()?;
+    check(&conn, full)?;
+    conn.close().map_err(|(_, error)| error)?;
+    Ok((lineage, generation, ended))
+}
+
+/// The generation the file in `dir` holds: one id as `nanoid` makes it by
+/// default, with nothing before or after.
+fn read_generation(dir: &ConfinedDir) -> Result<String> {
+    let mut bytes = Vec::new();
+    dir.open_file(GENERATION, FileAccess::Untrusted)?
+        .take(GENERATION_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|id| {
+            id.len() == 21
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .ok_or_else(|| refused("the generation file holds no generation"))
+}
+
+/// `quick_check`, `foreign_key_check` and, for a full backup, that the copied
+/// blobs are the registered ones and every reference has a registration.
+fn check(conn: &Connection, full: Option<&[Entry<'_>]>) -> Result<()> {
+    let mut statement = conn.prepare("PRAGMA quick_check")?;
+    let mut rows = statement.query([])?;
+    if !rows
+        .next()?
+        .is_some_and(|r| r.get_ref(0).ok() == Some(ValueRef::Text(b"ok")))
+        || rows.next()?.is_some()
+    {
+        return Err(refused("the staged database fails quick_check"));
+    }
+    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(refused("the staged database fails foreign_key_check"));
+    }
+    let Some(files) = full else {
+        return Ok(());
+    };
+    let copied = files
+        .iter()
+        .filter(|file| file.name != "orch.db")
+        .map(|file| (file.sha256.to_owned(), i64::try_from(file.size).ok()))
+        .collect::<BTreeSet<_>>();
+    let registered = conn
+        .prepare("SELECT sha256, size FROM blobs")?
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, Some(r.get::<_, i64>(1)?)))
+        })?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    if copied != registered {
+        return Err(refused("the copied blobs are not the registered ones"));
+    }
+    // The same references as the backup's own check in `sqlite/backup.rs`.
+    let dangling: bool = conn.query_row(
+        "SELECT EXISTS (
+           SELECT 1 FROM task_blob_refs r WHERE NOT EXISTS (
+             SELECT 1 FROM blobs b WHERE (b.project_id,b.sha256,b.size)=(r.project_id,r.sha256,r.size))
+           UNION ALL
+           SELECT 1 FROM entity_blob_refs r WHERE NOT EXISTS (
+             SELECT 1 FROM blobs b WHERE (b.project_id,b.sha256,b.size)=(r.project_id,r.sha256,r.size))
+           UNION ALL
+           SELECT 1 FROM retry_blob_refs r WHERE NOT EXISTS (
+             SELECT 1 FROM blobs b WHERE (b.project_id,b.sha256,b.size)=(r.project_id,r.sha256,r.size))
+           UNION ALL
+           SELECT 1 FROM task_attachments r WHERE NOT EXISTS (
+             SELECT 1 FROM blobs b WHERE (b.project_id,b.sha256)=(r.project_id,r.sha256))
+           UNION ALL
+           SELECT 1 FROM run_events r WHERE CASE WHEN substr(ltrim(r.payload,char(9,10,13,32)),1,1)='[' THEN
+             NOT (json_array_length(r.payload)=2 AND json_extract(r.payload,'$[0]') IS 'orch.event.blob.v1'
+               AND EXISTS (SELECT 1 FROM blobs b WHERE b.project_id=r.project_id
+                 AND b.sha256=json_extract(r.payload,'$[1]')))
+             ELSE 0 END
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    if dangling {
+        return Err(refused("a blob reference has no registration"));
+    }
+    Ok(())
+}
+
+/// Open the closed file once more and hold it to what was written.
+fn read_back(database: &Path, lineage: &str, generation: &str) -> Result<()> {
+    let conn = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    // A longer value is not read; it equals no generation.
+    let found: (String, Option<String>, i64) = conn.query_row(
+        "SELECT (SELECT value FROM daemon_config WHERE key='lineage'),
+                (SELECT value FROM daemon_config
+                 WHERE key='generation' AND length(CAST(value AS BLOB))<=?1),
+                (SELECT count(*) FROM leases)",
+        [GENERATION_BYTES as i64],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    conn.close().map_err(|(_, error)| error)?;
+    if found != (lineage.to_owned(), Some(generation.to_owned()), 0) {
+        return Err(refused(
+            "the staged database does not hold what was written",
+        ));
+    }
+    Ok(())
+}
+
+fn hash_database(staging: &ConfinedDir) -> Result<String> {
+    let mut file = staging.open_file("orch.db", FileAccess::Untrusted)?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    Ok(BlobHash::from_digest(digest.finalize().into()).to_string())
+}
+
+/// Sync every file and directory below and including `dir`. The tree is the
+/// staged layout, a few levels deep.
+fn sync_tree(dir: &ConfinedDir, fsync: Fsync<'_>) -> Result<()> {
+    for name in dir.list()? {
+        match dir.open_dir(&name) {
+            Ok(child) => sync_tree(&child, fsync)?,
+            Err(ConfinedError::WrongType(_)) => {
+                fsync(dir.open_file(&name, FileAccess::Untrusted)?.as_fd())?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(fsync(dir.as_fd())?)
+}
+
+fn refused(message: impl Into<String>) -> SqliteError {
+    io::Error::other(format!("restore staging refused: {}", message.into())).into()
+}
+
+#[cfg(test)]
+mod tests;
