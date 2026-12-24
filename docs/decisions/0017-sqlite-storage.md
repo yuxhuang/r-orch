@@ -326,7 +326,7 @@ across a crash, lists that do not load everything, and a retried request that ru
     a 1.0 source, an export file, a backup's manifest or a row of an imported or restored database is data in a
     column. Below the data directory, in a backup and in the data home's `projects/`, a path component is a
     fixed name of the layout, 64 hex digits of a SHA-256 the daemon computed (or its first two, as a shard
-    directory), or a name the daemon generated; an export is one file and holds no path at all. A run's event
+    directory), or a name the daemon generated. Archive entries follow that same backup layout. A run's event
     file (decision 12) is named by the SHA-256 over a fixed label, the project id and the run id, each id
     preceded by its length; a project's record by the SHA-256 of its id. One module in `orch-infra` reaches
     every such file, and writes the pointer file in the project directory: it opens the root once and then goes
@@ -335,8 +335,8 @@ across a crash, lists that do not load everything, and a retried request that ru
     from elsewhere (an import source, a backup being restored) and before any append; reads below the data
     directory rely on the hash check instead, so that a hard-link snapshot of the directory does not stop the
     daemon. The importer reads its source the same way, by listing, and opens nothing that a document names. A
-    pid, a workspace path or a project directory read from a 1.0 source or an export is never acted on: an
-    import writes no lease and no intent and signals nothing. A backup's process records can make a
+    pid, a workspace path or a project directory read from a 1.0 source is inert data. The legacy
+    importer writes no lease or intent and signals nothing. A backup's process records can make a
     restore refuse and report. When asked to stop runs, a restore stops only the processes that the
     replaced state of this directory records (R100). The spec's
     [Filesystem names](../specs/2026-11-20-sqlite-storage.md#filesystem-names) holds the contract and test
@@ -358,8 +358,8 @@ across a crash, lists that do not load everything, and a retried request that ru
     project's own state. It lists each existing workspace it would adopt under a restored task's exact
     id, discloses that trust and its risk, and proceeds on R78's typed confirmation or `--yes`.
     A backup made elsewhere can name an existing workspace, which the task's next run can enter and its
-    cleanup can remove. Restore still refuses a match under a different spelling, and import from an
-    export still refuses any matching name (R117). T23 owes the switched-off synthetic test
+    cleanup can remove. Restore refuses a match under a different spelling. Archive import applies
+    the same restore checks and consent (R117). T23 owes the switched-off synthetic test
     `db_backup_restore::restore_lists_the_workspaces_it_adopts_and_needs_confirmation`. Real-data restore,
     command wiring, #316, #596 and any new flag or format require separate authorization. This decision
     answers the security review's finding S2, which showed the first layout (`blobs/events/ab/<run id>`) leaving the data directory
@@ -369,9 +369,8 @@ across a crash, lists that do not load everything, and a retried request that ru
     on a capability-style crate such as `cap-std` before it settles on `nix`, and the contract is the same
     either way.
 
-21. **Input from outside is measured before anything is built from it.** A 1.0 source file and an export
-    file are content from elsewhere, whatever directory the owner named. Every limit on them is checked on
-    the bytes or on a parser's events, by code whose memory and stack do not depend on what the input says
+21. **Input from outside is measured before anything is built from it.** A 1.0 source file is content from
+    elsewhere, whatever directory the owner named. Each limit is checked on the bytes or a parser's events, by code whose memory and stack do not depend on what the input says
     about itself, and no limit is a deadline. For a 1.0 document the limits are bytes, nesting depth, node
     count, aliases, and the nodes and bytes of the document as expanded, with one budget for every
     expansion whether an alias stands as a value or under a merge key; an explicit YAML tag is refused. The
@@ -384,18 +383,9 @@ across a crash, lists that do not load everything, and a retried request that ru
     that. Whether such a `config.yml` is refused, with a statement that 1.0 read it, or is imported as the
     empty mapping is the spec's point T21-C1; the owner has not answered it, and the spec drafts the
     refusal from that point's default. An import checks its whole source, as its dry run does, before it
-    writes anything. An export is a SQLite file and is read as a hostile one, with the settings SQLite
-    documents for that case: its header is checked before SQLite opens it; the connection is its own,
-    read-only and immutable, in defensive mode, with the schema untrusted, triggers, views and extension
-    loading off, lowered run-time limits, a heap limit, an authorizer that allows only a fixed list of
-    statements and a progress handler; `quick_check` runs first; the file's schema is compared with the one
-    this binary writes and never adopted; rows are copied by fixed statements into a database made by the
-    binary's own migrations, so the destination's constraints judge every row; blob bytes arrive in chunks of
-    at most 1 MiB. That database is built under a scratch name and renamed into place only when everything
-    has passed, so an import from an export is all or nothing. The spec's "Import bounds" is the contract and
-    holds the numbers and the test vectors. This decision answers the security review's finding S1, which
-    showed a 40,001-byte document of depth 20,000 and a 412-byte document standing for 100,000,000 scalars
-    inside the first draft's byte bound.
+    writes anything. The spec's "Import bounds" holds the limits and test vectors. This decision
+    answers security review finding S1. A 40,001-byte document could nest 20,000 deep and a 412-byte
+    document could expand to 100,000,000 scalars inside the first draft's byte bound.
 
 22. **A cutover refuses while 1.0 work may still run, and a 1.0 run after it is detected.** 1.0's own recovery
     keeps a local entry whose pid is alive and a remote entry whose peer is registered, and a 1.0 stop leaves
@@ -661,6 +651,16 @@ across a crash, lists that do not load everything, and a retried request that ru
     the isolation design of the owner's option C. The spec's "Claiming, filling and removing a task's directory" is the
     contract and holds the vectors.
 
+### Packed backup for export (owner, 2026-12-24)
+
+The owner replaced the separate export format with a packed backup. O1 gives 1.1 one project
+per data directory. Take a consistent SQLite copy, the blobs it names, and one manifest with
+file hashes. Export packs it into an uncompressed 0600 archive and gives one line of notice.
+Import into a data directory without a database uses confined extraction, the exact backup
+layout and hash verification, followed by restore with confirmation and a new lineage.
+The whole database carries SQL history, which grants no old-lineage authority.
+[The storage spec](../specs/2026-11-20-sqlite-storage.md#an-export-file) specifies R80 and R113 to R115.
+
 ## Alternatives considered
 
 - **Keep files and add indexes, a journal and file locks.** Each 2.0 need (atomic claim, fencing, paging,
@@ -727,15 +727,8 @@ across a crash, lists that do not load everything, and a retried request that ru
 - **Run the parsers in a child process under operating-system limits.** A second defence worth having some
   day, and not a portable one: the review could not set a data-size limit on macOS. The budgets hold by
   construction on both platforms.
-- **An export that is not a SQLite file (rows as JSON lines in an archive).** No SQLite on hostile bytes, at
-  the price of a second serialisation of every table that must keep integers, nulls and blobs exact for gate
-  line 4. SQLite documents how to read a file from elsewhere, and decision 21 follows it.
-- **Trust an export because its manifest's hashes agree.** The file's author wrote the manifest too. It finds
-  damage; it is not a reason to skip a check.
-- **Attach the export to the writer and copy with `INSERT ... SELECT`.** Fast and short, and it puts a
-  hostile schema on the connection that owns the destination.
-- **Load an export into `orch.db` directly, with a resume.** A refusal at the last row would leave a database
-  that is neither a project nor nothing. A scratch name and one rename need no resume.
+- **A separate logical export format.** A second row and blob encoding adds a reader, inventory
+  and fidelity proofs even though 1.1 has one project per database. The owner chose a packed backup.
 - **Close in-flight 1.0 state without looking at any process.** The first answer to the security review: no
   value of a source then chooses a process to examine. A run still at work on this machine or on a peer is
   then dispatched again, in the same workspace or with a second merge. Refusing costs a blocked import when
@@ -766,7 +759,7 @@ across a crash, lists that do not load everything, and a retried request that ru
   a live name beside the new database, which is the layout that both commands must refuse, and nothing
   could finish the restore. Rejected for a check that reads files only: the staged file is read back
   before the marker is written, and its hash is compared afterwards.
-- **Open it read-only and immutable, as the export reader does, or call the check's own leftovers
+- **Open it read-only and immutable, or call the check's own leftovers
   expected.** The first rests on what such a connection does with a database in write-ahead-log format
   in the bundled build, which the spec's F13 records from a report that is not yet delivered or
   reviewed; the second rests on what an interrupted connection leaves in a log. Neither is adopted,
@@ -974,16 +967,14 @@ across a crash, lists that do not load everything, and a retried request that ru
   refuses to append to an event file that has a second link, since the append would change the snapshot.
 - A 1.0 document that a person edited to hold an explicit tag, to nest deeper than 64 or to expand past 4 MiB
   was readable by 1.0 and stops the import, by name and before anything is written; the owner changes the
-  document or keeps the project on 1.0. An import reads its source twice. An import from an export that is
-  interrupted starts again. An export cannot be read by a build of another schema version, and reading one
-  rests on SQLite's own handling of a hostile file under the settings of decision 21, which this project
-  configures and does not prove.
+  document or keeps the project on 1.0. A legacy import reads its source twice.
+- Archive import uses the same trust, scope and confirmation as restore. The mode 0600 archive still
+  contains private project data, including machine details. The manifest detects file damage.
 - Two task ids that differ only in the case of ASCII letters cannot live in one project, on any platform. 1.0's
   generated ids make that about 7 in 100,000 for a project of 3,000 tasks, and only a project kept on a
   filesystem that tells case apart can hold such a pair; its import is refused, naming both, until the owner
-  removes one task with the 1.0 binary. An export is not imported for a project directory that already holds
-  a workspace under one of its tasks' names. Preparing and cleaning up a workspace list `workspaces/` once
-  each, which is a few thousand names at most.
+  removes one task with the 1.0 binary. Archive import uses the restore workspace consent. Preparing
+  and cleaning up a workspace list `workspaces/` once each, which is a few thousand names at most.
 - The data directory lives outside the project, so moving a project directory no longer moves its state. The
   pointer file and the record under the data home are what let the daemon find it again instead of offering a
   second import. `<project>/.orchestry/` must stay in place: it is still the handshake's project identity.
