@@ -1,8 +1,8 @@
 //! Q1 chronology is independent of source list position and millisecond projections.
 //! Variable-length planning values live in one anonymous file, not in the inventory.
+use super::memory::ByteRadix;
 use super::{ImportRun, preflight::PreflightError};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -41,8 +41,9 @@ pub(super) struct Planner {
     scratch: Option<Arc<File>>,
     len: u64,
     inputs: Vec<Input>,
-    // Task IDs here have already matched their bounded filesystem stems.
-    branches: BTreeMap<String, Span>,
+    // Task IDs here have already matched their bounded filesystem stems. `finish`
+    // puts them in ID byte order, the order the Runs' Task groups arrive in.
+    branches: Vec<(String, Span)>,
     exclusions: Vec<PathBuf>,
     candidates: [PathBuf; 3],
 }
@@ -75,7 +76,7 @@ impl Planner {
             scratch: None,
             len: 0,
             inputs: Vec::new(),
-            branches: BTreeMap::new(),
+            branches: Vec::new(),
             exclusions,
             candidates,
         }
@@ -147,9 +148,14 @@ impl Planner {
         Ok(span)
     }
 
+    /// Allocate exactly for the branches of `tasks` more Tasks.
+    pub(super) fn reserve_branches(&mut self, tasks: usize) {
+        self.branches.reserve_exact(tasks);
+    }
+
     pub(super) fn branch(&mut self, id: &str, branch: &str) -> Result<(), PreflightError> {
         let span = self.append(branch)?;
-        self.branches.insert(id.to_owned(), span);
+        self.branches.push((id.to_owned(), span));
         Ok(())
     }
 
@@ -222,11 +228,14 @@ impl Planner {
         // Flush delayed allocation failures while check still owns the whole
         // operation, before any destination mutation is admitted.
         file.sync_data()?;
-        // Branches do not participate in radix ordering. Check every stored
+        // Stable and linear in the ID bytes; of a repeated ID the last one stays
+        // last and wins below.
+        ByteRadix::sort(&mut self.branches, |(id, _)| id.as_bytes());
+        // Branches do not participate in the Run radix. Check every stored
         // span separately, including unmatched Tasks, before destination writes.
         // This adds one linear scratch pass with a fixed resident buffer.
         let mut buffer = [0; 16384];
-        for span in self.branches.values() {
+        for (_, span) in &self.branches {
             let mut offset = 0;
             while offset < span.len {
                 let n = buffer.len().min(span.len - offset);
@@ -244,7 +253,16 @@ impl Planner {
         // work. These binding import compatibility/budget rules require the
         // small stable radix pass below, rather than comparison sorting.
         let order = radix_order(file, &self.inputs)?;
-        let max_branch_id_bytes = self.branches.keys().map(String::len).max().unwrap_or(0);
+        let max_branch_id_bytes = self
+            .branches
+            .iter()
+            .map(|(id, _)| id.len())
+            .max()
+            .unwrap_or(0);
+        // Task groups arrive in ascending Task ID byte order (`field` keeps a
+        // prefix before its extensions), so one forward cursor finds each
+        // group's branch.
+        let mut next_branch = 0;
         // Fill the final source-order buffer directly. Optional rows followed
         // by collect would rely on iterator specialization to reuse storage.
         let mut result = vec![
@@ -259,7 +277,6 @@ impl Planner {
             };
             self.inputs.len()
         ];
-        let mut attempts = BTreeSet::new();
         let mut number = 0;
         for (index, &input_index) in order.iter().enumerate() {
             let run = &self.inputs[input_index];
@@ -268,7 +285,6 @@ impl Planner {
                     != Ordering::Equal
             {
                 number = 0;
-                attempts.clear();
             }
             number += 1;
             let last = match order.get(index + 1) {
@@ -279,26 +295,49 @@ impl Planner {
             };
             // An identity longer than every recorded Task ID cannot match a
             // branch. This is an exact length test, never identity truncation.
-            let branch = if last && run.task.len <= max_branch_id_bytes {
+            let mut branch = None;
+            if last && run.task.len <= max_branch_id_bytes {
                 let task = read_text(file, run.task)?;
-                self.branches.get(&task).copied()
-            } else {
-                None
-            };
+                while let Some((id, span)) = self.branches.get(next_branch)
+                    && *id <= task
+                {
+                    if *id == task {
+                        branch = Some(*span);
+                    }
+                    next_branch += 1;
+                }
+            }
             result[input_index] = Planned {
                 metadata: ImportRun {
                     number,
                     position: run.position,
-                    attempt: attempts.insert(run.attempt).then_some(run.attempt),
+                    attempt: None,
                     branch: None,
                 },
                 branch,
             };
         }
+        // An attempt counts once in a Task, on its first Run in chronological
+        // order. A stable radix of that order by attempt keeps ranks ascending
+        // within one attempt, so one Task's Runs of it are adjacent, the first
+        // one first. `rank + 1 - number` is the rank that starts the Task.
+        let attempts: Vec<_> = order
+            .iter()
+            .map(|&i| self.inputs[i].attempt.to_be_bytes())
+            .collect();
+        let mut previous = None;
+        for rank in ByteRadix::order(&attempts, |attempt| attempt.as_slice()) {
+            let input = order[rank];
+            let task_start = rank + 1 - result[input].metadata.number as usize;
+            let key = (attempts[rank], task_start);
+            if previous.replace(key) != Some(key) {
+                result[input].metadata.attempt = Some(self.inputs[input].attempt);
+            }
+        }
         // The returned rows no longer need the input spans. Release their
         // allocation rather than keeping a full-capacity empty inventory.
         self.inputs = Vec::new();
-        self.branches.clear();
+        self.branches = Vec::new();
         Ok(result)
     }
 }
@@ -477,6 +516,7 @@ fn instant(text: &str) -> Option<(jiff::Timestamp, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn planner() -> Planner {
         Planner::new(Vec::new(), std::array::from_fn(|_| std::env::temp_dir()))
@@ -553,7 +593,7 @@ mod tests {
         // Keep these patterns exhaustive. A new resident owner must be included
         // in the accounting. Candidate paths are fixed per invocation.
         // The only owned variable-length planning keys here are the bounded
-        // Task file stems in the branch map, independent of value sizes.
+        // Task file stems in the branch list, independent of value sizes.
         let Planner {
             scratch,
             len,
@@ -563,7 +603,7 @@ mod tests {
             candidates,
         } = &plan;
         let _: &Vec<Input> = inputs;
-        let _: &BTreeMap<String, Span> = branches;
+        let _: &Vec<(String, Span)> = branches;
         assert!(exclusions.is_empty());
         assert_eq!(
             candidates,
@@ -573,9 +613,12 @@ mod tests {
                 std::env::temp_dir()
             ]
         );
-        assert_eq!(branches.keys().map(String::len).sum::<usize>(), TASKS * 7);
         assert_eq!(
-            branches.values().map(|span| span.len).sum::<usize>(),
+            branches.iter().map(|(id, _)| id.len()).sum::<usize>(),
+            TASKS * 7
+        );
+        assert_eq!(
+            branches.iter().map(|(_, span)| span.len).sum::<usize>(),
             TASKS * (text.len() + 9)
         );
         assert_eq!(inputs.len(), 2 * TASKS + 1);
@@ -698,6 +741,80 @@ mod tests {
         ] {
             assert_eq!(result[id].metadata.number, number, "{id}");
             assert_eq!(result[id].metadata.attempt.is_some(), counted, "{id}");
+        }
+    }
+
+    #[test]
+    fn branches_given_in_any_order_reach_only_the_last_run_of_their_exact_task() {
+        // Byte-order neighbours: a prefix, an embedded NUL and an extension.
+        let tasks = ["b", "a", "a\0", "a-b", "ab", "d"];
+        let mut plan = planner();
+        for (task, branch) in [
+            ("zz", "unmatched-after"),
+            ("ab", "of-ab"),
+            ("a", "replaced"),
+            ("c", "unmatched-between"),
+            ("", "unmatched-before"),
+            ("a\0", "of-a-nul"),
+            ("b", "of-b"),
+            ("a", "of-a"),
+        ] {
+            plan.branch(task, branch).unwrap();
+        }
+        for (i, task) in tasks.iter().enumerate() {
+            plan.run(&run(&format!("run_{i}_z"), task, "2026-01-02T00:00:00Z", 0))
+                .unwrap();
+            plan.run(&run(&format!("run_{i}_a"), task, "2026-01-01T00:00:00Z", 1))
+                .unwrap();
+        }
+        let file = plan.file().unwrap();
+        let rows = plan.finish().unwrap();
+        let branches: Vec<_> = rows
+            .iter()
+            .map(|row| row.branch.map(|span| read_text(&file, span).unwrap()))
+            .collect();
+        let expected = [
+            Some("of-b"),
+            Some("of-a"),
+            Some("of-a-nul"),
+            None,
+            Some("of-ab"),
+            None,
+        ];
+        for (i, expected) in expected.into_iter().enumerate() {
+            assert_eq!(branches[2 * i].as_deref(), expected, "{:?}", tasks[i]);
+            assert_eq!(branches[2 * i + 1], None, "{:?}", tasks[i]);
+        }
+    }
+
+    #[test]
+    fn attempts_and_numbers_match_a_set_per_task_in_chronological_order() {
+        let tasks = ["t", "t\0", "ta", "u"];
+        let attempts = [0, 1, 256, 1 << 24, u32::MAX];
+        let mut plan = planner();
+        // (task, second, source index, attempt): coprime strides scatter tasks,
+        // times and attempts over the source order, with repeats of each.
+        let mut source = Vec::new();
+        for i in 0..240usize {
+            let task = tasks[(i * 7 + i / 11) % tasks.len()];
+            let second = (i * 37) % 53;
+            let attempt = attempts[(i * 13 + i / 17) % attempts.len()];
+            let started = format!("2026-01-01T00:00:{second:02}Z");
+            plan.run(&run(&format!("run_{i:03}"), task, &started, attempt))
+                .unwrap();
+            source.push((task, second, i, attempt));
+        }
+        let rows = plan.finish().unwrap();
+        let mut chronological = source.clone();
+        chronological.sort();
+        let mut numbers = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (task, _, index, attempt) in chronological {
+            let number = numbers.entry(task).or_insert(0u64);
+            *number += 1;
+            let counted = seen.insert((task, attempt)).then_some(attempt);
+            assert_eq!(rows[index].metadata.number, *number, "{index}");
+            assert_eq!(rows[index].metadata.attempt, counted, "{index}");
         }
     }
 

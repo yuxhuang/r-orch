@@ -1,11 +1,18 @@
 //! Read-side reconciliation. Never open names found inside an index or config.
 use super::*;
-use std::collections::BTreeSet;
+use serde::de::{Deserializer as _, MapAccess, Visitor};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 /// The source is bounded by one index's JSON budget. Entity files are checked one at
 /// a time; their contents are not accumulated across a directory.
 pub(super) struct IndexPlan {
-    entries: BTreeMap<String, (u64, Box<RawValue>)>,
+    /// In identity byte order, without repeats. The store's files are matched in
+    /// the same order, so one forward cursor finds each file's entry.
+    entries: Vec<IndexEntry>,
+    cursor: usize,
+    /// The lowest `REPORT_LIMIT` positions. Bounded by that constant and not by
+    /// the source, so each insert costs a constant number of comparisons.
     order: BTreeMap<u64, String>,
     next: u64,
     usable: bool,
@@ -14,6 +21,63 @@ pub(super) struct IndexPlan {
     /// The entries and the maps built from them stay on the selected ledger for as long as
     /// the plan does: until the store's files have been matched and `finish_index`.
     _hold: Option<crate::import::memory::Reservation>,
+}
+
+struct IndexEntry {
+    id: String,
+    /// One-based place in the index array.
+    position: u64,
+    /// `None` once a file of this identity has been seen.
+    entry: Option<Box<RawValue>>,
+}
+
+impl IndexPlan {
+    /// The entry for the file `stem`, taken at most once. Calls arrive in
+    /// ascending stem byte order (`Check::store`), so the cursor only moves
+    /// forward: every comparison consumes an entry or ends the call, which is
+    /// linear in the identity and stem bytes.
+    fn take(&mut self, stem: &[u8]) -> Option<(u64, Box<RawValue>)> {
+        while let Some(next) = self.entries.get_mut(self.cursor) {
+            match next.id.as_bytes().cmp(stem) {
+                Ordering::Less => self.cursor += 1,
+                Ordering::Equal => {
+                    self.cursor += 1;
+                    let position = next.position;
+                    return next.entry.take().map(|entry| (position, entry));
+                }
+                Ordering::Greater => break,
+            }
+        }
+        None
+    }
+}
+
+/// The string member `key` of one index entry, as a map of the entry's members
+/// would give it: the last of a repeated member, and none for an entry that is not
+/// an object or has a member name that does not decode. No map of the members is
+/// built, so one entry costs its bytes.
+fn identity(entry: &RawValue, key: &str) -> Option<String> {
+    struct Member<'k>(&'k str);
+    impl<'de> Visitor<'de> for Member<'_> {
+        type Value = Option<&'de RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an index entry")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(name) = map.next_key::<String>()? {
+                let value = map.next_value::<&'de RawValue>()?;
+                if name == self.0 {
+                    found = Some(value);
+                }
+            }
+            Ok(found)
+        }
+    }
+    let found = serde_json::Deserializer::from_str(entry.get())
+        .deserialize_map(Member(key))
+        .ok()??;
+    serde_json::from_str(found.get()).ok()
 }
 
 enum IndexRead {
@@ -33,7 +97,8 @@ impl Check<'_> {
         let name = OsStr::new("_index.json");
         let path = relative(&[OsStr::new(store.dir()), name]);
         let mut plan = IndexPlan {
-            entries: BTreeMap::new(),
+            entries: Vec::new(),
+            cursor: 0,
             order: BTreeMap::new(),
             next: 1,
             usable: false,
@@ -85,43 +150,42 @@ impl Check<'_> {
         let key = if store == Store::Context { "key" } else { "id" };
         // Extract identities without judging other fields. RawValue preserves
         // valid ignored numbers that a generic Value cannot represent.
-        let identities: Vec<_> = entries
-            .iter()
-            .map(|entry| {
-                serde_json::from_str::<BTreeMap<String, &RawValue>>(entry.get())
-                    .ok()
-                    .and_then(|map| {
-                        map.get(key)
-                            .and_then(|id| serde_json::from_str::<String>(id.get()).ok())
-                    })
-            })
-            .collect();
+        let identities: Vec<_> = entries.iter().map(|entry| identity(entry, key)).collect();
         // Whole-array precedence is part of R122, independent of entry order.
         if identities.iter().any(Option::is_none) {
             self.refuse(&path, "index_entry", None, None, "index entry has no string identity; 1.0 rebuilt such an index; after taking a copy, remove the index to accept id order");
             plan.stopped = true;
             return Ok(plan);
         }
-        let mut seen = BTreeSet::new();
-        for id in &identities {
+        let count = entries.len() as u64;
+        let mut sorted = Vec::with_capacity(entries.len());
+        for (position, (id, entry)) in identities.into_iter().zip(entries).enumerate() {
             self.cancelled()?;
-            let id = id.as_ref().expect("checked whole array");
-            if !seen.insert(id) {
-                self.refuse(&path, "index_duplicate", None, Some(bounded(id)), "repeated identity; 1.0 used such an index only if every entry was a complete entity of this directory's type, and otherwise rebuilt it; after taking a copy, remove the extra entry or remove the index to accept id order");
-                plan.stopped = true;
-                return Ok(plan);
-            }
+            sorted.push(IndexEntry {
+                id: id.expect("checked whole array"),
+                position: position as u64 + 1,
+                entry: Some(entry),
+            });
+        }
+        ByteRadix::sort(&mut sorted, |entry| entry.id.as_bytes());
+        self.cancelled()?;
+        // Equal identities are now adjacent and keep array order, so the lowest
+        // second member of such a pair is the first repeat in the array.
+        let repeated = sorted
+            .windows(2)
+            .filter(|pair| pair[0].id == pair[1].id)
+            .map(|pair| &pair[1])
+            .min_by_key(|entry| entry.position);
+        if let Some(entry) = repeated {
+            self.refuse(&path, "index_duplicate", None, Some(bounded(&entry.id)), "repeated identity; 1.0 used such an index only if every entry was a complete entity of this directory's type, and otherwise rebuilt it; after taking a copy, remove the extra entry or remove the index to accept id order");
+            plan.stopped = true;
+            return Ok(plan);
         }
         plan.usable = true;
-        plan.next = entries.len() as u64 + 1;
-        for (position, (id, entry)) in identities.into_iter().zip(entries).enumerate() {
-            plan.entries.insert(
-                id.expect("checked whole array"),
-                (position as u64 + 1, entry),
-            );
-        }
-        // The identity list, the set of seen names and the parsing of one entry are gone.
-        // What stays is the map of entries and their text, which the matching consumes.
+        plan.next = count + 1;
+        plan.entries = sorted;
+        // The identity list and the sort's scratch are gone. What stays is the sorted
+        // entries and their text, which the matching consumes.
         plan._hold = hold.split_off(kept);
         Ok(plan)
     }
@@ -173,9 +237,7 @@ impl Check<'_> {
     pub(super) fn index_invalid_file(&mut self, plan: &mut IndexPlan, stem: &[u8]) {
         // The file has already produced its refusal. It exists, so do not also
         // tell the owner that its index names a file that is missing.
-        if let Ok(stem) = std::str::from_utf8(stem) {
-            plan.entries.remove(stem);
-        }
+        plan.take(stem);
     }
 
     pub(super) fn index_file(
@@ -190,7 +252,7 @@ impl Check<'_> {
         }
         let id = std::str::from_utf8(stem).expect("validated ASCII stem");
         let path = format!("{store}/_index.json");
-        let position = match plan.entries.remove(id) {
+        let position = match plan.take(stem) {
             Some((position, entry)) => {
                 // Matching parses the document and its entry level by level into maps of
                 // owned names over borrowed members: admitted from what each holds.
@@ -240,11 +302,11 @@ impl Check<'_> {
             return;
         }
         let path = format!("{store}/_index.json");
-        for id in plan.entries.keys() {
+        for missing in plan.entries.iter().filter(|entry| entry.entry.is_some()) {
             self.note(
                 &path,
                 "index_missing_file",
-                Some(bounded(id)),
+                Some(bounded(&missing.id)),
                 "index entry has no entity file; skipped without opening its identity as a path",
             );
         }
@@ -430,5 +492,107 @@ mod tests {
                     .any(|f| f.rule == "index_unreadable")
             );
         }
+    }
+
+    fn entry_text(text: &str) -> Box<RawValue> {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn an_identity_is_what_a_map_of_the_members_would_give() {
+        for text in [
+            r#"{"id":"a"}"#,
+            r#"{"x":{"id":"nested"},"id":"a","y":[1e999]}"#,
+            r#"{"id":"first","id":"last"}"#,
+            r#"{"id":"first","id":2}"#,
+            r#"{"id":2,"id":"last"}"#,
+            r#"{"\u0069d":"escaped name"}"#,
+            r#"{"id":"a\u0000b"}"#,
+            r#"{"id":"\ud800"}"#,
+            r#"{"\ud800":1,"id":"a"}"#,
+            r#"{"key":"a"}"#,
+            r#"{}"#,
+            r#"[{"id":"a"}]"#,
+            r#""id""#,
+            r#"null"#,
+        ] {
+            let entry = entry_text(text);
+            let expected = serde_json::from_str::<BTreeMap<String, &RawValue>>(entry.get())
+                .ok()
+                .and_then(|map| {
+                    map.get("id")
+                        .and_then(|id| serde_json::from_str::<String>(id.get()).ok())
+                });
+            assert_eq!(identity(&entry, "id"), expected, "{text}");
+        }
+    }
+
+    fn index_of(check: &mut Check<'_>, ids: &[&str]) -> IndexPlan {
+        let dir = tempfile::tempdir().unwrap();
+        let entries: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+        std::fs::write(
+            dir.path().join("_index.json"),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        let level = Level {
+            dir: ConfinedDir::open(dir.path()).unwrap(),
+            names: vec![OsString::from("_index.json")],
+        };
+        check.index_plan(Store::Tasks, &level).unwrap()
+    }
+
+    #[test]
+    fn a_repeated_identity_is_the_first_repeat_of_the_array_not_of_the_byte_order() {
+        let options = Options::default();
+        let probe = crate::import::preflight::SystemProbe;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (ids, named) in [
+            (&["z", "b", "b", "a", "a"][..], "b"),
+            (&["a", "b", "c", "b", "a"][..], "b"),
+            (&["m", "m", "m"][..], "m"),
+            (&["a-b", "a", "a-b"][..], "a-b"),
+        ] {
+            let mut check = Check::new(&options, &probe, &runtime);
+            let mut plan = index_of(&mut check, ids);
+            assert!(plan.stopped && !plan.usable, "{ids:?}");
+            assert!(plan.take(named.as_bytes()).is_none());
+            let findings = &check.report.refusals.listed;
+            assert_eq!(findings.len(), 1, "{ids:?}");
+            assert_eq!(findings[0].rule, "index_duplicate");
+            assert_eq!(findings[0].observed.as_deref(), Some(named), "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn files_in_stem_order_take_their_entries_once_and_leave_the_rest_in_byte_order() {
+        let options = Options::default();
+        let probe = crate::import::preflight::SystemProbe;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut check = Check::new(&options, &probe, &runtime);
+        let mut plan = index_of(&mut check, &["c", "zz", "a-b", "b", "A", "a"]);
+        assert!(plan.usable);
+        assert_eq!(plan.next, 7);
+        // "0" precedes every entry, "a0" falls between two, "d" passes the
+        // missing "b" and "c" is not asked for twice.
+        let taken: Vec<_> = ["0", "a", "a-b", "a0", "c", "d"]
+            .into_iter()
+            .map(|stem| plan.take(stem.as_bytes()).map(|(position, _)| position))
+            .collect();
+        assert_eq!(taken, [None, Some(6), Some(3), None, Some(1), None]);
+        check.finish_index("tasks", plan);
+        let missing: Vec<_> = check
+            .report
+            .notes
+            .listed
+            .iter()
+            .filter(|f| f.rule == "index_missing_file")
+            .map(|f| f.observed.as_deref().unwrap())
+            .collect();
+        assert_eq!(missing, ["A", "b", "zz"]);
     }
 }

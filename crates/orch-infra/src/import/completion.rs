@@ -79,6 +79,12 @@ impl ImportComplete {
             file.validate()?;
             paths.push(file.path.clone());
         }
+        // `legacy_files` was bounded above, so an inventory of another length
+        // differs without being sorted, and what is sorted is at most six
+        // allowlisted paths.
+        if paths.len() != self.legacy_files.len() {
+            return Err("completion manifest inventory differs");
+        }
         paths.sort();
         if paths != self.legacy_files {
             return Err("completion manifest inventory differs");
@@ -108,6 +114,43 @@ mod tests {
             id
         );
     }
+    #[test]
+    fn completion_inventory_must_match_in_length_and_paths() {
+        let file = |path: &str| LegacyFile {
+            path: path.into(),
+            size: 1,
+            sha256: "a".repeat(64),
+        };
+        let record = ImportComplete {
+            version: 1,
+            project_id: "x".into(),
+            project_dir_dev: 1,
+            project_dir_ino: 2,
+            completed_at: 0,
+            legacy_files: LEGACY_PATHS.map(String::from).to_vec(),
+        };
+        let all = LEGACY_PATHS.map(file);
+        let mut reversed = all.to_vec();
+        reversed.reverse();
+        assert!(record.validate("x", &reversed).is_ok());
+        let mut extra = reversed.clone();
+        extra.extend((0..1000).map(|_| file("state.json")));
+        let mut repeated = reversed.clone();
+        repeated[0] = repeated[1].clone();
+        for files in [&all[..5], &extra[..], &repeated[..]] {
+            assert_eq!(
+                record.validate("x", files),
+                Err("completion manifest inventory differs")
+            );
+        }
+        // A malformed manifest is still named as such, whatever the length.
+        extra.push(file("../state.json"));
+        assert_eq!(
+            record.validate("x", &extra),
+            Err("invalid legacy file manifest")
+        );
+    }
+
     #[test]
     fn completion_rejects_duplicate_fields_and_unknown_version() {
         assert!(serde_json::from_str::<ImportComplete>(r#"{"version":1,"version":1,"project_id":"x","project_dir_dev":1,"project_dir_ino":2,"completed_at":0,"legacy_files":[]}"#).is_err());
@@ -479,10 +522,15 @@ pub(crate) fn verify_records(
     let Some((complete, mut files)) = read_records(tx, project)? else {
         return Err(Refusal::Integrity.into());
     };
+    // `read_records` returns at most `LEGACY_PATHS.len()` manifests, so after
+    // this both sorts are over at most six rows.
+    if &complete != expected || files.len() != expected_files.len() {
+        return Err(Refusal::Integrity.into());
+    }
     let mut wanted = expected_files.to_vec();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     wanted.sort_by(|a, b| a.path.cmp(&b.path));
-    if &complete != expected || files != wanted {
+    if files != wanted {
         return Err(Refusal::Integrity.into());
     }
     Ok(())

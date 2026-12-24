@@ -536,7 +536,23 @@ impl ByteRadix {
     where
         F: Fn(&T) -> &[u8],
     {
-        let mut order = Self::order(items, key);
+        let order = Self::order(items, key);
+        Self::permute(items, order);
+    }
+
+    /// Reorders `items` in place into the stable order of an unsigned key. Its
+    /// big-endian bytes make integer order byte order, at most eight
+    /// distributions. The eight key bytes per item are held beside the scratch.
+    pub(crate) fn sort_by_u64<T, F>(items: &mut [T], key: F)
+    where
+        F: Fn(&T) -> u64,
+    {
+        let keys: Vec<_> = items.iter().map(|item| key(item).to_be_bytes()).collect();
+        let order = Self::order(&keys, |k| k.as_slice());
+        Self::permute(items, order);
+    }
+
+    fn permute<T>(items: &mut [T], mut order: Vec<usize>) {
         // order[destination] = original source. Walk each cycle once, using
         // the permutation itself as the visited set, without another buffer.
         for start in 0..order.len() {
@@ -557,6 +573,8 @@ mod catalogue_types {
     impl Sealed for usize {}
     impl Sealed for String {}
     impl Sealed for str {}
+    impl Sealed for Vec<u8> {}
+    impl Sealed for [u8] {}
     impl Sealed for (String, String) {}
     impl Sealed for (orch_core::store::EntityKind, String) {}
     impl Sealed for (String, Option<u64>) {}
@@ -564,7 +582,7 @@ mod catalogue_types {
     impl Sealed for (orch_core::store::EntityKind, &str) {}
     impl<T: Sealed + ?Sized> Sealed for &T {}
 }
-/// Injective, ordered symbols for the importer's three distinct key spaces.
+/// Injective, ordered symbols for the importer's distinct key spaces.
 /// Component terminators are zero; source bytes are 1..=256, so embedded NULs
 /// cannot collide with a component boundary. Entity ordinals match EntityKind.
 pub trait CatalogueKey: catalogue_types::Sealed {
@@ -635,6 +653,29 @@ impl CatalogueKey for str {
         self.len()
     }
 }
+/// Filesystem names and their folds, which need not be UTF-8.
+impl CatalogueKey for Vec<u8> {
+    fn symbols(&self) -> usize {
+        self.len() + 1
+    }
+    fn symbol(&self, offset: usize) -> u16 {
+        self.as_slice().symbol(offset)
+    }
+    fn owned_bytes(&self) -> usize {
+        self.len()
+    }
+}
+impl CatalogueKey for [u8] {
+    fn symbols(&self) -> usize {
+        self.len() + 1
+    }
+    fn symbol(&self, offset: usize) -> u16 {
+        self.get(offset).map_or(0, |b| u16::from(*b) + 1)
+    }
+    fn owned_bytes(&self) -> usize {
+        self.len()
+    }
+}
 impl CatalogueKey for (&str, &str) {
     fn symbols(&self) -> usize {
         self.0.len() + self.1.len() + 2
@@ -691,6 +732,7 @@ impl<T: CatalogueKey + ?Sized> CatalogueKey for &T {
 pub trait CatalogueQuery<K>: CatalogueKey {}
 impl<K: CatalogueKey> CatalogueQuery<K> for K {}
 impl CatalogueQuery<String> for str {}
+impl CatalogueQuery<Vec<u8>> for [u8] {}
 impl CatalogueQuery<(String, String)> for (&str, &str) {}
 impl CatalogueQuery<(orch_core::store::EntityKind, String)>
     for (orch_core::store::EntityKind, &str)
@@ -841,6 +883,16 @@ impl<K: CatalogueKey, V> Catalogue<K, V> {
     pub fn len(&self) -> usize {
         self.entries.len()
     }
+    /// Allocate exactly for `additional` more keys: their entry slots and the
+    /// at most `2N + 1` nodes, so no list moves while they are inserted.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        self.entries.reserve_exact(additional);
+        let nodes = (self.entries.len() + additional) * 2 + 1;
+        self.nodes.reserve_exact(nodes - self.nodes.len());
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -885,6 +937,9 @@ impl<K: CatalogueKey, V> Catalogue<K, V> {
         self.find(key).map(|i| &self.entries[i].1)
     }
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.get_mut_key(key)
+    }
+    pub fn get_mut_key<Q: CatalogueQuery<K> + ?Sized>(&mut self, key: &Q) -> Option<&mut V> {
         self.find(key).map(|i| &mut self.entries[i].1)
     }
     pub fn contains_key(&self, key: &K) -> bool {
@@ -1469,11 +1524,122 @@ mod byte_radix_tests {
     }
 
     #[test]
+    fn radix_orders_unsigned_keys_and_keeps_equal_ones_in_input_order() {
+        let values = [u64::MAX, 256, 0, 255, 1 << 56, 1, 256, 0, u64::MAX - 1, 257];
+        let mut items: Vec<_> = values.into_iter().zip(0usize..).collect();
+        let mut expected = items.clone();
+        expected.sort_by_key(|item| item.0);
+        ByteRadix::sort_by_u64(&mut items, |item| item.0);
+        assert_eq!(items, expected);
+        let mut none: [u64; 0] = [];
+        ByteRadix::sort_by_u64(&mut none, |v| *v);
+    }
+
+    #[test]
+    fn byte_name_catalogue_matches_exact_bytes_and_does_not_move_once_reserved() {
+        let names: [&[u8]; 7] = [b"", b"a", b"a\0", b"a\0b", b"ab", b"\xff", b"\xff\xfe"];
+        let mut catalogue: Catalogue<Vec<u8>, usize> = Catalogue::new();
+        catalogue.reserve(names.len());
+        let capacity = (catalogue.entries.capacity(), catalogue.nodes.capacity());
+        for (i, name) in names.iter().enumerate().rev() {
+            assert_eq!(catalogue.insert(name.to_vec(), i), None);
+        }
+        assert_eq!(
+            (catalogue.entries.capacity(), catalogue.nodes.capacity()),
+            capacity
+        );
+        assert_eq!(
+            catalogue.keys().map(Vec::as_slice).collect::<Vec<_>>(),
+            names
+        );
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(catalogue.get_key(*name), Some(&i));
+            *catalogue.get_mut_key(*name).unwrap() += 1;
+            assert_eq!(catalogue.get(&name.to_vec()), Some(&(i + 1)));
+        }
+        for absent in [&b"b"[..], b"a\0c", b"abc", b"\xfe", &[b'a'; 65_536]] {
+            assert_eq!(catalogue.get_key(absent), None);
+            assert!(catalogue.get_mut_key(absent).is_none());
+        }
+    }
+
+    #[test]
     fn radix_scratch_is_two_index_vectors_and_at_most_one_range_per_key() {
         assert_eq!(
             ByteRadix::SCRATCH_BYTES_PER_KEY,
             (std::mem::size_of::<usize>() * 2 + std::mem::size_of::<(usize, usize, usize)>())
                 as u64
         );
+    }
+
+    /// R116, "Linear in orch code only": no entry-sized comparison sort or ordered
+    /// catalogue returns to these files unnoticed. Each retained line is bounded by
+    /// a constant or by the operator's flags, never by the source.
+    #[test]
+    fn linear_import_files_keep_only_their_bounded_comparison_work() {
+        const ORDERED: [&str; 8] = [
+            ".sort(",
+            ".sort_by",
+            ".sort_unstable",
+            "BTreeMap<",
+            "BTreeMap::",
+            "BTreeSet<",
+            "BTreeSet::",
+            "BinaryHeap",
+        ];
+        for (name, source, retained) in [
+            ("memory.rs", include_str!("memory.rs"), &[][..]),
+            ("run_plan.rs", include_str!("run_plan.rs"), &[]),
+            (
+                "preflight/check.rs",
+                include_str!("preflight/check.rs"),
+                &[],
+            ),
+            (
+                "preflight/compatibility.rs",
+                include_str!("preflight/compatibility.rs"),
+                // At most `REPORT_LIMIT` + 1 positions.
+                &["order: BTreeMap<u64, String>,", "order: BTreeMap::new(),"],
+            ),
+            (
+                "completion.rs",
+                include_str!("completion.rs"),
+                // At most one row for each of the six legacy paths.
+                &[
+                    "paths.sort();",
+                    "files.sort_by(|a, b| a.path.cmp(&b.path));",
+                    "wanted.sort_by(|a, b| a.path.cmp(&b.path));",
+                ],
+            ),
+            (
+                "preflight.rs",
+                include_str!("preflight.rs"),
+                // The operator's flags, then at most six legacy pins.
+                &[
+                    "pub assume_stopped: BTreeSet<String>,",
+                    "assume_stopped: BTreeSet::new(),",
+                    "legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));",
+                ],
+            ),
+        ] {
+            // Inline test modules are not the importer. rustfmt closes each one
+            // with the only kind of line that is a bare brace in the first column.
+            let (mut in_tests, mut after_cfg_test) = (false, false);
+            let mut found = Vec::new();
+            for line in source.lines() {
+                if in_tests {
+                    in_tests = line != "}";
+                    continue;
+                }
+                in_tests = after_cfg_test && line.contains("mod ") && line.ends_with('{');
+                after_cfg_test = line == "#[cfg(test)]";
+                let code = line.trim();
+                if !code.starts_with("//") && ORDERED.iter().any(|token| code.contains(token)) {
+                    found.push(code);
+                }
+            }
+            assert!(!in_tests, "{name}: an inline test module was not closed");
+            assert_eq!(found, retained, "{name}");
+        }
     }
 }
