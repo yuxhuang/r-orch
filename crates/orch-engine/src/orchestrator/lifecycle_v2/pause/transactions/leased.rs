@@ -121,8 +121,9 @@ async fn seed_held(f: &Fixture) {
         }
         unit.create(pending(RUNNING.task, "in_progress"))?;
         let mut history = run("run_history", "tsk_retrying", AGENT, None);
+        history.started_at = iso_from_epoch_ms(0);
         history.status = RunStatus::Failed;
-        history.finished_at = Some(iso_from_epoch_ms(0));
+        history.finished_at = Some(iso_from_epoch_ms(1));
         unit.create(Entity::Run(Box::new(history)))?;
         for held in HELD.into_iter().chain([RUNNING]) {
             hold(unit, held)?;
@@ -304,7 +305,7 @@ async fn pause_ends_the_run_of_every_leased_task_it_cancels() {
 
         assert_eq!(f.pause().await.unwrap(), Outcome::Paused);
 
-        let after = f.state().await;
+        let mut after = f.state().await;
         assert_settled(&before, &after);
         assert_eq!(after.intents[0], before.intents[0], "sqlite={sqlite}");
         // One stop per recorded process. No removal is asked for, and the
@@ -321,7 +322,8 @@ async fn pause_ends_the_run_of_every_leased_task_it_cancels() {
         );
         assert_eq!(f.state().await, after);
         assert_eq!(replay(&f).await.finished, 3);
-        assert_eq!(f.state().await.intents, before.intents);
+        after.intents = before.intents;
+        assert_eq!(f.state().await, after, "after stop replay, sqlite={sqlite}");
     }
 }
 
@@ -331,6 +333,15 @@ async fn a_leased_pause_is_all_or_nothing_and_signals_nothing_before_commit() {
         let f = Fixture::new(sqlite).await;
         seed_held(&f).await;
         let before = f.state().await;
+        assert_eq!(before.task("tsk_todo").status, TaskStatus::Todo);
+        assert_eq!(before.task("tsk_retrying").status, TaskStatus::Retrying);
+        assert_eq!(before.retries, [retry("tsk_retrying")]);
+        assert_eq!(before.task(RUNNING.task).status, TaskStatus::InProgress);
+        assert!(before.leases.iter().any(|lease| lease.run == RUNNING.run));
+        assert!(before.runs.iter().any(|row| matches!(
+            &row.entity,
+            Entity::Run(run) if run.id == "run_history" && run.task_id == "tsk_retrying"
+        )));
 
         for commit in [false, true] {
             let (cut, staged, release) = WriterCut::new(f.storage.clone());
@@ -349,7 +360,9 @@ async fn a_leased_pause_is_all_or_nothing_and_signals_nothing_before_commit() {
                 assert_eq!(outcome.unwrap(), Outcome::Paused);
             } else {
                 assert!(matches!(outcome, Err(StoreError::Unrepresentable)));
-                assert_eq!(f.state().await, before);
+                // Reread both selected tasks, the retry and the controls before
+                // the next pause can mask any leaked write.
+                assert_eq!(f.state().await, before, "after rollback, sqlite={sqlite}");
             }
         }
 
