@@ -10,9 +10,9 @@
 //!
 //! - Before anything is written: R117 on the backup's task ids and on the
 //!   project's workspaces.
-//! - Policy: which older schema a given binary may restore. [`verify`] accepts
-//!   every schema the binary knows, because a pre-migration copy is an older
-//!   one; `sqlite::restore` stages the current one alone.
+//!
+//! [`verify`] accepts every schema the binary knows, because a pre-migration
+//! copy is an older one; `sqlite::restore` migrates the copy it stages.
 use super::{
     super::{
         DataDirError,
@@ -81,8 +81,15 @@ pub(crate) fn verify(
         if file.name == DATABASE {
             let input = root.open_file(DATABASE, FileAccess::Untrusted)?;
             let header = read_and_compare(input, file, &mut io::sink())?;
-            if header_version(&header) != Some(schema_version) {
-                return Err(refused("the database is not at the manifest's schema"));
+            match header_version(&header) {
+                Some(found) if found == schema_version => (),
+                Some(found) => {
+                    return Err(refused(format!(
+                        "the database is at schema version {found}, not the manifest's schema \
+                         version {schema_version}"
+                    )));
+                }
+                None => return Err(refused("the database is not at the manifest's schema")),
             }
         } else {
             read_and_compare(open_blob(root, file)?, file, &mut io::sink())?;

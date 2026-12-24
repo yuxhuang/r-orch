@@ -1,36 +1,37 @@
-//! Invented data only. The manifest has E487's shape; the generation's key and
-//! file bytes are this test's own, because neither is agreed.
+//! Invented data only. The manifest has E487's shape.
 use super::*;
 use crate::{
+    blob::DiskBlobStore,
     data_dir::{Holder, LockKind},
     sqlite::{
-        ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions, Synchronous, backup,
-        migrations::migrate, open_connection,
+        DeletionExclusion, FailureState, SqliteStorage, StorageOptions, backup,
+        entity_router::{EntityWrite, Payload},
+        migrations::{DiskSpace, SCHEMA_VERSION, SHIPPED_STEPS, apply_migrations},
     },
 };
 use orch_core::{
-    store::{EntityKind, Lane, Storage, UnitOfWork, leases::ClaimedRunOutcome, retries::Retry},
+    store::{
+        Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt, UnitOfWork,
+        leases::ClaimedRunOutcome, retries::Retry,
+    },
     test_support::{make_agent, make_run, make_task},
 };
+use orch_domain::{AdapterErrorKind, Agent, AgentStatus, Run, RunStatus, Task, TaskStatus};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::{MetadataExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::PathBuf,
     sync::Arc,
 };
 
 const NOW: i64 = 1_767_225_600_000;
 const SCRATCH: &str = "restore-staging-synthetic";
-const KEY: &str = "synthetic-generation";
+const CLOSED: &str = "supervised process ended; finish requires recovery";
 
-fn record(generation: u64) -> GenerationRecord {
-    GenerationRecord {
-        key: KEY,
-        value: generation.to_string(),
-        file: format!("{generation}\n").into_bytes(),
-    }
-}
+type Adjust = fn(&mut Preconditions<'_>);
+type Change = fn(&Fixture);
+type LeftOver = (&'static str, Point, fn(&Path));
 
 fn caller(project: &str) -> Caller {
     Caller {
@@ -52,17 +53,34 @@ async fn write(
         .unwrap();
 }
 
+fn running_agent() -> Agent {
+    let mut agent = make_agent();
+    agent.status = AgentStatus::Running;
+    agent.current_task = Some("tsk_test1".into());
+    agent
+}
+
+fn leased_task(status: TaskStatus) -> Task {
+    let mut task = make_task();
+    task.status = status;
+    task.assignee = Some("agt_test1".into());
+    task
+}
+
+fn retry() -> Retry {
+    Retry {
+        task: "tsk_test1".into(),
+        attempt: 1,
+        due_at: 0,
+        error: "synthetic".into(),
+    }
+}
+
 /// A leased running run; `task` says whether its task and agent still own it.
 async fn seed(storage: &SqliteStorage, project: &str, task_status: TaskStatus) {
     write(storage, project, move |u| {
-        let mut agent = make_agent();
-        agent.status = AgentStatus::Running;
-        agent.current_task = Some("tsk_test1".into());
-        u.create(Entity::Agent(Box::new(agent)))?;
-        let mut task = make_task();
-        task.status = task_status;
-        task.assignee = Some("agt_test1".into());
-        u.create(Entity::Task(Box::new(task)))?;
+        u.create(Entity::Agent(Box::new(running_agent())))?;
+        u.create(Entity::Task(Box::new(leased_task(task_status))))?;
         let ClaimedRunOutcome::Granted { record, .. } = u.allocate_claimed_run(make_run(), 0)?
         else {
             panic!("the run was not claimed");
@@ -72,22 +90,90 @@ async fn seed(storage: &SqliteStorage, project: &str, task_status: TaskStatus) {
         };
         run.status = RunStatus::Running;
         u.update(Entity::Run(run), record.revision)?;
-        u.put_retry(&Retry {
-            task: "tsk_test1".into(),
-            attempt: 1,
-            due_at: 0,
-            error: "synthetic".into(),
-        })
+        u.put_retry(&retry())
     })
     .await;
 }
+
+/// The same rows as [`seed`], written at whatever schema `tx` holds.
+fn seed_at(
+    tx: &rusqlite::Transaction<'_>,
+    blobs: &DiskBlobStore,
+    project: &str,
+    status: TaskStatus,
+) {
+    let caller = caller(project);
+    let mut router = EntityWrite::new(tx, &caller, blobs, FailureState::new(), NOW);
+    router
+        .create(Payload::Agent(Box::new(running_agent())))
+        .unwrap();
+    router
+        .create(Payload::Task(Box::new(leased_task(status))))
+        .unwrap();
+    let ClaimedRunOutcome::Granted { record, .. } =
+        router.allocate_claimed_run(make_run(), NOW).unwrap()
+    else {
+        panic!("the run was not claimed");
+    };
+    let Entity::Run(mut run) = record.entity else {
+        panic!("not a run");
+    };
+    run.status = RunStatus::Running;
+    router.update(Payload::Run(run), record.revision).unwrap();
+    router.put_retry(&retry(), NOW).unwrap();
+    router.ensure_committable().unwrap();
+}
+
+type Work = Box<dyn FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send>;
 
 struct Fixture {
     temp: tempfile::TempDir,
     data: Arc<DataDir>,
     backup: PathBuf,
     kind: Kind,
+    schema: usize,
     files: Vec<(String, u64, String)>,
+}
+
+/// A database made at an older schema and the copy R124 wrote when the shipped
+/// migrations were then applied to it.
+struct Older {
+    temp: tempfile::TempDir,
+    copy: PathBuf,
+}
+
+fn older(version: usize) -> Older {
+    let temp = tempfile::tempdir().unwrap();
+    let data = acquire(&temp.path().join("older"));
+    let plenty = DiskSpace {
+        available: u64::MAX,
+        total: u64::MAX,
+    };
+    let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    apply_migrations(&data, &mut conn, &SHIPPED_STEPS[..version], plenty).unwrap();
+    // R124 copies a database that holds a project.
+    conn.execute(
+        "INSERT INTO projects VALUES('p','p','synthetic','active',0,1)",
+        [],
+    )
+    .unwrap();
+    let blobs = DiskBlobStore::open(data.root()).unwrap();
+    let tx = conn.transaction().unwrap();
+    seed_at(&tx, &blobs, "p", TaskStatus::InProgress);
+    seed_at(&tx, &blobs, "q", TaskStatus::Review);
+    tx.commit().unwrap();
+    apply_migrations(&data, &mut conn, &SHIPPED_STEPS, plenty).unwrap();
+    drop(conn);
+    let backups = data.database_path().with_file_name("backups");
+    let [name]: [String; 1] = names(&backups).try_into().unwrap();
+    assert!(
+        name.starts_with(&format!("pre-migration-v{version}-")),
+        "{name}"
+    );
+    Older {
+        copy: backups.join(name),
+        temp,
+    }
 }
 
 fn acquire(path: &Path) -> DataDir {
@@ -113,6 +199,18 @@ impl Fixture {
     /// Project `p` owns its run, project `q`'s task has already moved on. A real
     /// R75 copy is taken, then the live state changes, so the two differ.
     async fn new() -> Self {
+        Self::build(None).await
+    }
+
+    /// As [`Self::new`], with one more write that the backup holds.
+    async fn adjusted(
+        project: &'static str,
+        work: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send + 'static,
+    ) -> Self {
+        Self::build(Some((project, Box::new(work)))).await
+    }
+
+    async fn build(before_the_copy: Option<(&'static str, Work)>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let data = Arc::new(acquire(&temp.path().join("data")));
         let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
@@ -121,6 +219,9 @@ impl Fixture {
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
         seed(&storage, "p", TaskStatus::InProgress).await;
         seed(&storage, "q", TaskStatus::Review).await;
+        if let Some((project, work)) = before_the_copy {
+            write(&storage, project, work).await;
+        }
         storage.close().await.unwrap();
         let copy = backup::copy(&data, &DeletionExclusion::default(), 5).unwrap();
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
@@ -140,9 +241,48 @@ impl Fixture {
             data,
             backup,
             kind: Kind::Full,
+            schema: SCHEMA_VERSION,
             files,
         };
         fixture.write_manifest("full");
+        fixture
+    }
+
+    /// The live state of [`Self::new`] beside the older copy, as the database
+    /// alone or, with the blobs of its own directory, as a full backup.
+    async fn older(older: &Older, version: usize, kind: Kind) -> Self {
+        let mut fixture = Self::new().await;
+        fixture.schema = version;
+        fixture.kind = kind;
+        fixture.backup = older.copy.clone();
+        let mut names = vec!["orch.db".to_owned()];
+        if kind == Kind::Full {
+            let dir = older.temp.path().join("full");
+            let root = ConfinedDir::create(&dir).unwrap();
+            root.create_dir("repos").unwrap();
+            fs::copy(older.copy.join("orch.db"), dir.join("orch.db")).unwrap();
+            let blobs = older.temp.path().join("older/blobs/sha256");
+            copy_tree(&blobs, &dir.join("blobs/sha256"));
+            names.extend(
+                tree(&dir.join("blobs"))
+                    .into_keys()
+                    .filter(|path| dir.join("blobs").join(path).is_file())
+                    .map(|path| format!("blobs/{}", path.display())),
+            );
+            fixture.backup = dir;
+        }
+        fixture.files = names
+            .into_iter()
+            .map(|name| {
+                let (size, hash) = measure(&fixture.backup.join(&name));
+                (name, size, hash)
+            })
+            .collect();
+        fixture.write_manifest(if kind == Kind::Full {
+            "full"
+        } else {
+            "database_only"
+        });
         fixture
     }
 
@@ -174,8 +314,7 @@ impl Fixture {
                 |(name, size, sha256)| serde_json::json!({"name":name,"size":size,"sha256":sha256}),
             )
             .collect();
-        let manifest =
-            serde_json::json!({"kind":kind,"schema_version":SCHEMA_VERSION,"files":files});
+        let manifest = serde_json::json!({"kind":kind,"schema_version":self.schema,"files":files});
         fs::write(
             self.backup.join("manifest.json"),
             serde_json::to_vec(&manifest).unwrap(),
@@ -214,6 +353,17 @@ impl Fixture {
         name: &str,
         probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
     ) -> Result<Staged> {
+        let mut fsync = |fd: BorrowedFd<'_>| nix::unistd::fsync(fd).map_err(io::Error::from);
+        self.drive(adjust, name, &mut fsync, probe)
+    }
+
+    fn drive(
+        &self,
+        adjust: impl FnOnce(&mut Preconditions<'_>),
+        name: &str,
+        fsync: Fsync<'_>,
+        probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
+    ) -> Result<Staged> {
         let backup = ConfinedDir::open(&self.backup).unwrap();
         let files: Vec<_> = self
             .files
@@ -227,7 +377,7 @@ impl Fixture {
         let mut pre = Preconditions {
             backup: &backup,
             kind: self.kind,
-            schema_version: SCHEMA_VERSION as u32,
+            schema_version: self.schema as u32,
             files: &files,
             task_ids_and_workspaces_checked: true,
             no_recorded_process_alive: true,
@@ -238,10 +388,9 @@ impl Fixture {
                 replaced_database: 7,
                 backup: 5,
             },
-            record_generation: record,
         };
         adjust(&mut pre);
-        stage_at(&self.data, &pre, NOW, name.into(), probe)
+        stage_at(&self.data, &pre, NOW, name.into(), fsync, probe)
     }
 
     fn run(&self) -> Result<Staged> {
@@ -318,12 +467,34 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
     found
 }
 
+fn copy_tree(from: &Path, to: &Path) {
+    let parent = ConfinedDir::open(to.parent().unwrap().parent().unwrap()).unwrap();
+    let blobs = parent
+        .ensure_dir(to.parent().unwrap().file_name().unwrap())
+        .unwrap();
+    blobs.ensure_dir(to.file_name().unwrap()).unwrap();
+    // Ordered by path, so each directory comes before what is in it.
+    for (path, (_, bytes)) in tree(from) {
+        let target = to.join(&path);
+        if from.join(&path).is_dir() {
+            ConfinedDir::open(target.parent().unwrap())
+                .unwrap()
+                .ensure_dir(target.file_name().unwrap())
+                .unwrap();
+        } else {
+            fs::write(&target, bytes).unwrap();
+            fs::set_permissions(&target, PermissionsExt::from_mode(0o600)).unwrap();
+        }
+    }
+}
+
 fn text(database: &Path, sql: &str) -> String {
     let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
 const LINEAGE: &str = "SELECT value FROM daemon_config WHERE key='lineage'";
+const STORED: &str = "SELECT value FROM daemon_config WHERE key='generation'";
 const LEASES: &str = "SELECT CAST(count(*) AS TEXT) FROM leases";
 const STATES: &str = "SELECT group_concat(row, ';') FROM (
     SELECT 'run ' || project_id || ' ' || status AS row FROM runs
@@ -333,67 +504,122 @@ const STATES: &str = "SELECT group_concat(row, ';') FROM (
 const UNCHANGED_STATES: &str = "agent p running;agent q running;run p running;run q running;\
     task p in_progress;task q review";
 
-/// Read the staged database and blobs through the product adapter, so that a
-/// rewritten entity whose stored parts disagree would be refused here.
-async fn assert_closed_entities(fixture: &Fixture, staged: &Staged, blobs: &Path) {
-    let copy = fixture.temp.path().join("reopened");
+/// What one project holds, read through the product adapter, which refuses an
+/// entity whose stored parts disagree.
+#[derive(Debug, Clone)]
+struct Held {
+    run: Record,
+    task: Record,
+    agent: Record,
+    retry: Option<Retry>,
+    leases: usize,
+}
+
+/// Projects `p` and `q` of a copy of `database` beside a copy of `blobs`.
+async fn held(database: &Path, blobs: &Path) -> orch_core::store::Result<[Held; 2]> {
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("reopened");
     let data = Arc::new(acquire(&copy));
-    fs::copy(
-        fixture.root().join(&staged.directory).join("orch.db"),
-        data.database_path(),
-    )
-    .unwrap();
-    // Ordered by path, so each directory comes before what is in it.
-    for (path, (_, bytes)) in tree(blobs) {
-        let target = copy.join("blobs").join(&path);
-        if blobs.join(&path).is_dir() {
-            ConfinedDir::open(target.parent().unwrap())
-                .unwrap()
-                .ensure_dir(target.file_name().unwrap())
-                .unwrap();
-        } else {
-            fs::write(&target, bytes).unwrap();
-        }
-    }
+    fs::copy(database, data.database_path()).unwrap();
+    fs::set_permissions(data.database_path(), PermissionsExt::from_mode(0o600)).unwrap();
+    copy_tree(&blobs.join("sha256"), &copy.join("blobs/sha256"));
     let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
-    for (project, task_status, agent_status, current, retry) in [
-        ("p", TaskStatus::Cancelled, AgentStatus::Idle, None, false),
-        (
-            "q",
-            TaskStatus::Review,
-            AgentStatus::Running,
-            Some("tsk_test1"),
-            true,
-        ),
-    ] {
-        write(&storage, project, move |u| {
-            let get = |kind, id| u.get(kind, id).map(|r| r.unwrap().entity);
-            let Entity::Run(run) = get(EntityKind::Run, "run_test1")? else {
-                panic!("run");
-            };
-            assert_eq!(run.status, RunStatus::Cancelled);
-            assert_eq!(run.finished_at, Some(iso_from_epoch_ms(NOW)));
-            assert_eq!(
-                run.error.as_deref(),
-                Some("supervised process ended; finish requires recovery")
-            );
-            assert_eq!(run.prompt, "do stuff");
-            let Entity::Task(task) = get(EntityKind::Task, "tsk_test1")? else {
-                panic!("task");
-            };
-            assert_eq!(task.status, task_status);
-            let Entity::Agent(agent) = get(EntityKind::Agent, "agt_test1")? else {
-                panic!("agent");
-            };
-            assert_eq!(agent.status, agent_status);
-            assert_eq!(agent.current_task.as_deref(), current);
-            assert_eq!(u.get_retry("tsk_test1")?.is_some(), retry);
-            assert!(u.list_leases()?.is_empty());
-            Ok(())
-        })
-        .await;
+    let mut held = Vec::new();
+    for project in ["p", "q"] {
+        held.push(
+            storage
+                .transaction(caller(project), Lane::Maintenance, |u| {
+                    let get = |kind, id| u.get(kind, id).map(|r| r.unwrap());
+                    Ok(Held {
+                        run: get(EntityKind::Run, "run_test1")?,
+                        task: get(EntityKind::Task, "tsk_test1")?,
+                        agent: get(EntityKind::Agent, "agt_test1")?,
+                        retry: u.get_retry("tsk_test1")?,
+                        leases: u.list_leases()?.len(),
+                    })
+                })
+                .await?,
+        );
     }
     storage.close().await.unwrap();
+    Ok(held.try_into().unwrap())
+}
+
+fn run_of(record: &mut Record) -> &mut Run {
+    let Entity::Run(run) = &mut record.entity else {
+        panic!("run");
+    };
+    run
+}
+
+/// The backup's entities with exactly R100's closure applied.
+fn closed(mut held: [Held; 2]) -> [Held; 2] {
+    let at = iso_from_epoch_ms(NOW);
+    for project in &mut held {
+        project.leases = 0;
+        let run = run_of(&mut project.run);
+        run.status = RunStatus::Cancelled;
+        run.finished_at = Some(at.clone());
+        run.error = Some(CLOSED.into());
+        run.error_kind = None;
+        project.run.revision = project.run.revision.next().unwrap();
+    }
+    // Only `p` still owns its run.
+    let owned = &mut held[0];
+    let (Entity::Task(task), Entity::Agent(agent)) =
+        (&mut owned.task.entity, &mut owned.agent.entity)
+    else {
+        panic!("task and agent");
+    };
+    task.status = TaskStatus::Cancelled;
+    task.updated_at = at;
+    agent.status = AgentStatus::Idle;
+    agent.current_task = None;
+    owned.task.revision = owned.task.revision.next().unwrap();
+    owned.agent.revision = owned.agent.revision.next().unwrap();
+    owned.retry = None;
+    held
+}
+
+#[track_caller]
+fn assert_same(found: &[Held; 2], expected: &[Held; 2]) {
+    for (found, expected) in found.iter().zip(expected) {
+        for (found, expected) in [
+            (&found.run, &expected.run),
+            (&found.task, &expected.task),
+            (&found.agent, &expected.agent),
+        ] {
+            assert_eq!(found.entity, expected.entity);
+            assert_eq!(found.revision, expected.revision);
+            assert_eq!(found.position, expected.position);
+        }
+        assert_eq!(found.retry, expected.retry);
+        assert_eq!(found.leases, expected.leases);
+    }
+}
+
+async fn assert_closed_entities(fixture: &Fixture, staged: &Staged, blobs: &Path) {
+    let before = held(&fixture.backup.join("orch.db"), blobs).await.unwrap();
+    let after = held(
+        &fixture.root().join(&staged.directory).join("orch.db"),
+        blobs,
+    )
+    .await
+    .unwrap();
+    assert_same(&after, &closed(before));
+}
+
+/// The database and the file hold one id, apart from the lineage.
+#[track_caller]
+fn assert_generation(fixture: &Fixture, staged: &Staged) {
+    let staging = fixture.root().join(&staged.directory);
+    assert_eq!(
+        fs::read(staging.join("generation")).unwrap(),
+        staged.generation.as_bytes()
+    );
+    assert_eq!(text(&staging.join("orch.db"), STORED), staged.generation);
+    assert_eq!(staged.generation.len(), 21);
+    assert_ne!(staged.generation, staged.lineage);
 }
 
 #[tokio::test]
@@ -432,15 +658,8 @@ async fn a_full_backup_is_staged_beside_an_untouched_live_state() {
     }
 
     let database = staging.join("orch.db");
-    assert_eq!(staged.generation, 8);
-    assert_eq!(fs::read(staging.join("generation")).unwrap(), b"8\n");
-    assert_eq!(
-        text(
-            &database,
-            "SELECT value FROM daemon_config WHERE key='synthetic-generation'"
-        ),
-        "8"
-    );
+    assert_eq!(staged.number, 8);
+    assert_generation(&fixture, &staged);
     assert_eq!(text(&database, LINEAGE), staged.lineage);
     assert_ne!(staged.lineage, old_lineage);
     assert_eq!(staged.lineage.len(), 32);
@@ -460,7 +679,10 @@ async fn a_full_backup_is_staged_beside_an_untouched_live_state() {
         ]
     );
 
-    assert_eq!(fixture.replaced_directories(), [staged.pre_restore.clone()]);
+    assert_eq!(
+        fixture.replaced_directories(),
+        std::slice::from_ref(&staged.pre_restore)
+    );
     assert_eq!(staged.pre_restore, "pre-restore-20260101T000000.000000000Z");
     let replaced = fixture.root().join("backups").join(&staged.pre_restore);
     assert!(names(&replaced).is_empty());
@@ -482,6 +704,7 @@ async fn a_database_only_copy_is_staged_without_blobs_or_repositories() {
         text(&staging.join("orch.db"), "PRAGMA journal_mode"),
         "delete"
     );
+    assert_generation(&fixture, &staged);
     assert_closed_entities(&fixture, &staged, &fixture.root().join("blobs")).await;
 }
 
@@ -489,7 +712,7 @@ async fn a_database_only_copy_is_staged_without_blobs_or_repositories() {
 async fn each_check_of_step_one_is_required_before_any_write() {
     let fixture = Fixture::new().await;
     let before = fixture.live();
-    let unset: [fn(&mut Preconditions<'_>); 4] = [
+    let unset: [Adjust; 4] = [
         |p| p.task_ids_and_workspaces_checked = false,
         |p| p.no_recorded_process_alive = false,
         |p| p.confirmed = false,
@@ -533,11 +756,12 @@ fn the_generation_is_one_above_the_highest_record_or_refused() {
 async fn refusals_before_the_scratch_name_write_nothing() {
     let mut fixture = Fixture::new().await;
     let before = fixture.live();
-    let cases: [(&str, fn(&mut Preconditions<'_>)); 2] = [
+    let cases: [(&str, Adjust); 3] = [
         ("no generation is left", |p| {
             p.generations.replaced_database = u64::MAX
         }),
-        ("this binary's schema", |p| p.schema_version -= 1),
+        ("not the manifest's schema", |p| p.schema_version -= 1),
+        ("not one this binary knows", |p| p.schema_version += 1),
     ];
     for (reason, adjust) in cases {
         let result = fixture.run_with(adjust, SCRATCH, &mut |_, _| Ok(()));
@@ -562,7 +786,7 @@ async fn refusals_before_the_scratch_name_write_nothing() {
 
 #[tokio::test]
 async fn a_source_that_changes_during_the_copy_leaves_only_a_partial_scratch() {
-    let changes: [(&str, fn(&Fixture)); 4] = [
+    let changes: [(&str, Change); 4] = [
         // Still a sound database, so only the comparison of the copy refuses it.
         ("another value in the database", |f| {
             let conn = Connection::open(f.backup.join("orch.db")).unwrap();
@@ -669,12 +893,12 @@ fn two_stagings_draw_two_scratch_names() {
             replaced_database: 0,
             backup: 0,
         },
-        record_generation: record,
     };
     let first = stage(&fixture.data, &pre, NOW).unwrap();
     let second = stage(&fixture.data, &pre, NOW + 1).unwrap();
     assert_ne!(first.directory, second.directory);
     assert_ne!(first.lineage, second.lineage);
+    assert_ne!(first.generation, second.generation);
     let random = first.directory.strip_prefix("restore-staging-").unwrap();
     assert_eq!(random.len(), 32);
     assert!(random.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -710,8 +934,13 @@ async fn a_value_that_does_not_stay_written_is_refused() {
             old.offered_at,old.renewed_at,old.expires_at); END",
         "AFTER UPDATE ON daemon_config WHEN new.key='lineage' BEGIN
             UPDATE daemon_config SET value='synthetic' WHERE key='lineage'; END",
-        "AFTER INSERT ON daemon_config WHEN new.key='synthetic-generation' BEGIN
-            UPDATE daemon_config SET value='1' WHERE key='synthetic-generation'; END",
+        // Another id, a text that is none and one too long to be read.
+        "AFTER INSERT ON daemon_config WHEN new.key='generation' BEGIN
+            UPDATE daemon_config SET value='AAAAAAAAAAAAAAAAAAAAA' WHERE key='generation'; END",
+        "AFTER INSERT ON daemon_config WHEN new.key='generation' BEGIN
+            UPDATE daemon_config SET value='synthetic' WHERE key='generation'; END",
+        "AFTER INSERT ON daemon_config WHEN new.key='generation' BEGIN
+            UPDATE daemon_config SET value=printf('%.*c',65,'a') WHERE key='generation'; END",
     ] {
         let mut fixture = Fixture::new().await;
         fixture.tamper(&format!("CREATE TRIGGER synthetic {trigger}"));
@@ -760,7 +989,7 @@ async fn a_staged_database_that_fails_a_check_is_refused() {
 
 #[tokio::test]
 async fn a_left_over_name_or_a_change_between_the_hashes_is_refused() {
-    let cases: [(&str, Point, fn(&Path)); 5] = [
+    let cases: [LeftOver; 5] = [
         ("not a staged member", Point::Stamped, |dir| {
             fs::write(dir.join("orch.db-wal"), b"").unwrap()
         }),
@@ -800,27 +1029,468 @@ async fn a_left_over_name_or_a_change_between_the_hashes_is_refused() {
     }
 }
 
+fn identity(metadata: fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+/// Every file and directory below and including `dir`, each directory after what
+/// is in it.
+fn post_order(dir: &Path, found: &mut Vec<(u64, u64)>) {
+    for name in names(dir) {
+        let path = dir.join(name);
+        if path.is_dir() {
+            post_order(&path, found);
+        } else {
+            found.push(identity(fs::metadata(path).unwrap()));
+        }
+    }
+    found.push(identity(fs::metadata(dir).unwrap()));
+}
+
+/// Stage with the sync numbered `failing` refused. Returns the result and the
+/// identity of each descriptor that was to be synced.
+fn synced(fixture: &Fixture, failing: Option<usize>) -> (Result<Staged>, Vec<(u64, u64)>) {
+    let mut seen = Vec::new();
+    let mut fsync = |fd: BorrowedFd<'_>| -> io::Result<()> {
+        let stat = nix::sys::stat::fstat(fd)?;
+        seen.push((stat.st_dev, stat.st_ino));
+        if failing == Some(seen.len() - 1) {
+            return Err(io::Error::other("synthetic sync failure"));
+        }
+        nix::unistd::fsync(fd).map_err(io::Error::from)
+    };
+    let result = fixture.drive(|_| {}, SCRATCH, &mut fsync, &mut |_, _| Ok(()));
+    (result, seen)
+}
+
 #[tokio::test]
-async fn a_failed_sync_leaves_no_marker_and_the_live_state_alone() {
-    for at in [Point::Sync, Point::PreRestoreSync] {
+async fn every_staged_file_and_directory_is_synced_and_each_failure_refuses() {
+    for database_only in [false, true] {
+        let fixture = if database_only {
+            Fixture::database_only().await
+        } else {
+            Fixture::new().await
+        };
+        let (result, seen) = synced(&fixture, None);
+        let staged = result.unwrap();
+        let root = fixture.root();
+        let mut expected = Vec::new();
+        post_order(&root.join(&staged.directory), &mut expected);
+        let tree_syncs = expected.len();
+        for dir in [
+            root.clone(),
+            root.join("backups").join(&staged.pre_restore),
+            root.join("backups"),
+            root.clone(),
+        ] {
+            expected.push(identity(fs::metadata(dir).unwrap()));
+        }
+        assert_eq!(seen, expected);
+
+        for failing in 0..expected.len() {
+            let fixture = if database_only {
+                Fixture::database_only().await
+            } else {
+                Fixture::new().await
+            };
+            let before = fixture.live();
+            let (result, seen) = synced(&fixture, Some(failing));
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("synthetic sync failure"), "{message}");
+            assert_eq!(seen.len(), failing + 1);
+            assert!(!fixture.has_marker());
+            assert_eq!(fixture.live(), before);
+            // R138 allows the empty directory to stay once it has been made.
+            let replaced = fixture.replaced_directories();
+            assert_eq!(replaced.len(), usize::from(failing > tree_syncs));
+            for name in replaced {
+                assert!(names(&fixture.root().join("backups").join(name)).is_empty());
+            }
+        }
+    }
+}
+
+/// Take every permission from what is live, so that any read, write or sync of
+/// it fails. Returns what restores them.
+fn lock_live(root: &Path) -> Vec<(PathBuf, fs::Permissions)> {
+    ["orch.db", "blobs", "repos", "spool"]
+        .into_iter()
+        .map(|name| root.join(name))
+        .filter_map(|path| {
+            let mode = fs::metadata(&path).ok()?.permissions();
+            fs::set_permissions(&path, PermissionsExt::from_mode(0)).unwrap();
+            Some((path, mode))
+        })
+        .collect()
+}
+
+/// The one blob of the fixtures: the prompt of their runs.
+fn live_prompt(root: &Path) -> PathBuf {
+    let hash = BlobHash::of(b"do stuff").to_string();
+    root.join(format!(
+        "blobs/sha256/{}/{}/{hash}",
+        &hash[..2],
+        &hash[2..4]
+    ))
+}
+
+#[tokio::test]
+async fn staging_neither_reads_nor_writes_the_live_state() {
+    let layouts: [(&str, fn(&Path)); 4] = [
+        ("as it is", |_| {}),
+        ("without the prompt", |root| {
+            fs::remove_file(live_prompt(root)).unwrap()
+        }),
+        ("without blobs", |root| {
+            fs::remove_dir_all(root.join("blobs")).unwrap()
+        }),
+        ("without blobs/tmp", |root| {
+            fs::remove_dir(root.join("blobs/tmp")).unwrap()
+        }),
+    ];
+    for database_only in [false, true] {
+        for (layout, change) in layouts {
+            for fails_after_the_transaction in [false, true] {
+                let fixture = if database_only {
+                    Fixture::database_only().await
+                } else {
+                    Fixture::new().await
+                };
+                change(&fixture.root());
+                let before = fixture.live();
+                let locked = lock_live(&fixture.root());
+                let result = fixture.probed(|point, _| {
+                    if fails_after_the_transaction && point == Point::Stamped {
+                        Err(io::Error::other("synthetic failure"))
+                    } else {
+                        Ok(())
+                    }
+                });
+                for (path, mode) in locked {
+                    fs::set_permissions(path, mode).unwrap();
+                }
+                let case = format!("{database_only} {layout} {fails_after_the_transaction}");
+                if fails_after_the_transaction {
+                    assert!(
+                        result
+                            .as_ref()
+                            .unwrap_err()
+                            .to_string()
+                            .contains("synthetic"),
+                        "{case}"
+                    );
+                    fixture.assert_refused(&before, result);
+                } else {
+                    result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                    assert_eq!(fixture.live(), before, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_deleted_since_the_copy_stays_an_unresolved_reference() {
+    const REFERENCES: &str = "SELECT group_concat(row, ';') FROM (
+        SELECT project_id || ' ' || locator || ' ' || sha256 || ' ' || size AS row
+        FROM entity_blob_refs WHERE family='run'
+        UNION ALL SELECT project_id || ' blob ' || sha256 || ' ' || size FROM blobs
+        ORDER BY row)";
+    let fixture = Fixture::database_only().await;
+    fs::remove_file(live_prompt(&fixture.root())).unwrap();
+    let staged = fixture.run().unwrap();
+    let database = fixture.root().join(&staged.directory).join("orch.db");
+    assert_eq!(text(&database, LEASES), "0");
+    assert_eq!(
+        text(&database, REFERENCES),
+        text(&fixture.backup.join("orch.db"), REFERENCES)
+    );
+    assert!(text(&database, REFERENCES).contains("p /prompt"));
+    // Still named and still missing: a reader of the run says so.
+    held(&database, &fixture.root().join("blobs"))
+        .await
+        .unwrap_err();
+}
+
+#[tokio::test]
+async fn an_error_stored_as_an_object_is_replaced_and_a_finished_run_is_left() {
+    let fixture = Fixture::adjusted("q", |u| {
+        let record = u.get(EntityKind::Run, "run_test1")?.unwrap();
+        let Entity::Run(mut run) = record.entity else {
+            panic!("run");
+        };
+        run.error = Some("e".repeat(70_000));
+        run.error_kind = Some(AdapterErrorKind::Unknown);
+        u.update(Entity::Run(run), record.revision)?;
+        Ok(())
+    })
+    .await;
+    const ERRORS: &str = "SELECT CAST(count(*) AS TEXT) FROM entity_blob_refs
+        WHERE family='run' AND locator='/error'";
+    assert_eq!(text(&fixture.backup.join("orch.db"), ERRORS), "1");
+    let staged = fixture.run().unwrap();
+    let staging = fixture.root().join(&staged.directory);
+    assert_eq!(text(&staging.join("orch.db"), ERRORS), "0");
+    assert_closed_entities(&fixture, &staged, &staging.join("blobs")).await;
+
+    let fixture = Fixture::adjusted("p", |u| {
+        let record = u.get(EntityKind::Run, "run_test1")?.unwrap();
+        let Entity::Run(mut run) = record.entity else {
+            panic!("run");
+        };
+        run.status = RunStatus::Succeeded;
+        u.update(Entity::Run(run), record.revision)?;
+        Ok(())
+    })
+    .await;
+    let staged = fixture.run().unwrap();
+    let staging = fixture.root().join(&staged.directory);
+    let blobs = staging.join("blobs");
+    let before = held(&fixture.backup.join("orch.db"), &blobs).await.unwrap();
+    let after = held(&staging.join("orch.db"), &blobs).await.unwrap();
+    let mut expected = closed(before.clone());
+    expected[0] = before[0].clone();
+    expected[0].leases = 0;
+    assert_same(&after, &expected);
+}
+
+#[tokio::test]
+async fn a_leased_record_that_cannot_be_closed_from_the_database_is_refused() {
+    let zeros = "0".repeat(64);
+    let long = || {
+        Fixture::adjusted("p", |u| {
+            let record = u.get(EntityKind::Task, "tsk_test1")?.unwrap();
+            let Entity::Task(mut task) = record.entity else {
+                panic!("task");
+            };
+            task.title = "t".repeat(1_000);
+            task.description = "d".repeat(65_000);
+            u.update(Entity::Task(task), record.revision)?;
+            Ok(())
+        })
+    };
+    for (reason, sql) in [
+        ("out of line", None),
+        (
+            "damaged",
+            Some(format!(
+                "UPDATE entity_details SET detail_sha256='{zeros}' WHERE family='run'"
+            )),
+        ),
+        (
+            "damaged",
+            Some("UPDATE runs SET status='preparing' WHERE project_id='p'".into()),
+        ),
+        (
+            "damaged",
+            Some("DELETE FROM task_details WHERE project_id='p'".into()),
+        ),
+    ] {
+        let mut fixture = match sql {
+            None => long().await,
+            Some(_) => Fixture::new().await,
+        };
+        if let Some(sql) = sql {
+            fixture.tamper(&sql);
+        }
+        let lineage = text(&fixture.backup.join("orch.db"), LINEAGE);
+        let states = text(&fixture.backup.join("orch.db"), STATES);
+        let before = fixture.live();
+        let result = fixture.run();
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(message.contains(reason), "{reason}: {message}");
+        fixture.assert_refused(&before, result);
+        let database = fixture.root().join(SCRATCH).join("orch.db");
+        assert_eq!(text(&database, LEASES), "2", "{reason}");
+        assert_eq!(text(&database, LINEAGE), lineage, "{reason}");
+        assert_eq!(text(&database, STATES), states, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_backup_without_a_lineage_rolls_every_closure_back() {
+    let mut fixture = Fixture::new().await;
+    fixture.tamper("DELETE FROM daemon_config WHERE key='lineage'");
+    let before = fixture.live();
+    let result = fixture.run();
+    let message = result.as_ref().unwrap_err().to_string();
+    assert!(message.contains("holds no lineage"), "{message}");
+    fixture.assert_refused(&before, result);
+    let database = fixture.root().join(SCRATCH).join("orch.db");
+    assert_eq!(text(&database, LEASES), "2");
+    assert_eq!(text(&database, STATES), UNCHANGED_STATES);
+    assert_eq!(
+        text(
+            &database,
+            "SELECT CAST(count(*) AS TEXT) FROM daemon_config
+             WHERE key IN ('lineage','generation')"
+        ),
+        "0"
+    );
+}
+
+#[tokio::test]
+async fn a_generation_the_backup_holds_is_replaced() {
+    let mut fixture = Fixture::new().await;
+    fixture.tamper("INSERT INTO daemon_config VALUES('generation','synthetic',5)");
+    let staged = fixture.run().unwrap();
+    assert_generation(&fixture, &staged);
+    let database = fixture.root().join(&staged.directory).join("orch.db");
+    assert_eq!(
+        text(
+            &database,
+            "SELECT CAST(revision AS TEXT) FROM daemon_config WHERE key='generation'"
+        ),
+        "6"
+    );
+}
+
+#[tokio::test]
+async fn a_generation_file_that_differs_is_refused() {
+    for bytes in [
+        "A".repeat(21),
+        format!("{}\n", "A".repeat(21)),
+        String::new(),
+        "a".repeat(65),
+        "a".repeat(1 << 20),
+    ] {
         let fixture = Fixture::new().await;
         let before = fixture.live();
-        let result = fixture.probed(|point, _| {
-            if point == at {
-                Err(io::Error::other("synthetic sync failure"))
-            } else {
-                Ok(())
+        let result = fixture.probed(|point, dir| {
+            if point == Point::Written {
+                fs::write(dir.join("generation"), &bytes)?;
             }
+            Ok(())
         });
-        let message = result.unwrap_err().to_string();
-        assert!(message.contains("synthetic sync failure"), "{message}");
-        assert!(!fixture.has_marker());
-        assert_eq!(fixture.live(), before);
-        // R138 allows the empty directory to stay once it has been made.
-        let replaced = fixture.replaced_directories();
-        assert_eq!(replaced.len(), usize::from(at == Point::PreRestoreSync));
-        for name in replaced {
-            assert!(names(&fixture.root().join("backups").join(name)).is_empty());
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(message.contains("generation file"), "{message}");
+        fixture.assert_refused(&before, result);
+    }
+}
+
+#[test]
+fn only_one_generation_id_is_read_from_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("generation-home");
+    let dir = ConfinedDir::create(&root).unwrap();
+    let file = root.join("generation");
+    let write = |bytes: &[u8]| {
+        fs::write(&file, bytes).unwrap();
+        fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+    };
+    read_generation(&dir).unwrap_err();
+    let id = "Az09_-Az09_-Az09_-Az0";
+    write(id.as_bytes());
+    assert_eq!(read_generation(&dir).unwrap(), id);
+    for bytes in [
+        &b""[..],
+        b"Az09_-Az09_-Az09_-Az",
+        b"Az09_-Az09_-Az09_-Az09",
+        b"Az09_-Az09_-Az09_-Az\n",
+        b"Az09_-Az09_-Az09_-Az ",
+        b"Az09_-Az09_-Az09_-A.0",
+        b"Az09_-Az09_-Az09_-A\xff0",
+        &[b'a'; 64],
+        &[b'a'; 65],
+    ] {
+        write(bytes);
+        let message = read_generation(&dir).unwrap_err().to_string();
+        assert!(message.contains("holds no generation"), "{message}");
+    }
+    let elsewhere = root.join("elsewhere");
+    fs::rename(&file, &elsewhere).unwrap();
+    fs::write(&elsewhere, id).unwrap();
+    symlink(&elsewhere, &file).unwrap();
+    read_generation(&dir).unwrap_err();
+}
+
+#[tokio::test]
+async fn a_real_pre_migration_copy_is_migrated_and_staged() {
+    for version in [7, 8, 10] {
+        for kind in [Kind::DatabaseOnly, Kind::Full] {
+            let older = older(version);
+            let fixture = Fixture::older(&older, version, kind).await;
+            let source = tree(&fixture.backup);
+            let before = fixture.live();
+            let staged = fixture
+                .run()
+                .unwrap_or_else(|error| panic!("{version} {kind:?}: {error}"));
+            assert_eq!(tree(&fixture.backup), source);
+            assert_eq!(fixture.live(), before);
+            let staging = fixture.root().join(&staged.directory);
+            let database = staging.join("orch.db");
+            // The runner's lock and its own copy are gone.
+            assert!(!staging.join("upgrade").exists());
+            assert_eq!(
+                text(
+                    &database,
+                    "SELECT CAST(user_version AS TEXT) FROM pragma_user_version"
+                ),
+                SCHEMA_VERSION.to_string()
+            );
+            assert_generation(&fixture, &staged);
+            assert_eq!(staged.ended.len(), 2);
+            let blobs = if kind == Kind::Full {
+                staging.join("blobs")
+            } else {
+                older.temp.path().join("older/blobs")
+            };
+            assert_closed_entities(&fixture, &staged, &blobs).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_cannot_be_migrated_is_refused() {
+    // A table that the last migration makes is already there.
+    let older = older(10);
+    let mut fixture = Fixture::older(&older, 10, Kind::DatabaseOnly).await;
+    fixture.tamper("CREATE TABLE outbound_message_identity (synthetic TEXT)");
+    let source = tree(&fixture.backup);
+    let before = fixture.live();
+    let result = fixture.run();
+    let message = result.as_ref().unwrap_err().to_string();
+    assert!(message.contains("outbound_message_identity"), "{message}");
+    fixture.assert_refused(&before, result);
+    assert_eq!(tree(&fixture.backup), source);
+    let staging = fixture.root().join(SCRATCH);
+    assert_eq!(names(&staging), ["upgrade"]);
+    let kept = staging.join("upgrade/orch.db");
+    assert_eq!(text(&kept, LEASES), "2");
+}
+
+#[tokio::test]
+async fn a_wrong_history_or_version_is_refused() {
+    // The recorded history disagrees with the version, at this schema and older.
+    for version in [10, SCHEMA_VERSION] {
+        let older = older(10);
+        let mut fixture = if version == SCHEMA_VERSION {
+            Fixture::new().await
+        } else {
+            Fixture::older(&older, version, Kind::DatabaseOnly).await
+        };
+        fixture.tamper("DELETE FROM schema_migrations WHERE version=3");
+        let before = fixture.live();
+        let result = fixture.run();
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(message.contains("disagrees with user_version"), "{message}");
+        fixture.assert_refused(&before, result);
+    }
+    // A newer database, whatever its manifest says, is refused with its number
+    // before anything is written.
+    let newer = SCHEMA_VERSION + 1;
+    for (stated, reason) in [
+        (newer, format!("schema version {newer} is not one")),
+        (SCHEMA_VERSION, format!("is at schema version {newer}")),
+    ] {
+        let mut fixture = Fixture::new().await;
+        fixture.tamper(&format!("PRAGMA user_version={newer}"));
+        fixture.schema = stated;
+        let before = fixture.live();
+        let result = fixture.run();
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(message.contains(&reason), "{message}");
+        assert!(!fixture.root().join(SCRATCH).exists());
+        fixture.assert_refused(&before, result);
     }
 }
