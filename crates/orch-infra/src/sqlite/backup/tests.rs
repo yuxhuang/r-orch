@@ -860,6 +860,7 @@ fn child(test: &str, variables: &[(&str, &std::ffi::OsStr)]) -> Option<i32> {
         .code()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn backup_descriptors_stay_below_the_number_of_payloads() {
     let status = std::process::Command::new("/bin/sh")
@@ -878,6 +879,7 @@ fn backup_descriptors_stay_below_the_number_of_payloads() {
     assert_eq!(status.code(), Some(73));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn low_nofile_child() {
     if std::env::var_os("BACKUP_LOW_NOFILE").is_none() {
@@ -1037,13 +1039,21 @@ fn a_reopened_data_dir_leaves_interrupted_attempts_untouched() {
         let after = entries(&backups);
         assert_eq!(after.len(), 3, "{phase}");
         assert!(before.iter().all(|name| after.contains(name)));
-        let after_info = fs::symlink_metadata(interrupted).unwrap();
+        let after_info = fs::symlink_metadata(&interrupted).unwrap();
         assert_eq!(
             (info.ino(), info.mode(), info.mtime_nsec()),
             (after_info.ino(), after_info.mode(), after_info.mtime_nsec())
         );
         assert_eq!(fs::read(prior.join(MANIFEST)).unwrap(), prior_manifest);
         assert_eq!(fs::read(prior.join("orch.db")).unwrap(), prior_db);
+        // The preservation is shown. A directory of mode 0 cannot be removed.
+        if phase == "after_mkdir" {
+            fs::set_permissions(&interrupted, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = temp.path().to_owned();
+        drop(data);
+        drop(temp);
+        assert!(!root.exists(), "{phase}: the fixture root was left");
     }
 }
 

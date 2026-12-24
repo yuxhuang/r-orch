@@ -373,8 +373,10 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::Scoped(
             "cfg(test) backup fixtures wait for exact libtest re-execs using private temporary \
              directories and a cleared environment. The descriptor limit is set only in the \
-             exec child, which reads its own /proc/self/limits to verify the bound. No parent \
-             limit changes and no other processes are observed.",
+             exec child of a Linux-only test, and that child, low_nofile_child, reads its own \
+             /proc/self/limits to verify the bound, the one observation that \
+             BACKUP_TESTS_OBSERVATIONS pins. No parent limit changes and no other processes \
+             are observed.",
         ),
     ),
     (
@@ -657,6 +659,13 @@ const WATCH_SHUTDOWN_OBSERVATIONS: &[&str] = &[
     r#"with open("/proc/thread-self/children", "rb") as children:"#,
     r#"snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);"#,
 ];
+
+const BACKUP_TESTS: &str = "crates/orch-infra/src/sqlite/backup/tests.rs";
+
+// Pin the one observation this Scoped row covers, so that another one in the
+// same file still requires review.
+const BACKUP_TESTS_OBSERVATIONS: &[&str] =
+    &[r#"let limits = fs::read_to_string("/proc/self/limits").unwrap();"#];
 
 const NATIVE_STORAGE: &str = "crates/orch-infra/src/storage/v2.rs";
 const NATIVE_STORAGE_CFG: &str = r#"#[cfg(any(test, feature = "test-support"))]"#;
@@ -949,6 +958,13 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
         let found = hits(lines);
         if path == NATIVE_STORAGE {
             assert_native_storage_registry_scope(lines, &found);
+        }
+        if path == BACKUP_TESTS {
+            let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
+            assert_eq!(
+                observations, BACKUP_TESTS_OBSERVATIONS,
+                "{path}:{found:?}: only the reviewed read of the exec child's own limits is classified"
+            );
         }
         if path == R37_USAGE {
             let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
