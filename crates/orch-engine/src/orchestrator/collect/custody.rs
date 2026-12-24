@@ -24,16 +24,17 @@
 //!   above the cut itself and calls [`ClaimBuffer::reopen`].
 //!
 //! Both halves speak `SequencedEvent` and `EventGap`, so joining them changes
-//! no port. Where the engine's handle to the owner comes from is the boundary
-//! that T16 still has to sign; the engine names no SQLite type.
+//! no port. The engine reaches the owner through [`handle::ClaimCustody`] and
+//! names no SQLite type.
 
 #![allow(
     dead_code,
-    reason = "disabled slice; wiring needs the signed collector-to-producer boundary"
+    reason = "disabled slice; assembly and the release routes are not admitted"
 )]
 
 mod buffer;
 mod diagnostics;
+mod handle;
 #[cfg(all(test, target_os = "linux"))]
 mod replay;
 #[cfg(test)]
@@ -45,6 +46,7 @@ use orch_core::usage::RunUsage;
 use orch_domain::RunEvent;
 
 use self::buffer::{ClaimBuffer, Offered, OutOfOrder};
+use self::handle::{ClaimCustody, Handover, Outstanding};
 use super::{ObservedUsage, UsageSeed};
 use crate::container::finish_spool::port::FinishRecord;
 
@@ -55,6 +57,8 @@ struct CustodyCollector {
     /// The high the run was resumed at; nothing at or below it is this run's.
     resumed: u64,
     ended: bool,
+    /// The fragment that the owner has and has not settled.
+    outstanding: Outstanding,
 }
 
 impl CustodyCollector {
@@ -68,6 +72,7 @@ impl CustodyCollector {
                 feed: seed.feed,
             },
             ended: false,
+            outstanding: Outstanding::default(),
         }
     }
 
@@ -105,5 +110,34 @@ impl CustodyCollector {
         if high > self.resumed {
             record.last_event_number = Some(high);
         }
+    }
+
+    /// Number one line through the owner and keep it.
+    fn receive(
+        &mut self,
+        custody: &mut dyn ClaimCustody,
+        event: &AgentEvent,
+        run_event: RunEvent,
+    ) -> Result<Offered, OutOfOrder> {
+        let numbered = match custody.number() {
+            Some(seq) => Ok(SequencedEvent {
+                seq,
+                event: run_event,
+            }),
+            None => Err(run_event),
+        };
+        self.line(event, numbered)
+    }
+
+    /// Hand what the buffer holds to the owner. Dropping the wait loses nothing.
+    async fn drain(&mut self, custody: &mut dyn ClaimCustody) -> orch_core::store::Result<()> {
+        self.outstanding.drain(&mut self.buffer, custody).await
+    }
+
+    /// The cut, on both sides of the seam with nothing between them.
+    fn cut(&mut self, custody: &mut dyn ClaimCustody) -> orch_core::store::Result<()> {
+        custody.seal()?;
+        self.buffer.seal();
+        Ok(())
     }
 }

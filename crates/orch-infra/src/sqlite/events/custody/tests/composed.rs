@@ -9,6 +9,14 @@ use super::*;
 #[path = "../../../../../../orch-engine/src/orchestrator/collect/custody/buffer.rs"]
 mod buffer;
 mod failed_settlement;
+/// The engine's handle to the owner, compiled here the same way.
+#[allow(
+    dead_code,
+    reason = "this bridge exercises transfer; engine tests cover the other helpers"
+)]
+#[path = "../../../../../../orch-engine/src/orchestrator/collect/custody/handle.rs"]
+mod handle;
+mod owner_join;
 
 use buffer::{Budget, ClaimBuffer, MAX_RANGES, Offered, Piece};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

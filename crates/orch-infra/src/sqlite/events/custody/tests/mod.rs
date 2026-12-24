@@ -1,4 +1,5 @@
 mod composed;
+mod owner_tests;
 mod stopping;
 
 use super::*;

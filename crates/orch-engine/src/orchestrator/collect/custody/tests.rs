@@ -21,6 +21,7 @@ use super::buffer::{
     Offered, Piece,
 };
 use super::diagnostics::{Diagnostics, Reason};
+use super::handle::{ClaimCustody, Handover};
 use super::*;
 use crate::container::finish_spool::port::{FinishPolicy, FinishRecord};
 use crate::run_events::RunEventSequence;
@@ -1087,4 +1088,212 @@ fn custody_stop_report_refuses_other_viewers_before_iteration() {
         sink.report(now, &viewer, &claims[0], Reason::OutputDropped, 1, None)
             .is_none()
     );
+}
+
+// The handle to the custody owner (T16): numbering and ordered handover against
+// a scripted owner.
+
+/// What the scripted owner was handed.
+#[derive(Debug, PartialEq, Eq)]
+enum Taken {
+    Rows(Vec<u64>),
+    Gap(u64, u64),
+}
+
+/// Keeps the counter and records each fragment. It refuses a second one while
+/// one is outstanding, as the storage owner does.
+#[derive(Default)]
+struct Owner {
+    high: u64,
+    taken: Vec<Taken>,
+    outstanding: bool,
+    /// The wait never ends while set.
+    hold: bool,
+    fail_settle: bool,
+    refuse: bool,
+    sealed: bool,
+    settles: usize,
+}
+
+#[async_trait::async_trait]
+impl ClaimCustody for Owner {
+    fn number(&mut self) -> Option<u64> {
+        if self.high == CEILING {
+            return None;
+        }
+        self.high += 1;
+        Some(self.high)
+    }
+
+    fn submit(&mut self, fragment: Handover) -> Result<(), StoreError> {
+        if self.refuse {
+            return Err(StoreError::InvalidEvents("refused".into()));
+        }
+        assert!(!self.outstanding, "a second fragment was handed over");
+        self.outstanding = true;
+        self.taken.push(match fragment {
+            Handover::Rows(rows) => Taken::Rows(rows.iter().map(|row| row.seq).collect()),
+            Handover::Lost(gap) => Taken::Gap(gap.after_seq, gap.dropped),
+        });
+        Ok(())
+    }
+
+    fn seal(&mut self) -> Result<(), StoreError> {
+        self.sealed = true;
+        Ok(())
+    }
+
+    async fn settled(&mut self) -> Result<(), StoreError> {
+        if self.hold {
+            std::future::pending::<()>().await;
+        }
+        if std::mem::take(&mut self.fail_settle) {
+            return Err(StoreError::StaleEpoch);
+        }
+        self.settles += 1;
+        self.outstanding = false;
+        Ok(())
+    }
+}
+
+/// A collector resumed at `after`, under an aggregate that [`unfit`] exceeds,
+/// with rows 1 and 3 kept and row 2 lost.
+fn joined(budget: &Arc<Budget>, owner: &mut Owner, after: u64) -> CustodyCollector {
+    owner.high = after;
+    let buffer = ClaimBuffer::new(claim("proj", "run"), Arc::clone(budget), after);
+    let mut collector = CustodyCollector::new(buffer, seed());
+    let adapter = line("x");
+    for (event, offered) in [
+        (event("first".into()), Offered::Retained),
+        (unfit(), Offered::Lost),
+        (event("third".into()), Offered::Retained),
+    ] {
+        assert_eq!(collector.receive(owner, &adapter, event), Ok(offered));
+    }
+    collector
+}
+
+fn three_fragments() -> Vec<Taken> {
+    vec![
+        Taken::Rows(vec![41]),
+        Taken::Gap(41, 1),
+        Taken::Rows(vec![43]),
+    ]
+}
+
+#[tokio::test]
+async fn the_handle_hands_over_original_numbers_in_order_one_at_a_time() {
+    let budget = Budget::new(SMALL);
+    let mut owner = Owner::default();
+    let mut collector = joined(&budget, &mut owner, 40);
+
+    collector.drain(&mut owner).await.unwrap();
+
+    assert_eq!(owner.taken, three_fragments());
+    assert_eq!(owner.settles, 3);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(collector.buffer.pending_losses(), 0);
+}
+
+#[tokio::test]
+async fn a_dropped_wait_keeps_the_fragment_and_never_hands_it_over_twice() {
+    let budget = Budget::new(SMALL);
+    let mut owner = Owner {
+        hold: true,
+        ..Owner::default()
+    };
+    let mut collector = joined(&budget, &mut owner, 40);
+    let kept = budget.used();
+
+    // One poll reaches the wait; dropping the drain is a caller that gave up.
+    assert!(
+        futures::poll!(std::pin::pin!(collector.drain(&mut owner))).is_pending(),
+        "the drain did not wait for the first fragment"
+    );
+    assert_eq!(owner.taken, [Taken::Rows(vec![41])]);
+    assert_eq!(budget.used(), kept, "the charge left with the waiter");
+
+    owner.hold = false;
+    collector.drain(&mut owner).await.unwrap();
+    assert_eq!(owner.taken, three_fragments());
+    assert_eq!(owner.settles, 3);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_settlement_keeps_the_charge_until_a_later_wait_succeeds() {
+    let budget = Budget::new(SMALL);
+    let mut owner = Owner {
+        fail_settle: true,
+        ..Owner::default()
+    };
+    let mut collector = joined(&budget, &mut owner, 40);
+    let kept = budget.used();
+
+    assert!(matches!(
+        collector.drain(&mut owner).await,
+        Err(StoreError::StaleEpoch)
+    ));
+    assert_eq!(owner.taken, [Taken::Rows(vec![41])]);
+    assert_eq!(budget.used(), kept);
+
+    collector.drain(&mut owner).await.unwrap();
+    assert_eq!(owner.taken, three_fragments());
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn a_refused_fragment_stays_charged_and_nothing_follows_it() {
+    let budget = Budget::new(SMALL);
+    let mut owner = Owner {
+        refuse: true,
+        ..Owner::default()
+    };
+    let mut collector = joined(&budget, &mut owner, 40);
+    let kept = budget.used();
+
+    assert!(matches!(
+        collector.drain(&mut owner).await,
+        Err(StoreError::InvalidEvents(_))
+    ));
+    // The owner never took it, so no later wait may free its charge.
+    owner.refuse = false;
+    assert!(collector.drain(&mut owner).await.is_err());
+    assert_eq!(owner.taken, []);
+    assert_eq!(owner.settles, 0);
+    assert_eq!(budget.used(), kept);
+}
+
+#[tokio::test]
+async fn the_cut_seals_the_owner_and_the_buffer_together() {
+    let budget = Budget::new(SMALL);
+    let mut owner = Owner::default();
+    let mut collector = joined(&budget, &mut owner, 40);
+
+    collector.cut(&mut owner).unwrap();
+    assert!(owner.sealed);
+    assert_eq!(
+        collector.receive(&mut owner, &line("late"), event("late".into())),
+        Ok(Offered::AfterCut)
+    );
+    collector.drain(&mut owner).await.unwrap();
+    assert_eq!(owner.taken, three_fragments());
+}
+
+#[test]
+fn a_line_without_a_number_is_only_counted() {
+    let budget = Budget::new(SMALL);
+    let mut owner = Owner {
+        high: CEILING,
+        ..Owner::default()
+    };
+    let buffer = ClaimBuffer::new(claim("proj", "run"), Arc::clone(&budget), CEILING);
+    let mut collector = CustodyCollector::new(buffer, seed());
+
+    assert_eq!(
+        collector.receive(&mut owner, &usage(3, 5), event("over".into())),
+        Ok(Offered::Unnumbered)
+    );
+    assert_eq!(collector.buffer.unnumbered(), 1);
+    assert_eq!(budget.used(), 0);
 }

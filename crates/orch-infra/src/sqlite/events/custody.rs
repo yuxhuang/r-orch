@@ -26,6 +26,7 @@ use super::{
 };
 use crate::sqlite::{Result, SqliteError};
 
+mod owner;
 mod settlement;
 mod stop;
 
