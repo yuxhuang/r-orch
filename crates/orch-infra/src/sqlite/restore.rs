@@ -34,6 +34,7 @@ use std::{
 };
 
 mod close;
+mod layout;
 mod marker;
 mod swap;
 
