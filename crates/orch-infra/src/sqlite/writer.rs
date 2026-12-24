@@ -752,6 +752,9 @@ struct State {
     // between producer reconstructions. Its continuation cannot be trapped
     // behind a full queue of claims that this retry must suppress.
     continuation: Option<Job>,
+    // One fresh custody unit can own the next vacancy. It cannot use the
+    // retained attempt's continuation or increase the scheduled queue size.
+    custody: Option<(Instant, Job)>,
 }
 
 struct Shared {
@@ -769,6 +772,8 @@ pub struct Writer<'a> {
     shared: Arc<Shared>,
     state: FailureState,
     _queue_reservation: crate::import::memory::Reservation,
+    #[cfg(test)]
+    admission: std::sync::Weak<Admission>,
 }
 
 #[derive(Clone)]
@@ -787,11 +792,16 @@ impl Admission {
     fn close(&self) {
         // Runs from Drop, possibly during an unwind: a poisoned lock must not
         // become a second panic. No callback ever runs under this lock.
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .accepting = false;
+        let custody = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.accepting = false;
+            state.custody.take()
+        };
+        drop(custody);
         self.shared.available.notify_all();
     }
 }
@@ -879,6 +889,7 @@ impl<'a> Writer<'a> {
                 accepting: true,
                 queue: Schedule::new(capacity),
                 continuation: None,
+                custody: None,
             }),
             available: Condvar::new(),
         });
@@ -895,6 +906,8 @@ impl<'a> Writer<'a> {
                 shared,
                 state,
                 _queue_reservation: queue_reservation,
+                #[cfg(test)]
+                admission: Arc::downgrade(&handle.admission),
             },
             handle,
         ))
@@ -932,6 +945,10 @@ impl<'a> Writer<'a> {
     /// panics, and the connection is dropped, never served again. SQL/body errors go
     /// to that receipt; this foundation does not replay work.
     pub fn run(mut self) {
+        #[cfg(test)]
+        TEST_WRITER.with(|writer| {
+            *writer.borrow_mut() = Some((self.admission.clone(), self.state.clone()))
+        });
         loop {
             let job = {
                 let mut state = self
@@ -947,6 +964,14 @@ impl<'a> Writer<'a> {
                     if (!self.state.claims_suppressed() || self.state.failure().is_some())
                         && let Some(job) = state.queue.pop()
                     {
+                        // Promote under the same lock as dequeue. A racing ordinary
+                        // submitter cannot take this vacancy ahead of its owner.
+                        if let Some((arrival, custody)) = state.custody.take() {
+                            state
+                                .queue
+                                .push(Lane::Entities, arrival, custody)
+                                .expect("dequeue freed a slot for custody");
+                        }
                         break Some(job);
                     }
                     if !state.accepting {
@@ -1066,6 +1091,7 @@ impl Drop for Writer<'_> {
             (
                 std::mem::take(&mut state.queue.entries),
                 state.continuation.take(),
+                state.custody.take(),
             )
         };
         // A captured value's destructor must never run while holding admission.
@@ -1074,7 +1100,39 @@ impl Drop for Writer<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WRITER: RefCell<Option<(std::sync::Weak<Admission>, FailureState)>> =
+        const { RefCell::new(None) };
+}
+
 impl WriterHandle {
+    /// Obtain the existing writer from inside a synthetic storage callback.
+    #[cfg(test)]
+    pub(in crate::sqlite) fn current_for_custody_test() -> Option<Self> {
+        TEST_WRITER.with(|writer| {
+            let writer = writer.borrow();
+            let (admission, state) = writer.as_ref()?;
+            Some(Self {
+                admission: admission.upgrade()?,
+                state: state.clone(),
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::sqlite) fn wait_for_custody_for_test(&self, timeout: Duration) -> bool {
+        let shared = &self.admission.shared;
+        let state = shared.state.lock().unwrap();
+        let (state, _) = shared
+            .available
+            .wait_timeout_while(state, timeout, |state| {
+                state.accepting && state.custody.is_none()
+            })
+            .unwrap();
+        state.custody.is_some()
+    }
+
     /// The state this writer shares. A callback captures a clone to report what it catches.
     pub fn failure_state(&self) -> FailureState {
         self.state.clone()
@@ -1131,6 +1189,36 @@ impl WriterHandle {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
+        self.enqueue_episode(lane, episode, work, after_first_check, false)
+    }
+
+    /// Submit one claim-owned coverage unit on the cancel lane. The receipt
+    /// stays owned through promotion and the transaction's final answer.
+    pub(in crate::sqlite) fn submit_custody<T, F>(
+        &self,
+        work: F,
+    ) -> Result<(WriteReceipt<T>, Episode)>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        let episode = Episode::new(self.state.clone(), None);
+        let receipt = self.enqueue_episode(Lane::Entities, episode.clone(), work, || {}, true)?;
+        Ok((receipt, episode))
+    }
+
+    fn enqueue_episode<T, F>(
+        &self,
+        lane: Lane,
+        episode: Episode,
+        work: F,
+        after_first_check: impl FnOnce(),
+        custody: bool,
+    ) -> Result<WriteReceipt<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
         // Refuse at the door once latched: nothing is queued behind a failed writer.
         self.state.ensure_available()?;
         after_first_check();
@@ -1177,27 +1265,21 @@ impl WriterHandle {
             drop(job);
             return Err(SqliteError::WriterClosed);
         }
-        if continuation {
-            if state.continuation.is_some() {
-                drop(state);
-                drop(job);
-                return Err(SqliteError::Overloaded);
-            }
+        let now = Instant::now();
+        if continuation && state.continuation.is_none() {
             state.continuation = Some(job);
-            self.admission.shared.available.notify_one();
-            return Ok(WriteReceipt {
-                response: receiver,
-                state: self.state.clone(),
-            });
-        }
-        // Check capacity before moving the callback into push: refusal must not
-        // drop a user capture under the lock (it might itself close admission).
-        if !state.queue.admits(lane) {
+        } else if !continuation && state.queue.admits(lane) {
+            state.queue.push(lane, now, job)?;
+        } else if custody && !continuation && state.custody.is_none() {
+            state.custody = Some((now, job));
+            #[cfg(test)]
+            self.admission.shared.available.notify_all();
+        } else {
+            // Refusal must not drop a capture under the lock.
             drop(state);
             drop(job);
             return Err(SqliteError::Overloaded);
         }
-        state.queue.push(lane, Instant::now(), job)?;
         self.admission.shared.available.notify_one();
         Ok(WriteReceipt {
             response: receiver,
