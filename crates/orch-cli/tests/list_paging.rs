@@ -906,7 +906,7 @@ mod bounded_replies {
         );
         let log = log.into_inner();
         assert_eq!(log.len(), 8);
-        for (attempt, pair) in log.chunks_exact(2).enumerate() {
+        for (attempt, pair) in log.as_chunks::<2>().0.iter().enumerate() {
             let (first, resume) = (&pair[0], &pair[1]);
             assert_eq!(first.0, None, "attempt {attempt}");
             let page = first.1.as_ref().expect("a first page");
