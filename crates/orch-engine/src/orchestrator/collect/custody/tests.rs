@@ -877,6 +877,71 @@ fn a_flood_is_limited_and_counted() {
     assert_eq!(sink.remembered(), 1);
 }
 
+#[test]
+fn custody_diagnostics_reclaim_only_expired_slots_across_staggered_bursts() {
+    let viewer = caller("proj");
+    let mut sink = Diagnostics::new(viewer.clone());
+    let start = Instant::now();
+    let mut report = |ms, run, reason| {
+        sink.report(
+            start + Duration::from_millis(ms),
+            &viewer,
+            &claim("proj", &format!("run_{run}")),
+            reason,
+            1,
+            None,
+        )
+    };
+
+    for run in 0..4 {
+        assert!(report(0, run, Reason::OutputDropped).is_some());
+    }
+    for run in 4..10 {
+        assert!(report(400, run, Reason::EventTooLarge).is_some());
+    }
+
+    for run in 10..12 {
+        assert!(
+            report(999, run, Reason::StorageFailed).is_none(),
+            "the first cohort is still in the window at 999 ms"
+        );
+    }
+
+    // Only the four records from 0 ms expire. Retrying the refused
+    // run/reason pairs also checks that refusals did not set their minute limit.
+    for run in 10..14 {
+        let record = report(1_000, run, Reason::StorageFailed).expect("first cohort expired");
+        let suppressed = if run == 10 { 2 } else { 0 };
+        assert!(
+            record.ends_with(&format!("suppressed={suppressed}")),
+            "{record}"
+        );
+    }
+    assert!(
+        report(1_000, 14, Reason::InvalidEvents).is_none(),
+        "the second cohort still spends six slots at 1000 ms"
+    );
+    assert!(
+        report(1_399, 14, Reason::InvalidEvents).is_none(),
+        "the second cohort is still in the window at 1399 ms"
+    );
+
+    // The four replacements still spend their slots. The earlier refusals
+    // are inside the rolling window but spend none of the six freed slots.
+    for run in 14..20 {
+        let record = report(1_400, run, Reason::InvalidEvents).expect("second cohort expired");
+        let suppressed = if run == 14 { 2 } else { 0 };
+        assert!(
+            record.ends_with(&format!("suppressed={suppressed}")),
+            "{record}"
+        );
+    }
+    assert!(
+        report(1_400, 20, Reason::InvalidEvents).is_none(),
+        "the first cohort's replacements still spend four slots at 1400 ms"
+    );
+}
+
 fn authorization_precedes_every_run_id() {
     let viewer = caller("proj");
     let mut sink = Diagnostics::new(viewer.clone());
