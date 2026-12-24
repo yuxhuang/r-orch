@@ -10,17 +10,18 @@
 //! session and does not pass here: it renews the runs it supervises whatever
 //! their deadline (R42).
 //!
-//! The intent reads and lease changes below are those handlers behind the entry.
-//! Each names its own operation and takes its authority, and the time of a
-//! renewal, from the same facts the entry decided on.
+//! The intent reads, lease changes and metrics read below are those handlers
+//! behind the entry. Each names its own operation and takes its authority, and
+//! the time of a renewal, from the same facts the entry decided on.
 
 use orch_core::store::intents::Intent;
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Storage};
+use orch_engine::scheduler::metrics::TickSample;
 use orch_proto::error::ErrorBody;
 
 use super::{Authority, DaemonOperation, LeaseState, Subject, authorize, intents, leases, refusal};
-use crate::ops::OpContext;
+use crate::ops::{OpContext, metrics};
 
 /// What the daemon recorded when it authenticated one connection.
 #[derive(Debug, Clone)]
@@ -147,4 +148,20 @@ pub(super) async fn release_lease(
         |authority| async move { leases::release_lease(storage, &authority).await },
     )?
     .await
+}
+
+/// `last` reads the tick recorder, once and only for an admitted call.
+pub(super) fn read_last_tick<'a>(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    last: impl FnOnce() -> Option<&'a TickSample>,
+) -> Result<Option<&'a TickSample>, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Daemon(DaemonOperation::ReadMetrics),
+        |authority| metrics::read_last_tick(&authority, last),
+    )?
 }

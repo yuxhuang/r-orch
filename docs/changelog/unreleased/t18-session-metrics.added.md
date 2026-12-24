@@ -1,0 +1,1 @@
+The inactive authorized connection entry now composes the read of the last recorded scheduler tick, so only the local owner, a read-only session included, reaches the recorder; no operation calls it, `metrics.get` is not registered and production requests still use protocol 2 and file storage.

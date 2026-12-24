@@ -1,10 +1,14 @@
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
+use orch_core::scheduler::{Request as ScheduleRequest, SchedulerView};
 use orch_core::store::intents::IntentPayload;
 use orch_core::store::leases::{ClaimOutcome, LEASE_MS, Lease, NewLease};
 use orch_core::store::{
     self, Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Storage, StorageExt, WriteWork,
 };
+use orch_engine::scheduler::LegacyScheduler;
+use orch_engine::scheduler::metrics::{SystemMonotonic, TickRecorder, TickSample};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
@@ -771,5 +775,147 @@ async fn a_lease_replaced_after_the_served_facts_changes_nothing() {
             snapshot.read_lease(&original.task).await.unwrap(),
             Some(replacement)
         );
+    }
+}
+
+// -- the entry with the metrics read -----------------------------------------
+
+/// The read through the entry, counting what it takes from the recorder.
+fn read_metrics<'a>(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    recorder: &'a TickRecorder<SystemMonotonic>,
+    reads: &Cell<u32>,
+) -> Result<Option<&'a TickSample>, ErrorBody> {
+    session::read_last_tick(served, connection, authenticated, || {
+        reads.set(reads.get() + 1);
+        recorder.last()
+    })
+}
+
+fn record_a_tick(recorder: &mut TickRecorder<SystemMonotonic>) {
+    recorder.decide(
+        &LegacyScheduler,
+        &SchedulerView {
+            request: ScheduleRequest::Tick,
+            now_ms: NOW,
+            tasks: Vec::new(),
+            agents: Vec::new(),
+            leases: Vec::new(),
+            retries: Vec::new(),
+            paused_goals: Default::default(),
+            controller: None,
+            max_local_runs: 1,
+        },
+    );
+}
+
+#[test]
+fn an_owner_reads_absence_then_the_sample_with_one_recorder_read_each() {
+    let current = held_lease();
+    let mut recorder = TickRecorder::new(SystemMonotonic::new());
+    for ticked in [false, true] {
+        if ticked {
+            record_a_tick(&mut recorder);
+        }
+        assert_eq!(recorder.last().is_some(), ticked);
+        for mode in [SessionMode::Normal, SessionMode::ReadOnly] {
+            // Printed for the case that fails.
+            println!("ticked {ticked}, {mode:?}");
+            let connection = session(CallerKind::Cli, mode);
+            // With no lease, and with one that is held.
+            for (bound, held) in [(None, None), (Some(current.clone()), Some(&current))] {
+                let record = authenticated(&connection, owner(PROJECT), bound);
+                let reads = Cell::new(0);
+                let sample =
+                    read_metrics(&served(held), &connection, Some(&record), &recorder, &reads);
+                assert_eq!(sample.unwrap(), recorder.last());
+                assert_eq!(reads.get(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refused_metrics_read_never_reads_the_recorder() {
+    let current = held_lease();
+    let newer = Lease {
+        epoch: 2,
+        ..current.clone()
+    };
+    let lapsed = Lease {
+        expires_at: NOW - 1,
+        ..current.clone()
+    };
+    let mut recorder = TickRecorder::new(SystemMonotonic::new());
+    record_a_tick(&mut recorder);
+
+    let here = served(Some(&current));
+    let elsewhere = Served {
+        project: "other",
+        ..here
+    };
+    let replaced = served(Some(&newer));
+    let expired = served(Some(&lapsed));
+    let cli = cli();
+    let mcp = session(CallerKind::Mcp, SessionMode::AllowDestructive);
+    let agent = session(CallerKind::Agent, SessionMode::Normal);
+    let bound = |connection: &OpContext, caller: Caller| {
+        authenticated(connection, caller, Some(current.clone()))
+    };
+
+    for (what, served, connection, record) in [
+        ("no record", &here, &cli, None),
+        (
+            "the record of another connection",
+            &here,
+            &cli,
+            Some(bound(&self::cli(), owner(PROJECT))),
+        ),
+        ("a worker", &here, &cli, Some(bound(&cli, worker()))),
+        ("a task", &here, &cli, Some(bound(&cli, task()))),
+        (
+            "a caller of another project",
+            &here,
+            &cli,
+            Some(bound(&cli, owner("other"))),
+        ),
+        (
+            "another served project",
+            &elsewhere,
+            &cli,
+            Some(bound(&cli, owner(PROJECT))),
+        ),
+        (
+            "a replaced lease",
+            &replaced,
+            &cli,
+            Some(bound(&cli, owner(PROJECT))),
+        ),
+        (
+            "an expired lease",
+            &expired,
+            &cli,
+            Some(bound(&cli, owner(PROJECT))),
+        ),
+        ("MCP", &here, &mcp, Some(bound(&mcp, owner(PROJECT)))),
+        (
+            "agent context",
+            &here,
+            &agent,
+            Some(bound(&agent, owner(PROJECT))),
+        ),
+    ] {
+        println!("{what}");
+        let reads = Cell::new(0);
+        assert_refused(read_metrics(
+            served,
+            connection,
+            record.as_ref(),
+            &recorder,
+            &reads,
+        ));
+        assert_eq!(reads.get(), 0, "{what}");
     }
 }
