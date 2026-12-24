@@ -498,6 +498,91 @@ mod tests {
     }
 
     #[test]
+    fn task_branches_and_run_ordering_keys_share_scratch_without_resident_copies() {
+        const TASKS: usize = 12;
+        let text = "é".repeat(65_536);
+        let opaque_first = format!("{text}a");
+        let opaque_last = format!("{text}z");
+        let long_task = format!("{text}missing");
+        let mut plan = Planner::default();
+        for i in 0..TASKS {
+            let id = format!("task_{i:02}");
+            plan.branch(&id, &format!("{text}branch-{i:02}")).unwrap();
+            // Source order intentionally disagrees with chronology. Reusing the
+            // attempt also checks that only the chronologically first Run counts.
+            plan.run(&run("run_a", &id, &opaque_last, 3)).unwrap();
+            plan.run(&run("run_z", &id, &opaque_first, 3)).unwrap();
+        }
+        plan.run(&run("run_unmatched", &long_task, "opaque", 3))
+            .unwrap();
+
+        // Keep these patterns exhaustive. A new resident owner must be included
+        // in the accounting. The only owned variable-length keys here are the
+        // bounded Task file stems in the branch map, independent of value sizes.
+        let Planner {
+            scratch,
+            len,
+            inputs,
+            branches,
+            exclusions,
+        } = &plan;
+        let _: &Vec<Input> = inputs;
+        let _: &BTreeMap<String, Span> = branches;
+        assert!(exclusions.is_empty());
+        assert_eq!(branches.keys().map(String::len).sum::<usize>(), TASKS * 7);
+        assert_eq!(
+            branches.values().map(|span| span.len).sum::<usize>(),
+            TASKS * (text.len() + 9)
+        );
+        assert_eq!(inputs.len(), 2 * TASKS + 1);
+        let mut key_bytes = 0;
+        for (i, input) in inputs.iter().enumerate() {
+            let Input {
+                task,
+                key,
+                attempt,
+                position,
+            } = input;
+            let Span {
+                offset: task_offset,
+                len: task_len,
+            } = task;
+            let Span {
+                offset: key_offset,
+                len: key_len,
+            } = key;
+            let expected_task_len = if i < 2 * TASKS { 7 } else { long_task.len() };
+            assert_eq!(*task_len, expected_task_len);
+            assert_eq!(*task_offset + *task_len as u64, *key_offset);
+            assert_eq!(*attempt, 3);
+            assert_eq!(*position, i as u64 + 1);
+            key_bytes += key_len;
+        }
+        assert!(key_bytes > (2 * TASKS + 1) * text.len());
+        let file = Arc::clone(scratch.as_ref().unwrap());
+        assert_eq!(file.metadata().unwrap().len(), *len);
+
+        let rows = plan.finish().unwrap();
+        assert!(plan.branches.is_empty());
+        assert_eq!(rows.len(), 2 * TASKS + 1);
+        let (pairs, _) = rows.as_chunks::<2>();
+        for (i, pair) in pairs.iter().enumerate() {
+            let Planned { metadata, branch } = &pair[0];
+            assert_eq!((metadata.number, metadata.attempt), (2, None));
+            assert!(metadata.branch.is_none());
+            assert_eq!(
+                read_text(&file, branch.unwrap()).unwrap(),
+                format!("{text}branch-{i:02}")
+            );
+            let Planned { metadata, branch } = &pair[1];
+            assert_eq!((metadata.number, metadata.attempt), (1, Some(3)));
+            assert!(metadata.branch.is_none() && branch.is_none());
+        }
+        assert_eq!(rows[2 * TASKS].metadata.number, 1);
+        assert!(rows[2 * TASKS].branch.is_none());
+    }
+
+    #[test]
     fn long_prefixes_keep_full_task_fraction_and_opaque_order_with_lazy_branch() {
         let prefix = "é".repeat(40_000);
         let a = format!("{prefix}a");

@@ -1,0 +1,1 @@
+Add an inactive reading of the open attention items for `orch doctor`: it walks every page of one queue and reports whether a blocking item is open; no command uses it, so doctor and its exit status are unchanged, and retry deletion reports are not included yet.

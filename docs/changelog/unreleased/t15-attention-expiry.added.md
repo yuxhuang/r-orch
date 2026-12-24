@@ -1,0 +1,1 @@
+Add an inactive maintenance step that deletes one bounded batch of attention items resolved longer ago than a supplied retention, keeping open and acknowledged items; no job calls it yet, so nothing is deleted.
