@@ -1,4 +1,5 @@
-//! R108 name/set checks only. No restore or manifest parsing is activated here.
+//! R108 name/set checks, and the restore's read-only verification over them. No
+//! restore or manifest parsing is activated here.
 use super::{
     DataDirError,
     confined::{ConfinedDir, FileAccess},
@@ -9,6 +10,8 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+#[allow(dead_code, reason = "no restore calls this until T23 connects one")]
+pub(crate) mod restore;
 #[allow(dead_code, reason = "no restore calls this until T23 connects one")]
 mod workspaces;
 
@@ -49,8 +52,9 @@ fn fixed_entries(dir: &ConfinedDir, expected: &[&str]) -> Result<(), DataDirErro
 /// Only fixed names and validated listing results select descriptor operations.
 ///
 /// This does not parse a manifest, verify sizes/hashes or database contents, or
-/// establish restore eligibility. Database-only migration copies are not full
-/// backups and are outside this helper. The caller must keep the tree stable;
+/// establish restore eligibility; `restore::verify` does the sizes, hashes and
+/// schema. Database-only migration copies are not full backups and are outside
+/// this helper. The caller must keep the tree stable;
 /// a listing is not a snapshot or protection against same-user replacement.
 pub fn validate_backup_inventory(
     root: &ConfinedDir,
