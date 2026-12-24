@@ -970,7 +970,8 @@ async fn yes_confirms_a_named_live_local_run_and_records_its_statement() {
         assert!(committed.contains(&row), "{committed:?}");
     }
 
-    // A completed replay needs neither the names nor `--yes`, and writes nothing.
+    // A completed replay needs neither the names nor `--yes`. It may sync the pointer;
+    // the destination rows and the source bytes stay unchanged.
     report(&fixture.import(&[], false, true).await, 0);
     assert_eq!(fixture.rows(), committed);
     assert_eq!(fixture.snapshot(), source);

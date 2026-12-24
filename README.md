@@ -673,14 +673,24 @@ below are not built.
 
 #### Resuming a 1.0 directory import after changing binaries
 
-Draft #1156 implements recording and verification for accepted `--assume-stopped <run id>`
-statements, including the run, source hash and first recording time. Linux CI qualification
-is pending. Live-local confirmation remains open under #1152. Earlier importers refuse to
-resume an unfinished destination once it contains these records. Keep that destination
-intact. To return to an earlier
-importer, import the untouched 1.0 source into a fresh destination, or use a supporting
-importer to finish first and revert only where the completed destination is compatible.
-Completed replay can repair a missing pointer after verification. It records no new statements.
+`orch import` refuses a 1.0 source that records a remote run, or a local run whose process or process group still
+exists, unless you name that run with `--assume-stopped <run id>`, once for each run. The name is your statement that
+the run has ended. A named local run whose process or group still exists also needs `--yes`, on a dry run too. The
+import stops no process: it closes the run in the database only. If the run is still working, its task can be dispatched
+again beside it and the work done twice.
+
+`--yes` has two uses, and one flag gives both: it confirms each such named local run, and, for a project whose agents
+use the `auto` approval policy, it turns preapproval on, which is implicit trust of those agents. It names no run and
+clears no refusal.
+
+To resume an unfinished import, give each `--assume-stopped <run id>` and `--yes` again. What the destination already
+records does not stand in for them. Replaying a completed import needs neither.
+
+The destination records each accepted name with the run, the source hash and the first recording time. Earlier importers
+refuse to resume an unfinished destination once it contains these records. Keep that destination intact. To return to an
+earlier importer, import the untouched 1.0 source into a fresh destination, or use a supporting importer to finish first
+and revert only where the completed destination is compatible. Completed replay can repair a missing pointer after
+verification. It records no new statements.
 See the [rollback procedure](docs/RUNBOOK.md#an-older-importer-refuses-an-unfinished-r119-import)
 and [replay refusal](docs/RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
 
