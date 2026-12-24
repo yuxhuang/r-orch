@@ -346,6 +346,7 @@ fn read_error(id: &str, error: CodecError) -> SqliteError {
     }
 }
 
+pub(in crate::sqlite) mod verify;
 pub(super) mod writes;
 
 #[cfg(test)]
