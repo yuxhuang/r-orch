@@ -635,7 +635,7 @@ impl Jobs for AttentionPasses<'_> {
     }
 }
 
-async fn check_reopened_attention_deadline(saved_due: i64) {
+async fn check_reopened_attention_deadline(saved_due: i64, first_offset_ms: i64) {
     let root = tempfile::tempdir().unwrap();
     assert_hermetic(root.path());
     let deadline = root.path().join("attention-evaluate-due");
@@ -655,16 +655,17 @@ async fn check_reopened_attention_deadline(saved_due: i64) {
     let mut running =
         std::pin::pin!(driver.run(&jobs, &clock, stop.clone(), Duration::from_secs(5)));
 
-    let first = REOPENED_UTC + ATTENTION_PERIOD_MS;
-    let retry = first + 1_000;
+    let retry_offset_ms = first_offset_ms + 1_000;
+    let first = REOPENED_UTC + first_offset_ms;
+    let retry = REOPENED_UTC + retry_offset_ms;
     let replacement = retry + ATTENTION_PERIOD_MS;
     let mut elapsed = 0;
     for (at, expected) in [
         (0, &[][..]),
-        (29_999, &[]),
-        (30_000, &[first]),
-        (30_999, &[first]),
-        (31_000, &[first, retry]),
+        (first_offset_ms - 1, &[]),
+        (first_offset_ms, &[first]),
+        (retry_offset_ms - 1, &[first]),
+        (retry_offset_ms, &[first, retry]),
     ] {
         clock.now.store(REOPENED_UTC + at, Ordering::SeqCst);
         tokio::time::advance(Duration::from_millis(u64::try_from(at - elapsed).unwrap())).await;
@@ -677,10 +678,12 @@ async fn check_reopened_attention_deadline(saved_due: i64) {
             expected,
             "evaluation attempts at elapsed {at} ms (seeded due: {saved_due}, stored due: {stored}, saves: {saves:?})",
         );
-        if at < 31_000 {
+        if at < retry_offset_ms {
             assert!(saves.is_empty(), "premature completion save at {at} ms");
+            assert_eq!(stored, saved_due, "stored due at elapsed {at} ms");
         } else {
             assert_eq!(*saves, [(Job::EvaluateAttention, replacement)]);
+            assert_eq!(stored, replacement, "stored due at elapsed {at} ms");
         }
     }
 
@@ -692,12 +695,17 @@ async fn check_reopened_attention_deadline(saved_due: i64) {
 
 #[tokio::test(start_paused = true)]
 async fn a_reopened_attention_evaluation_caps_its_saved_due_and_paces_one_failure() {
-    check_reopened_attention_deadline(FINISH + ATTENTION_PERIOD_MS).await;
+    check_reopened_attention_deadline(FINISH + ATTENTION_PERIOD_MS, 30_000).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_reopened_attention_evaluation_already_within_one_period_paces_one_failure() {
-    check_reopened_attention_deadline(REOPENED_UTC + ATTENTION_PERIOD_MS).await;
+    check_reopened_attention_deadline(REOPENED_UTC + ATTENTION_PERIOD_MS, 30_000).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reopened_attention_evaluation_keeps_a_five_second_due_and_paces_one_failure() {
+    check_reopened_attention_deadline(REOPENED_UTC + 5_000, 5_000).await;
 }
 
 #[cfg(target_os = "linux")]
