@@ -6,7 +6,8 @@
 //! never zero, and the requested model is stored even though nothing reported
 //! one. Each case runs the worker's own `settle_failed_start` over the real
 //! finish owner, spool and storage, on both durable backends, and reads the
-//! result back through `read_run_usage` and `read_totals`.
+//! result back through `read_run_usage` and `read_totals`. The SQLite failure
+//! case also reads it from the database opened anew.
 
 use super::elapsed_stop::{dependencies_for, seed_requesting, unbound_claim};
 use super::*;
@@ -25,6 +26,34 @@ struct Landed {
     leases: usize,
 }
 
+/// What the run left in storage, read from one snapshot.
+#[derive(Debug, PartialEq)]
+struct Durable {
+    status: Option<RunStatus>,
+    finished_at: Option<String>,
+    usage: Option<orch_core::RunUsage>,
+    totals: orch_core::store::finish::ProjectTotals,
+    leases: usize,
+}
+
+async fn read_back(storage: &dyn Storage) -> Durable {
+    let view = storage.read(caller()).await.unwrap();
+    let (status, finished_at) = match view.get(EntityKind::Run, RUN).await.unwrap() {
+        Some(Record {
+            entity: Entity::Run(run),
+            ..
+        }) => (Some(run.status), run.finished_at.clone()),
+        _ => (None, None),
+    };
+    Durable {
+        status,
+        finished_at,
+        usage: view.read_run_usage(RUN).await.unwrap(),
+        totals: view.read_totals().await.unwrap(),
+        leases: view.read_leases().await.unwrap().len(),
+    }
+}
+
 /// The agent's requested model with no counter and no version known.
 pub(super) fn requested_only() -> orch_core::RunUsage {
     orch_core::RunUsage {
@@ -41,12 +70,32 @@ async fn settle_before_spawn(
     cause: fn() -> StartError,
 ) -> Landed {
     let f = Fixture::new(kind).await;
-    seed_requesting(&f, model).await;
+    let (result, durable) = settle_on(&f, model, cause).await;
+    if let Some(sql) = f.sqlite.as_ref() {
+        sql.close().await.unwrap();
+    }
+    Landed {
+        result,
+        status: durable.status,
+        usage: durable.usage,
+        totals: durable.totals,
+        leases: durable.leases,
+    }
+}
+
+/// The same settlement over a fixture the caller keeps. The runtime and every
+/// storage handle it held are gone when this returns.
+async fn settle_on(
+    f: &Fixture,
+    model: Option<&'static str>,
+    cause: fn() -> StartError,
+) -> (Result<Outcome>, Durable) {
+    seed_requesting(f, model).await;
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
-    let deps = dependencies_for(&f, root.path()).await;
-    let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&f).await;
-    let prepared = unbound_claim(&f).await;
+    let deps = dependencies_for(f, root.path()).await;
+    let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(f).await;
+    let prepared = unbound_claim(f).await;
     let runtime = Runtime::new(deps, spool, prepared.lease.lineage.clone()).unwrap();
     let Entity::Task(task) = &prepared.task.entity else {
         panic!("not a task")
@@ -81,26 +130,7 @@ async fn settle_before_spawn(
         failure,
     )
     .await;
-    let view = f.storage.read(caller()).await.unwrap();
-    let status = match view.get(EntityKind::Run, RUN).await.unwrap() {
-        Some(Record {
-            entity: Entity::Run(run),
-            ..
-        }) => Some(run.status),
-        _ => None,
-    };
-    let landed = Landed {
-        result,
-        status,
-        usage: view.read_run_usage(RUN).await.unwrap(),
-        totals: view.read_totals().await.unwrap(),
-        leases: view.read_leases().await.unwrap().len(),
-    };
-    drop(view);
-    if let Some(sql) = f.sqlite.as_ref() {
-        sql.close().await.unwrap();
-    }
-    landed
+    (result, read_back(f.storage.as_ref()).await)
 }
 
 fn refused() -> StartError {
@@ -108,14 +138,14 @@ fn refused() -> StartError {
 }
 
 /// Totals no run charged: one run counted, no counter touched.
-fn assert_no_tokens_charged(landed: &Landed, backend: &str) {
-    assert_eq!(landed.totals.runs, 1, "{backend}: the run is counted once");
+fn assert_no_tokens_charged(totals: &orch_core::store::finish::ProjectTotals, backend: &str) {
+    assert_eq!(totals.runs, 1, "{backend}: the run is counted once");
     for (name, total) in [
-        ("input", landed.totals.tokens_input),
-        ("output", landed.totals.tokens_output),
-        ("reasoning", landed.totals.tokens_reasoning),
-        ("cache read", landed.totals.tokens_cache_read),
-        ("cache write", landed.totals.tokens_cache_write),
+        ("input", totals.tokens_input),
+        ("output", totals.tokens_output),
+        ("reasoning", totals.tokens_reasoning),
+        ("cache read", totals.tokens_cache_read),
+        ("cache write", totals.tokens_cache_write),
     ] {
         assert_eq!(
             total, None,
@@ -137,7 +167,7 @@ async fn a_failure_before_the_spawn_records_the_requested_model_and_no_counter()
         assert_eq!(landed.leases, 0, "{backend}: the claim is released");
         // Requested, not reported: nothing ran to report a model or a version.
         assert_eq!(landed.usage, Some(requested_only()), "{backend}");
-        assert_no_tokens_charged(&landed, backend);
+        assert_no_tokens_charged(&landed.totals, backend);
     }
 }
 
@@ -153,7 +183,7 @@ async fn a_cancellation_before_the_spawn_records_the_requested_model_and_no_coun
         assert_eq!(landed.status, Some(RunStatus::Cancelled), "{backend}");
         assert_eq!(landed.leases, 0, "{backend}: the claim is released");
         assert_eq!(landed.usage, Some(requested_only()), "{backend}");
-        assert_no_tokens_charged(&landed, backend);
+        assert_no_tokens_charged(&landed.totals, backend);
     }
 }
 
@@ -169,7 +199,7 @@ async fn an_unrequested_model_stays_unknown_beside_unknown_counters() {
                 orch_core::RunUsage::default(),
                 "{backend}"
             );
-            assert_no_tokens_charged(&landed, backend);
+            assert_no_tokens_charged(&landed.totals, backend);
         }
     }
 }
@@ -227,5 +257,39 @@ async fn replaying_the_pre_spawn_finish_adds_no_second_charge() {
         if let Some(sql) = f.sqlite.as_ref() {
             sql.close().await.unwrap();
         }
+    }
+}
+
+/// A run that failed before its spawn, with its lease released, its usage
+/// record present and no token charged.
+fn assert_failed_uncharged(seen: &Durable, usage: &orch_core::RunUsage, at: &str) {
+    assert_eq!(seen.status, Some(RunStatus::Failed), "{at}");
+    assert!(seen.finished_at.is_some(), "{at}: no finish time");
+    assert_eq!(seen.leases, 0, "{at}: the claim is released");
+    // Present, not merely empty: a missing record is not an unknown one.
+    assert_eq!(seen.usage.as_ref(), Some(usage), "{at}");
+    assert_no_tokens_charged(&seen.totals, at);
+}
+
+#[tokio::test]
+async fn sqlite_prespawn_failure_preserves_model_and_unknown_version_after_reopen() {
+    for (model, usage) in [
+        (None, orch_core::RunUsage::default()),
+        (Some(REQUESTED), requested_only()),
+    ] {
+        let f = Fixture::new("sqlite").await;
+        let (result, settled) = settle_on(&f, model, refused).await;
+        assert!(
+            matches!(&result, Err(Error::Start(_))),
+            "{model:?}: {result:?}"
+        );
+        assert_failed_uncharged(&settled, &usage, &format!("{model:?} before close"));
+
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+        let reopened = reopen_fixture("sqlite", f).unwrap();
+        let after = read_back(reopened.storage.as_ref()).await;
+        assert_failed_uncharged(&after, &usage, &format!("{model:?} after reopen"));
+        assert_eq!(after, settled, "{model:?}: reopening changed a record");
+        reopened.sqlite.as_ref().unwrap().close().await.unwrap();
     }
 }
