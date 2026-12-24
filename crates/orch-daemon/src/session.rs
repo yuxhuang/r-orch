@@ -16,6 +16,7 @@
 //! Logs carry the op name, request id, error code, execution class and timing
 //! — never a message, a payload or serde error text (R20).
 
+use crate::ops::protocol3::ReadReply;
 use crate::ops::{OpContext, ServiceHandler};
 use base64::Engine as _;
 use orch_proto::bounded::BoundedString;
@@ -31,6 +32,7 @@ use orch_proto::handshake::{
 use orch_proto::ndjson::{self, CodecError, FrameReader};
 use orch_proto::ops::{CATALOGUE, OpClass, Request};
 use orch_proto::path::WirePath;
+use orch_proto::v3::response::ErrFrame3;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -674,6 +676,27 @@ impl Outbox {
             Err(_) => false,
         }
     }
+
+    /// The whole answer to a protocol 3 read: its parts and one terminal line,
+    /// or the terminal refusal under the request id. [`Self::frame`] sends
+    /// nothing for an oversized frame, so a read reply goes through here.
+    #[allow(
+        dead_code,
+        reason = "protocol 3 reads have no live caller before activation"
+    )]
+    async fn read_reply(&self, id: RequestId, reply: Result<ReadReply, ErrorBody>) -> bool {
+        match reply {
+            Ok(reply) => {
+                for line in reply.lines() {
+                    if !self.send(line).await {
+                        return false;
+                    }
+                }
+                true
+            }
+            Err(err) => self.frame(&ErrFrame3 { id, err }).await,
+        }
+    }
 }
 
 async fn read_loop<R: AsyncRead + Unpin>(
@@ -867,6 +890,31 @@ async fn forward_part(outbox: &Outbox, id: RequestId, part: Part, next: &mut u64
     }
 }
 
+/// One `result_chunk` part of a streamed result (D6).
+pub(crate) fn result_chunk(n: u64, chunk: &[u8]) -> Option<Part> {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+    Some(Part {
+        n,
+        kind: PartKind::ResultChunk,
+        data: serde_json::value::to_raw_value(&encoded).ok()?,
+    })
+}
+
+/// The `ok` that closes a streamed result: its length and digest.
+pub(crate) fn streamed_result(raw: &[u8]) -> Option<Box<serde_json::value::RawValue>> {
+    let digest: String = Sha256::digest(raw)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let summary = StreamedResult {
+        streamed: true,
+        encoding: StreamEncoding::JsonUtf8,
+        bytes: raw.len() as u64,
+        sha256: bounded(&digest),
+    };
+    serde_json::value::to_raw_value(&summary).ok()
+}
+
 /// A terminal `ok`. Above the frame bound the encoded result is streamed once
 /// as base64 `result_chunk` parts and closed by a [`StreamedResult`] (D6).
 async fn send_ok(
@@ -912,30 +960,14 @@ async fn send_ok(
         return;
     }
     for (n, chunk) in (first_part..).zip(raw.chunks(limits::MAX_CHUNK_BYTES)) {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
-        let Ok(data) = serde_json::value::to_raw_value(&encoded) else {
+        let Some(part) = result_chunk(n, chunk) else {
             return;
-        };
-        let part = Part {
-            n,
-            kind: PartKind::ResultChunk,
-            data,
         };
         if !outbox.frame(&PartFrame { id, part }).await {
             return;
         }
     }
-    let digest: String = Sha256::digest(raw)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let summary = StreamedResult {
-        streamed: true,
-        encoding: StreamEncoding::JsonUtf8,
-        bytes: raw.len() as u64,
-        sha256: bounded(&digest),
-    };
-    let Ok(ok) = serde_json::value::to_raw_value(&summary) else {
+    let Some(ok) = streamed_result(raw) else {
         return;
     };
     if let Ok(bytes) = ndjson::encode(&OkFrame { id, ok, commit_seq }, MAX_FRAME_BYTES) {
@@ -952,6 +984,56 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, DuplexStream};
 
     const EUID: fn() -> u32 = || nix::unistd::geteuid().as_raw();
+
+    /// What one `read_reply` puts on the queue, line by line.
+    async fn queued_read(reply: Result<ReadReply, ErrorBody>) -> Vec<serde_json::Value> {
+        let (queue, mut queued) = mpsc::channel(1);
+        let outbox = Outbox {
+            queue,
+            budget: Arc::new(Semaphore::new(limits::MAX_QUEUED_OUTPUT_BYTES_PER_SESSION)),
+        };
+        let id = RequestId(7.try_into().unwrap());
+        let drain = async {
+            let mut lines = Vec::new();
+            while let Some(frame) = queued.recv().await {
+                assert!(frame.bytes.len() <= MAX_FRAME_BYTES + 1);
+                lines.push(serde_json::from_slice(&frame.bytes).unwrap());
+            }
+            lines
+        };
+        let send = async {
+            assert!(outbox.read_reply(id, reply).await);
+            drop(outbox);
+        };
+        tokio::join!(send, drain).1
+    }
+
+    #[tokio::test]
+    async fn a_read_reply_is_never_silent() {
+        let reply = |len: usize| {
+            let text = serde_json::to_string(&"a".repeat(len)).unwrap();
+            let ok = serde_json::value::RawValue::from_string(text).unwrap();
+            let id = RequestId(7.try_into().unwrap());
+            ReadReply::new(
+                orch_proto::v3::response::OkFrame3::applied(id, ok, 3),
+                || "task tsk_1".into(),
+            )
+        };
+        let small = queued_read(reply(8)).await;
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0]["ok"], "aaaaaaaa");
+
+        let large = queued_read(reply(MAX_FRAME_BYTES)).await;
+        assert!(large.len() > 2);
+        assert_eq!(large[0]["part"]["kind"], "result_chunk");
+        assert_eq!(large[large.len() - 1]["ok"]["streamed"], true);
+
+        let refused = queued_read(reply(MAX_STREAMED_RESULT_BYTES)).await;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0]["id"], 7);
+        assert_eq!(refused[0]["err"]["exit_code"], 1);
+        assert_eq!(refused[0]["err"]["execution"], "not_executed");
+    }
 
     fn me() -> Peer {
         Peer {

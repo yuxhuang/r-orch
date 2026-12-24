@@ -580,3 +580,268 @@ async fn a_timed_walk_ends_on_an_oversize_cursor_without_a_restart_or_any_row() 
     // The executor's refusal, unchanged, and none of the rows already read.
     assert_eq!(walked, Err(WalkError::Daemon(refusal)));
 }
+
+/// Issue 1091, P13: a disabled harness for what a command would receive. The
+/// authorized dispatcher reads SQLite, the protocol 3 client reassembles the
+/// reply over an in-memory stream, and the walker collects the pages. The
+/// decoded values are the types 1.0 renders as text and `--json`. No command
+/// speaks protocol 3 yet, so rendering and a live socket are not covered.
+mod bounded_replies {
+    use std::sync::Arc;
+
+    use orch_cli::list_paging::{WalkError, walk_all};
+    use orch_client::{ClientError, Project, protocol3::invoke_with_transport};
+    use orch_core::store::{Caller, Entity, Lane, StorageExt};
+    use orch_daemon::ops::OpContext;
+    use orch_daemon::ops::authorization::Authority;
+    use orch_daemon::ops::protocol3::{dispatch_get_reply, dispatch_list_reply};
+    use orch_domain::{Goal, Task};
+    use orch_infra::sqlite::SqliteStorage;
+    use orch_proto::bounded::{BoundedString, Id};
+    use orch_proto::error::ErrorBody;
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    use orch_proto::handshake::{
+        self, CallerKind, HandshakeReply, HelloFrame, Session, SessionMode, Welcome,
+    };
+    use orch_proto::ndjson::{self, FrameReader};
+    use orch_proto::ops::results::GoalView;
+    use orch_proto::v3::page::{Cursor, Page};
+    use orch_proto::v3::response::ErrFrame3;
+    use orch_proto::v3::revision::Versioned;
+    use orch_proto::v3::{PROTOCOL, request::RequestFrame3};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncWriteExt as _, BufReader, DuplexStream};
+
+    fn caller_of_the_session() -> handshake::Caller {
+        handshake::Caller {
+            kind: CallerKind::Cli,
+            agent_id: None,
+            pid: None,
+        }
+    }
+
+    /// One connection: the handshake, one read request and its dispatched reply.
+    fn daemon(storage: Arc<SqliteStorage>, owner: Caller) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server);
+            let mut reader = FrameReader::new(BufReader::new(reader));
+            let hello: HelloFrame = reader
+                .read(handshake::MAX_HANDSHAKE_BYTES)
+                .await
+                .unwrap()
+                .unwrap();
+            let welcome = Welcome {
+                protocol: PROTOCOL,
+                binary: BoundedString::new(orch_proto::BINARY_VERSION).unwrap(),
+                project_id: hello.hello.project_id,
+                project_root: hello.hello.project_root,
+                instance: Id::new("test-instance").unwrap(),
+                pid: 1,
+                compatible: true,
+                stop_state: None,
+            };
+            ndjson::write_frame(
+                &mut writer,
+                &HandshakeReply::welcome(welcome),
+                handshake::MAX_HANDSHAKE_BYTES,
+            )
+            .await
+            .unwrap();
+            let line = reader.read_line(MAX_FRAME_BYTES).await.unwrap().unwrap();
+            let request = RequestFrame3::parse(std::str::from_utf8(&line).unwrap()).unwrap();
+            let session = OpContext::new(Session {
+                caller: caller_of_the_session(),
+                mode: SessionMode::Normal,
+            });
+            let authority = Authority {
+                project: "p",
+                caller: &owner,
+                session: Some(&session),
+                lease: None,
+            };
+            let reply = if request.page.is_some() {
+                dispatch_list_reply(&*storage, &authority, &request, 5).await
+            } else {
+                dispatch_get_reply(&*storage, &authority, &request, 5).await
+            };
+            let lines: Vec<Vec<u8>> = match &reply {
+                Ok(reply) => reply.lines().collect(),
+                Err(err) => {
+                    let frame = ErrFrame3 {
+                        id: request.id,
+                        err: err.clone(),
+                    };
+                    vec![ndjson::encode(&frame, MAX_FRAME_BYTES).unwrap()]
+                }
+            };
+            for line in lines {
+                writer.write_all(&line).await.unwrap();
+            }
+        });
+        client
+    }
+
+    struct Harness {
+        storage: Arc<SqliteStorage>,
+        project: Project,
+        _root: tempfile::TempDir,
+        _project_root: tempfile::TempDir,
+    }
+
+    impl Harness {
+        async fn new(rows: Vec<Entity>) -> Self {
+            let (storage, root) = super::sqlite_runs(&[]).await;
+            storage
+                .transaction(super::owner(), Lane::Entities, move |unit| {
+                    for row in rows {
+                        unit.create(row)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let project_root = tempfile::tempdir().unwrap();
+            std::fs::create_dir(project_root.path().join(".orchestry")).unwrap();
+            let project = Project::discover(project_root.path(), None).unwrap();
+            Self {
+                storage: Arc::new(storage),
+                project,
+                _root: root,
+                _project_root: project_root,
+            }
+        }
+
+        /// The `ok` of one read, or the daemon's refusal.
+        async fn read(&self, request: Value) -> Result<String, ErrorBody> {
+            let frame = RequestFrame3::parse(&request.to_string()).unwrap();
+            let mut wire = Some(daemon(self.storage.clone(), super::owner()));
+            let reply = invoke_with_transport(
+                &self.project,
+                &caller_of_the_session(),
+                SessionMode::Normal,
+                frame,
+                async || Ok(wire.take().expect("one dial")),
+            )
+            .await;
+            match reply {
+                Ok(ok) => Ok(ok.ok.get().to_owned()),
+                Err(ClientError::Remote(error)) => Err(error),
+                Err(other) => panic!("the reply was not usable: {other}"),
+            }
+        }
+
+        async fn walk_tasks(&self) -> Result<Vec<Task>, WalkError> {
+            let rows = walk_all(
+                async |cursor: Option<Cursor>| {
+                    let mut args = json!({"limit": 1000, "sort": "id"});
+                    if let Some(cursor) = cursor {
+                        args["cursor"] = json!(cursor.as_str());
+                    }
+                    let ok = self
+                        .read(json!({"id": 1, "req": {"op": "task.list", "args": args}}))
+                        .await?;
+                    Ok(serde_json::from_str::<Page<Versioned<Value>>>(&ok).unwrap())
+                },
+                |row| row.entity["id"].as_str().unwrap(),
+            )
+            .await?;
+            Ok(rows
+                .into_iter()
+                .map(|row| serde_json::from_value(row.entity).unwrap())
+                .collect())
+        }
+    }
+
+    fn task(id: &str, text_bytes: usize) -> Task {
+        serde_json::from_value(json!({
+            "id": id, "title": "t \"quoted\" é", "description": "d\n".repeat(text_bytes / 2),
+            "status": "todo", "priority": 2, "goalId": "goal_1",
+            "created_at": "2026-01-10T00:00:00.000Z", "updated_at": "2026-01-10T00:00:00.000Z",
+            "attempts": 0, "max_attempts": 3, "labels": ["a"],
+        }))
+        .unwrap()
+    }
+
+    fn goal() -> Goal {
+        serde_json::from_value(json!({
+            "id": "goal_1", "title": "g", "description": "", "status": "active",
+            "created_at": "2026-01-10T00:00:00.000Z",
+        }))
+        .unwrap()
+    }
+
+    fn entities(tasks: &[Task]) -> Vec<Entity> {
+        tasks
+            .iter()
+            .map(|task| Entity::Task(Box::new(task.clone())))
+            .chain([Entity::Goal(Box::new(goal()))])
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_walk_and_goal_get_return_the_values_1_0_renders() {
+        let tasks = [
+            task("tsk_1", 100),
+            task("tsk_2", 500_000),
+            task("tsk_3", 3 * MAX_FRAME_BYTES),
+            task("tsk_4", 500_000),
+            task("tsk_5", 500_000),
+        ];
+        let harness = Harness::new(entities(&tasks)).await;
+        assert_eq!(harness.walk_tasks().await.unwrap(), tasks);
+
+        let ok = harness
+            .read(json!({"id": 1, "req": {"op": "goal.get", "args": {"id": "goal_1"}}}))
+            .await
+            .unwrap();
+        assert!(ok.len() > MAX_FRAME_BYTES, "one answer, in parts");
+        let view: GoalView = serde_json::from_str(&ok).unwrap();
+        let expected = GoalView {
+            goal: goal(),
+            tasks: tasks.to_vec(),
+            progress: None,
+        };
+        assert_eq!(
+            serde_json::to_value(view).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    /// A walk that meets a row over the reply ceiling at `position` shows the
+    /// daemon's refusal and no row.
+    async fn over_the_ceiling(position: usize) {
+        let ids = ["tsk_1", "tsk_2", "tsk_3"];
+        let mut tasks = ids.map(|id| task(id, 10));
+        // Escaped, this stored text is over the 96 MiB reply ceiling.
+        tasks[position].description = "\u{1}".repeat(16 * 1024 * 1024 + 1);
+        let harness = Harness::new(entities(&tasks)).await;
+        let error = harness.walk_tasks().await.unwrap_err();
+        assert_eq!(error.exit_code(), 1);
+        let WalkError::Daemon(error) = error else {
+            panic!("expected the daemon's refusal: {error}");
+        };
+        assert_eq!(
+            error.message.as_str(),
+            format!(
+                "task {}: the result is more than the 100663296-byte local transport bound",
+                ids[position]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_over_ceiling_first_row_ends_the_walk_with_exit_1_and_no_rows() {
+        over_the_ceiling(0).await;
+    }
+
+    #[tokio::test]
+    async fn an_over_ceiling_middle_row_ends_the_walk_with_exit_1_and_no_rows() {
+        over_the_ceiling(1).await;
+    }
+
+    #[tokio::test]
+    async fn an_over_ceiling_last_row_ends_the_walk_with_exit_1_and_no_rows() {
+        over_the_ceiling(2).await;
+    }
+}

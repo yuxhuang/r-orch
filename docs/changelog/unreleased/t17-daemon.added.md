@@ -1,0 +1,1 @@
+The inactive protocol 3 daemon path bounds the reply to a change. A committed change whose result does not fit one frame is answered with a short error that reports it as completed and carries none of the result; a refusal or an unproven outcome keeps its own report. Nothing calls this path yet.

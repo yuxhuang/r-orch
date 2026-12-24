@@ -16,6 +16,7 @@ mod lifetime;
 mod metrics;
 mod peripheral;
 pub mod protocol3;
+mod read_reply;
 mod transport;
 mod write_evidence;
 #[cfg(feature = "testing")]

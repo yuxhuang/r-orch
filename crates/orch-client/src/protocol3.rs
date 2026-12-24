@@ -1,5 +1,9 @@
 //! Inactive protocol-3 unary calls. Active frontends still use the v2 client.
 //!
+//! A change is answered by one terminal frame. A read may first send its result
+//! as `result_chunk` parts, which are reassembled and checked before anything is
+//! returned (spec R49, R97).
+//!
 //! # Automatic resend and the lifetime of a key
 //!
 //! An eligible change carries a request key (R45). The daemon keeps the key and
@@ -96,15 +100,17 @@
 //! of the resend, and every other error on it, leaves the outcome unknown.
 
 pub mod assign;
+mod read_reply;
 pub mod task_change;
 pub mod team_change;
 
 use crate::{Client, ClientConfig, ClientError, Project, Transport, dial_project};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use orch_proto::error::NoDaemonDetail;
-use orch_proto::frame::{MAX_FRAME_BYTES, WRITE_TIMEOUT};
+use orch_proto::frame::{MAX_FRAME_BYTES, PartFrame, WRITE_TIMEOUT};
 use orch_proto::handshake::{Caller, Intent, SessionMode};
 use orch_proto::ndjson::{self, CodecError};
+use orch_proto::ops::OpClass;
 use orch_proto::v3::{
     PROTOCOL,
     key::{KeyRule, RequestKey, key_rule},
@@ -250,9 +256,11 @@ async fn send_frame<W: AsyncWrite + Unpin>(
     .await
 }
 
-/// Invoke a terminal-only v3 operation on an authenticated local connection.
-/// Both attempts send the same caller metadata and verify the selected project.
-/// The caller may supply a key in the frame for an eligible operation.
+/// Invoke a v3 operation on an authenticated local connection. A change has one
+/// terminal reply; a read may stream its result, and the returned frame then
+/// holds it whole. Both attempts send the same caller metadata and verify the
+/// selected project. The caller may supply a key in the frame for an eligible
+/// operation.
 pub async fn invoke(config: &ClientConfig, frame: RequestFrame3) -> Result<OkFrame3, ClientError> {
     let project = config.project()?;
     let dialer = Dialer {
@@ -338,11 +346,12 @@ async fn invoke_inner(
         _ => {}
     }
     let keyed = frame.key.is_some();
+    let read = frame.req.class() == OpClass::Read;
     let bytes = ndjson::encode(&frame, MAX_FRAME_BYTES)
         .map_err(|_| ClientError::InvalidArguments("invalid protocol 3 request frame".into()))?;
     let unknown = || ClientError::from(project.failure(NoDaemonDetail::RequestOutcomeUnknown));
     let mut budget = Budget { clock, start: None };
-    for resend in [false, true] {
+    'attempt: for resend in [false, true] {
         let session = async {
             let (stream, pid) = connect.connect().await?;
             Client::handshake_io(
@@ -375,23 +384,37 @@ async fn invoke_inner(
             .await
             .map_err(|_| unknown())?;
 
-        let reply = match io.read_line(MAX_FRAME_BYTES).await {
-            Ok(Some(reply)) => reply,
-            outcome => {
-                // Only a disconnect after the write may be answered by a resend.
-                let lost = match &outcome {
-                    Ok(None) | Err(CodecError::Unterminated) => true,
-                    Err(CodecError::Io(error)) => matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-                    ),
-                    _ => false,
-                };
-                if lost && keyed && !resend && budget.allows(WRITE_TIMEOUT) {
-                    continue;
+        let mut parts = read_reply::Parts::default();
+        let reply = loop {
+            let reply = match io.read_line(MAX_FRAME_BYTES).await {
+                Ok(Some(reply)) => reply,
+                outcome => {
+                    // Only a disconnect after the write may be answered by a resend.
+                    let lost = match &outcome {
+                        Ok(None) | Err(CodecError::Unterminated) => true,
+                        Err(CodecError::Io(error)) => matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                        ),
+                        _ => false,
+                    };
+                    if lost && keyed && !resend && budget.allows(WRITE_TIMEOUT) {
+                        continue 'attempt;
+                    }
+                    return Err(unknown());
                 }
-                return Err(unknown());
+            };
+            // A part of a change is no frame this client knows, and falls
+            // through to the terminal decoding below.
+            if read
+                && reply.trim_ascii_start().first() == Some(&b'{')
+                && let Ok(frame_part) = ndjson::decode::<PartFrame>(&reply)
+                && frame_part.id == frame.id
+            {
+                parts.push(frame_part.part).map_err(|_| unknown())?;
+                continue;
             }
+            break reply;
         };
 
         // Terminal frames must be objects and belong to this attempt.
@@ -408,7 +431,11 @@ async fn invoke_inner(
                 // expiry and atomic commit to be authoritative, which nothing
                 // here proves.
                 if !resend || ok.replayed || budget.allows(Duration::ZERO) {
-                    return Ok(ok);
+                    return if read {
+                        parts.finish(ok).map_err(|_| unknown())
+                    } else {
+                        Ok(ok)
+                    };
                 }
                 return Err(unknown());
             }

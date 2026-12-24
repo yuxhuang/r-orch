@@ -10,9 +10,12 @@
 //! - [`execute_change`]: authorize, look the key up, run the change and store the
 //!   key in one unit of work, and replay a stored result (R45 to R47, R134);
 //! - [`store_error`]: how a port error is worded on the wire (R51);
+//! - [`change_reply`]: the terminal line of a change, within the frame bound;
 //! - [`get_versioned`], [`update_entity`], [`ack_attention`]: `revision` and
 //!   `expected_revision` (R48);
-//! - [`list_page`] and [`list_page_at`]: the cursor-paged lists (R49).
+//! - [`list_page`] and [`list_page_at`]: the cursor-paged lists (R49);
+//! - [`dispatch_list_reply`] and [`dispatch_get_reply`]: a read's answer as
+//!   [`ReadReply`] bounds it to the frame (issue 1091).
 //!
 //! A dispatcher reaches storage through [`dispatch_change`], [`dispatch_get`]
 //! and [`dispatch_list`], which ask the authorization matrix
@@ -21,9 +24,14 @@
 //!
 //! What activation (plan T24) still has to do is in the receipt of the task that
 //! built this: decode a [`RequestFrame3`], build the principal and the lease scope
-//! from the authenticated connection, call those entries, and choose the clock.
+//! from the authenticated connection, call those entries, send a read's answer
+//! through the session's `read_reply`, and choose the clock.
+
+pub use super::get_reply::get_reply as dispatch_get_reply;
+pub use super::read_reply::ReadReply;
 
 use super::authorization::{Authority, Subject, authorize};
+use super::read_reply;
 use super::write_evidence;
 use std::future::Future;
 use std::time::{Duration, Instant};
@@ -32,17 +40,19 @@ use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::store::attention::Attention;
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{
-    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Record, Storage, StoreError,
-    UnitOfWork, WriteWork,
+    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, ReadSnapshot, Record, Storage,
+    StoreError, UnitOfWork, WriteWork,
 };
 use orch_domain::DomainError;
 use orch_infra::clock::SystemClock;
 use orch_infra::sqlite::SqliteStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
+use orch_proto::ndjson;
 use orch_proto::ops::Request;
-use orch_proto::v3::page::{Cursor, Page, Sort, invalid_cursor_error};
+use orch_proto::v3::page::{Cursor, MAX_CURSOR_BYTES, Page, Sort, invalid_cursor_error};
 use orch_proto::v3::request::RequestFrame3;
-use orch_proto::v3::response::OkFrame3;
+use orch_proto::v3::response::{ErrFrame3, OkFrame3};
 use orch_proto::v3::revision::{Revision, Versioned};
 use orch_proto::v3::time;
 use serde_json::value::RawValue;
@@ -120,7 +130,7 @@ fn stored(actual: Option<store::Revision>) -> String {
     )
 }
 
-fn display_entity_id(id: &str) -> String {
+pub(super) fn display_entity_id(id: &str) -> String {
     // Leave room for both revisions even if every identifier character escapes.
     let mut chars = id.chars();
     let prefix: String = chars.by_ref().take(128).collect();
@@ -251,7 +261,7 @@ fn store_error_with_execution(error: &StoreError, execution: Execution) -> Error
     }
 }
 
-fn read_error(error: &StoreError) -> ErrorBody {
+pub(super) fn read_error(error: &StoreError) -> ErrorBody {
     if backend_category(error).is_some() {
         return store_error_with_execution(error, Execution::NotExecuted);
     }
@@ -398,6 +408,53 @@ impl Executed {
             Executed::Replayed(None) => OkFrame3::replay_without_result(request.id, commit_seq),
         })
     }
+}
+
+/// The terminal line of one change, LF included and at most [`MAX_FRAME_BYTES`]
+/// before it, under the id of `request` (R47, R51).
+///
+/// `outcome` is what [`dispatch_change`] answered. [`Executed`] is proof of the
+/// commit, so a result that does not fit one frame becomes a short error with
+/// execution `completed` that carries none of it. The frame bound is not the
+/// retention limit: a repeat of the key is still answered as a replay. An error
+/// keeps the execution its own evidence gave it, so size never turns `unknown`
+/// into `completed`.
+///
+/// A result is written as the change gave it, so formatted JSON brings newlines
+/// of its own. The reply sends each as a space; the result that is kept, and the
+/// length of the reply, are not changed.
+pub fn change_reply(
+    request: &RequestFrame3,
+    outcome: Result<Executed, ErrorBody>,
+    commit_seq: u64,
+) -> Vec<u8> {
+    let err = match outcome.and_then(|done| done.into_ok(request, commit_seq)) {
+        Ok(ok) => match ndjson::encode(&ok, MAX_FRAME_BYTES) {
+            Ok(mut line) => {
+                // The result parsed as JSON, so a raw newline in the frame can
+                // only be between tokens: inside a string it is escaped.
+                let end = line.len() - 1;
+                for byte in &mut line[..end] {
+                    if *byte == b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                return line;
+            }
+            // The constructors built the frame, so only its size can fail it.
+            Err(_) => ErrorBody::new(
+                ErrorCode::General,
+                "the change was made, but its result is too large for one reply frame",
+                Execution::Completed,
+            ),
+        },
+        Err(err) => err,
+    };
+    let frame = ErrFrame3 {
+        id: request.id,
+        err,
+    };
+    ndjson::encode(&frame, MAX_FRAME_BYTES).expect("an error's bounded text fits one frame")
 }
 
 enum Outcome {
@@ -635,6 +692,21 @@ pub async fn list_page_at<S: Storage + ?Sized>(
     request: &RequestFrame3,
     now_ms: i64,
 ) -> Result<Page<Versioned<Value>>, ErrorBody> {
+    let query = list_query(request, now_ms)?;
+    let snapshot = storage.read(caller).await.map_err(|e| read_error(&e))?;
+    query.page_of(snapshot.as_ref()).await
+}
+
+/// What one list request asks a snapshot for.
+struct ListQuery {
+    filter: Filter,
+    page: PageRequest,
+    /// The walk's captured instant; only a timed walk seals it in its cursor.
+    as_of: i64,
+    timed: bool,
+}
+
+fn list_query(request: &RequestFrame3, now_ms: i64) -> Result<ListQuery, ErrorBody> {
     let args = request.page.clone().unwrap_or_default();
     let timed = is_timed(&request.req);
     let (as_of, token) = match &args.cursor {
@@ -654,37 +726,107 @@ pub async fn list_page_at<S: Storage + ?Sized>(
         sort: port_sort(args.sort),
         with_count: args.with_count,
     };
-    let snapshot = storage.read(caller).await.map_err(|e| read_error(&e))?;
-    let found = snapshot
-        .list(&filter, &page)
-        .await
-        .map_err(|e| read_error(&e))?;
-    let items = found
-        .items
-        .iter()
-        .map(versioned)
-        .collect::<Result<Vec<_>, _>>()?;
-    let next_cursor = found
-        .next_cursor
-        .map(|c| {
-            if timed {
-                time::seal(as_of, c.as_str()).map_err(|e| refuse(&e.to_string()))
-            } else {
-                Cursor::new(c.as_str().to_owned())
-                    .ok_or_else(|| refuse("the adapter issued a cursor over 512 bytes"))
-            }
-        })
-        .transpose()?;
-    Ok(Page {
-        items,
-        next_cursor,
-        total: found.total,
+    Ok(ListQuery {
+        filter,
+        page,
+        as_of,
+        timed,
     })
+}
+
+impl ListQuery {
+    /// The page `snapshot` holds for this query.
+    async fn page_of(
+        &self,
+        snapshot: &dyn ReadSnapshot,
+    ) -> Result<Page<Versioned<Value>>, ErrorBody> {
+        let found = snapshot
+            .list(&self.filter, &self.page)
+            .await
+            .map_err(|e| read_error(&e))?;
+        let items = found
+            .items
+            .iter()
+            .map(versioned)
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = found
+            .next_cursor
+            .map(|c| {
+                if self.timed {
+                    time::seal(self.as_of, c.as_str()).map_err(|e| refuse(&e.to_string()))
+                } else {
+                    Cursor::new(c.as_str().to_owned())
+                        .ok_or_else(|| refuse("the adapter issued a cursor over 512 bytes"))
+                }
+            })
+            .transpose()?;
+        Ok(Page {
+            items,
+            next_cursor,
+            total: found.total,
+        })
+    }
+}
+
+fn encoding_refusal() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::General,
+        "list page could not be encoded",
+        Execution::NotExecuted,
+    )
+}
+
+/// How many rows of `page`, which is over the frame bound, one frame holds: at
+/// least one and fewer than all. The envelope is measured with the longest
+/// cursor a shorter page could carry.
+fn rows_that_fit(
+    page: &Page<Versioned<Value>>,
+    id: RequestId,
+    commit_seq: u64,
+) -> Result<usize, ErrorBody> {
+    let empty = Page::<Versioned<Value>> {
+        items: Vec::new(),
+        next_cursor: Cursor::new("x".repeat(MAX_CURSOR_BYTES)),
+        total: page.total,
+    };
+    let body = serde_json::value::to_raw_value(&empty).map_err(|_| encoding_refusal())?;
+    let mut size = serde_json::to_vec(&OkFrame3::applied(id, body, commit_seq))
+        .map_err(|_| encoding_refusal())?
+        .len();
+    let mut rows = 0;
+    for item in page.items.iter().take(page.items.len().saturating_sub(1)) {
+        let item = serde_json::to_vec(item).map_err(|_| encoding_refusal())?;
+        size += item.len() + usize::from(rows > 0);
+        if size > MAX_FRAME_BYTES {
+            break;
+        }
+        rows += 1;
+    }
+    Ok(rows.max(1))
+}
+
+/// The row a one-row page is too large for, as a refusal names it.
+fn row_name(req: &Request, row: Option<&Versioned<Value>>) -> String {
+    let family = match req {
+        Request::TaskList(_) | Request::GoalTasks(_) => "task",
+        Request::GoalList(_) => "goal",
+        Request::AgentList(_) => "agent",
+        Request::TeamList(_) => "team",
+        Request::ContextList(_) => "context",
+        Request::RunList(_) => "run",
+        _ => "message",
+    };
+    let key = if family == "context" { "key" } else { "id" };
+    let id = row
+        .and_then(|row| row.entity.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    format!("{family} {}", display_entity_id(id))
 }
 
 // -- dispatch --------------------------------------------------------------
 
-fn permit(authority: &Authority<'_>, request: &RequestFrame3) -> Result<(), ErrorBody> {
+pub(super) fn permit(authority: &Authority<'_>, request: &RequestFrame3) -> Result<(), ErrorBody> {
     authorize(authority, Subject::Request(&request.req))
 }
 
@@ -738,14 +880,18 @@ pub async fn dispatch_list<S: Storage + ?Sized>(
     list_page(storage, authority.caller.clone(), request).await
 }
 
-/// The inactive terminal reply for a supported entity list. The caller supplies
-/// the trusted authority and the daemon's observed commit ordinal.
+/// The inactive reply for a supported entity list. The caller supplies the
+/// trusted authority and the daemon's observed commit ordinal.
+///
+/// A page over the frame bound is listed again, from the same snapshot, with
+/// only the rows that fit, so that its cursor is the one of its own last row.
+/// A single row over the bound is sent in parts.
 pub async fn dispatch_list_reply<S: Storage + ?Sized>(
     storage: &S,
     authority: &Authority<'_>,
     request: &RequestFrame3,
     commit_seq: u64,
-) -> Result<OkFrame3, ErrorBody> {
+) -> Result<ReadReply, ErrorBody> {
     if !matches!(
         request.req,
         Request::TaskList(_)
@@ -760,15 +906,21 @@ pub async fn dispatch_list_reply<S: Storage + ?Sized>(
     ) {
         return Err(refuse("this operation has no entity list reply"));
     }
-    let page = dispatch_list(storage, authority, request).await?;
-    let body = serde_json::value::to_raw_value(&page).map_err(|_| {
-        ErrorBody::new(
-            ErrorCode::General,
-            "list page could not be encoded",
-            Execution::NotExecuted,
-        )
-    })?;
-    Ok(OkFrame3::applied(request.id, body, commit_seq))
+    permit(authority, request)?;
+    let mut query = list_query(request, SystemClock.now_ms())?;
+    let snapshot = storage
+        .read(authority.caller.clone())
+        .await
+        .map_err(|e| read_error(&e))?;
+    loop {
+        let page = query.page_of(snapshot.as_ref()).await?;
+        let body = serde_json::value::to_raw_value(&page).map_err(|_| encoding_refusal())?;
+        let frame = OkFrame3::applied(request.id, body, commit_seq);
+        if page.items.len() <= 1 || read_reply::fits(&frame) {
+            return ReadReply::new(frame, || row_name(&request.req, page.items.first()));
+        }
+        query.page.limit = rows_that_fit(&page, request.id, commit_seq)?;
+    }
 }
 
 /// [`get_versioned`] behind the authorization matrix. The entity is the one the
@@ -793,6 +945,8 @@ pub async fn dispatch_get<S: Storage + ?Sized>(
 
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod reply_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1062,8 +1216,10 @@ mod tests {
         }
     }
 
-    pub(super) fn reply_body(reply: OkFrame3, request_id: u64, commit_seq: u64) -> Value {
-        let wire = serde_json::to_value(reply).unwrap();
+    pub(super) fn reply_body(reply: ReadReply, request_id: u64, commit_seq: u64) -> Value {
+        let lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 1, "a small reply is one frame");
+        let wire: Value = serde_json::from_slice(&lines[0]).unwrap();
         assert_eq!(wire["id"], request_id);
         assert_eq!(wire["commit_seq"], commit_seq);
         assert!(wire.get("replayed").is_none());
