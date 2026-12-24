@@ -328,6 +328,33 @@ mod tests {
     }
 
     #[test]
+    fn restore_lists_exact_mixed_case_names_in_byte_order_and_refuses_an_alias() {
+        let project = Project::new();
+        let tasks = ["tsk_zEbra", "tsk_alpha", "tsk_Beta"];
+        for name in tasks {
+            fs::create_dir(project.workspaces().join(name)).unwrap();
+        }
+
+        let (result, steps) = attempt(&project, &tasks, Some(Ok(true)), false);
+        assert_eq!(
+            result.unwrap(),
+            ids(&["tsk_Beta", "tsk_alpha", "tsk_zEbra"])
+        );
+        assert_eq!(steps, ["show tsk_Beta tsk_alpha tsk_zEbra", "ask"]);
+
+        fs::remove_dir(project.workspaces().join("tsk_Beta")).unwrap();
+        fs::create_dir(project.workspaces().join("tsk_beta")).unwrap();
+        let (result, steps) = attempt(&project, &tasks, Some(Ok(true)), false);
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.exit_code(), Some(2));
+        assert!(matches!(
+            refusal,
+            Refusal::WorkspaceAlias { task, entry } if task == "tsk_Beta" && entry == "tsk_beta"
+        ));
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
     fn a_list_that_cannot_be_shown_is_never_confirmed() {
         let project = Project::new();
         project.sealed("tsk_a");
