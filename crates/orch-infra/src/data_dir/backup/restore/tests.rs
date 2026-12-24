@@ -87,7 +87,11 @@ impl Backup {
     fn verify_as(&self, kind: Kind, schema: u32, rows: &[Row]) -> Result<(), DataDirError> {
         let before = tree(self.temp.path());
         let result = verify_rows(&self.root, kind, schema, rows);
-        assert_eq!(tree(self.temp.path()), before, "verification changed a file");
+        assert_eq!(
+            tree(self.temp.path()),
+            before,
+            "verification changed a file"
+        );
         result
     }
 
@@ -297,10 +301,7 @@ fn links_and_special_files_are_refused() {
     }
     let blob_shard = {
         let backup = Backup::new();
-        Path::new(&backup.rows[1].name)
-            .parent()
-            .unwrap()
-            .to_owned()
+        Path::new(&backup.rows[1].name).parent().unwrap().to_owned()
     };
     for directory in [
         Path::new("repos"),
