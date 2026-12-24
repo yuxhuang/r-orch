@@ -244,6 +244,83 @@ async fn late_usage_across_two_sqlite_reopens_fills_each_unknown_field_once_and_
     reopened.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn each_explicit_zero_survives_reopen_apart_from_absent_counts() {
+    let usage = |counts: [Option<i64>; 5]| {
+        let [
+            tokens_input,
+            tokens_output,
+            tokens_reasoning,
+            tokens_cache_read,
+            tokens_cache_write,
+        ] = counts;
+        RunUsage {
+            tokens_input,
+            tokens_output,
+            tokens_reasoning,
+            tokens_cache_read,
+            tokens_cache_write,
+            ..Default::default()
+        }
+    };
+    let late_counts = [Some(11), Some(12), Some(13), Some(14), Some(15)];
+    for (index, counter) in ["input", "output", "reasoning", "cache read", "cache write"]
+        .into_iter()
+        .enumerate()
+    {
+        let root = tempfile::tempdir().unwrap();
+        assert_hermetic(root.path());
+        let path = root.path().join("data");
+        let caller = owner();
+        let storage = open(&path);
+        let (mut finish, _) = cancelled_run(&storage, &caller).await;
+
+        let mut partial_counts = [None; 5];
+        partial_counts[index] = Some(0);
+        let partial = usage(partial_counts);
+        finish.usage = partial.clone();
+        backfill(&storage, &caller, &finish, RunOnlyWrite::Usage).await;
+        storage.close().await.unwrap();
+        drop(storage);
+
+        let reopened = open(&path);
+        let view = reopened.read(caller.clone()).await.unwrap();
+        assert_eq!(
+            view.read_run_usage(&finish.run).await.unwrap(),
+            Some(partial),
+            "only {counter} should be present after the first reopen"
+        );
+        drop(view);
+
+        finish.usage = usage(late_counts);
+        let filled_record = backfill(&reopened, &caller, &finish, RunOnlyWrite::Usage).await;
+        let mut filled_counts = late_counts;
+        filled_counts[index] = Some(0);
+        let filled = usage(filled_counts);
+        assert_stored(
+            &reopened,
+            &caller,
+            &filled,
+            &filled_record,
+            &format!("after late backfill with zero {counter}"),
+        )
+        .await;
+        reopened.close().await.unwrap();
+        drop(reopened);
+
+        let reopened = open(&path);
+        assert_stored(
+            &reopened,
+            &caller,
+            &filled,
+            &filled_record,
+            &format!("after the second reopen with zero {counter}"),
+        )
+        .await;
+        reopened.close().await.unwrap();
+    }
+}
+
 /// Lifecycle records as an adapter drops them, in arrival order.
 fn dropped_records() -> [serde_json::Value; 5] {
     [
