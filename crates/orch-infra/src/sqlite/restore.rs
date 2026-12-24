@@ -1,10 +1,11 @@
-//! Switched-off T23 restore staging: R138 step 2. Nothing calls this.
+//! Switched-off T23 restore: R138 steps 2 to 4. Nothing calls this.
 //!
-//! The whole restored state is built below `restore-staging-<random>/` in the
-//! data directory, and the empty directory for the replaced state is made. No
-//! marker is written, nothing is moved and no database at a live name is opened.
-//! A failure leaves what was built: R138 has the next command or start remove it
-//! unread, and that is not built.
+//! [`stage`] builds the whole restored state below `restore-staging-<random>/`
+//! in the data directory and makes the empty directory for the replaced state.
+//! It writes no marker, moves nothing and opens no database at a live name. A
+//! failure leaves what was built: R138 has the next command or start remove it
+//! unread, and that is not built. [`swap`] publishes the marker and moves the
+//! members; R138's end step is not built.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -33,11 +34,32 @@ use std::{
 };
 
 mod close;
+mod marker;
+mod swap;
 
 /// The staged file and the `daemon_config` key that hold the generation.
 const GENERATION: &str = "generation";
 /// The most that is read of either before it is refused.
 const GENERATION_BYTES: u64 = 64;
+/// What the names of the two directories of one restore begin with.
+const STAGING: &str = "restore-staging-";
+const PRE_RESTORE: &str = "pre-restore-";
+
+/// The 32 hex digits of a scratch name.
+fn random_hex() -> String {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    nanoid::nanoid!(32, &HEX)
+}
+
+/// One id as `nanoid` makes it by default, with nothing before or after.
+fn is_generation(id: &str) -> bool {
+    id.len() == 21
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 /// What restore step 1 established. Staging takes it as given, apart from the
 /// backup's files, which it checks again, and writes nothing unless all holds.
@@ -58,6 +80,19 @@ pub(crate) struct Preconditions<'a> {
     pub space_checked: bool,
     /// R77.
     pub generations: Generations,
+}
+
+impl Preconditions<'_> {
+    fn established(&self) -> Result<()> {
+        if !(self.task_ids_and_workspaces_checked
+            && self.no_recorded_process_alive
+            && self.confirmed
+            && self.space_checked)
+        {
+            return Err(refused("a check of restore step 1 is not established"));
+        }
+        Ok(())
+    }
 }
 
 /// R77: the highest generation number each record holds, 0 where it holds none.
@@ -113,14 +148,11 @@ type Fsync<'a> = &'a mut dyn FnMut(BorrowedFd<'_>) -> io::Result<()>;
 
 /// The caller holds `data` under the restore lock from step 1 on.
 pub(crate) fn stage(data: &DataDir, pre: &Preconditions<'_>, now_ms: i64) -> Result<Staged> {
-    const HEX: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
     stage_at(
         data,
         pre,
         now_ms,
-        format!("restore-staging-{}", nanoid::nanoid!(32, &HEX)),
+        format!("{STAGING}{}", random_hex()),
         &mut |fd| nix::unistd::fsync(fd).map_err(io::Error::from),
         #[cfg(test)]
         &mut |_, _| Ok(()),
@@ -135,16 +167,10 @@ fn stage_at(
     fsync: Fsync<'_>,
     #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
 ) -> Result<Staged> {
-    if !(pre.task_ids_and_workspaces_checked
-        && pre.no_recorded_process_alive
-        && pre.confirmed
-        && pre.space_checked)
-    {
-        return Err(refused("a check of restore step 1 is not established"));
-    }
+    pre.established()?;
     let number = pre.generations.next()?;
     let at = Timestamp::from_millisecond(now_ms).map_err(|e| refused(e.to_string()))?;
-    let pre_restore = format!("pre-restore-{}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
+    let pre_restore = format!("{PRE_RESTORE}{}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
     restore::verify(pre.backup, pre.kind, pre.schema_version, pre.files)
         .map_err(|e| refused(e.to_string()))?;
 
@@ -305,12 +331,7 @@ fn read_generation(dir: &ConfinedDir) -> Result<String> {
         .read_to_end(&mut bytes)?;
     String::from_utf8(bytes)
         .ok()
-        .filter(|id| {
-            id.len() == 21
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+        .filter(|id| is_generation(id))
         .ok_or_else(|| refused("the generation file holds no generation"))
 }
 
