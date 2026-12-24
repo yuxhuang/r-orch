@@ -5,6 +5,9 @@ use super::{
 };
 use std::collections::BTreeSet;
 
+#[allow(dead_code, reason = "no restore calls this until T23 connects one")]
+mod workspaces;
+
 fn invalid() -> DataDirError {
     DataDirError::InvalidLocation(
         "backup inventory does not match the 1.1 layout or manifest".into(),
