@@ -176,6 +176,9 @@ impl Check<'_> {
                 }
                 self.counts().in_flight_to_close += 1;
             } else if assumed {
+                if self.options.confirmed {
+                    self.report.assumed_stopped.push(run.clone());
+                }
                 self.report.confirmations.push(Confirmation {
                     run_id: run,
                     task_id: task,

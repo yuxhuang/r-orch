@@ -234,6 +234,15 @@ impl Fixture {
     }
 
     async fn import(&self, names: &[&str], dry_run: bool, resume: bool) -> ImportOutcome {
+        self.run(names, dry_run, resume, false).await
+    }
+
+    /// The same import with `--yes`.
+    async fn import_confirmed(&self, names: &[&str], dry_run: bool, resume: bool) -> ImportOutcome {
+        self.run(names, dry_run, resume, true).await
+    }
+
+    async fn run(&self, names: &[&str], dry_run: bool, resume: bool, yes: bool) -> ImportOutcome {
         import_offline(
             ImportRequest {
                 source: self.source.clone(),
@@ -243,7 +252,7 @@ impl Fixture {
                 socket: Some(self.root.path().join("socket")),
                 dry_run,
                 resume,
-                confirm_preapproval: false,
+                confirm_preapproval: yes,
                 assume_stopped: names.iter().map(|name| (*name).to_owned()).collect(),
                 memory_limit: None,
             },
@@ -910,9 +919,104 @@ async fn a_live_local_run_is_refused_without_its_own_statement_and_confirmation(
     let confirmations = &report(&unconfirmed, 2)["confirmations"];
     assert_eq!(confirmations[0]["run_id"], "run_named");
     assert_eq!(confirmations[0]["pid"], std::process::id());
+    // The dry run says that this import would refuse.
+    report(&fixture.import(&["run_named", RUN], true, false).await, 2);
+    // `--yes` names no run and clears no other refusal.
+    for (names, rule) in [
+        (&[RUN][..], "in_flight_live"),
+        (&["run_named"][..], "in_flight_remote"),
+    ] {
+        let refused = fixture.import_confirmed(names, false, false).await;
+        assert_eq!(report(&refused, 2)["refusals"]["listed"][0]["rule"], rule);
+    }
     assert!(!fixture.data_home.exists());
     assert!(!fixture.source.join(".orch-project").exists());
     assert_eq!(fixture.snapshot(), source);
+}
+
+#[tokio::test]
+async fn yes_confirms_a_named_live_local_run_and_records_its_statement() {
+    let fixture = Fixture::live_local();
+    let source = fixture.snapshot();
+    let names = ["run_named", RUN];
+    let dry_run = report(&fixture.import_confirmed(&names, true, false).await, 0);
+    assert_eq!(dry_run["assumed_stopped"], json!(names));
+    assert!(!fixture.data_home.exists());
+    assert_eq!(fixture.snapshot(), source);
+
+    let result = fixture.import_confirmed(&names, false, false).await;
+    let accepted = report(&result, 0);
+    assert!(!result.unfinished);
+    assert_eq!(accepted["assumed_stopped"], json!(names));
+    // What was found is still shown, for the named live run alone. Whether its group
+    // was found too depends on whether the test process leads one.
+    let confirmations = accepted["confirmations"].as_array().unwrap();
+    assert_eq!(confirmations.len(), 1);
+    assert_eq!(confirmations[0]["run_id"], "run_named");
+    assert_eq!(confirmations[0]["pid"], std::process::id());
+    let found = confirmations[0]["found"].as_str().unwrap();
+    assert!(found.starts_with("the process "), "{found}");
+
+    // Read cold: all three were recovered, and only the named two carry a statement.
+    assert_eq!(named(&fixture, &fixture.statements()), names);
+    assert_eq!(
+        fixture.recorded("state_run"),
+        ["run_named", "run_plain", RUN]
+    );
+    let committed = fixture.rows();
+    for run in ["run_named", "run_plain"] {
+        let task = run.replace("run_", "tsk_");
+        let row = json!(["run", run, task, "agt_local", "cancelled", 2]).to_string();
+        assert!(committed.contains(&row), "{committed:?}");
+    }
+
+    // A completed replay needs neither the names nor `--yes`, and writes nothing.
+    report(&fixture.import(&[], false, true).await, 0);
+    assert_eq!(fixture.rows(), committed);
+    assert_eq!(fixture.snapshot(), source);
+}
+
+#[tokio::test]
+async fn resume_of_a_live_local_run_needs_its_name_and_yes_again() {
+    // Stopped after the first state group, and after every state group.
+    for (trigger, recorded) in [
+        (
+            "CREATE TRIGGER stop_import BEFORE INSERT ON import_manifest
+             WHEN NEW.entity='state_run' AND NEW.entity_id='run_remote'
+             BEGIN SELECT RAISE(ABORT,'synthetic state group failure'); END;",
+            &["run_named"][..],
+        ),
+        (
+            "CREATE TRIGGER stop_import BEFORE INSERT ON import_manifest
+             WHEN NEW.entity='legacy_file_v1'
+             BEGIN SELECT RAISE(ABORT,'synthetic completion failure'); END;",
+            &["run_named", RUN][..],
+        ),
+    ] {
+        let fixture = Fixture::live_local();
+        let source = fixture.snapshot();
+        let names = ["run_named", RUN];
+        fixture.prepare_destination().await;
+        fixture.sql(trigger);
+        let stopped = fixture.import_confirmed(&names, false, true).await;
+        report(&stopped, 1);
+        assert!(stopped.unfinished);
+        let first = fixture.statements();
+        assert_eq!(named(&fixture, &first), recorded);
+        fixture.sql("DROP TRIGGER stop_import");
+
+        // A retained statement does not stand in for the name or for `--yes`.
+        let prefix = fixture.rows();
+        report(&fixture.import_confirmed(&[RUN], false, true).await, 2);
+        report(&fixture.import(&names, false, true).await, 2);
+        assert_eq!(fixture.rows(), prefix);
+
+        report(&fixture.import_confirmed(&names, false, true).await, 0);
+        let resumed = fixture.statements();
+        assert_eq!(named(&fixture, &resumed), names);
+        assert_eq!(resumed[0], first[0]);
+        assert_eq!(fixture.snapshot(), source);
+    }
 }
 
 async fn assert_refused(fixture: &Fixture, names: &[&str], rule: &str, message: &str) {
