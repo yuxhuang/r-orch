@@ -1180,7 +1180,9 @@ async fn execute(
             // limit leaves the ledger too full for a small later reservation, and that
             // one's refusal is only where the missing room showed.
             Err(preflight::PreflightError::Memory(failure)) => {
-                return memory_outcome(budget.failure().unwrap_or(failure));
+                let mut refused = memory_outcome(budget.failure().unwrap_or(failure));
+                refused.unfinished = existing.is_some();
+                return refused;
             }
             Err(error @ preflight::PreflightError::ScratchUnavailable { .. })
                 if !cancel.load(Ordering::Relaxed) =>
@@ -1231,6 +1233,7 @@ async fn execute(
                 None => memory_outcome(failure),
             };
             refused.procedural_exclusion = result.procedural_exclusion;
+            refused.unfinished = existing.is_some();
             return refused;
         }
         Err(RenderError::Encode) => return outcome(2, "cannot encode source report"),
@@ -1243,6 +1246,7 @@ async fn execute(
         result.detail = "source refused; no import batches admitted".into();
         if let Some(refusal) = report_memory_refusal(&prepared.report) {
             result.detail = PRE_WRITE_MEMORY.into();
+            result.unfinished = existing.is_some();
             attach_refusal(&mut result, &refusal);
         }
         drop(stage(&dest, "refused", &budget));
@@ -1270,11 +1274,13 @@ async fn execute(
         ) {
             Ok(()) => (),
             Err(SqliteError::Memory(failure)) => {
+                result.unfinished = existing.is_some();
                 return refuse_memory(result, failure, Phase::PreWrite);
             }
             // A raw SQLite refusal was latched where it happened and carries no
             // typed error to this point.
             Err(_) if let Some(failure) = budget.failure() => {
+                result.unfinished = existing.is_some();
                 return refuse_memory(result, failure, Phase::PreWrite);
             }
             Err(_) => {
@@ -1304,11 +1310,13 @@ async fn execute(
             // The selected ledger refused the row's read or decode: the source may be
             // fine and the limit too low, and nothing has been written.
             Ok(Err(preflight::PreflightError::Memory(failure))) => {
+                result.unfinished = existing.is_some();
                 return refuse_memory(result, failure, Phase::PreWrite);
             }
             // A raw SQLite refusal or an owner whose error did not reach here typed
             // was latched where it happened.
             Ok(Err(_)) if let Some(failure) = budget.failure() => {
+                result.unfinished = existing.is_some();
                 return refuse_memory(result, failure, Phase::PreWrite);
             }
             _ => {
@@ -1336,6 +1344,7 @@ async fn execute(
         match SqliteStorage::reserve_workers(&storage_options, &memory) {
             Ok(workers) => workers,
             Err(SqliteError::Memory(failure)) => {
+                result.unfinished = existing.is_some();
                 return refuse_memory(result, failure, Phase::PreWrite);
             }
             Err(_) => return outcome(2, "cannot admit the storage workers"),
@@ -3582,9 +3591,10 @@ mod native_tests {
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
         let default = MemoryLimit::DEFAULT.bytes();
-        let assert_refusal = |result: &ImportOutcome, ledger: &Budget, what: &str| {
+        let assert_refusal = |result: &ImportOutcome, ledger: &Budget, what: &str, kept: bool| {
             assert_eq!(result.exit_code, 2, "{what}: {}", result.detail);
-            assert!(!result.unfinished && result.imported == 0, "{what}");
+            assert_eq!(result.unfinished, kept, "{what}");
+            assert_eq!(result.imported, 0, "{what}");
             assert_eq!(result.detail, PRE_WRITE_MEMORY, "{what}");
             let failure = ledger.failure().expect("the ledger latched its refusal");
             let refusal = refusal_of(result);
@@ -3620,7 +3630,7 @@ mod native_tests {
             );
             run(ledger_request(root.path(), &source, None, false, false)).await
         };
-        assert_refusal(&fresh, &ledger_of(&seen), "fresh");
+        assert_refusal(&fresh, &ledger_of(&seen), "fresh", false);
         assert!(!dest.exists(), "a fresh destination stays absent");
 
         // Resume: leave a prefix, refuse the first load again, and every byte stays.
@@ -3635,7 +3645,7 @@ mod native_tests {
             );
             run(ledger_request(root.path(), &source, None, false, true)).await
         };
-        assert_refusal(&resumed, &ledger_of(&seen), "resume");
+        assert_refusal(&resumed, &ledger_of(&seen), "resume", true);
         assert_eq!(
             fingerprint(&dest),
             before,
@@ -3668,6 +3678,7 @@ mod native_tests {
         assert_eq!(refusal_of(&latched)["mechanism"], "sqlite_heap");
         assert_eq!(refusal_of(&latched)["phase"], "pre_write");
         assert_eq!(latched.detail, PRE_WRITE_MEMORY);
+        assert!(latched.unfinished);
         assert_eq!(fingerprint(&dest), before);
         std::fs::write(&task_path, &original).unwrap();
         let changed = {
@@ -3675,6 +3686,8 @@ mod native_tests {
             run(ledger_request(root.path(), &source, None, false, true)).await
         };
         assert!(!has_refusal(&changed), "{}", changed.report_json);
+        // [#758] Only the memory refusal reports the prefix; a source refusal is as before.
+        assert!(!changed.unfinished);
         assert!(
             changed.detail.contains("source changed"),
             "{}",
@@ -4667,6 +4680,7 @@ mod native_tests {
             "legacy source baseline changed; resume refused before writing"
         );
         assert!(!has_refusal(&ordinary));
+        assert!(!ordinary.unfinished);
         // The same refusal, with the first failure latched where SQLite hit its heap:
         // nothing typed reaches the facade, which reports the selected budget.
         let before = fingerprint(&dest);
@@ -4679,7 +4693,16 @@ mod native_tests {
         assert_eq!(refusal["mechanism"], "sqlite_heap");
         assert_eq!(refusal["phase"], "pre_write");
         assert!(refusal["observed"].is_null());
-        assert!(!latched.unfinished);
+        assert!(latched.unfinished);
+        assert_eq!(fingerprint(&dest), before);
+        // The same baseline read refused by the ledger itself, with a typed failure.
+        let typed = {
+            let _hook = staged(dest.clone(), leave_at("baseline", 0));
+            run(ledger_request(root.path(), &source, None, false, true)).await
+        };
+        assert_eq!(typed.exit_code, 2, "{}", typed.detail);
+        assert_eq!(refusal_of(&typed)["phase"], "pre_write");
+        assert!(typed.unfinished, "{}", typed.detail);
         assert_eq!(fingerprint(&dest), before);
     }
 
@@ -4706,6 +4729,7 @@ mod native_tests {
         assert_eq!(refusal["mechanism"], "sqlite_heap");
         assert_eq!(refusal["phase"], "pre_write");
         assert!(refusal["observed"].is_null());
+        assert!(!latched.unfinished);
     }
 
     #[tokio::test]
@@ -4803,6 +4827,7 @@ mod native_tests {
             run(ledger_request(root.path(), &source, None, false, true)).await
         };
         assert_eq!(held.exit_code, 2, "{}", held.detail);
+        assert!(held.unfinished, "{}", held.detail);
         assert_eq!(refusal_of(&held)["phase"], "pre_write");
         assert_eq!(refusal_of(&held)["mechanism"], "fixed");
         assert_eq!(
@@ -5080,7 +5105,195 @@ mod native_tests {
             assert_eq!(refusal["mechanism"], "metadata", "{extra}: {refusal}");
             assert_eq!(refusal["phase"], "pre_write", "{extra}: {refusal}");
             assert_eq!(refusal["path"], "", "{extra}: {refusal}");
+            assert!(!refused.unfinished, "{extra}");
         }
+    }
+
+    /// Stop an import after its rows are written and before its completion record.
+    async fn retained_rows(root: &Path, source: &Path) {
+        let first = {
+            let _hook = staged(root.join("destination"), leave_at("completion", 0));
+            run(ledger_request(root, source, None, false, false)).await
+        };
+        assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert!(first.unfinished && first.imported > 0, "{}", first.detail);
+    }
+
+    /// The rows that mark a destination as an import that has not completed.
+    fn import_markers(dest: &Path) -> i64 {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        let data = DataDir::acquire(dest, &holder).unwrap();
+        let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM daemon_config WHERE substr(key,1,7)='import:'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// What the preflight has left on a resume that selects this: room for the completion
+    /// read and the report, and far less than scanning a megabyte of flow YAML takes.
+    const SCAN_REFUSAL_ROOM: u64 = 16 * 1024 * 1024;
+
+    /// [#758] A retained destination with no completion record is reported unfinished when
+    /// the preflight refuses a later run on memory, and keeps every row and its marker.
+    #[tokio::test]
+    async fn a_preflight_memory_report_on_a_retained_destination_says_it_is_unfinished() {
+        let _serial = SERIAL.lock().await;
+        for parts in [
+            &["task1m"][..],
+            &["config"],
+            &["task1m", "run0", "state", "config"],
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = config_source(root.path(), parts);
+            let dest = root.path().join("destination");
+            let room = preflight::TERMINAL_RESERVE_BYTES + SCAN_REFUSAL_ROOM;
+            // Fresh control: the same preflight remainder, with no SQLite charge held.
+            let refused = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&room.to_string()),
+                false,
+                false,
+            ))
+            .await;
+            assert_eq!(refused.exit_code, 2, "{parts:?}: {}", refused.detail);
+            assert!(has_refusal(&refused), "{parts:?}");
+            assert!(!refused.unfinished && !dest.exists(), "{parts:?}");
+
+            retained_rows(root.path(), &source).await;
+            let before = fingerprint(&dest);
+            assert_eq!(import_markers(&dest), 1, "{parts:?}");
+            // A resume charges SQLite before the preflight runs.
+            let limit = (sqlite_charge() + room).to_string();
+            for dry_run in [true, false] {
+                let what = format!("{parts:?} dry {dry_run}");
+                let refused = run(ledger_request(
+                    root.path(),
+                    &source,
+                    Some(&limit),
+                    dry_run,
+                    true,
+                ))
+                .await;
+                assert_eq!(refused.exit_code, 2, "{what}: {}", refused.detail);
+                assert_eq!(refused.detail, PRE_WRITE_MEMORY, "{what}");
+                let refusal = refusal_of(&refused);
+                assert_eq!(refusal["phase"], "pre_write", "{what}");
+                assert_ne!(refusal["path"], "", "{what}: {refusal}");
+                let report: serde_json::Value = serde_json::from_str(&refused.report_json).unwrap();
+                assert!(report["counts"].is_object(), "{what}: the report is kept");
+                assert!(refused.unfinished, "{what}");
+                assert_eq!(fingerprint(&dest), before, "{what}");
+                assert_eq!(import_markers(&dest), 1, "{what}");
+                assert!(!source.join(".orch-project").exists(), "{what}");
+            }
+            // A larger limit resumes: the marker goes, the pointer appears.
+            let done = run(ledger_request(
+                root.path(),
+                &source,
+                Some("2147483648"),
+                false,
+                true,
+            ))
+            .await;
+            assert_eq!(done.exit_code, 0, "{parts:?}: {}", done.detail);
+            assert!(!done.unfinished && !has_refusal(&done), "{parts:?}");
+            assert_eq!(import_markers(&dest), 0, "{parts:?}");
+            assert!(source.join(".orch-project").exists(), "{parts:?}");
+        }
+    }
+
+    /// [#758] A limit that stops before or inside the completion read cannot tell a
+    /// completed destination from a stopped one, so it does not call either unfinished.
+    #[tokio::test]
+    async fn a_memory_refusal_before_completion_is_known_does_not_claim_an_unfinished_import() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 3);
+        let dest = root.path().join("destination");
+        retained_rows(root.path(), &source).await;
+        let before = fingerprint(&dest);
+        let no_completion_read = sqlite_charge()
+            + preflight::TERMINAL_RESERVE_BYTES
+            + u64::try_from(REFUSAL_SPARE).unwrap()
+            + 20_000;
+        for limit in [below_sqlite_limit(), no_completion_read.to_string()] {
+            let unread = run(ledger_request(
+                root.path(),
+                &source,
+                Some(&limit),
+                false,
+                true,
+            ))
+            .await;
+            assert_eq!(unread.exit_code, 2, "{limit}: {}", unread.detail);
+            assert!(has_refusal(&unread) && !unread.unfinished, "{limit}");
+            assert_eq!(fingerprint(&dest), before, "{limit}");
+        }
+        assert_eq!(import_markers(&dest), 1);
+    }
+
+    /// [#758] A refused listing keeps what it was admitted, which leaves no room to render
+    /// the source report; the refusal goes out alone and still says the retained
+    /// destination is unfinished.
+    #[tokio::test]
+    async fn an_unrendered_memory_report_on_a_retained_destination_says_it_is_unfinished() {
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let dest = root.path().join("destination");
+        retained_rows(root.path(), &source).await;
+        let before = fingerprint(&dest);
+        // At 704 + 6 x name bytes each, more listing metadata than the room below.
+        let extras: Vec<PathBuf> = (0..12_000)
+            .map(|n| {
+                source.join(format!(
+                    ".orchestry/tasks/{}{n:04}.yml",
+                    "t".repeat(1 + n % 7)
+                ))
+            })
+            .collect();
+        for path in &extras {
+            std::fs::write(path, "").unwrap();
+        }
+        let room = sqlite_charge() + preflight::TERMINAL_RESERVE_BYTES + 6 * 1024 * 1024;
+        // Several remainders: the room left after the refused entry differs between them.
+        for extra in [0u64, 300, 600, 1_200] {
+            for dry_run in [true, false] {
+                let what = format!("{extra} dry {dry_run}");
+                let refused = run(ledger_request(
+                    root.path(),
+                    &source,
+                    Some(&(room + extra).to_string()),
+                    dry_run,
+                    true,
+                ))
+                .await;
+                assert_eq!(refused.exit_code, 2, "{what}: {}", refused.detail);
+                let refusal = refusal_of(&refused);
+                assert_eq!(refusal["mechanism"], "metadata", "{what}: {refusal}");
+                assert_eq!(refusal["phase"], "pre_write", "{what}");
+                let report: serde_json::Value = serde_json::from_str(&refused.report_json).unwrap();
+                assert!(report.get("counts").is_none(), "{what}: no room to render");
+                assert!(refused.unfinished, "{what}");
+                assert_eq!(fingerprint(&dest), before, "{what}");
+                assert!(!source.join(".orch-project").exists(), "{what}");
+            }
+        }
+        for path in &extras {
+            std::fs::remove_file(path).unwrap();
+        }
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished && !has_refusal(&done));
     }
 
     /// The same refusal as a report: the finding in the list and the terminal object a
