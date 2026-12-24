@@ -10,19 +10,17 @@
 //!
 //! - Each handover of the counter goes to [`CustodyCollector::line`], refusals
 //!   at the ceiling included.
-//! - [`ClaimBuffer::take_batch`] moves rows out, when the owner asks: at
-//!   [`buffer::BATCH_ROWS`] rows or when its 250 ms timer fires (R63). The
-//!   owner submits them and
-//!   keeps the [`buffer::Held`] until the receipt resolves; on `Full` it offers
-//!   the same rows again, and on `Closed` they are its gap.
-//! - [`ClaimBuffer::take_losses`] moves out intervals that cannot grow. The
-//!   owner writes each as the port's gap ([`buffer::Loss::gap`]) and drops it
-//!   only on proof. It does so during the run too: at the interval cap no batch
-//!   leaves until one is dropped.
-//! - At the cut the owner calls [`ClaimBuffer::seal`], then takes losses and
-//!   batches until both are empty. After a release that did not commit it
-//!   records the numbers above the cut itself and calls
-//!   [`ClaimBuffer::reopen`].
+//! - [`ClaimBuffer::take_handover`] gives the owner one ordered prefix of
+//!   contiguous row fragments and closed losses. The owner asks at
+//!   [`buffer::BATCH_ROWS`] rows, when its 250 ms timer fires (R63), or under
+//!   range pressure. It keeps the handover charge through all fragment
+//!   outcomes and each loss slot until durable coverage proof.
+//! - The owner tracks physical offers per number. Open claims may retry
+//!   refused rows. Once sealed, a refusal before or after the cutoff goes
+//!   directly to settlement. An admitted receipt still runs to completion.
+//! - At the cut the owner calls [`ClaimBuffer::seal`] and drains the ordered
+//!   prefixes. After a release that did not commit it records the numbers
+//!   above the cut itself and calls [`ClaimBuffer::reopen`].
 //!
 //! Both halves speak `SequencedEvent` and `EventGap`, so joining them changes
 //! no port. Where the engine's handle to the owner comes from is the boundary

@@ -152,6 +152,40 @@ impl Loss {
     }
 }
 
+/// One ordered transfer. The buffer's byte charge stays with the transfer
+/// through every fragment, including a refusal that becomes a gap.
+pub(super) struct Handover {
+    rows: VecDeque<SequencedEvent>,
+    losses: VecDeque<Loss>,
+    _held: Option<Held>,
+}
+
+pub(super) enum Piece {
+    Rows(Vec<SequencedEvent>),
+    Loss(Loss),
+}
+
+impl Handover {
+    /// Take the next contiguous piece after the previous one has an outcome.
+    /// A loss slot stays charged with the returned Loss until commit proof.
+    pub(super) fn next_piece(&mut self) -> Option<Piece> {
+        let next_loss = self.losses.front().map(|loss| loss.first);
+        if self
+            .rows
+            .front()
+            .is_none_or(|row| next_loss.is_some_and(|loss| loss < row.seq))
+        {
+            return self.losses.pop_front().map(Piece::Loss);
+        }
+        let count = self
+            .rows
+            .iter()
+            .take_while(|row| next_loss.is_none_or(|loss| row.seq < loss))
+            .count();
+        Some(Piece::Rows(self.rows.drain(..count).collect()))
+    }
+}
+
 /// What became of one offered line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Offered {
@@ -345,6 +379,36 @@ impl ClaimBuffer {
         self.ranges.insert(at, (first, last));
     }
 
+    /// Move the next ordered prefix to the owner. At range pressure it can
+    /// take a closed leading loss even while the next row batch is paused.
+    pub(super) fn take_handover(&mut self) -> Option<Handover> {
+        if self.in_flight.strong_count() > 0 || Arc::strong_count(&self.slots) > 1 {
+            return None;
+        }
+        let (rows, held, through) = match self.take_batch() {
+            Some(batch) => {
+                let (rows, held) = batch.into_parts();
+                (rows.into(), Some(held), self.closed)
+            }
+            None => {
+                let through = self
+                    .rows
+                    .front()
+                    .map_or(self.closed, |row| self.closed.min(row.event.seq - 1));
+                (VecDeque::new(), None, through)
+            }
+        };
+        let losses = self.take_losses_through(through);
+        if rows.is_empty() && losses.is_empty() {
+            return None;
+        }
+        Some(Handover {
+            rows,
+            losses,
+            _held: held,
+        })
+    }
+
     /// The filling batch, unless one is still in flight or offers are paused:
     /// at the cap, while the owner has something it can settle, no number is
     /// handed out, so that later losses stay inside the open intervals.
@@ -383,11 +447,13 @@ impl ClaimBuffer {
         })
     }
 
-    /// Move out every interval that can no longer grow.
+    #[cfg(test)]
     pub(super) fn take_losses(&mut self) -> Vec<Loss> {
-        let done = self
-            .ranges
-            .partition_point(|&(_, last)| last <= self.closed);
+        self.take_losses_through(self.closed).into()
+    }
+
+    fn take_losses_through(&mut self, through: u64) -> VecDeque<Loss> {
+        let done = self.ranges.partition_point(|&(_, last)| last <= through);
         self.ranges
             .drain(..done)
             .map(|(first, last)| Loss {
