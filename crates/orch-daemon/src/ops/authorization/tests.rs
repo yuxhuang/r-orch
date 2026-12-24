@@ -13,10 +13,11 @@ use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
-use orch_proto::ops::Request;
+use orch_proto::ops::{OpClass, Request};
 
-use super::session::{self, Authenticated, Served, enter};
+use super::session::{self, Authenticated, MetricsBinding, Served, enter};
 use super::{Authority, DaemonOperation, OpContext, Subject};
 
 pub(super) const PROJECT: &str = "project";
@@ -784,11 +785,11 @@ async fn a_lease_replaced_after_the_served_facts_changes_nothing() {
 fn read_metrics<'a>(
     served: &Served<'_>,
     connection: &OpContext,
-    authenticated: Option<&Authenticated>,
+    binding: &MetricsBinding,
     recorder: &'a TickRecorder<SystemMonotonic>,
     reads: &Cell<u32>,
 ) -> Result<Option<&'a TickSample>, ErrorBody> {
-    session::read_last_tick(served, connection, authenticated, || {
+    binding.read_last_tick(served, connection, || {
         reads.set(reads.get() + 1);
         recorder.last()
     })
@@ -826,10 +827,12 @@ fn an_owner_reads_absence_then_the_sample_with_one_recorder_read_each() {
             let connection = session(CallerKind::Cli, mode);
             // With no lease, and with one that is held.
             for (bound, held) in [(None, None), (Some(current.clone()), Some(&current))] {
-                let record = authenticated(&connection, owner(PROJECT), bound);
+                let mut binding = MetricsBinding::new(&connection);
+                binding
+                    .bind(authenticated(&connection, owner(PROJECT), bound))
+                    .unwrap();
                 let reads = Cell::new(0);
-                let sample =
-                    read_metrics(&served(held), &connection, Some(&record), &recorder, &reads);
+                let sample = read_metrics(&served(held), &connection, &binding, &recorder, &reads);
                 assert_eq!(sample.unwrap(), recorder.last());
                 assert_eq!(reads.get(), 1);
             }
@@ -866,56 +869,102 @@ fn a_refused_metrics_read_never_reads_the_recorder() {
     };
 
     for (what, served, connection, record) in [
-        ("no record", &here, &cli, None),
-        (
-            "the record of another connection",
-            &here,
-            &cli,
-            Some(bound(&self::cli(), owner(PROJECT))),
-        ),
-        ("a worker", &here, &cli, Some(bound(&cli, worker()))),
-        ("a task", &here, &cli, Some(bound(&cli, task()))),
+        ("a worker", &here, &cli, bound(&cli, worker())),
+        ("a task", &here, &cli, bound(&cli, task())),
         (
             "a caller of another project",
             &here,
             &cli,
-            Some(bound(&cli, owner("other"))),
+            bound(&cli, owner("other")),
         ),
         (
             "another served project",
             &elsewhere,
             &cli,
-            Some(bound(&cli, owner(PROJECT))),
+            bound(&cli, owner(PROJECT)),
         ),
         (
             "a replaced lease",
             &replaced,
             &cli,
-            Some(bound(&cli, owner(PROJECT))),
+            bound(&cli, owner(PROJECT)),
         ),
         (
             "an expired lease",
             &expired,
             &cli,
-            Some(bound(&cli, owner(PROJECT))),
+            bound(&cli, owner(PROJECT)),
         ),
-        ("MCP", &here, &mcp, Some(bound(&mcp, owner(PROJECT)))),
+        ("MCP", &here, &mcp, bound(&mcp, owner(PROJECT))),
         (
             "agent context",
             &here,
             &agent,
-            Some(bound(&agent, owner(PROJECT))),
+            bound(&agent, owner(PROJECT)),
         ),
     ] {
         println!("{what}");
+        let mut binding = MetricsBinding::new(connection);
+        binding.bind(record).unwrap();
         let reads = Cell::new(0);
         assert_refused(read_metrics(
-            served,
-            connection,
-            record.as_ref(),
-            &recorder,
-            &reads,
+            served, connection, &binding, &recorder, &reads,
         ));
         assert_eq!(reads.get(), 0, "{what}");
     }
+}
+
+#[test]
+fn a_metrics_binding_accepts_one_matching_record_and_retires_it() {
+    let connection = cli();
+    let other_connection = cli();
+    let request = connection.for_request(RequestId(1.try_into().unwrap()), OpClass::Read, None);
+    let mut binding = MetricsBinding::new(&connection);
+    let owner_record = authenticated(&connection, owner(PROJECT), None);
+    let mut recorder = TickRecorder::new(SystemMonotonic::new());
+    record_a_tick(&mut recorder);
+    let reads = Cell::new(0);
+    let served = served(None);
+    let read = |binding: &MetricsBinding, request: &OpContext| {
+        read_metrics(&served, request, binding, &recorder, &reads)
+    };
+
+    assert_refused(read(&binding, &request));
+    assert_refused(binding.bind(authenticated(&other_connection, owner(PROJECT), None)));
+    assert_refused(read(&binding, &request));
+    assert_eq!(reads.get(), 0);
+
+    binding.bind(owner_record.clone()).unwrap();
+    assert_refused(binding.bind(owner_record.clone()));
+    assert_refused(binding.bind(authenticated(&connection, worker(), None)));
+    assert_refused(read(&binding, &other_connection));
+    assert_eq!(reads.get(), 0);
+    assert_eq!(read(&binding, &request).unwrap(), recorder.last());
+    assert_eq!(reads.get(), 1);
+
+    binding.retire();
+    assert_refused(read(&binding, &request));
+    assert_refused(binding.bind(owner_record));
+    binding.retire();
+    assert_refused(read(&binding, &request));
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
+fn retiring_an_unbound_metrics_handle_prevents_its_first_binding() {
+    let connection = cli();
+    let mut binding = MetricsBinding::new(&connection);
+    binding.retire();
+    assert_refused(binding.bind(authenticated(&connection, owner(PROJECT), None)));
+
+    let recorder = TickRecorder::new(SystemMonotonic::new());
+    let reads = Cell::new(0);
+    assert_refused(read_metrics(
+        &served(None),
+        &connection,
+        &binding,
+        &recorder,
+        &reads,
+    ));
+    assert_eq!(reads.get(), 0);
 }
