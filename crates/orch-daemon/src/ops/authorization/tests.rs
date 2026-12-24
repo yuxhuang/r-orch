@@ -912,6 +912,56 @@ async fn an_owner_session_pages_the_stored_list_and_a_refused_one_opens_no_snaps
     }
 }
 
+/// Only the served epoch moves on: the connection, the record, the clock and the
+/// cursor stay as they were when the continuation was admitted.
+#[tokio::test]
+async fn a_task_session_cannot_resume_a_stored_list_after_its_lease_epoch_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let bound = held_lease();
+    let advanced = Lease {
+        epoch: bound.epoch + 1,
+        ..bound.clone()
+    };
+    let held = served(Some(&bound));
+    let newer = served(Some(&advanced));
+    let connection = cli();
+    let record = authenticated(&connection, task(), Some(bound.clone()));
+
+    for storage in storages(&root) {
+        // Not in id order: the pages have to come from the list's sort.
+        for id in ["tsk_c", "tsk_a", "tsk_b"] {
+            storage
+                .transaction(owner(PROJECT), Lane::Entities, move |unit| {
+                    unit.create(stored_task(id)).map(|_| ())
+                })
+                .await
+                .unwrap();
+        }
+        let port = Counted::new(storage.as_ref());
+
+        let first = list_tasks(&held, &connection, Some(&record), &port, &task_page(None))
+            .await
+            .unwrap();
+        let (ids, total, cursor) = task_ids(&first);
+        assert_eq!(
+            (ids, total),
+            (vec!["tsk_a".into(), "tsk_b".into()], Some(3))
+        );
+        assert_eq!(port.opens(), (vec![task()], vec![]));
+
+        let cursor = cursor.expect("a cursor while a row remains");
+        let continuation = task_page(Some(&cursor));
+        let second = list_tasks(&held, &connection, Some(&record), &port, &continuation)
+            .await
+            .unwrap();
+        assert_eq!(task_ids(&second), (vec!["tsk_c".into()], Some(3), None));
+        assert_eq!(port.opens(), (vec![task()], vec![]));
+
+        assert_refused(list_tasks(&newer, &connection, Some(&record), &port, &continuation).await);
+        assert_eq!(port.opens(), (vec![], vec![]));
+    }
+}
+
 // -- the entry with the metrics read -----------------------------------------
 
 /// The read through the entry, counting what it takes from the recorder.
