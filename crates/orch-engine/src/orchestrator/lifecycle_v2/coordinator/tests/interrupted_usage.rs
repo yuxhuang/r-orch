@@ -21,6 +21,7 @@ use std::time::Duration;
 
 const TASK: &str = "tsk_usage001";
 const AGENT: &str = "agent";
+const CANARY: &str = "tsk_usage_canary";
 pub(super) const RUN: &str = "run_0000001";
 const KEY: &str = "synthetic-interrupted-usage";
 pub(super) const REQUESTED: &str = "synthetic-requested-model";
@@ -51,6 +52,7 @@ enum Interrupt {
     Stop,
     /// The R37 cancel of the task, committed while the run holds its claim.
     Cancel,
+    LateCancel,
 }
 
 /// A partial report: input and cache read counted, output an explicit zero,
@@ -178,6 +180,32 @@ async fn read(storage: &dyn Storage) -> Check<Landed> {
     })
 }
 
+/// Records a usage-only write must leave alone after the release commits.
+async fn cancelled_run_related_rows(
+    storage: &dyn Storage,
+) -> Check<(
+    Option<Record>,
+    Option<Record>,
+    Option<Record>,
+    Vec<orch_core::store::intents::Intent>,
+)> {
+    let view = storage.read(caller()).await.map_err(|e| e.to_string())?;
+    Ok((
+        view.get(EntityKind::Task, TASK)
+            .await
+            .map_err(|e| e.to_string())?,
+        view.get(EntityKind::Agent, AGENT)
+            .await
+            .map_err(|e| e.to_string())?,
+        view.get(EntityKind::Task, CANARY)
+            .await
+            .map_err(|e| e.to_string())?,
+        view.read_pending_intents(0, 32)
+            .await
+            .map_err(|e| e.to_string())?,
+    ))
+}
+
 /// Reads the run again from storage opened anew.
 async fn reopened(kind: &str, f: Fixture) -> Check<Landed> {
     let reopened = reopen_fixture(kind, f)?;
@@ -242,7 +270,7 @@ async fn run_with_attempts(
     // Only the cancel transaction needs a restart authority. The file kind
     // then has a native store of its own, so every access goes through this.
     let held = match interrupt {
-        Interrupt::Cancel => Some(steady_authority(&f, kind).await),
+        Interrupt::Cancel | Interrupt::LateCancel => Some(steady_authority(&f, kind).await),
         _ => None,
     };
     let storage = held
@@ -264,6 +292,11 @@ async fn run_with_attempts(
         task.attempts = 0;
         task.max_attempts = max_attempts;
         task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+        if interrupt == Interrupt::LateCancel {
+            let mut canary = task.clone();
+            canary.id = CANARY.into();
+            u.create(Entity::Task(Box::new(canary)))?;
+        }
         u.create(Entity::Task(Box::new(task)))?;
         let mut agent = orch_core::test_support::make_agent();
         agent.id = AGENT.into();
@@ -305,6 +338,8 @@ async fn run_with_attempts(
         }
     };
     let (proof_tx, mut proof_rx) = oneshot::channel();
+    let (supervision_tx, mut supervision_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finish_tx, mut finish_rx) = tokio::sync::mpsc::unbounded_channel();
     let runtime = async {
         let lineage = lineage?;
         let dependencies = Dependencies {
@@ -337,9 +372,17 @@ async fn run_with_attempts(
             TASK.into(),
             Box::new(move |control| {
                 *control.seams.original_proof.lock().unwrap() = Some(proof_tx);
+                if interrupt == Interrupt::LateCancel {
+                    *control.seams.supervision_events.lock().unwrap() = Some(supervision_tx);
+                }
             }),
         );
         runtime.bound_test = Some(probe);
+        if interrupt == Interrupt::LateCancel {
+            *runtime.finish.finish_observer.lock().unwrap() = Some(Box::new(move |event| {
+                let _ = finish_tx.send(event);
+            }));
+        }
         Ok::<_, String>(runtime)
     }
     .await;
@@ -374,8 +417,47 @@ async fn run_with_attempts(
         if interrupt == Interrupt::Stop && !runtime.cancel(TASK).await {
             return Err("the run refused its cancel".into());
         }
+        let mut original = None;
+        let mut unchanged = None;
+        if interrupt == Interrupt::LateCancel {
+            within(
+                "supervisor confirms original process exit",
+                STAGE_WAIT,
+                async {
+                    while let Some(event) = supervision_rx.recv().await {
+                        if matches!(event, SupervisionEvent::OriginalExitConfirmed) {
+                            return Ok::<_, String>(());
+                        }
+                    }
+                    Err("supervision ended before original exit confirmation".into())
+                },
+            )
+            .await??;
+            let view = storage.read(caller()).await.map_err(|e| e.to_string())?;
+            original = view.read_lease(TASK).await.map_err(|e| e.to_string())?;
+            if original.is_none() {
+                return Err("no original claim at the release boundary".into());
+            }
+        }
         if let Some(held) = &held {
             cancel_claimed(runtime, held).await?;
+        }
+        if original.is_some() {
+            let before = read(storage.as_ref()).await?;
+            if before.status != RunStatus::Cancelled
+                || before.leases != 0
+                || before
+                    .usage
+                    .as_ref()
+                    .is_some_and(|usage| usage.tokens_input.is_some())
+                || finish_rx.try_recv().is_ok()
+            {
+                return Err(format!(
+                    "expected committed R37 before late observation: {before:?}"
+                ));
+            }
+            unchanged = Some(cancelled_run_related_rows(storage.as_ref()).await?);
+            std::fs::write(bin.join("release"), []).map_err(|e| e.to_string())?;
         }
         // The coordinator owns the worker. Timing out this receiver leaves
         // the worker registered for checked shutdown.
@@ -383,12 +465,16 @@ async fn run_with_attempts(
         // A cancelled task's finish only fills in the run's usage, and the
         // worker answers that its run was cancelled.
         let finished = match completion.as_ref() {
-            Ok(Outcome::Cancelled) => interrupt == Interrupt::Cancel,
-            Ok(Outcome::Finished(Disposition::Committed)) => interrupt != Interrupt::Cancel,
+            Ok(Outcome::Cancelled) => {
+                matches!(interrupt, Interrupt::Cancel | Interrupt::LateCancel)
+            }
+            Ok(Outcome::Finished(Disposition::Committed)) => {
+                !matches!(interrupt, Interrupt::Cancel | Interrupt::LateCancel)
+            }
             _ => false,
         };
         if !finished {
-            return Err("the finish was not committed".into());
+            return Err(format!("the finish was not committed: {completion:?}"));
         }
         let report = owned_within(kind, "drain", STAGE_WAIT, runtime.drain(), &mut retain).await?;
         if (report.completed, report.failed) != (1, 0) {
@@ -402,6 +488,45 @@ async fn run_with_attempts(
             &mut retain,
         )
         .await??;
+
+        if let Some(original) = original {
+            use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+            let events: Vec<_> = std::iter::from_fn(|| finish_rx.try_recv().ok()).collect();
+            let [
+                FinishEvent::Published(published),
+                FinishEvent::SettlementConsumed(settled_record),
+                FinishEvent::Ack(acked, Ok(())),
+                FinishEvent::CoordinatorReturn(returned, Ok(Disposition::Committed)),
+                ..,
+            ] = events.as_slice()
+            else {
+                return Err(format!("missing guarded publication/ack: {events:?}"));
+            };
+            if published != settled_record
+                || published != acked
+                || (
+                    published.run.as_str(),
+                    published.lineage.as_str(),
+                    published.epoch,
+                ) != (
+                    original.run.as_str(),
+                    original.lineage.as_str(),
+                    original.epoch,
+                )
+                || returned.usage != published.usage
+                || published.usage.tokens_input != Some(17)
+            {
+                return Err(format!("unexpected original-claim observation: {events:?}"));
+            }
+            let record = published.clone();
+            let replay = runtime.finish.submit(record).await;
+            if replay != Ok(Disposition::Committed)
+                || read(storage.as_ref()).await? != settled
+                || Some(cancelled_run_related_rows(storage.as_ref()).await?) != unchanged
+            {
+                return Err("exact R129 record replay changed durable state".into());
+            }
+        }
 
         let job = owned_within(
             kind,
@@ -844,7 +969,9 @@ async fn assert_interrupted(kind: &str, interrupt: Interrupt) {
             Interrupt::Never => unreachable!("the child of this scene stays up"),
             Interrupt::Stall => (RunStatus::Failed, Some("Agent stalled (no events)")),
             Interrupt::Timeout => (RunStatus::TimedOut, Some("Agent execution timed out")),
-            Interrupt::Stop | Interrupt::Cancel => (RunStatus::Cancelled, None),
+            Interrupt::Stop | Interrupt::Cancel | Interrupt::LateCancel => {
+                (RunStatus::Cancelled, None)
+            }
         };
         assert_eq!(settled.status, status, "{label}");
         assert_eq!(settled.error.as_deref(), error, "{label}");
@@ -915,4 +1042,24 @@ async fn a_cancelled_task_keeps_its_runs_partial_usage_file() {
 #[tokio::test]
 async fn a_cancelled_task_keeps_its_runs_partial_usage_sqlite() {
     assert_interrupted("sqlite", Interrupt::Cancel).await;
+}
+
+#[tokio::test]
+async fn sqlite_cancel_commits_before_live_pi_usage_arrives() {
+    let script = format!(
+        r#"( while [ -f "$0" ] && [ ! -f "${{0%/*}}/release" ]; do /bin/sleep 0.02; done; {PARTIAL}; exit 0 ) & exit 0"#
+    );
+    let seen = run_with_attempts("sqlite", "pi", "pi", &script, 1, Interrupt::LateCancel).await;
+    assert_eq!(
+        seen.settled.usage,
+        Some(orch_core::RunUsage {
+            tokens_input: Some(17),
+            tokens_output: Some(0),
+            tokens_cache_read: Some(4),
+            model: Some(REPORTED.into()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(seen.settled.totals, Default::default());
+    assert_eq!(seen.settled, seen.reopened);
 }

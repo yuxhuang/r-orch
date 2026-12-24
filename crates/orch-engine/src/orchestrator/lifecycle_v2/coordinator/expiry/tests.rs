@@ -1417,3 +1417,19 @@ async fn joined_inventory_is_an_unknown_view_until_a_refresh_completes() {
         .unwrap();
     f.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_expired_run_accepts_usage_from_original_claim() {
+    let f = Fixture::new(Identity::Matching).await;
+    assert!(f.pass().await.unwrap());
+    assert!(f.view().await.read_lease("t1").await.unwrap().is_none());
+    super::super::super::finish::tests::assert_original_claim_fills_only_missing_usage(
+        f.store.clone(),
+        f.coordinator.finish.clone(),
+        caller(),
+        f.finish.clone(),
+        None,
+    )
+    .await;
+    f.close().await;
+}

@@ -476,3 +476,252 @@ async fn earlier_lineage_precedes_mismatched_captured_observations() {
         .unwrap();
     assert!(matches!(row.entity, Entity::Run(r) if r.status == RunStatus::Running));
 }
+
+/// Storage/owner control: the real route has already committed the release.
+/// The caller still holds the record made from the original claim.
+pub(in crate::orchestrator::lifecycle_v2) async fn assert_original_claim_fills_only_missing_usage(
+    storage: Arc<dyn Storage>,
+    owner: Arc<super::owner::Owner>,
+    caller: Caller,
+    mut record: FinishRecord,
+    first_usage: Option<RunUsage>,
+) {
+    use super::owner::{Disposition, FinishEvent};
+    let history = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = history.clone();
+    *owner.finish_observer.lock().unwrap() = Some(Box::new(move |event| {
+        capture.lock().unwrap().push(event);
+    }));
+    let run_id = record.run.clone();
+    let task_id = record.task.clone();
+    let agent_id = record.agent.clone();
+    let snapshot = async || {
+        let view = storage.read(caller.clone()).await.unwrap();
+        let row = view.get(EntityKind::Run, &run_id).await.unwrap().unwrap();
+        let usage = view.read_run_usage(&run_id).await.unwrap().unwrap();
+        let rest = (
+            view.get(EntityKind::Task, &task_id).await.unwrap(),
+            view.get(EntityKind::Agent, &agent_id).await.unwrap(),
+            view.read_lease(&task_id).await.unwrap(),
+            view.read_retry(&task_id).await.unwrap(),
+            view.read_run_result(&run_id).await.unwrap(),
+            view.read_totals().await.unwrap(),
+            view.read_pending_intents(0, 32).await.unwrap(),
+        );
+        (row, usage, rest)
+    };
+    let (terminal, initial, related) = snapshot().await;
+    assert!(matches!(&terminal.entity, Entity::Run(run)
+        if !matches!(run.status, RunStatus::Preparing | RunStatus::Running)));
+    assert!(related.2.is_none());
+    if let Some(first) = first_usage {
+        assert_eq!(initial, first);
+    } else {
+        assert_eq!(initial, RunUsage::default());
+        record.usage = RunUsage {
+            tokens_input: Some(0),
+            model: Some("synthetic-first".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            owner.submit(record.clone()).await,
+            Ok(Disposition::Committed)
+        );
+    }
+    let (first, old_usage, unchanged) = snapshot().await;
+    assert_eq!(first.entity, terminal.entity);
+    assert_eq!(unchanged, related);
+    assert_eq!(old_usage.tokens_input, Some(0));
+    assert_eq!(old_usage.tokens_output, None);
+    record.usage.tokens_input = Some(99);
+    record.usage.tokens_output = Some(8);
+    record.usage.model = Some("synthetic-later".into());
+    assert_eq!(
+        owner.submit(record.clone()).await,
+        Ok(Disposition::Committed)
+    );
+    let (filled, usage, unchanged) = snapshot().await;
+    assert_eq!(filled.entity, terminal.entity);
+    assert_eq!(filled.revision, first.revision.next().unwrap());
+    assert_eq!(unchanged, related);
+    assert_eq!(
+        usage,
+        RunUsage {
+            tokens_output: Some(8),
+            ..old_usage
+        }
+    );
+    assert_eq!(
+        owner.submit(record.clone()).await,
+        Ok(Disposition::Committed)
+    );
+    assert_eq!(
+        snapshot().await,
+        (filled.clone(), usage.clone(), related.clone())
+    );
+    {
+        let events = history.lock().unwrap();
+        assert!(events.windows(3).any(|events| matches!(events,
+            [FinishEvent::Published(a), FinishEvent::SettlementConsumed(b), FinishEvent::Ack(c, Ok(()))]
+                if a == &record && b == a && c == a)));
+    }
+    history.lock().unwrap().clear();
+    record.lineage = "synthetic-earlier-lineage".into();
+    record.usage.tokens_output = Some(999);
+    assert_eq!(
+        owner.submit(record).await,
+        Ok(Disposition::RecoveryRequired)
+    );
+    assert!(
+        history.lock().unwrap().is_empty(),
+        "earlier lineage entered the spool"
+    );
+    assert_eq!(snapshot().await, (filled, usage, related));
+    let report = owner.report().await;
+    assert_eq!((report.active, report.pending, report.unspooled), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn sqlite_live_root_closure_leaves_usage_unknown_for_owned_and_unowned_runs() {
+    for owned in [true, false] {
+        let fixture = Fixture::new("sqlite").await;
+        let record = seed(fixture.storage.as_ref()).await;
+        if !owned {
+            fixture
+                .storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let row = unit.get(EntityKind::Agent, "agent")?.unwrap();
+                    let Entity::Agent(mut agent) = row.entity else {
+                        unreachable!()
+                    };
+                    agent.current_task = Some("synthetic-unrelated-task".into());
+                    unit.update(Entity::Agent(agent), row.revision)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        use super::owner::{Disposition, Owner};
+        let ports =
+            crate::container::diagnostic_fixture::native_runtime_ports(fixture.root.path()).await;
+        let owner = Owner::new_runtime(
+            fixture.storage.clone(),
+            ports.spool,
+            caller(),
+            record.lineage.clone(),
+        );
+        // A typed refusal from the real finish evaluator enters the R41
+        // fallback. The original claim remains identical on both submissions.
+        let mut refused = record.clone();
+        refused.usage.tokens_input = Some(-1);
+        assert_eq!(owner.submit(refused).await, Ok(Disposition::Closed));
+        let view = fixture.storage.read(caller()).await.unwrap();
+        let task = view.get(EntityKind::Task, "task").await.unwrap().unwrap();
+        let run = view.get(EntityKind::Run, "run").await.unwrap().unwrap();
+        assert!(
+            matches!(run.entity, Entity::Run(run) if run.status == RunStatus::Cancelled && run.error.is_some())
+        );
+        let expected = if owned {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::InProgress
+        };
+        assert!(matches!(task.entity, Entity::Task(task) if task.status == expected));
+        drop(view);
+        assert_original_claim_fills_only_missing_usage(
+            fixture.storage.clone(),
+            owner.clone(),
+            caller(),
+            record,
+            None,
+        )
+        .await;
+        owner.shutdown().await.unwrap();
+        fixture.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_permanent_failure_finish_preserves_previously_observed_usage() {
+    use super::owner::{Disposition, Owner};
+    let fixture = Fixture::new("sqlite").await;
+    let mut record = seed(fixture.storage.as_ref()).await;
+    fixture
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Task, "task")?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.max_attempts = 1;
+            unit.update(Entity::Task(task), row.revision)?;
+            for (id, dependencies) in [
+                ("synthetic-dependent", vec!["task".into()]),
+                ("synthetic-unrelated", vec![]),
+            ] {
+                let mut task = orch_core::test_support::make_task();
+                task.id = id.into();
+                task.status = TaskStatus::Todo;
+                task.depends_on = dependencies;
+                unit.create(Entity::Task(Box::new(task)))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    record.policy.max_attempts = 1;
+    record.policy.retry = None;
+    let ports =
+        crate::container::diagnostic_fixture::native_runtime_ports(fixture.root.path()).await;
+    let owner = Owner::new_runtime(
+        fixture.storage.clone(),
+        ports.spool.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    assert_eq!(
+        owner.submit(record.clone()).await,
+        Ok(Disposition::Committed)
+    );
+    let view = fixture.storage.read(caller()).await.unwrap();
+    let dependent = view
+        .get(EntityKind::Task, "synthetic-dependent")
+        .await
+        .unwrap()
+        .unwrap();
+    let unrelated = view
+        .get(EntityKind::Task, "synthetic-unrelated")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(&dependent.entity, Entity::Task(task) if task.status == TaskStatus::Failed));
+    assert!(matches!(&unrelated.entity, Entity::Task(task) if task.status == TaskStatus::Todo));
+    let row = view.get(EntityKind::Task, "task").await.unwrap().unwrap();
+    assert!(matches!(row.entity, Entity::Task(task) if task.status == TaskStatus::Failed));
+    drop(view);
+    let first_usage = record.usage.clone();
+    assert_original_claim_fills_only_missing_usage(
+        fixture.storage.clone(),
+        owner.clone(),
+        caller(),
+        record,
+        Some(first_usage),
+    )
+    .await;
+    let view = fixture.storage.read(caller()).await.unwrap();
+    assert_eq!(
+        view.get(EntityKind::Task, "synthetic-dependent")
+            .await
+            .unwrap(),
+        Some(dependent)
+    );
+    assert_eq!(
+        view.get(EntityKind::Task, "synthetic-unrelated")
+            .await
+            .unwrap(),
+        Some(unrelated)
+    );
+    drop(view);
+    owner.shutdown().await.unwrap();
+    fixture.sqlite.as_ref().unwrap().close().await.unwrap();
+}
