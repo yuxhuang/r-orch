@@ -805,21 +805,25 @@ dependency. Explicitly check any own-write affecting an earlier predicate and re
 oracle alone is insufficient. Cold checks filter in original plan order, including interleaved
 owner-constructed plans; offsets may serve counts and current-group access without narrowing inputs.
 
-Count the entire invocation: nested native old-row verification, Task original/final hydration and both
-encodings, retries, serialization, key bytes and facade/source operations in L1–L4. A bounded cold-walk
-count assumes adjacent jobs in an isolated import. Unlimited invalidations can force repeated cold
-scans; fail-to-cold establishes no uniform linear-work bound for that case. B retains deterministic,
-charged StatePlan lookup and preflight costs (LD-3); A consumes the proved interface. Byte-identical
-streamed state-digest accounting remains with the existing allocation line (LD-4). C/Q3 retains X-2's
-eight-point schedule and facade comparisons (LD-5). Whole-import linearity remains unproved.
+The [24 December amendment to escalation 19](../specs/2026-11-20-sqlite-storage.md#2026-12-24-amendment-to-the-importer-speed-rule)
+replaces the written whole-invocation work and memory proof for release qualification with timed and
+measured Linux release-candidate runs under R116 and escalation 26. Release scoring requires separate
+admission. Keep the design-specific query, trace and correctness evidence, including E29-5's L1–L4
+accounting for the isolated invocation. A bounded cold-walk count assumes adjacent jobs in an isolated
+import. Repeated invalidations can force repeated cold scans, so fail-to-cold supplies no uniform
+linear-work bound in that case. B retains deterministic, charged StatePlan lookup and preflight costs
+(LD-3). A consumes the proved interface. Byte-identical streamed state-digest
+accounting remains with the existing allocation line (LD-4). C/Q3 retains X-2's eight-point schedule
+and facade comparisons (LD-5).
 
 This amendment commissions no new experiment or proof campaign. The two-hour proof timebox mentioned
 in escalation 28 was a supervisor suggestion, not an owner rule. Escalation 28 permits preparation of
 a staged named list for typed Agent and RunEvent decoding, subject to each stage's trace, signed wording
 and independent review; it activates no site by itself. No entry cap, new refusal or test-based work
-waiver is authorized by this destination-observation ruling. The two facade comparisons and
-repeated preflight construction still require individual dispositions. Preserve the existing source
-limits, X-2 source authentication/refusal rules, escalation 26 memory contract, historical failures
+waiver is authorized by this destination-observation ruling. Under the amendment, AP15 accepts both
+existing whole facade comparisons and one preflight per fresh or unfinished invocation. The existing
+fixed schedule is the full source-read allowance. Preserve the existing source limits, X-2 source
+authentication/refusal rules, escalation 26 memory contract, historical failures
 and cancellations, and the separate full-A gates: actual affirmative native and six-family decisions
 and independently verified exact allocation admission explicitly naming full A. Option C admitted only
 the original allocation owner on its named tree for remaining in-scope allocations; the directory repair
@@ -957,11 +961,12 @@ The escalation 22 named exception may be extended in stages, function by functio
 decoded through `serde_yaml_ng::from_value::<orch_domain::Agent>` into `PreparedImport::load_row`
 (the `IndexMap` environment), and to `RunEvent.data` decoding backed by `preserve_order`. Before each
 stage takes effect, require a complete event trace, exact signed wording through the shared-document
-owner and independent review. Bound every named operation; literal linear work remains required
-everywhere else. Permission to prepare a staged list activates neither site by itself. Each of the
-two facade comparisons and repeated preflight construction requires its own disposition; this grant
-covers none of them, and any needed exception returns to the owner. Preserve existing source limits;
-the proposed entry-cap alternative was not approved because it would change which 1.0 inputs import.
+owner and independent review. Bound every named operation and apply the amended R116 rule to other work.
+Preparation of the staged list leaves both sites pending their stage reviews. Under the
+[24 December amendment to escalation 19](../specs/2026-11-20-sqlite-storage.md#2026-12-24-amendment-to-the-importer-speed-rule),
+AP15 accepts both existing whole facade comparisons and one preflight per fresh or unfinished
+invocation within the fixed source-read allowance. Preserve existing source checks, limits and
+refusals. The proposed entry cap remains excluded because it would change which 1.0 inputs import.
 The two-hour proof timebox mentioned in escalation 28 was the supervisor's speed-review suggestion,
 not an owner rule. Escalations do not pause the goal.
 
