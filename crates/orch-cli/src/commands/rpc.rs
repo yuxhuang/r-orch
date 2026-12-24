@@ -3,6 +3,8 @@
 //! Commands retain the presentation layer's core `Result` while the single
 //! exit boundary recovers the client error from its source. No error is
 //! classified by parsing text, and unknown mutation outcomes are never retried.
+pub mod write_reconciliation;
+
 use std::path::{Path, PathBuf};
 
 use orch_client::{Client, ClientConfig, ClientError};

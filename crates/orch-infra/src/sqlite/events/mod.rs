@@ -598,6 +598,11 @@ fn unsigned(value: i64, what: &str) -> Result<u64> {
 mod tests;
 
 mod adapter;
+#[allow(
+    dead_code,
+    reason = "custody awaits signed collector and release composition"
+)]
+mod custody;
 pub(in crate::sqlite) mod producer;
 pub(in crate::sqlite) mod retention;
 #[allow(

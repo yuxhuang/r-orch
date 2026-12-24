@@ -1,0 +1,1 @@
+Inactive protocol 3 reads now answer at any stored size up to 96 MiB: a list page is shortened to fit one frame, a single oversized answer arrives in checked parts, and `goal.get` and `agent.get` keep their full 1.0 shape. Protocol 2 is unchanged.
