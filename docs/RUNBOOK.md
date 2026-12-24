@@ -2161,6 +2161,56 @@ re-run does not retry. Do not delete or edit files inside the destination to cle
 import's progress, and the importer never repairs existing entries.
 
 
+## An offline import stops with an unclear destination state
+
+On exit 2, `"imported": 0` describes this invocation. A memory refusal can
+report `"unfinished": false` before orch inspects the destination, even when
+rows from an earlier attempt are still there. The flag alone cannot confirm
+that the destination is empty or complete. A pointer publication failure exits
+1 and can report `"unfinished": true` after completion is already durable.
+
+Keep the source, destination, project record, import progress and any existing
+`.orch-project` pointer intact, unless the detail itself says to remove
+something (an incompatible destination schema, or a new destination that could
+not be removed). Use the reported detail to choose the next step.
+
+- If the selected memory budget was exhausted during interrupted work, increase
+  `--memory-limit-bytes` and retry with `--resume` at the same destination.
+  Give again any `--yes` and `--assume-stopped` that the source needed. Fixed
+  limits still apply.
+- If the detail is `completion durable; pointer publication failed, rerun import
+  to repair`, `completion durable; cancelled before pointer publication, rerun
+  import to repair`, or on a replay `completed import pointer repair failed`,
+  `completed import pointer synchronization failed` or `cancelled before
+  completed pointer repair`, rerun the offline import against the same source and
+  destination. The importer checks the completed destination before it can
+  repair a missing pointer. The
+  [offline importer reference](specs/2026-11-20-sqlite-storage.md#offline-importer-first-caller-as-built)
+  describes checked replay.
+- A detail that ends `pointer not published` without asking for a rerun, such as
+  `completed import refused: <reason>; pointer not published`, reports a failed
+  step or check. Keep the reason with the report; a rerun alone does not fix a
+  destination that fails its check.
+
+### What `procedural_exclusion` tells you
+
+`true` means orch saw no `.daemon-owner.lock` in the source's `.orchestry/`. It
+then holds no lock against a 1.0 daemon: it refuses while a daemon answers on a
+known socket, and beyond that the exclusion rests on your having stopped the
+daemons. `false` alone does not prove that a lock exists or that orch held it:
+
+- A memory refusal while orch checks the source reports what that check saw when
+  it started. A detail ending `source owner lock state unknown` means it saw
+  neither a lock nor its absence.
+- Several refusals print `false` without having looked, among them memory
+  refusals that come before the source check. Their detail has no such ending.
+- `a daemon may still be listening; stop both daemons before import` prints
+  `false` although orch had already looked: that refusal does not carry the
+  observation. A few other refusals after the source check lose it the same way.
+
+Stop both daemons before you import, whatever the field says.
+
+
 ## An older importer refuses an unfinished R119 import
 
 **Draft #1156.** The catch-up write and verification repairs are implemented. Linux CI

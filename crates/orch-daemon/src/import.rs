@@ -199,6 +199,18 @@ fn attach_refusal(result: &mut ImportOutcome, refusal: &MemoryRefusal) {
 fn carries_refusal(result: &ImportOutcome) -> bool {
     result.report_json.contains("\"memory_budget\":")
 }
+/// Ends a refusal's text when preparation saw neither a lock nor its absence, so that
+/// its `procedural_exclusion: false` is not read as a lock that is there.
+const LOCK_UNKNOWN: &str = "; source owner lock state unknown";
+
+/// The lock report for a refusal that has no prepared source to copy it from: what
+/// preparation's own guard saw. Nothing is looked up again.
+fn report_exclusion(result: &mut ImportOutcome, observed: Option<bool>) {
+    match observed {
+        Some(procedural) => result.procedural_exclusion = procedural,
+        None => result.detail.push_str(LOCK_UNKNOWN),
+    }
+}
 /// The E26 phase of a refusal after the destination was acquired: relative to the first
 /// destination table or row write of this invocation, not to the holder, a directory
 /// or an earlier invocation's prefix. A possible write, even an uncertain migration,
@@ -1171,31 +1183,35 @@ async fn execute(
     options.assume_stopped = request.assume_stopped.iter().cloned().collect();
     options.confirmed = request.confirm_preapproval;
     options.cancel = cancel.clone();
-    let prepared =
-        match preflight::prepare_offline(source.clone(), options, Arc::new(preflight::SystemProbe))
-            .await
+    let prepared = match preflight::prepare_offline_observed(
+        source.clone(),
+        options,
+        Arc::new(preflight::SystemProbe),
+    )
+    .await
+    {
+        Ok(prepared) => Arc::new(prepared),
+        // The first failure on the ledger is the cause: a check that stopped on the
+        // limit leaves the ledger too full for a small later reservation, and that
+        // one's refusal is only where the missing room showed.
+        Err((preflight::PreflightError::Memory(failure), observed)) => {
+            let mut refused = memory_outcome(budget.failure().unwrap_or(failure));
+            refused.unfinished = existing.is_some();
+            report_exclusion(&mut refused, observed);
+            return refused;
+        }
+        Err((error @ preflight::PreflightError::ScratchUnavailable { .. }, _))
+            if !cancel.load(Ordering::Relaxed) =>
         {
-            Ok(prepared) => Arc::new(prepared),
-            // The first failure on the ledger is the cause: a check that stopped on the
-            // limit leaves the ledger too full for a small later reservation, and that
-            // one's refusal is only where the missing room showed.
-            Err(preflight::PreflightError::Memory(failure)) => {
-                let mut refused = memory_outcome(budget.failure().unwrap_or(failure));
-                refused.unfinished = existing.is_some();
-                return refused;
-            }
-            Err(error @ preflight::PreflightError::ScratchUnavailable { .. })
-                if !cancel.load(Ordering::Relaxed) =>
-            {
-                return outcome(2, &format!("{error}; no import batches admitted"));
-            }
-            Err(_) => {
-                return outcome(
-                    2,
-                    "source check failed or was cancelled; no import batches admitted",
-                );
-            }
-        };
+            return outcome(2, &format!("{error}; no import batches admitted"));
+        }
+        Err(_) => {
+            return outcome(
+                2,
+                "source check failed or was cancelled; no import batches admitted",
+            );
+        }
+    };
     let root_identity = match nix::sys::stat::fstat(&project_root) {
         Ok(meta) => (meta.st_dev, meta.st_ino),
         Err(_) => return outcome(2, "cannot identify source directory"),
@@ -5294,6 +5310,170 @@ mod native_tests {
         let done = run(ledger_request(root.path(), &source, None, false, true)).await;
         assert_eq!(done.exit_code, 0, "{}", done.detail);
         assert!(!done.unfinished && !has_refusal(&done));
+    }
+
+    /// The two memory exits of the preflight that give no counts. The listener check
+    /// tells them apart without the report: it runs only after preparation returns.
+    #[derive(Clone, Copy, PartialEq)]
+    enum MemoryExit {
+        InsidePreparation,
+        AtReportRendering,
+    }
+
+    /// [#758] Refuse a retained dry run and resume at the limit that takes `exit`, then
+    /// complete the resume. Everything but the lock report is checked here. Returns
+    /// `procedural_exclusion` of the refused dry run, the refused resume and the
+    /// completing resume.
+    async fn lock_reports_around(exit: MemoryExit, owner_lock: bool) -> [bool; 3] {
+        // One listed entry: 704 + 6 x name bytes.
+        const NAME: usize = 200;
+        let entry = 704 + 6 * u64::try_from(NAME).unwrap();
+        const LISTENING: &str = "a daemon may still be listening; stop both daemons before import";
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        let dest = root.path().join("destination");
+        let lock = source.join(".orchestry/.daemon-owner.lock");
+        if owner_lock {
+            std::fs::write(&lock, "").unwrap();
+        }
+        retained_rows(root.path(), &source).await;
+        assert_eq!(lock.exists(), owner_lock);
+        // Sorts after `runs` and `tasks`, and only its names are listed, so every
+        // refused entry has the one size whatever order the filesystem returns.
+        let padding = source.join(".orchestry/workspaces");
+        std::fs::create_dir(&padding).unwrap();
+        for n in 0..4_000 {
+            let name = format!("{}{n:05}", "w".repeat(NAME - 5));
+            std::fs::write(padding.join(name), "").unwrap();
+        }
+        let before = fingerprint(&dest);
+        let request = |limit: u64, dry_run: bool| {
+            ledger_request(
+                root.path(),
+                &source,
+                Some(&limit.to_string()),
+                dry_run,
+                true,
+            )
+        };
+        let room = sqlite_charge() + preflight::TERMINAL_RESERVE_BYTES + 6 * 1024 * 1024;
+        let mut reports = [false; 3];
+        for (row, dry_run) in [true, false].into_iter().enumerate() {
+            // A refused charge reports what was used plus its own size.
+            let first = run(request(room, dry_run)).await;
+            let observed: u64 = refusal_of(&first)["observed"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(observed > room && observed - room <= entry, "{observed}");
+            // The same entries fit at both limits, leaving 0 bytes or entry - 1.
+            let limit = match exit {
+                MemoryExit::InsidePreparation => observed - entry,
+                MemoryExit::AtReportRendering => observed - 1,
+            };
+            let what = format!("dry {dry_run}, limit {limit}, observed {observed}");
+
+            let refused = run(request(limit, dry_run)).await;
+            assert_eq!(refused.exit_code, 2, "{what}: {}", refused.detail);
+            assert_eq!(refused.detail, PRE_WRITE_MEMORY, "{what}");
+            let refusal = refusal_of(&refused);
+            assert_eq!(refusal["mechanism"], "metadata", "{what}: {refusal}");
+            assert_eq!(refusal["observed"], observed.to_string(), "{what}");
+            assert_eq!(refusal["phase"], "pre_write", "{what}");
+            assert_eq!(refusal["path"], "", "{what}");
+            let report: serde_json::Value = serde_json::from_str(&refused.report_json).unwrap();
+            assert!(report.get("counts").is_none(), "{what}");
+            assert!(refused.unfinished && refused.imported == 0, "{what}");
+
+            // The independent witness of which exit this limit takes.
+            let socket = root.path().join("l.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let mut heard = request(limit, dry_run);
+            heard.socket = Some(socket.clone());
+            let heard = run(heard).await;
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
+            let expected = match exit {
+                MemoryExit::InsidePreparation => PRE_WRITE_MEMORY,
+                MemoryExit::AtReportRendering => LISTENING,
+            };
+            assert_eq!(heard.detail, expected, "{what}");
+            assert!(heard.exit_code == 2 && heard.imported == 0, "{what}");
+
+            assert_eq!(fingerprint(&dest), before, "{what}");
+            assert_eq!(import_markers(&dest), 1, "{what}");
+            assert!(!source.join(".orch-project").exists(), "{what}");
+            reports[row] = refused.procedural_exclusion;
+        }
+        std::fs::remove_dir_all(&padding).unwrap();
+        let done = run(ledger_request(root.path(), &source, None, false, true)).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished && !has_refusal(&done));
+        assert_eq!(import_markers(&dest), 0);
+        assert!(source.join(".orch-project").exists());
+        reports[2] = done.procedural_exclusion;
+        reports
+    }
+
+    /// [#758] Spec: an absent owner lock is reported as procedural exclusion. That holds
+    /// when the refusal comes before preparation has finished.
+    #[tokio::test]
+    async fn lock_report_of_a_missing_lock_is_procedural_when_memory_stops_preparation() {
+        let _serial = SERIAL.lock().await;
+        let reports = lock_reports_around(MemoryExit::InsidePreparation, false).await;
+        assert_eq!(reports, [true; 3], "dry run, resume, completing resume");
+    }
+
+    #[tokio::test]
+    async fn lock_report_of_a_missing_lock_is_procedural_when_memory_stops_report_rendering() {
+        let _serial = SERIAL.lock().await;
+        let reports = lock_reports_around(MemoryExit::AtReportRendering, false).await;
+        assert_eq!(reports, [true; 3], "dry run, resume, completing resume");
+    }
+
+    /// The control: the report follows the lock file, so it cannot be a constant.
+    #[tokio::test]
+    async fn lock_report_of_a_present_lock_is_not_procedural_at_either_memory_exit() {
+        let _serial = SERIAL.lock().await;
+        let reports = [
+            lock_reports_around(MemoryExit::InsidePreparation, true).await,
+            lock_reports_around(MemoryExit::AtReportRendering, true).await,
+        ];
+        assert_eq!(reports, [[false; 3]; 2]);
+    }
+
+    /// [#758] A preparation that saw neither a lock nor its absence says so, rather than
+    /// reporting a present lock. Another holder is what stops the observation here.
+    #[tokio::test]
+    async fn lock_report_of_an_unobservable_lock_says_the_state_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry")).unwrap();
+        std::fs::write(source.join(".orchestry/.daemon-owner.lock"), "").unwrap();
+        let _owner = orch_infra::data_dir::LegacyGuard::acquire(&source.join(".orchestry"))
+            .unwrap()
+            .unwrap();
+        let refused = preflight::prepare_offline_observed(
+            source,
+            preflight::Options::default(),
+            Arc::new(preflight::SystemProbe),
+        )
+        .await;
+        let Err((preflight::PreflightError::Source(_), observed)) = refused else {
+            panic!("a held owner lock refuses preparation");
+        };
+        assert_eq!(observed, None);
+        let report = |observed| {
+            let mut refused = outcome(2, PRE_WRITE_MEMORY);
+            report_exclusion(&mut refused, observed);
+            (refused.procedural_exclusion, refused.detail)
+        };
+        let unknown = format!("{PRE_WRITE_MEMORY}{LOCK_UNKNOWN}");
+        assert_eq!(report(observed), (false, unknown));
+        // The controls: both known observations keep the plain text.
+        assert_eq!(report(Some(false)), (false, PRE_WRITE_MEMORY.to_string()));
+        assert_eq!(report(Some(true)), (true, PRE_WRITE_MEMORY.to_string()));
     }
 
     /// The same refusal as a report: the finding in the list and the terminal object a
