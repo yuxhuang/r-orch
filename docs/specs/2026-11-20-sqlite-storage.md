@@ -8782,8 +8782,12 @@ separate list of which runs the owner named, so a wholly missing statement row c
 detected by this check. For the replay refusal, see the
 [RUNBOOK](../RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
 
-Live-local confirmation remains open under #1152. The draft refuses when a named local
-process or group exists.
+Live-local confirmation (#1152): where the process or group of a named local run still
+exists, `--yes` confirms it. The report then lists the run in `assumed_stopped` and keeps
+its pid and what was found in `confirmations`. Without `--yes` the import and its dry run
+exit 2. `--yes` names no run and clears no refusal; it also confirms preapproval where the
+source needs that. The typed-answer prompt is not implemented. Linux CI qualification is
+pending.
 
 A previous reader refuses this family during unfinished resume with the storage error
 `unsupported retained import family`. See the

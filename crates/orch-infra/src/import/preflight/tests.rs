@@ -669,6 +669,48 @@ async fn a_named_run_whose_pid_or_group_exists_needs_confirmation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_confirmation_accepts_only_the_named_live_runs() {
+    let src = Src::new();
+    running_source(&src, &[entry("run_r1", 4242), entry("run_r2", 77)]);
+    let table = || {
+        Arc::new(Table {
+            live: vec![4242, 77],
+            ..Table::default()
+        })
+    };
+    let options = Options {
+        assume_stopped: ["run_r1".to_owned()].into(),
+        confirmed: true,
+        ..Options::default()
+    };
+    let report = run_with(&src, options, table()).await;
+    // The named run is accepted and what was found about it is still shown.
+    assert_eq!(report.assumed_stopped, ["run_r1"]);
+    assert_eq!(report.confirmations.len(), 1);
+    assert_eq!(report.confirmations[0].run_id, "run_r1");
+    assert_eq!(
+        report.confirmations[0].found,
+        "the process and its process group were found"
+    );
+    // A confirmation names no run: the other live one is still refused.
+    assert_eq!(refusals(&report), [("state.json", "in_flight_live")]);
+    let options = Options {
+        confirmed: true,
+        ..Options::default()
+    };
+    let report = run_with(&src, options, table()).await;
+    assert!(report.assumed_stopped.is_empty());
+    assert!(report.confirmations.is_empty());
+    assert_eq!(
+        refusals(&report),
+        [
+            ("state.json", "in_flight_live"),
+            ("state.json", "in_flight_live")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_run_id_that_names_no_entry_is_refused() {
     let src = Src::new();
     let options = Options {
@@ -1008,6 +1050,23 @@ async fn required_confirmations_and_assumed_stopped_are_not_truncated_at_the_fin
         .collect();
     assert_eq!(ids, options().assume_stopped);
     assert!(report.assumed_stopped.is_empty());
+    // Confirmed, the same live runs are accepted and none is cut from either list.
+    let confirmed = Options {
+        confirmed: true,
+        ..options()
+    };
+    let report = run_with(
+        &src,
+        confirmed,
+        Arc::new(Table {
+            live: vec![4242],
+            ..Table::default()
+        }),
+    )
+    .await;
+    assert!(!report.refused(), "{:?}", report.refusals);
+    assert_eq!(report.confirmations.len(), count);
+    assert_eq!(report.assumed_stopped.len(), count);
     src.put(
         "state.json",
         running(

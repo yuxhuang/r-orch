@@ -1,0 +1,1 @@
+`orch import --assume-stopped <run id> --yes` now imports a source whose named local run still has a live process or process group, closing that run in the database only and recording the statement. Before, the import refused such a run even with `--yes`. Without `--yes` it still refuses.

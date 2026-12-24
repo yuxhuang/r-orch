@@ -72,6 +72,9 @@ pub struct Options {
     pub metadata_limit: u64,
     /// `--assume-stopped <run id>`: the owner's statement that a named run has ended.
     pub assume_stopped: BTreeSet<String>,
+    /// The owner's confirmation (`--yes`) for the named local runs whose process or group
+    /// still exists (R119). It names no run.
+    pub confirmed: bool,
     /// Set from outside to stop the check between reads.
     pub cancel: Arc<AtomicBool>,
     /// Canonical destination boundaries excluded from anonymous planner scratch.
@@ -99,6 +102,7 @@ impl Options {
             scratch_exclusions: Vec::new(),
             scratch_candidates: planning_scratch_candidates(std::env::temp_dir()),
             assume_stopped: BTreeSet::new(),
+            confirmed: false,
             cancel: Arc::new(AtomicBool::new(false)),
             budget,
         }

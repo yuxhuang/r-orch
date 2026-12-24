@@ -16,9 +16,17 @@ pub struct ImportCmd {
     pub dry_run: bool,
     #[arg(long)]
     pub resume: bool,
-    /// Confirm implicit trust of agents when importing an automatic policy.
+    /// Confirm two things: implicit trust of agents when importing an automatic
+    /// policy, and each local run named with --assume-stopped whose process or
+    /// process group still exists. One --yes does both. It names no run and clears
+    /// no refusal.
     #[arg(long)]
     pub yes: bool,
+    /// State that a recorded run has ended; give it once for each run. A remote run,
+    /// and a local run whose process or process group still exists, is refused
+    /// without it; such a local run also needs --yes. Give both again to resume an
+    /// unfinished import. No process is stopped: if the run is still working, its
+    /// task can be dispatched again and the work done twice.
     #[arg(long, value_name = "RUN_ID")]
     pub assume_stopped: Vec<String>,
     /// Upper limit on the import's accounted memory, in bytes: one ASCII decimal
