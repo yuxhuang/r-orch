@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 // Counts are deliberate: adding a second construction to an allowed file fails.
 const EXCEPTIONS: &[(&str, usize, &str)] = &[
     (
+        "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/cascade_events/protected_recovery/cuts.rs",
+        2,
+        "cfg(test) process cuts: one compile of the sync witness and one re-execution of \
+         the test binary, each in a cleared environment under a private temporary root",
+    ),
+    (
         "orch-cli/src/held_bootstrap.rs",
         1,
         "held child validates RELEASE before same-process CommandExt::exec",

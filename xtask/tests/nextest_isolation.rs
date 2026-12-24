@@ -532,8 +532,13 @@ const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
         "::crash_command(",
     ),
     (WRITER_STOP, "", "in_scenario_child("),
+    (PROTECTED_CUTS, "", "Generation::spawn("),
 ];
 
+const PROTECTED_CUTS: &str = "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/cascade_events/protected_recovery/cuts.rs";
+const PROTECTED_CUTS_SCENARIO: &str = "Scoped: each generation re-executes this test binary with \
+     an exact selector, a cleared environment and a private temporary root, bounds itself with \
+     a watchdog, is waited for, and observes no other process";
 const WRITER_STOP: &str = "crates/orch-infra/src/sqlite/writer/tests/stop.rs";
 const WRITER_SCENARIO: &str = "Scoped: in_scenario_child re-executes its own test binary with \
      an exact selector, a cleared environment and a private temporary root, bounds the wait, \
@@ -572,6 +577,16 @@ const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[
         WRITER_STOP,
         "a_writer_still_running_at_the_bound_gives_no_proof_until_it_has_ended",
         WRITER_SCENARIO,
+    ),
+    (
+        PROTECTED_CUTS,
+        "a_crash_before_the_record_sync_loses_the_finish_and_startup_closes_the_run_as_gone",
+        PROTECTED_CUTS_SCENARIO,
+    ),
+    (
+        PROTECTED_CUTS,
+        "a_synced_protected_finish_survives_each_cut_keeps_custody_and_settles_once_after_repair",
+        PROTECTED_CUTS_SCENARIO,
     ),
 ];
 

@@ -1,6 +1,7 @@
 //! The runtime's event bus hears what a finish's R39 cascade committed.
 
 use super::*;
+mod protected_recovery;
 mod replay;
 use crate::orchestrator::lifecycle_v2::finish::{
     disposal_record_for, disposal_test_spool, owner::Disposition,
