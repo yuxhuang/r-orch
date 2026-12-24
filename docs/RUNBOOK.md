@@ -2163,8 +2163,8 @@ import's progress, and the importer never repairs existing entries.
 
 ## An older importer refuses an unfinished R119 import
 
-**Draft #1156.** The format decision is approved. The catch-up write and verification
-repairs are pending.
+**Draft #1156.** The catch-up write and verification repairs are implemented. Linux CI
+qualification is pending. Live-local confirmation remains open under #1152.
 
 When an unfinished destination contains an `assume_stopped` manifest row, an older
 importer that lacks the family refuses `--resume`. The import result reports
@@ -2182,6 +2182,17 @@ family is `unsupported retained import family`. The import result does not expos
    of the unfinished destination's progress. If returning to 1.0, use its legacy
    directory with the 1.0 binary.
 
-A completed replay can repair a missing discovery pointer. It does not record new
-owner statements. See the
+## Completed R119 replay fails its integrity check
+
+If a retained owner statement fails verification, replay exits 2 with
+`completed import refused: destination failed its integrity check; pointer not published`.
+The JSON result has `preflight: null`, `imported: 0` and `unfinished: false`.
+This detail also covers other completed-destination integrity failures. The importer checks
+each surviving statement for a positive recording time, a matching retained `state.json`
+hash and a recovery proof for the same project and run. The current Run row can have changed
+or been removed. The check cannot detect a statement whose entire row is missing.
+
+Preserve the source and destination and report the refusal with the import result. Leave
+any existing `.orch-project` pointer and manifest rows intact. A healthy replay can repair
+a missing discovery pointer. It records no new owner statements. See the
 [R119 manifest reference](specs/2026-11-20-sqlite-storage.md#r119-owner-statement-manifest).

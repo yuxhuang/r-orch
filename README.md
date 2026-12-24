@@ -673,13 +673,16 @@ below are not built.
 
 #### Resuming a 1.0 directory import after changing binaries
 
-The 1.1 import format in draft #1156 records each accepted `--assume-stopped <run id>`
-statement with its run, source and first recording time. The draft still needs repair and
-qualification before use. Earlier importers refuse to resume an unfinished destination
-once it contains these records. Keep that destination intact. To return to an earlier
+Draft #1156 implements recording and verification for accepted `--assume-stopped <run id>`
+statements, including the run, source hash and first recording time. Linux CI qualification
+is pending. Live-local confirmation remains open under #1152. Earlier importers refuse to
+resume an unfinished destination once it contains these records. Keep that destination
+intact. To return to an earlier
 importer, import the untouched 1.0 source into a fresh destination, or use a supporting
 importer to finish first and revert only where the completed destination is compatible.
-See the [RUNBOOK](docs/RUNBOOK.md#an-older-importer-refuses-an-unfinished-r119-import).
+Completed replay can repair a missing pointer after verification. It records no new statements.
+See the [rollback procedure](docs/RUNBOOK.md#an-older-importer-refuses-an-unfinished-r119-import)
+and [replay refusal](docs/RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
 
 ### Upgrading from v0.13.0
 

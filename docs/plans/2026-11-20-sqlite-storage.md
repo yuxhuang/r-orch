@@ -4273,18 +4273,23 @@ none of the outstanding approval holds.
 ### T21 R119 owner statements (issue 1152)
 
 The [manifest family and rollback](../specs/2026-11-20-sqlite-storage.md#r119-owner-statement-manifest)
-are approved for R119. Draft #1156 remains blocked on the catch-up write boundary and
-persisted verification. Prove that session begin reads only, every catch-up transaction
-passes the daemon checks and confirms its receipt before advancing, and the actual
-transaction mutation count stays within the existing bound. Include state-complete
-resume and cancellation, source change and disk-floor refusals.
+are approved for R119. Draft #1156 implements read-only session begin, daemon admission of
+each catch-up transaction and persisted verification. On an unfinished resume, including
+one with state already complete, each catch-up write must pass cancellation, source
+identity and disk-floor checks. The first state write also requires a full state-byte
+observation. The importer advances after a successful committed receipt and enforces the
+1,000-physical-change bound for each catch-up transaction.
 
-Verify the current names by reading the stored rows, including a suppressed insert,
-and check association, hash and first timestamp. Cover mixed named and unnamed recovery,
-rollback, cold reopen, replay and invalid retained statements. Define completed validation
-against immutable import provenance and record what cannot be recovered about a deleted
-historical statement. Completed replay remains pointer repair only. Live-local confirmation
-and integrated T21 acceptance remain open. Evidence is owed on the repaired head.
+Completion reads back the statements for the current names after its writes. The completed
+integrity check uses the same project's retained `state.json` hash, its `state_run` proof
+for each statement's run and a positive recording time. A missing historical statement
+cannot be inferred. Completed replay remains pointer repair only.
+
+Linux CI qualification is pending. Verify cancellation, source changes and disk-floor
+refusals before and between writes, including state-complete resume. Exercise suppressed
+inserts, the physical-write bound, association, hash and first timestamp, mixed named and
+unnamed recovery, rollback, cold reopen, replay and invalid retained statements. Live-local
+confirmation under #1152 and integrated T21 acceptance remain open.
 
 ### T21 issue 680: E104 signed Task-identity refusal and qualification
 

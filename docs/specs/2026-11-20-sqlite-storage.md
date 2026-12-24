@@ -8751,7 +8751,7 @@ about a run's closure, separate from the state recovery receipts.
 | `entity` | Literal `assume_stopped` |
 | `entity_id` | Exact run ID from the running set of `state.json` explicitly named with `--assume-stopped` |
 | `source_sha256` | SHA-256 of the source `state.json` bytes |
-| `imported_at` | Integer Unix time in milliseconds when the statement was first recorded |
+| `imported_at` | Positive integer Unix time in milliseconds when the statement was first recorded |
 
 The existing primary key `(project_id, entity, entity_id)` limits this to one row per
 project and run. Repeating a statement preserves the first timestamp. The report lists
@@ -8761,16 +8761,29 @@ An unfinished resume can first record a statement for an already committed recov
 group. Valid retained statements stand even if a later invocation omits those names.
 A completed replay can repair a missing discovery pointer and records no new statements.
 
-**Draft #1156, repair pending.** The draft checks present statements against committed
-recovery groups and the source hash, with `retained owner statement differs` as the
-storage error on a mismatch. The repair must keep session begin read-only and put each
-bounded catch-up write behind the daemon's cancellation, source identity, disk-floor and
-applicable state-byte checks, including on a state-complete resume. It must verify the
-persisted statements for the currently requested names before success, including the
-first timestamp, association and source hash. Completed verification must use immutable
-import provenance without depending on a mutable Run. A missing historical row cannot
-by itself show whether the owner ever named that run. The draft still refuses when a
-named local process or group exists. The R119 confirmation path remains open.
+**Draft #1156 implements the repair. Linux CI qualification is pending.** On unfinished
+resume, the read-only session begin checks every retained statement for a committed recovery
+group for its run, the source hash and a positive recording time. A mismatch returns the
+storage error `retained owner statement differs`. Each owed statement gets its own
+transaction, bounded to 1,000 physical changes. The daemon checks cancellation, source
+identity and disk floor for each write, including when state recovery is already complete.
+It observes the full state bytes before the first state write of the invocation and
+rechecks cancellation, identity and floor before submitting a catch-up write. It advances
+only after a successful committed receipt. The transaction reads back the statement for
+the exact project and run, with the expected source hash and positive recording time.
+Finalization requires the persisted rows for every current name after its writes.
+
+Completed verification checks each surviving `assume_stopped` row against the import's
+retained provenance. Its `imported_at` must be positive. A `state` row with
+`entity_id = 'state.json'` in the same project must have the same `source_sha256`. A
+`state_run` proof must exist in that project for the statement's run ID. This check uses
+the retained proof even if the Run has changed or been deleted. The import retains no
+separate list of which runs the owner named, so a wholly missing statement row cannot be
+detected by this check. For the replay refusal, see the
+[RUNBOOK](../RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
+
+Live-local confirmation remains open under #1152. The draft refuses when a named local
+process or group exists.
 
 A previous reader refuses this family during unfinished resume with the storage error
 `unsupported retained import family`. See the

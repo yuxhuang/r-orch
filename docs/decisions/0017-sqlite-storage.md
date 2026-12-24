@@ -672,11 +672,19 @@ database carries SQL history, which grants no old-lineage authority.
 
 ### R119 owner statements in the import manifest
 
-**Decision accepted for R119. Implementation repair and qualification are pending in #1156.**
+**Decision accepted for R119. Draft #1156 implements the repair. Linux CI qualification
+is pending.**
 Use a separate `assume_stopped` family in `import_manifest` to retain the owner's first
 statement for each explicitly named run. Ordinary recovery keeps its own receipts and
 digests. This adds an on-disk resume family with the existing table and state-plan digest.
 The approval is limited to R119 and leaves the import and activation requirements in force.
+
+Session begin reads the committed state prefix. Each owed statement is written in a
+bounded transaction after the daemon's state checks. Completed verification uses each
+retained statement's positive recording time, the same project's retained `state.json`
+hash and that project's recovery proof for the run. It can detect inconsistent surviving
+rows. A wholly missing statement cannot be inferred. Completed replay can repair a missing
+pointer and creates no statements. Live-local confirmation remains open under #1152.
 
 The previous importer refuses an unfinished destination containing this family. To roll
 back, keep the unfinished destination intact and start a fresh import from the untouched
