@@ -9,8 +9,9 @@
 //! opened.
 //!
 //! A database-only restore has no blobs and no repositories to put in place of
-//! the live ones, so they stay (R76, R124): its marker calls both neither
-//! replaced nor staged.
+//! the live ones, so R138 keeps those two members (R76, R124): its marker calls
+//! both neither replaced nor staged, and they stay at their live names or stay
+//! absent.
 use super::{
     PRE_RESTORE, Preconditions, Result, STAGING, Staged,
     marker::{self, Confirmation, Direction, MEMBERS, Marker, Member},

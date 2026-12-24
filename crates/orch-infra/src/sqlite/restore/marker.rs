@@ -90,7 +90,10 @@ pub(crate) struct Marker {
     /// The end holds the bytes of `orch.db` at its live name to it.
     pub database_sha256: String,
     /// Where `--continue` and `--abandon` may find each member, and what the
-    /// end expects where, in the order of [`MEMBERS`].
+    /// end expects where, in the order of [`MEMBERS`]. The staged bits of
+    /// `blobs` and `repos` also say which restore this is, so no field does: a
+    /// full restore stages both, empty ones too, and a database-only restore
+    /// stages neither and keeps both.
     pub replaced: [bool; 7],
     pub staged: [bool; 7],
 }
@@ -264,6 +267,38 @@ mod tests {
             assert!(marker.encode().is_err(), "{index}: {marker:?}");
             let bytes = serde_json::to_vec(&marker).unwrap();
             assert!(Marker::decode(&bytes).is_err(), "{index}: {marker:?}");
+        }
+    }
+
+    #[test]
+    fn the_two_directory_bits_say_which_restore_it_is() {
+        for bits in 0..16_u8 {
+            let [staged_blobs, staged_repos, replaced_blobs, replaced_repos] =
+                [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let mut marker = marker();
+            [marker.staged[3], marker.staged[4]] = [staged_blobs, staged_repos];
+            [marker.replaced[3], marker.replaced[4]] = [replaced_blobs, replaced_repos];
+            // Full: both staged, each replaced or not. Database-only: neither
+            // staged and neither replaced.
+            let expected = match (staged_blobs, staged_repos) {
+                (true, true) => None,
+                (false, false) if !replaced_blobs && !replaced_repos => None,
+                (false, false) => Some("its replaced is outside its bounds"),
+                _ => Some("its staged is outside its bounds"),
+            };
+            let written = marker.encode();
+            let read = Marker::decode(&serde_json::to_vec(&marker).unwrap());
+            match expected {
+                None => {
+                    assert_eq!(read.unwrap(), marker, "{bits:04b}");
+                    written.unwrap();
+                }
+                Some(reason) => {
+                    for error in [written.unwrap_err(), read.unwrap_err()] {
+                        assert!(error.to_string().contains(reason), "{bits:04b}: {error}");
+                    }
+                }
+            }
         }
     }
 

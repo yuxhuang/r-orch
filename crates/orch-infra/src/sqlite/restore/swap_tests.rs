@@ -21,6 +21,8 @@ const MEMBERS: [&str; 7] = [
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 /// Where each member lies, `<place>/<member>`, and the inode that lies there.
 type Lies = BTreeMap<String, u64>;
+/// What a directory holds, with the mode of each entry.
+type Contents = BTreeMap<PathBuf, (u32, Vec<u8>)>;
 
 fn private(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
@@ -46,6 +48,62 @@ fn absent(root: &Path, members: &[&str]) {
             Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         }
     }
+}
+
+/// The members that a database-only restore keeps (R76, R124).
+const KEPT: [&str; 2] = ["blobs", "repos"];
+
+/// R138's layout table and its one rule across members, as a test reads them:
+/// the commands that will read the table are not built.
+fn stated_layout(marker: &Marker, lies: &Lies) -> std::result::Result<(), String> {
+    let full = marker.staged[3];
+    let (mut moved_in, mut not_out) = (None, None);
+    for (index, member) in MEMBERS.into_iter().enumerate() {
+        let places: Vec<_> = ["live", "staging", "replaced"]
+            .into_iter()
+            .filter(|place| lies.contains_key(&format!("{place}/{member}")))
+            .collect();
+        let (replaced, staged) = (marker.replaced[index], marker.staged[index]);
+        let stated = match (replaced, staged) {
+            _ if !full && KEPT.contains(&member) => matches!(places[..], [] | ["live"]),
+            (true, true) => matches!(
+                places[..],
+                ["live", "staging"] | ["staging", "replaced"] | ["live", "replaced"]
+            ),
+            (true, false) => matches!(places[..], ["live"] | ["replaced"]),
+            (false, true) => matches!(places[..], ["staging"] | ["live"]),
+            (false, false) => places.is_empty(),
+        };
+        if !stated {
+            return Err(format!("{member} lies in {places:?}"));
+        }
+        if staged && !places.contains(&"staging") {
+            moved_in = Some(member);
+        }
+        if replaced && !places.contains(&"replaced") {
+            not_out = Some(member);
+        }
+    }
+    match (moved_in, not_out) {
+        (Some(moved), Some(left)) => Err(format!("{moved} is in before {left} is out")),
+        _ => Ok(()),
+    }
+}
+
+/// R138's test of an abandonment that has reached its end.
+fn abandonment_ended(marker: &Marker, lies: &Lies) -> bool {
+    let full = marker.staged[3];
+    MEMBERS.into_iter().enumerate().all(|(index, member)| {
+        let at = |place: &str| lies.contains_key(&format!("{place}/{member}"));
+        let kept = !full && KEPT.contains(&member);
+        !at("replaced") && (kept && !at("staging") || !kept && at("live") == marker.replaced[index])
+    })
+}
+
+/// The inode and contents of a directory that may be absent.
+fn directory(root: &Path, member: &str) -> Option<(u64, Contents)> {
+    let metadata = fs::symlink_metadata(root.join(member)).ok()?;
+    Some((metadata.ino(), contents(root, member)))
 }
 
 struct Swap {
@@ -165,7 +223,7 @@ impl Swap {
 
     /// Put back what a stopped swap had done, so that one fixture serves every
     /// stop. The members are renamed back, so each is the same inode as before.
-    fn undo(&self, done: &[String]) {
+    fn undo(&self, done: &[String], mut after_each: impl FnMut()) {
         for step in done.iter().rev() {
             let (from, to, member) = match step.split_once(' ') {
                 Some(("Out", member)) => (self.replaced(), self.root(), member),
@@ -173,6 +231,7 @@ impl Swap {
                 _ => continue,
             };
             fs::rename(from.join(member), to.join(member)).unwrap();
+            after_each();
         }
         for path in self.temporaries() {
             fs::remove_file(path).unwrap();
@@ -604,8 +663,12 @@ async fn an_entry_that_appears_at_a_destination_stops_the_swap() {
     }
 }
 
-/// Stop before each step of a swap in turn.
-async fn stopped_at_every_step(database_only: bool, steps: usize) {
+/// Stop before each step of a swap in turn, and after the last one. Every
+/// layout a marker stands over is one that R138 states, on the way forward and
+/// after each rename of the way back, which the test makes itself in R138's
+/// order: `--abandon` is not built. `removed` are directories taken away after
+/// staging and before the swap.
+async fn stopped_at_every_step(database_only: bool, steps: usize, removed: &[&str]) {
     let whole = Swap::new(database_only, with_sidecars).await;
     let (result, full) = whole.traced(None);
     result.unwrap();
@@ -613,20 +676,50 @@ async fn stopped_at_every_step(database_only: bool, steps: usize) {
     assert_eq!(full.len(), steps);
     let published = full.iter().position(|s| s == "publish marker").unwrap();
     let swap = Swap::new(database_only, with_sidecars).await;
+    let root = swap.root();
+    absent(&root, removed);
     let lies = swap.lies();
-    for stop in 0..full.len() {
-        let (result, trace) = swap.traced(Some(stop));
-        let message = result.unwrap_err().to_string();
-        assert!(message.contains("synthetic stop"), "{stop}: {message}");
-        assert_eq!(trace, full[..=stop], "{stop}");
+    let kept = KEPT.map(|member| directory(&root, member));
+    let assert_kept = |case: &str| {
+        if database_only {
+            assert_eq!(KEPT.map(|member| directory(&root, member)), kept, "{case}");
+        }
+    };
+    let assert_stated = |marker: &Marker, case: &str| {
+        let found = swap.lies();
+        stated_layout(marker, &found).unwrap_or_else(|wrong| panic!("{case}: {wrong}"));
+        assert_kept(case);
+        if database_only {
+            for (member, place) in KEPT.iter().flat_map(|m| [(m, "staging"), (m, "replaced")]) {
+                let mut misplaced = found.clone();
+                misplaced.insert(format!("{place}/{member}"), 0);
+                assert!(
+                    stated_layout(marker, &misplaced).is_err(),
+                    "{case}: {member} in {place}"
+                );
+            }
+        }
+    };
+    for stop in 0..=full.len() {
+        let failing = (stop < full.len()).then_some(stop);
+        let (result, trace) = swap.traced(failing);
+        match failing {
+            Some(_) => {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("synthetic stop"), "{stop}: {message}");
+                assert_eq!(trace, full[..=stop], "{stop}");
+            }
+            None => {
+                result.unwrap();
+                assert_eq!(trace, full);
+            }
+        }
         assert_eq!(swap.lies(), after(lies.clone(), &full[..stop]), "{stop}");
-        assert_eq!(
-            swap.root().join(MARKER).exists(),
-            stop > published,
-            "{stop}"
-        );
-        if stop > published {
-            swap.marker();
+        assert_eq!(root.join(MARKER).exists(), stop > published, "{stop}");
+        assert_kept(&stop.to_string());
+        let marker = (stop > published).then(|| swap.marker());
+        if let Some(marker) = &marker {
+            assert_stated(marker, &format!("stopped at {stop}"));
         }
         // Written and not yet renamed: R138 has the next command remove it.
         assert_eq!(
@@ -634,17 +727,137 @@ async fn stopped_at_every_step(database_only: bool, steps: usize) {
             usize::from(stop > 0 && stop <= published),
             "{stop}"
         );
-        swap.undo(&full[..stop]);
+        let mut back = 0;
+        swap.undo(&full[..stop], || {
+            back += 1;
+            // Only a published marker lets a member move.
+            let marker = marker.as_ref().unwrap();
+            assert_stated(marker, &format!("stopped at {stop}, {back} back"));
+        });
         assert_eq!(swap.lies(), lies, "{stop}");
+        if let Some(marker) = &marker {
+            assert!(abandonment_ended(marker, &swap.lies()), "{stop}");
+        }
     }
 }
 
 #[tokio::test]
 async fn a_stop_at_any_step_of_a_full_swap_leaves_a_stated_layout_and_moves_nothing_more() {
-    stopped_at_every_step(false, 40).await;
+    stopped_at_every_step(false, 40, &[]).await;
 }
 
 #[tokio::test]
 async fn a_stop_at_any_step_of_a_database_only_swap_leaves_a_stated_layout() {
-    stopped_at_every_step(true, 28).await;
+    stopped_at_every_step(true, 28, &[]).await;
+}
+
+#[tokio::test]
+async fn a_database_only_swap_without_blobs_leaves_stated_layouts() {
+    stopped_at_every_step(true, 28, &["blobs"]).await;
+}
+
+#[tokio::test]
+async fn a_database_only_swap_without_repositories_leaves_stated_layouts() {
+    stopped_at_every_step(true, 28, &["repos"]).await;
+}
+
+#[tokio::test]
+async fn a_database_only_swap_without_either_directory_leaves_stated_layouts() {
+    stopped_at_every_step(true, 28, &KEPT).await;
+}
+
+#[tokio::test]
+async fn a_database_only_swap_refuses_a_kept_directory_in_staging_or_pre_restore() {
+    let swap = Swap::new(true, with_sidecars).await;
+    for member in KEPT {
+        for (place, dir) in [
+            ("staging", swap.staging()),
+            ("pre-restore", swap.replaced()),
+        ] {
+            let live = swap.root().join(member);
+            let misplaced = dir.join(member);
+            let refused = |case: &str| {
+                let case = format!("{member} {case} {place}");
+                assert_nothing_changed(&swap, &case, |gate| swap.run_with(|_, _| {}, gate));
+                assert!(!swap.root().join(MARKER).exists(), "{case}");
+            };
+            fs::create_dir(&misplaced).unwrap();
+            refused("also in");
+            fs::remove_dir(&misplaced).unwrap();
+            fs::rename(&live, &misplaced).unwrap();
+            refused("moved to");
+            fs::rename(&misplaced, &live).unwrap();
+        }
+    }
+    // Each refusal had its own cause.
+    swap.run_with(|_, _| {}, &mut |_| Ok(())).unwrap();
+}
+
+/// The marker's bits tell the kind of restore only because a full restore
+/// stages both directories when they hold nothing.
+#[tokio::test]
+async fn a_full_restore_stages_and_marks_both_directories_even_when_empty() {
+    let mut fixture = Fixture::new().await;
+    let data = Arc::new(acquire(&fixture.temp.path().join("without-blobs")));
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    storage.close().await.unwrap();
+    let copy = backup::copy(&data, &DeletionExclusion::default(), 5).unwrap();
+    fixture.backup = data
+        .database_path()
+        .with_file_name("backups")
+        .join(&copy.directory);
+    fixture.files = copy
+        .files
+        .into_iter()
+        .map(|file| (file.name, file.size, file.sha256))
+        .collect();
+    let named: Vec<_> = fixture.files.iter().map(|file| file.0.as_str()).collect();
+    assert_eq!(named, ["orch.db"]);
+    fixture.write_manifest("full");
+    let staged = fixture
+        .run_with(|_| {}, STAGING, &mut |_, _| Ok(()))
+        .unwrap();
+    let swap = Swap { fixture, staged };
+    assert_eq!(names(&swap.staging().join("blobs")), ["sha256"]);
+    assert!(names(&swap.staging().join("blobs/sha256")).is_empty());
+    assert!(names(&swap.staging().join("repos")).is_empty());
+
+    // Neither can be left out of a full restore's marker.
+    for member in KEPT {
+        let (staged, aside) = (swap.staging().join(member), swap.root().join("aside"));
+        fs::rename(&staged, &aside).unwrap();
+        assert_nothing_changed(&swap, member, |gate| swap.run_with(|_, _| {}, gate));
+        fs::rename(&aside, &staged).unwrap();
+    }
+    swap.run_with(|_, _| {}, &mut |_| Ok(())).unwrap();
+    let marker = swap.marker();
+    assert_eq!([marker.staged[3], marker.staged[4]], [true, true]);
+}
+
+/// What R138 says of a kept directory that somebody removes: the layout table
+/// accepts it, the lock makes it again, and only what needs an object notices.
+#[tokio::test]
+async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_object() {
+    let Fixture {
+        temp: _temp, data, ..
+    } = Fixture::new().await;
+    let root = data.database_path().parent().unwrap().to_owned();
+    drop(data);
+    for member in KEPT {
+        fs::remove_dir_all(root.join(member)).unwrap();
+    }
+    let data = Arc::new(acquire(&root));
+    assert_eq!(names(&root.join("blobs")), ["sha256", "tmp"]);
+    assert!(names(&root.join("blobs/sha256")).is_empty());
+    assert!(names(&root.join("repos")).is_empty());
+
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let read = storage
+        .transaction(caller("p"), Lane::Maintenance, |u| {
+            u.get(EntityKind::Run, "run_test1").map(drop)
+        })
+        .await;
+    assert!(read.is_err(), "{read:?}");
+    storage.close().await.unwrap();
+    assert!(backup::copy(&data, &DeletionExclusion::default(), 6).is_err());
 }
