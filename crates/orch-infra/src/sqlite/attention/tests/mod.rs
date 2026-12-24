@@ -1,5 +1,6 @@
 use super::*;
 use crate::sqlite::{ConnectionRole, Synchronous, migrations, open_connection};
+use std::collections::BTreeMap;
 
 fn dispatch() -> AttentionFacts {
     AttentionFacts::DispatchOffWithWork {
@@ -350,6 +351,148 @@ fn legacy_rows_without_typed_facts_are_preserved_and_refused() {
             .unwrap(),
         1
     );
+}
+
+// Mixed expiry fixture (R84). Only rows with `resolved_at < cutoff` may go, at
+// most `limit` of them in id order. Ids are scope-local, so every `p2` id below
+// repeats a `p1` id that has a different fate.
+
+const MIXED_CUTOFF: i64 = 100;
+/// The next `p1` id after the drain. The highest id, 6, is one of the deleted.
+const MIXED_NEXT_ID: u64 = 7;
+
+#[derive(Clone, Copy)]
+enum MixedState {
+    Open,
+    Acknowledged,
+    Resolved(i64),
+}
+
+/// `(scope, id, state)` in creation order.
+const MIXED_ROWS: [(&str, u64, MixedState); 12] = [
+    ("p1", 1, MixedState::Resolved(MIXED_CUTOFF - 1)),
+    ("p2", 1, MixedState::Open),
+    ("p1", 2, MixedState::Open),
+    ("p2", 2, MixedState::Resolved(MIXED_CUTOFF - 1)),
+    ("p1", 3, MixedState::Resolved(MIXED_CUTOFF - 1)),
+    ("p2", 3, MixedState::Acknowledged),
+    ("p1", 4, MixedState::Acknowledged),
+    ("p2", 4, MixedState::Resolved(MIXED_CUTOFF)),
+    ("p1", 5, MixedState::Resolved(MIXED_CUTOFF)),
+    ("p2", 5, MixedState::Resolved(MIXED_CUTOFF - 1)),
+    ("p1", 6, MixedState::Resolved(MIXED_CUTOFF - 1)),
+    ("p2", 6, MixedState::Resolved(MIXED_CUTOFF - 1)),
+];
+
+/// Successive `expire(p1, MIXED_CUTOFF, 1)` results: rows deleted, `p1` ids left.
+const MIXED_DRAIN: [(usize, &[u64]); 4] = [
+    (1, &[2, 3, 4, 5, 6]),
+    (1, &[2, 4, 5, 6]),
+    (1, &[2, 4, 5]),
+    (0, &[2, 4, 5]),
+];
+/// `p2` ids left after every step: expiring `p1` removes none of them.
+const MIXED_FOREIGN: [u64; 6] = [1, 2, 3, 4, 5, 6];
+
+/// Creates `MIXED_ROWS` and returns them as stored, keyed by `(scope, id)`.
+fn mixed_expiry_rows(tx: &Transaction<'_>) -> BTreeMap<(String, u64), Attention> {
+    MIXED_ROWS
+        .into_iter()
+        .map(|(scope, id, state)| {
+            // Stranded rows are keyed by run, so they stay unresolved beside
+            // the dispatch rows, of which only one per scope may be open.
+            let facts = match state {
+                MixedState::Open => mixed_stranded("run_open"),
+                MixedState::Acknowledged => mixed_stranded("run_acked"),
+                MixedState::Resolved(_) => dispatch(),
+            };
+            let mut row = open(tx, scope, &facts, 20).unwrap();
+            assert_eq!(row.id, id, "{scope}");
+            match state {
+                MixedState::Open => {}
+                MixedState::Acknowledged => {
+                    row = ack(tx, &owner(scope), id, row.revision, 30).unwrap();
+                }
+                MixedState::Resolved(at) => {
+                    let reason = ResolutionReason::DispatchEnabled;
+                    row = resolve(tx, scope, id, row.revision, reason, at).unwrap();
+                }
+            }
+            ((scope.to_owned(), id), row)
+        })
+        .collect()
+}
+
+fn mixed_stranded(run: &str) -> AttentionFacts {
+    AttentionFacts::StrandedLease {
+        run: run.into(),
+        task: "tsk_1".into(),
+        lineage: "0123456789abcdef0123456789abcdef".into(),
+        epoch: 7,
+        task_in_progress: true,
+        agent_busy: true,
+    }
+}
+
+/// Every stored row of every scope. The keyed map ignores how rows that share
+/// an id are ordered.
+fn mixed_stored(conn: &Connection) -> BTreeMap<(String, u64), Attention> {
+    let mut stmt = conn.prepare("SELECT project_id,id FROM attention").unwrap();
+    let keys: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    keys.into_iter()
+        .map(|(scope, id)| {
+            let id: u64 = id.parse().unwrap();
+            let row = get(conn, &scope, id).unwrap().unwrap();
+            ((scope, id), row)
+        })
+        .collect()
+}
+
+/// The expected `mixed_stored` when `local` are the `p1` ids left: the original
+/// rows, unchanged, and nothing else.
+fn mixed_survivors(
+    created: &BTreeMap<(String, u64), Attention>,
+    local: &[u64],
+) -> BTreeMap<(String, u64), Attention> {
+    local
+        .iter()
+        .map(|&id| ("p1", id))
+        .chain(MIXED_FOREIGN.into_iter().map(|id| ("p2", id)))
+        .map(|(scope, id)| {
+            let key = (scope.to_owned(), id);
+            let row = created[&key].clone();
+            (key, row)
+        })
+        .collect()
+}
+
+#[test]
+fn bounded_expiry_spares_unresolved_equal_cutoff_and_foreign_rows_sharing_ids() {
+    let (_root, data) = crate::sqlite::test_data();
+    let created = {
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        migrations::migrate(&data, &mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let created = mixed_expiry_rows(&tx);
+        assert_eq!(mixed_stored(&tx), created);
+        for (deleted, local) in MIXED_DRAIN {
+            assert_eq!(expire(&tx, "p1", MIXED_CUTOFF, 1).unwrap(), deleted);
+            assert_eq!(mixed_stored(&tx), mixed_survivors(&created, local));
+        }
+        tx.commit().unwrap();
+        created
+    };
+    let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    assert_eq!(
+        mixed_stored(&conn),
+        mixed_survivors(&created, MIXED_DRAIN[3].1)
+    );
+    let tx = conn.transaction().unwrap();
+    assert_eq!(open(&tx, "p1", &dispatch(), 101).unwrap().id, MIXED_NEXT_ID);
 }
 
 mod stored_validation;
