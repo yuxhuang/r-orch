@@ -22,6 +22,37 @@ pub(in crate::orchestrator::lifecycle_v2) fn gated_processes()
     std::sync::Arc::new(orch_infra::process::SystemProcessManager)
 }
 
+/// An opened but sealed launch factory for tests that only exercise claims
+/// and finish replay. The current test binary is never executed as an image.
+async fn cascade_dependencies(f: &Fixture, root: &std::path::Path) -> Dependencies {
+    use orch_core::test_support::{FakeProcessManager, process::FakeHeldProcessManager};
+
+    let work = Arc::new(SpawnWork::default());
+    work.seal();
+    let manager = Arc::new(
+        LinuxHeldProcessManager::new(&std::env::current_exe().unwrap(), None, work, 1).unwrap(),
+    );
+    let ports = crate::container::diagnostic_fixture::native_runtime_ports(root).await;
+    Dependencies {
+        normal: None,
+        inbound: None,
+        storage: f.storage.clone(),
+        caller: caller(),
+        scratch: f.scratch.clone(),
+        process: Arc::new(FakeHeldProcessManager::new()),
+        factory: Arc::new(factory_for(Arc::new(FakeProcessManager::new()), manager, 1)),
+        admission: Arc::new(orch_core::process::NoopSpawnAdmission),
+        workspace: ports.workspace,
+        config: orch_domain::default_config(),
+        templates: ports.templates,
+        skills: Arc::new(FakeSkillLoader::new()),
+        clock: Arc::new(FixedClock::new()),
+        ids: Arc::new(SeqIdGenerator::new()),
+        events: Arc::new(crate::events::EventBus::new()),
+        drop_completion_workspace: false,
+    }
+}
+
 mod cascade_events;
 pub(super) mod disposal;
 mod elapsed_stop;
