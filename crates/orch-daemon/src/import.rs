@@ -2360,6 +2360,8 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 
 #[cfg(test)]
 mod native_tests {
+    mod r39;
+
     use super::*;
     use std::io::Write;
     use std::panic::{AssertUnwindSafe, catch_unwind};

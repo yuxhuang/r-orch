@@ -1778,47 +1778,60 @@ async fn ineligible_restart_bindings_refuse_before_observing() {
 }
 
 #[tokio::test]
-async fn startup_preserves_a_closed_unleased_run_with_a_leftover_start_intent() {
-    for sqlite in [false, true] {
-        let root = tempfile::tempdir().unwrap();
-        let holder = real::data(&root.path().join("recovery-data"));
-        let (authority, store) = open_recovery_store(&holder, sqlite).await;
-        let storage = authority.storage(&caller()).unwrap();
-        seed(storage.as_ref(), Vector::Unleased).await;
-        // Model the closed persisted run at the recovery boundary, with
-        // historical process fields and an independently seeded stale intent.
-        storage
-            .transaction(caller(), Lane::Entities, |unit| {
-                let row = unit.get(EntityKind::Run, "r1")?.unwrap();
-                let Entity::Run(mut run) = row.entity else {
-                    unreachable!();
-                };
-                run.status = RunStatus::Cancelled;
-                run.finished_at = Some(iso_from_epoch_ms(50));
-                unit.update(Entity::Run(run), row.revision)?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let before = readback(storage.as_ref()).await;
-        let process = Processes::new(Some(IDENTITY));
-        let caller = caller();
-        let clock = FixedClock::at(100);
-        let recovery = startup(&authority, &process, &caller, &clock);
-        recovery.settle_without_spool().await.unwrap();
-        let after = readback(storage.as_ref()).await;
-        assert_eq!(after.records, before.records);
-        assert!(after.lease.is_none());
-        assert!(after.pending.is_empty());
-        assert_eq!(after.intent.done_at, Some(100));
-        assert_eq!(after.intent.payload, before.intent.payload);
-        clock.set_ms(200);
-        recovery.settle_without_spool().await.unwrap();
-        assert_eq!(readback(storage.as_ref()).await, after);
-        assert_eq!(process.probes.load(Ordering::SeqCst), 0);
-        if let Some(store) = store {
-            store.close().await.unwrap();
-        }
+async fn startup_preserves_a_closed_unleased_run_and_first_intent_settlement_on_file() {
+    closed_unleased_run_keeps_original_start_intent(false).await;
+}
+
+#[tokio::test]
+async fn startup_preserves_a_closed_unleased_run_and_first_intent_settlement_on_sqlite() {
+    closed_unleased_run_keeps_original_start_intent(true).await;
+}
+
+async fn closed_unleased_run_keeps_original_start_intent(sqlite: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let holder = real::data(&root.path().join("recovery-data"));
+    let (authority, store) = open_recovery_store(&holder, sqlite).await;
+    let storage = authority.storage(&caller()).unwrap();
+    seed(storage.as_ref(), Vector::Unleased).await;
+    // Model the closed persisted run at the recovery boundary, with
+    // historical process fields and an independently seeded stale intent.
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!();
+            };
+            run.status = RunStatus::Cancelled;
+            run.finished_at = Some(iso_from_epoch_ms(50));
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let before = readback(storage.as_ref()).await;
+    let process = Processes::new(Some(IDENTITY));
+    let caller = caller();
+    let clock = FixedClock::at(100);
+    let recovery = startup(&authority, &process, &caller, &clock);
+    recovery.settle_without_spool().await.unwrap();
+    let after = readback(storage.as_ref()).await;
+    assert_eq!(after.records, before.records);
+    assert!(after.lease.is_none());
+    assert!(after.pending.is_empty());
+    let expected_intent = Intent {
+        done_at: Some(100),
+        ..before.intent
+    };
+    assert_eq!(
+        after.intent, expected_intent,
+        "first settlement (sqlite={sqlite})"
+    );
+    clock.set_ms(200);
+    recovery.settle_without_spool().await.unwrap();
+    assert_eq!(readback(storage.as_ref()).await, after);
+    assert_eq!(process.probes.load(Ordering::SeqCst), 0);
+    if let Some(store) = store {
+        store.close().await.unwrap();
     }
 }
 
