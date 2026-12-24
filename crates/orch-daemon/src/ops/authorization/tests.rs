@@ -5,7 +5,8 @@ use orch_core::scheduler::{Request as ScheduleRequest, SchedulerView};
 use orch_core::store::intents::IntentPayload;
 use orch_core::store::leases::{ClaimOutcome, LEASE_MS, Lease, NewLease};
 use orch_core::store::{
-    self, Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Storage, StorageExt, WriteWork,
+    self, Caller, CommitEvidence, Entity, Lane, Principal, ReadSnapshot, Storage, StorageExt,
+    WriteWork,
 };
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{SystemMonotonic, TickRecorder, TickSample};
@@ -16,9 +17,14 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
 use orch_proto::ops::{OpClass, Request};
+use orch_proto::v3::page::{Cursor, Page};
+use orch_proto::v3::request::RequestFrame3;
+use orch_proto::v3::revision::Versioned;
+use serde_json::{Value, json};
 
 use super::session::{self, Authenticated, MetricsBinding, Served, enter};
 use super::{Authority, DaemonOperation, OpContext, Subject};
+use crate::ops::protocol3::{ReadReply, dispatch_list_reply};
 
 pub(super) const PROJECT: &str = "project";
 
@@ -776,6 +782,133 @@ async fn a_lease_replaced_after_the_served_facts_changes_nothing() {
             snapshot.read_lease(&original.task).await.unwrap(),
             Some(replacement)
         );
+    }
+}
+
+// -- the entry with a stored list --------------------------------------------
+
+/// Two rows a page of `task.list`, by id, with the count.
+fn task_page(cursor: Option<&Cursor>) -> RequestFrame3 {
+    let mut args = json!({"limit": 2, "sort": "id", "with_count": true});
+    if let Some(cursor) = cursor {
+        args["cursor"] = json!(cursor.as_str());
+    }
+    let frame = json!({"id": 7, "req": {"op": "task.list", "args": args}});
+    RequestFrame3::parse(&frame.to_string()).expect("a valid frame")
+}
+
+fn stored_task(id: &str) -> Entity {
+    Entity::Task(Box::new(
+        serde_json::from_value(json!({
+            "id": id, "title": id, "description": "", "status": "todo", "priority": 2,
+            "created_at": "2026-01-10T00:00:00.000Z", "updated_at": "2026-01-10T00:00:00.000Z",
+            "attempts": 0, "max_attempts": 1,
+        }))
+        .unwrap(),
+    ))
+}
+
+/// The list reply behind the session entry, with the authority the entry hands on.
+async fn list_tasks(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+    frame: &RequestFrame3,
+) -> Result<ReadReply, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Request(&frame.req),
+        |authority| async move { dispatch_list_reply(storage, &authority, frame, 41).await },
+    )?
+    .await
+}
+
+/// The ids, count and next cursor of a reply that is one frame.
+fn task_ids(reply: &ReadReply) -> (Vec<String>, Option<u64>, Option<Cursor>) {
+    let lines: Vec<_> = reply.lines().collect();
+    assert_eq!(lines.len(), 1, "a small page is one frame");
+    let mut frame: Value = serde_json::from_slice(&lines[0]).unwrap();
+    let page: Page<Versioned<Value>> = serde_json::from_value(frame["ok"].take()).unwrap();
+    let ids = page
+        .items
+        .iter()
+        .map(|item| item.entity["id"].as_str().unwrap().to_owned())
+        .collect();
+    (ids, page.total, page.next_cursor)
+}
+
+#[tokio::test]
+async fn an_owner_session_pages_the_stored_list_and_a_refused_one_opens_no_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let served = served(None);
+    let connection = cli();
+    // An identity of its own, so that the snapshot's caller can only be the record's.
+    let caller = Caller {
+        principal: Principal::Owner {
+            identity: "connection-owner".into(),
+        },
+        project: PROJECT.into(),
+    };
+    let record = authenticated(&connection, caller.clone(), None);
+    let another_connection = authenticated(&cli(), caller.clone(), None);
+    let a_worker = authenticated(&connection, worker(), None);
+    let another_project = authenticated(&connection, owner("other"), None);
+
+    for storage in storages(&root) {
+        // Not in id order: the pages have to come from the list's sort.
+        for id in ["tsk_c", "tsk_a", "tsk_b"] {
+            storage
+                .transaction(owner(PROJECT), Lane::Entities, move |unit| {
+                    unit.create(stored_task(id)).map(|_| ())
+                })
+                .await
+                .unwrap();
+        }
+        let port = Counted::new(storage.as_ref());
+
+        let first = list_tasks(&served, &connection, Some(&record), &port, &task_page(None))
+            .await
+            .unwrap();
+        let (ids, total, cursor) = task_ids(&first);
+        assert_eq!(
+            (ids, total),
+            (vec!["tsk_a".into(), "tsk_b".into()], Some(3))
+        );
+        assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+
+        let cursor = cursor.expect("a cursor while a row remains");
+        let second = list_tasks(
+            &served,
+            &connection,
+            Some(&record),
+            &port,
+            &task_page(Some(&cursor)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(task_ids(&second), (vec!["tsk_c".into()], Some(3), None));
+        assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+
+        // The owner's cursor is worth nothing to a call the entry refuses.
+        for (what, refused) in [
+            ("no record", None),
+            (
+                "the record of another connection",
+                Some(&another_connection),
+            ),
+            ("a worker", Some(&a_worker)),
+            ("a caller of another project", Some(&another_project)),
+        ] {
+            // Printed for the case that fails.
+            println!("{what}");
+            for frame in [task_page(None), task_page(Some(&cursor))] {
+                assert_refused(list_tasks(&served, &connection, refused, &port, &frame).await);
+                assert_eq!(port.opens(), (vec![], vec![]), "{what}");
+            }
+        }
     }
 }
 
