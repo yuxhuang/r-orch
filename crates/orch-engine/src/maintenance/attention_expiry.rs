@@ -82,6 +82,8 @@ fn cutoff(now_ms: i64, retention: Duration) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    mod sqlite;
+
     use super::*;
 
     use std::sync::Arc;

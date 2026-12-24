@@ -203,6 +203,10 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          implementation",
     ),
     (
+        "maintenance/attention_expiry/tests/sqlite.rs",
+        "cfg(test) attention expiry fixture opens the concrete SQLite backend",
+    ),
+    (
         "message_service.rs",
         "remote recipient validation uses the explicitly opt-in RemoteAgentDirectory; AgentStore remains local",
     ),
