@@ -100,8 +100,12 @@ async fn lose_manager(root: &Path) -> (ProcessIdentity, ProcessIdentity, u32) {
         root.join("launched").exists() && root.join("member").exists()
     })
     .await;
-    parent.exit.signal_group(Signal::Kill).outcome().await;
-    parent.exit.wait().await;
+    tokio::time::timeout(BOUND, async {
+        parent.exit.signal_group(Signal::Kill).outcome().await;
+        parent.exit.wait().await
+    })
+    .await
+    .expect("bounded wait for the lost parent elapsed");
 
     let launched: Vec<(u32, String)> =
         serde_json::from_slice(&std::fs::read(root.join("launched")).unwrap()).unwrap();

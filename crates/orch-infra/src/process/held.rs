@@ -1714,23 +1714,33 @@ impl LinuxHeldProcessManager {
 /// of an owned child. Nobody here can reap it: it is stopped once no live
 /// process has that identity. One still there after the kill is an error, so
 /// the caller keeps its duty.
+///
+/// A read and the signal behind it are two operations. Between the `stat` read
+/// that matched and the `kill` lie its parse and one comparison, and nothing
+/// here stops the pid from changing hands in that interval. A recorded process
+/// that has left its group while others remain in it is signalled through that
+/// group alone, so its stop stays unconfirmed.
 async fn stop_recorded(
     identity: &ProcessIdentity,
     grace: Duration,
     reap_return: Duration,
 ) -> Result<IdentifiedStop> {
-    let group = recorded_group(identity.pid)
+    let targets = recorded_targets(identity.pid)
         .ok_or_else(|| Error::other("recorded pid names no process group"))?;
-    let recorded =
-        || -> Result<bool> { Ok(kernel_start(identity.pid)?.as_ref() == Some(&identity.start)) };
+    // What does not come from the `stat` read is worked out before it.
+    let ticks = recorded_ticks(&identity.start, &boot_id()?);
+    let stat = format!("/proc/{}/stat", identity.pid);
+    let recorded = || -> Result<bool> {
+        let live = kernel_ticks_from_stat(std::fs::read(&stat))?;
+        Ok(live.is_some_and(|live| ticks == Some(live)))
+    };
     for (signal, bound) in [
         (nix::sys::signal::Signal::SIGTERM, grace),
         (nix::sys::signal::Signal::SIGKILL, reap_return),
     ] {
-        if recorded()? && nix::sys::signal::kill(group, signal).is_err() {
-            // It has left the group that it was started to lead.
-            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(identity.pid as i32), signal);
-        }
+        signal_recorded(targets, recorded, |target| {
+            nix::sys::signal::kill(target, signal)
+        })?;
         let deadline = tokio::time::Instant::now() + bound;
         loop {
             if !recorded()? {
@@ -1745,13 +1755,45 @@ async fn stop_recorded(
     Err(Error::other("stop requested but exit unconfirmed"))
 }
 
-/// The `kill` target for the process group that `pid` leads. Pid 1 has none:
-/// `kill(-1)` reaches every process that the caller may signal.
-fn recorded_group(pid: u32) -> Option<nix::unistd::Pid> {
-    i32::try_from(pid)
+/// Send one signal to a recorded process: to the group that its pid leads, or,
+/// when that fails, to the pid alone. A failed group signal can mean that the
+/// group is gone and its number free, so each send is behind a read of its own,
+/// and a read that fails sends nothing.
+fn signal_recorded(
+    (pid, group): (nix::unistd::Pid, nix::unistd::Pid),
+    mut recorded: impl FnMut() -> Result<bool>,
+    mut send: impl FnMut(nix::unistd::Pid) -> nix::Result<()>,
+) -> Result<()> {
+    if recorded()? && send(group).is_err() && recorded()? {
+        let _ = send(pid);
+    }
+    Ok(())
+}
+
+/// The start tick that a process of the boot `boot` has to report to have the
+/// identity `start`, or `None` when none can have it. Only the exact text that
+/// [`kernel_start`] writes is accepted.
+fn recorded_ticks(start: &ProcessStart, boot: &str) -> Option<u64> {
+    let text = start
+        .as_str()
+        .strip_prefix("linux:")?
+        .strip_prefix(boot)?
+        .strip_prefix(':')?;
+    text.parse()
         .ok()
-        .filter(|pid| *pid > 1)
-        .map(|pid| nix::unistd::Pid::from_raw(-pid))
+        .filter(|ticks: &u64| ticks.to_string() == text)
+}
+
+/// The `kill` targets of a recorded pid: the pid itself, and the process group
+/// that it leads. Pid 1 has neither: `kill(-1)` reaches every process that the
+/// caller may signal.
+fn recorded_targets(pid: u32) -> Option<(nix::unistd::Pid, nix::unistd::Pid)> {
+    i32::try_from(pid).ok().filter(|pid| *pid > 1).map(|pid| {
+        (
+            nix::unistd::Pid::from_raw(pid),
+            nix::unistd::Pid::from_raw(-pid),
+        )
+    })
 }
 
 /// What a caller that asked for a stop is told, within `bound` and no longer.
@@ -2395,6 +2437,17 @@ fn kernel_start(pid: u32) -> Result<Option<ProcessStart>> {
 }
 
 fn kernel_start_from_stat(stat: std::io::Result<Vec<u8>>) -> Result<Option<ProcessStart>> {
+    let Some(ticks) = kernel_ticks_from_stat(stat)? else {
+        return Ok(None);
+    };
+    Ok(Some(ProcessStart::from_recorded(&format!(
+        "linux:{}:{ticks}",
+        boot_id()?
+    ))?))
+}
+
+/// The start tick of a live process, from what its `stat` file read returned.
+fn kernel_ticks_from_stat(stat: std::io::Result<Vec<u8>>) -> Result<Option<u64>> {
     let stat = match stat {
         Ok(stat) => stat,
         Err(e)
@@ -2426,11 +2479,12 @@ fn kernel_start_from_stat(stat: std::io::Result<Vec<u8>>) -> Result<Option<Proce
         .ok()
         .and_then(|start| start.parse::<u64>().ok())
         .ok_or_else(|| Error::other("invalid kernel start ticks"))?;
+    Ok(Some(ticks))
+}
+
+fn boot_id() -> Result<String> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(io_error)?;
-    Ok(Some(ProcessStart::from_recorded(&format!(
-        "linux:{}:{ticks}",
-        boot.trim()
-    ))?))
+    Ok(boot.trim().to_owned())
 }
 fn encode(
     request: &HeldSpawn<'_>,
@@ -2790,9 +2844,135 @@ mod tests {
     #[test]
     fn no_recorded_pid_targets_every_process() {
         for pid in [0, 1, u32::MAX] {
-            assert_eq!(recorded_group(pid), None, "pid {pid}");
+            assert_eq!(recorded_targets(pid), None, "pid {pid}");
         }
-        assert_eq!(recorded_group(2), Some(nix::unistd::Pid::from_raw(-2)));
+        let two = nix::unistd::Pid::from_raw(2);
+        let group = nix::unistd::Pid::from_raw(-2);
+        assert_eq!(recorded_targets(2), Some((two, group)));
+    }
+
+    /// A failed group signal can mean that the group is gone, and its number
+    /// free. Only a fresh match lets the pid be signalled on its own. No
+    /// signal is really sent here.
+    #[test]
+    fn the_pid_fallback_is_sent_only_behind_a_fresh_identity_read() {
+        let (pid, group) = recorded_targets(2).unwrap();
+        // A `None` read failed: the identity is uncertain.
+        type Case<'a> = (&'a [Option<bool>], nix::Result<()>, &'a [nix::unistd::Pid]);
+        let gone = Err(Errno::ESRCH);
+        let cases: [Case<'_>; 6] = [
+            (&[Some(false)], Ok(()), &[]),
+            (&[None], Ok(()), &[]),
+            (&[Some(true)], Ok(()), &[group]),
+            (&[Some(true), Some(false)], gone, &[group]),
+            (&[Some(true), None], gone, &[group]),
+            (&[Some(true), Some(true)], gone, &[group, pid]),
+        ];
+        for (reads, group_reply, sent) in cases {
+            let mut scripted = reads.iter();
+            let mut targets = Vec::new();
+            let result = signal_recorded(
+                (pid, group),
+                || {
+                    let read = scripted.next().expect("no further read");
+                    read.ok_or_else(|| Error::other("identity unread"))
+                },
+                |target| {
+                    targets.push(target);
+                    if target == group { group_reply } else { Ok(()) }
+                },
+            );
+            assert_eq!(targets, sent, "reads {reads:?}");
+            assert_eq!(result.is_err(), reads.contains(&None), "reads {reads:?}");
+            assert_eq!(scripted.next(), None, "reads {reads:?}");
+        }
+    }
+
+    /// A stop compares ticks, so only the exact text of an observation may pass.
+    #[test]
+    fn recorded_ticks_accept_only_what_an_observation_writes() {
+        let ticks =
+            |text: &str| recorded_ticks(&ProcessStart::from_recorded(text).unwrap(), "boot");
+        assert_eq!(ticks("linux:boot:7"), Some(7));
+        for other in [
+            "linux:boot:07",
+            "linux:boot:+7",
+            "linux:other:7",
+            "linux:boot:7:1",
+            "linux:boot-2:7",
+            "linux:boot7",
+        ] {
+            assert_eq!(ticks(other), None, "{other}");
+        }
+        let own = kernel_start(std::process::id()).unwrap().unwrap();
+        assert!(recorded_ticks(&own, &boot_id().unwrap()).is_some());
+    }
+
+    /// A recorded process need not lead a group. This one is a member of its
+    /// script's group, so no group has its pid and only the pid can be
+    /// signalled. The script is not, and runs on.
+    #[tokio::test]
+    async fn a_recorded_process_that_leads_no_group_is_stopped_by_its_own_pid() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let owner = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1).unwrap();
+        cleanup.watch(&owner);
+        let later =
+            LinuxHeldProcessManager::new(&fixture(), None, Arc::new(SpawnWork::default()), 1)
+                .unwrap();
+        let script = "/bin/sleep 120 & echo $! > member.tmp; /bin/mv member.tmp member; \
+                      wait $!; echo $? > status.tmp; /bin/mv status.tmp status; \
+                      exec /bin/sleep 120";
+        let args = ["-c".into(), script.into()];
+        let held = spawn(&owner, root.path(), "/bin/sh", &args, StdioMode::Ignore)
+            .await
+            .unwrap();
+        let leader = held.identity().clone();
+        let _child = held.release().unwrap();
+        within("the member's pid", async {
+            while !root.path().join("member").exists() {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await;
+        let pid: u32 = std::fs::read_to_string(root.path().join("member"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let member = ProcessIdentity {
+            pid,
+            start: later.observe(pid).unwrap().unwrap(),
+        };
+
+        assert_eq!(
+            within(
+                "the stop",
+                later.stop_identified(&member, Duration::from_secs(10))
+            )
+            .await
+            .unwrap(),
+            IdentifiedStop::Stopped
+        );
+        within("the member's status", async {
+            while !root.path().join("status").exists() {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await;
+        let status = std::fs::read_to_string(root.path().join("status")).unwrap();
+        let terminated = 128 + nix::sys::signal::Signal::SIGTERM as i32;
+        assert_eq!(status.trim(), terminated.to_string());
+        assert_eq!(
+            later.observe(leader.pid).unwrap(),
+            Some(leader.start.clone())
+        );
+        within("cleanup", owner.stop_identified(&leader, Duration::ZERO))
+            .await
+            .unwrap();
+        within("admission", work.wait_idle()).await;
     }
 
     /// The second manager holds none of the children, as after a restart. What
