@@ -573,12 +573,16 @@ async fn a_statement_first_given_on_resume_is_recorded_once() {
 
 #[tokio::test]
 async fn resume_refuses_a_statement_that_no_recovery_explains() {
-    for (run, source_sha256) in [("run_absent", None), ("run_named", Some("0".repeat(64)))] {
+    for (run, source_sha256, imported_at) in [
+        ("run_absent", None, 1),
+        ("run_named", Some("0".repeat(64)), 1),
+        ("run_named", None, 0),
+    ] {
         let fixture = unfinished_after_recovery(&[RUN]).await;
         let hash = source_sha256.unwrap_or_else(|| fixture.state_hash());
         fixture.sql(&format!(
             "INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at)
-             SELECT project_id,'assume_stopped','{run}','{hash}',1
+             SELECT project_id,'assume_stopped','{run}','{hash}',{imported_at}
                FROM import_manifest WHERE entity='state'"
         ));
         let planted = fixture.rows();
@@ -591,6 +595,148 @@ async fn resume_refuses_a_statement_that_no_recovery_explains() {
         );
         assert_eq!(fixture.rows(), planted);
     }
+}
+
+/// A write that reports success and stores nothing.
+const SUPPRESS_STATEMENT: &str =
+    "CREATE TRIGGER suppress_statement BEFORE INSERT ON import_manifest
+     WHEN NEW.entity='assume_stopped'
+     BEGIN SELECT RAISE(IGNORE); END;";
+
+#[tokio::test]
+async fn a_suppressed_statement_is_refused_and_its_transaction_rolls_back() {
+    // With its closure, on the first write of an import.
+    let fixture = Fixture::mixed();
+    fixture.prepare_destination().await;
+    fixture.sql(SUPPRESS_STATEMENT);
+    let names = ["run_named", RUN];
+    let refused = fixture.import(&names, false, true).await;
+    report(&refused, 1);
+    assert!(
+        refused
+            .detail
+            .contains("native state batch did not confirm success"),
+        "{}",
+        refused.detail
+    );
+    assert!(fixture.statements().is_empty());
+    assert!(fixture.recorded("state_run").is_empty());
+    fixture.sql("DROP TRIGGER suppress_statement");
+    report(&fixture.import(&names, false, true).await, 0);
+    assert_eq!(named(&fixture, &fixture.statements()), names);
+
+    // Alone, in the catch-up of a resume.
+    let fixture = unfinished_after_recovery(&[RUN]).await;
+    let first = fixture.statements();
+    fixture.sql(SUPPRESS_STATEMENT);
+    let refused = fixture.import(&names, false, true).await;
+    report(&refused, 1);
+    assert!(
+        refused
+            .detail
+            .contains("native state batch did not confirm success"),
+        "{}",
+        refused.detail
+    );
+    assert_eq!(fixture.statements(), first);
+    fixture.sql("DROP TRIGGER suppress_statement");
+    report(&fixture.import(&names, false, true).await, 0);
+    let resumed = fixture.statements();
+    assert_eq!(named(&fixture, &resumed), names);
+    assert_eq!(resumed[1], first[0]);
+}
+
+#[tokio::test]
+async fn a_statement_damaged_before_completion_refuses_completion() {
+    for damage in [
+        "DELETE FROM import_manifest WHERE entity='assume_stopped' AND entity_id='run_named'",
+        "UPDATE import_manifest SET imported_at=0 WHERE entity='assume_stopped'",
+        "UPDATE import_manifest SET source_sha256=printf('%064d',0) WHERE entity='assume_stopped'",
+    ] {
+        let fixture = Fixture::mixed();
+        fixture.prepare_destination().await;
+        fixture.sql(&format!(
+            "CREATE TRIGGER damage_statement AFTER INSERT ON import_manifest
+             WHEN NEW.entity='legacy_file_v1' BEGIN {damage}; END;"
+        ));
+        let names = ["run_named", RUN];
+        let refused = fixture.import(&names, false, true).await;
+        report(&refused, 1);
+        assert!(refused.unfinished, "{damage}");
+        assert!(
+            refused
+                .detail
+                .contains("completion transaction did not confirm success"),
+            "{damage}: {}",
+            refused.detail
+        );
+        // The completion rolled back, and its damage with it.
+        assert_eq!(named(&fixture, &fixture.statements()), names, "{damage}");
+        assert!(fixture.recorded("legacy_file_v1").is_empty(), "{damage}");
+        fixture.sql("DROP TRIGGER damage_statement");
+        report(&fixture.import(&names, false, true).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_statement_write_over_the_transaction_bound_rolls_back() {
+    let fixture = unfinished_after_recovery(&[RUN]).await;
+    let first = fixture.statements();
+    fixture.sql(
+        "CREATE TRIGGER amplify_statement AFTER INSERT ON import_manifest
+         WHEN NEW.entity='assume_stopped'
+         BEGIN INSERT INTO daemon_config(key,value,revision)
+           WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+           SELECT 'statement-amplify:'||i,'0',1 FROM n; END;",
+    );
+    let names = ["run_named", RUN];
+    let before = fixture.rows();
+    let refused = fixture.import(&names, false, true).await;
+    report(&refused, 1);
+    assert!(
+        refused
+            .detail
+            .contains("native state batch did not confirm success"),
+        "{}",
+        refused.detail
+    );
+    assert_eq!(fixture.statements(), first);
+    assert_eq!(fixture.rows(), before);
+    fixture.sql("DROP TRIGGER amplify_statement");
+    report(&fixture.import(&names, false, true).await, 0);
+    assert_eq!(named(&fixture, &fixture.statements()), names);
+}
+
+/// A completed import is judged by what the import itself left in the manifest.
+#[tokio::test]
+async fn completed_verification_checks_statements_against_import_provenance() {
+    let names = ["run_named", RUN];
+    for damage in [
+        "UPDATE import_manifest SET imported_at=0 WHERE entity='assume_stopped'",
+        "UPDATE import_manifest SET source_sha256=printf('%064d',0) WHERE entity='assume_stopped'",
+        "UPDATE import_manifest SET entity_id='run_absent'
+         WHERE entity='assume_stopped' AND entity_id='run_named'",
+    ] {
+        let fixture = Fixture::mixed();
+        report(&fixture.import(&names, false, false).await, 0);
+        fixture.sql(damage);
+        let damaged = fixture.rows();
+        let refused = fixture.import(&[], false, true).await;
+        report(&refused, 2);
+        assert!(
+            refused.detail.contains("completed import refused"),
+            "{damage}: {}",
+            refused.detail
+        );
+        assert_eq!(fixture.rows(), damaged, "{damage}");
+    }
+    // The limit of that check: nothing else says the owner ever named a run, so a
+    // statement that is gone altogether cannot be missed.
+    let fixture = Fixture::mixed();
+    report(&fixture.import(&names, false, false).await, 0);
+    fixture.sql("DELETE FROM import_manifest WHERE entity='assume_stopped'");
+    report(&fixture.import(&names, false, true).await, 0);
+    assert!(fixture.statements().is_empty());
 }
 
 #[tokio::test]

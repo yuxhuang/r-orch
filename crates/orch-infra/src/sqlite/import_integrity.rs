@@ -1033,6 +1033,18 @@ fn manifest_formats(tx: &Transaction<'_>, project: &str) -> Result<()> {
             return damaged();
         }
     }
+    owner_statements(tx, project)
+}
+
+// An owner's statement (R119) is judged by what the import itself retained: the
+// `state.json` it recovered from and its recovery proof for that run. The Run may
+// since have changed or gone. Nothing else says who was named, so a statement
+// that is absent altogether cannot be missed.
+fn owner_statements(tx: &Transaction<'_>, project: &str) -> Result<()> {
+    let unexplained: bool = tx.compiled_row("SELECT EXISTS(SELECT 1 FROM import_manifest s WHERE s.project_id=?1 AND s.entity='assume_stopped' AND (s.imported_at<=0 OR NOT EXISTS(SELECT 1 FROM import_manifest p WHERE p.project_id=s.project_id AND p.entity='state' AND p.entity_id='state.json' AND p.source_sha256=s.source_sha256) OR NOT EXISTS(SELECT 1 FROM import_manifest r WHERE r.project_id=s.project_id AND r.entity='state_run' AND r.entity_id=s.entity_id)))", [project], |r| r.get(0))?;
+    if unexplained {
+        return damaged();
+    }
     Ok(())
 }
 

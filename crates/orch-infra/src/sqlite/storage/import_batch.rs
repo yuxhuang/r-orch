@@ -2627,9 +2627,16 @@ pub struct ImportStateSession {
     source: String,
     plan: Arc<crate::import::StatePlan>,
     progress: StateProgress,
+    /// The next change of the committed prefix that this invocation names, whose
+    /// statement it still has to write (R119).
+    statement: Option<usize>,
     valid: bool,
 }
 impl ImportStateSession {
+    /// Whether a statement about an already committed group remains to be written.
+    pub fn statement_pending(&self) -> bool {
+        self.statement.is_some()
+    }
     pub fn status(&self) -> (usize, usize, bool) {
         (
             self.progress.groups,
@@ -2683,6 +2690,7 @@ impl SqliteStorage {
                 owner: self.owner.clone(),
                 caller,
                 source,
+                statement: next_statement(&plan, 0, progress.groups),
                 plan,
                 progress,
                 valid: true,
@@ -2690,32 +2698,44 @@ impl SqliteStorage {
         } else {
             None
         };
-        // R119: a resume may name a run whose group committed without its
-        // statement. One bounded write for each such run; a repeat changes nothing.
-        if let Some(session) = &session {
-            let committed = session.progress.groups;
-            for change in session
-                .plan
-                .changes
-                .iter()
-                .take_while(|change| change.group < committed)
-                .filter(|change| change.stated)
-            {
-                let (source_sha256, run) = (session.plan.source.sha256.clone(), change.id.clone());
-                let recorded = self
-                    .retained_write(session.caller.clone(), store::Lane::Entities, None)
-                    .attempt_unit(Box::new(move |unit| {
-                        unit.record_statement(&source_sha256, &run)
-                    }))
-                    .await?;
-                if recorded.outcome != crate::sqlite::WriteOutcome::Committed
-                    || recorded.result.is_err()
-                {
-                    return Ok((recorded, None));
-                }
-            }
-        }
         Ok((attempt, session))
+    }
+    /// Write one statement that a resume owes a committed group (R119), as one
+    /// transaction. The caller admits it as it admits a state step, and writes
+    /// nothing further unless this receipt confirms it.
+    pub async fn import_state_session_statement(
+        &self,
+        session: &mut ImportStateSession,
+    ) -> store::Result<WriteAttempt> {
+        self.owner.shared.require_import_physical()?;
+        if !session.valid || !Arc::ptr_eq(&session.owner, &self.owner) {
+            return Err(backend("invalid locked import state session"));
+        }
+        let Some(index) = session.statement else {
+            return Err(backend("no owner statement remains"));
+        };
+        session.valid = false;
+        let plan = session.plan.clone();
+        let attempt = self
+            .retained_write(session.caller.clone(), store::Lane::Entities, None)
+            .attempt_unit(Box::new(move |unit| {
+                let import_window = unit.shared.import_read_window.clone();
+                let _import_read = import_window
+                    .as_ref()
+                    .map(|window| window.borrow(unit.shared.memory.budget()))
+                    .transpose()?;
+                if let Some(lease) = &_import_read {
+                    lease.check_objects(unit.tx, &unit.caller().project)?;
+                }
+
+                unit.catch_up_statement(&plan.source.sha256, &plan.changes[index].id)
+            }))
+            .await?;
+        if attempt.outcome == crate::sqlite::WriteOutcome::Committed && attempt.result.is_ok() {
+            session.statement = next_statement(&session.plan, index + 1, session.progress.groups);
+            session.valid = true;
+        }
+        Ok(attempt)
     }
     /// Trust committed work inside the same locked invocation, without reading
     /// the growing prefix. Cold resume and W2/W3 still perform full validation.
@@ -3070,14 +3090,15 @@ impl Unit<'_, '_> {
             }
             // An owner's statement stands only beside the committed closure of its
             // own run, about the same `state.json` (R119).
-            let mut statements = self.tx.compiled_prepare("SELECT entity_id,source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='assume_stopped'")?;
+            let mut statements = self.tx.compiled_prepare("SELECT entity_id,source_sha256,imported_at FROM import_manifest WHERE project_id=?1 AND entity='assume_stopped'")?;
             let mut rows = statements.query([project])?;
             while let Some(row) = rows.next()? {
                 let (run, source_sha256): (String, String) = (row.get(0)?, row.get(1)?);
+                let recorded_at: i64 = row.get(2)?;
                 let closed = plan
                     .change_for_id(EntityKind::Run, &run)
                     .is_some_and(|change| !change.orphan_run && change.group < progress.groups);
-                if !closed || source_sha256 != plan.source.sha256 {
+                if !closed || source_sha256 != plan.source.sha256 || recorded_at <= 0 {
                     return Err(backend("retained owner statement differs").into());
                 }
             }
@@ -3167,8 +3188,11 @@ impl Unit<'_, '_> {
                 return Err(backend("state requires sealed source Tasks").into());
             }
             let before = self.tx.total_changes();
+            // The changes this transaction closes, if it closes a group.
+            let mut closing: &[crate::import::StateChange] = &[];
             if progress.groups < plan.groups {
                 let expected = plan.group_changes(progress.groups);
+                closing = expected;
                 if rows.len() != expected.len()
                     || rows.iter().zip(expected).any(|(row, change)| {
                         row.entity.kind() != change.kind || row.entity.id() != change.id
@@ -3287,6 +3311,9 @@ impl Unit<'_, '_> {
             let encoded = serde_json::to_string(&progress)
                 .map_err(|_| backend("cannot encode state checkpoint"))?;
             self.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,revision=daemon_config.revision+1", params![format!("import-state:{project}"),encoded])?;
+            for change in closing.iter().filter(|change| change.stated) {
+                self.check_statement(&plan.source.sha256, &change.id)?;
+            }
             let changes = self.tx.total_changes() - before;
             if changes > 1000 {
                 return Err(backend("state group exceeded physical transaction bound").into());
@@ -3305,6 +3332,17 @@ impl Unit<'_, '_> {
         })();
         self.observed(result)
     }
+}
+
+/// The first change at or after `from`, within the `committed` groups, that the
+/// invocation names (R119). Changes are ordered by group.
+fn next_statement(plan: &crate::import::StatePlan, from: usize, committed: usize) -> Option<usize> {
+    plan.changes
+        .get(from..)?
+        .iter()
+        .take_while(|change| change.group < committed)
+        .position(|change| change.stated)
+        .map(|at| from + at)
 }
 
 fn state_family(kind: EntityKind) -> store::Result<&'static str> {
@@ -3327,6 +3365,34 @@ impl Unit<'_, '_> {
             )?;
             Ok(())
         })())
+    }
+
+    /// The persisted statement about `run`, as the transaction now holds it: there,
+    /// about the same `state.json`, and with the time of a recording (R119). A write
+    /// that reported success and stored something else is refused here.
+    fn check_statement(&self, source_sha256: &str, run: &str) -> store::Result<()> {
+        port((|| -> Result<()> {
+            let row: Option<(String, i64)> = self.tx.compiled_row("SELECT source_sha256,imported_at FROM import_manifest WHERE project_id=?1 AND entity='assume_stopped' AND entity_id=?2", params![self.caller().project, run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            if !row.is_some_and(|(hash, recorded_at)| hash == source_sha256 && recorded_at > 0) {
+                return Err(backend("retained owner statement differs").into());
+            }
+            Ok(())
+        })())
+    }
+
+    /// One statement as a whole transaction, held to the bound of a state step.
+    fn catch_up_statement(&mut self, source_sha256: &str, run: &str) -> store::Result<()> {
+        port(self.ensure_committable())?;
+        let result: Result<()> = (|| {
+            let before = self.tx.total_changes();
+            self.record_statement(source_sha256, run)?;
+            self.check_statement(source_sha256, run)?;
+            if self.tx.total_changes() - before > 1000 {
+                return Err(backend("state group exceeded physical transaction bound").into());
+            }
+            Ok(())
+        })();
+        self.observed(result)
     }
 
     fn recovery_digest(&self, source_hash: &str, record: &store::Record) -> store::Result<String> {
@@ -6439,6 +6505,10 @@ impl SqliteStorage {
                 // native passes do not cover, as persisted after the final writes.
                 crate::import::completion::verify_records(unit.tx,&project,&complete,&files)
                     .map_err(|_| backend("import completion integrity check failed"))?;
+                // R119: every run this invocation names stands recorded.
+                for change in state.changes.iter().filter(|change| change.stated) {
+                    unit.check_statement(&state.source.sha256, &change.id)?;
+                }
                 Ok(())
             })();
             unit.observed(result)
