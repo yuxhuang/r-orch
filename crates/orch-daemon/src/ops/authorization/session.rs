@@ -150,18 +150,58 @@ pub(super) async fn release_lease(
     .await
 }
 
-/// `last` reads the tick recorder, once and only for an admitted call.
-pub(super) fn read_last_tick<'a>(
-    served: &Served<'_>,
-    connection: &OpContext,
-    authenticated: Option<&Authenticated>,
-    last: impl FnOnce() -> Option<&'a TickSample>,
-) -> Result<Option<&'a TickSample>, ErrorBody> {
-    enter(
-        served,
-        connection,
-        authenticated,
-        Subject::Daemon(DaemonOperation::ReadMetrics),
-        |authority| metrics::read_last_tick(&authority, last),
-    )?
+/// Metrics authority owned by one connection. Creation and binding are for the
+/// daemon's connection owner, using its context and authenticated record.
+///
+/// The caller and served facts still have to come from the daemon. The session
+/// metadata can narrow the read through the matrix, but cannot grant it.
+/// The owner must retire this handle before processing any further work for
+/// a disconnected connection. The synchronous read borrows the handle until
+/// it has finished, so retirement takes effect between reads.
+pub(super) struct MetricsBinding {
+    session_id: u64,
+    authenticated: Option<Authenticated>,
+    retired: bool,
+}
+
+impl MetricsBinding {
+    pub(super) fn new(connection: &OpContext) -> Self {
+        Self {
+            session_id: connection.session_id,
+            authenticated: None,
+            retired: false,
+        }
+    }
+
+    pub(super) fn bind(&mut self, authenticated: Authenticated) -> Result<(), ErrorBody> {
+        if authenticated.session_id != self.session_id
+            || self.authenticated.is_some()
+            || self.retired
+        {
+            return Err(refusal());
+        }
+        self.authenticated = Some(authenticated);
+        Ok(())
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.authenticated = None;
+        self.retired = true;
+    }
+
+    /// `last` reads the tick recorder, once and only for an admitted call.
+    pub(super) fn read_last_tick<'a>(
+        &self,
+        served: &Served<'_>,
+        connection: &OpContext,
+        last: impl FnOnce() -> Option<&'a TickSample>,
+    ) -> Result<Option<&'a TickSample>, ErrorBody> {
+        enter(
+            served,
+            connection,
+            self.authenticated.as_ref(),
+            Subject::Daemon(DaemonOperation::ReadMetrics),
+            |authority| metrics::read_last_tick(&authority, last),
+        )?
+    }
 }
