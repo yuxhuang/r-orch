@@ -10217,11 +10217,14 @@ empty `pre-restore` directory, then the marker, and syncs the directory that hel
 *While the direction is `back`* an abandonment was begun and was stopped, and the command first asks
 whether it had **reached its end**: every member that the marker calls replaced stands at its live name;
 no member that the marker does not call replaced stands at a live name, kept members excepted; no kept
-member is in the staging directory, whose two names are looked at for this before anything in it is removed;
-and the `pre-restore` directory is empty or is absent. This is asked before the table above is applied and before anything is asked of
+member is in the staging directory; and the `pre-restore` directory is empty or is absent. For the third
+of these, in a database-only restore, the command looks in the staging directory for the two fixed names
+of the kept members, `blobs` and `repos`, and for nothing else; a full restore keeps none, so it has no
+name to look up. The test is asked before the table above is applied and before anything else is asked of
 the staging directory. When it holds, the replaced state is whole and only the cleanup is left, and the
 command does the cleanup and nothing else. What is left of the staging directory, whether that is all of
-it, a part of it or nothing, is scratch and is removed unread, as a staging directory with no marker is;
+it, a part of it or nothing, is scratch and is removed unread, as a staging directory with no marker is
+(in a database-only restore not before those two names have been looked up);
 the `pre-restore` directory is removed if it is there; the marker is removed last. Each of the three is
 skipped when an earlier run already did it, so the command can be stopped and run again at any point of
 the cleanup. A member that is replaced and staged and stands at its live name alone, its staged copy
