@@ -1,0 +1,1 @@
+Offline import tries the next eligible scratch directory when run planning cannot open or verify an anonymous scratch file. If no directory works, it reports the safe cause before admitting any import batches.
