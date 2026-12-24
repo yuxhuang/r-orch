@@ -1,0 +1,12 @@
+id: agt_r39_shell
+name: r39-shell
+adapter: shell
+config:
+  command: 'test -n "${R39_CTL:-}" || exit 64; : > "$R39_CTL/ready"; n=0; while [ ! -e "$R39_CTL/release" ]; do n=$((n+1)); [ "$n" -le 6000 ] || exit 66; sleep 0.1; done; exit 7'
+  approval_policy: manual
+status: idle
+stats:
+  tasks_completed: 0
+  tasks_failed: 0
+  total_runs: 0
+  total_runtime_ms: 0
