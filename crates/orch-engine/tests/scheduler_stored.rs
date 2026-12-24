@@ -1380,6 +1380,10 @@ async fn a_running_scope_blocks_across_pages_until_its_run_drains(storage: &dyn 
 /// Every task, agent and run as stored, with its position and revision.
 async fn stored_rows(storage: &dyn Storage) -> Vec<Record> {
     let snapshot = storage.read(caller()).await.unwrap();
+    rows_in_snapshot(snapshot.as_ref()).await
+}
+
+async fn rows_in_snapshot(snapshot: &dyn ReadSnapshot) -> Vec<Record> {
     let tasks = Filter::Tasks {
         status: None,
         goal: None,
@@ -1391,7 +1395,7 @@ async fn stored_rows(storage: &dyn Storage) -> Vec<Record> {
     };
     let mut rows = Vec::new();
     for filter in [tasks, Filter::Agents, runs] {
-        let page = ReadSnapshot::list(snapshot.as_ref(), &filter, &PageRequest::default())
+        let page = ReadSnapshot::list(snapshot, &filter, &PageRequest::default())
             .await
             .unwrap();
         assert!(page.next_cursor.is_none(), "one page holds {filter:?}");
@@ -3140,16 +3144,32 @@ async fn attempt(
     selection: Selection<LegacyScheduler>,
     run: &str,
 ) -> ClaimAttempt {
+    attempt_as(desk, selection, caller(), run).await
+}
+
+async fn attempt_as(
+    desk: &Desk<'_>,
+    selection: Selection<LegacyScheduler>,
+    caller: Caller,
+    run: &str,
+) -> ClaimAttempt {
     selection
-        .claim(desk, caller(), run.into(), Arc::new(FixedClock::at(DUE)))
+        .claim(desk, caller, run.into(), Arc::new(FixedClock::at(DUE)))
         .await
         .unwrap()
 }
 
 /// Every row a claim could write.
 async fn claimable_state(storage: &dyn Storage) -> (Vec<Record>, Vec<Lease>, Vec<Retry>) {
-    let rows = stored_rows(storage).await;
-    let snapshot = storage.read(caller()).await.unwrap();
+    claimable_state_for(storage, caller()).await
+}
+
+async fn claimable_state_for(
+    storage: &dyn Storage,
+    caller: Caller,
+) -> (Vec<Record>, Vec<Lease>, Vec<Retry>) {
+    let snapshot = storage.read(caller).await.unwrap();
+    let rows = rows_in_snapshot(snapshot.as_ref()).await;
     let leases = snapshot.read_leases().await.unwrap();
     let retries = snapshot.read_retries(None, 100).await.unwrap().rows;
     (rows, leases, retries)
@@ -4707,6 +4727,124 @@ fn sqlite(root: &Path) -> SqliteStorage {
     )
     .unwrap();
     SqliteStorage::open(Arc::new(data_dir), StorageOptions::default()).unwrap()
+}
+
+mod a_reopened_store_claims_only_in_the_current_project_and_generation {
+    use super::*;
+
+    async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
+        let first = caller();
+        let second = Caller {
+            project: "other-project".into(),
+            ..first.clone()
+        };
+        let storage = open();
+        let task = retrying("tsk_shared");
+        let agent = agent("agt_shared");
+        for project in [first.clone(), second.clone()] {
+            let task = task.clone();
+            let agent = agent.clone();
+            storage
+                .transaction(project, Lane::Entities, move |unit| {
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                    unit.put_retry(&retry("tsk_shared", DUE))
+                })
+                .await
+                .unwrap();
+        }
+        let original = claimable_state_for(&storage, first.clone()).await;
+        let other = claimable_state_for(&storage, second.clone()).await;
+        // Both projects have eligible rows with the same IDs, revisions and positions.
+        assert_eq!(original, other);
+
+        let old_admission = admit(&storage, 5);
+        let carried = due_pair(&old_admission).await;
+        let retired = due_pair(&old_admission).await;
+        old_admission.retire().await.unwrap();
+        assert!(choose(&old_admission, Request::Tick, DUE).await.is_none());
+        refused(&old_admission, retired, stale).await;
+        drop(old_admission);
+        close(storage).await;
+
+        let storage = open();
+        let admission: Desk<'_> = Admission::new(&storage, second.clone(), AdmissionPolicy::new(5));
+        // Present the original caller so the generation fence must reject the old selection.
+        let stale_result = attempt_as(&admission, carried, first.clone(), "run_stale").await;
+        assert!(stale(&stale_result), "{stale_result:?}");
+
+        // Only the project differs from the caller bound to this fresh selection.
+        let wrong_project = attempt_as(
+            &admission,
+            due_pair(&admission).await,
+            first.clone(),
+            "run_wrong",
+        )
+        .await;
+        assert!(unauthorized(&wrong_project), "{wrong_project:?}");
+        assert_eq!(claimable_state_for(&storage, first.clone()).await, original);
+        assert_eq!(claimable_state_for(&storage, second.clone()).await, other);
+
+        let selection = due_pair(&admission).await;
+        assert_eq!(chosen(&selection), ("tsk_shared", "agt_shared"));
+        let result = attempt_as(&admission, selection, second.clone(), "run_fresh").await;
+        let ClaimAttempt::Claimed { task, run, lease } = result else {
+            panic!("the fresh selection must be granted: {result:?}");
+        };
+        let Entity::Task(claimed_task) = &task.entity else {
+            panic!("expected the claimed task");
+        };
+        let Entity::Run(preparing_run) = &run.entity else {
+            panic!("expected the preparing run");
+        };
+        assert_eq!(
+            (claimed_task.status, claimed_task.attempts),
+            (InProgress, 2)
+        );
+        assert_eq!(
+            (preparing_run.id.as_str(), preparing_run.status),
+            ("run_fresh", RunStatus::Preparing)
+        );
+        assert_eq!(
+            (
+                lease.task.as_str(),
+                lease.agent.as_str(),
+                lease.run.as_str(),
+                lease.epoch
+            ),
+            ("tsk_shared", "agt_shared", "run_fresh", 1),
+        );
+        assert_eq!(claimable_state_for(&storage, first).await, original);
+        let (rows, leases, retries) = claimable_state_for(&storage, second).await;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.contains(&task));
+        assert!(rows.contains(&run));
+        assert_eq!(agent_rows(&rows), agent_rows(&other.0));
+        assert_eq!(leases, [lease]);
+        assert!(retries.is_empty());
+        assert!(choose(&admission, Request::Tick, DUE).await.is_none());
+        close(storage).await;
+    }
+
+    #[tokio::test]
+    async fn on_files() {
+        let root = tempfile::tempdir().unwrap();
+        scenario(
+            || FileStorage::new(root.path()),
+            async |storage| drop(storage),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn on_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        scenario(
+            || sqlite(root.path()),
+            async |storage| storage.close().await.unwrap(),
+        )
+        .await;
+    }
 }
 
 macro_rules! on_both_stores {
