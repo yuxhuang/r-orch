@@ -1,0 +1,1 @@
+`orch import` now reports `unfinished: true` when a memory limit refuses a later run, before it writes anything, on a destination it has found to hold a stopped import (#758). The exit code, the refusal and the destination are unchanged. A limit too small to read the destination still reports `false`.

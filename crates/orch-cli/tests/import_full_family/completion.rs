@@ -1303,6 +1303,7 @@ fn completion_uses_the_selected_ledger_and_cleans_up_refusals() {
     );
     assert_eq!(refused["memory_budget"]["limit"], 234881024);
     assert_eq!(refused["memory_budget"]["mechanism"], "orch");
+    assert_eq!(refused["unfinished"], false);
     assert!(!root.path().join("source/.orch-project").exists());
     assert_eq!(all_rows(&database(root.path())), before);
     run(root.path(), &["--resume"], 0);
