@@ -881,12 +881,18 @@ mod tests {
     }
 
     const CRASH_AT: &str = "STOP_RECORD_CRASH_AT";
-    /// The child's witness: the step it had reached when it aborted.
+    /// The child's witness: the step it had reached when it killed itself.
     const REACHED: &str = "reached-step";
 
+    /// Ends a crash child as `kill -9` would. Unlike `abort`, it never leaves a core dump behind.
+    fn kill_self() -> ! {
+        nix::sys::signal::raise(nix::sys::signal::Signal::SIGKILL).unwrap();
+        unreachable!("SIGKILL cannot be caught or ignored");
+    }
+
     /// Waits for a crash child, killing and reaping it at `bound`. Passes only one that ended by
-    /// its own abort and had written that it was at `step`.
-    fn aborted_at(
+    /// its own `SIGKILL` and had written that it was at `step`.
+    fn killed_itself_at(
         mut child: std::process::Child,
         root: &Path,
         step: Step,
@@ -904,12 +910,12 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        if status.signal() != Some(nix::sys::signal::Signal::SIGABRT as i32) {
-            return Err(format!("did not abort: {status}"));
+        if status.signal() != Some(nix::sys::signal::Signal::SIGKILL as i32) {
+            return Err(format!("did not kill itself: {status}"));
         }
         match std::fs::read_to_string(root.join(REACHED)) {
             Ok(reached) if reached == format!("{step:?}") => Ok(()),
-            reached => Err(format!("aborted, but not at {step:?}: {reached:?}")),
+            reached => Err(format!("killed itself, but not at {step:?}: {reached:?}")),
         }
     }
 
@@ -927,7 +933,7 @@ mod tests {
             let root = ConfinedDir::open(&home).unwrap();
             // The children that must not pass, then the steps. "99" panics before any.
             let at = match at.as_str() {
-                "abort-early" => std::process::abort(),
+                "kill-early" => kill_self(),
                 "return-early" => return,
                 "hang" => loop {
                     std::thread::park();
@@ -937,7 +943,7 @@ mod tests {
             let _ = publish_with(&root, LINEAGE, vec![range("p", "run", 3, 3)], &|step| {
                 if step == at {
                     std::fs::write(home.join(REACHED), format!("{step:?}"))?;
-                    std::process::abort();
+                    kill_self();
                 }
                 Ok(())
             });
@@ -946,9 +952,9 @@ mod tests {
         const AMPLE: Duration = Duration::from_secs(30);
         // Controls of the check itself: what the child is told, and why it is refused.
         let controls = [
-            ("99", AMPLE, "did not abort"),
-            ("return-early", AMPLE, "did not abort"),
-            ("abort-early", AMPLE, "aborted, but not at"),
+            ("99", AMPLE, "did not kill itself"),
+            ("return-early", AMPLE, "did not kill itself"),
+            ("kill-early", AMPLE, "killed itself, but not at"),
             ("hang", Duration::from_millis(300), "killed and reaped"),
         ];
         let cases = controls
@@ -974,7 +980,7 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            let outcome = aborted_at(child, fx.temp.path(), step, bound);
+            let outcome = killed_itself_at(child, fx.temp.path(), step, bound);
             if let Some(refusal) = refusal {
                 let refused = outcome.expect_err(&at);
                 assert!(refused.contains(refusal), "{at}: {refused}");

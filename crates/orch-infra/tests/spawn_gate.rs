@@ -219,7 +219,7 @@ const BORROWED: &[(&str, &str, usize, &str)] = &[
         "orch-infra/src/data_dir/stop_record.rs",
         "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
         1,
-        "cfg(test) synthetic aborting child; a bounded wait reaps each one, killing it first at the bound",
+        "cfg(test) synthetic self-killing child; a bounded wait reaps each one, killing it first at the bound",
     ),
     (
         WRITER_STOP,
