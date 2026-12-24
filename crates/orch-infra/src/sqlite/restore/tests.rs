@@ -1,5 +1,8 @@
 //! Invented data only. The manifest has E487's shape.
 use super::*;
+
+#[path = "swap_tests.rs"]
+mod swap_tests;
 use crate::{
     blob::DiskBlobStore,
     data_dir::{Holder, LockKind},

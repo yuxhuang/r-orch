@@ -1,0 +1,333 @@
+//! R138 step 3: the marker of an unfinished restore. Each field is there for a
+//! read that the end step, `--continue` or `--abandon` makes, and none of those
+//! is built. No field is a path: the two directory names are built again from
+//! the checked random part and time, and the member names are fixed.
+use super::{PRE_RESTORE, Result, STAGING, is_generation};
+use serde::{Deserialize, Serialize};
+use std::io;
+
+pub(super) const NAME: &str = "restore-in-progress";
+pub(super) const MAX_BYTES: usize = 4096;
+const FORMAT: u32 = 1;
+/// The longest name one directory entry can have on Linux.
+const BACKUP_NAME_BYTES: usize = 255;
+
+/// One of the seven fixed members of the state.
+pub(super) struct Member {
+    pub name: &'static str,
+    pub directory: bool,
+}
+
+pub(super) const MEMBERS: [Member; 7] = [
+    Member {
+        name: "orch.db",
+        directory: false,
+    },
+    Member {
+        name: "orch.db-wal",
+        directory: false,
+    },
+    Member {
+        name: "orch.db-shm",
+        directory: false,
+    },
+    Member {
+        name: "blobs",
+        directory: true,
+    },
+    Member {
+        name: "repos",
+        directory: true,
+    },
+    Member {
+        name: "spool",
+        directory: true,
+    },
+    Member {
+        name: "generation",
+        directory: false,
+    },
+];
+
+/// R78's confirmation as it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Confirmation {
+    Typed,
+    Yes,
+}
+
+/// `back` is published by `--abandon`, which is not built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Direction {
+    Forward,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Marker {
+    /// Read first by every later step: another number fails closed.
+    pub format: u32,
+    /// Names the staging directory, which the end checks empty and removes and
+    /// where `--continue` and `--abandon` look for each member.
+    pub staging: String,
+    /// Names `backups/pre-restore-<time>/`, where the same three look and which
+    /// the restore reports.
+    pub replaced_at: String,
+    /// The completion report and D-1's recomputation: which backup.
+    pub backup: String,
+    /// D-1.3: a recomputation equals the first only from the same manifest.
+    pub manifest_sha256: String,
+    /// The completion report.
+    pub lineage: String,
+    /// The end holds the `generation` file to it; the report names it.
+    pub generation: String,
+    /// D-1.2: `--continue` uses it and does not ask again.
+    pub confirmation: Confirmation,
+    /// Which of `--continue` and `--abandon` may run.
+    pub direction: Direction,
+    /// The end holds the bytes of `orch.db` at its live name to it.
+    pub database_sha256: String,
+    /// Where `--continue` and `--abandon` may find each member, and what the
+    /// end expects where, in the order of [`MEMBERS`]. The staged bits of
+    /// `blobs` and `repos` also say which restore this is, so no field does: a
+    /// full restore stages both, empty ones too, and a database-only restore
+    /// stages neither and keeps both.
+    pub replaced: [bool; 7],
+    pub staged: [bool; 7],
+}
+
+impl Marker {
+    pub(super) fn staging_directory(&self) -> String {
+        format!("{STAGING}{}", self.staging)
+    }
+
+    pub(super) fn pre_restore_directory(&self) -> String {
+        format!("{PRE_RESTORE}{}", self.replaced_at)
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        self.check()?;
+        Ok(serde_json::to_vec(self).map_err(io::Error::from)?)
+    }
+
+    /// One whole marker of at most [`MAX_BYTES`] with every field in bounds.
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_BYTES {
+            return Err(refused("it is larger than the bound"));
+        }
+        let marker: Self =
+            serde_json::from_slice(bytes).map_err(|_| refused("it is not one marker"))?;
+        marker.check()?;
+        Ok(marker)
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        let [database, wal, shm, blobs, repos, spool, generation] = self.staged;
+        let bad = if self.format != FORMAT {
+            "format"
+        } else if !is_hex(&self.staging, 32) {
+            "staging"
+        } else if !is_time(&self.replaced_at) {
+            "replaced_at"
+        } else if !is_name(&self.backup) {
+            "backup"
+        } else if !is_hex(&self.manifest_sha256, 64) {
+            "manifest_sha256"
+        } else if !is_hex(&self.lineage, 32) {
+            "lineage"
+        } else if !is_generation(&self.generation) {
+            "generation"
+        } else if !is_hex(&self.database_sha256, 64) {
+            "database_sha256"
+        } else if !database || wal || shm || !spool || !generation || blobs != repos {
+            "staged"
+        } else if !blobs && (self.replaced[3] || self.replaced[4]) {
+            // R76: the copy of the database alone leaves both as they are.
+            "replaced"
+        } else {
+            return Ok(());
+        };
+        Err(refused(format!("its {bad} is outside its bounds")))
+    }
+}
+
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `YYYYmmddTHHMMSS.nnnnnnnnnZ`, as staging writes it.
+fn is_time(text: &str) -> bool {
+    text.len() == 26
+        && text.bytes().enumerate().all(|(at, b)| match at {
+            8 => b == b'T',
+            15 => b == b'.',
+            25 => b == b'Z',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// One component to show in a report. Nothing opens it.
+fn is_name(text: &str) -> bool {
+    !matches!(text, "" | "." | "..")
+        && text.len() <= BACKUP_NAME_BYTES
+        && !text.chars().any(|c| c == '/' || c.is_control())
+}
+
+fn refused(reason: impl std::fmt::Display) -> crate::sqlite::SqliteError {
+    io::Error::other(format!("restore marker refused: {reason}")).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn marker() -> Marker {
+        Marker {
+            format: 1,
+            staging: "0123456789abcdef".repeat(2),
+            replaced_at: "20260101T000000.000000000Z".into(),
+            backup: "20251231T000000.000000000Z-g5".into(),
+            manifest_sha256: "ab".repeat(32),
+            lineage: "cd".repeat(16),
+            generation: "Ab_-0".repeat(4) + "z",
+            confirmation: Confirmation::Yes,
+            direction: Direction::Forward,
+            database_sha256: "ef".repeat(32),
+            replaced: [true; 7],
+            staged: [true, false, false, true, true, true, true],
+        }
+    }
+
+    #[test]
+    fn the_largest_marker_is_below_the_bound_and_reads_back() {
+        let mut marker = marker();
+        // The longest name, of the characters that JSON writes at double length.
+        marker.backup = "\"".repeat(255);
+        let bytes = marker.encode().unwrap();
+        assert!(bytes.len() < MAX_BYTES, "{}", bytes.len());
+        assert_eq!(Marker::decode(&bytes).unwrap(), marker);
+        assert_eq!(
+            marker.staging_directory(),
+            format!("restore-staging-{}", marker.staging)
+        );
+        assert_eq!(
+            marker.pre_restore_directory(),
+            "pre-restore-20260101T000000.000000000Z"
+        );
+    }
+
+    #[test]
+    fn a_field_outside_its_bounds_is_neither_written_nor_read() {
+        type Change = fn(&mut Marker);
+        let changes: [Change; 27] = [
+            |m| m.format = 2,
+            |m| m.staging = "0".repeat(31),
+            |m| m.staging = "A".repeat(32),
+            |m| m.staging = "../".to_owned() + &"0".repeat(29),
+            |m| m.replaced_at = "20260101T000000Z".into(),
+            |m| m.replaced_at = "../".to_owned() + &"0".repeat(23),
+            |m| m.replaced_at = "20260101X000000.000000000Z".into(),
+            |m| m.backup = String::new(),
+            |m| m.backup = ".".into(),
+            |m| m.backup = "..".into(),
+            |m| m.backup = "a/b".into(),
+            |m| m.backup = "a\nb".into(),
+            |m| m.backup = "a".repeat(256),
+            |m| m.manifest_sha256 = "a".repeat(63),
+            |m| m.database_sha256 = "A".repeat(64),
+            |m| m.lineage = "a".repeat(31),
+            |m| m.generation = "a".repeat(20),
+            |m| m.generation = "a".repeat(20) + "/",
+            // Lists of members that no restore can have.
+            |m| m.staged[0] = false,
+            |m| m.staged[1] = true,
+            |m| m.staged[2] = true,
+            |m| m.staged[3] = false,
+            |m| m.staged[4] = false,
+            |m| m.staged[5] = false,
+            |m| m.staged[6] = false,
+            // A database-only restore keeps the blobs and the repositories.
+            |m| {
+                m.staged[3] = false;
+                m.staged[4] = false;
+                m.replaced[4] = false;
+            },
+            |m| {
+                m.staged[3] = false;
+                m.staged[4] = false;
+                m.replaced[3] = false;
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut marker = marker();
+            change(&mut marker);
+            assert!(marker.encode().is_err(), "{index}: {marker:?}");
+            let bytes = serde_json::to_vec(&marker).unwrap();
+            assert!(Marker::decode(&bytes).is_err(), "{index}: {marker:?}");
+        }
+    }
+
+    #[test]
+    fn the_two_directory_bits_say_which_restore_it_is() {
+        for bits in 0..16_u8 {
+            let [staged_blobs, staged_repos, replaced_blobs, replaced_repos] =
+                [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let mut marker = marker();
+            [marker.staged[3], marker.staged[4]] = [staged_blobs, staged_repos];
+            [marker.replaced[3], marker.replaced[4]] = [replaced_blobs, replaced_repos];
+            // Full: both staged, each replaced or not. Database-only: neither
+            // staged and neither replaced.
+            let expected = match (staged_blobs, staged_repos) {
+                (true, true) => None,
+                (false, false) if !replaced_blobs && !replaced_repos => None,
+                (false, false) => Some("its replaced is outside its bounds"),
+                _ => Some("its staged is outside its bounds"),
+            };
+            let written = marker.encode();
+            let read = Marker::decode(&serde_json::to_vec(&marker).unwrap());
+            match expected {
+                None => {
+                    assert_eq!(read.unwrap(), marker, "{bits:04b}");
+                    written.unwrap();
+                }
+                Some(reason) => {
+                    for error in [written.unwrap_err(), read.unwrap_err()] {
+                        assert!(error.to_string().contains(reason), "{bits:04b}: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_one_marker_are_refused() {
+        let good = serde_json::to_value(marker()).unwrap();
+        type Change = fn(&mut Value);
+        let changes: [Change; 5] = [
+            |v| v["synthetic"] = json!(1),
+            |v| {
+                v.as_object_mut().unwrap().remove("lineage");
+            },
+            |v| v["direction"] = json!("sideways"),
+            |v| v["confirmation"] = json!("assumed"),
+            |v| v["staged"] = json!([true, false, false, true, true, true]),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut value = good.clone();
+            change(&mut value);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            assert!(Marker::decode(&bytes).is_err(), "{index}: {value}");
+        }
+        let mut bytes = serde_json::to_vec(&good).unwrap();
+        assert!(Marker::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(Marker::decode(b"").is_err());
+        // Whitespace keeps it JSON, so only the size refuses it.
+        bytes.resize(MAX_BYTES, b' ');
+        assert!(Marker::decode(&bytes).is_ok());
+        bytes.push(b' ');
+        assert!(Marker::decode(&bytes).is_err());
+    }
+}

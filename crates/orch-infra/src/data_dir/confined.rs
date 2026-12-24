@@ -1044,6 +1044,29 @@ impl ConfinedDir {
         Ok(())
     }
 
+    /// Move one directory, never a link, to a name that nothing has: renameat
+    /// would replace an empty directory. The check of the destination is an
+    /// observation, so the caller keeps both directories' names stable, as under
+    /// the data directory's lock. Neither parent is synced.
+    pub(crate) fn rename_dir(
+        &self,
+        from: impl AsRef<OsStr>,
+        to_dir: &Self,
+        to: impl AsRef<OsStr>,
+    ) -> Result<()> {
+        let (from, to) = (from.as_ref(), to.as_ref());
+        component(from)?;
+        component(to)?;
+        self.open_dir(from)?;
+        match to_dir.named_identity(to) {
+            Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        renameat(&self.file, from, &to_dir.file, to).map_err(io::Error::from)?;
+        Ok(())
+    }
+
     pub fn remove_file(&self, name: impl AsRef<OsStr>) -> Result<()> {
         self.open_file(name.as_ref(), FileAccess::Read)?;
         unlinkat(&self.file, name.as_ref(), UnlinkatFlags::NoRemoveDir).map_err(io::Error::from)?;
@@ -1384,6 +1407,87 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn rename_dir_moves_one_directory_and_changes_nothing_when_it_refuses() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("kept")).unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        let from = parent.create_dir("from").unwrap();
+        let to = parent.create_dir("to").unwrap();
+        from.create_dir("tree")
+            .unwrap()
+            .create_file("leaf")
+            .unwrap();
+        let moved = std::fs::metadata(root.path().join("from/tree"))
+            .unwrap()
+            .ino();
+        from.rename_dir("tree", &to, "other").unwrap();
+        assert!(from.list().unwrap().is_empty());
+        assert_eq!(
+            std::fs::metadata(root.path().join("to/other"))
+                .unwrap()
+                .ino(),
+            moved
+        );
+        assert!(root.path().join("to/other/leaf").is_file());
+
+        from.create_file("file").unwrap();
+        symlink(outside.path(), root.path().join("from/link")).unwrap();
+        from.create_dir("source").unwrap();
+        // An empty directory is the destination renameat would replace.
+        to.create_dir("empty").unwrap();
+        to.create_file("taken").unwrap();
+        symlink(outside.path().join("kept"), root.path().join("to/dangling")).unwrap();
+        let entries = || {
+            let mut found = Vec::new();
+            for dir in ["from", "to"] {
+                for entry in std::fs::read_dir(root.path().join(dir)).unwrap() {
+                    let path = entry.unwrap().path();
+                    let ino = std::fs::symlink_metadata(&path).unwrap().ino();
+                    found.push((path, ino));
+                }
+            }
+            found.sort();
+            found
+        };
+        let before = entries();
+        assert!(matches!(
+            from.rename_dir("file", &to, "new"),
+            Err(ConfinedError::WrongType(_))
+        ));
+        assert!(matches!(
+            from.rename_dir("link", &to, "new"),
+            Err(ConfinedError::Symlink(_) | ConfinedError::WrongType(_))
+        ));
+        assert!(matches!(
+            from.rename_dir("absent", &to, "new"),
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        for name in ["empty", "taken", "dangling"] {
+            assert!(
+                matches!(
+                    from.rename_dir("source", &to, name),
+                    Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+                ),
+                "{name}"
+            );
+        }
+        for name in ["", ".", "..", "a/b", "a\0b"] {
+            for result in [
+                from.rename_dir(name, &to, "new"),
+                from.rename_dir("source", &to, name),
+            ] {
+                assert!(
+                    matches!(result, Err(ConfinedError::InvalidName(_))),
+                    "{name:?}"
+                );
+            }
+        }
+        assert_eq!(entries(), before);
+        assert!(outside.path().join("kept").is_dir());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -1,0 +1,1 @@
+Add an inactive library step for restoring a SQLite backup: it writes a marker of the unfinished restore and then moves the replaced state aside and the restored state into place, keeping the live blobs and repositories when the backup is the database alone; nothing calls it yet and nothing finishes a restore, so restore is not available.
