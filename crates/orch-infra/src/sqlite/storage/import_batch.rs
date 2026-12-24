@@ -941,7 +941,10 @@ impl Unit<'_, '_> {
                     "context" => EntityKind::Context,
                     "config" => EntityKind::Config,
                     "template" => EntityKind::Template,
-                    "state" | "state_task" | "state_run" | "state_agent" => continue, // Verified against its exact state checkpoint before writes.
+                    // Verified against its exact state checkpoint before writes.
+                    "state" | "state_task" | "state_run" | "state_agent" | "assume_stopped" => {
+                        continue;
+                    }
                     _ => return Err(backend("unsupported retained import family").into()),
                 };
                 let Some((expected_hash, position)) = inventory.get_key(&(kind, id.as_str()))
@@ -2687,6 +2690,31 @@ impl SqliteStorage {
         } else {
             None
         };
+        // R119: a resume may name a run whose group committed without its
+        // statement. One bounded write for each such run; a repeat changes nothing.
+        if let Some(session) = &session {
+            let committed = session.progress.groups;
+            for change in session
+                .plan
+                .changes
+                .iter()
+                .take_while(|change| change.group < committed)
+                .filter(|change| change.stated)
+            {
+                let (source_sha256, run) = (session.plan.source.sha256.clone(), change.id.clone());
+                let recorded = self
+                    .retained_write(session.caller.clone(), store::Lane::Entities, None)
+                    .attempt_unit(Box::new(move |unit| {
+                        unit.record_statement(&source_sha256, &run)
+                    }))
+                    .await?;
+                if recorded.outcome != crate::sqlite::WriteOutcome::Committed
+                    || recorded.result.is_err()
+                {
+                    return Ok((recorded, None));
+                }
+            }
+        }
         Ok((attempt, session))
     }
     /// Trust committed work inside the same locked invocation, without reading
@@ -3040,6 +3068,19 @@ impl Unit<'_, '_> {
             if manifest != progress.complete.then(|| plan.source.sha256.clone()) {
                 return Err(backend("state completion provenance differs").into());
             }
+            // An owner's statement stands only beside the committed closure of its
+            // own run, about the same `state.json` (R119).
+            let mut statements = self.tx.compiled_prepare("SELECT entity_id,source_sha256 FROM import_manifest WHERE project_id=?1 AND entity='assume_stopped'")?;
+            let mut rows = statements.query([project])?;
+            while let Some(row) = rows.next()? {
+                let (run, source_sha256): (String, String) = (row.get(0)?, row.get(1)?);
+                let closed = plan
+                    .change_for_id(EntityKind::Run, &run)
+                    .is_some_and(|change| !change.orphan_run && change.group < progress.groups);
+                if !closed || source_sha256 != plan.source.sha256 {
+                    return Err(backend("retained owner statement differs").into());
+                }
+            }
             Ok(progress)
         })())
     }
@@ -3142,6 +3183,11 @@ impl Unit<'_, '_> {
                     for row in &rows {
                         self.verify_state_entity(row, &row.entity, false)?;
                     }
+                }
+                // The owner's statements commit or roll back with the closure they
+                // cover. They go first, so the Task leaf's reservation counts them.
+                for change in expected.iter().filter(|change| change.stated) {
+                    self.record_statement(&plan.source.sha256, &change.id)?;
                 }
                 // Native Run/Agent updates preserve allocation/position metadata.
                 // Charge their actual writes before reserving the Task leaf.
@@ -3271,6 +3317,18 @@ fn state_family(kind: EntityKind) -> store::Result<&'static str> {
 }
 
 impl Unit<'_, '_> {
+    /// Keep one `--assume-stopped` statement in the import manifest, bound to the
+    /// `state.json` it was made about. The first recording stands.
+    fn record_statement(&self, source_sha256: &str, run: &str) -> store::Result<()> {
+        port((|| -> Result<()> {
+            self.tx.execute(
+                "INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) VALUES(?1,'assume_stopped',?2,?3,?4) ON CONFLICT(project_id,entity,entity_id) DO NOTHING",
+                params![self.caller().project, run, source_sha256, self.now],
+            )?;
+            Ok(())
+        })())
+    }
+
     fn recovery_digest(&self, source_hash: &str, record: &store::Record) -> store::Result<String> {
         use sha2::{Digest, Sha256};
         port((|| -> Result<String> {

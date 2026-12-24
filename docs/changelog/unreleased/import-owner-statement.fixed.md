@@ -1,0 +1,1 @@
+`orch import` now records each `--assume-stopped` statement in the import manifest, one row per run, together with the recovery that closes the run. Before, only the invocation's report named it, so a dead local run that the owner had named was stored like one closed by ordinary recovery. The row stays through a resume.
