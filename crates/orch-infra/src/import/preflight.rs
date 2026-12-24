@@ -1201,7 +1201,7 @@ impl PreparedImport {
     }
 
     /// Bounded names and hashes already measured by whole-source preflight.
-    pub fn template_inventory(&self) -> std::collections::BTreeMap<String, String> {
+    pub fn template_inventory(&self) -> super::memory::Catalogue<String, String> {
         #[cfg(test)]
         allocation_tests::template_map();
         self.templates
@@ -1489,6 +1489,10 @@ async fn prepare_inner(
         for pin in &mut legacy_pins {
             pin.root = identity(&root)?;
         }
+        // At most one pin for each of the six fixed legacy paths, whatever the
+        // source holds: one listed store per index, `state.json` once, and the
+        // loop above only fills what is missing. The sort is constant work.
+        debug_assert!(legacy_pins.len() <= super::completion::LEGACY_PATHS.len());
         legacy_pins.sort_by(|a, b| a.path.cmp(&b.path));
         for row in &config.rows {
             storage_admission
@@ -1901,7 +1905,15 @@ mod allocation_tests {
                 hash: "ignored".into(),
             },
         ];
-        let expected = value.template_inventory();
+        let expected: std::collections::BTreeMap<_, _> =
+            value.template_inventory().into_iter().collect();
+        assert_eq!(
+            expected,
+            [("a", "a hash"), ("b", "last")]
+                .map(|(name, hash)| (name.to_owned(), hash.to_owned()))
+                .into(),
+            "one entry for each stem, the last of a repeated one"
+        );
         TEMPLATE_MAPS.set(0);
         let all = value.inventory();
         assert_eq!(TEMPLATE_MAPS.get(), 0, "intermediate template map");
