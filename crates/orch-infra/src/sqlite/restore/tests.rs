@@ -32,6 +32,7 @@ const CLOSED: &str = "supervised process ended; finish requires recovery";
 type Adjust = fn(&mut Preconditions<'_>);
 type Change = fn(&Fixture);
 type LeftOver = (&'static str, Point, fn(&Path));
+type Layout = (&'static str, fn(&Path));
 
 fn caller(project: &str) -> Caller {
     Caller {
@@ -639,7 +640,8 @@ async fn a_full_backup_is_staged_beside_an_untouched_live_state() {
     );
     assert!(names(&staging.join("repos")).is_empty());
     assert!(names(&staging.join("spool")).is_empty());
-    assert!(names(&staging.join("blobs/tmp")).is_empty());
+    // No writable blob store was opened on the scratch: one would make `tmp/`.
+    assert_eq!(names(&staging.join("blobs")), ["sha256"]);
     for (name, ..) in &fixture.files {
         if name != "orch.db" {
             assert_eq!(
@@ -1118,7 +1120,7 @@ fn lock_live(root: &Path) -> Vec<(PathBuf, fs::Permissions)> {
         .map(|name| root.join(name))
         .filter_map(|path| {
             let mode = fs::metadata(&path).ok()?.permissions();
-            fs::set_permissions(&path, PermissionsExt::from_mode(0)).unwrap();
+            fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
             Some((path, mode))
         })
         .collect()
@@ -1136,7 +1138,7 @@ fn live_prompt(root: &Path) -> PathBuf {
 
 #[tokio::test]
 async fn staging_neither_reads_nor_writes_the_live_state() {
-    let layouts: [(&str, fn(&Path)); 4] = [
+    let layouts: [Layout; 4] = [
         ("as it is", |_| {}),
         ("without the prompt", |root| {
             fs::remove_file(live_prompt(root)).unwrap()

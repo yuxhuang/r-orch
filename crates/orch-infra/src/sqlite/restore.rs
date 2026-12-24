@@ -260,14 +260,12 @@ fn single_file(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The lineage, the generation and the ended leases, each with its project.
+type Stamp = (String, String, Vec<(String, Lease)>);
+
 /// In one transaction: every lease ended and its run closed, a new lineage and a
-/// new generation. Then the checks, and a close that leaves no log. Returns the
-/// lineage, the generation and the ended leases.
-fn stamp(
-    database: &Path,
-    now_ms: i64,
-    full: Option<&[Entry<'_>]>,
-) -> Result<(String, String, Vec<(String, Lease)>)> {
+/// new generation. Then the checks, and a close that leaves no log.
+fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Stamp> {
     let mut conn = Connection::open_with_flags(
         database,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
