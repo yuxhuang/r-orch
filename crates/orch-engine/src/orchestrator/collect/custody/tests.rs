@@ -803,7 +803,7 @@ fn secrets_do_not_reach_a_record() {
         StoreError::InvalidFinish(SECRET.into()),
         StoreError::StaleEpoch,
     ];
-    let mut sink = Diagnostics::default();
+    let mut sink = Diagnostics::new(viewer.clone());
     let start = Instant::now();
     for (n, error) in errors.iter().enumerate() {
         // The usage string and payload of the run are never an argument.
@@ -840,7 +840,7 @@ fn secrets_do_not_reach_a_record() {
 
 fn a_flood_is_limited_and_counted() {
     let viewer = caller("proj");
-    let mut sink = Diagnostics::default();
+    let mut sink = Diagnostics::new(viewer.clone());
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let one = claim("proj", "run_1");
@@ -859,7 +859,7 @@ fn a_flood_is_limited_and_counted() {
     assert!(next.ends_with("suppressed=1"), "{next}");
 
     // Ten a second over all runs, whatever their number.
-    let mut sink = Diagnostics::default();
+    let mut sink = Diagnostics::new(viewer.clone());
     let emitted = (0..1_000)
         .filter(|n| {
             let claim = claim("proj", &format!("run_{n}"));
@@ -878,7 +878,8 @@ fn a_flood_is_limited_and_counted() {
 }
 
 fn authorization_precedes_every_run_id() {
-    let mut sink = Diagnostics::default();
+    let viewer = caller("proj");
+    let mut sink = Diagnostics::new(viewer.clone());
     let start = Instant::now();
     let foreign = claim("other", "run_foreign");
     for _ in 0..100 {
@@ -909,12 +910,13 @@ fn authorization_precedes_every_run_id() {
 }
 
 fn a_stop_report_splits_and_names_every_run() {
+    let viewer = caller("proj");
     for id_bytes in [8, 128] {
         let claims: Vec<_> = (0..40)
             .map(|n| claim("proj", &format!("{n:0>id_bytes$}")))
             .chain([claim("other", "run_foreign")])
             .collect();
-        let records = Diagnostics::default().stop_report(&caller("proj"), claims.iter());
+        let records = Diagnostics::new(viewer.clone()).stop_report(&viewer, claims.iter());
         let mut named = BTreeSet::new();
         for record in &records {
             assert!(record.len() <= 1024, "{}", record.len());
@@ -933,4 +935,91 @@ fn a_stop_report_splits_and_names_every_run() {
         assert_eq!(named.len(), 40, "{id_bytes}");
         assert!(!named.contains("run_foreign"));
     }
+}
+
+fn other_diagnostic_viewers() -> [Caller; 3] {
+    [
+        Caller {
+            principal: Principal::Owner {
+                identity: "other_owner".into(),
+            },
+            project: "proj".into(),
+        },
+        Caller {
+            principal: Principal::Worker {
+                identity: "owner".into(),
+            },
+            project: "proj".into(),
+        },
+        caller("other"),
+    ]
+}
+
+#[test]
+fn custody_diagnostics_refuse_other_viewers_without_spending_budget() {
+    let viewer = caller("proj");
+    let mut sink = Diagnostics::new(viewer.clone());
+    let now = Instant::now();
+    let first = claim("proj", "run_first");
+    let report = |sink: &mut Diagnostics, now, viewer: &Caller, claim: &Claim| {
+        sink.report(now, viewer, claim, Reason::OutputDropped, 1, None)
+    };
+    assert!(report(&mut sink, now, &viewer, &first).is_some());
+    assert!(report(&mut sink, now, &viewer, &first).is_none());
+
+    for other in other_diagnostic_viewers() {
+        // Match the refused viewer's project to exercise the caller check.
+        let matching = claim(&other.project, "run_other");
+        assert!(report(&mut sink, now, &other, &matching).is_none());
+        assert!(report(&mut sink, now, &other, &first).is_none());
+        assert!(report(&mut sink, now + Duration::from_secs(60), &other, &matching).is_none());
+        assert_eq!(sink.remembered(), 1);
+    }
+
+    for n in 1..10 {
+        let next = claim("proj", &format!("run_{n}"));
+        let record = report(&mut sink, now, &viewer, &next).unwrap();
+        let suppressed = if n == 1 { 1 } else { 0 };
+        assert!(
+            record.ends_with(&format!("suppressed={suppressed}")),
+            "{record}"
+        );
+    }
+    let extra = claim("proj", "run_extra");
+    assert!(report(&mut sink, now, &viewer, &extra).is_none());
+    let record = report(&mut sink, now + Duration::from_secs(1), &viewer, &extra).unwrap();
+    assert!(record.ends_with("suppressed=1"), "{record}");
+}
+
+#[test]
+fn custody_stop_report_refuses_other_viewers_before_iteration() {
+    let viewer = caller("proj");
+    let mut sink = Diagnostics::new(viewer.clone());
+    let now = Instant::now();
+    for n in 0..10 {
+        let claim = claim("proj", &format!("run_{n}"));
+        assert!(
+            sink.report(now, &viewer, &claim, Reason::OutputDropped, 1, None)
+                .is_some()
+        );
+    }
+    let claims = [
+        claim("proj", "run_first"),
+        claim("other", "run_foreign"),
+        claim("proj", "run_last"),
+    ];
+    for other in other_diagnostic_viewers() {
+        let mut iterated = 0;
+        let records = sink.stop_report(&other, claims.iter().inspect(|_| iterated += 1));
+        assert_eq!(iterated, 0, "{other:?}");
+        assert!(records.is_empty(), "{other:?}");
+    }
+    assert_eq!(
+        sink.stop_report(&viewer, claims.iter()),
+        ["custody reason=unrecorded_at_stop run=run_first,run_last"]
+    );
+    assert!(
+        sink.report(now, &viewer, &claims[0], Reason::OutputDropped, 1, None)
+            .is_none()
+    );
 }

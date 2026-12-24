@@ -58,17 +58,27 @@ impl Reason {
     }
 }
 
-/// The limiter. It holds at most the keys of the last minute's records.
-#[derive(Default)]
+/// A diagnostic formatter and limiter for one authorized caller.
 pub(super) struct Diagnostics {
+    authorized: Caller,
     keys: HashMap<(String, Reason), Instant>,
     second: VecDeque<Instant>,
     suppressed: u64,
 }
 
 impl Diagnostics {
-    /// One record about `claim`, or `None`: for a viewer of another project,
-    /// with no effect, and over the rates, counted into the next record.
+    /// Bind the caller authorized by the owner of the diagnostic sink.
+    pub(super) fn new(authorized: Caller) -> Self {
+        Self {
+            authorized,
+            keys: HashMap::new(),
+            second: VecDeque::new(),
+            suppressed: 0,
+        }
+    }
+
+    /// Refuse a different viewer or a claim from another project without
+    /// changing the limiter. Count rate-limited reports into the next record.
     pub(super) fn report(
         &mut self,
         now: Instant,
@@ -78,7 +88,7 @@ impl Diagnostics {
         count: u64,
         range: Option<(u64, u64)>,
     ) -> Option<String> {
-        if claim.project() != viewer.project {
+        if viewer != &self.authorized || claim.project() != self.authorized.project {
             return None;
         }
         self.keys
@@ -117,10 +127,13 @@ impl Diagnostics {
         viewer: &Caller,
         claims: impl Iterator<Item = &'a Claim>,
     ) -> Vec<String> {
+        if viewer != &self.authorized {
+            return Vec::new();
+        }
         let head = format!("custody reason={} run=", Reason::UnrecordedAtStop.code());
         let mut records: Vec<String> = Vec::new();
         let mut ids = 0;
-        for claim in claims.filter(|claim| claim.project() == viewer.project) {
+        for claim in claims.filter(|claim| claim.project() == self.authorized.project) {
             let id = encoded(&claim.lease().run);
             match records.last_mut() {
                 Some(record) if ids < RECORD_IDS && record.len() + 1 + id.len() <= RECORD_BYTES => {
