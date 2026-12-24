@@ -30,6 +30,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | `.state.json.*.tmp` files piling up | [Temp-file litter](#state-file-temp-litter) |
 | `serve:started` logged but the daemon is not up | [serve:started ordering](#servestarted-precedes-the-batch-check) |
 | Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (the migration is built; the commands are specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
+| An older importer refuses an unfinished 1.0 directory import with `native source/manifest check refused resume; import unfinished` after a binary change | [An older importer refuses an unfinished R119 import](#an-older-importer-refuses-an-unfinished-r119-import) |
 | `orch import` exits 1 with `cannot start native writer: …` | [An offline import stops while starting the SQLite writer](#an-offline-import-stops-while-starting-the-sqlite-writer) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
 | A provider reports failure even though its process exits 0 | [An adapter reports a terminal failure](#an-adapter-reports-a-terminal-failure) |
@@ -2158,3 +2159,29 @@ text, a path or a value, so the stage is all the command reports.
 An existing destination is refused without `--resume` (`existing destination requires --resume`), so a plain
 re-run does not retry. Do not delete or edit files inside the destination to clear a refusal: it holds the
 import's progress, and the importer never repairs existing entries.
+
+
+## An older importer refuses an unfinished R119 import
+
+**Draft #1156.** The format decision is approved. The catch-up write and verification
+repairs are pending.
+
+When an unfinished destination contains an `assume_stopped` manifest row, an older
+importer that lacks the family refuses `--resume`. The import result reports
+`native source/manifest check refused resume; import unfinished`. This detail covers
+other source and manifest failures too. The underlying storage error for an unknown
+family is `unsupported retained import family`. The import result does not expose it.
+
+1. Preserve the unfinished destination and the 1.0 `.orchestry/` source. Leave the
+   manifest, recovery checkpoints and database files intact.
+2. To continue that destination, use a compatible importer that supports the family
+   and resume against the same source. Revert afterward only if the older binary is
+   known to support the completed destination.
+3. To import with the older binary before finishing, use the untouched 1.0 source and
+   a fresh destination. The fresh import starts from the source and carries over none
+   of the unfinished destination's progress. If returning to 1.0, use its legacy
+   directory with the 1.0 binary.
+
+A completed replay can repair a missing discovery pointer. It does not record new
+owner statements. See the
+[R119 manifest reference](specs/2026-11-20-sqlite-storage.md#r119-owner-statement-manifest).

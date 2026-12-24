@@ -671,6 +671,16 @@ below are not built.
   on it. Each failed start writes another safety copy until the disk floor refuses the start (#104). Do not retry in a
   loop. See the same RUNBOOK entry.
 
+#### Resuming a 1.0 directory import after changing binaries
+
+The 1.1 import format in draft #1156 records each accepted `--assume-stopped <run id>`
+statement with its run, source and first recording time. The draft still needs repair and
+qualification before use. Earlier importers refuse to resume an unfinished destination
+once it contains these records. Keep that destination intact. To return to an earlier
+importer, import the untouched 1.0 source into a fresh destination, or use a supporting
+importer to finish first and revert only where the completed destination is compatible.
+See the [RUNBOOK](docs/RUNBOOK.md#an-older-importer-refuses-an-unfinished-r119-import).
+
 ### Upgrading from v0.13.0
 
 **Upgrading to 1.0.0 is a behaviour change: no orch command that reads or changes a project works without a running daemon.**

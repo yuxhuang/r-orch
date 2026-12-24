@@ -4270,6 +4270,22 @@ held-lock divergence, export-file input and T24 activation/startup behavior rema
 remaining acceptance belongs to T23; this text grants no live-copy access, activation or release and changes
 none of the outstanding approval holds.
 
+### T21 R119 owner statements (issue 1152)
+
+The [manifest family and rollback](../specs/2026-11-20-sqlite-storage.md#r119-owner-statement-manifest)
+are approved for R119. Draft #1156 remains blocked on the catch-up write boundary and
+persisted verification. Prove that session begin reads only, every catch-up transaction
+passes the daemon checks and confirms its receipt before advancing, and the actual
+transaction mutation count stays within the existing bound. Include state-complete
+resume and cancellation, source change and disk-floor refusals.
+
+Verify the current names by reading the stored rows, including a suppressed insert,
+and check association, hash and first timestamp. Cover mixed named and unnamed recovery,
+rollback, cold reopen, replay and invalid retained statements. Define completed validation
+against immutable import provenance and record what cannot be recovered about a deleted
+historical statement. Completed replay remains pointer repair only. Live-local confirmation
+and integrated T21 acceptance remain open. Evidence is owed on the repaired head.
+
 ### T21 issue 680: E104 signed Task-identity refusal and qualification
 
 Status: owner-signed option 1 (A-broad), OC-A1–OC-A6, 2026-12-08; current-main integration and
