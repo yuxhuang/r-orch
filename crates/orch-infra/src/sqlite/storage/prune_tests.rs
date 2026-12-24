@@ -231,14 +231,62 @@ impl Stepped {
     /// Lets a held pass run out: its answer and the rows of the transactions it
     /// still ran.
     fn finish(self) -> (PruneSummary, Vec<u64>) {
+        self.finish_within(TEST_WAIT)
+    }
+
+    /// `finish`, waiting `wait` for each next step of the pass. A pass that
+    /// neither reports nor ends in that time panics here, before the join, which
+    /// could otherwise wait for ever; unwinding closes both ends.
+    fn finish_within(self, wait: Duration) -> (PruneSummary, Vec<u64>) {
         let mut rest = Vec::new();
         self.resume();
-        while let Ok(rows) = self.held.recv_timeout(TEST_WAIT) {
-            rest.push(rows);
-            self.resume();
+        loop {
+            match self.held.recv_timeout(wait) {
+                Ok(rows) => {
+                    rest.push(rows);
+                    self.resume();
+                }
+                // The pass is over: it has dropped its end.
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("timed out waiting for a stepped prune to end after {wait:?}")
+                }
+            }
         }
         (self.pass.join().unwrap(), rest)
     }
+}
+
+#[test]
+fn finishing_a_stepped_prune_that_does_not_end_panics_before_the_join() {
+    let (hold, held) = mpsc::channel::<u64>();
+    let (resume, resumed) = mpsc::channel();
+    let (report, reported) = mpsc::channel();
+    // Stands for a pass that does not end: it keeps its sender open and leaves
+    // only when the driver's end closes.
+    let pass = std::thread::spawn(move || {
+        let _open = hold;
+        resumed.recv_timeout(TEST_WAIT).unwrap();
+        report.send(resumed.recv_timeout(TEST_WAIT)).unwrap();
+        PruneSummary::default()
+    });
+    let stepped = Stepped { held, resume, pass };
+
+    // No time passes: nothing is queued and the sender stays open.
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stepped.finish_within(Duration::ZERO)
+    }))
+    .expect_err("finish must not return");
+
+    assert_eq!(
+        failure.downcast_ref::<String>().map(String::as_str),
+        Some("timed out waiting for a stepped prune to end after 0ns")
+    );
+    // A join before the panic would have left the pass to time out instead.
+    assert_eq!(
+        reported.recv_timeout(TEST_WAIT),
+        Ok(Err(mpsc::RecvTimeoutError::Disconnected))
+    );
 }
 
 #[tokio::test]
