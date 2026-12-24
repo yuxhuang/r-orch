@@ -1148,13 +1148,17 @@ mod admitted_discovery {
         // The import has returned and released its lock. `observe` also holds
         // that it stored no Agent, lease or intent.
         assert_closed(&fixture.observe());
-        let imported = imported_rows(&fixture.lock());
-        // A stored branch, so that the last comparison has one to hold unchanged.
-        let branch = format!("branch={BRANCH:?}");
-        assert!(
-            imported.iter().any(|row| row.contains(&branch)),
-            "{imported:?}"
-        );
+        let imported = {
+            let data = fixture.lock();
+            let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+            let branch: Option<String> = conn
+                .query_row("SELECT branch FROM runs WHERE id = ?1", [RUN], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(branch.as_deref(), Some(BRANCH), "imported Run {RUN} branch");
+            imported_rows(&data)
+        };
 
         let project = fs::read_to_string(fixture.source.join(".orch-project")).unwrap();
         let caller = Caller {
