@@ -180,6 +180,110 @@ fn rows(seen: &[WriteAccounting]) -> Vec<u64> {
     seen.iter().map(|a| a.rows).collect()
 }
 
+/// A default-retention prune of `p` on its own thread and runtime, held after
+/// each of its transactions so that a test chooses the order of two passes.
+struct Stepped {
+    /// The rows of the transaction the pass is held behind.
+    held: mpsc::Receiver<u64>,
+    resume: mpsc::Sender<()>,
+    pass: std::thread::JoinHandle<PruneSummary>,
+}
+
+impl Stepped {
+    fn start(storage: &SqliteStorage) -> Self {
+        let storage = storage.clone();
+        let (hold, held) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let pass = std::thread::spawn(move || {
+            // Owns both ends: they close when the pass ends.
+            let mut observe = move |a: WriteAccounting| {
+                hold.send(a.rows).unwrap();
+                resumed.recv_timeout(TEST_WAIT).unwrap();
+            };
+            let call = storage.prune_run_events_with(
+                owner("p"),
+                EventRetention::default(),
+                None,
+                false,
+                frozen(),
+                &mut observe,
+            );
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(await_test_result(&storage, "a stepped prune", call))
+                .unwrap()
+                .pruned
+        });
+        Self { held, resume, pass }
+    }
+
+    /// Waits for the pass's next transaction and returns its rows.
+    fn transaction(&self) -> u64 {
+        self.held.recv_timeout(TEST_WAIT).unwrap()
+    }
+
+    fn resume(&self) {
+        self.resume.send(()).unwrap();
+    }
+
+    /// Lets a held pass run out: its answer and the rows of the transactions it
+    /// still ran.
+    fn finish(self) -> (PruneSummary, Vec<u64>) {
+        let mut rest = Vec::new();
+        self.resume();
+        while let Ok(rows) = self.held.recv_timeout(TEST_WAIT) {
+            rest.push(rows);
+            self.resume();
+        }
+        (self.pass.join().unwrap(), rest)
+    }
+}
+
+#[tokio::test]
+async fn passes_that_share_a_run_each_count_it_once_and_only_if_they_deleted() {
+    let seed = Seed::new();
+    // Three full transactions of 969 events and 5 more.
+    seed.run("p", "a", "succeeded", FINISHED, 2912);
+    seed.run("p", "b", "succeeded", FINISHED, 3);
+    let storage = seed.open(AFTER_SUCCESS);
+
+    let first = Stepped::start(&storage);
+    assert_eq!(first.transaction(), 1000);
+    let second = Stepped::start(&storage);
+    assert_eq!(second.transaction(), 1000);
+    first.resume();
+    assert_eq!(first.transaction(), 1000);
+    second.resume();
+    // The last 5 events of `a` and the 3 of `b`, each statement with its update.
+    assert_eq!(second.transaction(), 10);
+
+    let (got, rest) = second.finish();
+    assert_eq!(
+        got,
+        PruneSummary {
+            runs: 2,
+            events: 969 + 8
+        }
+    );
+    assert!(rest.is_empty(), "{rest:?}");
+    // The first pass selected `b` too, and finds nothing left of either run.
+    let (got, rest) = first.finish();
+    assert_eq!(
+        got,
+        PruneSummary {
+            runs: 1,
+            events: 2 * 969
+        }
+    );
+    assert_eq!(rest, [0]);
+    assert_eq!(seed.marks("p", "a"), (Some(2912), Some(AFTER_SUCCESS)));
+    assert_eq!(seed.marks("p", "b"), (Some(3), Some(AFTER_SUCCESS)));
+    assert_eq!(seed.left("p", "a") + seed.left("p", "b"), 0);
+    storage.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn dry_run_reports_what_the_prune_then_does_and_writes_nothing() {
     let seed = Seed::new();

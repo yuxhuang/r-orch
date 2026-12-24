@@ -20,7 +20,8 @@ const TRANSACTION_WORK: Duration = Duration::from_millis(20);
 const SNAPSHOT_RUNS: usize = 64;
 
 /// The events deleted, or for a dry run those that would be, and the runs that
-/// held them.
+/// held them. A prune counts each run it deleted from once, so two calls that
+/// share a run both count it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sqlite) struct PruneSummary {
     pub runs: u64,
@@ -52,6 +53,9 @@ struct Batch {
     /// Runs of the input that need no further statement.
     finished: usize,
     pruned: PruneSummary,
+    /// Whether the first unfinished run of the input is already in this pass's
+    /// `runs`. Runs are pruned in order, so one flag covers all of them.
+    counted: bool,
     /// What an unknown COMMIT is read back against.
     changes: Vec<CountChange>,
 }
@@ -161,12 +165,14 @@ impl SqliteStorage {
             } else {
                 let runs: Arc<[String]> = selection.runs.into();
                 let mut next = 0;
+                let mut counted = false;
                 while next < runs.len() {
                     let batch = self
                         .prune_batch(
                             caller.clone(),
                             runs.clone(),
                             next,
+                            counted,
                             cutoff,
                             retention,
                             clock.clone(),
@@ -174,6 +180,7 @@ impl SqliteStorage {
                         )
                         .await?;
                     next += batch.finished;
+                    counted = batch.counted;
                     total.runs += batch.pruned.runs;
                     total.events += batch.pruned.events;
                 }
@@ -239,6 +246,7 @@ impl SqliteStorage {
         caller: Caller,
         runs: Arc<[String]>,
         from: usize,
+        counted: bool,
         cutoff: i64,
         retention: EventRetention,
         clock: CutClock,
@@ -251,7 +259,8 @@ impl SqliteStorage {
                 caller,
                 store::Lane::Maintenance,
                 Box::new(move |unit| {
-                    let batch = unit.prune_runs(&runs[from..], cutoff, retention, &*clock)?;
+                    let batch =
+                        unit.prune_runs(&runs[from..], counted, cutoff, retention, &*clock)?;
                     *staged
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = batch;
@@ -277,16 +286,21 @@ impl Unit<'_, '_> {
     /// Units of `prune_retained_events`, run by run, while the transaction has
     /// rows and time left. Each takes its events and one update of its run, so
     /// the budget counts both. The 20 ms are looked at between a run's
-    /// validation and its delete; the first delete always runs.
+    /// validation and its delete; the first delete always runs. `counted` says
+    /// that an earlier transaction of this pass already counted `runs[0]`.
     fn prune_runs(
         &mut self,
         runs: &[String],
+        counted: bool,
         cutoff: i64,
         retention: EventRetention,
         clock: &(dyn Fn() -> Instant + Send + Sync),
     ) -> store::Result<Batch> {
         let (started, before) = (clock(), self.tx.total_changes());
-        let mut batch = Batch::default();
+        let mut batch = Batch {
+            counted,
+            ..Batch::default()
+        };
         let mut first = true;
         for run in runs {
             loop {
@@ -318,12 +332,18 @@ impl Unit<'_, '_> {
                     }
                 }
                 batch.pruned.events += result.deleted as u64;
+                // Counted at this pass's first delete, not at completion:
+                // another pass may delete the run's last event.
+                if result.deleted > 0 && !batch.counted {
+                    batch.pruned.runs += 1;
+                    batch.counted = true;
+                }
                 if result.complete {
-                    batch.pruned.runs += u64::from(result.deleted > 0);
                     break;
                 }
             }
             batch.finished += 1;
+            batch.counted = false;
         }
         Ok(batch)
     }
