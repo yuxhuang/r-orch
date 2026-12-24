@@ -6,7 +6,9 @@ use super::protocol3::{dispatch_get, display_entity_id, permit, read_error, vers
 use super::read_reply::{ReadReply, too_large};
 use crate::session::MAX_STREAMED_RESULT_BYTES;
 use orch_core::clock::Clock;
-use orch_core::store::{Entity, EntityKind, Filter, PageRequest, ReadSnapshot, Sort, Storage};
+use orch_core::store::{
+    Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Sort, Storage,
+};
 use orch_domain::{PromptMode, PromptModeSource, default_config};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -103,6 +105,30 @@ async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, Er
         status: None,
         goal: Some(id.to_owned()),
     };
+    let tasks = linked_tasks(id, |page| {
+        let filter = &filter;
+        async move { snapshot.list(filter, &page).await }
+    })
+    .await?;
+    let progress = stored(snapshot, EntityKind::Context, &format!("{id}-progress"))
+        .await?
+        .filter(|row| !expired(&row.entity))
+        .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned));
+    Ok(GoalView {
+        goal,
+        tasks,
+        progress,
+    })
+}
+
+/// All pages of a goal's tasks. `list` reads one page from the reply's snapshot.
+async fn linked_tasks<F>(
+    id: &str,
+    mut list: impl FnMut(PageRequest) -> F,
+) -> Result<Vec<Versioned<Value>>, ErrorBody>
+where
+    F: Future<Output = orch_core::store::Result<Page<Record>>>,
+{
     let mut page = PageRequest {
         limit: MAX_LIMIT as usize,
         cursor: None,
@@ -112,10 +138,15 @@ async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, Er
     let mut tasks = Vec::new();
     let mut bytes = 0;
     loop {
-        let found = snapshot
-            .list(&filter, &page)
-            .await
-            .map_err(|e| read_error(&e))?;
+        let found = list(page.clone()).await.map_err(|e| read_error(&e))?;
+        // Such a page adds nothing toward the ceiling, so nothing would end the walk.
+        if found.items.is_empty() && found.next_cursor.is_some() {
+            return Err(ErrorBody::new(
+                ErrorCode::General,
+                "the task list returned an empty page with a cursor",
+                Execution::NotExecuted,
+            ));
+        }
         for record in &found.items {
             let task = versioned(record)?;
             bytes += encode(&task)?.get().len();
@@ -130,15 +161,7 @@ async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, Er
             None => break,
         }
     }
-    let progress = stored(snapshot, EntityKind::Context, &format!("{id}-progress"))
-        .await?
-        .filter(|row| !expired(&row.entity))
-        .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned));
-    Ok(GoalView {
-        goal,
-        tasks,
-        progress,
-    })
+    Ok(tasks)
 }
 
 async fn agent_view(
@@ -231,8 +254,8 @@ mod tests {
     use super::*;
     use crate::ops::OpContext;
     use orch_core::store::{
-        Caller, CommitEvidence, Entity, EntityKind, Lane, Principal, ReadSnapshot, StorageExt,
-        WriteWork,
+        Caller, CommitEvidence, Cursor, Entity, EntityKind, Lane, Principal, ReadSnapshot,
+        Revision, StorageExt, WriteWork,
     };
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -245,6 +268,7 @@ mod tests {
     };
     use orch_proto::v3::key::RequestKey;
     use serde_json::{Value, json};
+    use std::collections::VecDeque;
     use std::sync::Arc;
 
     const PROJECT: &str = "test-project";
@@ -527,5 +551,164 @@ mod tests {
         assert_eq!(error.code, ErrorCode::General);
         assert_eq!(error.execution, Execution::Unknown);
         assert_eq!(error.message.as_str(), "storage operation failed");
+    }
+
+    fn page(ids: &[&str], next: Option<&str>) -> Page<Record> {
+        let [template, ..] = rows();
+        let items = ids
+            .iter()
+            .map(|id| {
+                let mut entity = template.clone();
+                let Entity::Task(task) = &mut entity else {
+                    panic!("expected a task fixture");
+                };
+                task.id = (*id).into();
+                Record {
+                    entity,
+                    revision: Revision::ONE,
+                    position: 1,
+                }
+            })
+            .collect();
+        Page {
+            items,
+            next_cursor: next.map(cursor),
+            total: None,
+        }
+    }
+
+    fn cursor(value: &str) -> Cursor {
+        Cursor::new(value.into()).unwrap()
+    }
+
+    type Walk = Result<Vec<String>, ErrorBody>;
+
+    /// Walk scripted pages. A read past the script fails the test, so a walk
+    /// that goes on where it must stop cannot spin.
+    async fn walk(script: Vec<Page<Record>>) -> (Walk, Vec<Option<Cursor>>) {
+        let mut script = VecDeque::from(script);
+        let mut asked = Vec::new();
+        let result = linked_tasks(ID, |request| {
+            asked.push(request.cursor);
+            std::future::ready(Ok(script.pop_front().expect("a read past the last page")))
+        })
+        .await;
+        assert!(script.is_empty(), "every scripted page is read");
+        let ids = result.map(|tasks| {
+            tasks
+                .iter()
+                .map(|task| json!(task)["id"].as_str().unwrap().to_owned())
+                .collect()
+        });
+        (ids, asked)
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_that_continues_is_refused_without_a_partial_result() {
+        let first = vec![page(&[], Some("test-cursor-1"))];
+        let after_rows = vec![
+            page(&["test-a"], Some("test-cursor-1")),
+            page(&[], Some("test-cursor-2")),
+        ];
+        for (script, expected) in [
+            (first, vec![None]),
+            (after_rows, vec![None, Some(cursor("test-cursor-1"))]),
+        ] {
+            let (result, asked) = walk(script).await;
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::General);
+            assert_eq!(error.execution, Execution::NotExecuted);
+            assert_eq!(
+                error.message.as_str(),
+                "the task list returned an empty page with a cursor"
+            );
+            assert_eq!(asked, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_last_page_ends_the_walk() {
+        let (result, asked) = walk(vec![page(&[], None)]).await;
+        assert_eq!(result.unwrap(), Vec::<String>::new());
+        assert_eq!(asked, [None]);
+
+        let (result, asked) = walk(vec![
+            page(&["test-a"], Some("test-cursor-1")),
+            page(&[], None),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), ["test-a"]);
+        assert_eq!(asked, [None, Some(cursor("test-cursor-1"))]);
+    }
+
+    #[tokio::test]
+    async fn continuing_pages_are_walked_in_order_from_each_cursor() {
+        let (result, asked) = walk(vec![
+            page(&["test-a", "test-b"], Some("test-cursor-1")),
+            page(&["test-c"], Some("test-cursor-2")),
+            page(&["test-d"], None),
+        ])
+        .await;
+        assert_eq!(result.unwrap(), ["test-a", "test-b", "test-c", "test-d"]);
+        assert_eq!(
+            asked,
+            [
+                None,
+                Some(cursor("test-cursor-1")),
+                Some(cursor("test-cursor-2"))
+            ]
+        );
+    }
+
+    // The session that will own this reply is a spawned task.
+    fn send<T: Send>(future: T) -> T {
+        future
+    }
+
+    #[tokio::test]
+    async fn goal_get_walks_more_than_one_sqlite_page() {
+        let (_root, storage) = sqlite();
+        let caller = owner();
+        let [task, goal, ..] = rows();
+        let count = MAX_LIMIT as usize + 1;
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                unit.create(goal)?;
+                for n in 0..count {
+                    let mut entity = task.clone();
+                    let Entity::Task(row) = &mut entity else {
+                        panic!("expected a task fixture");
+                    };
+                    row.id = format!("test-task-{n:04}");
+                    row.goal_id = Some(ID.into());
+                    unit.create(entity)?;
+                }
+                // A task of no goal stays out of the reply.
+                unit.create(task)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let request = frame(Request::GoalGet(GoalGetArgs {
+            id: Id::try_from(ID).unwrap(),
+        }));
+        let session = session();
+        let authority = authority(&caller, &session);
+        let reads = Reads(Some(&storage));
+        let reply = send(get_reply(&reads, &authority, &request, OBSERVED))
+            .await
+            .unwrap();
+        let lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let frame: Value = serde_json::from_slice(&lines[0]).unwrap();
+        let ids: Vec<_> = frame["ok"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|task| task["id"].as_str().unwrap())
+            .collect();
+        let expected: Vec<_> = (0..count).map(|n| format!("test-task-{n:04}")).collect();
+        assert_eq!(ids, expected);
+        storage.close().await.unwrap();
     }
 }
