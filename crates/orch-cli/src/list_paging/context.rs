@@ -369,6 +369,14 @@ mod tests {
 
     /// A store of these keys, each with its expiry as an offset from [`NOW`].
     async fn sqlite(rows: &[(&str, Option<i64>)]) -> (SqliteStorage, tempfile::TempDir) {
+        let (storage, _data, root) = sqlite_at(rows).await;
+        (storage, root)
+    }
+
+    /// [`sqlite`] that also hands back the data directory, to open it again.
+    async fn sqlite_at(
+        rows: &[(&str, Option<i64>)],
+    ) -> (SqliteStorage, Arc<DataDir>, tempfile::TempDir) {
         let root = tempfile::tempdir().unwrap();
         let data = DataDir::acquire(
             &root.path().join("data"),
@@ -381,7 +389,8 @@ mod tests {
             },
         )
         .unwrap();
-        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(Arc::clone(&data), StorageOptions::default()).unwrap();
         for (key, expires) in rows {
             let row = Entity::Context(orch_core::storage::ContextEntry {
                 key: (*key).to_owned(),
@@ -398,7 +407,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        (storage, root)
+        (storage, data, root)
     }
 
     /// The dispatcher's answer at `now_ms`, decoded as a client decodes it, with
@@ -483,5 +492,84 @@ mod tests {
             panic!("{listed:?}")
         };
         assert_eq!(keys(&entries), ["b"]);
+    }
+
+    /// Every open takes a new generation, so the cursor of a first page of 1000
+    /// ends with the adapter that issued it, and the walk starts again.
+    #[tokio::test]
+    async fn a_real_reopen_between_pages_of_1000_restarts_and_returns_each_entry_once() {
+        let names: Vec<String> = (0..=1000).map(|n| format!("k{n:04}")).collect();
+        let rows: Vec<(&str, Option<i64>)> = names.iter().map(|k| (k.as_str(), None)).collect();
+        let stored: Vec<ContextEntry> = names
+            .iter()
+            .map(|key| ContextEntry {
+                key: key.clone(),
+                value: "synthetic".to_owned(),
+                created_at: iso_from_epoch_ms(NOW - 60_000),
+                updated_at: iso_from_epoch_ms(NOW - 60_000),
+                ttl_ms: None,
+                expires_at: None,
+            })
+            .collect();
+        let (storage, data, _root) = sqlite_at(&rows).await;
+
+        // Control: with the adapter left open, the walk is two requests.
+        let mut asked = Vec::new();
+        let listed = list_context(ListFlags::default(), async |args| {
+            asked.push(args.clone());
+            daemon(&storage, args, WALK_PAGE_LIMIT, NOW).await
+        })
+        .await;
+        assert_eq!(listed, Ok(ContextList::All(stored.clone())));
+        assert_eq!(asked.len(), 2);
+
+        // The same walk, with the database closed and opened before request 2.
+        let mut storage = Some(storage);
+        let mut asked = Vec::new();
+        let mut answers: Vec<Answer> = Vec::new();
+        let listed = list_context(ListFlags::default(), async |args| {
+            asked.push(args.clone());
+            if asked.len() == 2 {
+                let old = storage.take().unwrap();
+                old.close().await.unwrap();
+                drop(old);
+                let options = StorageOptions::default();
+                storage = Some(SqliteStorage::open(Arc::clone(&data), options).unwrap());
+            }
+            let answer = daemon(storage.as_ref().unwrap(), args, WALK_PAGE_LIMIT, NOW).await;
+            answers.push(answer.clone());
+            answer
+        })
+        .await;
+
+        assert_eq!(listed, Ok(ContextList::All(stored)));
+        let [Ok(before), Err(refused), Ok(again), Ok(last)] = answers.as_slice() else {
+            panic!(
+                "page, refusal, page, page expected of {} answers",
+                answers.len()
+            )
+        };
+        assert_eq!(*refused, invalid_cursor_error());
+        for first in [before, again] {
+            assert_eq!(
+                keys(first.items.iter().map(|row| &row.entity)),
+                names[..1000]
+            );
+        }
+        assert_eq!(keys(last.items.iter().map(|row| &row.entity)), ["k1000"]);
+        assert_eq!(last.next_cursor, None);
+        let cursor =
+            |page: &Page<Versioned<ContextEntry>>| page.next_cursor.clone().expect("a row remains");
+        let (ended, fresh) = (cursor(before), cursor(again));
+        assert_ne!(ended, fresh);
+        assert_eq!(
+            asked,
+            [
+                args(1000, None, Sort::Id),
+                args(1000, Some(ended.as_str()), Sort::Id),
+                args(1000, None, Sort::Id),
+                args(1000, Some(fresh.as_str()), Sort::Id),
+            ]
+        );
     }
 }
