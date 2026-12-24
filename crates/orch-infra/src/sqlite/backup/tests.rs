@@ -332,25 +332,51 @@ fn a_failed_backup_leaves_nothing_and_preserves_other_backups() {
 
 #[test]
 fn blob_reference_families_require_matching_snapshot_registrations() {
-    let inserts = [
-        "INSERT INTO task_blob_refs VALUES ('p','task','/description',0,?1,4)",
-        "INSERT INTO entity_blob_refs VALUES ('p','run',0,'run','/prompt',0,?1,4)",
-        "INSERT INTO retry_blob_refs VALUES ('p','task',0,?1,4)",
-        "INSERT INTO task_attachments VALUES ('p','task','attachment',?1)",
-        "INSERT INTO run_events VALUES ('p','run',0,0,'output',json_array('orch.event.blob.v1',?1))",
+    type InsertReference = fn(&Connection, &str) -> rusqlite::Result<usize>;
+    let cases: [(&str, InsertReference); 5] = [
+        ("task_blob_refs", |writer, hash| {
+            writer.execute(
+                "INSERT INTO task_blob_refs VALUES ('p','task','/description',0,?1,4)",
+                [hash],
+            )
+        }),
+        ("entity_blob_refs", |writer, hash| {
+            writer.execute(
+                "INSERT INTO entity_blob_refs VALUES ('p','run',0,'run','/prompt',0,?1,4)",
+                [hash],
+            )
+        }),
+        ("retry_blob_refs", |writer, hash| {
+            writer.execute(
+                "INSERT INTO retry_blob_refs VALUES ('p','task',0,?1,4)",
+                [hash],
+            )
+        }),
+        ("task_attachments", |writer, hash| {
+            writer.execute(
+                "INSERT INTO task_attachments VALUES ('p','task','attachment',?1)",
+                [hash],
+            )
+        }),
+        ("run_events", |writer, hash| {
+            writer.execute(
+                "INSERT INTO run_events VALUES ('p','run',0,0,'output',json_array('orch.event.blob.v1',?1))",
+                [hash],
+            )
+        }),
     ];
-    for insert in inserts {
+    for (family, insert_reference) in cases {
         let f = Fixture::new();
         let hash = f.create_blob(b"test");
         let writer = f.writer();
-        writer.execute(insert, [&hash]).unwrap();
+        insert_reference(&writer, &hash).unwrap();
         register(&writer, "other_project", &hash, 4);
         assert!(
             f.copy()
                 .unwrap_err()
                 .to_string()
                 .contains("no matching registration"),
-            "{insert}"
+            "{family}"
         );
         assert_eq!(fs::read_dir(f.backups()).unwrap().count(), 0);
         register(&writer, "p", &hash, 4);
