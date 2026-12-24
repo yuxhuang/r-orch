@@ -1,6 +1,7 @@
 //! The runtime's event bus hears what a finish's R39 cascade committed.
 
-use super::{elapsed_stop::dependencies_for, *};
+use super::*;
+mod replay;
 use crate::orchestrator::lifecycle_v2::finish::{
     disposal_record_for, disposal_test_spool, owner::Disposition,
 };
@@ -10,7 +11,7 @@ async fn the_runtime_announces_a_finish_cascade_on_its_event_bus() {
     let f = Fixture::new("file").await;
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
-    let deps = dependencies_for(&f, root.path()).await;
+    let deps = cascade_dependencies(&f, root.path()).await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let collected = seen.clone();
     let _ = deps
