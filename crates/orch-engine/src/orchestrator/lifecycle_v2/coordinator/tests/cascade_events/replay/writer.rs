@@ -1,6 +1,6 @@
 //! Inject a permanent refusal at the second dependent write inside a real unit.
 
-use super::{LEAF, MIDDLE, RUN, SECOND};
+use super::{LEAF, MIDDLE, Observation, ROOT, RUN, SECOND, SettlementTrace};
 use orch_core::{
     RunUsage,
     store::{
@@ -39,14 +39,16 @@ pub(super) struct RefusingWriter {
     inner: Arc<dyn Storage>,
     refuse: AtomicBool,
     trace: Arc<Mutex<Vec<Vec<Action>>>>,
+    settlement: SettlementTrace,
 }
 
 impl RefusingWriter {
-    pub(super) fn new(inner: Arc<dyn Storage>) -> Arc<Self> {
+    pub(super) fn new(inner: Arc<dyn Storage>, settlement: SettlementTrace) -> Arc<Self> {
         Arc::new(Self {
             inner,
             refuse: AtomicBool::new(true),
             trace: Arc::default(),
+            settlement,
         })
     }
 
@@ -78,7 +80,11 @@ impl Storage for RefusingWriter {
     ) -> Result<()> {
         let refuse = self.refuse.load(Ordering::SeqCst);
         let trace = self.trace.clone();
-        self.inner
+        let observed_finish = Arc::new(AtomicBool::new(false));
+        let finished_in_work = observed_finish.clone();
+        let is_repair = !refuse && caller.project == "p";
+        let result = self
+            .inner
             .write_daemon_owned(
                 caller,
                 lane,
@@ -90,12 +96,20 @@ impl Storage for RefusingWriter {
                         trace: RefCell::default(),
                     };
                     let result = work(&mut observed);
+                    finished_in_work.store(observed.finished && result.is_ok(), Ordering::SeqCst);
                     trace.lock().unwrap().push(observed.trace.into_inner());
                     result
                 }),
                 evidence,
             )
-            .await
+            .await;
+        if is_repair && result.is_ok() && observed_finish.load(Ordering::SeqCst) {
+            self.settlement
+                .lock()
+                .unwrap()
+                .push(Observation::CommitReturned);
+        }
+        result
     }
 }
 
@@ -146,7 +160,12 @@ impl orch_core::store::finish::FinishWrite for ObservedUnit<'_> {
     fn finish_run(&mut self, finish: &RunFinish, now_ms: i64) -> Result<FinishOutcome> {
         self.trace.borrow_mut().push(Action::Finish);
         let outcome = self.unit.finish_run(finish, now_ms)?;
-        self.finished = matches!(outcome, FinishOutcome::Finished(_));
+        self.finished = finish.run == RUN
+            && finish
+                .task
+                .as_ref()
+                .is_some_and(|task| task.next.id == ROOT)
+            && matches!(outcome, FinishOutcome::Finished(_));
         Ok(outcome)
     }
     fn get_run_usage(&self, run: &str) -> Result<Option<RunUsage>> {

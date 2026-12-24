@@ -8,6 +8,7 @@ use crate::orchestrator::lifecycle_v2::finish::owner::Failure;
 use orch_core::{
     RunUsage,
     store::{
+        events::EventGap,
         finish::{ProjectTotals, RunResult},
         intents::Intent,
         retries::Retry,
@@ -28,7 +29,14 @@ const LEAF: &str = "tsk_leaf";
 const SIBLING: &str = "tsk_unrelated";
 const REASON: &str = "dependency failed permanently";
 
-type Notices = Arc<StdMutex<Vec<OrchestratorEvent>>>;
+#[derive(Debug, PartialEq)]
+enum Observation {
+    CommitReturned,
+    Notice(OrchestratorEvent),
+    AckEntered,
+}
+
+type SettlementTrace = Arc<StdMutex<Vec<Observation>>>;
 
 #[derive(Debug, PartialEq)]
 struct Footprint {
@@ -40,7 +48,7 @@ struct Footprint {
     intents: Vec<Intent>,
     result: Option<RunResult>,
     usage: Option<RunUsage>,
-    gaps: usize,
+    gaps: Vec<EventGap>,
     totals: ProjectTotals,
 }
 
@@ -60,7 +68,7 @@ impl Footprint {
             intents: view.read_pending_intents(0, 20).await.unwrap(),
             result: view.read_run_result(RUN).await.unwrap(),
             usage: view.read_run_usage(RUN).await.unwrap(),
-            gaps: view.read_event_gaps(RUN).await.unwrap().len(),
+            gaps: view.read_event_gaps(RUN).await.unwrap(),
             totals: view.read_totals().await.unwrap(),
         }
     }
@@ -123,16 +131,11 @@ fn expected_notices() -> Vec<OrchestratorEvent> {
     .collect()
 }
 
-struct AckObservation {
-    footprint: Footprint,
-    notices: Vec<OrchestratorEvent>,
-}
-
 struct AckBoundary {
     storage: Arc<dyn Storage>,
-    notices: Notices,
+    trace: SettlementTrace,
     refuse: AtomicBool,
-    seen: StdMutex<Vec<AckObservation>>,
+    seen: StdMutex<Vec<Footprint>>,
 }
 
 struct ObservedSpool {
@@ -153,13 +156,9 @@ impl SelectedFinish for ObservedSelection {
 
     async fn acknowledge(&self) -> spool_port::Result<()> {
         assert!(matches!(self.record(), StoredFinish::V2(record) if record.run == RUN));
+        self.ack.trace.lock().unwrap().push(Observation::AckEntered);
         let footprint = Footprint::read(self.ack.storage.as_ref()).await;
-        let notices = self.ack.notices.lock().unwrap().clone();
-        self.ack
-            .seen
-            .lock()
-            .unwrap()
-            .push(AckObservation { footprint, notices });
+        self.ack.seen.lock().unwrap().push(footprint);
         if self.ack.refuse.load(Ordering::SeqCst) {
             return Err(SpoolError::Unavailable);
         }
@@ -273,17 +272,32 @@ fn assert_settlement(before: &Footprint, after: &Footprint, record: &FinishRecor
     assert!(after.retry.is_none());
     assert!(after.leases.is_empty());
     assert_eq!(after.intents, before.intents);
-    assert_eq!(after.gaps, 1);
+    assert_eq!(record.event_gaps, [(0, 3)]);
+    assert_eq!(
+        after.gaps,
+        [EventGap {
+            after_seq: 0,
+            dropped: 3,
+        }]
+    );
     assert_eq!(
         after.result.as_ref().map(|r| &r.summary),
         record.result.as_ref()
     );
     assert_eq!(after.usage.as_ref(), Some(&record.usage));
-    assert_eq!(after.totals.runs, before.totals.runs + 1);
-    assert_eq!(after.totals.tasks_failed, before.totals.tasks_failed + 1);
     assert_eq!(
-        after.totals.runtime_ms,
-        before.totals.runtime_ms + record.policy.runtime_ms
+        after.totals,
+        ProjectTotals {
+            runs: before.totals.runs + 1,
+            tasks_completed: before.totals.tasks_completed,
+            tasks_failed: before.totals.tasks_failed + 1,
+            runtime_ms: before.totals.runtime_ms + record.policy.runtime_ms,
+            tokens_input: Some(before.totals.tokens_input.unwrap_or_default()),
+            tokens_output: before.totals.tokens_output,
+            tokens_reasoning: Some(before.totals.tokens_reasoning.unwrap_or_default() + 7),
+            tokens_cache_read: before.totals.tokens_cache_read,
+            tokens_cache_write: Some(before.totals.tokens_cache_write.unwrap_or_default() + 2),
+        }
     );
     assert!(matches!(
         (&before.agent.entity, &after.agent.entity),
@@ -313,21 +327,24 @@ async fn scenario(kind: &str) {
     assert!(matches!(&before.run.entity, Entity::Run(run) if run.status == RunStatus::Running));
     assert_eq!(before.leases.len(), 1);
     assert!(before.retry.is_some());
-    let writer = RefusingWriter::new(f.storage.clone());
+    let trace = SettlementTrace::default();
+    let writer = RefusingWriter::new(f.storage.clone(), trace.clone());
     let mut deps = cascade_dependencies(&f, root.path()).await;
     deps.storage = writer.clone();
     let mut subscriber = deps.events.subscribe();
-    let notices = Notices::default();
-    let collected = notices.clone();
+    let observed = trace.clone();
     let _ = deps.events.on_any(move |event| {
         if !matches!(event, OrchestratorEvent::AgentOutput { run_id, .. } if run_id == "run_noise")
         {
-            collected.lock().unwrap().push(event.clone());
+            observed
+                .lock()
+                .unwrap()
+                .push(Observation::Notice(event.clone()));
         }
     });
     let ack = Arc::new(AckBoundary {
         storage: f.storage.clone(),
-        notices: notices.clone(),
+        trace: trace.clone(),
         refuse: AtomicBool::new(true),
         seen: StdMutex::default(),
     });
@@ -358,7 +375,7 @@ async fn scenario(kind: &str) {
     );
     claim_gates(&runtime, Gate::Protected).await;
     assert_eq!(Footprint::read(f.storage.as_ref()).await, before);
-    assert!(notices.lock().unwrap().is_empty());
+    assert!(trace.lock().unwrap().is_empty());
     assert!(ack.seen.lock().unwrap().is_empty());
     assert_eq!(runtime.finish.report().await.unspooled, 0);
     let protected_bytes = tokio::fs::read(&spool_path).await.unwrap();
@@ -396,12 +413,21 @@ async fn scenario(kind: &str) {
     assert!(matches!(runtime.recover_startup().await, Err(error) if awaiting_ack(&error)));
     let committed = Footprint::read(f.storage.as_ref()).await;
     assert_settlement(&before, &committed, &record);
-    let expected = expected_notices();
+    let notices = expected_notices();
+    let notice_count = notices.len();
+    let expected_trace: Vec<_> = std::iter::once(Observation::CommitReturned)
+        .chain(notices.into_iter().map(Observation::Notice))
+        .chain(std::iter::once(Observation::AckEntered))
+        .collect();
+    assert_eq!(
+        *trace.lock().unwrap(),
+        expected_trace,
+        "repaired commit must return before cascade notices and acknowledgement"
+    );
     {
         let observed = ack.seen.lock().unwrap();
         assert_eq!(observed.len(), 1);
-        assert_eq!(observed[0].footprint, committed);
-        assert_eq!(observed[0].notices, expected);
+        assert_eq!(observed[0], committed);
     }
     assert_eq!(
         writer.take_trace(),
@@ -446,7 +472,17 @@ async fn scenario(kind: &str) {
     assert!(subscriber.try_drain().iter().all(
         |event| matches!(event.as_ref(), OrchestratorEvent::AgentOutput { run_id, .. } if run_id == "run_noise")
     ));
-    assert_eq!(subscriber.skipped(), expected.len() as u64);
+    assert_eq!(subscriber.skipped(), notice_count as u64);
+    {
+        let mut trace = trace.lock().unwrap();
+        assert!(
+            trace
+                .split_off(expected_trace.len())
+                .iter()
+                .all(|observation| *observation == Observation::AckEntered)
+        );
+        trace.clear();
+    }
 
     // Lose the in-memory ack ticket. Only the checked spool and durable rows
     // are available to the new owner, so this pass must prove no effect.
@@ -462,7 +498,7 @@ async fn scenario(kind: &str) {
     claim_gates(&runtime, Gate::Open).await;
     assert!(writer.take_trace().is_empty());
     assert_eq!(Footprint::read(f.storage.as_ref()).await, committed);
-    assert_eq!(*notices.lock().unwrap(), expected);
+    assert_eq!(*trace.lock().unwrap(), [Observation::AckEntered]);
     assert!(real_spool.select_exact(record).await.unwrap().is_none());
     assert_eq!(runtime.shutdown().await.failed, 0);
     drop((runtime, ack, real_spool, writer));
