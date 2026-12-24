@@ -1,4 +1,6 @@
 //! What a start does with the finish spool before R41 judges a run (R101, R129).
+mod named;
+
 use super::*;
 use orch_core::store::{CommitEvidence, ReadSnapshot, WriteWork};
 
