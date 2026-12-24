@@ -5,6 +5,7 @@
 #[path = "../../orch-engine/tests/common/held_image.rs"]
 mod held_image;
 
+use orch_core::store::{Caller, EntityKind, Lane, Principal, StorageExt};
 use orch_daemon::{ImportOutcome, ImportRequest, import_offline};
 use orch_infra::data_dir::{DataDir, Holder, LockKind, paths::default_name};
 use orch_infra::sqlite::{
@@ -112,6 +113,18 @@ impl Fixture {
         fixture
     }
 
+    /// `mixed`, with the recorded pid of `run_named` that of this test process: a
+    /// local run that may still be at work (R119). The import asks only whether it
+    /// exists, so nothing is started and nothing happens to the process.
+    fn live_local() -> Self {
+        let fixture = Self::mixed();
+        let path = fixture.legacy.join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        state["running"]["tsk_named"]["pid"] = json!(std::process::id());
+        fixture.put("state.json", &state);
+        fixture
+    }
+
     fn state_hash(&self) -> String {
         format!(
             "{:x}",
@@ -138,6 +151,42 @@ impl Fixture {
             .unwrap()
             .execute_batch(statement)
             .unwrap();
+    }
+
+    /// The keys a fault trigger added to `daemon_config`, read cold.
+    fn amplified_keys(&self) -> i64 {
+        let data = self.lock();
+        let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM daemon_config WHERE key LIKE 'statement-amplify:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Delete imported Runs the way the daemon does, through the store port.
+    async fn delete_runs(&self, runs: &'static [&'static str]) {
+        let project = fs::read_to_string(self.source.join(".orch-project")).unwrap();
+        let caller = Caller {
+            project: project.trim().to_owned(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        };
+        let storage =
+            SqliteStorage::open(Arc::new(self.lock()), StorageOptions::default()).unwrap();
+        storage
+            .transaction(caller, Lane::Entities, move |unit| {
+                for run in runs {
+                    let record = unit.get(EntityKind::Run, run)?.unwrap();
+                    unit.delete(EntityKind::Run, run, record.revision)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
     }
 
     /// The owner's statements as a cold reader finds them: run id, the hash of the
@@ -185,6 +234,15 @@ impl Fixture {
     }
 
     async fn import(&self, names: &[&str], dry_run: bool, resume: bool) -> ImportOutcome {
+        self.run(names, dry_run, resume, false).await
+    }
+
+    /// The same import with `--yes`.
+    async fn import_confirmed(&self, names: &[&str], dry_run: bool, resume: bool) -> ImportOutcome {
+        self.run(names, dry_run, resume, true).await
+    }
+
+    async fn run(&self, names: &[&str], dry_run: bool, resume: bool, yes: bool) -> ImportOutcome {
         import_offline(
             ImportRequest {
                 source: self.source.clone(),
@@ -194,7 +252,7 @@ impl Fixture {
                 socket: Some(self.root.path().join("socket")),
                 dry_run,
                 resume,
-                confirm_preapproval: false,
+                confirm_preapproval: yes,
                 assume_stopped: names.iter().map(|name| (*name).to_owned()).collect(),
                 memory_limit: None,
             },
@@ -707,6 +765,8 @@ async fn a_statement_write_over_the_transaction_bound_rolls_back() {
     );
     assert_eq!(fixture.statements(), first);
     assert_eq!(fixture.rows(), before);
+    // The trigger's own writes went with the transaction.
+    assert_eq!(fixture.amplified_keys(), 0);
     fixture.sql("DROP TRIGGER amplify_statement");
     report(&fixture.import(&names, false, true).await, 0);
     assert_eq!(named(&fixture, &fixture.statements()), names);
@@ -716,24 +776,48 @@ async fn a_statement_write_over_the_transaction_bound_rolls_back() {
 #[tokio::test]
 async fn completed_verification_checks_statements_against_import_provenance() {
     let names = ["run_named", RUN];
-    for damage in [
-        "UPDATE import_manifest SET imported_at=0 WHERE entity='assume_stopped'",
-        "UPDATE import_manifest SET source_sha256=printf('%064d',0) WHERE entity='assume_stopped'",
-        "UPDATE import_manifest SET entity_id='run_absent'
-         WHERE entity='assume_stopped' AND entity_id='run_named'",
-    ] {
-        let fixture = Fixture::mixed();
-        report(&fixture.import(&names, false, false).await, 0);
-        fixture.sql(damage);
-        let damaged = fixture.rows();
-        let refused = fixture.import(&[], false, true).await;
-        report(&refused, 2);
-        assert!(
-            refused.detail.contains("completed import refused"),
-            "{damage}: {}",
-            refused.detail
-        );
-        assert_eq!(fixture.rows(), damaged, "{damage}");
+    // The check rests on what the import retained, so deleting the named Runs
+    // afterwards neither fails a sound import nor excuses a damaged one.
+    for deleted in [false, true] {
+        for damage in [
+            None,
+            Some("UPDATE import_manifest SET imported_at=0 WHERE entity='assume_stopped'"),
+            Some(
+                "UPDATE import_manifest SET source_sha256=printf('%064d',0)
+                 WHERE entity='assume_stopped'",
+            ),
+            Some(
+                "UPDATE import_manifest SET entity_id='run_absent'
+                 WHERE entity='assume_stopped' AND entity_id='run_named'",
+            ),
+        ] {
+            let fixture = Fixture::mixed();
+            report(&fixture.import(&names, false, false).await, 0);
+            if deleted {
+                fixture.delete_runs(&["run_named", RUN]).await;
+                let rows = fixture.rows();
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|row| row.starts_with(r#"["run","run_named""#)
+                            || row.starts_with(r#"["run","run_remote""#)),
+                    "{rows:?}"
+                );
+            }
+            if let Some(damage) = damage {
+                fixture.sql(damage);
+            }
+            let before = fixture.rows();
+            let replay = fixture.import(&[], false, true).await;
+            report(&replay, if damage.is_some() { 2 } else { 0 });
+            assert_eq!(
+                replay.detail.contains("completed import refused"),
+                damage.is_some(),
+                "{deleted} {damage:?}: {}",
+                replay.detail
+            );
+            assert_eq!(fixture.rows(), before, "{deleted} {damage:?}");
+        }
     }
     // The limit of that check: nothing else says the owner ever named a run, so a
     // statement that is gone altogether cannot be missed.
@@ -821,6 +905,119 @@ async fn remote_run_requires_its_own_explicit_acknowledgement() {
     let fixture = Fixture::new();
     assert_refused(&fixture, &[], "in_flight_remote", RUN).await;
     assert_refused(&fixture, &["run_other"], "in_flight_remote", RUN).await;
+}
+
+#[tokio::test]
+async fn a_live_local_run_is_refused_without_its_own_statement_and_confirmation() {
+    let fixture = Fixture::live_local();
+    // Another run's statement does not stand in for its own.
+    assert_refused(&fixture, &[RUN], "in_flight_live", "run run_named").await;
+
+    // Its statement alone, without `--yes`, writes nothing either.
+    let source = fixture.snapshot();
+    let unconfirmed = fixture.import(&["run_named", RUN], false, false).await;
+    let confirmations = &report(&unconfirmed, 2)["confirmations"];
+    assert_eq!(confirmations[0]["run_id"], "run_named");
+    assert_eq!(confirmations[0]["pid"], std::process::id());
+    // The dry run says that this import would refuse.
+    report(&fixture.import(&["run_named", RUN], true, false).await, 2);
+    // `--yes` names no run and clears no other refusal.
+    for (names, rule) in [
+        (&[RUN][..], "in_flight_live"),
+        (&["run_named"][..], "in_flight_remote"),
+    ] {
+        let refused = fixture.import_confirmed(names, false, false).await;
+        assert_eq!(report(&refused, 2)["refusals"]["listed"][0]["rule"], rule);
+    }
+    assert!(!fixture.data_home.exists());
+    assert!(!fixture.source.join(".orch-project").exists());
+    assert_eq!(fixture.snapshot(), source);
+}
+
+#[tokio::test]
+async fn yes_confirms_a_named_live_local_run_and_records_its_statement() {
+    let fixture = Fixture::live_local();
+    let source = fixture.snapshot();
+    let names = ["run_named", RUN];
+    let dry_run = report(&fixture.import_confirmed(&names, true, false).await, 0);
+    assert_eq!(dry_run["assumed_stopped"], json!(names));
+    assert!(!fixture.data_home.exists());
+    assert_eq!(fixture.snapshot(), source);
+
+    let result = fixture.import_confirmed(&names, false, false).await;
+    let accepted = report(&result, 0);
+    assert!(!result.unfinished);
+    assert_eq!(accepted["assumed_stopped"], json!(names));
+    // What was found is still shown, for the named live run alone. Whether its group
+    // was found too depends on whether the test process leads one.
+    let confirmations = accepted["confirmations"].as_array().unwrap();
+    assert_eq!(confirmations.len(), 1);
+    assert_eq!(confirmations[0]["run_id"], "run_named");
+    assert_eq!(confirmations[0]["pid"], std::process::id());
+    let found = confirmations[0]["found"].as_str().unwrap();
+    assert!(found.starts_with("the process "), "{found}");
+
+    // Read cold: all three were recovered, and only the named two carry a statement.
+    assert_eq!(named(&fixture, &fixture.statements()), names);
+    assert_eq!(
+        fixture.recorded("state_run"),
+        ["run_named", "run_plain", RUN]
+    );
+    let committed = fixture.rows();
+    for run in ["run_named", "run_plain"] {
+        let task = run.replace("run_", "tsk_");
+        let row = json!(["run", run, task, "agt_local", "cancelled", 2]).to_string();
+        assert!(committed.contains(&row), "{committed:?}");
+    }
+
+    // A completed replay needs neither the names nor `--yes`. It may sync the pointer;
+    // the destination rows and the source bytes stay unchanged.
+    report(&fixture.import(&[], false, true).await, 0);
+    assert_eq!(fixture.rows(), committed);
+    assert_eq!(fixture.snapshot(), source);
+}
+
+#[tokio::test]
+async fn resume_of_a_live_local_run_needs_its_name_and_yes_again() {
+    // Stopped after the first state group, and after every state group.
+    for (trigger, recorded) in [
+        (
+            "CREATE TRIGGER stop_import BEFORE INSERT ON import_manifest
+             WHEN NEW.entity='state_run' AND NEW.entity_id='run_remote'
+             BEGIN SELECT RAISE(ABORT,'synthetic state group failure'); END;",
+            &["run_named"][..],
+        ),
+        (
+            "CREATE TRIGGER stop_import BEFORE INSERT ON import_manifest
+             WHEN NEW.entity='legacy_file_v1'
+             BEGIN SELECT RAISE(ABORT,'synthetic completion failure'); END;",
+            &["run_named", RUN][..],
+        ),
+    ] {
+        let fixture = Fixture::live_local();
+        let source = fixture.snapshot();
+        let names = ["run_named", RUN];
+        fixture.prepare_destination().await;
+        fixture.sql(trigger);
+        let stopped = fixture.import_confirmed(&names, false, true).await;
+        report(&stopped, 1);
+        assert!(stopped.unfinished);
+        let first = fixture.statements();
+        assert_eq!(named(&fixture, &first), recorded);
+        fixture.sql("DROP TRIGGER stop_import");
+
+        // A retained statement does not stand in for the name or for `--yes`.
+        let prefix = fixture.rows();
+        report(&fixture.import_confirmed(&[RUN], false, true).await, 2);
+        report(&fixture.import(&names, false, true).await, 2);
+        assert_eq!(fixture.rows(), prefix);
+
+        report(&fixture.import_confirmed(&names, false, true).await, 0);
+        let resumed = fixture.statements();
+        assert_eq!(named(&fixture, &resumed), names);
+        assert_eq!(resumed[0], first[0]);
+        assert_eq!(fixture.snapshot(), source);
+    }
 }
 
 async fn assert_refused(fixture: &Fixture, names: &[&str], rule: &str, message: &str) {

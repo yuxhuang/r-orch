@@ -684,7 +684,8 @@ bounded transaction after the daemon's state checks. Completed verification uses
 retained statement's positive recording time, the same project's retained `state.json`
 hash and that project's recovery proof for the run. It can detect inconsistent surviving
 rows. A wholly missing statement cannot be inferred. Completed replay can repair a missing
-pointer and creates no statements. Live-local confirmation remains open under #1152.
+pointer and creates no statements. A named local run whose process or group still exists
+needs `--yes` too (#1152; no typed prompt; Linux CI qualification is pending).
 
 The previous importer refuses an unfinished destination containing this family. To roll
 back, keep the unfinished destination intact and start a fresh import from the untouched

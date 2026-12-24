@@ -2164,7 +2164,8 @@ import's progress, and the importer never repairs existing entries.
 ## An older importer refuses an unfinished R119 import
 
 **Draft #1156.** The catch-up write and verification repairs are implemented. Linux CI
-qualification is pending. Live-local confirmation remains open under #1152.
+qualification is pending. A named local run whose process or group still exists also needs
+`--yes`, on a resume too (#1152).
 
 When an unfinished destination contains an `assume_stopped` manifest row, an older
 importer that lacks the family refuses `--resume`. The import result reports

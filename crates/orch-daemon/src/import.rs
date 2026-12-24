@@ -1169,6 +1169,7 @@ async fn execute(
     options.scratch_exclusions = scratch_exclusions;
     options.scratch_candidates = scratch_candidates;
     options.assume_stopped = request.assume_stopped.iter().cloned().collect();
+    options.confirmed = request.confirm_preapproval;
     options.cancel = cancel.clone();
     let prepared =
         match preflight::prepare_offline(source.clone(), options, Arc::new(preflight::SystemProbe))
@@ -1234,7 +1235,11 @@ async fn execute(
         }
         Err(RenderError::Encode) => return outcome(2, "cannot encode source report"),
     };
-    if prepared.report.refused() || !prepared.report.confirmations.is_empty() {
+    // R119: a named local run that may still be at work goes on only with `--yes`, which
+    // confirms it and clears no refusal.
+    if prepared.report.refused()
+        || (!prepared.report.confirmations.is_empty() && !request.confirm_preapproval)
+    {
         result.detail = "source refused; no import batches admitted".into();
         if let Some(refusal) = report_memory_refusal(&prepared.report) {
             result.detail = PRE_WRITE_MEMORY.into();
