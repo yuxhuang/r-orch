@@ -251,7 +251,9 @@ across a crash, lists that do not load everything, and a retried request that ru
     owner's answer to AP12 keeps R42), so time alone shows nothing here, and the alternative waits for 1.5.
     A restore replaces the state in steps that a stop cannot leave half done unseen (R138). The whole
     restored state is first built under a scratch name: the database already carries the new lineage and
-    generation and has every lease of the backup ended, and the spool is empty. A synced marker is then
+    generation and has every lease of the backup ended, and the spool is empty. A database-only restore,
+    of the copy made before a migration, is the exception for `blobs/` and `repos/`: it keeps the live
+    ones, and no step stages, moves or removes them (R76, R124, R138). A synced marker is then
     written, the replaced state is moved aside and the staged state moved in by renames in a fixed order,
     and the marker is removed last. The marker is published whole, by a temporary file, a sync and a
     rename, for its first version and for the change of direction alike, so that a stop never leaves a
@@ -268,13 +270,16 @@ across a crash, lists that do not load everything, and a retried request that ru
     While the marker exists nothing starts; `orch db restore --continue`
     finishes the restore and `--abandon` puts the replaced state back, byte for byte. An abandonment
     that was stopped during its cleanup, with the replaced state whole at the live names, is finished
-    by `--abandon` whatever is left of the scratch directory; an abandonment is refused for a scratch
+    by `--abandon` whatever is left of the scratch directory. For a database-only restore it first
+    requires that the scratch directory has no entry at either kept name, `blobs` or `repos`, whether a
+    directory or anything else. The rest is removed unread. An abandonment is refused for a scratch
     directory that is gone only while the direction is still `forward`. All of this is promised for a
     stop of the process. After a loss of power it holds as far as the platform's sync had reached the
     medium: the spec names the call meant for each platform, proves none, and lists what can then be
     found, among it a state that no start recognises. A restore needs free
     space of the backup's size above the disk floor. So a database of one state never serves beside the
-    blobs or the repositories of the other, and a backup's leases are never active at a live name. What a
+    blobs or the repositories of the other, apart from those that a database-only restore keeps, and a
+    backup's leases are never active at a live name. What a
     restore does with a workspace that already stands is not part of this and stays the owner's (decision
     20).
 

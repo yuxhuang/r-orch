@@ -4,6 +4,7 @@ use super::super::{
     swap::{Record, Step, swap, swap_at},
 };
 use super::*;
+use crate::sqlite::entity_router::{EntityRead, Family};
 
 const MARKER: &str = "restore-in-progress";
 /// A scratch name of the form the marker holds, unlike the staging tests' one.
@@ -834,6 +835,16 @@ async fn a_full_restore_stages_and_marks_both_directories_even_when_empty() {
     assert_eq!([marker.staged[3], marker.staged[4]], [true, true]);
 }
 
+/// Read a run of project `p` as a pooled read does. The storage port folds the
+/// cause of a failed read into one backend error, so this stops below it.
+fn read_run(data: &DataDir) -> Result<Option<orch_core::store::Record>> {
+    let mut conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+    let tx = conn.transaction().unwrap();
+    let blobs = DiskBlobStore::open(data.root()).unwrap();
+    let caller = caller("p");
+    EntityRead::reader(&tx, &caller, &blobs, FailureState::new()).get(Family::Run, "run_test1")
+}
+
 /// What R138 says of a kept directory that somebody removes: the layout table
 /// accepts it, the lock makes it again, and only what needs an object notices.
 #[tokio::test]
@@ -842,6 +853,10 @@ async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_ob
         temp: _temp, data, ..
     } = Fixture::new().await;
     let root = data.database_path().parent().unwrap().to_owned();
+    // Both pass while the objects are there, so a failure below is the removal's.
+    let read = read_run(&data);
+    assert!(matches!(read, Ok(Some(_))), "{read:?}");
+    backup::copy(&data, &DeletionExclusion::default(), 6).unwrap();
     drop(data);
     for member in KEPT {
         fs::remove_dir_all(root.join(member)).unwrap();
@@ -851,13 +866,28 @@ async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_ob
     assert!(names(&root.join("blobs/sha256")).is_empty());
     assert!(names(&root.join("repos")).is_empty());
 
+    // Opening the storage reads no object, so it does not notice.
     let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
-    let read = storage
-        .transaction(caller("p"), Lane::Maintenance, |u| {
-            u.get(EntityKind::Run, "run_test1").map(drop)
-        })
-        .await;
-    assert!(read.is_err(), "{read:?}");
     storage.close().await.unwrap();
-    assert!(backup::copy(&data, &DeletionExclusion::default(), 6).is_err());
+    let read = read_run(&data);
+    assert!(
+        matches!(
+            read,
+            Err(SqliteError::EntityCorrupt {
+                family: "run",
+                check: "prompt object",
+                ..
+            })
+        ),
+        "{read:?}"
+    );
+    let copied = backup::copy(&data, &DeletionExclusion::default(), 7);
+    assert!(
+        matches!(
+            &copied,
+            Err(SqliteError::Confined(ConfinedError::Io(error)))
+                if error.kind() == io::ErrorKind::NotFound
+        ),
+        "{copied:?}"
+    );
 }
