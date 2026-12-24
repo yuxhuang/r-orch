@@ -54,11 +54,16 @@ pub struct Completion {
     pub next_due_at: i64,
 }
 
-/// Why a pass did not complete. The job keeps its old due time.
+/// Why a pass yielded no [`Completion`]. The job keeps its old due time.
+///
+/// Neither variant means that nothing was deleted. What a failing pass
+/// committed stays committed.
 #[derive(Debug, thiserror::Error)]
 pub enum PruneError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Found only after the storage pass succeeded: its deletions may already
+    /// be committed, and their counts are not returned.
     #[error("the next event prune is past the largest timestamp")]
     DueOutOfRange,
 }
@@ -182,5 +187,7 @@ mod tests {
         let pruner = Scripted::new(&clock, i64::MAX - DAY + 1);
         let got = run(&pruner, &clock, owner(), Retention::default()).await;
         assert!(matches!(got, Err(PruneError::DueOutOfRange)), "{got:?}");
+        // The refusal follows the storage pass, which may have deleted.
+        assert_eq!(pruner.asked.lock().unwrap().len(), 1);
     }
 }
