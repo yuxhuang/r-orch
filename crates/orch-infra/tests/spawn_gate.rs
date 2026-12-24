@@ -710,6 +710,19 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
 #[test]
 fn a_test_that_borrows_a_counted_constructor_is_named() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // R39 borrows the native process gate for both Git and the offline CLI.
+    // The observer owns the child's exit and confines the environment.
+    let imported_r39 = tokens(&std::fs::read_to_string(crates.join(
+        "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/cascade_events/replay/imported.rs",
+    )).unwrap());
+    assert_eq!(
+        imported_r39
+            .windows(6)
+            .filter(|window| *window == ["gated_processes", "(", ")", ".", "spawn", "("])
+            .count(),
+        1,
+        "the imported R39 fixture has one gated CLI and Git launch site"
+    );
     for (file, test, _, _) in BORROWED {
         assert!(
             BORROWERS.iter().any(|(borrower, _, _)| borrower == file),

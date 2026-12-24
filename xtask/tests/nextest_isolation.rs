@@ -103,6 +103,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        IMPORTED_R39,
+        Verdict::Scoped(
+            "the offline CLI and Git use a cleared environment and fixture-owned directories. \
+             The fixture waits for its own gated child, signals only through that child's owner, \
+             and checks process working directories only against its private fixture root",
+        ),
+    ),
+    (
         "crates/orch-engine/src/orchestrator/lifecycle_v2/start/tests.rs",
         Verdict::Scoped(
             "the Linux reconciliation controls open /proc/<pid>/stat only for their own direct \
@@ -699,6 +707,8 @@ fn hits(lines: &[String]) -> Vec<usize> {
         .collect()
 }
 
+const IMPORTED_R39: &str = "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/cascade_events/replay/imported.rs";
+
 const R37_USAGE: &str =
     "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/interrupted_usage.rs";
 const WATCH_SHUTDOWN: &str = "crates/orch-cli/tests/watch_shutdown.rs";
@@ -1009,7 +1019,28 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
         if path == RETRY_DIAGNOSTICS {
             assert_retry_descriptor_scope(lines);
         }
-        let found = hits(lines);
+        let mut found = hits(lines);
+        if path == IMPORTED_R39 {
+            let [start] = lines
+                .iter()
+                .enumerate()
+                .filter_map(|(n, line)| {
+                    (line.trim() == "let child = gated_processes()").then_some(n + 1)
+                })
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("{path}: expected one reviewed child launch");
+            };
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|line| lines[line - 1].trim())
+                    .collect::<Vec<_>>(),
+                [r#"let remaining: Vec<_> = fs::read_dir("/proc")"#],
+                "{path}: only the fixture working-directory inventory is reviewed"
+            );
+            found.push(start);
+        }
         if path == NATIVE_STORAGE {
             assert_native_storage_registry_scope(lines, &found);
         }
