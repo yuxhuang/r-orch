@@ -25,6 +25,12 @@ attempts, measurements and blocked verdicts remain evidence of their original he
 
 ## Decision
 
+The 2026-12-24 [packed-backup decision](0017-sqlite-storage.md#packed-backup-for-export-owner-2026-12-24)
+supersedes only this ADR's export-import clauses. The export SQLite heap cap, its diagnostic tie
+rule, the atomic/no-resume rule, T23's use of this budget and the export-specific proof
+obligations below are historical. Archive import follows R113–R115 and R138. The selected limit,
+default, diagnostics, resume and verification rules for legacy directory import still apply.
+
 1. Propose `orch import --memory-limit-bytes <BYTES>` for import, dry run and resume. Omission selects
    1,073,741,824 bytes (1 GiB); keep the owner's `1GB` wording above. Accept one ASCII decimal integer
    in 1..9,223,372,036,854,775,807, with checked parsing/conversions. Invalid arguments exit 2 before

@@ -658,7 +658,11 @@ per data directory. Take a consistent SQLite copy, the blobs it names, and one m
 file hashes. Export packs it into an uncompressed 0600 archive and gives one line of notice.
 Import into a data directory without a database uses confined extraction, the exact backup
 layout and hash verification, followed by restore with confirmation and a new lineage.
-The whole database carries SQL history, which grants no old-lineage authority.
+Preflight both discovery entries and bind the authorized destination project directory in the
+staged database. The backed-up path stays in the snapshot and grants no filesystem authority.
+Keep the seven-member restore and complete the record and pointer under its durable marker.
+Only recovery of that same marked import may continue after database installation. The whole
+database carries SQL history, which grants no old-lineage authority.
 [The storage spec](../specs/2026-11-20-sqlite-storage.md#an-export-file) specifies R80 and R113 to R115.
 
 ## Alternatives considered
