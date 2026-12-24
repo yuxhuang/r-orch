@@ -17,7 +17,7 @@ use orch_core::{
 };
 
 use super::owner::{Disposition, Owner, Report};
-use super::owner_tests::{CommitFault, spool, synthetic_sqlite};
+use super::owner_tests::{CommitFault, MeasuringWriter, spool, synthetic_sqlite};
 use super::tests::seed_for;
 use super::*;
 use crate::{
@@ -355,45 +355,105 @@ async fn permanent_failure_and_its_cascade_are_one_transaction() {
     }
 }
 
+async fn seed_large_cascade(s: &dyn Storage) {
+    write(s, |unit| {
+        // A cycle through every row, with the root edge duplicated.
+        for n in 0..1001 {
+            let previous = format!("dep{:04}", if n == 0 { 1000 } else { n - 1 });
+            unit.create(dependent(
+                &format!("dep{n:04}"),
+                TaskStatus::Todo,
+                &[ROOT, ROOT, previous.as_str()],
+            ))?;
+        }
+        // One in the middle is leased, so the unit passes it over.
+        unit.claim_lease(
+            &NewLease {
+                task: "dep0500".into(),
+                agent: "agt_owned".into(),
+                run: "run_owned".into(),
+            },
+            0,
+        )?;
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_cascade_over_1000_rows_is_still_one_transaction() {
     for kind in ["file", "sqlite"] {
         let f = Fixture::new(kind).await;
         let s = f.storage.as_ref();
         let record = last_attempt(s).await;
-        write(s, |unit| {
-            // A cycle through every row, with the root edge duplicated.
-            for n in 0..1001 {
-                let previous = format!("dep{:04}", if n == 0 { 1000 } else { n - 1 });
-                unit.create(dependent(
-                    &format!("dep{n:04}"),
-                    TaskStatus::Todo,
-                    &[ROOT, ROOT, previous.as_str()],
-                ))?;
-            }
-            // One in the middle is leased, so the unit passes it over.
-            unit.claim_lease(
-                &NewLease {
-                    task: "dep0500".into(),
-                    agent: "agt_owned".into(),
-                    run: "run_owned".into(),
-                },
-                0,
-            )?;
-            Ok(())
-        })
-        .await;
+        seed_large_cascade(s).await;
         let reached: BTreeSet<String> = (0..1001)
             .filter(|&n| n != 500)
             .map(|n| format!("dep{n:04}"))
             .collect();
         let before = state(s).await;
 
-        let attempt = rolled_back_then_finished(&f, &record).await;
+        let late = LateFailure(f.storage.clone());
+        assert!(
+            finish_attempt(&late, caller(), record.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(state(s).await, before);
 
+        let metric = f.sqlite.as_ref().map(|sql| sql.failure_state());
+        let count_before = metric
+            .as_ref()
+            .map(|state| state.writer_txn_over_bound_total());
+        let attempt = finish_attempt(s, caller(), record.clone()).await.unwrap();
+        if let Some((metric, count_before)) = metric.zip(count_before) {
+            let count_after = metric.writer_txn_over_bound_total();
+            eprintln!("SQLite ordinary cascade counter: {count_before} -> {count_after}");
+            assert_eq!(count_after - count_before, 1);
+        }
+
+        assert!(matches!(attempt.outcome, FinishOutcome::Finished(_)));
         assert_announced(&attempt.events, &reached);
-        assert_cascaded(&before, &state(s).await, &reached);
+        let after = state(s).await;
+        assert_cascaded(&before, &after, &reached);
+        let replay = finish_attempt(s, caller(), record).await.unwrap();
+        assert!(!matches!(replay.outcome, FinishOutcome::Finished(_)));
+        assert!(replay.events.is_empty());
+        assert_eq!(state(s).await, after);
     }
+}
+
+#[tokio::test]
+async fn sqlite_measures_actual_cascade_writes_against_a_matched_finish() {
+    let mut rows = [0; 2];
+    for (index, cascade) in [false, true].into_iter().enumerate() {
+        let fixture = Fixture::new("sqlite").await;
+        let sqlite = fixture.sqlite.as_ref().unwrap();
+        let record = last_attempt(sqlite).await;
+        if cascade {
+            seed_large_cascade(sqlite).await;
+        }
+        let writer = MeasuringWriter {
+            sqlite: sqlite.clone(),
+            accounting: Mutex::new(None),
+        };
+        let metric = sqlite.failure_state();
+        let before = metric.writer_txn_over_bound_total();
+        let result = finish_attempt(&writer, caller(), record).await.unwrap();
+        assert!(matches!(result.outcome, FinishOutcome::Finished(_)));
+        assert_eq!(result.events.len(), if cascade { 2000 } else { 0 });
+        let accounting = writer.accounting.into_inner().unwrap().unwrap();
+        let delta = metric.writer_txn_over_bound_total() - before;
+        eprintln!("SQLite finish with cascade={cascade}: {accounting:?}, counter delta {delta}");
+        assert_eq!(delta, u64::from(accounting.over_bound));
+        rows[index] = accounting.rows;
+        sqlite.close().await.unwrap();
+    }
+    let [finish_only, cascade] = rows;
+    assert!(finish_only > 0 && finish_only <= 1000);
+    // The 1,000 unleased dependents each update a task, replace its detail
+    // and replace two dependency edges. The leased row contributes no writes.
+    assert_eq!(cascade - finish_only, 1000 * 7);
 }
 
 #[tokio::test]

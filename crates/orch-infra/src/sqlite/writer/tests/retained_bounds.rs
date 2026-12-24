@@ -115,6 +115,60 @@ fn elapsed_work_alone_counts_one_indivisible_transaction_across_busy_commits() {
 }
 
 #[test]
+fn actual_sqlite_changes_and_active_work_cross_only_strict_writer_bounds() {
+    let (_root, data) = test_data();
+    let mut connection =
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    connection
+        .execute_batch("CREATE TABLE sample(id INTEGER PRIMARY KEY) STRICT")
+        .unwrap();
+    let gate = Gate::install(&mut connection).unwrap();
+    let state = FailureState::new();
+    let start = Instant::now();
+    let mut last = 0_i64;
+    for (rows, work_ms, expected_delta) in [
+        (1, 2, 0),
+        (1000, 2, 0),
+        (1001, 2, 1),
+        (1, 20, 0),
+        (1, 21, 1),
+    ] {
+        let first = last + 1;
+        last += rows;
+        let episode = Episode::new(state.clone(), None);
+        let before = state.writer_txn_over_bound_total();
+        accounting_clock::with_time(start, || {
+            execute_episode(
+                &mut connection,
+                &gate,
+                &state,
+                &episode,
+                &|| start,
+                &|_| panic!("uncontended writer unexpectedly retried"),
+                |tx| {
+                    tx.execute(
+                        "WITH RECURSIVE ids(id) AS (VALUES(?1) UNION ALL
+                           SELECT id + 1 FROM ids WHERE id < ?2)
+                         INSERT INTO sample SELECT id FROM ids",
+                        [first, last],
+                    )?;
+                    accounting_clock::advance(Duration::from_millis(work_ms));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        let (outcome, _, accounting) = episode.snapshot();
+        assert_eq!(outcome, WriteOutcome::Committed);
+        assert_eq!(accounting.rows, u64::try_from(rows).unwrap());
+        assert_eq!(accounting.work, Duration::from_millis(work_ms));
+        assert_eq!(accounting.over_bound, expected_delta != 0);
+        assert_eq!(state.writer_txn_over_bound_total() - before, expected_delta);
+        assert_eq!(count(&connection), last);
+    }
+}
+
+#[test]
 fn busy_commit_wait_is_excluded_from_one_row_transaction_work() {
     let (_root, data) = test_data();
     let mut connection =

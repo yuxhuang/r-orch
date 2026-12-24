@@ -1283,6 +1283,48 @@ async fn release_only_preserves_outcome_but_commits_the_final_collector_gap_with
     }
 }
 
+// Take a receipt from the retained writer for the exact callback handed off by
+// finish_attempt. The ordinary daemon-owned path is exercised separately above.
+pub(super) struct MeasuringWriter {
+    pub(super) sqlite: SqliteStorage,
+    pub(super) accounting: std::sync::Mutex<Option<orch_infra::sqlite::WriteAccounting>>,
+}
+
+#[async_trait::async_trait]
+impl Storage for MeasuringWriter {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        self.sqlite.read(caller).await
+    }
+
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
+        panic!("a finish is a daemon-owned write")
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> Result<()> {
+        let receipt = self
+            .sqlite
+            .retained_write(caller, lane, None)
+            .attempt(work)
+            .await?;
+        receipt.result?;
+        assert_eq!(receipt.outcome, orch_infra::sqlite::WriteOutcome::Committed);
+        assert!(
+            self.accounting
+                .lock()
+                .unwrap()
+                .replace(receipt.accounting)
+                .is_none()
+        );
+        Ok(())
+    }
+}
+
 // These observers forward the consumer's actual callback and evidence unchanged.
 // The fault belongs to the real SQLite writer, never to a scripted receipt.
 struct SettlementStorage {
