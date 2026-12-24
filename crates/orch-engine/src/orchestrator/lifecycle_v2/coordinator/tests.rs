@@ -55,6 +55,7 @@ async fn cascade_dependencies(f: &Fixture, root: &std::path::Path) -> Dependenci
 
 mod cascade_events;
 pub(super) mod disposal;
+mod done_removal;
 mod elapsed_stop;
 mod event_numbering;
 mod grace_waits;
@@ -8102,20 +8103,42 @@ mod file_native {
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use std::path::PathBuf;
 
-    #[derive(Clone, Copy)]
-    enum Store {
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Store {
         File,
         #[allow(dead_code, reason = "the signed N-WS1 fixture selects this branch")]
         Sqlite,
     }
 
-    struct NativeFixture {
+    pub(super) struct NativeFixture {
         root: tempfile::TempDir,
         holder: Holder,
     }
 
     impl NativeFixture {
-        fn new() -> Self {
+        fn holder() -> Holder {
+            Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "fixture".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic".into(),
+            }
+        }
+
+        pub(super) fn root_path(&self) -> &Path {
+            self.root.path()
+        }
+
+        /// Custody of a fixture another process built.
+        pub(super) fn acquire_at(root: &Path) -> Arc<DataDir> {
+            Arc::new(
+                DataDir::acquire(&root.join("data"), &Self::holder())
+                    .expect("exclusive fixture DataDir custody"),
+            )
+        }
+
+        pub(super) fn new() -> Self {
             use std::os::unix::fs::PermissionsExt;
             let mut root = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
@@ -8178,39 +8201,42 @@ mod file_native {
             }
             Self {
                 root,
-                holder: Holder {
-                    kind: LockKind::Daemon,
-                    pid: std::process::id(),
-                    started_at: "fixture".into(),
-                    binary_version: "test".into(),
-                    executable: "/synthetic".into(),
-                },
+                holder: Self::holder(),
             }
         }
 
-        fn data(&self) -> PathBuf {
+        pub(super) fn data(&self) -> PathBuf {
             self.root.path().join("data")
         }
 
-        fn file_root(&self) -> PathBuf {
+        pub(super) fn file_root(&self) -> PathBuf {
             self.data().join("file-native")
         }
 
-        fn acquire(&self) -> Arc<DataDir> {
+        pub(super) fn acquire(&self) -> Arc<DataDir> {
             Arc::new(
                 DataDir::acquire(&self.data(), &self.holder)
                     .expect("exclusive fixture DataDir custody"),
             )
         }
 
-        async fn build(
+        pub(super) async fn build(
             &self,
             store: Store,
             data: Arc<DataDir>,
             probe: Arc<BoundProbe>,
             gate: Option<Arc<HoldGate>>,
         ) -> Built {
-            let root = self.root.path();
+            Self::build_at(self.root.path(), store, data, probe, gate).await
+        }
+
+        pub(super) async fn build_at(
+            root: &Path,
+            store: Store,
+            data: Arc<DataDir>,
+            probe: Arc<BoundProbe>,
+            gate: Option<Arc<HoldGate>>,
+        ) -> Built {
             let environment = orch_infra::process::EnvSnapshot {
                 base: vec![
                     ("HOME".into(), root.as_os_str().into()),
@@ -8298,12 +8324,83 @@ mod file_native {
         }
     }
 
-    enum Built {
+    pub(super) enum Built {
         File(FileInactive),
         Sqlite(Box<Inactive>),
     }
 
+    /// A fixture's store opened with no runtime over it.
+    pub(super) struct Cold {
+        storage: Arc<dyn Storage>,
+        sqlite: Option<SqliteStorage>,
+        file_root: PathBuf,
+    }
+
+    impl Cold {
+        /// The head restart session as stored. A cold File store has no session
+        /// of its own and refuses the transaction read, so it is read back.
+        pub(super) async fn session(&self) -> orch_core::store::leases::restart::RestartSession {
+            if self.sqlite.is_some() {
+                return super::x6_stored_session(self.storage()).await;
+            }
+            let restart = FileStorage::new(&self.file_root)
+                .restart_readback(caller())
+                .await
+                .unwrap();
+            let last = restart.history.last().unwrap();
+            assert_eq!(restart.head, Some(last.sequence));
+            last.session()
+        }
+
+        pub(super) fn storage(&self) -> &dyn Storage {
+            self.storage.as_ref()
+        }
+
+        pub(super) async fn close(self) {
+            if let Some(sqlite) = self.sqlite {
+                sqlite.close().await.unwrap();
+            }
+        }
+    }
+
+    pub(super) async fn cold_storage(store: Store, data: &Arc<DataDir>, file_root: &Path) -> Cold {
+        match store {
+            Store::File => Cold {
+                storage: Arc::new(FileStorage::new(file_root)),
+                sqlite: None,
+                file_root: file_root.into(),
+            },
+            Store::Sqlite => {
+                let sqlite = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+                Cold {
+                    storage: Arc::new(sqlite.clone()),
+                    sqlite: Some(sqlite),
+                    file_root: file_root.into(),
+                }
+            }
+        }
+    }
+
     impl Built {
+        pub(super) fn lifecycle(&self) -> &Lifecycle {
+            match self {
+                Self::File(file) => &file.lifecycle,
+                Self::Sqlite(sqlite) => &sqlite.lifecycle,
+            }
+        }
+
+        pub(super) async fn close(self) {
+            match self {
+                Self::File(file) => file.shutdown().await.unwrap(),
+                Self::Sqlite(sqlite) => {
+                    sqlite.lifecycle.shutdown().await;
+                    let storage = sqlite.storage.clone();
+                    drop(sqlite);
+                    storage.close().await.unwrap();
+                }
+            }
+        }
+
         fn file(self) -> FileInactive {
             match self {
                 Self::File(file) => file,
@@ -8443,7 +8540,12 @@ mod file_native {
         }
     }
 
-    async fn replay(lifecycle: &Lifecycle, probe: &BoundProbe, request: &Request, run: &str) {
+    pub(super) async fn replay(
+        lifecycle: &Lifecycle,
+        probe: &BoundProbe,
+        request: &Request,
+        run: &str,
+    ) {
         let dispatch = Dispatch {
             task: request.task.clone(),
             agent: request.agent.clone(),
