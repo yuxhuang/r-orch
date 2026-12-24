@@ -22,7 +22,7 @@ use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
 use tempfile::TempDir;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 /// Late enough that dispatch work waiting since zero is past its ten minutes.
 const T: i64 = 1_000_000;
@@ -153,6 +153,8 @@ on_both_stores!(
     abandoned_expiry_holds_sighting_until_rollback,
     retirement_discards_pending_work_and_fences_a_replacement,
     retirement_cancels_sampling_and_queued_work,
+    sampler_deadline_releases_queued_expiry_without_applying_the_sample,
+    retirement_drains_expiry_receipt_before_replacement,
     same_subject_waits_before_sighting_while_other_subjects_progress,
     refused_write_rolls_back_before_next_observation,
     acknowledging_a_resolved_item_does_not_block_a_recurrence,
@@ -1210,6 +1212,139 @@ async fn retirement_cancels_sampling_and_queued_work(store: Store) {
         );
     }
     assert!(rows(store.port(), "").await.is_empty());
+}
+
+async fn sampler_deadline_releases_queued_expiry_without_applying_the_sample(store: Store) {
+    let held = Arc::new(Held::new(store.shared()));
+    // Three setup evaluations, the expiry and the last dispatch evaluation.
+    held.release.add_permits(5);
+    held.receipt.add_permits(5);
+    let evaluator = persist::Evaluator::new(held.clone(), principal());
+    Kind::Disk.evaluate(&evaluator, true, T).await.unwrap();
+    let resolved = Kind::Disk
+        .evaluate(&evaluator, false, T + 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let open = Kind::Disk
+        .evaluate(&evaluator, true, T + 2)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sampling = Semaphore::new(0);
+    let deadline = Semaphore::new(0);
+    let (late_sample, sample) = oneshot::channel();
+    let mut sample = Some(sample);
+    let mut evaluation = Box::pin(evaluator.disk_floor(DiskSubject::DataDirectory, async || {
+        let sample = sample.take().expect("only one sample");
+        sampling.add_permits(1);
+        // The caller's deadline, advanced by the test independently of the probe.
+        tokio::select! {
+            biased;
+            permit = deadline.acquire() => {
+                permit.unwrap().forget();
+                Err(orch_core::Error::other("test sampler deadline elapsed").into())
+            }
+            result = sample => Ok(result.expect("probe result")),
+        }
+    }));
+    tokio::select! {
+        () = signal(&sampling) => {},
+        result = &mut evaluation => panic!("sample did not wait: {result:?}"),
+    }
+    let mut expiry = Box::pin(evaluator.expire("", T + 4, 1));
+    assert!(futures::poll!(&mut expiry).is_pending());
+    let submitted = held.arrived.available_permits();
+    assert_eq!(rows(store.port(), "").await, [resolved, open.clone()]);
+    // Give a submitted expiry a turn on the current-thread runtime.
+    tokio::task::yield_now().await;
+    assert_eq!(
+        held.arrived.available_permits(),
+        submitted,
+        "expiry reached the writer before the sampler deadline"
+    );
+
+    deadline.add_permits(1);
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, evaluation.as_mut())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string(),
+        "test sampler deadline elapsed"
+    );
+    // The late healthy sample would resolve the open item if it were applied.
+    assert!(late_sample.send((space(50), T + 3)).is_err());
+    assert_eq!(
+        tokio::time::timeout(PATIENCE, expiry)
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert_eq!(held.arrived.available_permits(), submitted + 1);
+    assert_eq!(rows(store.port(), "").await, [open]);
+
+    let unrelated =
+        tokio::time::timeout(PATIENCE, Kind::Dispatch.evaluate(&evaluator, true, T + 5))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    assert_eq!(rows(store.port(), PROJECT).await, [unrelated]);
+}
+
+async fn retirement_drains_expiry_receipt_before_replacement(store: Store) {
+    let initial = store.evaluator();
+    Kind::Disk.evaluate(&initial, true, T).await.unwrap();
+    Kind::Disk.evaluate(&initial, false, T + 1).await.unwrap();
+    drop(initial);
+
+    let held = Arc::new(Held::new(store.shared()));
+    let old = persist::Evaluator::new(held.clone(), principal());
+    {
+        let mut expiry = Box::pin(old.expire("", T + 2, 1));
+        tokio::select! {
+            () = signal(&held.arrived) => {},
+            result = &mut expiry => panic!("expiry did not wait: {result:?}"),
+        }
+        held.release.add_permits(1);
+        signal(&held.committed).await;
+        assert!(rows(store.port(), "").await.is_empty());
+
+        let mut queued = Box::pin(old.disk_floor(DiskSubject::DataDirectory, async || {
+            panic!("queued evaluation sampled during expiry settlement");
+        }));
+        assert!(futures::poll!(&mut queued).is_pending());
+        let mut shutdown = Box::pin(old.retire());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        assert_eq!(
+            tokio::time::timeout(PATIENCE, queued)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string(),
+            "attention evaluator retired"
+        );
+        // The daemon still owns the write after the expiry waiter is dropped.
+        drop(expiry);
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        held.receipt.add_permits(1);
+        tokio::time::timeout(PATIENCE, shutdown).await.unwrap();
+    }
+    drop(old);
+    drop(held);
+
+    let store = store.reopen().await;
+    assert!(rows(store.port(), "").await.is_empty());
+    let current = store.evaluator();
+    let opened = Kind::Disk
+        .evaluate(&current, true, T + 3)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows(store.port(), "").await, [opened]);
 }
 
 async fn same_subject_waits_before_sighting_while_other_subjects_progress(store: Store) {
