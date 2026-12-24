@@ -661,6 +661,59 @@ async fn p8_a_shortened_page_resumes_from_every_kind_of_cursor() {
     }
 }
 
+/// P8: the timed SQLite cursor anchors on the row that fits in the reply.
+#[tokio::test]
+async fn p8_shortened_context_pages_resume_from_each_emitted_anchor_kind() {
+    let keys = [
+        "a".to_owned(),
+        "b".repeat(2_000),
+        "c".repeat(70_000),
+        "d".to_owned(),
+    ];
+    let value = "a".repeat(600_000);
+    // The two values alone exceed the frame cap for every adjacent pair.
+    assert!(2 * value.len() > MAX_FRAME_BYTES);
+    let db = db(keys
+        .iter()
+        .rev()
+        .map(|key| row("context", key, &value))
+        .collect())
+    .await;
+    let mut cursor = None;
+
+    for (index, (key, expected_kind)) in keys
+        .iter()
+        .zip([Some("01"), Some("02"), Some("03"), None])
+        .enumerate()
+    {
+        let request = list("context.list", 2, cursor.as_deref());
+        let page = answer(&list_as(&db.storage, &me(), &request).await.unwrap());
+
+        one_line(&page);
+        assert_eq!(ids(&page.result), [key.as_str()], "Context page {index}");
+        assert_eq!(
+            page.result["items"][0]["value"].as_str(),
+            Some(value.as_str())
+        );
+
+        cursor = page
+            .result
+            .get("next_cursor")
+            .map(|next| next.as_str().unwrap().to_owned());
+        let kind = cursor.as_ref().map(|next| {
+            let sealed = Cursor::new(next.clone()).unwrap();
+            let (_, native) = time::open(&sealed).unwrap();
+            native.get(..2).expect("SQLite cursor kind").to_owned()
+        });
+        assert_eq!(
+            kind.as_deref(),
+            expected_kind,
+            "Context page {index} anchor kind"
+        );
+    }
+    db.storage.close().await.unwrap();
+}
+
 /// P9: a timed walk keeps its captured instant and its count on every page.
 #[tokio::test]
 async fn p9_shortened_timed_pages_keep_the_instant_and_the_total() {
