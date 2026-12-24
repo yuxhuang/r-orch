@@ -312,6 +312,32 @@ fn installed_members_require_all_replaced_members_out() {
 }
 
 #[test]
+fn missing_forward_staging_routes_to_final_validation_only_with_a_valid_marker() {
+    let mut marker = marker(true, 1);
+    let live = ["orch.db", "blobs", "repos", "spool", "generation"].map(OsString::from);
+    let archived = [OsString::from("orch.db")];
+    let missing_staging = || Observed {
+        live: &live,
+        staging: None,
+        pre_restore: Some(&archived),
+    };
+
+    assert_eq!(
+        classify(&marker, RecoveryRead::Forward, missing_staging()).unwrap(),
+        Classification::ForwardStagingMissing
+    );
+
+    marker.staged[BLOBS] = false;
+    let error = classify(&marker, RecoveryRead::Forward, missing_staging()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("restore marker refused: its staged is outside its bounds"),
+        "{error}"
+    );
+}
+
+#[test]
 fn missing_directories_are_decided_outside_the_table() {
     let marker = marker(false, 1);
     let places = initial(&marker, 0);
