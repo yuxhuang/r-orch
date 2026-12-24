@@ -3094,4 +3094,455 @@ mod sqlite {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         storage.close().await.unwrap();
     }
+
+    mod gate8 {
+        use super::*;
+        use orch_core::store::StorageExt;
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+        use orch_daemon::ops::protocol3::dispatch_change;
+        use orch_daemon::ops::{OpContext, authorization::Authority};
+        use orch_proto::frame::MAX_FRAME_BYTES;
+        use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
+        use orch_proto::ndjson::{self, FrameReader};
+        use orch_proto::v3::response::OkFrame3;
+        use serde_json::json;
+        use tokio::io::{AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+
+        fn session(mode: SessionMode) -> OpContext {
+            OpContext::new(Session {
+                caller: SessionCaller {
+                    kind: CallerKind::Cli,
+                    agent_id: None,
+                    pid: None,
+                },
+                mode,
+            })
+        }
+
+        fn authority<'a>(caller: &'a Caller, session: &'a OpContext) -> Authority<'a> {
+            Authority {
+                project: "p",
+                caller,
+                session: Some(session),
+                lease: None,
+            }
+        }
+
+        fn inline(op: &str, id: &str, document: &str, revision: u64) -> RequestFrame3 {
+            RequestFrame3::parse(
+                &json!({
+                    "id": 7,
+                    "key": KEY,
+                    "req": {
+                        "op": op,
+                        "args": {
+                            "id": id,
+                            "definition": {
+                                "kind": "patch",
+                                "input": { "format": "json", "document": document },
+                            },
+                            "expected_revision": revision,
+                        },
+                    },
+                })
+                .to_string(),
+            )
+            .unwrap()
+        }
+
+        async fn lookup(
+            storage: &SqliteStorage,
+            caller: &Caller,
+            frame: &RequestFrame3,
+            now: i64,
+        ) -> KeyCheck {
+            let scope = RequestScope::of(caller, KEY).unwrap();
+            let op = frame.req.name().to_owned();
+            let hash = request_hash(frame).unwrap();
+            storage
+                .transaction(caller.clone(), Lane::Entities, move |unit| {
+                    unit.check_request_key(&scope, &op, &hash, now)
+                })
+                .await
+                .unwrap()
+        }
+
+        /// One explicit send over a fresh private stream. The fixture supplies
+        /// the session and the delivery decision after the dispatcher settles.
+        async fn exchange(
+            storage: &SqliteStorage,
+            authority: &Authority<'_>,
+            wire: &[u8],
+            now: i64,
+            change: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<String>
+            + Send
+            + 'static,
+            deliver: bool,
+        ) -> Option<OkFrame3> {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), client.write_all(wire))
+                .await
+                .unwrap()
+                .unwrap();
+            client.shutdown().await.unwrap();
+            let mut reader = FrameReader::new(BufReader::new(server));
+            let received = reader.read_line(MAX_FRAME_BYTES).await.unwrap().unwrap();
+            assert!(received == wire[..wire.len() - 1]);
+            let frame = RequestFrame3::decode(&received).unwrap();
+            let outcome = dispatch_change(storage, authority, &frame, now, change)
+                .await
+                .unwrap();
+            let terminal = outcome.into_ok(&frame, 1).unwrap();
+            let mut server = reader.into_inner().into_inner();
+            if deliver {
+                ndjson::write_frame(&mut server, &terminal, MAX_FRAME_BYTES)
+                    .await
+                    .unwrap();
+            }
+            drop(server);
+            FrameReader::new(BufReader::new(client))
+                .read(MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+        }
+
+        async fn lost_inline_reply(
+            op: &str,
+            original: Entity,
+            changed: Entity,
+            document: &str,
+            different_document: &str,
+        ) {
+            let root = tempfile::tempdir().unwrap();
+            let data = data(&root);
+            let first = open(&data);
+            let caller = owner("me", "p");
+            let kind = original.kind();
+            let id = original.id().to_owned();
+            let before = first
+                .transaction(caller.clone(), Lane::Entities, move |unit| {
+                    unit.create(original)
+                })
+                .await
+                .unwrap();
+            let winning = inline(op, &id, document, before.revision.get());
+            let wire = ndjson::encode(&winning, MAX_FRAME_BYTES).unwrap();
+            let runs = Arc::new(AtomicUsize::new(0));
+            let result = r#"{"outcome":"saved"}"#;
+            let discarded = exchange(
+                &first,
+                &authority(&caller, &session(SessionMode::Normal)),
+                &wire,
+                T0,
+                {
+                    let runs = Arc::clone(&runs);
+                    let changed = changed.clone();
+                    let revision = winning.expected_revision;
+                    move |unit| {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        update_entity(unit, changed, revision)?;
+                        Ok(result.into())
+                    }
+                },
+                false,
+            )
+            .await;
+            assert!(
+                discarded.is_none(),
+                "the first client saw EOF without a result"
+            );
+            first.close().await.unwrap();
+            drop(first);
+
+            let reopened = open(&data);
+            let reconnect = session(SessionMode::Normal);
+            let same_scope = authority(&caller, &reconnect);
+            let winner = reopened
+                .read(caller.clone())
+                .await
+                .unwrap()
+                .get(kind, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(winner.entity, changed);
+            assert_eq!(winner.revision.get(), before.revision.get() + 1);
+            assert_eq!(
+                lookup(&reopened, &caller, &winning, T0 + 1).await,
+                KeyCheck::Replay(result.into())
+            );
+
+            for other in [
+                inline(op, &id, different_document, before.revision.get()),
+                inline(op, &id, document, winner.revision.get()),
+            ] {
+                let error = dispatch_change(
+                    &reopened,
+                    &same_scope,
+                    &other,
+                    T0 + 1,
+                    creating(&runs, "tsk_unexpected"),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(code(&error), (ErrorCode::Conflict, Execution::NotExecuted));
+                assert!(!error.message.contains(KEY));
+                assert!(!error.message.contains("saved"));
+            }
+
+            let replay = exchange(
+                &reopened,
+                &same_scope,
+                &wire,
+                T0 + 2,
+                creating(&runs, "tsk_unexpected"),
+                true,
+            )
+            .await
+            .expect("a replay terminal");
+            assert_eq!(replay.id, winning.id);
+            assert!(replay.replayed && !replay.result_truncated);
+            assert_eq!(replay.ok.get(), result);
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            reopened.close().await.unwrap();
+            drop(reopened);
+
+            let last = open(&data);
+            let snapshot = last.read(caller.clone()).await.unwrap();
+            assert_eq!(snapshot.get(kind, &id).await.unwrap(), Some(winner));
+            assert!(
+                snapshot
+                    .get(EntityKind::Task, "tsk_unexpected")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            drop(snapshot);
+            assert_eq!(
+                lookup(&last, &caller, &winning, T0 + 3).await,
+                KeyCheck::Replay(result.into())
+            );
+            last.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn lost_task_inline_reply_replays_once_and_refuses_document_or_revision_changes() {
+            let original = task("tsk_1");
+            let mut changed = original.clone();
+            changed.title = "Saved title".into();
+            lost_inline_reply(
+                "task.definition.apply",
+                Entity::Task(Box::new(original)),
+                Entity::Task(Box::new(changed)),
+                r#"{"title":"Saved title"}"#,
+                r#"{"title":"Different title"}"#,
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn lost_agent_inline_reply_replays_once_and_refuses_document_or_revision_changes() {
+            let original = make_agent();
+            let mut changed = original.clone();
+            changed.name = "Saved name".into();
+            lost_inline_reply(
+                "agent.definition.apply",
+                Entity::Agent(Box::new(original)),
+                Entity::Agent(Box::new(changed)),
+                r#"{"name":"Saved name"}"#,
+                r#"{"name":"Different name"}"#,
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_refused_session_cannot_replay_a_committed_key() {
+            let root = tempfile::tempdir().unwrap();
+            let data = data(&root);
+            let caller = owner("me", "p");
+            let frame = keyed(KEY, &assign("tsk_1", "agt_1"));
+            let runs = Arc::new(AtomicUsize::new(0));
+            let first = open(&data);
+            let cli = session(SessionMode::Normal);
+            let mine = authority(&caller, &cli);
+            drop(
+                dispatch_change(&first, &mine, &frame, T0, creating(&runs, "tsk_1"))
+                    .await
+                    .unwrap(),
+            );
+            first.close().await.unwrap();
+            drop(first);
+
+            let reopened = open(&data);
+            let wrong_project = owner("me", "q");
+            let read_only = session(SessionMode::ReadOnly);
+            for refused in [
+                authority(&wrong_project, &cli),
+                authority(&caller, &read_only),
+            ] {
+                let error = dispatch_change(
+                    &reopened,
+                    &refused,
+                    &frame,
+                    T0 + 1,
+                    creating(&runs, "tsk_unexpected"),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    code(&error),
+                    (ErrorCode::NotPermitted, Execution::NotExecuted)
+                );
+                assert!(!error.message.contains(KEY));
+                assert!(!error.message.contains("created"));
+            }
+            assert_eq!(
+                dispatch_change(
+                    &reopened,
+                    &mine,
+                    &frame,
+                    T0 + 2,
+                    creating(&runs, "tsk_unexpected")
+                )
+                .await
+                .unwrap(),
+                Executed::Replayed(Some(created("tsk_1")))
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            assert_eq!(task_ids(&reopened, &caller).await, ["tsk_1"]);
+            reopened.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn replayed_null_and_truncated_result_have_distinct_terminals_after_reopen() {
+            let root = tempfile::tempdir().unwrap();
+            let data = data(&root);
+            let caller = owner("me", "p");
+            let cli = session(SessionMode::Normal);
+            let mine = authority(&caller, &cli);
+            let runs = Arc::new(AtomicUsize::new(0));
+            let first = open(&data);
+            let request = assign("tsk_1", "agt_1");
+            let cases = [
+                (KEY, "null".into(), false),
+                (
+                    OTHER_KEY,
+                    json_string_of_len(MAX_RESULT_BYTES + 1, "x"),
+                    true,
+                ),
+            ];
+            for (key, text, _) in &cases {
+                let frame = keyed(key, &request);
+                let body = text.clone();
+                let terminal = dispatch_change(&first, &mine, &frame, T0, move |_| Ok(body))
+                    .await
+                    .unwrap()
+                    .into_ok(&frame, 1)
+                    .unwrap();
+                assert_eq!(terminal.ok.get(), text);
+                assert!(!terminal.replayed && !terminal.result_truncated);
+                ndjson::encode(&terminal, MAX_FRAME_BYTES).expect("whole initial result fits");
+            }
+            first.close().await.unwrap();
+            drop(first);
+
+            let reopened = open(&data);
+            for (key, _, truncated) in cases {
+                let frame = keyed(key, &request);
+                let replay = dispatch_change(
+                    &reopened,
+                    &mine,
+                    &frame,
+                    T0 + 1,
+                    creating(&runs, "tsk_unexpected"),
+                )
+                .await
+                .unwrap()
+                .into_ok(&frame, 1)
+                .unwrap();
+                let line = ndjson::encode(&replay, MAX_FRAME_BYTES).unwrap();
+                let value: serde_json::Value = ndjson::decode(&line[..line.len() - 1]).unwrap();
+                assert_eq!(value.get("ok"), Some(&serde_json::Value::Null));
+                assert_eq!(value["replayed"], true);
+                assert_eq!(
+                    value.get("result_truncated"),
+                    truncated.then_some(&serde_json::Value::Bool(true))
+                );
+            }
+            assert_eq!(runs.load(Ordering::SeqCst), 0);
+            reopened.close().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn sweeping_at_expiry_removes_replay_evidence_and_a_new_send_can_apply() {
+            let root = tempfile::tempdir().unwrap();
+            let data = data(&root);
+            let caller = owner("me", "p");
+            let cli = session(SessionMode::Normal);
+            let mine = authority(&caller, &cli);
+            let frame = keyed(KEY, &assign("tsk_1", "agt_1"));
+            let runs = Arc::new(AtomicUsize::new(0));
+            let first = open(&data);
+            assert_eq!(
+                dispatch_change(&first, &mine, &frame, T0, creating(&runs, "tsk_1"))
+                    .await
+                    .unwrap(),
+                Executed::Applied(created("tsk_1"))
+            );
+            first.close().await.unwrap();
+            drop(first);
+
+            let reopened = open(&data);
+            let expiry = T0 + KEY_TTL_MS;
+            let last_live = expiry - 1;
+            let sweep = |now| {
+                reopened.transaction(caller.clone(), Lane::Entities, move |unit| {
+                    unit.delete_expired_request_keys(now, 1)
+                })
+            };
+            assert_eq!(sweep(last_live).await.unwrap(), 0);
+            assert_eq!(
+                dispatch_change(
+                    &reopened,
+                    &mine,
+                    &frame,
+                    last_live,
+                    creating(&runs, "tsk_unexpected")
+                )
+                .await
+                .unwrap(),
+                Executed::Replayed(Some(created("tsk_1")))
+            );
+            assert_eq!(
+                lookup(&reopened, &caller, &frame, expiry).await,
+                KeyCheck::New
+            );
+            assert_eq!(
+                sweep(expiry).await.unwrap(),
+                1,
+                "the expired row was still present"
+            );
+            assert_eq!(sweep(expiry).await.unwrap(), 0);
+            reopened.close().await.unwrap();
+            drop(reopened);
+
+            // A deliberately new invocation at the expired instant can run. This
+            // witnesses why an expired key supplies no recovery authority.
+            let last = open(&data);
+            assert_eq!(
+                dispatch_change(&last, &mine, &frame, expiry, creating(&runs, "tsk_2"))
+                    .await
+                    .unwrap(),
+                Executed::Applied(created("tsk_2"))
+            );
+            assert_eq!(
+                lookup(&last, &caller, &frame, expiry).await,
+                KeyCheck::Replay(created("tsk_2"))
+            );
+            assert_eq!(task_ids(&last, &caller).await, ["tsk_1", "tsk_2"]);
+            assert_eq!(runs.load(Ordering::SeqCst), 2);
+            last.close().await.unwrap();
+        }
+    }
 }
