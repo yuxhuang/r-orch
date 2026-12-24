@@ -3,7 +3,11 @@ use super::{
     DataDirError,
     confined::{ConfinedDir, FileAccess},
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+};
 
 #[allow(dead_code, reason = "no restore calls this until T23 connects one")]
 mod workspaces;
@@ -97,9 +101,175 @@ pub fn validate_backup_inventory(
     Ok(())
 }
 
+/// Check each entry as it is yielded, without collecting the directory. The
+/// callback never sees the first entry beyond the expected count.
+fn match_entries(
+    dir: &ConfinedDir,
+    count: usize,
+    visit: impl FnMut(&OsStr) -> Result<(), DataDirError>,
+) -> Result<(), DataDirError> {
+    let mut entries = dir.entries()?;
+    match_names(
+        entries
+            .iter()
+            .map(|entry| entry.map_err(std::io::Error::from)),
+        count,
+        |entry| OsStr::from_bytes(entry.file_name().to_bytes()),
+        visit,
+    )
+}
+
+fn match_names<T>(
+    entries: impl Iterator<Item = std::io::Result<T>>,
+    mut remaining: usize,
+    name: impl Fn(&T) -> &OsStr,
+    mut visit: impl FnMut(&OsStr) -> Result<(), DataDirError>,
+) -> Result<(), DataDirError> {
+    for entry in entries {
+        let entry = entry?;
+        let name = name(&entry);
+        if name == "." || name == ".." {
+            continue;
+        }
+        remaining = remaining.checked_sub(1).ok_or_else(invalid)?;
+        visit(name)?;
+    }
+    if remaining == 0 {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
+}
+
+pub(crate) fn match_fixed(dir: &ConfinedDir, names: &[&str]) -> Result<(), DataDirError> {
+    let mut expected: BTreeSet<_> = names.iter().map(OsStr::new).collect();
+    match_entries(dir, names.len(), |name| {
+        expected.remove(name).then_some(()).ok_or_else(invalid)
+    })
+}
+
+/// Bound verification of a freshly produced backup by its declared inventory,
+/// including only shard directories needed by the declared blobs. Manifest
+/// names select comparisons only. Open operations use observed names.
+pub(crate) fn validate_produced_inventory<'a>(
+    root: &ConfinedDir,
+    manifest_names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), DataDirError> {
+    let mut expected: BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> = BTreeMap::new();
+    let mut database = false;
+    for name in manifest_names {
+        if name == "orch.db" {
+            if std::mem::replace(&mut database, true) {
+                return Err(invalid());
+            }
+        } else if blob_name(name) {
+            let hash = &name[name.len() - 64..];
+            if !expected
+                .entry(&hash[..2])
+                .or_default()
+                .entry(&hash[2..4])
+                .or_default()
+                .insert(hash)
+            {
+                return Err(invalid());
+            }
+        } else {
+            return Err(invalid());
+        }
+    }
+    if !database {
+        return Err(invalid());
+    }
+    match_fixed(root, &["manifest.json", "orch.db", "blobs", "repos"])?;
+    root.check_file("manifest.json", FileAccess::Untrusted)?;
+    root.check_file("orch.db", FileAccess::Untrusted)?;
+    match_fixed(&root.open_dir("repos")?, &[])?;
+    let blobs = root.open_dir("blobs")?;
+    match_fixed(&blobs, &["sha256"])?;
+    let hashes = blobs.open_dir("sha256")?;
+    match_entries(&hashes, expected.len(), |ab| {
+        let mut children = expected
+            .remove(ab.to_str().ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        let first = hashes.open_dir(ab)?;
+        match_entries(&first, children.len(), |cd| {
+            let mut leaves = children
+                .remove(cd.to_str().ok_or_else(invalid)?)
+                .ok_or_else(invalid)?;
+            let second = first.open_dir(cd)?;
+            match_entries(&second, leaves.len(), |hash| {
+                if !leaves.remove(hash.to_str().ok_or_else(invalid)?) {
+                    return Err(invalid());
+                }
+                second.check_file(hash, FileAccess::Untrusted)?;
+                Ok(())
+            })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn produced_inventory_stops_at_the_first_surplus_or_unexpected_entry() {
+        use std::cell::Cell;
+
+        let pulled = Cell::new(0);
+        let visited = Cell::new(0);
+        let entries = [".", "..", "orch.db", "surplus", "must not be read"];
+        let result = match_names(
+            entries.into_iter().map(|name| {
+                pulled.set(pulled.get() + 1);
+                assert_ne!(name, "must not be read");
+                Ok(name)
+            }),
+            1,
+            |name| OsStr::new(*name),
+            |_| {
+                visited.set(visited.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(pulled.get(), 4);
+        assert_eq!(visited.get(), 1);
+        assert!(
+            match_names(
+                ["unexpected", "must not be read"].into_iter().map(|name| {
+                    assert_ne!(name, "must not be read");
+                    Ok(name)
+                }),
+                2,
+                |name| OsStr::new(*name),
+                |_| Err(invalid()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn produced_inventory_only_allows_shards_with_declared_payloads() {
+        let (_temp, root) = fixture();
+        let hash = "abcd0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+        let leaf = root
+            .open_dir("blobs")
+            .unwrap()
+            .open_dir("sha256")
+            .unwrap()
+            .create_dir("ab")
+            .unwrap()
+            .create_dir("cd")
+            .unwrap();
+        let name = format!("blobs/sha256/ab/cd/{hash}");
+        leaf.create_file(hash).unwrap();
+        assert!(validate_produced_inventory(&root, ["orch.db", &name]).is_ok());
+        assert!(validate_produced_inventory(&root, ["orch.db", &name, &name]).is_err());
+        assert!(validate_produced_inventory(&root, ["orch.db"]).is_err());
+        leaf.create_file(format!("abcd{}", "0".repeat(60))).unwrap();
+        assert!(validate_produced_inventory(&root, ["orch.db", &name]).is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, ConfinedDir) {
         let temp = tempfile::tempdir().unwrap();

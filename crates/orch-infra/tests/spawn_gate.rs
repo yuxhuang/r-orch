@@ -75,6 +75,13 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) synthetic SIGKILL child; parent reaps it before fixture cleanup",
     ),
     (
+        "orch-infra/src/sqlite/backup/tests.rs",
+        2,
+        "cfg(test) exact libtest re-exec for private backup fixtures and fixed /bin/sh \
+         wrapper that sets the descriptor limit only in the child before exec. Both clear \
+         the inherited environment, pass the test TMPDIR and wait synchronously.",
+    ),
+    (
         "orch-infra/src/sqlite/leases/restart_tests.rs",
         2,
         "cfg(test) exact self-test executable proves committed/uncommitted SQLite WAL exit/reopen; \

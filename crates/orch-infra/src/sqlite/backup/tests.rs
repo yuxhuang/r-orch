@@ -1,7 +1,14 @@
 use super::*;
 use crate::{
     blob::DiskBlobStore,
-    data_dir::{Holder, LockKind, backup::validate_backup_inventory},
+    data_dir::{
+        Holder, LockKind,
+        backup::validate_backup_inventory,
+        confined::{
+            OWNED_DIR_EXIT_AFTER_MKDIR, OWNED_DIR_FAULT, OwnedDirStep, PUBLICATION_FAULT,
+            PublicationPhase,
+        },
+    },
     sqlite::{
         ConnectionHandle,
         migrations::{SCHEMA_VERSION, migrate},
@@ -10,7 +17,8 @@ use crate::{
 use rusqlite::params;
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, symlink},
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
 };
 
@@ -21,20 +29,27 @@ struct Fixture {
     exclusion: DeletionExclusion,
 }
 
+fn acquire(root: &Path) -> DataDir {
+    DataDir::acquire(
+        &root.join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "test".into(),
+        },
+    )
+    .unwrap()
+}
+
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let data = DataDir::acquire(
-            &temp.path().join("data"),
-            &Holder {
-                kind: LockKind::Daemon,
-                pid: std::process::id(),
-                started_at: "synthetic".into(),
-                binary_version: "test".into(),
-                executable: "test".into(),
-            },
-        )
-        .unwrap();
+        Self::in_temp(tempfile::tempdir().unwrap())
+    }
+
+    fn in_temp(temp: tempfile::TempDir) -> Self {
+        let data = acquire(temp.path());
         let mut writer =
             open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
         migrate(&data, &mut writer).unwrap();
@@ -109,12 +124,23 @@ fn manifest_matches(root: &Path, copy: &BackupCopy) {
         assert_eq!(md.mode() & 0o7777, 0o600);
         assert_eq!(md.nlink(), 1);
     }
-    // Only the inventory helper needs a manifest file on this inactive slice.
-    let dir = ConfinedDir::open(root).unwrap();
-    assert!(!root.join("manifest.json").exists());
-    dir.create_file("manifest.json").unwrap();
+    let manifest = root.join("manifest.json");
+    let md = fs::symlink_metadata(&manifest).unwrap();
+    assert!(md.file_type().is_file());
+    assert_eq!(md.mode() & 0o7777, 0o600);
+    assert_eq!(md.nlink(), 1);
+    let entries: Vec<_> = copy
+        .files
+        .iter()
+        .map(|f| serde_json::json!({"name": f.name, "size": f.size, "sha256": f.sha256}))
+        .collect();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(manifest).unwrap()).unwrap(),
+        serde_json::json!({"kind": "full", "schema_version": copy.schema_version, "files": entries})
+    );
     let names: Vec<_> = copy.files.iter().map(|f| f.name.clone()).collect();
-    validate_backup_inventory(&dir, &names).unwrap();
+    assert_eq!(names.iter().filter(|n| *n == "orch.db").count(), 1);
+    validate_backup_inventory(&ConfinedDir::open(root).unwrap(), &names).unwrap();
 }
 
 #[test]
@@ -417,4 +443,669 @@ fn nonempty_repositories_are_refused_without_a_partial_copy() {
     assert!(f.copy().is_err());
     assert!(repo.is_dir());
     assert_eq!(fs::read_dir(f.backups()).unwrap().count(), 0);
+}
+
+fn probe_with(probe: impl FnMut(Phase) -> io::Result<()> + 'static) {
+    PROBE.set(Some(Box::new(probe)));
+}
+
+fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A complete backup of one attachment, to be left untouched by later attempts.
+fn with_prior_backup(f: &Fixture) -> (String, BackupCopy) {
+    let hash = f.create_blob(b"synthetic attachment");
+    let writer = f.writer();
+    register(&writer, "p", &hash, b"synthetic attachment".len());
+    attachment(&writer, &hash);
+    (hash, f.copy().unwrap())
+}
+
+/// The attempt that is not `prior`.
+fn attempt(backups: &Path, prior: &str) -> std::path::PathBuf {
+    let mut names = entries(backups);
+    names.retain(|name| name != prior);
+    assert_eq!(names.len(), 1, "{names:?}");
+    backups.join(&names[0])
+}
+
+#[test]
+fn a_payload_or_manifest_changed_before_readback_fails_closed() {
+    for defect in [
+        "missing_blob",
+        "extra_file",
+        "extra_blob",
+        "empty_shard",
+        "corrupt_blob",
+        "corrupt_database",
+        "linked_blob",
+        "hard_linked_blob",
+        "missing_manifest",
+        "edited_manifest",
+        "longer_manifest",
+        "linked_manifest",
+    ] {
+        let f = Fixture::new();
+        let (hash, prior) = with_prior_backup(&f);
+        let backups = f.backups().to_path_buf();
+        let prior_root = backups.join(&prior.directory);
+        let canary = f._temp.path().join("outside-canary");
+        fs::write(&canary, b"synthetic attachment").unwrap();
+        let (at, outside, name) = (backups.clone(), canary.clone(), prior.directory.clone());
+        probe_with(move |phase| {
+            if phase != Phase::Published {
+                return Ok(());
+            }
+            let root = attempt(&at, &name);
+            let blob = root.join(blob_name(&hash));
+            let manifest = root.join("manifest.json");
+            match defect {
+                "missing_blob" => fs::remove_file(blob)?,
+                "extra_file" => fs::write(root.join("unexpected"), b"synthetic")?,
+                "extra_blob" => {
+                    let other = "0".repeat(64);
+                    let shard = root.join("blobs/sha256/00/00");
+                    fs::create_dir_all(&shard)?;
+                    fs::write(shard.join(other), b"synthetic")?;
+                }
+                "empty_shard" => fs::create_dir(root.join("blobs/sha256/00"))?,
+                "corrupt_blob" => fs::write(blob, b"Synthetic attachment")?,
+                "corrupt_database" => fs::OpenOptions::new()
+                    .append(true)
+                    .open(root.join("orch.db"))?
+                    .write_all(b"x")?,
+                "linked_blob" => {
+                    fs::remove_file(&blob)?;
+                    symlink(&outside, blob)?;
+                }
+                "hard_linked_blob" => {
+                    fs::remove_file(&blob)?;
+                    fs::hard_link(&outside, blob)?;
+                }
+                "missing_manifest" => fs::remove_file(manifest)?,
+                "edited_manifest" => {
+                    let text = fs::read_to_string(&manifest)?.replace("full", "fuls");
+                    fs::write(manifest, text)?;
+                }
+                "longer_manifest" => fs::OpenOptions::new()
+                    .append(true)
+                    .open(manifest)?
+                    .write_all(b" ")?,
+                "linked_manifest" => {
+                    fs::rename(&manifest, outside.with_file_name("moved-manifest"))?;
+                    symlink(outside.with_file_name("moved-manifest"), manifest)?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        });
+        let error = f.copy().unwrap_err().to_string();
+        PROBE.set(None);
+        match defect {
+            "extra_file" | "extra_blob" | "empty_shard" | "linked_blob" | "hard_linked_blob"
+            | "linked_manifest" => {
+                assert!(error.contains("cleanup of"), "{defect}: {error}");
+                let leftover = attempt(&backups, &prior.directory);
+                assert!(!leftover.join("orch.db").exists(), "{defect}");
+                if defect == "linked_manifest" {
+                    assert_eq!(
+                        fs::read_link(leftover.join("manifest.json")).unwrap(),
+                        canary.with_file_name("moved-manifest")
+                    );
+                } else {
+                    assert!(!leftover.join("manifest.json").exists(), "{defect}");
+                }
+            }
+            _ => assert_eq!(
+                entries(&backups),
+                [std::ffi::OsString::from(&prior.directory)],
+                "{defect}"
+            ),
+        }
+        manifest_matches(&prior_root, &prior);
+        assert_eq!(fs::read(canary).unwrap(), b"synthetic attachment");
+    }
+}
+
+#[test]
+fn a_failure_during_manifest_publication_leaves_no_attempt() {
+    for phase in [
+        PublicationPhase::Write,
+        PublicationPhase::BeforeLink,
+        PublicationPhase::AfterLink,
+        PublicationPhase::DirectorySync,
+    ] {
+        let f = Fixture::new();
+        let (_, prior) = with_prior_backup(&f);
+        PUBLICATION_FAULT.set(Some((phase, false)));
+        assert!(
+            f.copy()
+                .unwrap_err()
+                .to_string()
+                .contains("injected publication failure")
+        );
+        assert!(PUBLICATION_FAULT.get().is_none());
+        assert_eq!(
+            entries(f.backups()),
+            [std::ffi::OsString::from(&prior.directory)]
+        );
+        manifest_matches(&f.backups().join(&prior.directory), &prior);
+    }
+}
+
+#[test]
+fn failed_publication_and_cleanup_sync_still_remove_the_owned_attempt() {
+    let f = Fixture::new();
+    let (_, prior) = with_prior_backup(&f);
+    let backups = f.backups().to_path_buf();
+    let canary = backups.join("unrelated");
+    fs::write(&canary, b"synthetic unrelated entry").unwrap();
+    let before = file_identity(&canary).unwrap();
+    let (at, prior_name) = (backups.clone(), prior.directory.clone());
+    probe_with(move |phase| {
+        if phase == Phase::CleanupManifestSync {
+            let name = entries(&at)
+                .into_iter()
+                .find(|name| name != prior_name.as_str() && name != "unrelated")
+                .unwrap();
+            let root = at.join(name);
+            assert!(!root.join(MANIFEST).exists());
+            assert!(root.join("orch.db").is_file());
+            return Err(io::Error::other("injected post-unlink sync failure"));
+        }
+        Ok(())
+    });
+    PUBLICATION_FAULT.set(Some((PublicationPhase::DirectorySync, false)));
+    let error = f.copy().unwrap_err().to_string();
+    PROBE.set(None);
+    assert!(PUBLICATION_FAULT.get().is_none());
+    assert!(error.contains("injected publication failure"), "{error}");
+    assert!(
+        error.contains("injected post-unlink sync failure"),
+        "{error}"
+    );
+    assert_eq!(entries(&backups).len(), 2);
+    assert_eq!(file_identity(&canary).unwrap(), before);
+    assert_eq!(fs::read(canary).unwrap(), b"synthetic unrelated entry");
+    manifest_matches(&backups.join(&prior.directory), &prior);
+}
+
+fn file_identity(path: &Path) -> io::Result<(u64, u64, u32)> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((metadata.dev(), metadata.ino(), metadata.mode()))
+}
+
+#[test]
+fn racing_names_keep_their_bytes_identity_and_mode() {
+    let hash = format!("{:x}", Sha256::digest(b"synthetic attachment"));
+    let shard = format!("blobs/sha256/{}", &hash[..2]);
+    let leaf = blob_name(&hash);
+    for (name, when, is_dir) in [
+        ("orch.db", Phase::Created, false),
+        ("blobs", Phase::Created, true),
+        ("blobs/sha256", Phase::BeforeShards, true),
+        (&shard, Phase::BeforeBlobShard, true),
+        (&leaf, Phase::BeforeBlobFile, false),
+        ("manifest.json", Phase::Synced, false),
+        ("manifest.json", Phase::Synced, true),
+    ] {
+        let f = Fixture::new();
+        let (_, prior) = with_prior_backup(&f);
+        let name = name.to_owned();
+        let collision = name.clone();
+        let backups = f.backups().to_path_buf();
+        let (at, prior_name) = (backups.clone(), prior.directory.clone());
+        let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let created = observed.clone();
+        probe_with(move |phase| {
+            if phase == when && created.get().is_none() {
+                let entry = attempt(&at, &prior_name).join(&collision);
+                if is_dir {
+                    fs::create_dir(&entry)?;
+                    fs::write(entry.join("owner-file"), b"synthetic collision")?;
+                    fs::set_permissions(&entry, fs::Permissions::from_mode(0o750))?;
+                } else {
+                    fs::write(&entry, b"synthetic collision")?;
+                    fs::set_permissions(&entry, fs::Permissions::from_mode(0o640))?;
+                }
+                let metadata = fs::symlink_metadata(entry)?;
+                created.set(Some((
+                    metadata.ino(),
+                    metadata.mode(),
+                    metadata.uid(),
+                    metadata.mtime_nsec(),
+                )));
+            }
+            Ok(())
+        });
+        let error = f.copy().unwrap_err().to_string();
+        PROBE.set(None);
+        assert!(error.contains("cleanup of"), "{name}: {error}");
+        let root = attempt(&backups, &prior.directory);
+        let entry = root.join(&name);
+        let metadata = fs::symlink_metadata(&entry).unwrap();
+        assert_eq!(
+            observed.get().unwrap(),
+            (
+                metadata.ino(),
+                metadata.mode(),
+                metadata.uid(),
+                metadata.mtime_nsec()
+            )
+        );
+        assert_eq!(
+            fs::read(if is_dir {
+                entry.join("owner-file")
+            } else {
+                entry
+            })
+            .unwrap(),
+            b"synthetic collision"
+        );
+        if name != "orch.db" {
+            assert!(!root.join("orch.db").exists());
+        }
+        manifest_matches(&backups.join(&prior.directory), &prior);
+    }
+}
+
+#[test]
+fn a_failure_right_after_mkdir_leaves_no_attempt() {
+    for step in [
+        OwnedDirStep::Observe,
+        OwnedDirStep::Open,
+        OwnedDirStep::Chmod,
+        OwnedDirStep::Sync,
+        OwnedDirStep::ParentSync,
+    ] {
+        let f = Fixture::new();
+        let (_, prior) = with_prior_backup(&f);
+        OWNED_DIR_FAULT.set(Some(step));
+        assert!(f.copy().is_err(), "{step:?}");
+        assert_eq!(OWNED_DIR_FAULT.get(), None, "{step:?}");
+        assert_eq!(
+            entries(f.backups()),
+            [std::ffi::OsString::from(&prior.directory)],
+            "{step:?}"
+        );
+    }
+}
+
+#[test]
+fn a_substitute_at_the_attempt_name_is_never_removed() {
+    let f = Fixture::new();
+    let backups = f.backups().to_path_buf();
+    let moved = f._temp.path().join("moved-attempt");
+    let (at, to) = (backups.clone(), moved.clone());
+    probe_with(move |phase| {
+        if phase == Phase::Synced {
+            let root = attempt(&at, "");
+            fs::rename(&root, &to)?;
+            fs::create_dir(&root)?;
+            fs::write(root.join("orch.db"), b"synthetic substitute")?;
+        }
+        Ok(())
+    });
+    let error = f.copy().unwrap_err().to_string();
+    PROBE.set(None);
+    assert!(error.contains("cleanup of"), "{error}");
+    let substitute = attempt(&backups, "");
+    assert_eq!(
+        fs::read(substitute.join("orch.db")).unwrap(),
+        b"synthetic substitute"
+    );
+    assert!(moved.join("orch.db").is_file());
+}
+
+/// A faithful copy under the attempt's name is still not the attempt.
+#[test]
+fn an_identical_tree_swapped_in_before_readback_is_refused() {
+    let f = Fixture::new();
+    let backups = f.backups().to_path_buf();
+    let moved = f._temp.path().join("moved-attempt");
+    let (at, to) = (backups.clone(), moved.clone());
+    probe_with(move |phase| {
+        if phase == Phase::Published {
+            let root = attempt(&at, "");
+            fs::rename(&root, &to)?;
+            copy_tree(&to, &root)?;
+        }
+        Ok(())
+    });
+    assert!(f.copy().is_err());
+    PROBE.set(None);
+    assert!(attempt(&backups, "").join("manifest.json").is_file());
+    assert!(moved.join("manifest.json").is_file());
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_removal_that_stops_part_way_leaves_no_manifest() {
+    let f = Fixture::new();
+    let backups = f.backups().to_path_buf();
+    let at = backups.clone();
+    probe_with(move |phase| {
+        if phase == Phase::Published {
+            // This whole tree is foreign. Cleanup should neither scan nor remove it.
+            let mut deep = attempt(&at, "").join("zz");
+            deep.extend(std::iter::repeat_n("d", 80));
+            fs::create_dir_all(deep)?;
+        }
+        Ok(())
+    });
+    let error = f.copy().unwrap_err().to_string();
+    PROBE.set(None);
+    assert!(error.contains("cleanup of"), "{error}");
+    let left = attempt(&backups, "");
+    assert!(left.join("zz/d/d").is_dir());
+    assert!(!left.join("orch.db").exists());
+    assert!(!left.join("manifest.json").exists());
+}
+
+#[test]
+fn the_deletion_exclusion_is_held_through_readback() {
+    let f = Fixture::new();
+    let released = format!("{:?}", DeletionExclusion::default());
+    let reference = DeletionExclusion::default();
+    let _hold = reference.hold();
+    let held = format!("{reference:?}");
+    assert_ne!(held, released);
+    let exclusion = f.exclusion.clone();
+    let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw = seen.clone();
+    probe_with(move |phase| {
+        if phase == Phase::Published {
+            assert_eq!(format!("{exclusion:?}"), held);
+            saw.set(true);
+        }
+        Ok(())
+    });
+    f.copy().unwrap();
+    PROBE.set(None);
+    assert!(seen.get());
+    assert_eq!(format!("{:?}", f.exclusion), released);
+}
+
+fn child(test: &str, variables: &[(&str, &std::ffi::OsStr)]) -> Option<i32> {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env("TMPDIR", std::env::temp_dir())
+        .envs(variables.iter().copied())
+        .args([
+            "--exact",
+            &format!("sqlite::backup::tests::{test}"),
+            "--nocapture",
+        ])
+        .status()
+        .unwrap()
+        .code()
+}
+
+#[test]
+fn backup_descriptors_stay_below_the_number_of_payloads() {
+    let status = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .env("TMPDIR", std::env::temp_dir())
+        .env("BACKUP_LOW_NOFILE", "1")
+        .args(["-c", r#"ulimit -n 48 && exec "$@""#, "backup-limit"])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sqlite::backup::tests::low_nofile_child",
+            "--nocapture",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+}
+
+#[test]
+fn low_nofile_child() {
+    if std::env::var_os("BACKUP_LOW_NOFILE").is_none() {
+        return;
+    }
+    const BLOBS: u8 = 96;
+    let limits = fs::read_to_string("/proc/self/limits").unwrap();
+    let nofile = limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max open files"))
+        .unwrap();
+    assert_eq!(nofile.split_whitespace().next(), Some("48"));
+
+    let f = Fixture::new();
+    let writer = f.writer();
+    let hashes: Vec<_> = (0..BLOBS)
+        .map(|byte| {
+            let hash = f.create_blob(&[byte]);
+            register(&writer, "p", &hash, 1);
+            hash
+        })
+        .collect();
+    drop(writer);
+    let prior = f.copy().unwrap();
+    assert_eq!(prior.files.len(), usize::from(BLOBS) + 1);
+    manifest_matches(&f.backups().join(&prior.directory), &prior);
+
+    // Exercise cleanup after the same large copy publishes. Substitute equal
+    // bytes in a different inode, retaining the original outside the attempt.
+    let (at, prior_name) = (f.backups().to_path_buf(), prior.directory.clone());
+    let relative = blob_name(&hashes[0]);
+    let replaced = relative.clone();
+    let moved = f._temp.path().join("moved-blob");
+    let saved = moved.clone();
+    let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let replacement = observed.clone();
+    probe_with(move |phase| {
+        if phase == Phase::Published {
+            let path = attempt(&at, &prior_name).join(&replaced);
+            fs::rename(&path, &saved)?;
+            fs::copy(&saved, &path)?;
+            replacement.set(Some(file_identity(&path)?));
+        }
+        Ok(())
+    });
+    let error = f.copy().unwrap_err().to_string();
+    PROBE.set(None);
+    assert!(error.contains("entry identity changed"), "{error}");
+    assert!(error.contains("cleanup of"), "{error}");
+    let failed = attempt(f.backups(), &prior.directory);
+    assert_eq!(entries(&failed), [std::ffi::OsString::from("blobs")]);
+    let path = failed.join(&relative);
+    let shard = path.parent().unwrap();
+    let prefix = shard.parent().unwrap();
+    let hashes = prefix.parent().unwrap();
+    assert_eq!(entries(shard), [path.file_name().unwrap()]);
+    assert_eq!(entries(prefix), [shard.file_name().unwrap()]);
+    assert_eq!(entries(hashes), [prefix.file_name().unwrap()]);
+    assert_eq!(entries(hashes.parent().unwrap()), ["sha256"]);
+    assert_eq!(file_identity(&path).unwrap(), observed.get().unwrap());
+    assert_eq!(fs::read(&path).unwrap(), [0]);
+    assert_eq!(fs::read(moved).unwrap(), [0]);
+    manifest_matches(&f.backups().join(&prior.directory), &prior);
+    drop(f);
+    std::process::exit(73);
+}
+
+#[test]
+fn a_restrictive_umask_still_yields_a_complete_private_backup() {
+    assert_eq!(
+        child("umask_child", &[("BACKUP_UMASK", "1".as_ref())]),
+        Some(73)
+    );
+}
+
+#[test]
+fn umask_child() {
+    if std::env::var_os("BACKUP_UMASK").is_none() {
+        return;
+    }
+    let f = Fixture::new();
+    let hash = f.create_blob(b"synthetic attachment");
+    let writer = f.writer();
+    register(&writer, "p", &hash, b"synthetic attachment".len());
+    attachment(&writer, &hash);
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o777));
+    let copy = f.copy().unwrap();
+    let root = f.backups().join(&copy.directory);
+    for dir in [
+        "",
+        "repos",
+        "blobs",
+        "blobs/sha256",
+        &format!("blobs/sha256/{}", &hash[..2]),
+        &format!("blobs/sha256/{}/{}", &hash[..2], &hash[2..4]),
+    ] {
+        let md = fs::symlink_metadata(root.join(dir)).unwrap();
+        assert_eq!(md.mode() & 0o7777, 0o700, "{dir}");
+    }
+    manifest_matches(&root, &copy);
+    drop(writer);
+    drop(f);
+    // The harness's own success cannot be told from a filter that ran nothing.
+    std::process::exit(73);
+}
+
+#[test]
+fn a_reopened_data_dir_leaves_interrupted_attempts_untouched() {
+    assert_ne!(
+        nix::unistd::geteuid().as_raw(),
+        0,
+        "requires a non-root test user"
+    );
+    for phase in ["after_mkdir", "created", "synced", "published"] {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            child(
+                "interrupted_child",
+                &[
+                    ("BACKUP_CRASH_ROOT", temp.path().as_os_str()),
+                    ("BACKUP_CRASH_PHASE", phase.as_ref()),
+                ]
+            ),
+            Some(73),
+            "{phase}"
+        );
+        let data = acquire(temp.path());
+        let backups = data.database_path().with_file_name("backups");
+        let before = entries(&backups);
+        assert_eq!(before.len(), 2, "{phase}");
+        let interrupted = backups.join(
+            before
+                .iter()
+                .find(|name| name.to_str().unwrap().ends_with("-g8"))
+                .unwrap(),
+        );
+        let prior = backups.join(
+            before
+                .iter()
+                .find(|name| name.to_str().unwrap().ends_with("-g7"))
+                .unwrap(),
+        );
+        let prior_manifest = fs::read(prior.join(MANIFEST)).unwrap();
+        let prior_db = fs::read(prior.join("orch.db")).unwrap();
+        let info = fs::symlink_metadata(&interrupted).unwrap();
+        if phase == "after_mkdir" {
+            assert_eq!(info.mode() & 0o7777, 0);
+            assert_eq!(
+                fs::read_dir(&interrupted).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        } else {
+            assert_eq!(interrupted.join(MANIFEST).is_file(), phase == "published");
+        }
+        let copy = copy(&data, &DeletionExclusion::default(), 9).unwrap();
+        manifest_matches(&backups.join(copy.directory.clone()), &copy);
+        let after = entries(&backups);
+        assert_eq!(after.len(), 3, "{phase}");
+        assert!(before.iter().all(|name| after.contains(name)));
+        let after_info = fs::symlink_metadata(interrupted).unwrap();
+        assert_eq!(
+            (info.ino(), info.mode(), info.mtime_nsec()),
+            (after_info.ino(), after_info.mode(), after_info.mtime_nsec())
+        );
+        assert_eq!(fs::read(prior.join(MANIFEST)).unwrap(), prior_manifest);
+        assert_eq!(fs::read(prior.join("orch.db")).unwrap(), prior_db);
+    }
+}
+
+#[test]
+fn interrupted_child() {
+    let Some(root) = std::env::var_os("BACKUP_CRASH_ROOT") else {
+        return;
+    };
+    let phase = std::env::var("BACKUP_CRASH_PHASE").unwrap();
+    let data = acquire(Path::new(&root));
+    let mut writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    migrate(&data, &mut writer).unwrap();
+    let exclusion = DeletionExclusion::default();
+    copy(&data, &exclusion, 7).unwrap();
+    if phase == "after_mkdir" {
+        nix::sys::stat::umask(Mode::from_bits_truncate(0o777));
+        OWNED_DIR_EXIT_AFTER_MKDIR.set(true);
+    } else {
+        let wanted = match phase.as_str() {
+            "created" => Phase::Created,
+            "synced" => Phase::Synced,
+            "published" => Phase::Published,
+            _ => unreachable!(),
+        };
+        probe_with(move |phase| {
+            if phase == wanted {
+                std::process::exit(73);
+            }
+            Ok(())
+        });
+    }
+    copy(&data, &exclusion, 8).unwrap();
+}
+
+#[test]
+fn a_later_copy_preserves_lookalikes_and_damaged_prior_backups() {
+    let f = Fixture::new();
+    let (_, healthy) = with_prior_backup(&f);
+    let backups = f.backups();
+    let missing = backups.join("19700101T000000.000000000Z-g1");
+    let invalid = backups.join("19700101T000000.000000001Z-g1");
+    for root in [&missing, &invalid] {
+        copy_tree(&backups.join(&healthy.directory), root).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::remove_file(missing.join(MANIFEST)).unwrap();
+    fs::write(invalid.join(MANIFEST), b"incomplete").unwrap();
+    let lookalike = backups.join("19700101T000000.000000002Z-g1");
+    copy_tree(&missing, &lookalike).unwrap();
+    fs::set_permissions(&lookalike, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let later = copy(&f.data, &f.exclusion, 9).unwrap();
+    assert_eq!(entries(backups).len(), 5);
+    for root in [&missing, &invalid, &lookalike] {
+        assert_eq!(
+            fs::read(root.join("orch.db")).unwrap(),
+            fs::read(backups.join(&healthy.directory).join("orch.db")).unwrap()
+        );
+    }
+    assert!(!missing.join(MANIFEST).exists());
+    assert!(!lookalike.join(MANIFEST).exists());
+    assert_eq!(fs::read(invalid.join(MANIFEST)).unwrap(), b"incomplete");
+    manifest_matches(&backups.join(&healthy.directory), &healthy);
+    manifest_matches(&backups.join(&later.directory), &later);
 }
