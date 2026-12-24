@@ -1,7 +1,7 @@
 //! `state.json` and the runs it says are at work (R119).
 use super::PreflightError;
 use super::check::Check;
-use super::names::{escape, relative, short};
+use super::names::{escape, is_id, relative, short};
 use super::probe::{Found, ask};
 use super::report::Confirmation;
 use crate::import::document::Limits;
@@ -328,7 +328,7 @@ impl Check<'_> {
                     short(&entry.run_id),
                     short(&entry.agent_id)
                 ))
-            } else if agent.is_none() {
+            } else if agent.is_none() && !is_peer_agent(entry) {
                 Some(format!(
                     "running task {} names missing Agent {}",
                     short(&entry.task_id),
@@ -356,9 +356,11 @@ impl Check<'_> {
             }
             let task_status = *task.expect("checked");
             let run_status = run.expect("checked").2;
-            let remote_agent = agent.expect("checked").1;
+            // A peer agent can be absent from the local store. Only an existing
+            // local Agent gets a state change.
+            let agent_new = agent.is_some_and(|(_, remote)| !remote)
+                && !changed_agents.contains_key(&entry.agent_id);
             // Each change owns a copy of its id, admitted just before it is made.
-            let agent_new = !remote_agent && !changed_agents.contains_key(&entry.agent_id);
             changes
                 .admit(entry.task_id.len() as u64)
                 .map_err(|f| self.plan_stopped(f))?;
@@ -494,6 +496,19 @@ impl Check<'_> {
         self.state_hold = Some(plan_hold);
         Ok(())
     }
+}
+
+/// The 1.0 overlay names a peer agent `<id>@<alias>`, which the local agent
+/// store cannot persist. R119 has already required the remote run to be named.
+fn is_peer_agent(entry: &RunningEntry) -> bool {
+    let Some(remote) = &entry.remote else {
+        return false;
+    };
+    entry.agent_id.split_once('@').is_some_and(|(id, alias)| {
+        alias == remote.alias
+            && is_id(id.as_bytes())
+            && crate::storage::remote::is_valid_alias(alias)
+    })
 }
 
 /// The plan's own collections on the selected ledger (E67): what `plan_state` holds
