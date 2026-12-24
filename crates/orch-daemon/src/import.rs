@@ -308,12 +308,21 @@ mod fault {
     pub(super) type Hook = Box<dyn FnMut(StateBoundary) -> bool>;
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// Make `disk_floor` answer "below" on this thread, without filling a disk.
+    pub(super) fn set_floor_below(below: bool) {
+        FLOOR.set(below);
+    }
+    pub(super) fn floor_below() -> bool {
+        FLOOR.get()
     }
     pub(super) fn install(hook: Hook) {
         HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
     }
     pub(super) fn clear() {
         HOOK.with(|slot| *slot.borrow_mut() = None);
+        set_floor_below(false);
     }
     pub(super) fn before(boundary: StateBoundary) -> bool {
         HOOK.with(|slot| {
@@ -745,6 +754,10 @@ fn remove_fresh_destination(
 }
 
 fn disk_floor(data: &DataDir) -> Result<(), FloorRefusal> {
+    #[cfg(test)]
+    if fault::floor_below() {
+        return Err(FloorRefusal::Below);
+    }
     let space = orch_infra::sqlite::migrations::DiskSpace::read(data)
         .map_err(|_| FloorRefusal::Unreadable)?;
     if space.available < (5 * 1024 * 1024 * 1024).max(space.total / 20) {
@@ -1879,7 +1892,10 @@ async fn execute(
                 break;
             }
             let status = session.status();
-            if status.2 {
+            // R119: statements owed to committed groups are written first, each
+            // admitted as a state step is, even when the state is already complete.
+            let catching_up = session.statement_pending();
+            if status.2 && !catching_up {
                 break;
             }
             if !stepped {
@@ -1894,7 +1910,7 @@ async fn execute(
                 }
                 stepped = true;
             }
-            let rows = if status.0 < state_plan.groups() {
+            let rows = if !catching_up && status.0 < state_plan.groups() {
                 let input = prepared.clone();
                 match tokio::task::spawn_blocking(move || {
                     input.load_state_group_in_session(status.0)
@@ -1910,11 +1926,24 @@ async fn execute(
             } else {
                 Vec::new()
             };
+            let _held = catching_up.then(|| stage(&dest, "statement_write", &budget));
             if cancelled(&cancel) || prepared.verify_state_identity().is_err() {
                 result.detail = "state source changed or cancelled; import unfinished".into();
                 break;
             }
-            match storage.import_state_session_step(session, rows).await {
+            // The byte observation above takes time; a statement write asks the
+            // floor again after it.
+            if catching_up && disk_floor(&data).is_err() {
+                result.detail =
+                    "disk below floor before a statement write; import unfinished".into();
+                break;
+            }
+            let written = if catching_up {
+                storage.import_state_session_statement(session).await
+            } else {
+                storage.import_state_session_step(session, rows).await
+            };
+            match written {
                 Ok(attempt)
                     if attempt.outcome == WriteOutcome::Committed && attempt.result.is_ok() => {}
                 _ => {
@@ -5974,6 +6003,204 @@ mod native_tests {
         );
         assert_eq!(recovered_runs(root.path()), 2);
     }
+    /// Leave both recovery groups committed and completion not reached, so the next
+    /// resume finds the state complete and owes only what its names add (R119).
+    async fn recovered_without_completion(root: &Path) -> (PathBuf, PathBuf) {
+        let (source, state) = recoverable_source(root, 2);
+        fault::install(Box::new(|boundary| {
+            boundary == StateBoundary::AfterLastStateStep
+        }));
+        let first = import_offline(
+            request(root, &source, false),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        fault::clear();
+        assert_eq!(
+            (first.exit_code, first.unfinished),
+            (1, true),
+            "{}",
+            first.detail
+        );
+        assert_eq!(recovered_runs(root), 2);
+        assert!(statements(root).is_empty());
+        (source, state)
+    }
+
+    fn naming(root: &Path, source: &Path) -> ImportRequest {
+        ImportRequest {
+            assume_stopped: vec!["run_0".into(), "run_1".into()],
+            ..request(root, source, true)
+        }
+    }
+
+    /// The owner's statements as a cold reader finds them: run id and first time.
+    fn statements(root: &Path) -> Vec<(String, i64)> {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        let data = DataDir::acquire(&root.join("destination"), &holder).unwrap();
+        let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        conn.prepare(
+            "SELECT entity_id,imported_at FROM import_manifest
+             WHERE entity='assume_stopped' ORDER BY entity_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    fn run_ids(rows: &[(String, i64)]) -> Vec<&str> {
+        rows.iter().map(|(run, _)| run.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn each_statement_catch_up_write_passes_the_daemon_gates() {
+        #[derive(Clone, Copy, Debug)]
+        enum Stop {
+            Cancel,
+            Identity,
+            Floor,
+        }
+        const CHANGED: &str = "state source changed or cancelled; import unfinished";
+        let _serial = SERIAL.lock().await;
+        let _clear = ClearFault;
+        for stop in [Stop::Cancel, Stop::Identity, Stop::Floor] {
+            // Stop before the first write of the catch-up, then between its writes.
+            for written in 0..2usize {
+                let what = format!("{stop:?} after {written}");
+                let root = tempfile::tempdir().unwrap();
+                let (source, state) = recovered_without_completion(root.path()).await;
+                let aside = state.with_extension("aside");
+                let cancel = Arc::new(AtomicBool::new(false));
+                let refused = {
+                    let (flag, state, aside) = (cancel.clone(), state.clone(), aside.clone());
+                    let mut reached = 0;
+                    let _hook = staged(
+                        root.path().join("destination"),
+                        Box::new(move |at, _| {
+                            if at != "statement_write" {
+                                return Vec::new();
+                            }
+                            if reached == written {
+                                match stop {
+                                    Stop::Cancel => flag.store(true, Ordering::Relaxed),
+                                    Stop::Identity => {
+                                        std::fs::rename(&state, &aside).unwrap();
+                                        std::fs::copy(&aside, &state).unwrap();
+                                    }
+                                    Stop::Floor => fault::set_floor_below(true),
+                                }
+                            }
+                            reached += 1;
+                            Vec::new()
+                        }),
+                    );
+                    import_offline(naming(root.path(), &source), cancel.clone()).await
+                };
+                fault::clear();
+                assert_eq!(
+                    (refused.exit_code, refused.unfinished),
+                    (1, true),
+                    "{what}: {}",
+                    refused.detail
+                );
+                let expected = match stop {
+                    Stop::Floor => "disk below floor before a statement write; import unfinished",
+                    _ => CHANGED,
+                };
+                assert_eq!(refused.detail, expected, "{what}");
+                let kept = statements(root.path());
+                assert_eq!(run_ids(&kept), ["run_0", "run_1"][..written], "{what}");
+
+                if aside.exists() {
+                    std::fs::rename(&aside, &state).unwrap();
+                }
+                let resumed = import_offline(
+                    naming(root.path(), &source),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+                assert_eq!(resumed.exit_code, 0, "{what}: {}", resumed.detail);
+                let all = statements(root.path());
+                assert_eq!(run_ids(&all), ["run_0", "run_1"], "{what}");
+                assert_eq!(all[..written], kept[..], "{what}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_statement_catch_up_on_a_complete_state_observes_the_source_bytes_first() {
+        let _serial = SERIAL.lock().await;
+        let _clear = ClearFault;
+        let root = tempfile::tempdir().unwrap();
+        let (source, state) = recovered_without_completion(root.path()).await;
+        let original = std::fs::read(&state).unwrap();
+        // Same inode and size: only the byte observation can see it.
+        let mut rewritten = original.clone();
+        rewritten[20] = if rewritten[20] == b'x' { b'y' } else { b'x' };
+        let seen = observed();
+        let log = seen.clone();
+        let path = state.clone();
+        fault::install(Box::new(move |boundary| {
+            log.borrow_mut().push(boundary);
+            if boundary == StateBoundary::BeforeFirstStateStep {
+                std::fs::write(&path, &rewritten).unwrap();
+            }
+            false
+        }));
+        let refused = import_offline(
+            naming(root.path(), &source),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(
+            (refused.exit_code, refused.unfinished),
+            (1, true),
+            "{}",
+            refused.detail
+        );
+        assert_eq!(refused.detail, REFUSED);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                StateBoundary::AfterFirstValidation,
+                StateBoundary::BeforeFirstStateStep
+            ]
+        );
+        assert!(statements(root.path()).is_empty());
+
+        std::fs::write(&state, &original).unwrap();
+        seen.borrow_mut().clear();
+        let log = seen.clone();
+        fault::install(Box::new(move |boundary| {
+            log.borrow_mut().push(boundary);
+            false
+        }));
+        let resumed = import_offline(
+            naming(root.path(), &source),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        assert_eq!(resumed.exit_code, 0, "{}", resumed.detail);
+        assert_eq!(
+            *seen.borrow(),
+            [
+                StateBoundary::AfterFirstValidation,
+                StateBoundary::BeforeFirstStateStep,
+                StateBoundary::AfterLastStateStep
+            ]
+        );
+        assert_eq!(run_ids(&statements(root.path())), ["run_0", "run_1"]);
+    }
+
     #[tokio::test]
     async fn the_restored_boundary_adds_one_constant_source_pass_at_1x_2x_and_4x() {
         use orch_infra::import::work::{self, Counter};

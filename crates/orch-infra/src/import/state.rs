@@ -29,6 +29,10 @@ pub struct StateChange {
     pub(crate) group: usize,
     pub(crate) orphan_run: bool,
     pub(crate) preserve: bool,
+    /// This invocation's `--assume-stopped` names the run (R119). It belongs to the
+    /// invocation and not to the plan, so the plan digest leaves it out: a resume
+    /// need not repeat a name that only confirmed a dead pid.
+    pub(crate) stated: bool,
 }
 
 /// Recovery decisions shared by a prepared import's state-plan handles.

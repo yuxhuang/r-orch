@@ -671,6 +671,19 @@ below are not built.
   on it. Each failed start writes another safety copy until the disk floor refuses the start (#104). Do not retry in a
   loop. See the same RUNBOOK entry.
 
+#### Resuming a 1.0 directory import after changing binaries
+
+Draft #1156 implements recording and verification for accepted `--assume-stopped <run id>`
+statements, including the run, source hash and first recording time. Linux CI qualification
+is pending. Live-local confirmation remains open under #1152. Earlier importers refuse to
+resume an unfinished destination once it contains these records. Keep that destination
+intact. To return to an earlier
+importer, import the untouched 1.0 source into a fresh destination, or use a supporting
+importer to finish first and revert only where the completed destination is compatible.
+Completed replay can repair a missing pointer after verification. It records no new statements.
+See the [rollback procedure](docs/RUNBOOK.md#an-older-importer-refuses-an-unfinished-r119-import)
+and [replay refusal](docs/RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
+
 ### Upgrading from v0.13.0
 
 **Upgrading to 1.0.0 is a behaviour change: no orch command that reads or changes a project works without a running daemon.**

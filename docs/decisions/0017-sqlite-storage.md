@@ -670,6 +670,30 @@ Only recovery of that same marked import may continue after database installatio
 database carries SQL history, which grants no old-lineage authority.
 [The storage spec](../specs/2026-11-20-sqlite-storage.md#an-export-file) specifies R80 and R113 to R115.
 
+### R119 owner statements in the import manifest
+
+**Decision accepted for R119. Draft #1156 implements the repair. Linux CI qualification
+is pending.**
+Use a separate `assume_stopped` family in `import_manifest` to retain the owner's first
+statement for each explicitly named run. Ordinary recovery keeps its own receipts and
+digests. This adds an on-disk resume family with the existing table and state-plan digest.
+The approval is limited to R119 and leaves the import and activation requirements in force.
+
+Session begin reads the committed state prefix. Each owed statement is written in a
+bounded transaction after the daemon's state checks. Completed verification uses each
+retained statement's positive recording time, the same project's retained `state.json`
+hash and that project's recovery proof for the run. It can detect inconsistent surviving
+rows. A wholly missing statement cannot be inferred. Completed replay can repair a missing
+pointer and creates no statements. Live-local confirmation remains open under #1152.
+
+The previous importer refuses an unfinished destination containing this family. To roll
+back, keep the unfinished destination intact and start a fresh import from the untouched
+1.0 source into a fresh destination, or finish the import with a reader that supports the
+family before reverting where the completed destination is independently known to be
+compatible. There is no supported downgrade in place. The
+[manifest reference](../specs/2026-11-20-sqlite-storage.md#r119-owner-statement-manifest)
+defines the row and its limits.
+
 ## Alternatives considered
 
 - **Keep files and add indexes, a journal and file locks.** Each 2.0 need (atomic claim, fencing, paging,

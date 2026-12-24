@@ -370,6 +370,7 @@ impl Check<'_> {
                 group: groups,
                 orphan_run: false,
                 preserve: is_terminal(task_status),
+                stated: false,
             });
             changes
                 .admit(entry.run_id.len() as u64)
@@ -380,6 +381,7 @@ impl Check<'_> {
                 group: groups,
                 orphan_run: false,
                 preserve: !matches!(run_status, RunStatus::Preparing | RunStatus::Running),
+                stated: self.options.assume_stopped.contains(&entry.run_id),
             });
             if agent_new {
                 changed_agents.insert(entry.agent_id.clone(), ());
@@ -392,6 +394,7 @@ impl Check<'_> {
                     group: groups,
                     orphan_run: false,
                     preserve: false,
+                    stated: false,
                 });
             }
             closed.insert(entry.task_id.clone(), ());
@@ -411,6 +414,7 @@ impl Check<'_> {
                         group: groups,
                         orphan_run: false,
                         preserve: false,
+                        stated: false,
                     });
                     closed.insert(id.clone(), ());
                     groups += 1;
@@ -430,6 +434,7 @@ impl Check<'_> {
                         group: groups,
                         orphan_run: true,
                         preserve: false,
+                        stated: false,
                     });
                     groups += 1;
                 }
