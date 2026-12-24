@@ -789,18 +789,16 @@ impl ImportSnapshot {
             }
             None => None,
         };
-        let access = if integrity {
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+        let path = destination.join("orch.db");
+        let connection = if integrity {
+            open_integrity_reader(&path)?
         } else {
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
         };
-        let connection = rusqlite::Connection::open_with_flags(
-            destination.join("orch.db"),
-            access | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        if integrity {
-            connection.pragma_update(None, "query_only", true)?;
-        }
         connection.pragma_update(None, "mmap_size", 0i64)?;
         connection.pragma_update(None, "temp_store", 2i64)?;
         connection.pragma_update(None, "threads", 0i64)?;
@@ -818,6 +816,22 @@ impl ImportSnapshot {
             _reservation: reservation,
         })
     }
+}
+
+/// Opens an existing database for an integrity check: for writing, because
+/// SQLite does not parse CHECK constraints for a read-only handle, and made
+/// `query_only` before any other statement. The caller must hold custody of the
+/// path and have read the same database through a read-only handle, which
+/// refuses a hot rollback journal that this handle would recover.
+pub(crate) fn open_integrity_reader(
+    path: &std::path::Path,
+) -> rusqlite::Result<rusqlite::Connection> {
+    let connection = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    connection.pragma_update(None, "query_only", true)?;
+    Ok(connection)
 }
 
 #[cfg(test)]

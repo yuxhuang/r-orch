@@ -14,6 +14,7 @@ use rusqlite::types::{ToSqlOutput, ValueRef};
 use super::super::text::{self, Stored};
 use super::{RetryReader, raw};
 use crate::blob::BlobHash;
+use crate::sqlite::connection::verify::{IntegrityFailure, IntegrityMode, check_integrity};
 use crate::sqlite::{Result, SqliteError};
 
 // Use the existing stored-document byte ceiling for temporary key storage as
@@ -98,10 +99,14 @@ pub(in crate::sqlite) enum RetryVerifyStop {
     Findings,
     /// SQLite reported database damage before the retry walk.
     IntegrityCheck,
+    /// The snapshot is of a read-only handle, which cannot check CHECK
+    /// constraints. No row was read.
+    ReadOnly,
 }
 
 impl RetryReader<'_> {
     /// Runs SQLite's integrity check on the caller's snapshot before reading retries.
+    /// The snapshot must not be of a read-only handle: see [`check_integrity`].
     /// If SQLite reports damage, returns one redacted integrity finding as a stop.
     /// Oversized IDs in a damaged file can still exhaust memory during SQLite reads.
     ///
@@ -122,13 +127,19 @@ impl RetryReader<'_> {
         if self.conn.is_autocommit() {
             return Err(SqliteError::TransactionAborted);
         }
-        let healthy = self
-            .conn
-            .query_row("PRAGMA main.integrity_check(1)", [], |row| {
-                Ok(row.get_ref(0)? == ValueRef::Text(b"ok"))
-            })?;
-        if !healthy {
-            return Ok(ControlFlow::Break(RetryVerifyStop::IntegrityCheck));
+        match check_integrity(self.conn, IntegrityMode::Full) {
+            Ok(()) => (),
+            Err(IntegrityFailure::Unhealthy) => {
+                return Ok(ControlFlow::Break(RetryVerifyStop::IntegrityCheck));
+            }
+            Err(IntegrityFailure::ReadOnly) => {
+                return Ok(ControlFlow::Break(RetryVerifyStop::ReadOnly));
+            }
+            // The result code goes on to the storage failure policy, without text.
+            Err(IntegrityFailure::Incomplete(code)) => {
+                let code = rusqlite::ffi::Error::new(code.unwrap_or(rusqlite::ffi::SQLITE_ERROR));
+                return Err(rusqlite::Error::SqliteFailure(code, None).into());
+            }
         }
 
         let mut remaining = max_findings;

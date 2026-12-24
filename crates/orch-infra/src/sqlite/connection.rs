@@ -5,6 +5,8 @@ use crate::import::memory::{Mechanism, Reservation};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::ops::Deref;
 
+pub(super) mod verify;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRole {
     Writer,
