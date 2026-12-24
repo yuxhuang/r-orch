@@ -40,8 +40,9 @@ pub use retained::{RetainedWrite, WriteAttempt};
 #[cfg(test)]
 use super::open_connection;
 use super::{
-    ConnectionHandle, ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError,
-    SqliteMemory, Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
+    ConnectionHandle, ConnectionRole, CustodyOwner, EventProducerOptions, FailureSource,
+    FailureState, ReadPool, Result, SqliteError, SqliteMemory, Synchronous, Writer, WriterHandle,
+    migrations, open_connection_with_memory,
     writer::WriterEnded,
     writer::wal::{Counted, WalLog},
 };
@@ -57,7 +58,7 @@ use orch_core::{
 };
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -555,14 +556,20 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub struct SqliteStorage {
     owner: Arc<Owner>,
-    _life: Arc<ClientLife>,
+    /// `None` only in the handle that the custody producer holds: the storage's
+    /// own parts must not keep its workers running.
+    life: Option<Arc<ClientLife>>,
 }
 // Snapshot handles retain the reply state, not write admission. The last
 // Storage handle stops workers even when a client leaks a snapshot handle.
-struct ClientLife(Arc<Owner>);
+struct ClientLife {
+    owner: Arc<Owner>,
+    /// The one custody owner, made on first use. It goes with the last client.
+    custody: OnceLock<CustodyOwner>,
+}
 impl Drop for ClientLife {
     fn drop(&mut self) {
-        self.0.stop();
+        self.owner.stop();
     }
 }
 impl SqliteStorage {
@@ -866,7 +873,10 @@ impl SqliteStorage {
                 });
                 Ok(Self {
                     owner: owner.clone(),
-                    _life: Arc::new(ClientLife(owner)),
+                    life: Some(Arc::new(ClientLife {
+                        owner,
+                        custody: OnceLock::new(),
+                    })),
                 })
             }
             Err(error) => {
@@ -905,6 +915,28 @@ impl SqliteStorage {
     }
     pub fn failure_state(&self) -> FailureState {
         self.owner.shared.state.clone()
+    }
+    /// The one custody owner of this storage (T16), made on the first call with
+    /// the storage's own writer and the producer's default limits. Every handle
+    /// answers with the same one. Disabled: nothing in production calls it.
+    /// Needs a Tokio runtime. Refused once the storage is closing.
+    pub fn custody_owner(&self) -> store::Result<&CustodyOwner> {
+        port(self.owner.shared.readable())?;
+        let life = self
+            .life
+            .as_ref()
+            .ok_or_else(|| backend("custody needs a client handle of the storage"))?;
+        Ok(life.custody.get_or_init(|| {
+            let producer_storage = Self {
+                owner: self.owner.clone(),
+                life: None,
+            };
+            CustodyOwner::new(
+                producer_storage,
+                self.owner.writer.clone(),
+                EventProducerOptions::default(),
+            )
+        }))
     }
     /// The writer's part of the ordered stop (R139). Admission is closed before
     /// the first wait and no blocking slot is waited for, so a busy executor

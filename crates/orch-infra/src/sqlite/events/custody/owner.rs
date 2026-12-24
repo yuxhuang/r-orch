@@ -2,9 +2,9 @@
 //! inventory, and a task per handed-over fragment that carries it to rows or
 //! gaps whether or not anyone waits.
 //!
-//! Disabled: only tests construct it. Storage does not hand out its writer yet,
-//! and these types stay inside custody until they are exported. The release
-//! entry points of custody are not reachable through it.
+//! Disabled: a storage hands out its one owner
+//! ([`SqliteStorage::custody_owner`]) and nothing in production asks for it. The
+//! release entry points of custody are not reachable through it.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -43,9 +43,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// One for each writer of a daemon storage owner. The storage, the writer and
-/// the producer built here serve every claim.
-pub(super) struct CustodyOwner {
+/// One for each storage. The storage, its writer and the producer built here
+/// serve every claim.
+pub struct CustodyOwner {
     producer: Arc<EventProducer>,
     writer: WriterHandle,
     options: EventProducerOptions,
@@ -55,8 +55,9 @@ pub(super) struct CustodyOwner {
 }
 
 impl CustodyOwner {
-    /// `writer` must be the writer of `storage`. Needs a Tokio runtime.
-    pub(super) fn new(
+    /// `writer` must be the writer of `storage`. Needs a Tokio runtime. Outside
+    /// tests only the storage's accessor calls this.
+    pub(in crate::sqlite) fn new(
         storage: SqliteStorage,
         writer: WriterHandle,
         options: EventProducerOptions,
@@ -72,7 +73,7 @@ impl CustodyOwner {
     /// Take custody of one run. The caller was approved by the dispatcher,
     /// `lease` is the stored one and `high` is the run's stored high. A run that
     /// this owner already holds is refused.
-    pub(super) fn claim(&self, caller: &Caller, lease: &Lease, high: u64) -> Result<CustodyClaim> {
+    pub fn claim(&self, caller: &Caller, lease: &Lease, high: u64) -> Result<CustodyClaim> {
         if high > MAX_STORED {
             return Err(StoreError::Unrepresentable);
         }
@@ -98,13 +99,13 @@ impl CustodyOwner {
 
     /// Stop intake and end the producer by `deadline`. What claims hand over
     /// afterwards is covered by gaps. `false`: the producer had to be ended.
-    pub(super) async fn close(&self, deadline: Instant) -> bool {
+    pub async fn close(&self, deadline: Instant) -> bool {
         self.producer.close_by(deadline).await
     }
 }
 
 /// One claim's side of the owner. It holds at most one fragment at a time.
-pub(super) struct CustodyClaim {
+pub struct CustodyClaim {
     pub(super) state: Inventory,
     producer: Arc<EventProducer>,
     writer: WriterHandle,
@@ -115,18 +116,18 @@ pub(super) struct CustodyClaim {
 
 impl CustodyClaim {
     /// The run's next number. `None` once no further number is given.
-    pub(super) fn number(&mut self) -> Option<u64> {
+    pub fn number(&mut self) -> Option<u64> {
         lock(&self.state).number().1
     }
 
     /// Hand over the next rows in number order. An error means that nothing was
     /// taken.
-    pub(super) fn rows(&mut self, rows: Vec<SequencedEvent>) -> Result<()> {
+    pub fn rows(&mut self, rows: Vec<SequencedEvent>) -> Result<()> {
         self.hand_over(|claim, envelope| claim.collect(envelope, rows))
     }
 
     /// Hand over the next interval that gets no row.
-    pub(super) fn lost(&mut self, gap: EventGap) -> Result<()> {
+    pub fn lost(&mut self, gap: EventGap) -> Result<()> {
         self.hand_over(|claim, _| {
             let first = gap.after_seq.saturating_add(1);
             claim.loss(Span::new(first, gap.after_seq.saturating_add(gap.dropped))?)
@@ -147,7 +148,7 @@ impl CustodyClaim {
 
     /// The cut (E481), for the exact claim the release's precheck selected: a
     /// number that the producer refused is not offered again.
-    pub(super) fn seal(&mut self, project: &str, lease: &Lease) -> Result<()> {
+    pub fn seal(&mut self, project: &str, lease: &Lease) -> Result<()> {
         lock(&self.state)
             .join(Some((project, lease)))
             .map(|_| ())
@@ -165,7 +166,7 @@ impl CustodyClaim {
     /// Wait until every number handed over has a row or a gap. Dropping the wait
     /// withdraws nothing. After an error the inventory is still held, and the
     /// next call tries again.
-    pub(super) async fn settled(&mut self) -> Result<()> {
+    pub async fn settled(&mut self) -> Result<()> {
         if self.driving.is_none() {
             if lock(&self.state).idle() {
                 return Ok(());

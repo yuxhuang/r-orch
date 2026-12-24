@@ -90,6 +90,42 @@ fn refused_once(claim: &CustodyClaim) -> bool {
 }
 
 #[tokio::test]
+async fn a_storage_hands_out_one_owner() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let handle = storage.clone();
+    let owner = storage.custody_owner().unwrap();
+    assert!(std::ptr::eq(owner, handle.custody_owner().unwrap()));
+    assert!(std::ptr::eq(owner, storage.custody_owner().unwrap()));
+
+    // So a run has one counter, whichever handle asks.
+    let _claim = owner.claim(&fx.claim.caller, &fx.claim.lease, 0).unwrap();
+    let again = handle.custody_owner().unwrap();
+    assert!(again.claim(&fx.claim.caller, &fx.claim.lease, 0).is_err());
+    assert!(owner.close(soon()).await);
+    storage.close().await.unwrap();
+    assert!(handle.custody_owner().is_err());
+}
+
+/// The owner is not a client of its storage: the last handle still stops it.
+#[tokio::test]
+async fn the_owner_does_not_keep_its_storage_running() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let mut claim = storage
+        .custody_owner()
+        .unwrap()
+        .claim(&fx.claim.caller, &fx.claim.lease, 0)
+        .unwrap();
+    drop(storage);
+
+    let rows = next_rows(&mut claim, 1);
+    claim.rows(rows).unwrap();
+    assert!(settled(&mut claim).await.is_err());
+    assert_eq!(fx.coverage(), (vec![], vec![]));
+}
+
+#[tokio::test]
 async fn a_run_has_one_claim_in_an_owner() {
     let fx = Fixture::new();
     let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();

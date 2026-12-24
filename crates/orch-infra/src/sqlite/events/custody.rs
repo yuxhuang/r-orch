@@ -30,6 +30,8 @@ mod owner;
 mod settlement;
 mod stop;
 
+pub use owner::{CustodyClaim, CustodyOwner};
+
 const BATCH_ROWS: usize = 256;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 

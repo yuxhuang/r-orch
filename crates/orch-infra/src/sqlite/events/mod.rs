@@ -612,6 +612,7 @@ pub(in crate::sqlite) mod retention;
 pub(in crate::sqlite) mod tail_bytes;
 
 pub(super) use adapter::execution;
+pub use custody::{CustodyClaim, CustodyOwner};
 pub use producer::{
     EventBatch, EventProducer, EventProducerOptions, Rejected, Submission, SubmitFailure,
     TransactionReport,
