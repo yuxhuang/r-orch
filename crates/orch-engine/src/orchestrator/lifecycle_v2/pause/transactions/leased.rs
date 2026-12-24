@@ -587,3 +587,68 @@ async fn a_finish_after_the_pause_records_usage_and_changes_nothing_else() {
         assert!(after.leases.is_empty() && after.retries.is_empty());
     }
 }
+
+#[tokio::test]
+async fn sqlite_paused_goal_run_accepts_usage_from_original_claim() {
+    let f = Fixture::new(true).await;
+    let record = finishing(&f).await;
+    // The stored custody the pause settles: the task returned to pending
+    // with its lease still held.
+    f.write(|unit| {
+        let row = unit.get(EntityKind::Task, "tsk_finishing")?.unwrap();
+        let Entity::Task(mut task) = row.entity else {
+            panic!("expected task")
+        };
+        task.status = TaskStatus::Retrying;
+        unit.update(Entity::Task(task), row.revision)?;
+        let row = unit.get(EntityKind::Run, "run_finishing")?.unwrap();
+        let Entity::Run(mut run) = row.entity else {
+            panic!("expected run")
+        };
+        run.pid = Some(4100);
+        run.process_start = Some(START.into());
+        unit.update(Entity::Run(run), row.revision)?;
+        Ok(())
+    })
+    .await;
+    assert_eq!(f.pause().await.unwrap(), Outcome::Paused);
+    let paused = f.state().await;
+    assert_eq!(stops(&paused.intents), ["run_finishing"]);
+
+    let ports = crate::container::diagnostic_fixture::native_runtime_ports(f._root.path()).await;
+    use crate::orchestrator::lifecycle_v2::finish::owner::Owner;
+    let owner = Owner::new_runtime(
+        f.storage.clone(),
+        ports.spool,
+        caller(),
+        record.lineage.clone(),
+    );
+    crate::orchestrator::lifecycle_v2::finish::tests::assert_original_claim_fills_only_missing_usage(
+        f.storage.clone(),
+        owner.clone(),
+        caller(),
+        record,
+        None,
+    )
+    .await;
+    owner.shutdown().await.unwrap();
+    let after = f.state().await;
+    assert_eq!(
+        (
+            after.goals,
+            after.tasks,
+            after.agents,
+            after.leases,
+            after.retries,
+            after.intents
+        ),
+        (
+            paused.goals,
+            paused.tasks,
+            paused.agents,
+            paused.leases,
+            paused.retries,
+            paused.intents
+        )
+    );
+}

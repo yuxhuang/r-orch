@@ -478,7 +478,7 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
     Ok(finish)
 }
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Shared R41 judgement for a process confirmed ended by its supervisor or
 /// startup recovery. Never call for EarlierLineage or an unreaped process.

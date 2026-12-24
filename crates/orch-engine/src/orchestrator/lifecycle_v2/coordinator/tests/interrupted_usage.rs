@@ -15,12 +15,15 @@
 
 use super::*;
 use std::future::Future;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
 
 const TASK: &str = "tsk_usage001";
 const AGENT: &str = "agent";
+const CANARY: &str = "tsk_usage_canary";
 pub(super) const RUN: &str = "run_0000001";
 const KEY: &str = "synthetic-interrupted-usage";
 pub(super) const REQUESTED: &str = "synthetic-requested-model";
@@ -51,6 +54,58 @@ enum Interrupt {
     Stop,
     /// The R37 cancel of the task, committed while the run holds its claim.
     Cancel,
+    LateCancel(WriterExit),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterExit {
+    Release,
+    Abort,
+    Timeout,
+}
+
+impl Interrupt {
+    fn late_writer(self) -> Option<WriterExit> {
+        match self {
+            Self::LateCancel(exit) => Some(exit),
+            _ => None,
+        }
+    }
+}
+
+/// One private FIFO, kept open at both ends so a release or abort never waits
+/// for the writer to open it. The script's own timed read is the fallback if
+/// the test process exits without dropping this guard.
+struct LateUsageWriter(std::fs::File);
+
+impl LateUsageWriter {
+    fn new(bin: &Path) -> Self {
+        let fifo = bin.join("control");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .env_clear()
+            .args(["-m", "600"])
+            .arg(&fifo)
+            .status()
+            .expect("create the private writer FIFO");
+        assert!(status.success(), "mkfifo failed: {status}");
+        Self(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .expect("open the private writer FIFO"),
+        )
+    }
+
+    fn send(&self, message: &[u8]) -> std::io::Result<()> {
+        (&self.0).write_all(message)
+    }
+}
+
+impl Drop for LateUsageWriter {
+    fn drop(&mut self) {
+        let _ = self.send(b"abort\n");
+    }
 }
 
 /// A partial report: input and cache read counted, output an explicit zero,
@@ -66,6 +121,8 @@ pub(super) struct Landed {
     pub(super) events: Vec<SequencedEvent>,
     pub(super) status: RunStatus,
     pub(super) error: Option<String>,
+    revision: orch_core::store::Revision,
+    result: Option<orch_core::store::finish::RunResult>,
     pub(super) usage: Option<orch_core::RunUsage>,
     pub(super) totals: orch_core::store::finish::ProjectTotals,
     pub(super) second_run: bool,
@@ -147,6 +204,7 @@ async fn read(storage: &dyn Storage) -> Check<Landed> {
     let view = stored("open usage snapshot", storage.read(caller()).await)?;
     let Some(Record {
         entity: Entity::Run(run),
+        revision,
         ..
     }) = stored("read run", view.get(EntityKind::Run, RUN).await)?
     else {
@@ -166,6 +224,8 @@ async fn read(storage: &dyn Storage) -> Check<Landed> {
         events,
         status: run.status,
         error: run.error.clone(),
+        revision,
+        result: stored("read run result", view.read_run_result(RUN).await)?,
         usage: stored("read run usage", view.read_run_usage(RUN).await)?,
         totals: stored("read project totals", view.read_totals().await)?,
         second_run: stored(
@@ -176,6 +236,32 @@ async fn read(storage: &dyn Storage) -> Check<Landed> {
         leases: stored("read leases", view.read_leases().await)?.len(),
         retried: stored("read retry", view.read_retry(TASK).await)?.is_some(),
     })
+}
+
+/// Records a usage-only write must leave alone after the release commits.
+async fn cancelled_run_related_rows(
+    storage: &dyn Storage,
+) -> Check<(
+    Option<Record>,
+    Option<Record>,
+    Option<Record>,
+    Vec<orch_core::store::intents::Intent>,
+)> {
+    let view = storage.read(caller()).await.map_err(|e| e.to_string())?;
+    Ok((
+        view.get(EntityKind::Task, TASK)
+            .await
+            .map_err(|e| e.to_string())?,
+        view.get(EntityKind::Agent, AGENT)
+            .await
+            .map_err(|e| e.to_string())?,
+        view.get(EntityKind::Task, CANARY)
+            .await
+            .map_err(|e| e.to_string())?,
+        view.read_pending_intents(0, 32)
+            .await
+            .map_err(|e| e.to_string())?,
+    ))
 }
 
 /// Reads the run again from storage opened anew.
@@ -234,7 +320,13 @@ async fn run_with_attempts(
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let child = bin.join(command);
-    std::fs::write(&child, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let late = interrupt.late_writer();
+    let interpreter = if late.is_some() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    };
+    std::fs::write(&child, format!("#!{interpreter}\n{body}\n")).unwrap();
     std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
     let env: indexmap::IndexMap<String, String> = [("PATH".to_owned(), sealed_path(&bin))].into();
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
@@ -242,7 +334,7 @@ async fn run_with_attempts(
     // Only the cancel transaction needs a restart authority. The file kind
     // then has a native store of its own, so every access goes through this.
     let held = match interrupt {
-        Interrupt::Cancel => Some(steady_authority(&f, kind).await),
+        Interrupt::Cancel | Interrupt::LateCancel(_) => Some(steady_authority(&f, kind).await),
         _ => None,
     };
     let storage = held
@@ -264,6 +356,11 @@ async fn run_with_attempts(
         task.attempts = 0;
         task.max_attempts = max_attempts;
         task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+        if late.is_some() {
+            let mut canary = task.clone();
+            canary.id = CANARY.into();
+            u.create(Entity::Task(Box::new(canary)))?;
+        }
         u.create(Entity::Task(Box::new(task)))?;
         let mut agent = orch_core::test_support::make_agent();
         agent.id = AGENT.into();
@@ -297,14 +394,20 @@ async fn run_with_attempts(
 
     let (manager, work, seal) = real(root.path());
     let mut seal = Some(seal);
+    let writer = late.map(|_| LateUsageWriter::new(&bin));
     let mut retain = || {
         eprintln!("{kind}: process and storage fixtures retained after an unjoined operation");
+        if let Some(writer) = &writer {
+            let _ = writer.send(b"abort\n");
+        }
         if let Some(seal) = seal.take() {
             seal.expect_retention();
             drop(seal);
         }
     };
     let (proof_tx, mut proof_rx) = oneshot::channel();
+    let (supervision_tx, mut supervision_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (finish_tx, mut finish_rx) = tokio::sync::mpsc::unbounded_channel();
     let runtime = async {
         let lineage = lineage?;
         let dependencies = Dependencies {
@@ -337,9 +440,17 @@ async fn run_with_attempts(
             TASK.into(),
             Box::new(move |control| {
                 *control.seams.original_proof.lock().unwrap() = Some(proof_tx);
+                if late.is_some() {
+                    *control.seams.supervision_events.lock().unwrap() = Some(supervision_tx);
+                }
             }),
         );
         runtime.bound_test = Some(probe);
+        if late.is_some() {
+            *runtime.finish.finish_observer.lock().unwrap() = Some(Box::new(move |event| {
+                let _ = finish_tx.send(event);
+            }));
+        }
         Ok::<_, String>(runtime)
     }
     .await;
@@ -374,8 +485,108 @@ async fn run_with_attempts(
         if interrupt == Interrupt::Stop && !runtime.cancel(TASK).await {
             return Err("the run refused its cancel".into());
         }
+        let mut original = None;
+        let mut unchanged = None;
+        let mut writer_identity = None;
+        if late.is_some() {
+            within(
+                "supervisor confirms original process exit",
+                STAGE_WAIT,
+                async {
+                    while let Some(event) = supervision_rx.recv().await {
+                        if matches!(event, SupervisionEvent::OriginalExitConfirmed) {
+                            return Ok::<_, String>(());
+                        }
+                    }
+                    Err("supervision ended before original exit confirmation".into())
+                },
+            )
+            .await??;
+            let writer_pid = within("late writer announces its PID", STAGE_WAIT, async {
+                loop {
+                    match std::fs::read_to_string(bin.join("writer.pid")) {
+                        Ok(text) if text.ends_with('\n') => {
+                            break text.trim().parse::<u32>().map_err(|e| e.to_string());
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => break Err(e.to_string()),
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await??;
+            let start = manager
+                .observe(writer_pid)
+                .map_err(|e| e.to_string())?
+                .ok_or("late writer ended before R37 could cancel")?;
+            writer_identity = Some((writer_pid, start));
+            let view = storage.read(caller()).await.map_err(|e| e.to_string())?;
+            original = view.read_lease(TASK).await.map_err(|e| e.to_string())?;
+            if original.is_none() {
+                return Err("no original claim at the release boundary".into());
+            }
+        }
         if let Some(held) = &held {
             cancel_claimed(runtime, held).await?;
+        }
+        if let Some(exit) = late {
+            let before = read(storage.as_ref()).await?;
+            if before.status != RunStatus::Cancelled
+                || before.leases != 0
+                || before.usage != Some(orch_core::RunUsage::default())
+                || finish_rx.try_recv().is_ok()
+            {
+                return Err(format!(
+                    "expected committed R37 before late observation: {before:?}"
+                ));
+            }
+            unchanged = Some(cancelled_run_related_rows(storage.as_ref()).await?);
+            let writer = writer.as_ref().expect("late writer has a control FIFO");
+            let message: &[u8] = match exit {
+                WriterExit::Release => {
+                    std::fs::write(bin.join("release"), []).map_err(|e| e.to_string())?;
+                    b"release\n"
+                }
+                WriterExit::Abort => b"abort\n",
+                WriterExit::Timeout => b"",
+            };
+            writer.send(message).map_err(|e| e.to_string())?;
+
+            let (writer_pid, start) =
+                writer_identity.expect("late writer has an observed identity");
+            let wait = if exit == WriterExit::Timeout {
+                STAGE_WAIT
+            } else {
+                Duration::from_secs(5)
+            };
+            within("the observed late writer exits", wait, async {
+                while manager
+                    .observe(writer_pid)
+                    .map_err(|e| e.to_string())?
+                    .as_ref()
+                    == Some(&start)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, String>(())
+            })
+            .await??;
+            let decision =
+                std::fs::read_to_string(bin.join("writer.exit")).map_err(|e| e.to_string())?;
+            let expected = match exit {
+                WriterExit::Release => "release",
+                WriterExit::Abort => "abort",
+                WriterExit::Timeout => "timeout",
+            };
+            if decision != expected {
+                return Err(format!(
+                    "late writer took {decision:?}, expected {expected:?}"
+                ));
+            }
+            if bin.join("release").is_file() != (exit == WriterExit::Release) {
+                return Err("unexpected release marker state".into());
+            }
         }
         // The coordinator owns the worker. Timing out this receiver leaves
         // the worker registered for checked shutdown.
@@ -383,12 +594,16 @@ async fn run_with_attempts(
         // A cancelled task's finish only fills in the run's usage, and the
         // worker answers that its run was cancelled.
         let finished = match completion.as_ref() {
-            Ok(Outcome::Cancelled) => interrupt == Interrupt::Cancel,
-            Ok(Outcome::Finished(Disposition::Committed)) => interrupt != Interrupt::Cancel,
+            Ok(Outcome::Cancelled) => {
+                matches!(interrupt, Interrupt::Cancel | Interrupt::LateCancel(_))
+            }
+            Ok(Outcome::Finished(Disposition::Committed)) => {
+                !matches!(interrupt, Interrupt::Cancel | Interrupt::LateCancel(_))
+            }
             _ => false,
         };
         if !finished {
-            return Err("the finish was not committed".into());
+            return Err(format!("the finish was not committed: {completion:?}"));
         }
         let report = owned_within(kind, "drain", STAGE_WAIT, runtime.drain(), &mut retain).await?;
         if (report.completed, report.failed) != (1, 0) {
@@ -402,6 +617,50 @@ async fn run_with_attempts(
             &mut retain,
         )
         .await??;
+
+        if let Some(original) = original {
+            if settled.status != RunStatus::Cancelled {
+                return Err(format!(
+                    "late finish rewrote the cancelled outcome: {settled:?}"
+                ));
+            }
+            use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+            let events: Vec<_> = std::iter::from_fn(|| finish_rx.try_recv().ok()).collect();
+            let [
+                FinishEvent::Published(published),
+                FinishEvent::SettlementConsumed(settled_record),
+                FinishEvent::Ack(acked, Ok(())),
+                FinishEvent::CoordinatorReturn(returned, Ok(Disposition::Committed)),
+                ..,
+            ] = events.as_slice()
+            else {
+                return Err(format!("missing guarded publication/ack: {events:?}"));
+            };
+            if published != settled_record
+                || published != acked
+                || (
+                    published.run.as_str(),
+                    published.lineage.as_str(),
+                    published.epoch,
+                ) != (
+                    original.run.as_str(),
+                    original.lineage.as_str(),
+                    original.epoch,
+                )
+                || returned.usage != published.usage
+                || published.usage.tokens_input != (late == Some(WriterExit::Release)).then_some(17)
+            {
+                return Err(format!("unexpected original-claim observation: {events:?}"));
+            }
+            let record = published.clone();
+            let replay = runtime.finish.submit(record).await;
+            if replay != Ok(Disposition::Committed)
+                || read(storage.as_ref()).await? != settled
+                || Some(cancelled_run_related_rows(storage.as_ref()).await?) != unchanged
+            {
+                return Err("exact R129 record replay changed durable state".into());
+            }
+        }
 
         let job = owned_within(
             kind,
@@ -430,6 +689,9 @@ async fn run_with_attempts(
 
     if let Err(error) = &primary {
         eprintln!("{kind}: primary failure: {error}");
+        if let Some(writer) = &writer {
+            let _ = writer.send(b"abort\n");
+        }
     }
     // Shutdown closes admission and requests cancellation before joining the
     // coordinator and finish workers. The proof receiver survives any earlier
@@ -844,7 +1106,9 @@ async fn assert_interrupted(kind: &str, interrupt: Interrupt) {
             Interrupt::Never => unreachable!("the child of this scene stays up"),
             Interrupt::Stall => (RunStatus::Failed, Some("Agent stalled (no events)")),
             Interrupt::Timeout => (RunStatus::TimedOut, Some("Agent execution timed out")),
-            Interrupt::Stop | Interrupt::Cancel => (RunStatus::Cancelled, None),
+            Interrupt::Stop | Interrupt::Cancel | Interrupt::LateCancel(_) => {
+                (RunStatus::Cancelled, None)
+            }
         };
         assert_eq!(settled.status, status, "{label}");
         assert_eq!(settled.error.as_deref(), error, "{label}");
@@ -915,4 +1179,81 @@ async fn a_cancelled_task_keeps_its_runs_partial_usage_file() {
 #[tokio::test]
 async fn a_cancelled_task_keeps_its_runs_partial_usage_sqlite() {
     assert_interrupted("sqlite", Interrupt::Cancel).await;
+}
+
+async fn sqlite_r37_writer(exit: WriterExit) -> Seen {
+    // Bash's timed read needs no child of the writer. Open its FIFO read/write
+    // so the deadline still starts if the test process already exited.
+    let script = format!(
+        r#"
+dir=${{0%/*}}
+(
+    exec 3<> "$dir/control" || exit 1
+    printf '%s\n' "$BASHPID" > "$dir/writer.pid" || exit 1
+    IFS= read -r -t 12 decision <&3
+    status=$?
+    if [ "$status" -gt 128 ]; then
+        printf timeout > "$dir/writer.exit"
+        exit 0
+    fi
+    [ "$status" -eq 0 ] || exit 1
+    if [ "$decision" != release ] || [ ! -f "$dir/release" ]; then
+        printf abort > "$dir/writer.exit"
+        exit 0
+    fi
+    {PARTIAL}
+    printf release > "$dir/writer.exit"
+) & exit 0
+"#
+    );
+    run_with_attempts(
+        "sqlite",
+        "pi",
+        "pi",
+        &script,
+        1,
+        Interrupt::LateCancel(exit),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_cancel_commits_before_live_pi_usage_arrives() {
+    let seen = sqlite_r37_writer(WriterExit::Release).await;
+    assert_eq!(
+        seen.settled.usage,
+        Some(orch_core::RunUsage {
+            tokens_input: Some(17),
+            tokens_output: Some(0),
+            tokens_cache_read: Some(4),
+            model: Some(REPORTED.into()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(seen.settled.totals, Default::default());
+    assert_eq!(seen.settled, seen.replayed);
+    assert_eq!(seen.settled, seen.reopened);
+}
+
+#[tokio::test]
+async fn sqlite_cancel_aborts_live_pi_writer_without_usage() {
+    assert_cancelled_without_report(sqlite_r37_writer(WriterExit::Abort).await);
+}
+
+#[tokio::test]
+async fn sqlite_cancel_waiting_pi_writer_times_out_without_usage() {
+    assert_cancelled_without_report(sqlite_r37_writer(WriterExit::Timeout).await);
+}
+
+fn assert_cancelled_without_report(seen: Seen) {
+    assert_eq!(
+        seen.settled.usage,
+        Some(orch_core::RunUsage {
+            model: Some(REQUESTED.into()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(seen.settled.totals, Default::default());
+    assert_eq!(seen.settled, seen.replayed);
+    assert_eq!(seen.settled, seen.reopened);
 }
