@@ -1,4 +1,5 @@
 //! Restart over the same store with committed process stops pending.
+mod manager_loss;
 use super::*;
 
 #[tokio::test]
