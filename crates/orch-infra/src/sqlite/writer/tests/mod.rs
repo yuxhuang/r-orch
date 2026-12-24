@@ -2025,6 +2025,8 @@ mod unknown_fence;
 
 mod settlement;
 
+mod stop;
+
 #[test]
 fn custody_waiting_for_capacity_wakes_on_close_or_writer_failure() {
     if !in_scenario_child(

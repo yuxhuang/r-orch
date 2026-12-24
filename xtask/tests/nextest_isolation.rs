@@ -519,6 +519,60 @@ const LEDGER: &[(&str, Verdict)] = &[
     ),
 ];
 
+/// Files whose tests start a process yet match no pattern below, so a LEDGER row
+/// would be stale: `(file, indent of its tests, the call that starts one)`.
+/// UNMATCHED_SPAWNERS must name the test around every such call in the file, so
+/// a missing row fails even when it was the file's last.
+const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
+    (
+        "crates/orch-infra/src/data_dir/stop_record.rs",
+        "    ",
+        "::crash_command(",
+    ),
+    (WRITER_STOP, "", "in_scenario_child("),
+];
+
+const WRITER_STOP: &str = "crates/orch-infra/src/sqlite/writer/tests/stop.rs";
+const WRITER_SCENARIO: &str = "Scoped: in_scenario_child re-executes its own test binary with \
+     an exact selector, a cleared environment and a private temporary root, bounds the wait, \
+     kills and reaps the child, and observes no other process";
+
+/// The tests of those files: `(file, test, why it needs no entry)`.
+const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[
+    (
+        "crates/orch-infra/src/data_dir/stop_record.rs",
+        "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
+        "Scoped: it re-executes its own test binary with an exact selector, a cleared \
+     environment and a private temporary root, waits for each child with a bound, kills \
+     and reaps one that outlives it, and observes no other process",
+    ),
+    (
+        WRITER_STOP,
+        "the_transaction_in_progress_commits_and_queued_work_is_not_run_after_the_drain_deadline",
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "queued_work_is_drained_before_the_deadline",
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "a_retried_commit_is_given_up_at_the_drain_deadline",
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "a_retried_begin_is_given_up_at_the_drain_deadline",
+        WRITER_SCENARIO,
+    ),
+    (
+        WRITER_STOP,
+        "a_writer_still_running_at_the_bound_gives_no_proof_until_it_has_ended",
+        WRITER_SCENARIO,
+    ),
+];
+
 /// Helpers whose meaning is host-wide: a call to one sees every `orch` process
 /// on the host, so its caller needs host-wide exclusivity.
 const UNSCOPED: &[&str] = &[
@@ -1056,6 +1110,62 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 "{kind} entry for {name} has no LEDGER row explaining it"
             );
         }
+    }
+}
+
+#[test]
+fn a_spawning_test_that_matches_no_pattern_is_named() {
+    let files = sources(&workspace());
+    for (path, test, _) in UNMATCHED_SPAWNERS {
+        assert!(
+            UNMATCHED_SPAWNING_FILES
+                .iter()
+                .any(|(file, _, _)| file == path),
+            "{path}: {test} has a row but the file is not in UNMATCHED_SPAWNING_FILES"
+        );
+    }
+    for (path, indent, call) in UNMATCHED_SPAWNING_FILES {
+        let (_, lines) = files
+            .iter()
+            .find(|(file, _)| file == path)
+            .unwrap_or_else(|| panic!("{path} is gone"));
+        assert!(
+            hits(lines).is_empty(),
+            "{path} now matches a pattern: classify it in LEDGER instead"
+        );
+        let calls = |lines: &[String]| lines.iter().filter(|line| line.contains(call)).count();
+        let mut named = BTreeMap::new();
+        for (_, test, _) in UNMATCHED_SPAWNERS.iter().filter(|row| row.0 == *path) {
+            let attribute = format!("{indent}#[test]");
+            let header = format!("{indent}fn {test}() {{");
+            let close = format!("{indent}}}");
+            let start = lines
+                .windows(2)
+                .position(|pair| pair[0] == attribute && pair[1] == header)
+                .unwrap_or_else(|| panic!("{path}: {test} is not a test there"));
+            let length = lines[start..]
+                .iter()
+                .take_while(|line| **line != close)
+                .count();
+            let found = calls(&lines[start..start + length]);
+            assert!(
+                found > 0,
+                "{path}: {test} no longer starts a process, so its row is stale"
+            );
+            assert!(
+                named.insert(*test, found).is_none(),
+                "{path}: {test} has two rows"
+            );
+            assert!(
+                !CONFIG.contains(test),
+                "{path}: {test} is Scoped, so .config/nextest.toml must not name it"
+            );
+        }
+        assert_eq!(
+            calls(lines),
+            named.values().sum::<usize>(),
+            "{path}: the test around every `{call}` must be in UNMATCHED_SPAWNERS, which names {named:?}"
+        );
     }
 }
 

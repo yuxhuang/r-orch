@@ -2971,3 +2971,33 @@ async fn two_uncertain_commits_reconciled_absent_report_storage_unavailable_and_
     assert_eq!(producer.retained(), (0, 0, 0));
     producer.close().await;
 }
+
+#[tokio::test]
+async fn a_bounded_close_drains_what_waits() {
+    let fixture = fixture();
+    let producer = fixture.producer();
+    let submission = producer
+        .submit(fixture.batch("p", "run", 1..=3).await)
+        .unwrap();
+    assert!(producer.close_by(Instant::now() + SAFETY).await);
+    assert_eq!(answered(submission).await.unwrap(), counts(3, 0));
+}
+
+#[tokio::test]
+async fn a_bounded_close_behind_a_held_writer_ends_at_its_deadline() {
+    let fixture = fixture();
+    let producer = fixture.producer();
+    let batch = fixture.batch("p", "run", 1..=1).await;
+    let stall = fixture.stall().await;
+    let submission = producer.submit(batch).unwrap();
+    in_flight(&producer).await;
+    let ended = tokio::time::timeout(
+        SAFETY / 2,
+        producer.close_by(Instant::now() + Duration::from_millis(100)),
+    )
+    .await
+    .expect("the close is bounded");
+    assert!(!ended, "the producer task had to be ended");
+    assert!(answered(submission).await.is_err());
+    stall.end().await;
+}

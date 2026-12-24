@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use tokio::task;
 
-async fn writer_of(storage: &SqliteStorage, fx: &Fixture) -> WriterHandle {
+pub(super) async fn writer_of(storage: &SqliteStorage, fx: &Fixture) -> WriterHandle {
     storage
         .transaction(
             fx.claim.caller.clone(),
@@ -536,4 +536,59 @@ async fn joined_unknown_keeps_the_range_until_writer_finality_and_conflict_refus
     storage.close().await.unwrap();
     assert_eq!(fx.coverage(), (vec![1], vec![(1, 2)]));
     assert_eq!(fx.lease_and_intent(), (1, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_record_holds_only_proven_missing() {
+    use super::stopping::{
+        AMPLE, SHORT, halt, held_commit, open, ranges, record_bytes, record_path,
+    };
+    use crate::sqlite::events::custody::stop::recover_stop_record;
+
+    let fx = Fixture::new();
+    let (options, held) = held_commit();
+    let (storage, producer) = open(&fx, options);
+    let envelope = Envelope::for_producer(&EventProducerOptions::default());
+    let mut claims = [fx.custody()];
+    let mut buffer = collector(&fx, 0);
+    for _ in 0..3 {
+        assert_eq!(line(&mut claims[0], &mut buffer, false), Offered::Retained);
+    }
+    let Some(Piece::Rows(batch)) = buffer.take_handover() else {
+        panic!("missing retained fragment");
+    };
+    let (rows, kept) = batch.into_parts();
+    claims[0].collect(&envelope, rows).unwrap();
+    held.arm.store(true, Ordering::SeqCst);
+    claims[0].drive(&producer);
+    held.entered.recv_timeout(WATCHDOG).unwrap();
+    // Numbers the collector still holds, one of them already lost.
+    line(&mut claims[0], &mut buffer, false);
+    line(&mut claims[0], &mut buffer, true);
+    line(&mut claims[0], &mut buffer, false);
+    std::fs::write(record_path(&fx), b"not a stop record").unwrap();
+
+    // The writer outlives the bound: no proof, so no range and no change.
+    let first = halt(&fx, &storage, &producer, &mut claims, SHORT, SHORT * 2).await;
+    assert!(!first.closed);
+    assert!(first.recorded.is_empty());
+    assert_eq!(first.unrecorded.len(), 1);
+    assert_eq!(record_bytes(&fx).unwrap(), b"not a stop record");
+
+    // The held transaction commits late; the repeated stop sees its rows.
+    held.release.send(()).unwrap();
+    let second = halt(&fx, &storage, &producer, &mut claims, AMPLE, AMPLE).await;
+    assert!(second.closed);
+    assert!(second.unrecorded.is_empty(), "{:?}", second.cause);
+    assert_eq!(second.replaced, 1);
+    assert_eq!(ranges(&second.recorded), [("p", "run", 4, 6)]);
+    assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![]));
+
+    drop(kept);
+    let recovery = recover_stop_record(&fx.data).unwrap();
+    assert_eq!((recovery.written, recovery.retired), (1, true));
+    assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![(3, 3)]));
+    let high = recovery.record.unwrap().recorded_high("p", "run");
+    let mut next = Custody::from_stored(fx.claim.clone(), high);
+    assert_eq!(next.number(), (Intake::Open, Some(7)));
 }
