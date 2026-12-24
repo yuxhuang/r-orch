@@ -345,6 +345,49 @@ async fn joined_cap() {
 }
 
 #[tokio::test]
+async fn joined_resumed_sealed_sparse_handover_keeps_exact_coverage() {
+    let fx = Fixture::new();
+    fx.write(|tx| seed_events(tx, &[40])).unwrap();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let writer = writer_of(&storage, &fx).await;
+    let options = EventProducerOptions::default();
+    let envelope = Envelope::for_producer(&options);
+    let producer = EventProducer::new(storage.clone(), options);
+    let mut claim = Custody::from_stored(fx.claim.clone(), 40);
+    let mut buffer = collector(&fx, 40);
+
+    assert_eq!(line(&mut claim, &mut buffer, false), Offered::Retained);
+    assert_eq!(line(&mut claim, &mut buffer, true), Offered::Lost);
+    assert_eq!(line(&mut claim, &mut buffer, false), Offered::Retained);
+    join(&mut claim);
+    buffer.seal();
+
+    let mut offers = Vec::new();
+    for _ in 0..3 {
+        let piece = buffer.take_handover().expect("missing sparse fragment");
+        transfer(
+            &mut claim,
+            piece,
+            &envelope,
+            &producer,
+            &writer,
+            &mut offers,
+        )
+        .await
+        .expect("sealed sparse fragments must settle in sequence order");
+    }
+    assert!(buffer.take_handover().is_none());
+    assert_eq!(offers, [41, 43]);
+    claim
+        .settled(proof(claim.settlement().unwrap(), &writer).await.unwrap())
+        .unwrap();
+
+    producer.close().await;
+    storage.close().await.unwrap();
+    assert_eq!(fx.coverage(), (vec![40, 41, 43], vec![(41, 1)]));
+}
+
+#[tokio::test]
 async fn joined_resumed_sealed_refusals_do_not_offer_the_same_number_twice() {
     for (full, before_cut) in [(false, false), (false, true), (true, false), (true, true)] {
         let fx = Fixture::new();
