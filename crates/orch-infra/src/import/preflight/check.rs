@@ -10,7 +10,7 @@ use crate::import::document::{
     read_admitted, shape_json,
 };
 use crate::import::event::{EventError, EventItem, EventStream};
-use crate::import::memory::{Budget, MemoryFailure, Phase, Reservation};
+use crate::import::memory::{Budget, ByteRadix, Catalogue, MemoryFailure, Phase, Reservation};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,7 +21,6 @@ use compatibility::{legacy_defaults, unknown_config};
 mod comparison;
 use comparison::DocumentContent;
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -337,9 +336,10 @@ pub(super) fn run_on(
     }
     debug_assert!(runs.next().is_none());
     check.report.counts.entries = check.listed;
-    check
-        .native
-        .sort_by_key(|input| (input.store, input.position));
+    // By (store, position), least significant first: both passes are stable and
+    // linear. Their workspace is inside each row's listing metadata charge.
+    ByteRadix::sort_by_u64(&mut check.native, |input| input.position);
+    ByteRadix::sort(&mut check.native, |input| input.store.as_bytes());
     let mut family = "";
     let mut rank = 0;
     for row in &mut check.native {
@@ -374,14 +374,16 @@ pub(super) struct Check<'a> {
     metadata: Metadata,
     events: Vec<super::events::EventSource>,
     attachments: Vec<super::AttachmentSource>,
-    attachment_names: BTreeMap<OsString, BTreeMap<OsString, Option<usize>>>,
+    /// Listed attachment names by directory name, each with the position of its
+    /// first declaration. Exact bytes: a name need not be UTF-8.
+    attachment_names: Catalogue<Vec<u8>, Catalogue<Vec<u8>, Option<usize>>>,
     event_auth: super::event_auth::Index,
     templates: Vec<super::TemplateSource>,
     native: Vec<super::NativeSource>,
     run_plan: crate::import::run_plan::Planner,
     pub(super) config: super::ConfigSource,
     /// One fold key for each task id of the listing (R117): fold key to the id.
-    tasks: BTreeMap<Vec<u8>, Vec<u8>>,
+    tasks: Catalogue<Vec<u8>, Vec<u8>>,
     auto_agent: bool,
     inherited_agent_policy: bool,
 }
@@ -401,12 +403,12 @@ impl<'a> Check<'a> {
             report: Report::default(),
             listed: 0,
             metadata: Metadata::new(options.budget.clone(), options.metadata_limit),
-            tasks: BTreeMap::new(),
+            tasks: Catalogue::new(),
             auto_agent: false,
             inherited_agent_policy: false,
             events: Vec::new(),
             attachments: Vec::new(),
-            attachment_names: BTreeMap::new(),
+            attachment_names: Catalogue::new(),
             event_auth: super::event_auth::Index::new(
                 options.cancel.clone(),
                 options.budget.clone(),
@@ -947,11 +949,16 @@ impl Check<'_> {
 
     fn examine(&mut self, orch: &ConfinedDir, plan: Plan) -> Result<(), PreflightError> {
         if let Some((_, dirs)) = &plan.attachments {
+            // Reserved exactly, within the listing metadata charge of these names.
+            self.attachment_names.reserve(dirs.len());
             for dir in dirs.iter().filter(|dir| dir.ok) {
-                self.attachment_names.insert(
-                    dir.name.clone(),
-                    dir.files.iter().cloned().map(|name| (name, None)).collect(),
-                );
+                let mut files = Catalogue::new();
+                files.reserve(dir.files.len());
+                for name in &dir.files {
+                    files.insert(name.as_bytes().to_vec(), None);
+                }
+                self.attachment_names
+                    .insert(dir.name.as_bytes().to_vec(), files);
             }
         }
         for (store, level) in plan.stores {
@@ -982,11 +989,18 @@ impl Check<'_> {
         } else {
             None
         };
+        if store == Store::Tasks {
+            // Both take at most one key for each listed name; reserved exactly,
+            // within that name's listing metadata charge.
+            self.tasks.reserve(level.names.len());
+            self.run_plan.reserve_branches(level.names.len());
+        }
         let mut names: Vec<_> = level.names.iter().collect();
         if store.has_index() {
             // Removing the extension changes prefix order: a-b.json precedes
-            // a.json as a file name, but the entity id a precedes a-b.
-            names.sort_by(|a, b| order_key(store, a).cmp(order_key(store, b)));
+            // a.json as a file name, but the entity id a precedes a-b. The index
+            // plan is matched in this order.
+            ByteRadix::sort(&mut names, |name| order_key(store, name));
         }
         for (file_position, name) in names.into_iter().enumerate() {
             self.cancelled()?;
@@ -1236,7 +1250,7 @@ impl Check<'_> {
                         && d.id.as_bytes() == stem
                     {
                         for (position, declared) in d.attachments.iter().flatten().enumerate() {
-                            if let Some(matched) = self.attachment_names.get_mut(OsStr::new(&d.id)).and_then(|names| names.get_mut(OsStr::new(declared))) {
+                            if let Some(matched) = self.attachment_names.get_mut_key(d.id.as_bytes()).and_then(|names| names.get_mut_key(declared.as_bytes())) {
                                 // The first declaration of a name; duplicates keep it.
                                 matched.get_or_insert(position);
                             } else {
@@ -1654,8 +1668,8 @@ impl Check<'_> {
                 let pin = super::TaskFile::capture(&dir, &file)?;
                 let matched = self
                     .attachment_names
-                    .get(&entry.name)
-                    .and_then(|names| names.get(name))
+                    .get_key(entry.name.as_bytes())
+                    .and_then(|names| names.get_key(name.as_bytes()))
                     .copied()
                     .flatten();
                 if let Some(hash) = self.measure(file, &path)? {
