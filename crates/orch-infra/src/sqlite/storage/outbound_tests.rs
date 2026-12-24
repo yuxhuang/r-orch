@@ -516,7 +516,12 @@ async fn outbound_identity_large_text_and_key_keep_existing_blob_contract() {
 #[tokio::test]
 async fn outbound_identity_snapshot_and_concurrent_duplicates_keep_one_row() {
     let (_root, data) = crate::sqlite::test_data();
-    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    let options = StorageOptions {
+        // Give the concurrent writes bounded headroom on a loaded test host.
+        write_admission: Some(Arc::new(|now, _| Some(now + Duration::from_secs(10)))),
+        ..StorageOptions::default()
+    };
+    let storage = SqliteStorage::open(Arc::new(data), options).unwrap();
     let old = storage.read(caller()).await.unwrap();
     let a = storage.clone();
     let b = storage.clone();
@@ -526,22 +531,28 @@ async fn outbound_identity_snapshot_and_concurrent_duplicates_keep_one_row() {
         b.transaction(caller(), store::Lane::Entities, |u| u
             .enqueue_outbound(message()))
     );
-    assert_eq!(left.unwrap(), right.unwrap());
+    let saved = left.unwrap();
+    assert_eq!(saved, right.unwrap());
     assert_eq!(
         old.outbound_identity(&message()).await.unwrap(),
         OutboundIdentityMatch::Missing
     );
     drop(old);
+    let fresh = storage.read(caller()).await.unwrap();
     assert_eq!(
-        storage
-            .read(caller())
-            .await
-            .unwrap()
-            .outbound_identity(&message())
-            .await
-            .unwrap(),
+        fresh.outbound_identity(&message()).await.unwrap(),
         OutboundIdentityMatch::Match
     );
+    let messages = Filter::Messages {
+        recipient: None,
+        participant: None,
+    };
+    let page = fresh
+        .list(&messages, &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items, vec![saved]);
+    drop(fresh);
     storage.close().await.unwrap();
 }
 
