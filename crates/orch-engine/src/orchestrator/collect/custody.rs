@@ -34,6 +34,8 @@
 
 mod buffer;
 mod diagnostics;
+#[cfg(all(test, target_os = "linux"))]
+mod replay;
 #[cfg(test)]
 mod tests;
 
