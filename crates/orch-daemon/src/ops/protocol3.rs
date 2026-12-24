@@ -10,6 +10,7 @@
 //! - [`execute_change`]: authorize, look the key up, run the change and store the
 //!   key in one unit of work, and replay a stored result (R45 to R47, R134);
 //! - [`store_error`]: how a port error is worded on the wire (R51);
+//! - [`change_reply`]: the terminal line of a change, within the frame bound;
 //! - [`get_versioned`], [`update_entity`], [`ack_attention`]: `revision` and
 //!   `expected_revision` (R48);
 //! - [`list_page`] and [`list_page_at`]: the cursor-paged lists (R49).
@@ -39,10 +40,12 @@ use orch_domain::DomainError;
 use orch_infra::clock::SystemClock;
 use orch_infra::sqlite::SqliteStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::MAX_FRAME_BYTES;
+use orch_proto::ndjson;
 use orch_proto::ops::Request;
 use orch_proto::v3::page::{Cursor, Page, Sort, invalid_cursor_error};
 use orch_proto::v3::request::RequestFrame3;
-use orch_proto::v3::response::OkFrame3;
+use orch_proto::v3::response::{ErrFrame3, OkFrame3};
 use orch_proto::v3::revision::{Revision, Versioned};
 use orch_proto::v3::time;
 use serde_json::value::RawValue;
@@ -398,6 +401,53 @@ impl Executed {
             Executed::Replayed(None) => OkFrame3::replay_without_result(request.id, commit_seq),
         })
     }
+}
+
+/// The terminal line of one change, LF included and at most [`MAX_FRAME_BYTES`]
+/// before it, under the id of `request` (R47, R51).
+///
+/// `outcome` is what [`dispatch_change`] answered. [`Executed`] is proof of the
+/// commit, so a result that does not fit one frame becomes a short error with
+/// execution `completed` that carries none of it. The frame bound is not the
+/// retention limit: a repeat of the key is still answered as a replay. An error
+/// keeps the execution its own evidence gave it, so size never turns `unknown`
+/// into `completed`.
+///
+/// A result is written as the change gave it, so formatted JSON brings newlines
+/// of its own. The reply sends each as a space; the result that is kept, and the
+/// length of the reply, are not changed.
+pub fn change_reply(
+    request: &RequestFrame3,
+    outcome: Result<Executed, ErrorBody>,
+    commit_seq: u64,
+) -> Vec<u8> {
+    let err = match outcome.and_then(|done| done.into_ok(request, commit_seq)) {
+        Ok(ok) => match ndjson::encode(&ok, MAX_FRAME_BYTES) {
+            Ok(mut line) => {
+                // The result parsed as JSON, so a raw newline in the frame can
+                // only be between tokens: inside a string it is escaped.
+                let end = line.len() - 1;
+                for byte in &mut line[..end] {
+                    if *byte == b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                return line;
+            }
+            // The constructors built the frame, so only its size can fail it.
+            Err(_) => ErrorBody::new(
+                ErrorCode::General,
+                "the change was made, but its result is too large for one reply frame",
+                Execution::Completed,
+            ),
+        },
+        Err(err) => err,
+    };
+    let frame = ErrFrame3 {
+        id: request.id,
+        err,
+    };
+    ndjson::encode(&frame, MAX_FRAME_BYTES).expect("an error's bounded text fits one frame")
 }
 
 enum Outcome {
@@ -793,6 +843,8 @@ pub async fn dispatch_get<S: Storage + ?Sized>(
 
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod reply_tests;
 
 #[cfg(test)]
 mod tests {
