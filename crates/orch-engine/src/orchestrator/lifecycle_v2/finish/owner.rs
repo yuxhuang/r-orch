@@ -646,6 +646,26 @@ impl Owner {
         Ok(())
     }
 
+    async fn publish_record(&self, record: &FinishRecord) -> bool {
+        let publication = self.spool.persist(record.clone()).await;
+        let published = publication.is_ok();
+        #[cfg(test)]
+        if published {
+            self.observe_finish(|| FinishEvent::Published(record.clone()));
+        }
+        let mut state = self.state.lock().await;
+        if let Err(error) = publication {
+            state.report.last_error = Some(Failure::Spool(error));
+        }
+        state
+            .volatile
+            .get_mut(&record.run)
+            .expect("owned record")
+            .published = published;
+        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        published
+    }
+
     async fn live(&self, record: FinishRecord) -> OwnedResult<Disposition> {
         let previous = self
             .state
@@ -665,28 +685,14 @@ impl Owner {
                 published: false,
                 submitter: Weak::new(),
             });
-        let mut published = false;
-        if previous.is_none() {
+        let published = if previous.is_none() {
             // Drain publication before authoritative exact lookup, even when
             // the publication result is ambiguous. A known settlement already
             // drained publication and can retry only the exact acknowledgement.
-            let publication = self.spool.persist(record.clone()).await;
-            published = publication.is_ok();
-            #[cfg(test)]
-            if published {
-                self.observe_finish(|| FinishEvent::Published(record.clone()));
-            }
-            let mut state = self.state.lock().await;
-            if let Err(error) = publication {
-                state.report.last_error = Some(Failure::Spool(error));
-            }
-            state
-                .volatile
-                .get_mut(&record.run)
-                .expect("owned record")
-                .published = published;
-            state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
-        }
+            self.publish_record(&record).await
+        } else {
+            false
+        };
         let disposition = match previous {
             Some(d) => d, // never resubmit a known committed finish to get a token
             None => self.apply(&record).await?,
@@ -1345,6 +1351,25 @@ impl Owner {
             state.parked_leases.clear();
             state.durable_spent.clear();
         }
+        // An acknowledgement failure may end this pass, but R129 still
+        // requires a publication attempt for each exhausted, unspooled
+        // finish. This work takes no new writer budget or classification.
+        let unpublished: Vec<_> = {
+            let state = self.state.lock().await;
+            state
+                .volatile
+                .values()
+                .filter(|v| {
+                    v.submitter.strong_count() == 0
+                        && !v.published
+                        && state.exhausted.contains_key(&budget_key(&v.record))
+                })
+                .map(|v| v.record.clone())
+                .collect()
+        };
+        for record in unpublished {
+            self.publish_record(&record).await;
+        }
         let held: Vec<_> = self.state.lock().await.settled.keys().cloned().collect();
         for run in held {
             self.discharge(&run).await?;
@@ -1355,9 +1380,9 @@ impl Owner {
                 .volatile
                 .values()
                 .filter(|v| v.submitter.strong_count() == 0)
-                // A published finish with a spent budget waits for a start. An
-                // unpublished one still needs its file.
-                .filter(|v| !(v.published && state.exhausted.contains_key(&budget_key(&v.record))))
+                // Spent finishes only need publication above and wait for a
+                // new owner to submit them again.
+                .filter(|v| !state.exhausted.contains_key(&budget_key(&v.record)))
                 .map(|v| v.record.clone())
                 .collect()
         };
