@@ -3392,9 +3392,54 @@ async fn a_malformed_continuation_refuses_selection_without_writing(storage: &dy
     assert_eq!(claimable_state(storage).await, before);
 }
 
-/// Two claims of the same pair, raced, and a third after them: one grant. A
-/// raced loser reads the winner's rows, or SQLite's claims lane refuses it
-/// outright (`overloaded`) when the winner holds the writer too long.
+/// A raced claim lost cleanly: it read the winner's rows, or SQLite's claims
+/// lane refused it at admission. No variant names that refusal, so it is the
+/// domain error with exactly this message. An error that only mentions the
+/// word is a failure.
+fn lost_the_race(result: &Result<ClaimAttempt, StoreError>) -> bool {
+    match result {
+        Ok(ClaimAttempt::Stale) => true,
+        Err(StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(
+            message,
+        )))) => message == "overloaded",
+        _ => false,
+    }
+}
+
+#[test]
+fn only_a_typed_overload_or_a_stale_answer_counts_as_a_lost_race() {
+    let failed = |error: orch_core::Error| Err(StoreError::Backend(error));
+    assert!(lost_the_race(&Ok(ClaimAttempt::Stale)));
+    assert!(lost_the_race(&failed(orch_core::Error::other(
+        "overloaded"
+    ))));
+
+    let held = Lease {
+        task: "tsk_b".into(),
+        agent: "agt_1".into(),
+        run: "run_one".into(),
+        lineage: "synthetic".into(),
+        epoch: 1,
+        expires_at: DUE + LEASE_MS,
+    };
+    let lookalikes = [
+        Ok(ClaimAttempt::Held(held)),
+        Ok(ClaimAttempt::Unauthorized),
+        failed(orch_core::Error::io(
+            "overloaded",
+            "synthetic",
+            std::io::ErrorKind::Other.into(),
+        )),
+        failed(orch_core::Error::other("writer overloaded")),
+        failed(orch_core::Error::invalid_arguments("overloaded")),
+        Err(StoreError::Unrepresentable),
+    ];
+    for result in lookalikes {
+        assert!(!lost_the_race(&result), "{result:?}");
+    }
+}
+
+/// Two claims of the same pair, raced, and a third after them: one grant.
 async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let desk = admit(storage, 5);
@@ -3406,14 +3451,9 @@ async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
         one.claim(&desk, caller(), "run_one".into(), Arc::clone(&clock)),
         two.claim(&desk, caller(), "run_two".into(), clock)
     );
-    let lost = |result: &Result<ClaimAttempt, StoreError>| match result {
-        Ok(ClaimAttempt::Stale) => true,
-        Err(error) => format!("{error:?}").contains("\"overloaded\""),
-        Ok(_) => false,
-    };
     assert!(
         matches!(&results, (Ok(ClaimAttempt::Claimed { .. }), other)
-            | (other, Ok(ClaimAttempt::Claimed { .. })) if lost(other)),
+            | (other, Ok(ClaimAttempt::Claimed { .. })) if lost_the_race(other)),
         "{results:?}"
     );
     refused(&desk, late, stale).await;
@@ -4085,6 +4125,117 @@ async fn the_writer_rechecks_the_goal_and_scopes_in_progress(storage: &dyn Stora
     assert!(granted(&attempt(&desk, selection, "run_r").await));
 }
 
+/// Every row a claim of `tsk_r` could write, read one at a time:
+/// [`claimable_state`] needs every task on one page. A refused run is named
+/// `run_refused`, and either of the two agents could have held it.
+async fn claim_rows(storage: &dyn Storage) -> impl PartialEq + std::fmt::Debug {
+    let snapshot = storage.read(caller()).await.unwrap();
+    let mut rows = Vec::new();
+    for (kind, id) in [
+        (EntityKind::Task, "tsk_r"),
+        (EntityKind::Agent, "agt_1"),
+        (EntityKind::Agent, "agt_2"),
+        (EntityKind::Run, "run_refused"),
+    ] {
+        rows.push(snapshot.get(kind, id).await.unwrap());
+    }
+    let runs = Filter::Runs {
+        task: None,
+        agent: None,
+        finished_since: None,
+    };
+    let runs = ReadSnapshot::list(snapshot.as_ref(), &runs, &PageRequest::default())
+        .await
+        .unwrap();
+    (
+        rows,
+        runs,
+        snapshot.read_retry("tsk_r").await.unwrap(),
+        snapshot.read_lease("tsk_r").await.unwrap(),
+        snapshot.read_agent_lease("agt_1").await.unwrap(),
+        snapshot.read_agent_lease("agt_2").await.unwrap(),
+        snapshot.read_leases().await.unwrap(),
+    )
+}
+
+/// The ids on each page of the tasks in progress, as the claiming writer pages
+/// them for its scope check: the default request, followed to its end.
+async fn pages_in_progress(storage: &dyn Storage) -> Vec<Vec<String>> {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let filter = Filter::Tasks {
+                status: Some(InProgress),
+                goal: None,
+            };
+            let mut request = PageRequest::default();
+            let mut pages = Vec::new();
+            loop {
+                let page = unit.list(&filter, &request)?;
+                let ids = page.items.iter().map(|row| row.entity.id().to_owned());
+                pages.push(ids.collect::<Vec<_>>());
+                match page.next_cursor {
+                    Some(cursor) => request.cursor = Some(cursor),
+                    None => return Ok(pages),
+                }
+            }
+        })
+        .await
+        .unwrap()
+}
+
+/// The writer pages the tasks in progress, so an overlapping one stored behind a
+/// full page of disjoint ones must still refuse the claim. Nothing leases it:
+/// the writer's scope check is all that stands in the way.
+async fn an_overlapping_task_in_progress_beyond_the_first_page_refuses_the_claim(
+    storage: &dyn Storage,
+) {
+    let scoped = |id: &str, status, scope: &str| Task {
+        scope: Some(vec![scope.into()]),
+        ..task(id, status)
+    };
+    let chosen_task = Task {
+        scope: Some(vec!["src/**".into()]),
+        ..retrying("tsk_r")
+    };
+    let mut tasks = vec![chosen_task];
+    // Equal in status and update time, so stored order pages them.
+    let disjoint: Vec<String> = (0..100).map(|n| format!("tsk_docs_{n:03}")).collect();
+    tasks.extend(disjoint.iter().map(|id| scoped(id, InProgress, "docs/**")));
+    tasks.push(scoped("tsk_overlap", Review, "src/api/**"));
+    seed(storage, tasks, vec![agent("agt_1"), agent("agt_2")]).await;
+    put_retries(storage, vec![retry("tsk_r", DUE)]).await;
+    let desk = admit(storage, 5);
+    // The default page size, so the selection does not read a task at a time.
+    let pick = async || {
+        select(LegacyScheduler, &desk, 100, Request::Tick, DUE)
+            .await
+            .unwrap()
+            .expect("a pair")
+    };
+
+    let selection = pick().await;
+    assert_eq!(chosen(&selection), ("tsk_r", "agt_1"));
+    set_status(storage, "tsk_overlap", InProgress).await;
+    assert_eq!(
+        pages_in_progress(storage).await,
+        [disjoint.clone(), vec!["tsk_overlap".to_owned()]],
+        "the blocker is the only task behind the first page"
+    );
+    let before = claim_rows(storage).await;
+    let result = attempt(&desk, selection, "run_refused").await;
+    assert!(stale(&result), "{result:?}");
+    assert_eq!(claim_rows(storage).await, before);
+
+    // Only the blocker leaves; the hundred disjoint tasks stay in progress.
+    set_status(storage, "tsk_overlap", Review).await;
+    assert_eq!(pages_in_progress(storage).await, [disjoint]);
+    let selection = pick().await;
+    let ClaimAttempt::Claimed { lease, .. } = attempt(&desk, selection, "run_r").await else {
+        panic!("nothing overlapping is in progress");
+    };
+    assert_eq!(lease.epoch, 1, "the refused claim used no epoch");
+}
+
 /// Parks one unit between its work and its commit.
 struct Park {
     entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -4614,6 +4765,7 @@ on_both_stores!(
     tied_deadlines_are_claimed_one_by_one_in_stored_order,
     a_malformed_continuation_refuses_selection_without_writing,
     competing_claims_of_one_pair_grant_it_once,
+    an_overlapping_task_in_progress_beyond_the_first_page_refuses_the_claim,
     a_claim_rechecks_the_deadline_and_the_rules_in_its_unit,
     an_explicit_override_skips_the_deadline_alone,
     a_claim_is_one_unit,
