@@ -494,21 +494,26 @@ const COMPLETE_WALK: Verification = Verification::Finished {
 #[tokio::test]
 async fn anyone_but_the_local_owner_is_refused_before_verification_and_storage() {
     let storage = Untouched::default();
-    let verified = AtomicUsize::new(0);
+    let made = AtomicUsize::new(0);
+    let polled = AtomicUsize::new(0);
 
     for (caller, origin) in refused_callers() {
         let what = format!("{:?} {origin:?}", caller.principal);
-        let error = db_status::execute_verified(&storage, &storage, caller, origin, || async {
-            verified.fetch_add(1, Ordering::SeqCst);
-            Verification::Damaged
+        let error = db_status::execute_verified(&storage, &storage, caller, origin, || {
+            // Counted outside the future: a future that is made and never
+            // polled has still called the factory.
+            made.fetch_add(1, Ordering::SeqCst);
+            async {
+                polled.fetch_add(1, Ordering::SeqCst);
+                Verification::Damaged
+            }
         })
         .await
         .unwrap_err();
         assert!(matches!(error, DbStatusError::NotPermitted), "{what}");
+        let reached = [&made, &polled, &storage.0].map(|count| count.load(Ordering::SeqCst));
+        assert_eq!(reached, [0, 0, 0], "{what}: factory, polls, storage");
     }
-
-    assert_eq!(verified.load(Ordering::SeqCst), 0);
-    assert_eq!(storage.0.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -599,8 +604,19 @@ fn clean_needs_every_status_fact_and_a_complete_walk_without_findings() {
         }
         .outcome()
     };
+    // For each known backlog the two walks differ in the finding count alone.
     for wal in [Some(0), Some(4096)] {
-        assert_eq!(outcome(COMPLETE_WALK, every_fact(wal)), Outcome::Clean);
+        for (findings, expected) in [(0, Outcome::Clean), (1, Outcome::Faulty)] {
+            let walk = Verification::Finished {
+                findings,
+                unchecked: &[],
+            };
+            assert_eq!(
+                outcome(walk, every_fact(wal)),
+                expected,
+                "{wal:?}, findings {findings}"
+            );
+        }
     }
 
     // Each control takes one thing away from the clean report.
