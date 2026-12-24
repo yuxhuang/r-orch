@@ -139,6 +139,14 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
          only test bodies construct the fixture",
     ),
     (
+        R37_USAGE,
+        1,
+        "cfg(test) LateUsageWriter::new creates one private mode-0600 FIFO with mkfifo, \
+         clears the environment and waits for exit. The synthetic Pi starts one background \
+         Bash writer through the held launch, with an independent timed FIFO read and no \
+         further children",
+    ),
+    (
         "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
         2,
         "cfg(test) synthetic Git setup and private criteria-race FIFO; synchronous output waits",
@@ -354,6 +362,10 @@ fn constructions(t: &[String], names: &BTreeSet<String>) -> Vec<usize> {
 
 const CONTAINER: &str = "orch-engine/src/container.rs";
 const START: &str = "orch-engine/src/orchestrator/lifecycle_v2/start.rs";
+const LIFECYCLE_COORDINATOR: &str = "orch-engine/src/orchestrator/lifecycle_v2/coordinator.rs";
+const LIFECYCLE_TESTS: &str = "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs";
+const R37_USAGE: &str =
+    "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/interrupted_usage.rs";
 const RECONCILIATION: &str = "orch-engine/src/orchestrator/lifecycle_v2/start/tests.rs";
 
 // Index of the brace that closes the one opened at `open`.
@@ -475,6 +487,19 @@ fn reviewed_fixture_scope(
     if relative == RECONCILIATION {
         return Some(reconciliation_fixture_scope(t, start));
     }
+    if relative == R37_USAGE {
+        let new = [
+            "fn", "new", "(", "bin", ":", "&", "Path", ")", "-", ">", "Self",
+        ];
+        let scope = direct_bodies(t, 0..t.len(), &["impl", "LateUsageWriter"])
+            .into_iter()
+            .flat_map(|body| direct_bodies(t, body, &new))
+            .flat_map(|body| {
+                direct_statements(t, body, r#"std::process::Command::new("/usr/bin/mkfifo")"#)
+            })
+            .collect();
+        return Some(scope);
+    }
     if relative != CONTAINER {
         return None;
     }
@@ -497,6 +522,39 @@ fn reviewed_fixture_scope(
 #[test]
 fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // The synthetic shell launch and the mkfifo path are invisible to the tokenizer.
+    let coordinator = std::fs::read_to_string(crates.join(LIFECYCLE_COORDINATOR)).unwrap();
+    let coordinator = tokens(&coordinator);
+    assert_eq!(
+        direct_statements(
+            &coordinator,
+            0..coordinator.len(),
+            "#[cfg(test)] pub(super) mod tests;",
+        )
+        .len(),
+        1,
+        "the R37 writer must stay under the coordinator's cfg(test) module"
+    );
+    let tests = std::fs::read_to_string(crates.join(LIFECYCLE_TESTS)).unwrap();
+    let tests = tokens(&tests);
+    assert_eq!(
+        direct_statements(&tests, 0..tests.len(), "mod interrupted_usage;").len(),
+        1,
+        "the reviewed writer must belong to the test module"
+    );
+    let usage = std::fs::read_to_string(crates.join(R37_USAGE)).unwrap();
+    assert_eq!(
+        usage.matches(r#"Command::new("/usr/bin/mkfifo")"#).count(),
+        1
+    );
+    assert_eq!(
+        usage
+            .lines()
+            .filter(|line| line.trim() == ") & exit 0")
+            .count(),
+        1,
+        "the reviewed R37 fixture starts one background writer"
+    );
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap() {
         let src = entry.unwrap().path().join("src");

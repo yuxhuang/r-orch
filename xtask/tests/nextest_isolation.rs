@@ -302,6 +302,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::Scoped("scans /proc at :44 but keeps only members of a caller-supplied pgid"),
     ),
     (
+        R37_USAGE,
+        Verdict::Scoped(
+            "the synthetic Pi's one stream writer announces its PID inside this test's private \
+             root. Only that PID is sampled, with its start identity retained until exit. The \
+             local FIFO provides cooperative abort and the writer's timed read bounds abrupt \
+             exit, without a host-wide process check or a signal by PID",
+        ),
+    ),
+    (
         "crates/orch-engine/src/container.rs",
         Verdict::Scoped(
             "synthetic held-launch tests read only the native spawning thread's \
@@ -592,6 +601,7 @@ fn reads_the_host(line: &str) -> bool {
         "Command::new(\"ps\")",
         "pgrep",
         "lsof",
+        ".observe(writer_pid)",
         "process_table()",
         "orch_processes(",
         "\"/proc",
@@ -624,6 +634,8 @@ fn hits(lines: &[String]) -> Vec<usize> {
         .collect()
 }
 
+const R37_USAGE: &str =
+    "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/interrupted_usage.rs";
 const WATCH_SHUTDOWN: &str = "crates/orch-cli/tests/watch_shutdown.rs";
 
 // Pin the six observations this Scoped row covers so an added or changed
@@ -928,6 +940,14 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
         let found = hits(lines);
         if path == NATIVE_STORAGE {
             assert_native_storage_registry_scope(lines, &found);
+        }
+        if path == R37_USAGE {
+            let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
+            assert_eq!(
+                observations,
+                [".observe(writer_pid)", ".observe(writer_pid)"],
+                "only the two reviewed samples of the fixture's own writer are classified"
+            );
         }
         if path == WATCH_SHUTDOWN {
             let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
