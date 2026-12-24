@@ -1,6 +1,9 @@
 use super::*;
-use crate::orchestrator::lifecycle_v2::assembly::recovery_fixture::{
-    self, ConnectionRole, OfflineDatabase, SqliteStorage, Synchronous, open_connection,
+use crate::orchestrator::lifecycle_v2::{
+    assembly::recovery_fixture::{
+        self, ConnectionRole, OfflineDatabase, SqliteStorage, Synchronous, open_connection,
+    },
+    finish::CommitFault,
 };
 use orch_core::{
     process::{HeldChild, HeldSpawn, SpawnReservation},
@@ -43,16 +46,18 @@ impl Script {
     }
 
     fn assert_calls(&self, count: usize) {
+        self.assert_call_order(&vec![(PID, START); count]);
+    }
+
+    fn assert_call_order(&self, expected: &[(u32, &str)]) {
         assert!(self.answers.lock().unwrap().is_empty());
+        let calls = self.calls.lock().unwrap();
         assert_eq!(
-            *self.calls.lock().unwrap(),
-            vec![
-                ProcessIdentity {
-                    pid: PID,
-                    start: ProcessStart::from_recorded(START).unwrap()
-                };
-                count
-            ]
+            calls
+                .iter()
+                .map(|identity| (identity.pid, identity.start.as_str()))
+                .collect::<Vec<_>>(),
+            expected
         );
     }
 }
@@ -210,8 +215,20 @@ async fn replay(
 async fn confirmed_outcomes_finish_once_across_sqlite_restarts() {
     let (_root, store, _) = sqlite().await;
     let (launch, gone) = seed(store.as_ref(), "gone", Some(PID), Some(START)).await;
-    let (_, reused) = seed(store.as_ref(), "reused", Some(PID), Some(START)).await;
-    let (_, stopped) = seed(store.as_ref(), "stopped", Some(PID), Some(START)).await;
+    let (_, reused) = seed(
+        store.as_ref(),
+        "reused",
+        Some(PID + 1),
+        Some("synthetic-reused"),
+    )
+    .await;
+    let (_, stopped) = seed(
+        store.as_ref(),
+        "stopped",
+        Some(PID + 2),
+        Some("synthetic-stopped"),
+    )
+    .await;
     assert!(
         store
             .read(caller())
@@ -237,7 +254,11 @@ async fn confirmed_outcomes_finish_once_across_sqlite_restarts() {
             retained: 0
         }
     );
-    script.assert_calls(3);
+    script.assert_call_order(&[
+        (PID, START),
+        (PID + 1, "synthetic-reused"),
+        (PID + 2, "synthetic-stopped"),
+    ]);
 
     let store = reopen(&store).await;
     let script = Script::new([]);
@@ -474,6 +495,72 @@ async fn a_leased_run_is_not_signalled_until_its_lease_is_released() {
         }
         close(sql).await;
     }
+}
+
+#[tokio::test]
+async fn lost_completion_reply_keeps_the_original_stop_completion_after_sqlite_reopen() {
+    let (_root, store, fault) = sqlite().await;
+    let (first_launch, first) = seed(store.as_ref(), "first", Some(PID), Some(START)).await;
+    let (second_launch, second) = seed(
+        store.as_ref(),
+        "second",
+        Some(PID + 1),
+        Some("synthetic-second"),
+    )
+    .await;
+    let script = Script::new([Ok(IdentifiedStop::Stopped), Ok(IdentifiedStop::Stopped)]);
+
+    // One start and one stop fit on each page. Only the second completion loses its reply.
+    assert_eq!(
+        replay(store.as_ref(), &script, 10, 0, 2).await,
+        ReplayPage {
+            next: Some(first.id),
+            finished: 1,
+            retained: 0,
+        }
+    );
+    fault.arm(CommitFault::CommittedUnknown).unwrap();
+    assert_eq!(
+        replay(store.as_ref(), &script, 20, first.id, 2).await,
+        ReplayPage {
+            next: Some(second.id),
+            finished: 0,
+            retained: 1,
+        }
+    );
+    script.assert_call_order(&[(PID, START), (PID + 1, "synthetic-second")]);
+    // The arm rejects overwriting a pending fault. No more writes use this writer.
+    fault
+        .arm(CommitFault::CommittedUnknown)
+        .expect("the stop completion consumed the fault");
+
+    let reopened = reopen(&store).await;
+    drop(store);
+    let pending = reopened
+        .read(caller())
+        .await
+        .unwrap()
+        .read_pending_intents(0, 10)
+        .await
+        .unwrap();
+    assert_eq!(pending, [first_launch, second_launch]);
+
+    let script = Script::new([]);
+    assert_eq!(
+        replay(&reopened, &script, 30, 0, 10).await,
+        ReplayPage::default()
+    );
+    script.assert_calls(0);
+    for (intent, completed) in [(first, 10), (second, 20)] {
+        assert_eq!(
+            read(&reopened, intent.id).await,
+            Intent {
+                done_at: Some(completed),
+                ..intent
+            }
+        );
+    }
+    reopened.close().await.unwrap();
 }
 
 #[tokio::test]
