@@ -4,6 +4,7 @@
 //! times is implemented.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,6 +16,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::timer::Job;
+use super::{attention_expiry, prune, request_keys};
 
 /// The clock and WAL sample period and the minimum delay between attempts.
 pub const TICK: Duration = Duration::from_millis(TICK_MS.unsigned_abs());
@@ -22,6 +24,23 @@ pub const TICK: Duration = Duration::from_millis(TICK_MS.unsigned_abs());
 const TICK_MS: i64 = 1_000;
 
 const WAL_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+/// The period of each ordinary job, from the spec's "Maintenance jobs". Lease
+/// expiry and the checkpoint keep their own due-time rules. The spec gives
+/// context and message expiry "as in 1.0" and nothing here defines a period for
+/// them, so their deadlines stay as supplied.
+fn period_ms(job: Job) -> Option<NonZeroU64> {
+    const HALF_MINUTE: NonZeroU64 = NonZeroU64::new(30 * 1_000).unwrap();
+    const DAY: NonZeroU64 = NonZeroU64::new(24 * 60 * 60 * 1_000).unwrap();
+    match job {
+        Job::PerformIntents | Job::EvaluateAttention => Some(HALF_MINUTE),
+        Job::ExpireRequestKeys => Some(request_keys::PERIOD_MS),
+        Job::PruneEvents => Some(prune::PERIOD_MS),
+        Job::ExpireAttention => Some(attention_expiry::PERIOD_MS),
+        Job::SweepBlobs | Job::OptimizeDb => Some(DAY),
+        Job::LeaseExpiry | Job::CheckpointWal | Job::ExpireContext | Job::ExpireMessages => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalSample {
@@ -78,7 +97,8 @@ pub trait Jobs: Send + Sync {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stopped {
     /// The due times the driver was using. A save that the stop interrupted may
-    /// have stored a newer one.
+    /// have stored a newer one. One that the start pulled in is stored only when
+    /// its job completes.
     pub due: BTreeMap<Job, i64>,
     /// Jobs that were asked for and had nothing behind them.
     pub unwired: BTreeSet<Job>,
@@ -101,6 +121,10 @@ impl Driver {
 
     /// Run jobs as they come due until `stop` is cancelled.
     ///
+    /// A clock set back while nothing ran can leave a stored deadline further
+    /// ahead than its job's period. The start pulls an ordinary job's deadline
+    /// in to one period from now, and saves nothing.
+    ///
     /// Start eligible jobs oldest first, with ties in declared order. A
     /// pending ordinary pass cannot occupy the lease expiry or WAL slots.
     ///
@@ -114,6 +138,12 @@ impl Driver {
         look_grace: Duration,
     ) -> Stopped {
         let mut wal = Wal::new(self.due.remove(&Job::CheckpointWal));
+        let started = clock.now_ms();
+        for (&job, due) in &mut self.due {
+            if let Some(period) = period_ms(job) {
+                *due = (*due).min(started.saturating_add_unsigned(period.get()));
+            }
+        }
         let mut unwired = BTreeSet::new();
         let mut running = BTreeSet::new();
         let mut passes: FuturesUnordered<BoxFuture<'_, PassResult>> = FuturesUnordered::new();

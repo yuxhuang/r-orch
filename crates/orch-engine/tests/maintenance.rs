@@ -16,7 +16,9 @@ use orch_core::store::leases::ClaimedRunOutcome;
 use orch_core::store::{Caller, EntityKind, Lane, Principal, Storage, StorageExt, StoreError};
 use orch_core::test_support::assert_hermetic;
 use orch_domain::{Run, RunEvent, RunEventType, RunStatus};
-use orch_engine::maintenance::driver::{Driver, JobError, Stopped};
+use orch_engine::maintenance::driver::{
+    CheckpointTrigger, Driver, JobError, Jobs, Ran, Stopped, WalSample,
+};
 use orch_engine::maintenance::handlers::{DueTimes, Handlers, LeaseExpiry};
 use orch_engine::maintenance::jobs::wal::WalCheckpoint;
 use orch_engine::maintenance::prune::{self, EventPruner, Pruned, Retention};
@@ -587,6 +589,115 @@ async fn a_prune_whose_due_save_failed_converges_after_a_restart() {
             assert_eq!(result.summary, format!("result of {id}"), "{fault:?}");
         }
     }
+}
+
+const ATTENTION_PERIOD_MS: i64 = 30_000;
+const REOPENED_UTC: i64 = FINISH - 3_600_000;
+
+// Until the production deadline repository and handler exist, exercise the
+// driver at its Jobs boundary. The file is the test's one saved deadline.
+struct AttentionPasses<'a> {
+    clock: &'a TestClock,
+    deadline: &'a Path,
+    attempts: Mutex<Vec<i64>>,
+    saves: Mutex<Vec<(Job, i64)>>,
+}
+
+#[async_trait]
+impl Jobs for AttentionPasses<'_> {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        assert_eq!(job, Job::EvaluateAttention);
+        let now = self.clock.now_ms();
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push(now);
+        match attempts.len() {
+            1 => Err("synthetic evaluation refusal".into()),
+            2 => Ok(Ran::Completed {
+                next_due_at: now + ATTENTION_PERIOD_MS,
+            }),
+            _ => panic!("unexpected third evaluation at {now}"),
+        }
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        Ok(WalSample::NotWired)
+    }
+
+    async fn checkpoint(&self, _: CheckpointTrigger) -> Result<i64, JobError> {
+        panic!("WAL checkpoint is not scheduled here");
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> orch_core::store::Result<()> {
+        assert_eq!(job, Job::EvaluateAttention);
+        self.saves.lock().unwrap().push((job, due_at));
+        std::fs::write(self.deadline, due_at.to_string()).unwrap();
+        Ok(())
+    }
+}
+
+async fn check_reopened_attention_deadline(saved_due: i64) {
+    let root = tempfile::tempdir().unwrap();
+    assert_hermetic(root.path());
+    let deadline = root.path().join("attention-evaluate-due");
+    std::fs::write(&deadline, saved_due.to_string()).unwrap();
+
+    let load = || -> i64 { std::fs::read_to_string(&deadline).unwrap().parse().unwrap() };
+    let clock = TestClock::default();
+    clock.now.store(REOPENED_UTC, Ordering::SeqCst);
+    let jobs = AttentionPasses {
+        clock: &clock,
+        deadline: &deadline,
+        attempts: Mutex::default(),
+        saves: Mutex::default(),
+    };
+    let stop = CancellationToken::new();
+    let driver = Driver::new(BTreeMap::from([(Job::EvaluateAttention, load())]));
+    let mut running =
+        std::pin::pin!(driver.run(&jobs, &clock, stop.clone(), Duration::from_secs(5)));
+
+    let first = REOPENED_UTC + ATTENTION_PERIOD_MS;
+    let retry = first + 1_000;
+    let replacement = retry + ATTENTION_PERIOD_MS;
+    let mut elapsed = 0;
+    for (at, expected) in [
+        (0, &[][..]),
+        (29_999, &[]),
+        (30_000, &[first]),
+        (30_999, &[first]),
+        (31_000, &[first, retry]),
+    ] {
+        clock.now.store(REOPENED_UTC + at, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_millis(u64::try_from(at - elapsed).unwrap())).await;
+        elapsed = at;
+        assert!(futures::poll!(&mut running).is_pending());
+        let stored = load();
+        let saves = jobs.saves.lock().unwrap();
+        assert_eq!(
+            jobs.attempts.lock().unwrap().as_slice(),
+            expected,
+            "evaluation attempts at elapsed {at} ms (seeded due: {saved_due}, stored due: {stored}, saves: {saves:?})",
+        );
+        if at < 31_000 {
+            assert!(saves.is_empty(), "premature completion save at {at} ms");
+        } else {
+            assert_eq!(*saves, [(Job::EvaluateAttention, replacement)]);
+        }
+    }
+
+    stop.cancel();
+    let stopped = running.await;
+    assert_eq!(stopped.due[&Job::EvaluateAttention], replacement);
+    assert_eq!(load(), replacement);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reopened_attention_evaluation_caps_its_saved_due_and_paces_one_failure() {
+    check_reopened_attention_deadline(FINISH + ATTENTION_PERIOD_MS).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reopened_attention_evaluation_already_within_one_period_paces_one_failure() {
+    check_reopened_attention_deadline(REOPENED_UTC + ATTENTION_PERIOD_MS).await;
 }
 
 #[cfg(target_os = "linux")]
