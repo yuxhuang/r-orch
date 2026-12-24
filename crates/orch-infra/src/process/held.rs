@@ -1679,7 +1679,7 @@ impl LinuxHeldProcessManager {
             return if observed.is_none() {
                 Ok(IdentifiedStop::NotRunning)
             } else {
-                Err(Error::other("cannot safely stop an unowned process"))
+                stop_recorded(identity, grace, self.reap_return).await
             };
         };
         if control
@@ -1705,6 +1705,53 @@ impl LinuxHeldProcessManager {
             Err(unresolved) => Err(unresolved.into()),
         }
     }
+}
+
+/// Stop a process that this manager did not launch, such as the child of a
+/// manager that is gone. No handle pins its pid, so the authority is the
+/// recorded start identity, read again immediately before each signal
+/// (TRAITS-FROZEN, Amendment 5, rule 9), and the grace and the kill are those
+/// of an owned child. Nobody here can reap it: it is stopped once no live
+/// process has that identity. One still there after the kill is an error, so
+/// the caller keeps its duty.
+async fn stop_recorded(
+    identity: &ProcessIdentity,
+    grace: Duration,
+    reap_return: Duration,
+) -> Result<IdentifiedStop> {
+    let group = recorded_group(identity.pid)
+        .ok_or_else(|| Error::other("recorded pid names no process group"))?;
+    let recorded =
+        || -> Result<bool> { Ok(kernel_start(identity.pid)?.as_ref() == Some(&identity.start)) };
+    for (signal, bound) in [
+        (nix::sys::signal::Signal::SIGTERM, grace),
+        (nix::sys::signal::Signal::SIGKILL, reap_return),
+    ] {
+        if recorded()? && nix::sys::signal::kill(group, signal).is_err() {
+            // It has left the group that it was started to lead.
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(identity.pid as i32), signal);
+        }
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            if !recorded()? {
+                return Ok(IdentifiedStop::Stopped);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+    Err(Error::other("stop requested but exit unconfirmed"))
+}
+
+/// The `kill` target for the process group that `pid` leads. Pid 1 has none:
+/// `kill(-1)` reaches every process that the caller may signal.
+fn recorded_group(pid: u32) -> Option<nix::unistd::Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+        .map(|pid| nix::unistd::Pid::from_raw(-pid))
 }
 
 /// What a caller that asked for a stop is told, within `bound` and no longer.
@@ -2738,6 +2785,122 @@ mod tests {
                 },
             )
             .await
+    }
+
+    #[test]
+    fn no_recorded_pid_targets_every_process() {
+        for pid in [0, 1, u32::MAX] {
+            assert_eq!(recorded_group(pid), None, "pid {pid}");
+        }
+        assert_eq!(recorded_group(2), Some(nix::unistd::Pid::from_raw(-2)));
+    }
+
+    /// The second manager holds none of the children, as after a restart. What
+    /// it may signal is a recorded start identity and the group that pid leads.
+    #[tokio::test]
+    async fn a_manager_that_lacks_the_child_stops_only_the_recorded_identity() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let owner = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 3).unwrap();
+        cleanup.watch(&owner);
+        let later =
+            LinuxHeldProcessManager::new(&fixture(), None, Arc::new(SpawnWork::default()), 1)
+                .unwrap();
+        // The second script and its own child ignore SIGTERM, which only the
+        // kill of the whole group ends.
+        let mut children = Vec::new();
+        for script in [
+            "exec /bin/sleep 120",
+            "trap '' TERM; /bin/sleep 120 & echo $! > member.tmp; \
+             /bin/mv member.tmp member; wait",
+            "exec /bin/sleep 120",
+        ] {
+            let args = ["-c".into(), script.into()];
+            let held = spawn(&owner, root.path(), "/bin/sh", &args, StdioMode::Ignore)
+                .await
+                .unwrap();
+            let identity = held.identity().clone();
+            children.push((identity, held.release().unwrap()));
+        }
+        let [polite, stubborn, bystander]: [_; 3] = children.try_into().ok().unwrap();
+        within("the member's pid", async {
+            while !root.path().join("member").exists() {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await;
+        let member: u32 = std::fs::read_to_string(root.path().join("member"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(later.observe(member).unwrap().is_some());
+
+        let reused = ProcessIdentity {
+            pid: polite.0.pid,
+            start: ProcessStart::from_recorded("linux:another-boot:1").unwrap(),
+        };
+        assert_eq!(
+            within(
+                "a replaced pid",
+                later.stop_identified(&reused, Duration::ZERO)
+            )
+            .await
+            .unwrap(),
+            IdentifiedStop::Replaced
+        );
+        assert_eq!(
+            later.observe(polite.0.pid).unwrap(),
+            Some(polite.0.start.clone())
+        );
+
+        for ((identity, child), grace, signal) in [
+            (
+                polite,
+                Duration::from_secs(10),
+                nix::sys::signal::Signal::SIGTERM,
+            ),
+            (
+                stubborn,
+                Duration::from_millis(50),
+                nix::sys::signal::Signal::SIGKILL,
+            ),
+        ] {
+            assert_eq!(
+                within("the stop", later.stop_identified(&identity, grace))
+                    .await
+                    .unwrap(),
+                IdentifiedStop::Stopped
+            );
+            let outcome = within("the owner's reap", child.exit.wait()).await;
+            assert_eq!(outcome.signal, Some(signal as i32));
+            assert_eq!(
+                within("a repeat", later.stop_identified(&identity, grace))
+                    .await
+                    .unwrap(),
+                IdentifiedStop::NotRunning
+            );
+        }
+        within("the member's exit", async {
+            while later.observe(member).unwrap().is_some() {
+                tokio::time::sleep(TICK).await;
+            }
+        })
+        .await;
+
+        assert_eq!(
+            later.observe(bystander.0.pid).unwrap(),
+            Some(bystander.0.start.clone())
+        );
+        within(
+            "cleanup",
+            owner.stop_identified(&bystander.0, Duration::ZERO),
+        )
+        .await
+        .unwrap();
+        within("admission", work.wait_idle()).await;
     }
 
     #[tokio::test]

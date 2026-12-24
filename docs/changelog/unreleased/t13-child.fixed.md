@@ -1,0 +1,1 @@
+The inactive SQLite storage path can now stop an agent process that outlived the daemon that started it, when a committed stop names its process ID and recorded start time; before, that stop stayed pending while the process ran. Nothing uses this path yet: the daemon continues to use file storage.
