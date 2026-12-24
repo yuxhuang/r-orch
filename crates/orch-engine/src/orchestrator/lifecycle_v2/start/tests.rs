@@ -3579,7 +3579,7 @@ mod reconciliation {
         local_claim_unknown_sqlite_twins_outlive_the_receipt_scope => local_unknown_twins, None;
         preflight_drop_releases_blocking_work_after_join_timeout => preflight_drop, Some(2);
         outbound_completed_unknown_twins_have_the_same_error_and_distinct_reservations => outbound_unknown_twins, Some(2);
-        outbound_missing_completion_releases_the_gate_before_the_retained_phase_ends => missing_completion, Some(2);
+        outbound_missing_completion_retains_the_gate_until_the_retained_phase_ends => missing_completion, Some(2);
         queued_and_late_receipts_bypass_claims_at_different_checks_on_both_routes => queued_and_late_receipts, None;
         held_original_excludes_same_task_across_routes_and_fresh_fixture_submits => held_original, None;
         queued_outbound_duplicate_checks_again_after_the_original_finishes_preflight => queued_outbound_duplicate, Some(2);
@@ -4402,8 +4402,22 @@ mod reconciliation {
     }
 
     async fn missing_completion() {
-        let f = Native::new().await;
         let key = peer_fixture::full("dropped");
+        let live = Native::new().await;
+        let result = within(
+            "live outbound completion",
+            live.outbound
+                .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Dispatched::Submitted { run, .. } if run == FIRST_RUN));
+        let mut live_end = live.durable().await;
+        let live_receipt = live.key(&key, peer_fixture::REMOTE, false).await;
+        assert_eq!(live_receipt, Some(Some(FIRST_RUN.into())));
+        live.stop().await;
+
+        let f = Native::new().await;
         let before = f.durable().await;
         let mut preflight = Preflight::hold(&f);
         let mut dispatch = Box::pin(
@@ -4425,73 +4439,76 @@ mod reconciliation {
         );
         drop(dispatch);
 
-        // Characterize the current custody gap. A committed barrier and an empty
-        // fresh read while preflight is open cannot establish a final noncommit.
-        let gate = within("admission after outbound caller dropped", contender)
-            .await
-            .unwrap()
-            .unwrap();
         within("ordered writer barrier", barrier(f.sql.as_ref())).await;
         assert_eq!(f.durable().await, before);
         assert_eq!(f.key(&key, peer_fixture::REMOTE, false).await, None);
         assert!(f.link.calls().is_empty());
-        drop(gate);
-
-        // A real contender reaches peer preflight after both key checks while
-        // the original producer is still open. Refuse the contender there so
-        // the original can still demonstrate the late commit on this task.
-        let other_key = peer_fixture::full("dropped-contender");
-        f.link.refuse_preflight.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            tokio::time::timeout(
-                DEADLINE,
-                f.outbound.dispatch(remote(&other_key, OTHER, true))
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-            Dispatched::Unsendable(_)
-        ));
-        assert_eq!(f.link.preflights.load(Ordering::SeqCst), 2);
-        assert!(f.link.calls().is_empty());
-        assert_eq!(f.durable().await, before);
-        f.link.refuse_preflight.store(false, Ordering::SeqCst);
+        assert!(
+            futures::poll!(contender.as_mut()).is_pending(),
+            "the retained preflight still owns admission after caller drop"
+        );
 
         preflight.release().await;
+        let gate = within("admission after the retained phase ends", contender)
+            .await
+            .unwrap()
+            .unwrap();
+        let after = f.durable().await;
+        let receipt = f.key(&key, peer_fixture::REMOTE, false).await;
+        drop(gate);
+
         let phases = f.join_peer().await;
         use crate::peer_facade::runtime::Claimed;
-        assert_eq!(phases.len(), 2);
+        let [Ok(phase)] = phases.as_slice() else {
+            panic!("expected exactly one completed phase: {phases:?}");
+        };
+        let Ok(Phase::Claimed(Claimed::Created(created))) = phase.as_ref() else {
+            panic!("expected the retained phase to create the claim: {phase:?}");
+        };
+        let [PeerDiscovery::Uncertain(reservation)] = after.discovery.as_slice() else {
+            panic!(
+                "expected exactly one durable reservation: {:?}",
+                after.discovery
+            );
+        };
+        assert_eq!(reservation, &created.reservation);
         assert_eq!(
-            phases
-                .iter()
-                .filter(|phase| matches!(
-                    phase.as_ref().unwrap().as_ref(),
-                    Ok(Phase::Claimed(Claimed::Created(_)))
-                ))
-                .count(),
-            1
+            &after
+                .reservation
+                .as_ref()
+                .expect("durable reservation")
+                .reservation,
+            reservation
         );
+        assert_eq!(reservation.lease.run, FIRST_RUN);
         assert_eq!(
-            phases
-                .iter()
-                .filter(|phase| matches!(
-                    phase.as_ref().unwrap().as_ref(),
-                    Ok(Phase::Claimed(Claimed::Unsendable(_)))
-                ))
-                .count(),
-            1
+            after.leases.as_slice(),
+            std::slice::from_ref(&created.lease)
         );
-        assert_eq!(f.key(&other_key, OTHER, true).await, None);
-        within("ordered writer barrier", barrier(f.sql.as_ref())).await;
-        let after = f.durable().await;
-        let reservation = after
+
+        // Each fixture has its own SQLite lineage. Verify that the live
+        // records agree before aligning their lineage for the comparison.
+        let [live_lease] = live_end.leases.as_mut_slice() else {
+            panic!("expected one live lease");
+        };
+        let [PeerDiscovery::Uncertain(live_discovery)] = live_end.discovery.as_mut_slice() else {
+            panic!("expected one live reservation");
+        };
+        let live_reservation = live_end
             .reservation
-            .expect("the original phase committed after the early read");
-        assert_eq!(reservation.reservation.lease.run, FIRST_RUN);
-        assert_eq!(
-            f.key(&key, peer_fixture::REMOTE, false).await,
-            Some(Some(FIRST_RUN.into()))
-        );
+            .as_mut()
+            .expect("live durable reservation");
+        assert_eq!(&live_reservation.reservation, live_discovery);
+        assert_eq!(&live_discovery.lease, live_lease);
+        live_lease.lineage.clone_from(&created.lease.lineage);
+        live_discovery.lease.lineage.clone_from(&live_lease.lineage);
+        live_reservation
+            .reservation
+            .lease
+            .lineage
+            .clone_from(&live_lease.lineage);
+        assert_eq!(after, live_end);
+        assert_eq!(receipt, live_receipt);
         assert_eq!(
             f.link
                 .sent

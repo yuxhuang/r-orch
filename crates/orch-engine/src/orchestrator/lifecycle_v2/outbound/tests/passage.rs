@@ -1,5 +1,6 @@
 //! Controlled outbound cuts with real SQLite and an accepting silent link.
 use super::*;
+mod caller_drop;
 mod first_close;
 mod recovery;
 use crate::container::{
@@ -47,6 +48,14 @@ fn acquire(root: &Path) -> Arc<DataDir> {
 }
 
 async fn open(root: &Path, data: Arc<DataDir>) -> (Inactive, CommitControl) {
+    open_with_stops(root, data, Stops::default()).await
+}
+
+async fn open_with_stops(
+    root: &Path,
+    data: Arc<DataDir>,
+    stops: Stops,
+) -> (Inactive, CommitControl) {
     let paths = Paths::new(root);
     std::fs::create_dir_all(paths.root()).unwrap();
     let image = root.join("unused-held-image");
@@ -69,7 +78,7 @@ async fn open(root: &Path, data: Arc<DataDir>) -> (Inactive, CommitControl) {
             claude_prompt_directory: Some(root.join("prompts")),
         },
         ElapsedSeam {
-            source: Some(Box::new(Stops::default())),
+            source: Some(Box::new(stops)),
         },
         TestSeam {
             faults: Some(send),
