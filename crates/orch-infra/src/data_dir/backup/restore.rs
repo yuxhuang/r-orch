@@ -1,17 +1,18 @@
 //! R76, R108 and the first step of R138: whether a backup directory holds
-//! exactly what its manifest says, decided before anything is replaced.
+//! exactly what its manifest says, decided before anything is replaced, and the
+//! copy of those files that R138's second step makes.
 //!
-//! Nothing calls this: no restore is built and no command is connected. It only
-//! reads. The caller parses the manifest (the full backup's format is not yet
-//! agreed), keeps the tree stable and holds no SQLite connection on a file in
-//! it. A pass is not permission to restore. The restore that connects this
-//! still owes, among the rest of R138:
+//! No restore is built and no command is connected. [`verify`] only reads. The
+//! caller parses the manifest (E487 agreed the shape; no reader of a full
+//! backup's manifest is built), keeps the tree stable and holds no SQLite
+//! connection on a file in it. A pass is not permission to restore. The restore
+//! that connects this still owes, among the rest of R138:
 //!
-//! - Staging: check every file again against the manifest as it is copied, then
-//!   `quick_check`, `foreign_key_check` and R117 on the staged database, and
-//!   that every blob it names is among the copied ones.
-//! - Policy: which older schema a given binary may restore. This accepts every
-//!   schema the binary knows, because a pre-migration copy is an older one.
+//! - Before anything is written: R117 on the backup's task ids and on the
+//!   project's workspaces.
+//! - Policy: which older schema a given binary may restore. [`verify`] accepts
+//!   every schema the binary knows, because a pre-migration copy is an older
+//!   one; `sqlite::restore` stages the current one alone.
 use super::{
     super::{
         DataDirError,
@@ -23,7 +24,7 @@ use crate::{blob::BlobHash, sqlite::migrations::SCHEMA_VERSION};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
 };
 
 const DATABASE: &str = "orch.db";
@@ -79,13 +80,50 @@ pub(crate) fn verify(
     for file in files {
         if file.name == DATABASE {
             let input = root.open_file(DATABASE, FileAccess::Untrusted)?;
-            let header = read_and_compare(input, file)?;
+            let header = read_and_compare(input, file, &mut io::sink())?;
             if header_version(&header) != Some(schema_version) {
                 return Err(refused("the database is not at the manifest's schema"));
             }
         } else {
-            read_and_compare(open_blob(root, file)?, file)?;
+            read_and_compare(open_blob(root, file)?, file, &mut io::sink())?;
         }
+    }
+    Ok(())
+}
+
+/// Copy the files that [`verify`] has just accepted from `root` into `into`,
+/// each created exclusively and compared with its row again as it is written. A
+/// full backup also gets its blob tree and an empty `repos/`. The caller makes
+/// `into`, syncs its directories and owns what a failure leaves in it.
+pub(crate) fn copy_into(
+    root: &ConfinedDir,
+    kind: Kind,
+    files: &[Entry<'_>],
+    into: &ConfinedDir,
+) -> Result<(), DataDirError> {
+    if kind == Kind::Full {
+        into.create_dir("blobs")?.create_dir("sha256")?;
+        into.create_dir("repos")?;
+    }
+    for file in files {
+        let (input, mut output) = if file.name == DATABASE {
+            let input = root.open_file(DATABASE, FileAccess::Untrusted)?;
+            (input, into.create_file(DATABASE)?)
+        } else {
+            // `open_blob` holds the stated hash to the name, so it is 64 hex digits.
+            let input = open_blob(root, file)?;
+            let hex = file.sha256;
+            let shard = into
+                .open_dir("blobs")?
+                .open_dir("sha256")?
+                .ensure_dir(&hex[..2])?
+                .ensure_dir(&hex[2..4])?;
+            (input, shard.create_file(hex)?)
+        };
+        read_and_compare(input, file, &mut output)?;
+        output
+            .sync_all()
+            .map_err(crate::data_dir::confined::ConfinedError::from)?;
     }
     Ok(())
 }
@@ -111,18 +149,43 @@ fn open_blob(root: &ConfinedDir, file: &Entry<'_>) -> Result<File, DataDirError>
         .open_file(&hex, FileAccess::Untrusted)?)
 }
 
-/// Read one file to its stated size and one byte beyond, and compare. Returns
-/// its first bytes, taken from the same reading that was hashed.
-fn read_and_compare(input: File, stated: &Entry<'_>) -> Result<Vec<u8>, DataDirError> {
+/// Writes to `output` what it hashes, so both are one reading.
+struct Hashing<'a, W> {
+    digest: Sha256,
+    output: &'a mut W,
+}
+
+impl<W: Write> Write for Hashing<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.output.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+/// Read one file to its stated size and one byte beyond, pass it to `output` and
+/// compare. Returns its first bytes, taken from the same reading that was hashed.
+fn read_and_compare(
+    input: File,
+    stated: &Entry<'_>,
+    output: &mut impl Write,
+) -> Result<Vec<u8>, DataDirError> {
     let mut input = input.take(stated.size.saturating_add(1));
     let mut header = Vec::with_capacity(HEADER);
-    let mut digest = Sha256::new();
+    let mut hashing = Hashing {
+        digest: Sha256::new(),
+        output,
+    };
     let size = (&mut input)
         .take(HEADER as u64)
         .read_to_end(&mut header)
-        .and_then(|_| io::copy(&mut header.as_slice().chain(input), &mut digest))
+        .and_then(|_| io::copy(&mut header.as_slice().chain(input), &mut hashing))
         .map_err(crate::data_dir::confined::ConfinedError::from)?;
-    let hash = BlobHash::from_digest(digest.finalize().into());
+    let hash = BlobHash::from_digest(hashing.digest.finalize().into());
     // The name is the layout's: the inventory or the fixed match accepted it.
     if size != stated.size || hash.to_string() != stated.sha256 {
         return Err(refused(format!(
