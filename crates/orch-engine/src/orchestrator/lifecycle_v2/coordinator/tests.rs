@@ -62,6 +62,7 @@ mod interrupted_usage;
 mod normal_finish_usage;
 mod preparing_overload;
 mod prespawn_usage;
+mod publication_retry;
 mod read_overload;
 mod refusal_receipts;
 mod regressions;
