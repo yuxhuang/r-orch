@@ -10,11 +10,12 @@
 //!
 //! - Each handover of the counter goes to [`CustodyCollector::line`], refusals
 //!   at the ceiling included.
-//! - [`ClaimBuffer::take_handover`] gives the owner one ordered prefix of
-//!   contiguous row fragments and closed losses. The owner asks at
+//! - [`ClaimBuffer::take_handover`] gives the owner the next contiguous row
+//!   fragment or closed loss in sequence order. The owner asks at
 //!   [`buffer::BATCH_ROWS`] rows, when its 250 ms timer fires (R63), or under
-//!   range pressure. It keeps the handover charge through all fragment
-//!   outcomes and each loss slot until durable coverage proof.
+//!   range pressure. A row fragment reserves a range before the
+//!   first offer. It keeps the range and byte charge through all physical
+//!   offers and until the final outcome has durable coverage.
 //! - The owner tracks physical offers per number. Open claims may retry
 //!   refused rows. Once sealed, a refusal before or after the cutoff goes
 //!   directly to settlement. An admitted receipt still runs to completion.

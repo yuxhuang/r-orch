@@ -101,6 +101,7 @@ impl Drop for Reservation {
 /// claim hand out its next batch.
 pub(super) struct Held {
     _reserved: Arc<Vec<Reservation>>,
+    _outcome: Option<Arc<()>>,
 }
 
 /// One batch, moved to the owner. It holds no copy in the buffer.
@@ -152,38 +153,11 @@ impl Loss {
     }
 }
 
-/// One ordered transfer. The buffer's byte charge stays with the transfer
-/// through every fragment, including a refusal that becomes a gap.
-pub(super) struct Handover {
-    rows: VecDeque<SequencedEvent>,
-    losses: VecDeque<Loss>,
-    _held: Option<Held>,
-}
-
+/// The only fragment outside the filling inventory. A row fragment reserves
+/// a range before offer, including when the outcome later needs a gap.
 pub(super) enum Piece {
-    Rows(Vec<SequencedEvent>),
+    Rows(Batch),
     Loss(Loss),
-}
-
-impl Handover {
-    /// Take the next contiguous piece after the previous one has an outcome.
-    /// A loss slot stays charged with the returned Loss until commit proof.
-    pub(super) fn next_piece(&mut self) -> Option<Piece> {
-        let next_loss = self.losses.front().map(|loss| loss.first);
-        if self
-            .rows
-            .front()
-            .is_none_or(|row| next_loss.is_some_and(|loss| loss < row.seq))
-        {
-            return self.losses.pop_front().map(Piece::Loss);
-        }
-        let count = self
-            .rows
-            .iter()
-            .take_while(|row| next_loss.is_none_or(|loss| row.seq < loss))
-            .count();
-        Some(Piece::Rows(self.rows.drain(..count).collect()))
-    }
 }
 
 /// What became of one offered line.
@@ -344,9 +318,21 @@ impl ClaimBuffer {
             .ranges
             .iter()
             .any(|&(first, last)| first > self.closed && first <= seq + 1 && seq <= last + 1);
+        // Keep room for the leading retained fragment's outcome when no
+        // fragment has taken a slot yet. Once a fragment is handed out, its
+        // real slot already counts against the limit. Do this at intake so a
+        // later cut never needs to discard retained rows to make room.
+        let leading_row = self.rows.front().is_some_and(|row| {
+            row.event.seq < seq
+                && self
+                    .ranges
+                    .first()
+                    .is_none_or(|&(first, _)| row.event.seq < first)
+        });
+        let reserve = usize::from(Arc::strong_count(&self.slots) == 1 && leading_row);
         let mut span = (seq, seq);
         if !touches
-            && self.pending_losses() >= MAX_RANGES
+            && self.pending_losses() >= MAX_RANGES - reserve
             && let Some(&(first, last)) = self.ranges.last()
             && first > self.closed
         {
@@ -379,36 +365,39 @@ impl ClaimBuffer {
         self.ranges.insert(at, (first, last));
     }
 
-    /// Move the next ordered prefix to the owner. At range pressure it can
-    /// take a closed leading loss even while the next row batch is paused.
-    pub(super) fn take_handover(&mut self) -> Option<Handover> {
+    /// Move one contiguous fragment. Keep the remaining ordered inventory
+    /// here until the transferred fragment has a durable outcome.
+    pub(super) fn take_handover(&mut self) -> Option<Piece> {
         if self.in_flight.strong_count() > 0 || Arc::strong_count(&self.slots) > 1 {
             return None;
         }
-        let (rows, held, through) = match self.take_batch() {
-            Some(batch) => {
-                let (rows, held) = batch.into_parts();
-                (rows.into(), Some(held), self.closed)
-            }
-            None => {
-                let through = self
-                    .rows
-                    .front()
-                    .map_or(self.closed, |row| self.closed.min(row.event.seq - 1));
-                (VecDeque::new(), None, through)
-            }
-        };
-        let losses = self.take_losses_through(through);
-        if rows.is_empty() && losses.is_empty() {
-            return None;
+        let first_row = self.rows.front().map(|row| row.event.seq);
+        if let Some(&(first, last)) = self.ranges.first()
+            && first_row.is_none_or(|seq| first < seq)
+        {
+            self.ranges.remove(0);
+            self.closed = self.closed.max(last);
+            return Some(Piece::Loss(Loss {
+                claim: self.claim.clone(),
+                first,
+                last,
+                _slot: self.slots.clone(),
+            }));
         }
-        Some(Handover {
-            rows,
-            losses,
-            _held: held,
-        })
+        first_row?;
+        debug_assert!(self.pending_losses() < MAX_RANGES);
+        let next_loss = self.ranges.first().map(|&(first, _)| first);
+        let count = self
+            .rows
+            .iter()
+            .take_while(|row| next_loss.is_none_or(|loss| row.event.seq < loss))
+            .count();
+        Some(Piece::Rows(
+            self.drain_rows(count, Some(self.slots.clone()))?,
+        ))
     }
 
+    #[cfg(test)]
     /// The filling batch, unless one is still in flight or offers are paused:
     /// at the cap, while the owner has something it can settle, no number is
     /// handed out, so that later losses stay inside the open intervals.
@@ -428,14 +417,20 @@ impl ClaimBuffer {
                 self.cover(first, last);
             }
         }
-        self.closed = self.closed.max(self.rows.back()?.event.seq);
-        let mut rows = Vec::with_capacity(self.rows.len());
-        let mut reserved = Vec::with_capacity(self.rows.len());
-        for row in self.rows.drain(..) {
+        self.drain_rows(self.rows.len(), None)
+    }
+
+    fn drain_rows(&mut self, count: usize, outcome: Option<Arc<()>>) -> Option<Batch> {
+        self.closed = self
+            .closed
+            .max(self.rows.get(count.checked_sub(1)?)?.event.seq);
+        let mut rows = Vec::with_capacity(count);
+        let mut reserved = Vec::with_capacity(count);
+        for row in self.rows.drain(..count) {
+            self.bytes -= row.reserved.bytes;
             rows.push(row.event);
             reserved.push(row.reserved);
         }
-        self.bytes = 0;
         let reserved = Arc::new(reserved);
         self.in_flight = Arc::downgrade(&reserved);
         Some(Batch {
@@ -443,6 +438,7 @@ impl ClaimBuffer {
             rows,
             held: Held {
                 _reserved: reserved,
+                _outcome: outcome,
             },
         })
     }
@@ -452,6 +448,7 @@ impl ClaimBuffer {
         self.take_losses_through(self.closed).into()
     }
 
+    #[cfg(test)]
     fn take_losses_through(&mut self, through: u64) -> VecDeque<Loss> {
         let done = self.ranges.partition_point(|&(_, last)| last <= through);
         self.ranges

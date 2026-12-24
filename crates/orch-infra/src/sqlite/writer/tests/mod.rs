@@ -2024,3 +2024,77 @@ mod retained_bounds;
 mod unknown_fence;
 
 mod settlement;
+
+#[test]
+fn custody_waiting_for_capacity_wakes_on_close_or_writer_failure() {
+    if !in_scenario_child(
+        "sqlite::writer::tests::custody_waiting_for_capacity_wakes_on_close_or_writer_failure",
+    ) {
+        return;
+    }
+    for failed in [false, true] {
+        let (_root, data) = test_data();
+        let (writer, handle) = Writer::open(&data, Synchronous::Normal, 1).unwrap();
+        let state = handle.failure_state();
+        let (entered, running) = mpsc::sync_channel(1);
+        let (resume, paused) = mpsc::sync_channel(1);
+        let active = handle
+            .submit(Lane::Entities, None, move |_| {
+                entered.send(()).unwrap();
+                paused.recv_timeout(BOUND).unwrap();
+                if failed {
+                    state.latch(FailureSource::Writer, FatalCause::LogicalCorruption);
+                    panic!("synthetic writer termination");
+                }
+                Ok(())
+            })
+            .unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| writer.run());
+            running.recv_timeout(BOUND).unwrap();
+            let queued = handle.submit(Lane::Events, None, |_| Ok(())).unwrap();
+            let (custody, _) = handle
+                .submit_custody(|_| -> Result<()> {
+                    panic!("unplaced custody cannot execute after close or failure");
+                })
+                .unwrap();
+            assert!(matches!(
+                handle.submit_custody(|_| Ok(())),
+                Err(SqliteError::Overloaded)
+            ));
+            if !failed {
+                handle.close();
+                // Still blocked in the unrelated callback, so only close can
+                // have released the parked custody request.
+                assert!(matches!(
+                    custody.response.recv_timeout(BOUND),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+                assert!(matches!(custody.dropped(), SqliteError::WriterClosed));
+                resume.send(()).unwrap();
+                active.wait().unwrap();
+                queued.wait().unwrap();
+                worker.join().unwrap();
+            } else {
+                resume.send(()).unwrap();
+                assert!(matches!(
+                    custody.response.recv_timeout(BOUND),
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                ));
+                assert!(matches!(
+                    custody.dropped(),
+                    SqliteError::StorageUnavailable(_)
+                ));
+                assert!(matches!(
+                    active.wait(),
+                    Err(SqliteError::StorageUnavailable(_))
+                ));
+                assert!(matches!(
+                    queued.wait(),
+                    Err(SqliteError::StorageUnavailable(_))
+                ));
+                assert!(worker.join().is_err());
+            }
+        });
+    }
+}

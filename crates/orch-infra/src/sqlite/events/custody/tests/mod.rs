@@ -1,3 +1,5 @@
+mod composed;
+
 use super::*;
 use crate::data_dir::DataDir;
 use crate::sqlite::test_support::CommitFault;
@@ -125,6 +127,12 @@ impl Fixture {
             )
             .unwrap()
         })
+    }
+
+    fn settle_fragment(&self, claim: &mut Custody) {
+        let plan = claim.fragment_plan().unwrap();
+        let proof = self.with_writer(|writer, _| plan.settle(writer)).unwrap();
+        claim.fragment_settled(proof).unwrap();
     }
 
     fn settle(&self, claim: &mut Custody) {
@@ -261,9 +269,11 @@ async fn run_refusal_case(before_seal: bool, too_large: bool) {
             offers.extend(batch.events.iter().map(|row| row.seq));
             producer.submit(batch)
         });
+        if claim.coverage.is_some() {
+            break;
+        }
     }
     assert_eq!(offers, [1, 2, 3, 4]);
-    assert!(claim.pending.is_empty());
     if let Some(other) = other_receipt {
         tokio::time::timeout(WATCHDOG, other)
             .await
@@ -272,8 +282,17 @@ async fn run_refusal_case(before_seal: bool, too_large: bool) {
     }
     producer.close().await;
     storage.close().await.unwrap();
+    while !claim.pending.is_empty() {
+        fx.settle_fragment(&mut claim);
+        claim.offer_next(|_| panic!("sealed retry must never be offered"));
+    }
     fx.settle(&mut claim);
-    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    let gaps = if before_seal && too_large {
+        vec![(0, 2), (2, 2)]
+    } else {
+        vec![(0, 4)]
+    };
+    assert_eq!(fx.coverage(), (vec![], gaps));
 }
 
 #[tokio::test]
@@ -396,7 +415,7 @@ fn writer_coverage_ignores_a_snapshot_pinned_before_commit() {
         // A stale snapshot would call number 1 missing. The writer must reject
         // that evidence rather than shadowing the row with a gap.
         let mut stale = claim.settlement().unwrap();
-        stale.missing = vec![stale.unknown.take().unwrap()];
+        stale.coverage = Some(settlement::Coverage::Missing(Span::new(1, 1).unwrap()));
         assert!(fx.with_writer(|writer, _| stale.settle(writer)).is_err());
         fx.settle(&mut claim);
     });
@@ -423,52 +442,26 @@ fn prepartition_respects_the_byte_envelope_before_admission() {
             assert_eq!(batch.events.len(), 1);
             Err(Rejected::Full(Box::new(batch)))
         });
+        fx.settle_fragment(&mut claim);
     }
     assert_eq!(offers, [1, 2, 3]);
     fx.settle(&mut claim);
-    assert_eq!(fx.coverage(), (vec![], vec![(0, 3)]));
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 1), (1, 1), (2, 1)]));
 }
 
 #[test]
-fn closed_gap_prefix_settles_before_loss_inventory_can_grow() {
+fn a_single_closed_fragment_requires_proof_before_the_next_handover() {
     let fx = Fixture::new();
     let mut claim = fx.custody();
-    let rows: Vec<i64> = (1..MISSING_RANGES as i64).map(|n| 2 * n).collect();
-    let stored = rows.clone();
-    fx.write(move |tx| seed_events(tx, &stored)).unwrap();
-    for seq in &rows {
-        lose(&mut claim, 1);
-        assert_eq!(claim.number().1, Some(*seq as u64));
-        claim.handed += 1;
-        claim.answer(
-            Span::new(*seq as u64, *seq as u64).unwrap(),
-            Ok(AppendResult {
-                stored: 1,
-                skipped: 0,
-            }),
-        );
-    }
     lose(&mut claim, 1);
-    let last = claim.high;
     claim.number();
-    claim.loss(Span::new(last + 1, last + 1).unwrap()).unwrap();
-    claim.offer_next(|_| panic!("loss is never offered"));
-    assert_eq!(claim.missing.len(), MISSING_RANGES);
-    assert_eq!(claim.missing.last().unwrap().last, last);
-    assert_eq!(claim.pending.len(), 1);
-    let plan = claim.closed_loss_plan().unwrap();
-    let proof = fx.with_writer(|writer, _| plan.settle(writer)).unwrap();
-    claim.closed_loss_settled(proof).unwrap();
-    assert_eq!(fx.coverage().1.len(), MISSING_RANGES - 1);
-    claim.offer_next(|_| panic!("loss is never offered"));
-    assert_eq!(claim.missing, [Span::new(last, last + 1).unwrap()]);
-    join(&mut claim);
-    fx.settle(&mut claim);
-    let mut gaps: Vec<(i64, i64)> = (0..(MISSING_RANGES - 1) as i64)
-        .map(|n| (2 * n, 1))
-        .collect();
-    gaps.push((last as i64 - 1, 2));
-    assert_eq!(fx.coverage(), (rows, gaps));
+    let next = Span::new(2, 2).unwrap();
+    assert!(claim.loss(next).is_err());
+    fx.settle_fragment(&mut claim);
+    claim.loss(next).unwrap();
+    claim.offer_next(|_| panic!("loss must never be offered"));
+    fx.settle_fragment(&mut claim);
+    assert_eq!(fx.coverage().1, [(0, 1), (1, 1)]);
 }
 
 #[tokio::test]
@@ -550,11 +543,10 @@ async fn lost_commit_reply_and_failed_producer_reread_settle_on_the_writer() {
         join(&mut claim);
         receipt(&mut claim).await;
         assert_eq!(
-            claim.unknown,
-            Some(Span::new(1, 3).unwrap()),
-            "fault={fault:?}, denials={}, missing={:?}, defect={}, coverage={:?}",
+            claim.coverage,
+            Some(settlement::Coverage::Unknown(Span::new(1, 3).unwrap())),
+            "fault={fault:?}, denials={}, defect={}, coverage={:?}",
             denied.load(Ordering::SeqCst),
-            claim.missing,
             claim.defect,
             fx.coverage()
         );
@@ -1128,10 +1120,12 @@ async fn closed_producer_degrades_and_settles() {
     claim.drive(&producer);
     receipt(&mut claim).await;
     assert!(claim.degraded);
-    assert_eq!(claim.unknown, Some(Span::new(1, 2).unwrap()));
+    assert_eq!(
+        claim.coverage,
+        Some(settlement::Coverage::Unknown(Span::new(1, 2).unwrap()))
+    );
     assert_eq!(claim.number(), (Intake::Degraded, Some(3)));
-    claim.loss(Span::new(3, 3).unwrap()).unwrap();
-    claim.offer_next(|_| panic!("no offer after producer closed"));
+    assert!(claim.loss(Span::new(3, 3).unwrap()).is_err());
     join(&mut claim);
     // Another exact claim observes the same closed producer, before any
     // offer for that claim. A second producer would admit these numbers.
@@ -1150,6 +1144,9 @@ async fn closed_producer_degrades_and_settles() {
     assert!(other.admitted.is_none());
     producer.close().await;
     storage.close().await.unwrap();
+    fx.settle_fragment(&mut claim);
+    claim.loss(Span::new(3, 3).unwrap()).unwrap();
+    claim.offer_next(|_| panic!("no offer after producer closed"));
     fx.settle(&mut claim);
     fx.settle(&mut other);
     fx.reopen(|db| {

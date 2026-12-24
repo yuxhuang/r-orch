@@ -1,27 +1,31 @@
 //! Claim-scoped presence after the retained producer has answered. No decoding
 //! or blob access. The sole writer orders this unit behind accepted appends.
 use std::sync::Arc;
-use std::time::Duration;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{Claim, MAX_STORED, Span, damaged};
-use crate::sqlite::writer::policy::{Episode, WriteOutcome};
-use crate::sqlite::{Lane, Result, SqliteError, WriterHandle};
+use crate::sqlite::writer::policy::WriteOutcome;
+use crate::sqlite::{Result, WriterHandle};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coverage {
+    Missing(Span),
+    Unknown(Span),
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cut {
     Release(u64),
     Reopen(Span),
-    ClosedLoss(Span),
+    Fragment(Coverage),
 }
 
 #[derive(Clone)]
 pub(super) struct Plan {
     pub(super) claim: Arc<Claim>,
     pub(super) cut: Cut,
-    pub(super) missing: Vec<Span>,
-    pub(super) unknown: Option<Span>,
+    pub(super) coverage: Option<Coverage>,
 }
 
 pub(super) struct Proof {
@@ -30,28 +34,11 @@ pub(super) struct Proof {
 }
 
 impl Plan {
-    /// The custody owner runs this on a blocking worker, outside the admission
-    /// gate. Admission pressure only retries this unsubmitted coverage unit.
+    /// The owner waits outside the custody gate on a single writer receipt.
     pub(super) fn settle(self, writer: &WriterHandle) -> Result<Proof> {
         let plan = Arc::new(self);
-        let episode = Episode::new(writer.failure_state(), None);
-        let mut wait = Duration::from_millis(5);
-        let receipt = loop {
-            let job = plan.clone();
-            match writer.submit_episode(
-                Lane::Events,
-                episode.clone(),
-                move |tx| job.apply(tx),
-                || {},
-            ) {
-                Ok(receipt) => break receipt,
-                Err(SqliteError::Overloaded) => {
-                    std::thread::sleep(wait);
-                    wait = (wait * 2).min(Duration::from_millis(100));
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let job = plan.clone();
+        let (receipt, episode) = writer.submit_custody(move |tx| job.apply(tx))?;
         if let Err(error) = receipt.wait() {
             if episode.snapshot().0 == WriteOutcome::Unknown {
                 episode.settlement_failed();
@@ -68,10 +55,10 @@ impl Plan {
         self.claim.check(tx)?;
         // Missing coverage is final; only unknown coverage can subtract rows
         // or existing gaps. Known missing intervals accept exact idempotence.
-        for &span in &self.missing {
-            record(tx, &self.claim, span)?;
+        if let Some(Coverage::Missing(span)) = self.coverage {
+            return record(tx, &self.claim, span);
         }
-        if let Some(span) = self.unknown {
+        if let Some(Coverage::Unknown(span)) = self.coverage {
             let coverage = coverage(tx, &self.claim, span)?;
             let mut next = span.first;
             for covered in coverage {
@@ -83,13 +70,13 @@ impl Plan {
             if next <= span.last {
                 record(tx, &self.claim, Span::new(next, span.last)?)?;
             }
-        }
-        if self.missing.is_empty() && self.unknown.is_none() {
+        } else {
             // Receipts proved the writes. Touch both scoped indexes to rule
             // out an unreadable table before issuing a release proof.
             let high = match self.cut {
                 Cut::Release(high) => high,
-                Cut::Reopen(span) | Cut::ClosedLoss(span) => span.last,
+                Cut::Reopen(span) => span.last,
+                Cut::Fragment(Coverage::Missing(span) | Coverage::Unknown(span)) => span.last,
             };
             let args = params![self.claim.caller.project, self.claim.lease.run, high as i64];
             tx.query_row(

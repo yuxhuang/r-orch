@@ -30,7 +30,6 @@ mod settlement;
 
 const BATCH_ROWS: usize = 256;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
-const MISSING_RANGES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
@@ -219,9 +218,8 @@ struct Custody {
     degraded: bool,
     pending: VecDeque<Piece>,
     admitted: Option<Admitted>,
-    missing: Vec<Span>,
+    coverage: Option<settlement::Coverage>,
     reopening: Option<Span>,
-    unknown: Option<Span>,
     defect: bool,
 }
 
@@ -237,9 +235,8 @@ impl Custody {
             degraded: false,
             pending: VecDeque::new(),
             admitted: None,
-            missing: Vec::new(),
+            coverage: None,
             reopening: None,
-            unknown: None,
             defect: false,
         }
     }
@@ -269,7 +266,12 @@ impl Custody {
 
     fn handover(&self, span: Span) -> Result<()> {
         let limit = self.seal.as_ref().map_or(self.high, |seal| seal.high);
-        if span.first != self.handed + 1 || span.last > limit || !self.pending.is_empty() {
+        if span.first != self.handed + 1
+            || span.last > limit
+            || !self.pending.is_empty()
+            || self.admitted.is_some()
+            || self.coverage.is_some()
+        {
             return Err(damaged("unordered or concurrent custody handover"));
         }
         Ok(())
@@ -307,13 +309,7 @@ impl Custody {
     }
 
     fn missing(&mut self, span: Span) {
-        if let Some(prev) = self.missing.last_mut()
-            && prev.last + 1 == span.first
-        {
-            prev.last = span.last;
-        } else {
-            self.missing.push(span);
-        }
+        self.coverage = Some(settlement::Coverage::Missing(span));
     }
 
     fn drive(&mut self, producer: &EventProducer) {
@@ -329,7 +325,7 @@ impl Custody {
         if self.admitted.is_some()
             || self.defect
             || self.reopening.is_some()
-            || self.missing.len() == MISSING_RANGES
+            || self.coverage.is_some()
         {
             return;
         }
@@ -390,7 +386,7 @@ impl Custody {
             Err(failure) if failure.outcome_unknown => {
                 // Once the producer discards the encoded plan, only presence
                 // can prove coverage. No further bytes are admitted.
-                self.unknown = Some(span);
+                self.coverage = Some(settlement::Coverage::Unknown(span));
                 self.degraded = true;
                 return;
             }
@@ -426,29 +422,27 @@ impl Custody {
         Ok(holder)
     }
 
-    /// At range pressure only the final range can grow. The owner settles
-    /// the closed prefix before driving the buffered handover again.
-    fn closed_loss_plan(&self) -> Option<settlement::Plan> {
-        if self.defect || self.missing.len() < MISSING_RANGES {
+    /// The owner settles the active fragment as soon as its outcome requires
+    /// coverage. The collector keeps that fragment's slot through the proof.
+    fn fragment_plan(&self) -> Option<settlement::Plan> {
+        if self.defect || self.admitted.is_some() {
             return None;
         }
-        let closed = &self.missing[..MISSING_RANGES - 1];
+        let coverage = self.coverage?;
         Some(settlement::Plan {
             claim: self.claim.clone(),
-            cut: settlement::Cut::ClosedLoss(closed[closed.len() - 1]),
-            missing: closed.to_vec(),
-            unknown: None,
+            cut: settlement::Cut::Fragment(coverage),
+            coverage: Some(coverage),
         })
     }
 
-    fn closed_loss_settled(&mut self, proof: settlement::Proof) -> Result<()> {
+    fn fragment_settled(&mut self, proof: settlement::Proof) -> Result<()> {
         if !Arc::ptr_eq(&self.claim, &proof.claim)
-            || self.missing.len() != MISSING_RANGES
-            || proof.cut != settlement::Cut::ClosedLoss(self.missing[MISSING_RANGES - 2])
+            || Some(proof.cut) != self.coverage.map(settlement::Cut::Fragment)
         {
             return Err(stale());
         }
-        self.missing.drain(..MISSING_RANGES - 1);
+        self.coverage = None;
         Ok(())
     }
 
@@ -467,8 +461,7 @@ impl Custody {
         Ok(settlement::Plan {
             claim: self.claim.clone(),
             cut: settlement::Cut::Release(seal.high),
-            missing: self.missing.clone(),
-            unknown: self.unknown,
+            coverage: self.coverage,
         })
     }
 
@@ -481,8 +474,7 @@ impl Custody {
             return Err(stale());
         }
         seal.settled = true;
-        self.missing.clear();
-        self.unknown = None;
+        self.coverage = None;
         self.reopen_if_unheld();
         Ok(())
     }
@@ -605,8 +597,7 @@ impl Custody {
         self.reopening.map(|span| settlement::Plan {
             claim: self.claim.clone(),
             cut: settlement::Cut::Reopen(span),
-            missing: vec![span],
-            unknown: None,
+            coverage: Some(settlement::Coverage::Missing(span)),
         })
     }
 

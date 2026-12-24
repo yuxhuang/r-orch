@@ -264,59 +264,50 @@ fn handover_orders_sparse_rows_and_holds_the_batch_charge() {
             feed.buffer.seal();
         }
         let charge = budget.used();
-        let mut handover = feed.buffer.take_handover().unwrap();
-        let Some(Piece::Rows(rows)) = handover.next_piece() else {
+        let Some(Piece::Rows(batch)) = feed.buffer.take_handover() else {
             panic!("missing leading rows");
         };
-        assert_eq!(
-            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
-            [after + 1]
-        );
+        assert_eq!(batch.rows()[0].seq, after + 1);
+        assert_eq!(feed.buffer.pending_losses(), 2);
         assert!(feed.buffer.take_handover().is_none());
         assert_eq!(budget.used(), charge);
-        let Some(Piece::Loss(loss)) = handover.next_piece() else {
+        drop(batch);
+        let Some(Piece::Loss(loss)) = feed.buffer.take_handover() else {
             panic!("missing interleaved loss");
         };
         assert_eq!(loss.range(), (after + 2, after + 2));
         assert_eq!(feed.buffer.pending_losses(), 1);
+        assert!(feed.buffer.take_handover().is_none());
         drop(loss);
-        let Some(Piece::Rows(rows)) = handover.next_piece() else {
+        let Some(Piece::Rows(batch)) = feed.buffer.take_handover() else {
             panic!("missing trailing rows");
         };
-        assert_eq!(
-            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
-            [after + 3]
-        );
-        assert!(handover.next_piece().is_none());
-        assert_eq!(budget.used(), charge);
-        drop(handover);
+        assert_eq!(batch.rows()[0].seq, after + 3);
+        assert_eq!(feed.buffer.pending_losses(), 1);
+        assert!(budget.used() > 0);
+        drop(batch);
         assert_eq!(budget.used(), 0);
         assert!(feed.buffer.take_handover().is_none());
     }
 }
 
 #[test]
-fn handover_resumes_at_the_range_cap_after_the_leading_loss_proves() {
+fn handover_pauses_at_the_range_cap_while_the_leading_loss_is_held() {
     let budget = Budget::new(SMALL);
     let mut feed = Feed::new(&budget, "run_1", 0);
     interleaved(&mut feed, 1);
     feed.small();
-    let mut first = feed.buffer.take_handover().unwrap();
-    assert!(matches!(first.next_piece(), Some(Piece::Rows(rows)) if rows[0].seq == 1));
-    let Some(Piece::Loss(loss)) = first.next_piece() else {
+    assert!(
+        matches!(feed.buffer.take_handover(), Some(Piece::Rows(batch)) if batch.rows()[0].seq == 1)
+    );
+    let Some(Piece::Loss(loss)) = feed.buffer.take_handover() else {
         panic!("missing first loss");
     };
     assert_eq!(loss.range(), (2, 2));
     interleaved(&mut feed, MAX_RANGES - 1);
     assert_eq!(feed.buffer.pending_losses(), MAX_RANGES);
     assert!(feed.buffer.take_handover().is_none());
-    drop(loss);
-    assert_eq!(feed.buffer.pending_losses(), MAX_RANGES - 1);
-    assert!(matches!(first.next_piece(), Some(Piece::Rows(rows)) if rows[0].seq == 3));
-    assert!(first.next_piece().is_none());
-    drop(first);
-    let mut next = feed.buffer.take_handover().unwrap();
-    assert!(matches!(next.next_piece(), Some(Piece::Rows(rows)) if rows[0].seq == 4));
+    assert_eq!(loss.range(), (2, 2));
 }
 
 /// Rows 1, 3, .. retained and 2, 4, .. lost: `ranges` separate open ranges.
@@ -331,17 +322,18 @@ fn the_sixty_fifth_range_never_appears() {
     let budget = Budget::new(SMALL);
     let mut feed = Feed::new(&budget, "run_1", 0);
     interleaved(&mut feed, MAX_RANGES);
-    assert_eq!(feed.buffer.pending_losses(), MAX_RANGES);
-    assert_eq!(feed.buffer.len(), MAX_RANGES);
+    assert_eq!(feed.buffer.pending_losses(), MAX_RANGES - 1);
+    assert_eq!(feed.buffer.len(), MAX_RANGES - 1);
     // A loss next to the newest range extends it and costs no rows.
     feed.offer(unfit());
-    assert_eq!(feed.buffer.len(), MAX_RANGES);
-    // One that would open a 65th widens the newest over what lies between.
+    assert_eq!(feed.buffer.len(), MAX_RANGES - 1);
+    // The leading retained row needs an outcome slot. Another disjoint loss
+    // widens the newest range over the rows that lie between.
     feed.small();
     feed.small();
     feed.offer(unfit());
-    assert_eq!(feed.buffer.pending_losses(), MAX_RANGES);
-    assert_eq!(feed.buffer.len(), MAX_RANGES);
+    assert_eq!(feed.buffer.pending_losses(), MAX_RANGES - 1);
+    assert_eq!(feed.buffer.len(), MAX_RANGES - 1);
     feed.drain_and_check_partition();
 }
 
