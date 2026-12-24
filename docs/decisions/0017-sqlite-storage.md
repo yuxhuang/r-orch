@@ -24,12 +24,11 @@
   to AP1, decision 12 the direction on AP13, the owner's ruling of 2026-11-21 on what a miss selects and
   the owner's two answers of the same day on how "one platform alone" is judged and on a further data set
   after a miss, with four answers given the same day under the owner's delegation on the list of kinds, on
-  the whole data set and on what counts as further measurement (the spec's record H), and decisions 20 to 25 the answers to AP14 to AP19 and D1 to D5. Two things are still the
-  owner's: the
-  numbers and results of AP13 (decisions 12 and 23), and the one part of decision 20 for which the spec
-  recommended no option. A third lies outside the answers: the owner's word on using the live copy for
-  the plan's task T4c. An answer is not the acceptance of this
-  ADR: it stays proposed until the owner merges the PR that carries this corrected text.
+  the whole data set and on what counts as further measurement (the spec's record H), and decisions 20 to
+  25 the answers to AP14 to AP19 and D1 to D5. The owner later answered the fifth point of AP14 on
+  2026-12-23 (decision 20). The owner still holds the deferred numbers and results of AP13 (decisions
+  12 and 23) and the separate permission to use the live copy for the plan's task T4c. Acceptance of
+  this ADR requires the owner to merge the PR that carries this corrected text.
 - The owner's decision of 2026-11-21 on latency (the spec's record I;
   [issue 98](https://github.com/yuxhuang/r-orch/issues/98)): claim latency is not a concern of release 1.1.
   Decision 12 is amended by a dated note at its head: run events go into SQLite in batches, with no
@@ -337,11 +336,13 @@ across a crash, lists that do not load everything, and a retried request that ru
     directory rely on the hash check instead, so that a hard-link snapshot of the directory does not stop the
     daemon. The importer reads its source the same way, by listing, and opens nothing that a document names. A
     pid, a workspace path or a project directory read from a 1.0 source or an export is never acted on: an
-    import writes no lease and no intent and signals nothing. A restore does not act on a backup's rows either: a
-    process that the backup records makes it refuse and report, never signal, and it stops, when asked, only
-    the processes that the replaced state of this directory records (R100). The spec's "Filesystem names" is the contract and holds the test vectors. The one id
+    import writes no lease and no intent and signals nothing. A backup's process records can make a
+    restore refuse and report. When asked to stop runs, a restore stops only the processes that the
+    replaced state of this directory records (R100). The spec's
+    [Filesystem names](../specs/2026-11-20-sqlite-storage.md#filesystem-names) holds the contract and test
+    vectors. The one id
     that still names a directory is `workspaces/<task id>` in the project directory, 1.0's layout, with 1.0's
-    reject-never-rewrite check; the spec's point AP14 puts it to the owner. A check of the id shows that it is
+    reject-never-rewrite check, retained by the owner under AP14. A check of the id shows that it is
     one name, not that the directory is one task's: the review's second reading found that `tsk_Case` and
     `tsk_case` are two rows and, on a filesystem that folds case, one workspace and one branch. So the kept
     layout comes with an ownership rule. No two tasks of a project have ids that differ only in the case of
@@ -352,14 +353,16 @@ across a crash, lists that do not load everything, and a retried request that ru
     And before every reuse, merge, delete and cleanup a listing must hold the directory, or the branch,
     under exactly the task's name; a new workspace is an exclusive create. A filesystem that folds a name
     keeps the spelling it was created under, so what is reached through another spelling is seen as another
-    name's and is never adopted or removed. One part of this rule is not decided: whether a backup given to
-    a restore is taken to be this project's own state, so that a directory already at a restored task's
-    exact name is that task's. A name, a device and an inode do not show who wrote a backup. The spec's
-    AP14 puts two options to the owner, trust with a listing in the confirmation or refusal as for an
-    export, and this ADR takes neither until the owner has ruled. The owner's answer to AP14, "as
-    recommended", settles the rest of this decision and chooses neither option, because the spec
-    recommended neither. This decision answers the security
-    review's finding S2, which showed the first layout (`blobs/events/ab/<run id>`) leaving the data directory
+    name's and is never adopted or removed. The owner's 2026-11-21 answer settled the first four points of AP14.
+    On 2026-12-23 the owner chose option one for the fifth point. Restore trusts the backup as this
+    project's own state. It lists each existing workspace it would adopt under a restored task's exact
+    id, discloses that trust and its risk, and proceeds on R78's typed confirmation or `--yes`.
+    A backup made elsewhere can name an existing workspace, which the task's next run can enter and its
+    cleanup can remove. Restore still refuses a match under a different spelling, and import from an
+    export still refuses any matching name (R117). T23 owes the switched-off synthetic test
+    `db_backup_restore::restore_lists_the_workspaces_it_adopts_and_needs_confirmation`. Real-data restore,
+    command wiring, #316, #596 and any new flag or format require separate authorization. This decision
+    answers the security review's finding S2, which showed the first layout (`blobs/events/ab/<run id>`) leaving the data directory
     for a run id shaped like a path. The descriptor calls exist, without `unsafe`, in `nix`, which the workspace
     already depends on and already uses this way (`crates/orch-daemon/src/ops/transport.rs`); `orch-infra` needs
     its `fs` and `dir` features turned on, which adds no crate. The PR that adds the module does the §4.8 check
@@ -704,7 +707,7 @@ across a crash, lists that do not load everything, and a retried request that ru
   no project would be refused for two ids that differ only in case. But every agent would see a new path,
   the branch `orchestry/<task id>/...` would keep the same alias unless it changed too, and each mapped old
   name would still need the ownership rule that decision 20 now has. The rule alone is the smaller change;
-  the spec's point AP14 keeps this alternative before the owner.
+  the owner kept the layout under AP14.
 - **Refuse a pair of ids only where the filesystem folds case.** A project with such a pair would import on
   Linux, and its database, backup or export would then be refused on macOS: whether stored state is valid
   would depend on the disk under it, and a moved project directory would meet the alias later.

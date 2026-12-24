@@ -22,6 +22,9 @@ use orch_domain::DomainError;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
+#[allow(dead_code, reason = "inactive until doctor is wired to it")]
+mod doctor;
+
 use super::{AttentionStep, WaitingWork, dispatch_off_step};
 use crate::disk_floor::{FilesystemSpace, disk_floor_step};
 
