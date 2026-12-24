@@ -17,6 +17,8 @@ use orch_core::{
 use orch_domain::OrchestratorEvent;
 use std::sync::Mutex as StdMutex;
 
+#[cfg(target_os = "linux")]
+mod imported;
 mod writer;
 use writer::{Action, RefusingWriter};
 
@@ -138,14 +140,35 @@ struct AckBoundary {
     seen: StdMutex<Vec<Footprint>>,
 }
 
+#[async_trait::async_trait]
+trait SpoolObserver: Send + Sync {
+    fn persisted(&self, _record: FinishRecord) {}
+
+    async fn before_ack(&self, record: &StoredFinish) -> spool_port::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl SpoolObserver for AckBoundary {
+    async fn before_ack(&self, record: &StoredFinish) -> spool_port::Result<()> {
+        assert!(matches!(record, StoredFinish::V2(record) if record.run == RUN));
+        self.trace.lock().unwrap().push(Observation::AckEntered);
+        let footprint = Footprint::read(self.storage.as_ref()).await;
+        self.seen.lock().unwrap().push(footprint);
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(SpoolError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 struct ObservedSpool {
     inner: Arc<dyn FinishSpool>,
-    ack: Arc<AckBoundary>,
+    ack: Arc<dyn SpoolObserver>,
 }
 
 struct ObservedSelection {
     inner: Arc<dyn SelectedFinish>,
-    ack: Arc<AckBoundary>,
+    ack: Arc<dyn SpoolObserver>,
 }
 
 #[async_trait::async_trait]
@@ -155,13 +178,7 @@ impl SelectedFinish for ObservedSelection {
     }
 
     async fn acknowledge(&self) -> spool_port::Result<()> {
-        assert!(matches!(self.record(), StoredFinish::V2(record) if record.run == RUN));
-        self.ack.trace.lock().unwrap().push(Observation::AckEntered);
-        let footprint = Footprint::read(self.ack.storage.as_ref()).await;
-        self.ack.seen.lock().unwrap().push(footprint);
-        if self.ack.refuse.load(Ordering::SeqCst) {
-            return Err(SpoolError::Unavailable);
-        }
+        self.ack.before_ack(self.record()).await?;
         self.inner.acknowledge().await
     }
 }
@@ -178,11 +195,15 @@ impl ObservedSpool {
 #[async_trait::async_trait]
 impl FinishSpool for ObservedSpool {
     async fn persist(&self, record: FinishRecord) -> spool_port::Result<()> {
-        self.inner.persist(record).await
+        self.inner.persist(record.clone()).await?;
+        self.ack.persisted(record);
+        Ok(())
     }
 
     async fn select(&self) -> spool_port::Result<Selection> {
-        self.inner.select().await
+        let mut selection = self.inner.select().await?;
+        selection.selected = selection.selected.map(|selected| self.observe(selected));
+        Ok(selection)
     }
 
     async fn traverse(&self, cursor: &FinishTraversal) -> spool_port::Result<TraversalStep> {

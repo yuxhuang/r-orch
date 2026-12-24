@@ -53,6 +53,112 @@ async fn cascade_dependencies(f: &Fixture, root: &std::path::Path) -> Dependenci
     }
 }
 
+#[cfg(target_os = "linux")]
+struct ImportedR39 {
+    source: std::path::PathBuf,
+    destination: std::path::PathBuf,
+    caller: Caller,
+}
+
+#[cfg(target_os = "linux")]
+impl ImportedR39 {
+    fn verified(root: &std::path::Path) -> (Self, SqliteStorage) {
+        use orch_infra::{
+            data_dir::paths,
+            import::{completion::verify_completion, memory::Budget},
+        };
+
+        let source = root.join("source");
+        let destination = root.join("database");
+        let project = paths::default_name(&source).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(source.join(".orch-project")).unwrap(),
+            format!("{project}\n")
+        );
+        assert_eq!(
+            paths::read_project_record(&root.join("catalogue"), &project).unwrap(),
+            destination
+        );
+        let fixture = Self {
+            source,
+            destination,
+            caller: Caller {
+                project,
+                principal: Principal::Owner {
+                    identity: "synthetic-owner".into(),
+                },
+            },
+        };
+        let data = fixture.acquire();
+        let verified = verify_completion(
+            &fixture.destination,
+            &fixture.caller.project,
+            &Budget::new(Default::default()),
+        )
+        .unwrap();
+        assert_eq!(
+            verified.completion.unwrap().0.project_id,
+            fixture.caller.project
+        );
+        let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+        (fixture, storage)
+    }
+
+    fn acquire(&self) -> Arc<orch_infra::data_dir::DataDir> {
+        use orch_infra::data_dir::{DataDir, Holder, LockKind};
+
+        Arc::new(
+            DataDir::acquire(
+                &self.destination,
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .expect("acquire the imported directory under a fresh lock"),
+        )
+    }
+
+    async fn start(&self, probe: Arc<BoundProbe>) -> crate::container::assembly::Inactive {
+        let root = self.source.parent().unwrap();
+        let environment = orch_infra::process::EnvSnapshot {
+            base: vec![
+                ("HOME".into(), root.join("home").into()),
+                (
+                    "PATH".into(),
+                    std::env::join_paths([root.to_owned(), "/usr/bin".into()]).unwrap(),
+                ),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("R39_CTL".into(), root.join("control").into()),
+            ],
+            forced: Vec::new(),
+        };
+        BOUND_TEST
+            .scope(
+                probe,
+                crate::container::assembly::build_with_seam(
+                    self.source.clone(),
+                    self.acquire(),
+                    self.caller.clone(),
+                    crate::container::held_image::shared(),
+                    environment,
+                    crate::container::EngineSeams {
+                        global_config_path: Some(root.join("global.yml")),
+                        claude_prompt_directory: Some(root.join("claude-prompts")),
+                        ..Default::default()
+                    },
+                    Default::default(),
+                    Default::default(),
+                ),
+            )
+            .await
+            .unwrap()
+    }
+}
+
 mod cascade_events;
 pub(super) mod disposal;
 mod done_removal;

@@ -1,6 +1,6 @@
 //! Inject a permanent refusal at the second dependent write inside a real unit.
 
-use super::{LEAF, MIDDLE, Observation, ROOT, RUN, SECOND, SettlementTrace};
+use super::{LEAF, MIDDLE, Observation, ROOT, SECOND, SettlementTrace};
 use orch_core::{
     RunUsage,
     store::{
@@ -40,6 +40,10 @@ pub(super) struct RefusingWriter {
     refuse: AtomicBool,
     trace: Arc<Mutex<Vec<Vec<Action>>>>,
     settlement: SettlementTrace,
+    root: &'static str,
+    dependents: [&'static str; 3],
+    #[cfg(target_os = "linux")]
+    capture: Option<Arc<super::imported::FinishBaseline>>,
 }
 
 impl RefusingWriter {
@@ -49,6 +53,28 @@ impl RefusingWriter {
             refuse: AtomicBool::new(true),
             trace: Arc::default(),
             settlement,
+            root: ROOT,
+            dependents: [MIDDLE, SECOND, LEAF],
+            #[cfg(target_os = "linux")]
+            capture: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn imported(
+        inner: Arc<dyn Storage>,
+        settlement: SettlementTrace,
+        refuse: bool,
+        capture: Arc<super::imported::FinishBaseline>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            refuse: AtomicBool::new(refuse),
+            trace: Arc::default(),
+            settlement,
+            root: super::imported::ROOT,
+            dependents: super::imported::DEPENDENTS,
+            capture: Some(capture),
         })
     }
 
@@ -78,32 +104,95 @@ impl Storage for RefusingWriter {
         work: WriteWork,
         evidence: Arc<dyn CommitEvidence>,
     ) -> Result<()> {
+        // Observe the finish lane only after the fixture has bound its
+        // imported run. Claims and held-launch publication use the real unit,
+        // including native restart-binding methods the finish never calls.
+        #[cfg(target_os = "linux")]
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| !capture.armed() || lane != Lane::Entities)
+        {
+            return self
+                .inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await;
+        }
         let refuse = self.refuse.load(Ordering::SeqCst);
         let trace = self.trace.clone();
         let observed_finish = Arc::new(AtomicBool::new(false));
         let finished_in_work = observed_finish.clone();
-        let is_repair = !refuse && caller.project == "p";
+        let root = self.root;
+        let dependents = self.dependents;
+        #[cfg(target_os = "linux")]
+        let pre_submission = match &self.capture {
+            Some(capture) if refuse && lane == Lane::Entities => {
+                capture.read_committed(self.inner.as_ref(), &caller).await
+            }
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let capture = self.capture.clone();
+        #[cfg(target_os = "linux")]
+        let validation = pre_submission.as_ref().map(|_| {
+            (
+                self.inner.clone(),
+                caller.clone(),
+                tokio::runtime::Handle::current(),
+            )
+        });
         let result = self
             .inner
             .write_daemon_owned(
                 caller,
                 lane,
                 Box::new(move |unit| {
+                    // This SQLite callback runs on the dedicated writer thread.
+                    // While it holds the write transaction, a WAL reader sees
+                    // the committed baseline that the unit is about to modify.
+                    #[cfg(target_os = "linux")]
+                    if let (Some(capture), Some(before), Some((storage, caller, runtime))) =
+                        (&capture, &pre_submission, validation)
+                    {
+                        let at_entry = runtime.block_on(async {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                capture.read_committed(storage.as_ref(), &caller),
+                            )
+                            .await
+                        });
+                        if !matches!(at_entry, Ok(Some(ref current)) if current == before) {
+                            return Err(StoreError::InvalidFinish(
+                                "synthetic pre-submission baseline changed at writer entry".into(),
+                            ));
+                        }
+                    }
                     let mut observed = ObservedUnit {
                         unit,
                         refuse,
-                        finished: false,
+                        root,
+                        dependents,
+                        finished_run: None,
                         trace: RefCell::default(),
                     };
                     let result = work(&mut observed);
-                    finished_in_work.store(observed.finished && result.is_ok(), Ordering::SeqCst);
+                    finished_in_work.store(
+                        observed.finished_run.is_some() && result.is_ok(),
+                        Ordering::SeqCst,
+                    );
+                    #[cfg(target_os = "linux")]
+                    if let (Some(capture), Some(before)) = (&capture, pre_submission)
+                        && observed.finished_run.as_deref() == Some(capture.run())
+                    {
+                        capture.record(before);
+                    }
                     trace.lock().unwrap().push(observed.trace.into_inner());
                     result
                 }),
                 evidence,
             )
             .await;
-        if is_repair && result.is_ok() && observed_finish.load(Ordering::SeqCst) {
+        if !refuse && result.is_ok() && observed_finish.load(Ordering::SeqCst) {
             self.settlement
                 .lock()
                 .unwrap()
@@ -116,7 +205,9 @@ impl Storage for RefusingWriter {
 struct ObservedUnit<'a> {
     unit: &'a mut dyn UnitOfWork,
     refuse: bool,
-    finished: bool,
+    root: &'static str,
+    dependents: [&'static str; 3],
+    finished_run: Option<String>,
     trace: RefCell<Vec<Action>>,
 }
 
@@ -125,7 +216,7 @@ impl UnitOfWork for ObservedUnit<'_> {
         self.unit.caller()
     }
     fn get(&self, kind: EntityKind, id: &str) -> Result<Option<Record>> {
-        if self.finished && kind == EntityKind::Run && id == RUN {
+        if kind == EntityKind::Run && self.finished_run.as_deref() == Some(id) {
             self.trace.borrow_mut().push(Action::RunEvidence);
         }
         self.unit.get(kind, id)
@@ -137,10 +228,10 @@ impl UnitOfWork for ObservedUnit<'_> {
         self.unit.create(entity)
     }
     fn update(&mut self, entity: Entity, expected: Revision) -> Result<Record> {
-        for id in [MIDDLE, SECOND, LEAF] {
+        for id in self.dependents {
             if entity.id() == id {
                 self.trace.borrow_mut().push(Action::Dependent(id));
-                if id == SECOND && self.refuse {
+                if id == self.dependents[1] && self.refuse && self.finished_run.is_some() {
                     return Err(StoreError::InvalidFinish(
                         "synthetic dependent refusal".into(),
                     ));
@@ -160,12 +251,14 @@ impl orch_core::store::finish::FinishWrite for ObservedUnit<'_> {
     fn finish_run(&mut self, finish: &RunFinish, now_ms: i64) -> Result<FinishOutcome> {
         self.trace.borrow_mut().push(Action::Finish);
         let outcome = self.unit.finish_run(finish, now_ms)?;
-        self.finished = finish.run == RUN
-            && finish
-                .task
-                .as_ref()
-                .is_some_and(|task| task.next.id == ROOT)
-            && matches!(outcome, FinishOutcome::Finished(_));
+        if finish
+            .task
+            .as_ref()
+            .is_some_and(|task| task.next.id == self.root)
+            && matches!(outcome, FinishOutcome::Finished(_))
+        {
+            self.finished_run = Some(finish.run.clone());
+        }
         Ok(outcome)
     }
     fn get_run_usage(&self, run: &str) -> Result<Option<RunUsage>> {
