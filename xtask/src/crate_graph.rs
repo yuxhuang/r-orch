@@ -170,6 +170,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          with Paths for launched-mail fault fixtures",
     ),
     (
+        "orchestrator/collect/custody/replay/tests.rs",
+        "cfg(test) stop-proof regressions assemble the inactive lifecycle under a data lock and \
+         observe real held children",
+    ),
+    (
         "orchestrator.rs",
         "the tick-scoped cache wrappers, which the orchestrator \
          constructs itself around the injected stores",
