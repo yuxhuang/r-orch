@@ -21,11 +21,13 @@
 //! `ok` frame is returned undecoded, so whoever converts it has to refuse
 //! duplicate members first.
 
+use std::fmt;
+
 use crate::{ClientConfig, ClientError, Project, Transport};
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{
-    Request,
+    Op, Request,
     args::{
         TaskApproveArgs, TaskCancelArgs, TaskCreateArgs, TaskDeleteArgs, TaskRejectArgs,
         TaskRetryArgs, TaskReviewCompleteArgs, TaskUpdateFieldsArgs,
@@ -38,7 +40,6 @@ use orch_proto::v3::{
 /// One change to a task. A change of a stored task may name the revision it
 /// expects; without one it applies whatever the stored revision is. Creation has
 /// no stored revision, so it has no place for one.
-#[derive(Debug)]
 pub enum TaskChange {
     Create(TaskCreateArgs),
     UpdateFields {
@@ -71,12 +72,45 @@ pub enum TaskChange {
     },
 }
 
+impl TaskChange {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Create(..) => TaskCreateArgs::NAME,
+            Self::UpdateFields { .. } => TaskUpdateFieldsArgs::NAME,
+            Self::Approve { .. } => TaskApproveArgs::NAME,
+            Self::ReviewComplete { .. } => TaskReviewCompleteArgs::NAME,
+            Self::Reject { .. } => TaskRejectArgs::NAME,
+            Self::Retry { .. } => TaskRetryArgs::NAME,
+            Self::Cancel { .. } => TaskCancelArgs::NAME,
+            Self::Delete { .. } => TaskDeleteArgs::NAME,
+        }
+    }
+}
+
+impl fmt::Debug for TaskChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TaskChange")
+            .field("operation", &self.operation())
+            .finish()
+    }
+}
+
 /// One keyed task change.
-#[derive(Debug)]
 pub struct KeyedTaskChange {
     pub id: RequestId,
     pub change: TaskChange,
     pub key: RequestKey,
+}
+
+impl fmt::Debug for KeyedTaskChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyedTaskChange")
+            .field("operation", &self.change.operation())
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl KeyedTaskChange {
@@ -139,4 +173,129 @@ pub async fn invoke_with_transport<T: Transport + 'static>(
     connect: impl AsyncFnMut() -> Result<T, ClientError>,
 ) -> Result<OkFrame3, ClientError> {
     super::invoke_with_transport(project, caller, mode, change.into_frame(), connect).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_proto::bounded::{BoundedString, BoundedVec, Id};
+    use orch_proto::path::WirePath;
+
+    #[test]
+    fn debug_shows_only_change_metadata() {
+        const MARKER: &str = "s6-debug-argument";
+        let id = || Id::new(MARKER).unwrap();
+        let revision = Revision::new(734);
+        let cases = [
+            (
+                "task.create",
+                TaskChange::Create(TaskCreateArgs {
+                    title: BoundedString::new(MARKER).unwrap(),
+                    description: Some(BoundedString::new(MARKER).unwrap()),
+                    priority: Some(732),
+                    assignee: Some(id()),
+                    labels: Some(
+                        BoundedVec::new(vec![BoundedString::new(MARKER).unwrap()]).unwrap(),
+                    ),
+                    depends_on: Some(BoundedVec::new(vec![id()]).unwrap()),
+                    max_attempts: Some(731),
+                    workspace_mode: Some(orch_domain::WorkspaceMode::Isolated),
+                    review_criteria: Some(
+                        BoundedVec::new(vec![orch_domain::ReviewCriterion::Lint]).unwrap(),
+                    ),
+                    scope: Some(
+                        BoundedVec::new(vec![BoundedString::new(MARKER).unwrap()]).unwrap(),
+                    ),
+                    goal_id: Some(id()),
+                    attachments: Some(
+                        BoundedVec::new(vec![WirePath::new("/fixture/s6-debug-argument").unwrap()])
+                            .unwrap(),
+                    ),
+                }),
+            ),
+            (
+                "task.update_fields",
+                TaskChange::UpdateFields {
+                    args: TaskUpdateFieldsArgs {
+                        id: id(),
+                        title: Some(BoundedString::new(MARKER).unwrap()),
+                        description: Some(BoundedString::new(MARKER).unwrap()),
+                        priority: Some(732),
+                        labels: Some(
+                            BoundedVec::new(vec![BoundedString::new(MARKER).unwrap()]).unwrap(),
+                        ),
+                        attachments: Some(
+                            BoundedVec::new(vec![
+                                WirePath::new("/fixture/s6-debug-argument").unwrap(),
+                            ])
+                            .unwrap(),
+                        ),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "task.approve",
+                TaskChange::Approve {
+                    args: TaskApproveArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "task.review_complete",
+                TaskChange::ReviewComplete {
+                    args: TaskReviewCompleteArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "task.reject",
+                TaskChange::Reject {
+                    args: TaskRejectArgs {
+                        id: id(),
+                        feedback: Some(BoundedString::new(MARKER).unwrap()),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "task.retry",
+                TaskChange::Retry {
+                    args: TaskRetryArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "task.cancel",
+                TaskChange::Cancel {
+                    args: TaskCancelArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "task.delete",
+                TaskChange::Delete {
+                    args: TaskDeleteArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+        ];
+
+        let request_id = RequestId(std::num::NonZeroU64::new(735).unwrap());
+        for (operation, change) in cases {
+            assert_eq!(
+                format!("{change:?}"),
+                format!("TaskChange {{ operation: {operation:?} }}"),
+            );
+            let keyed = KeyedTaskChange {
+                id: request_id,
+                change,
+                key: RequestKey::new("s6-debug-request-key").unwrap(),
+            };
+            assert_eq!(
+                format!("{keyed:?}"),
+                format!("KeyedTaskChange {{ operation: {operation:?}, id: {request_id:?} }}"),
+            );
+        }
+    }
 }

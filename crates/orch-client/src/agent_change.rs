@@ -7,11 +7,13 @@
 //! The result body is returned undecoded, including a replay with no result.
 //! Callers that decode a body must first refuse duplicate members.
 
+use std::fmt;
+
 use crate::{ClientConfig, ClientError, Project, Transport, protocol3};
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{
-    Request,
+    Op, Request,
     args::{
         AgentAutonomousArgs, AgentCreateArgs, AgentDisableArgs, AgentEnableArgs, AgentRemoveArgs,
         AgentUpdateFieldsArgs,
@@ -23,7 +25,7 @@ use orch_proto::v3::{
 
 /// One change to an agent. Changes to a stored agent may carry an expected
 /// revision. Creation has no stored revision to compare.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AgentChange {
     Create(AgentCreateArgs),
     UpdateFields {
@@ -48,12 +50,44 @@ pub enum AgentChange {
     },
 }
 
+impl AgentChange {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Create(..) => AgentCreateArgs::NAME,
+            Self::UpdateFields { .. } => AgentUpdateFieldsArgs::NAME,
+            Self::Remove { .. } => AgentRemoveArgs::NAME,
+            Self::Enable { .. } => AgentEnableArgs::NAME,
+            Self::Disable { .. } => AgentDisableArgs::NAME,
+            Self::Autonomous { .. } => AgentAutonomousArgs::NAME,
+        }
+    }
+}
+
+impl fmt::Debug for AgentChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AgentChange")
+            .field("operation", &self.operation())
+            .finish()
+    }
+}
+
 /// One keyed agent change, including the caller's correlation id.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeyedAgentChange {
     pub id: RequestId,
     pub change: AgentChange,
     pub key: RequestKey,
+}
+
+impl fmt::Debug for KeyedAgentChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyedAgentChange")
+            .field("operation", &self.change.operation())
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl KeyedAgentChange {
@@ -113,7 +147,7 @@ pub async fn invoke_with_transport<T: Transport + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_proto::bounded::{BoundedString, Id, MAX_TEXT_BYTES, Text};
+    use orch_proto::bounded::{BoundedString, BoundedVec, Id, MAX_TEXT_BYTES, Text};
     use orch_proto::error::{ErrorBody, ErrorCode, Execution};
     use orch_proto::frame::MAX_FRAME_BYTES;
     use orch_proto::handshake::{
@@ -125,6 +159,114 @@ mod tests {
     use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 
     const KEY: &str = "fixture-agent-change-key";
+
+    #[test]
+    fn debug_shows_only_change_metadata() {
+        const MARKER: &str = "s6-debug-argument";
+        let id = || Id::new(MARKER).unwrap();
+        let revision = Revision::new(734);
+        let cases = [
+            (
+                "agent.create",
+                AgentChange::Create(AgentCreateArgs {
+                    name: BoundedString::new(MARKER).unwrap(),
+                    adapter: id(),
+                    role: Some(BoundedString::new(MARKER).unwrap()),
+                    command: Some(BoundedString::new(MARKER).unwrap()),
+                    model: Some(id()),
+                    effort: Some(orch_domain::ReasoningEffort::High),
+                    approval_policy: Some(orch_domain::ApprovalPolicy::Manual),
+                    max_turns: Some(731),
+                    timeout_ms: Some(733),
+                    stall_timeout_ms: Some(733),
+                    env: Some(
+                        BoundedVec::new(vec![orch_proto::ops::args::EnvVar {
+                            name: id(),
+                            value: BoundedString::new(MARKER).unwrap(),
+                        }])
+                        .unwrap(),
+                    ),
+                    system_prompt: Some(BoundedString::new(MARKER).unwrap()),
+                    workspace_mode: Some(orch_domain::WorkspaceMode::Isolated),
+                    skills: Some(BoundedVec::new(vec![id()]).unwrap()),
+                    prompt_mode: Some(orch_domain::PromptMode::Eco),
+                    role_summary: Some(BoundedString::new(MARKER).unwrap()),
+                }),
+            ),
+            (
+                "agent.update_fields",
+                AgentChange::UpdateFields {
+                    args: AgentUpdateFieldsArgs {
+                        id: id(),
+                        name: Some(BoundedString::new(MARKER).unwrap()),
+                        adapter: Some(id()),
+                        role: Some(BoundedString::new(MARKER).unwrap()),
+                        command: Some(BoundedString::new(MARKER).unwrap()),
+                        model: Some(orch_proto::ops::args::FieldPatch::Set(id())),
+                        effort: Some(orch_proto::ops::args::FieldPatch::Set(
+                            orch_domain::ReasoningEffort::High,
+                        )),
+                        approval_policy: Some(orch_domain::ApprovalPolicy::Manual),
+                        prompt_mode: Some(orch_proto::ops::args::FieldPatch::Set(
+                            orch_domain::PromptMode::Eco,
+                        )),
+                        role_summary: Some(orch_proto::ops::args::FieldPatch::Set(
+                            BoundedString::new(MARKER).unwrap(),
+                        )),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "agent.remove",
+                AgentChange::Remove {
+                    args: AgentRemoveArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "agent.enable",
+                AgentChange::Enable {
+                    args: AgentEnableArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "agent.disable",
+                AgentChange::Disable {
+                    args: AgentDisableArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "agent.autonomous",
+                AgentChange::Autonomous {
+                    args: AgentAutonomousArgs {
+                        id: id(),
+                        enabled: Some(true),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+        ];
+
+        let request_id = RequestId(std::num::NonZeroU64::new(735).unwrap());
+        for (operation, change) in cases {
+            assert_eq!(
+                format!("{change:?}"),
+                format!("AgentChange {{ operation: {operation:?} }}"),
+            );
+            let keyed = KeyedAgentChange {
+                id: request_id,
+                change,
+                key: RequestKey::new("s6-debug-request-key").unwrap(),
+            };
+            assert_eq!(
+                format!("{keyed:?}"),
+                format!("KeyedAgentChange {{ operation: {operation:?}, id: {request_id:?} }}"),
+            );
+        }
+    }
 
     fn keyed(change: AgentChange) -> KeyedAgentChange {
         KeyedAgentChange {
