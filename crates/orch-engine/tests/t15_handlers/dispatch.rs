@@ -1,6 +1,5 @@
 //! The startup dispatch policy (R44) over the inactive SQLite adapter, through
-//! real reopens. The origin of the data and whether a migration ran are inputs
-//! here: no import, restore or migration runs.
+//! real reopens, including an interrupted start after schema migration.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -67,6 +66,73 @@ async fn ordinary_start(real: &Real) -> store::Result<StartupDispatch> {
 
 fn returned(startup: StartupDispatch) -> (bool, &'static str) {
     (startup.enabled, startup.reason.as_str())
+}
+
+#[tokio::test]
+async fn a_migration_persists_off_before_the_first_policy_start() {
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{
+            SqliteStorage, StorageOptions,
+            migrations::{DiskSpace, SHIPPED_STEPS, apply_migrations},
+        },
+    };
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("data");
+    let acquire = || {
+        Arc::new(
+            DataDir::acquire(
+                &path,
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap(),
+        )
+    };
+    let data = acquire();
+    let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    let space = DiskSpace {
+        available: u64::MAX,
+        total: 0,
+    };
+    apply_migrations(
+        &data,
+        &mut conn,
+        &SHIPPED_STEPS[..SHIPPED_STEPS.len() - 1],
+        space,
+    )
+    .unwrap();
+    conn.execute("INSERT INTO daemon_config VALUES('dispatch','on',1)", [])
+        .unwrap();
+    apply_migrations(&data, &mut conn, &SHIPPED_STEPS, space).unwrap();
+    // Discard the migrating start before it can run the startup policy.
+    drop(conn);
+    drop(data);
+
+    for expected in [false, true] {
+        let storage = SqliteStorage::open(acquire(), StorageOptions::default()).unwrap();
+        let saved = SqliteDispatch(storage.saved_dispatch(owner()).unwrap());
+        let startup = tokio::time::timeout(
+            ADMISSION,
+            start_dispatch(&saved, DataOrigin::Existing, false, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(returned(startup), (expected, "saved"));
+        if !expected {
+            saved.save(true).await.unwrap();
+        }
+        drop(saved);
+        storage.close().await.unwrap();
+    }
 }
 
 /// Every `daemon_config` row, read by a reader of the test's own. Nothing read

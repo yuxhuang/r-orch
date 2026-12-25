@@ -71,31 +71,56 @@ fn failed_migration_leaves_the_earlier_version() {
     let dir = data(&tmp);
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     apply_migrations(&dir, &mut conn, &[INITIAL_SCHEMA], plenty()).unwrap();
-    let steps = [
-        INITIAL_SCHEMA,
-        "INSERT INTO daemon_config VALUES('rolled_back','x',1); THIS IS INVALID SQL;",
-    ];
-    let error = apply_migrations(&dir, &mut conn, &steps, plenty()).unwrap_err();
-    assert!(error.to_string().contains("THIS IS INVALID SQL"), "{error}");
-    assert_eq!(
-        conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+    conn.execute("INSERT INTO daemon_config VALUES('dispatch','on',7)", [])
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_off BEFORE UPDATE ON daemon_config
+         WHEN NEW.key='dispatch' AND NEW.value='off'
+         BEGIN SELECT RAISE(ABORT,'synthetic reset refusal'); END",
+    )
+    .unwrap();
+    for (step, reason) in [
+        (
+            "INSERT INTO daemon_config VALUES('rolled_back','x',1); THIS IS INVALID SQL;",
+            "THIS IS INVALID SQL",
+        ),
+        (
+            "INSERT INTO daemon_config VALUES('rolled_back','x',1)",
+            "synthetic reset refusal",
+        ),
+    ] {
+        let error =
+            apply_migrations(&dir, &mut conn, &[INITIAL_SCHEMA, step], plenty()).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(
+            conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>(
+                "SELECT count(*) FROM daemon_config WHERE key='rolled_back'",
+                [],
+                |r| r.get(0)
+            )
             .unwrap(),
-        1
-    );
-    assert_eq!(
-        conn.query_row::<i64, _, _>(
-            "SELECT count(*) FROM daemon_config WHERE key='rolled_back'",
-            [],
-            |r| r.get(0)
-        )
-        .unwrap(),
-        0
-    );
-    assert_eq!(
-        conn.query_row::<i64, _, _>("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
+            0
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT value, revision FROM daemon_config WHERE key='dispatch'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
             .unwrap(),
-        1
-    );
+            ("on".into(), 7)
+        );
+    }
 }
 
 #[test]

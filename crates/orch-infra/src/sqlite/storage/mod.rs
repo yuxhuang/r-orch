@@ -6,6 +6,7 @@ mod containment_tests;
 mod daemon;
 mod dispatch;
 pub use dispatch::SavedDispatchStore;
+pub(super) use dispatch::save_dispatch_off;
 mod due;
 pub use due::{DueJob, DueTimeStore};
 mod finish;
