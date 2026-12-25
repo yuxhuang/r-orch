@@ -7288,7 +7288,7 @@ the hash below it:
 | Fixed | The layout in "Data directory", a backup's included | The literal names there. |
 | Content hash | `blobs/sha256/ab/cd/<hash>` | 64 lower-case hex digits: the SHA-256 of the file's bytes. A hash column is parsed to this form before every use; another value is a typed error and no file is touched. |
 | Derived hash | `blobs/events/ab/<event file name>` (not in 1.1: the event fallback is not built, R63), `spool/finish/<finish file name>` (R129), `<data home>/projects/<record name>` | 64 lower-case hex digits of a SHA-256 the daemon computes over ids, as below. |
-| Generated | `blobs/tmp/`, `backups/<UTC time>-g<generation>/`, `backups/pre-restore-<UTC time>/`, `backups/pre-migration-v<from>-<UTC time>/` (R124; the version is the integer of `schema_migrations`), `import-<random hex>.db` | Random hex digits made by the daemon, or a time and a generation it formats itself. A backup directory is created exclusively: a name that exists is an error and is never reused. |
+| Generated | `blobs/tmp/`, `backups/<UTC time>-g<generation>/`, `backups/<UTC time>-g<generation>-export/` (R80's temporary backup), `backups/pre-restore-<UTC time>/`, `backups/pre-migration-v<from>-<UTC time>/` (R124; the version is the integer of `schema_migrations`), `import-<random hex>.db` | Random hex digits made by the daemon, or a time and a generation it formats itself. A backup directory is created exclusively: a name that exists is an error and is never reused. |
 
 - **Event file name.** The SHA-256, in lower-case hex, of these bytes in order: the ASCII text
   `orch-event-file-v1`, one zero byte, the length of the project id in bytes as eight bytes big-endian, the
@@ -9774,6 +9774,20 @@ once the link and sync of the opened destination directory succeed. Report publi
 if the link succeeds and the directory sync fails, or if the link reports an error and the writer cannot
 establish from the staged inode that it has zero links. Retain the directory backup in both unconfirmed
 cases. Export leaves any entry at the destination in place.
+
+The export caller, also switched off, adds these rules.
+
+- **Before the backup.** It opens the destination's directory once, following its links. It refuses a path
+  that is not absolute or does not end in a name, a directory inside the data directory, a name that exists,
+  and a filesystem that cannot make an unnamed file, such as a network drive: export to a local disk, then
+  copy the file.
+- **Free space.** The destination, the data directory, `backups/` and the project's workspaces directory
+  must each keep R85's floor free beyond what remains to be written. This is checked before the first page is
+  copied, when it counts the backup and the archive together, again before the archive is staged and again
+  before it is linked. Each filesystem is asked by itself: no two are taken to share their space.
+- **The temporary backup.** It is removed only after a durable publication on ext4, XFS or Btrfs. On any other
+  filesystem where the writer works, the archive and the backup are both kept and one line says so. Its
+  name ends in `-export` and holds the stored generation id.
 
 No release has written an archive in this format, so nothing binds it yet. The first export that ships does.
 

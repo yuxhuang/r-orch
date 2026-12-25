@@ -1,6 +1,9 @@
 //! Switched-off T23 backup copy. `manifest.json` is published last, after every
 //! payload is synced. A directory without a valid manifest is unfinished.
-use super::{ConnectionRole, DeletionExclusion, Result, SqliteError, Synchronous, open_connection};
+use super::{
+    ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause, Result,
+    SqliteError, Synchronous, open_connection,
+};
 use crate::{
     blob::{BlobHash, MAX_BLOB_BYTES},
     data_dir::{
@@ -25,6 +28,11 @@ use std::{
 };
 
 mod export;
+
+pub(in crate::sqlite) use export::{Export, Exported, Settlement, export};
+pub use export::{
+    ExportBackup, ExportRefusal, ExportReport, ExportSubject, KEPT_NOTICE, NOTICE, Refused,
+};
 
 // Keep the inventory tied to the schema whose references it checks.
 const SUPPORTED_SCHEMA: u32 = 11;
@@ -76,6 +84,15 @@ thread_local! {
 }
 
 #[cfg(test)]
+type CopiedProbe = Box<dyn FnOnce(&Connection)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on the finished copy, before it is checked.
+    static COPIED: std::cell::Cell<Option<CopiedProbe>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 fn probe(phase: Phase) -> io::Result<()> {
     PROBE.with_borrow_mut(|probe| probe.as_mut().map_or(Ok(()), |probe| probe(phase)))
 }
@@ -115,31 +132,54 @@ fn copy_at(
     copy_then(
         data,
         exclusion,
-        generation,
+        &generation.to_string(),
         at,
         #[cfg(test)]
         after_first_step,
+        Watch {
+            admit: &mut |_| Ok(()),
+            state: None,
+        },
         |_, copy| Ok(copy),
     )
 }
 
+/// What a caller of [`copy_then`] adds to the copy.
+struct Watch<'a> {
+    /// Runs inside the copy's snapshot, before the first page is copied.
+    admit: &'a mut dyn FnMut(&Connection) -> Result<()>,
+    /// Told of the damage that the live source itself shows (R140).
+    state: Option<&'a FailureState>,
+}
+
 /// Make the copy and hand it to `then` while its directory is still held, so
 /// that `then` can remove it. The source connection and the deletion hold are
-/// released first: the copy shares no file with the live state.
+/// released first: the copy shares no file with the live state. The directory's
+/// name is the time, `-g` and `label`.
 fn copy_then<T>(
     data: &DataDir,
     exclusion: &DeletionExclusion,
-    generation: u64,
+    label: &str,
     at: Timestamp,
     #[cfg(test)] after_first_step: impl FnOnce(&StepResult),
+    watch: Watch<'_>,
     then: impl FnOnce(&Attempt<'_>, BackupCopy) -> Result<T>,
 ) -> Result<T> {
+    let Watch { admit, state } = watch;
+    // Only the source's own errors are reported: the latch is about live data.
+    let live = |error: SqliteError| {
+        if let Some(state) = state {
+            state.observe(FailureSource::Tool, &error);
+        }
+        error
+    };
     let hold = exclusion.hold();
-    let mut source = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)?;
+    let mut source =
+        open_connection(data, ConnectionRole::Reader, Synchronous::Normal).map_err(live)?;
     match_fixed(&data.root().open_dir("repos")?, &[])
         .map_err(|error| refused(format!("expected empty 1.1 repositories: {error}")))?;
 
-    let name = format!("{}-g{generation}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
+    let name = format!("{}-g{label}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
     let backups = data.root().open_dir("backups")?;
     let mut attempt = Attempt::new(&backups, &name)?;
     let result = (|| -> Result<BackupCopy> {
@@ -160,13 +200,17 @@ fn copy_then<T>(
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         {
-            let snapshot = source.transaction()?;
+            let sql = |error: rusqlite::Error| live(error.into());
+            let snapshot = source.transaction().map_err(sql)?;
             // BEGIN is deferred. Read before stepping the backup so later WAL
             // commits do not restart the copy or change the point it captures.
-            snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
-            let backup = Backup::new(&snapshot, &mut dest)?;
+            snapshot
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+                .map_err(sql)?;
+            admit(&snapshot).map_err(live)?;
+            let backup = Backup::new(&snapshot, &mut dest).map_err(sql)?;
             let deadline = Instant::now() + Duration::from_secs(5);
-            let mut step = backup.step(128)?;
+            let mut step = backup.step(128).map_err(sql)?;
             #[cfg(test)]
             after_first_step(&step);
             loop {
@@ -181,7 +225,7 @@ fn copy_then<T>(
                     }
                     _ => return Err(refused("unknown online copy result")),
                 }
-                step = backup.step(128)?;
+                step = backup.step(128).map_err(sql)?;
             }
         }
         let journal: String = dest.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
@@ -192,17 +236,16 @@ fn copy_then<T>(
         if schema_version != SUPPORTED_SCHEMA {
             return Err(refused("copy has an unsupported schema"));
         }
-        let mut check = dest.prepare("PRAGMA quick_check")?;
-        let mut rows = check.query([])?;
-        if !rows
-            .next()?
-            .is_some_and(|r| r.get_ref(0).ok() == Some(rusqlite::types::ValueRef::Text(b"ok")))
-            || rows.next()?.is_some()
-        {
+        #[cfg(test)]
+        if let Some(damage) = COPIED.take() {
+            damage(&dest);
+        }
+        let checked = quick_check(&dest);
+        if !matches!(checked, Ok(true)) {
+            blame(&source, state);
+            checked?;
             return Err(refused("SQLite copy failed quick_check"));
         }
-        drop(rows);
-        drop(check);
 
         let mut files = copy_blobs(&dest, data.root(), &mut attempt)?;
         dest.close().map_err(|(_, error)| error)?;
@@ -252,14 +295,49 @@ fn copy_then<T>(
     then(&attempt, copy)
 }
 
+/// True where `quick_check` answers with its one row, "ok".
+fn quick_check(db: &Connection) -> rusqlite::Result<bool> {
+    let mut check = db.prepare("PRAGMA quick_check")?;
+    let mut rows = check.query([])?;
+    let ok = rows
+        .next()?
+        .is_some_and(|r| r.get_ref(0).ok() == Some(rusqlite::types::ValueRef::Text(b"ok")));
+    Ok(ok && rows.next()?.is_none())
+}
+
+/// The copy failed its check. Latch only where the live source fails it too:
+/// the copy's own damage says nothing about the live data.
+fn blame(source: &Connection, state: Option<&FailureState>) {
+    let Some(state) = state else { return };
+    match quick_check(source) {
+        Ok(true) => (),
+        Ok(false) => state.latch(FailureSource::Tool, FatalCause::SqliteCorrupt),
+        Err(error) => {
+            state.observe(FailureSource::Tool, &error.into());
+        }
+    }
+}
+
+/// A failed attempt whose own entries could not all be removed. It holds the
+/// failure itself, so that its type survives.
+#[derive(Debug, thiserror::Error)]
+#[error("{operation}; cleanup of {name} failed: {cleanup}")]
+struct Uncleared {
+    operation: Box<SqliteError>,
+    name: String,
+    cleanup: ConfinedError,
+}
+
 /// Remove a failed attempt's own entries, and say so if that fails too.
 fn abandon(attempt: &Attempt<'_>, operation: SqliteError) -> SqliteError {
     match attempt.discard() {
         Ok(()) => operation,
-        Err(cleanup) => refused(format!(
-            "{operation}; cleanup of {} failed: {cleanup}",
-            attempt.name
-        )),
+        Err(cleanup) => io::Error::other(Uncleared {
+            operation: Box::new(operation),
+            name: attempt.name.into(),
+            cleanup,
+        })
+        .into(),
     }
 }
 

@@ -1,6 +1,7 @@
 //! Private, descriptor-confined state roots for the SQLite adapter.
 pub mod backup;
 pub mod confined;
+pub mod destination;
 pub mod paths;
 pub mod spool;
 pub mod stop_record;

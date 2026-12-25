@@ -157,7 +157,8 @@ fn pack_inner(
         {
             if matches!(&error, ConfinedError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists)
             {
-                return Err(io::Error::other(
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
                     "export refused: the destination name exists; nothing was replaced",
                 )
                 .into());

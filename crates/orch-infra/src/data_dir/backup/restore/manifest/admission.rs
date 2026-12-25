@@ -6,18 +6,68 @@ use std::{collections::BTreeSet, io};
 pub(crate) const MAX_ARCHIVE_FILES: usize = 1_048_576;
 pub(crate) const MAX_ARCHIVE_MANIFEST_BYTES: usize = 201_326_592;
 
+/// The two inclusive limits of a packed archive (R80).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveLimit {
+    Files,
+    ManifestBytes,
+}
+
+/// What passed a limit. It travels inside the refusing `io::Error`, so that a
+/// caller can report the numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverLimit {
+    pub what: ArchiveLimit,
+    pub actual: u64,
+    pub limit: u64,
+}
+
+impl std::fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            what,
+            actual,
+            limit,
+        } = self;
+        match what {
+            ArchiveLimit::Files => write!(f, "export refused: the backup has {actual} files")?,
+            ArchiveLimit::ManifestBytes => {
+                write!(f, "export refused: the backup's manifest is {actual} bytes")?
+            }
+        }
+        write!(
+            f,
+            " and an export holds at most {limit}; use `orch db backup`"
+        )
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
+/// R85's floor: 5 GiB or 5 percent of the filesystem, whichever is more.
+pub(crate) fn floor(filesystem_bytes: u64) -> u64 {
+    (5u64 << 30).max(filesystem_bytes.div_ceil(20))
+}
+
 /// Refuse oversize exports before creating even an unnamed archive file.
 pub(crate) fn check_export(files: usize, manifest_bytes: u64) -> Result<(), DataDirError> {
-    let reason = if files > MAX_ARCHIVE_FILES {
-        format!("the backup has {files} files and an export holds at most {MAX_ARCHIVE_FILES}")
+    let over = |what, actual, limit: usize| OverLimit {
+        what,
+        actual,
+        limit: limit as u64,
+    };
+    let over = if files > MAX_ARCHIVE_FILES {
+        over(ArchiveLimit::Files, files as u64, MAX_ARCHIVE_FILES)
     } else if manifest_bytes > MAX_ARCHIVE_MANIFEST_BYTES as u64 {
-        format!(
-            "the backup's manifest is {manifest_bytes} bytes and an export holds at most {MAX_ARCHIVE_MANIFEST_BYTES}"
+        over(
+            ArchiveLimit::ManifestBytes,
+            manifest_bytes,
+            MAX_ARCHIVE_MANIFEST_BYTES,
         )
     } else {
         return Ok(());
     };
-    Err(io::Error::other(format!("export refused: {reason}; use `orch db backup`")).into())
+    Err(io::Error::other(over).into())
 }
 
 /// Admit the manifest bytes from one archive and return its rows, stated
@@ -31,7 +81,7 @@ pub(crate) fn admit(
 ) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
     let (manifest, payload) = check_length(bytes, archive_bytes)?;
     let space_overflow = || refused("packed archive free space requirement overflow");
-    let floor = (5u64 << 30).max(filesystem_bytes.div_ceil(20));
+    let floor = floor(filesystem_bytes);
     let rounding = (manifest.files.len() as u64)
         .checked_mul(2 * 4096)
         .ok_or_else(space_overflow)?;

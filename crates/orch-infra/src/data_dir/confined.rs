@@ -151,6 +151,63 @@ impl ConfinedDir {
         })
     }
 
+    /// The owner's export directory (R80): the links in the path are followed
+    /// once, and everything after works from this descriptor. Not for a data
+    /// or project path.
+    pub(crate) fn open_following(path: &Path) -> io::Result<Self> {
+        let fd = open(
+            path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOCTTY,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            file: File::from(fd),
+        })
+    }
+
+    /// The directory above this one; the file system root is above itself. On
+    /// Linux the handle only identifies, so a parent without read access opens.
+    pub(crate) fn parent_dir(&self) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        const HOLD: OFlag = OFlag::O_PATH;
+        #[cfg(not(target_os = "linux"))]
+        const HOLD: OFlag = OFlag::O_RDONLY;
+        let fd = openat(
+            &self.file,
+            "..",
+            HOLD | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            file: File::from(fd),
+        })
+    }
+
+    /// Whether any entry has this name. A link is not followed.
+    pub(crate) fn has_entry(&self, name: &OsStr) -> io::Result<bool> {
+        match fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(nix::errno::Errno::ENOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Make an unnamed file here and drop it, which leaves nothing behind.
+    pub(crate) fn try_unnamed_file(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            openat(
+                &self.file,
+                ".",
+                OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+            )?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Create only the last component; its parent must already exist.
     pub fn create(root: &Path) -> Result<Self> {
         let parent = root
