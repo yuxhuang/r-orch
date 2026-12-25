@@ -22,11 +22,13 @@
 //! `ok` frame is returned undecoded, so whoever converts it has to refuse
 //! duplicate members first.
 
+use std::fmt;
+
 use crate::{ClientConfig, ClientError, Project, Transport, protocol3};
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{
-    Request,
+    Op, Request,
     args::{
         ContextDeleteArgs, ContextSetArgs, GoalCreateArgs, GoalDeleteArgs, GoalStatusArgs,
         GoalUpdateArgs, MessageBroadcastArgs, MessageMarkReadArgs, MessageSendArgs,
@@ -40,7 +42,7 @@ use orch_proto::v3::{
 /// `context.delete` and the changes of a stored goal may name the revision they
 /// expect; without one they apply whatever the stored revision is. The other
 /// operations compare no stored revision, so they have no place for one.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum CollaborationChange {
     MessageSend(MessageSendArgs),
     MessageBroadcast(MessageBroadcastArgs),
@@ -68,12 +70,47 @@ pub enum CollaborationChange {
     },
 }
 
+impl CollaborationChange {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::MessageSend(..) => MessageSendArgs::NAME,
+            Self::MessageBroadcast(..) => MessageBroadcastArgs::NAME,
+            Self::MessageMarkRead(..) => MessageMarkReadArgs::NAME,
+            Self::ContextSet { .. } => ContextSetArgs::NAME,
+            Self::GoalCreate(..) => GoalCreateArgs::NAME,
+            Self::GoalUpdate { .. } => GoalUpdateArgs::NAME,
+            Self::GoalStatus { .. } => GoalStatusArgs::NAME,
+            Self::ContextDelete { .. } => ContextDeleteArgs::NAME,
+            Self::GoalDelete { .. } => GoalDeleteArgs::NAME,
+        }
+    }
+}
+
+impl fmt::Debug for CollaborationChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CollaborationChange")
+            .field("operation", &self.operation())
+            .finish()
+    }
+}
+
 /// One keyed change. A caller that may have to reconcile it keeps a clone.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeyedCollaborationChange {
     pub id: RequestId,
     pub change: CollaborationChange,
     pub key: RequestKey,
+}
+
+impl fmt::Debug for KeyedCollaborationChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyedCollaborationChange")
+            .field("operation", &self.change.operation())
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl KeyedCollaborationChange {
@@ -146,6 +183,118 @@ mod tests {
     use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 
     const KEY: &str = "fixture-change-key";
+
+    #[test]
+    fn debug_shows_only_change_metadata() {
+        const MARKER: &str = "s6-debug-argument";
+        let id = || Id::new(MARKER).unwrap();
+        let revision = Revision::new(734);
+        let cases = [
+            (
+                "message.send",
+                CollaborationChange::MessageSend(MessageSendArgs {
+                    from_agent_id: id(),
+                    to_agent_id: id(),
+                    subject: BoundedString::new(MARKER).unwrap(),
+                    body: BoundedString::new(MARKER).unwrap(),
+                    ttl_ms: Some(733),
+                    reply_to: Some(id()),
+                }),
+            ),
+            (
+                "message.broadcast",
+                CollaborationChange::MessageBroadcast(MessageBroadcastArgs {
+                    from_agent_id: id(),
+                    subject: BoundedString::new(MARKER).unwrap(),
+                    body: BoundedString::new(MARKER).unwrap(),
+                    ttl_ms: Some(733),
+                    team_id: Some(id()),
+                }),
+            ),
+            (
+                "message.mark_read",
+                CollaborationChange::MessageMarkRead(MessageMarkReadArgs {
+                    agent_id: id(),
+                    ids: BoundedVec::new(vec![id()]).unwrap(),
+                }),
+            ),
+            (
+                "context.set",
+                CollaborationChange::ContextSet {
+                    args: ContextSetArgs {
+                        key: id(),
+                        value: BoundedString::new(MARKER).unwrap(),
+                        ttl_ms: Some(733),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "goal.create",
+                CollaborationChange::GoalCreate(GoalCreateArgs {
+                    title: BoundedString::new(MARKER).unwrap(),
+                    description: Some(BoundedString::new(MARKER).unwrap()),
+                    assignee: Some(id()),
+                }),
+            ),
+            (
+                "goal.update",
+                CollaborationChange::GoalUpdate {
+                    args: GoalUpdateArgs {
+                        id: id(),
+                        title: Some(BoundedString::new(MARKER).unwrap()),
+                        description: Some(BoundedString::new(MARKER).unwrap()),
+                        assignee: Some(id()),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "goal.status",
+                CollaborationChange::GoalStatus {
+                    args: GoalStatusArgs {
+                        id: id(),
+                        status: orch_domain::GoalStatus::Achieved,
+                        force: true,
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "context.delete",
+                CollaborationChange::ContextDelete {
+                    args: ContextDeleteArgs { key: id() },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "goal.delete",
+                CollaborationChange::GoalDelete {
+                    args: GoalDeleteArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+        ];
+
+        let request_id = RequestId(std::num::NonZeroU64::new(735).unwrap());
+        for (operation, change) in cases {
+            assert_eq!(
+                format!("{change:?}"),
+                format!("CollaborationChange {{ operation: {operation:?} }}"),
+            );
+            let keyed = KeyedCollaborationChange {
+                id: request_id,
+                change,
+                key: RequestKey::new("s6-debug-request-key").unwrap(),
+            };
+            assert_eq!(
+                format!("{keyed:?}"),
+                format!(
+                    "KeyedCollaborationChange {{ operation: {operation:?}, id: {request_id:?} }}"
+                ),
+            );
+        }
+    }
 
     fn keyed(change: CollaborationChange) -> KeyedCollaborationChange {
         KeyedCollaborationChange {
