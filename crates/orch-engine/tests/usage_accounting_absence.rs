@@ -7,7 +7,7 @@ mod held_image;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orch_core::adapter::Adapter;
 use orch_core::store::{Caller, Entity, Lane, Principal, Storage, StorageExt};
@@ -16,7 +16,7 @@ use orch_core::usage::RunUsage;
 use orch_domain::{RunStatus, WorkspaceMode};
 use orch_engine::container::{EngineSeams, NativeDispatch, NativeRuntime};
 use orch_infra::adapters::CodexAdapter;
-use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::data_dir::{DataDir, DataDirError, Holder, LockKind};
 use orch_infra::process::{EnvSnapshot, SnapshotEnvProcessManager};
 use orch_infra::sqlite::{
     ConnectionRole, SqliteStorage, StorageOptions, Synchronous, open_connection,
@@ -37,20 +37,39 @@ fn caller() -> Caller {
     }
 }
 
+fn holder() -> Holder {
+    Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic/orch".into(),
+    }
+}
+
 fn acquire(root: &Path) -> Arc<DataDir> {
     Arc::new(
-        DataDir::acquire(
-            &root.join("data"),
-            &Holder {
-                kind: LockKind::Daemon,
-                pid: std::process::id(),
-                started_at: "synthetic".into(),
-                binary_version: "test".into(),
-                executable: "/synthetic/orch".into(),
-            },
-        )
-        .expect("the previous owner released the same data directory"),
+        DataDir::acquire(&root.join("data"), &holder())
+            .expect("the previous owner released the same data directory"),
     )
+}
+
+/// Dropping the last storage handle does not join the thread that holds the
+/// directory lock, so a reopen waits for it. Only a refusal that names this
+/// test's own record is waited for.
+async fn reacquire(root: &Path) -> Arc<DataDir> {
+    let holder = holder();
+    let own = format!("{:?}", serde_json::to_string(&holder).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match DataDir::acquire(&root.join("data"), &holder) {
+            Ok(data) => return Arc::new(data),
+            Err(DataDirError::Held(found)) if found == own && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("the previous owner released the same data directory: {error:?}"),
+        }
+    }
 }
 
 async fn seed(storage: &SqliteStorage) {
@@ -283,7 +302,7 @@ async fn native_codex_finishes_keep_sql_null_across_diagnostics_and_physical_reo
         let success = run_generation(root, &image, data, SUCCESS, RunStatus::Succeeded, "1").await;
         assert_eq!(arrivals(root), "--version\nexec\n--version\n");
 
-        let data = acquire(root);
+        let data = reacquire(root).await;
         assert_eq!(committed_run(&data, SUCCESS, RunStatus::Succeeded), success);
         let failure = run_generation(root, &image, data, FAILURE, RunStatus::Failed, "2").await;
         assert_eq!(
@@ -291,7 +310,7 @@ async fn native_codex_finishes_keep_sql_null_across_diagnostics_and_physical_reo
             "--version\nexec\n--version\n--version\nexec\n--version\n"
         );
 
-        let data = acquire(root);
+        let data = reacquire(root).await;
         assert_eq!(committed_run(&data, SUCCESS, RunStatus::Succeeded), success);
         assert_eq!(committed_run(&data, FAILURE, RunStatus::Failed), failure);
         assert_eq!(version_write_count(&data), 0);
@@ -323,4 +342,136 @@ async fn native_codex_finishes_keep_sql_null_across_diagnostics_and_physical_reo
     })
     .await
     .expect("native launch, finish and shutdown must complete");
+}
+
+// A plain `#[test]`, because the two process guards name a test only in this form.
+#[test]
+fn native_claude_finish_starts_no_version_probe_before_any_diagnostic() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(BOUND, async {
+            let root = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let root = root.path();
+            let image = fixture(root);
+            let claude = root.join("claude");
+            std::fs::write(
+                &claude,
+                r#"#!/bin/sh
+printf '%s\n' "${1:-missing}" >> "$HOME/arrivals"
+case "${1:-}" in
+    --version) printf 'claude synthetic-v1\n' ;;
+    --print)
+        /bin/cat >/dev/null
+        printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"synthetic result","usage":{"input_tokens":11,"output_tokens":7}}'
+        ;;
+    *) exit 97 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let data = acquire(root);
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let mut task = make_task();
+                    task.id = SUCCESS.into();
+                    task.workspace_mode = Some(WorkspaceMode::Shared);
+                    task.max_attempts = 1;
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    let mut agent = make_agent();
+                    agent.id = AGENT.into();
+                    agent.adapter = "claude".into();
+                    agent.config.model = Some("synthetic-requested-model".into());
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            storage.close().await.unwrap();
+            drop(storage);
+            watch_version_writes(&data);
+
+            // No diagnostic is wired before or during this run, so the ledger
+            // holds only what the ordinary finish itself started.
+            let environment = environment(root, "1");
+            let native = NativeRuntime::build(
+                root.into(),
+                data.clone(),
+                caller(),
+                image,
+                environment.clone(),
+                EngineSeams {
+                    global_config_path: Some(root.join("global.yml")),
+                    claude_prompt_directory: Some(root.join("claude-prompts")),
+                    ..EngineSeams::default()
+                },
+            )
+            .await
+            .unwrap();
+            let finished = native
+                .dispatch(NativeDispatch {
+                    task: SUCCESS.into(),
+                    agent: AGENT.into(),
+                    key: "synthetic-usage-claude".into(),
+                    explicit: false,
+                })
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            assert!(!finished.blocked() && !finished.replayed(), "{finished:?}");
+            let run = committed_run(&data, SUCCESS, RunStatus::Succeeded);
+
+            let shutdown = native.shutdown().await;
+            assert_eq!(shutdown.restart_remaining, 0, "{shutdown:?}");
+            assert!(shutdown.workspace_outstanding.is_empty(), "{shutdown:?}");
+            drop(native);
+            drop(data);
+            assert_eq!(arrivals(root), "--print\n", "the launch is the only child");
+
+            let data = reacquire(root).await;
+            assert_eq!(committed_run(&data, SUCCESS, RunStatus::Succeeded), run);
+            assert_eq!(version_write_count(&data), 0, "no committed version writes");
+            let expected = Some(RunUsage {
+                model: Some("synthetic-requested-model".into()),
+                tokens_input: Some(11),
+                tokens_output: Some(7),
+                ..RunUsage::default()
+            });
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let view = storage.read(caller()).await.unwrap();
+            assert_eq!(view.read_run_usage(&run).await.unwrap(), expected);
+            drop(view);
+
+            // Positive control: the same fixture records a version child, and a
+            // successful diagnostic does not fill the closed run.
+            let diagnostic = orch_infra::adapters::ClaudeAdapter::new(Arc::new(
+                SnapshotEnvProcessManager::new(environment),
+            ));
+            let result = diagnostic.test().await;
+            assert!(result.ok, "{result:?}");
+            assert_eq!(result.version.as_deref(), Some("claude synthetic-v1"));
+            assert_eq!(arrivals(root), "--print\n--version\n");
+
+            let view = storage.read(caller()).await.unwrap();
+            assert_eq!(view.read_run_usage(&run).await.unwrap(), expected);
+            drop(view);
+            storage.close().await.unwrap();
+            drop(storage);
+            assert_eq!(version_write_count(&data), 0, "no committed version writes");
+            check_write_observer(&data, &run);
+            assert_eq!(committed_run(&data, SUCCESS, RunStatus::Succeeded), run);
+        })
+        .await
+        .expect("native launch, finish and diagnostic must complete");
+    });
 }

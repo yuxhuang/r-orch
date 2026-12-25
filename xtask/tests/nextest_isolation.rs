@@ -541,6 +541,11 @@ const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
     ),
     (WRITER_STOP, "", "in_scenario_child("),
     (PROTECTED_CUTS, "", "Generation::spawn("),
+    (
+        "crates/orch-engine/tests/usage_accounting_absence.rs",
+        "",
+        "ClaudeAdapter::new(",
+    ),
 ];
 
 const PROTECTED_CUTS: &str = "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/cascade_events/protected_recovery/cuts.rs";
@@ -595,6 +600,13 @@ const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[
         PROTECTED_CUTS,
         "a_synced_protected_finish_survives_each_cut_keeps_custody_and_settles_once_after_repair",
         PROTECTED_CUTS_SCENARIO,
+    ),
+    (
+        "crates/orch-engine/tests/usage_accounting_absence.rs",
+        "native_claude_finish_starts_no_version_probe_before_any_diagnostic",
+        "Scoped: a native held launch of a private fake claude and then its version \
+     diagnostic, both with a private PATH and HOME in a cleared environment under a \
+     30-second bound; it observes no other process",
     ),
 ];
 

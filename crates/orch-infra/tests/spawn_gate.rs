@@ -221,6 +221,11 @@ const BORROWERS: &[(&str, &str, &[&str])] = &[
         &["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests"],
     ),
     (WRITER_STOP, "in_scenario_child", &[]),
+    (
+        "orch-engine/tests/usage_accounting_absence.rs",
+        "ClaudeAdapter",
+        &[],
+    ),
 ];
 
 const WRITER_STOP: &str = "orch-infra/src/sqlite/writer/tests/stop.rs";
@@ -264,6 +269,13 @@ const BORROWED: &[(&str, &str, usize, &str)] = &[
         "a_writer_still_running_at_the_bound_gives_no_proof_until_it_has_ended",
         1,
         WRITER_SCENARIO,
+    ),
+    (
+        "orch-engine/tests/usage_accounting_absence.rs",
+        "native_claude_finish_starts_no_version_probe_before_any_diagnostic",
+        1,
+        "test binary only: a native held launch of a private fake claude, then its version \
+         diagnostic; private PATH and HOME in a cleared environment under a 30-second bound",
     ),
 ];
 
