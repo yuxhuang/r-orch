@@ -239,7 +239,7 @@ def owner(binary, peer_in, peer_out, signals):
         version = subprocess.check_output([binary, "--version"], timeout=DEADLINE, **options)
         metadata = (project / ".orchestry").stat()
         hello = {"hello": {
-            "protocol": 2, "binary": version.decode().split()[1],
+            "protocol": 2, "binary": version.decode().strip(),
             "project_root": {"utf8": str(project)},
             "project_id": {"dev": metadata.st_dev, "ino": metadata.st_ino},
             "intent": "session", "caller": {"kind": "cli"}, "mode": "normal",
