@@ -1054,6 +1054,36 @@ async fn p6_a_goal_whose_tasks_are_over_the_ceiling_is_refused_by_name() {
     );
 }
 
+/// SQLite restores both descriptions before `goal.get` applies the combined bound.
+#[tokio::test]
+async fn p6_sqlite_goal_whose_tasks_are_over_the_ceiling_is_refused_by_name() {
+    // Each escaped description fits alone, but together they exceed the ceiling.
+    let half = "\u{1}".repeat(CEILING / 12 + 1);
+    let db = db(vec![
+        row("goal", "goal_0", "g"),
+        row("task", "tsk_1", &half),
+        row("task", "tsk_2", &half),
+    ])
+    .await;
+    let get = request("goal.get", json!({"id": "goal_0"}), 7);
+    let error = get_as(&db.storage, &me(), &get, SEQ).await.unwrap_err();
+    assert_eq!(
+        (
+            error.code,
+            error.exit_code,
+            error.execution,
+            error.message.as_str()
+        ),
+        (
+            ErrorCode::General,
+            1,
+            Execution::NotExecuted,
+            "goal goal_0: the result is more than the 100663296-byte local transport bound"
+        )
+    );
+    db.storage.close().await.unwrap();
+}
+
 // -- P13, P14: parity --------------------------------------------------------
 
 fn goal_task(n: usize, status: &str, updated: &str) -> Entity {
