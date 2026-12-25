@@ -35,6 +35,8 @@ use super::{
     permanent_failure,
     start::{self, StartError},
 };
+mod drain;
+
 use crate::{
     orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
     peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
@@ -158,6 +160,8 @@ pub(crate) struct Outbound {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     events: Arc<crate::events::EventBus>,
+    /// This path's wait for its admitted dispatches (#782).
+    drain: drain::Drain,
 }
 
 impl Outbound {
@@ -190,7 +194,15 @@ impl Outbound {
             clock,
             ids,
             events,
+            drain: drain::Drain::default(),
         }
+    }
+
+    /// Inactive: nothing in production calls it. Refuses every later claim
+    /// with [`coordinator::Error::Stopped`], then waits for each admitted
+    /// dispatch and the settlement retained for it. Receipts still replay.
+    pub(crate) async fn drain(&self) {
+        self.drain.drain().await;
     }
 
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Dispatched> {
@@ -214,6 +226,10 @@ impl Outbound {
             Entry::Admitted(gate) => gate,
             Entry::Replay(receipt) => return Ok(Dispatched::Replay(receipt)),
             Entry::Blocked(reason) => return Ok(Dispatched::Blocked(reason)),
+        };
+        // Taken under the claim gate, so a queued dispatch holds no place.
+        let Some(place) = self.drain.admit() else {
+            return Err(Error(coordinator::Error::Stopped));
         };
         let view = self.storage.read(self.caller.clone()).await?;
         let Some(task_row) = view.get(EntityKind::Task, &request.task).await? else {
@@ -346,14 +362,16 @@ impl Outbound {
                 Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
             )
             .map_err(peer)?;
-        // The peer phase is already retained. Hand off the gate in the same
-        // poll so losing the reply cannot interrupt settlement or publication.
+        // The peer phase is already retained. Hand off the gate and the drain
+        // place in the same poll so losing the reply cannot interrupt settlement
+        // or publication.
         let storage = self.storage.clone();
         let caller = self.caller.clone();
         let clock = self.clock.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
-            let _gate = gate;
+            // Tuple order: the claim gate is free before a drain returns.
+            let _held = (gate, place);
             let phase = job.wait().await.map_err(peer)?;
             match phase.as_ref() {
                 Ok(Phase::Claimed(Claimed::Created(created))) => Ok(submitted(created)),
