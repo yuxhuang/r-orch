@@ -12,7 +12,7 @@ use rusqlite::{Transaction, params};
 use tokio_util::sync::CancellationToken;
 
 // Two quoted strings, a comma and two brackets around the tag and hex hash.
-const REFERENCE_BYTES: usize = BLOB_TAG.len() + 64 + 7;
+pub(super) const REFERENCE_BYTES: usize = BLOB_TAG.len() + 64 + 7;
 
 /// Read the last 0..=1,000 retained rows oldest first. Charge each row's
 /// serialized event JSON, including its full registered blob extent when

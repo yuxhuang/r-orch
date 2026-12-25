@@ -1,12 +1,14 @@
 use super::super::{
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
+    events::{self, array},
     expiry, leases, task_page,
     task_sql::TaskSql,
 };
 use super::*;
 use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
 use rusqlite::Transaction;
+use tokio_util::sync::CancellationToken;
 
 fn family(kind: EntityKind) -> Option<Family> {
     Some(match kind {
@@ -329,6 +331,171 @@ impl SqliteStorage {
     }
     pub(in crate::sqlite) fn clock(&self) -> Arc<dyn Clock> {
         self.owner.shared.clock.clone()
+    }
+}
+
+/// What stops a long event read: an expired snapshot, a closing store, or a
+/// caller that stopped waiting for it.
+struct EventReadWatch<'a> {
+    expired: &'a AtomicBool,
+    stopping: &'a AtomicBool,
+    abandoned: &'a CancellationToken,
+}
+
+impl array::Watch for EventReadWatch<'_> {
+    fn keep_going(&mut self) -> bool {
+        !self.expired.load(Ordering::SeqCst)
+            && !self.stopping.load(Ordering::SeqCst)
+            && !self.abandoned.is_cancelled()
+    }
+}
+
+/// The one read the inactive protocol 3 event replies use.
+impl SqliteStorage {
+    /// The events of `run` in the caller's project, all of them or the `last`
+    /// ones, oldest first, as the JSON array of a reply. One snapshot serves the
+    /// selection, the admission and every payload. A run without stored events,
+    /// or one that does not exist, is `[]`.
+    ///
+    /// `None` where the stored rows or the encoded array pass `max_bytes`. The
+    /// first is known before any payload is read. This checks no authority: the
+    /// dispatcher has to have done that.
+    pub async fn read_event_array(
+        &self,
+        caller: Caller,
+        run: &str,
+        last: Option<u32>,
+        max_bytes: usize,
+    ) -> store::Result<Option<Vec<u8>>> {
+        self.snapshot(caller)
+            .await?
+            .event_array(run, last, max_bytes)
+            .await
+    }
+}
+
+impl Snapshot {
+    async fn event_array(
+        &self,
+        run: &str,
+        last: Option<u32>,
+        max_bytes: usize,
+    ) -> store::Result<Option<Vec<u8>>> {
+        let run = run.to_owned();
+        let abandoned = CancellationToken::new();
+        let _abandon_on_drop = abandoned.clone().drop_guard();
+        let expired = self.expired.clone();
+        self.call(move |view| {
+            let mut watch = EventReadWatch {
+                expired: &expired,
+                stopping: &view.shared.stopping,
+                abandoned: &abandoned,
+            };
+            let read = array::read(
+                view.tx,
+                &view.caller.project,
+                &run,
+                last,
+                max_bytes,
+                &view.shared.disk,
+                &mut watch,
+            )
+            .map_err(events::execution)?;
+            match read {
+                array::Array::Json(json) => Ok(Some(json)),
+                array::Array::StoredOverBound | array::Array::EncodedOverBound => Ok(None),
+                array::Array::Stopped if expired.load(Ordering::SeqCst) => {
+                    Err(SqliteError::SnapshotExpired)
+                }
+                array::Array::Stopped => Err(SqliteError::Store(backend("event read stopped"))),
+            }
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod event_array_tests {
+    use super::*;
+
+    #[test]
+    fn an_expired_a_closing_and_an_abandoned_read_each_stop() {
+        let expired = AtomicBool::new(false);
+        let stopping = AtomicBool::new(false);
+        let abandoned = CancellationToken::new();
+        let going = || {
+            array::Watch::keep_going(&mut EventReadWatch {
+                expired: &expired,
+                stopping: &stopping,
+                abandoned: &abandoned,
+            })
+        };
+        assert!(going());
+        for flag in [&expired, &stopping] {
+            flag.store(true, Ordering::SeqCst);
+            assert!(!going());
+            flag.store(false, Ordering::SeqCst);
+        }
+        drop(abandoned.clone().drop_guard());
+        assert!(!going());
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: store::Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn neither_bound_gives_an_array() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        // Two bytes shorter as stored than as sent, which no writer of events
+        // makes: `1e2` is sent as `100.0`.
+        let row = r#"{"timestamp":"","type":"agent_output","data":1e2}"#;
+        crate::sqlite::open_connection(
+            &data,
+            crate::sqlite::ConnectionRole::Writer,
+            crate::sqlite::Synchronous::Normal,
+        )
+        .unwrap()
+        .execute(
+            "INSERT INTO run_events(project_id,run_id,seq,at,type,payload)
+             VALUES ('p','run',1,0,'agent_output',?1)",
+            [row],
+        )
+        .unwrap();
+        // The stored row and two brackets are over the first bound and at the
+        // second, which the array passes; the third holds it.
+        for (over, expected) in [(1, None), (2, None), (4, Some(row.len() + 4))] {
+            let read = storage
+                .read_event_array(caller(), "run", None, row.len() + over)
+                .await
+                .unwrap();
+            assert_eq!(read.map(|json| json.len()), expected, "{over}");
+        }
+        // Not even the empty array of a tail of none fits in one byte.
+        let read = storage.read_event_array(caller(), "run", Some(0), 1).await;
+        assert_eq!(read.unwrap(), None);
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expired_snapshot_is_an_error_and_not_an_empty_run() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+        let snapshot = storage.snapshot(caller()).await.unwrap();
+        let empty = snapshot.event_array("run", None, 64).await.unwrap();
+        assert_eq!(empty, Some(b"[]".to_vec()));
+        snapshot.expired.store(true, Ordering::SeqCst);
+        let error = snapshot.event_array("run", None, 64).await.unwrap_err();
+        assert!(error.to_string().contains("snapshot_expired"), "{error}");
+        drop(snapshot);
+        storage.close().await.unwrap();
     }
 }
 

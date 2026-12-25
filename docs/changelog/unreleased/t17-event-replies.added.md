@@ -1,0 +1,1 @@
+Prepare protocol 3 replies for `run.events` and `run.events_tail` over SQLite, in the protocol 2 shape. A selection is refused by name when its stored rows or its encoded array pass 96 MiB, the first before any payload is read. Protocol 2 is unchanged.
