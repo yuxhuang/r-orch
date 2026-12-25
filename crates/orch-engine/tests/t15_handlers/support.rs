@@ -30,7 +30,7 @@ use orch_engine::maintenance::jobs::wal::{SIZE_TRIGGER_BYTES, WalCheckpoint};
 use orch_engine::maintenance::prune::{EventPruner, Pruned, Retention};
 use orch_engine::maintenance::timer::Job;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
-use orch_infra::sqlite::test_support::{self, CommitControl};
+use orch_infra::sqlite::test_support::{self, CommitControl, OfflineDatabase};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use tokio::sync::Notify;
 use tokio::time::sleep;
@@ -192,6 +192,22 @@ impl Real {
             clock,
             ballast,
         }
+    }
+
+    /// Reopen, and also give the stored due-time rows as they are while the
+    /// database is closed: every column, with its SQLite storage class.
+    pub async fn reopen_reading_due(self) -> (Self, Vec<String>) {
+        let offline = OfflineDatabase::close(self.storage.clone()).await.unwrap();
+        let rows = tokio::task::spawn_blocking(move || offline.rows())
+            .await
+            .unwrap()
+            .unwrap();
+        let due = rows.tables()["daemon_config"]
+            .iter()
+            .filter(|row| row.contains("maintenance/"))
+            .cloned()
+            .collect();
+        (self.reopen().await, due)
     }
 
     /// A read snapshot. A refused admission is asked again.

@@ -477,7 +477,7 @@ mod tests {
     use super::*;
 
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
     use orch_core::store::StoreError;
     use tokio::time::{Instant, sleep};
@@ -558,6 +558,7 @@ mod tests {
         calls: Mutex<Vec<(i64, CheckpointTrigger)>>,
         /// Every save is refused while set.
         refuses_saves: bool,
+        refuse_next_save: AtomicBool,
         save_delay: Duration,
         runs: Mutex<Vec<(i64, Job)>>,
         looks: Mutex<Vec<i64>>,
@@ -577,6 +578,7 @@ mod tests {
                 sample_fails: false,
                 calls: Mutex::default(),
                 refuses_saves: false,
+                refuse_next_save: AtomicBool::new(false),
                 save_delay: Duration::ZERO,
                 runs: Mutex::default(),
                 looks: Mutex::default(),
@@ -674,7 +676,7 @@ mod tests {
             if !self.save_delay.is_zero() {
                 sleep(self.save_delay).await;
             }
-            if self.refuses_saves {
+            if self.refuses_saves || self.refuse_next_save.swap(false, Ordering::SeqCst) {
                 return Err(StoreError::CounterExhausted);
             }
             self.saves.lock().unwrap().push((job, due_at));
@@ -834,6 +836,32 @@ mod tests {
         let stopped = drive_for(&fake, [(Job::ExpireContext, -10)], 1_500).await;
         assert_eq!(fake.ran(), [Job::ExpireContext, Job::ExpireContext]);
         assert_eq!(stopped.due, BTreeMap::from([(Job::ExpireContext, -10)]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_capped_deadline_is_saved_when_the_same_completion_retries() {
+        let cases = [
+            (Job::ExpireRequestKeys, 300_000),
+            (Job::PerformIntents, 30_000),
+        ];
+        for (job, cap) in cases {
+            let clock = Utc::new();
+            let stored = 3 * cap;
+            let fake = Fake::new(&clock, [(job, does(Act::Due(cap)))]);
+            fake.stored.lock().unwrap().insert(job, stored);
+            fake.refuse_next_save.store(true, Ordering::SeqCst);
+
+            let stopped = drive_for(&fake, [(job, stored)], cap as u64 + 1_500).await;
+
+            let runs = fake.runs();
+            assert_eq!(runs.len(), 2);
+            assert_eq!(runs[0], (cap, job));
+            assert_eq!(runs[1].1, job);
+            assert!(runs[1].0 >= cap + TICK_MS);
+            assert_eq!(fake.saves(), [(job, cap)]);
+            assert_eq!(fake.stored.lock().unwrap()[&job], cap);
+            assert_eq!(stopped.due[&job], cap);
+        }
     }
 
     #[tokio::test(start_paused = true)]
