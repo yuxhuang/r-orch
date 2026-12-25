@@ -4,14 +4,18 @@ pub mod confined;
 pub mod paths;
 pub mod spool;
 pub mod stop_record;
+#[allow(dead_code, reason = "T23 stopped command wiring remains held")]
+pub(crate) mod stopped;
 
 use confined::{ConfinedDir, ConfinedError, FileAccess};
-use nix::fcntl::{Flock, FlockArg};
-use nix::sys::stat::fstat;
+use nix::fcntl::{AtFlags, Flock, FlockArg};
+use nix::sys::stat::{FileStat, fstat, fstatat};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+
+pub(crate) const RESTORE_MARKER: &str = "restore-in-progress";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +51,11 @@ pub enum DataDirError {
     LegacyHeld,
     #[error("invalid data location: {0}")]
     InvalidLocation(String),
+    #[error(
+        "{} exists; use orch db restore --continue or orch db restore --abandon",
+        RESTORE_MARKER
+    )]
+    UnfinishedRestore,
 }
 
 impl DataDirError {
@@ -61,6 +70,7 @@ impl DataDirError {
 
 /// Holds the stable lock inode for the lifetime of a daemon or offline command.
 /// This is an additive startup primitive; T24 wires it into the daemon.
+/// An admitted stopped command may have an incomplete layout.
 #[derive(Debug)]
 pub struct DataDir {
     path: PathBuf,
@@ -116,7 +126,7 @@ impl ImportGuard {
             lock,
         };
         guard.check_identity()?;
-        guard.check_existing_entries()?;
+        check_existing_entries(&guard.root)?;
         Ok(guard)
     }
 
@@ -126,43 +136,6 @@ impl ImportGuard {
         let named_lock = self.root.open_file("orch.lock", FileAccess::Untrusted)?;
         private_file(&named_lock)?;
         same_inode(&*self.lock, &named_lock)
-    }
-
-    fn check_existing_entries(&self) -> Result<(), DataDirError> {
-        use nix::fcntl::AtFlags;
-        use nix::sys::stat::fstatat;
-        for name in ["orch.db", "orch.db-wal", "orch.db-shm", "orch.db-journal"] {
-            let stat = match fstatat(&self.root, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-                Ok(stat) => stat,
-                Err(nix::errno::Errno::ENOENT) => continue,
-                Err(e) => return Err(io::Error::from(e).into()),
-            };
-            self.root.check_file(name, FileAccess::Untrusted)?;
-            if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
-                return Err(DataDirError::Permissions);
-            }
-        }
-        for name in ["blobs", "repos", "spool", "backups", "run"] {
-            let dir = match self.root.open_dir(name) {
-                Ok(dir) => dir,
-                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
-            };
-            private_dir(&dir)?;
-            let children: &[&str] = match name {
-                "blobs" => &["sha256", "tmp"],
-                "spool" => &["finish"],
-                _ => &[],
-            };
-            for child in children {
-                match dir.open_dir(child) {
-                    Ok(dir) => private_dir(&dir)?,
-                    Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Called only after whole-source preflight and the first checked load.
@@ -176,7 +149,7 @@ impl ImportGuard {
                 ));
             }
             self.check_identity()?;
-            self.check_existing_entries()?;
+            check_existing_entries(&self.root)?;
             let writable = self.root.open_file("orch.lock", FileAccess::Modify)?;
             private_file(&writable)?;
             same_inode(&*self.lock, &writable)?;
@@ -214,8 +187,47 @@ impl ImportGuard {
     }
 }
 
+/// Check existing layout entries by name and report whether the database exists.
+fn check_existing_entries(root: &ConfinedDir) -> Result<bool, DataDirError> {
+    let mut has_database = false;
+    for name in ["orch.db", "orch.db-wal", "orch.db-shm", "orch.db-journal"] {
+        let stat = match fstatat(root, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(nix::errno::Errno::ENOENT) => continue,
+            Err(e) => return Err(io::Error::from(e).into()),
+        };
+        root.check_file(name, FileAccess::Untrusted)?;
+        private_entry(&stat)?;
+        has_database |= name == "orch.db";
+    }
+    for name in ["blobs", "repos", "spool", "backups", "run"] {
+        let dir = match root.open_dir(name) {
+            Ok(dir) => dir,
+            Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        private_dir(&dir)?;
+        let children: &[&str] = match name {
+            "blobs" => &["sha256", "tmp"],
+            "spool" => &["finish"],
+            _ => &[],
+        };
+        for child in children {
+            match dir.open_dir(child) {
+                Ok(dir) => private_dir(&dir)?,
+                Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(has_database)
+}
+
 fn private_file(file: &File) -> Result<(), DataDirError> {
-    let stat = fstat(file).map_err(io::Error::from)?;
+    private_entry(&fstat(file).map_err(io::Error::from)?)
+}
+
+fn private_entry(stat: &FileStat) -> Result<(), DataDirError> {
     if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
         return Err(DataDirError::Permissions);
     }
@@ -225,20 +237,36 @@ fn private_file(file: &File) -> Result<(), DataDirError> {
 fn same_inode(a: &impl std::os::fd::AsFd, b: &impl std::os::fd::AsFd) -> Result<(), DataDirError> {
     let a = fstat(a).map_err(io::Error::from)?;
     let b = fstat(b).map_err(io::Error::from)?;
-    if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) {
+    same_identity(&a, &b)
+}
+
+fn same_identity(held: &FileStat, named: &FileStat) -> Result<(), DataDirError> {
+    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
         return Err(DataDirError::InvalidLocation(
-            "import guard inode changed".into(),
+            "data directory or lock inode changed".into(),
         ));
     }
     Ok(())
 }
 
 fn private_dir(dir: &ConfinedDir) -> Result<(), DataDirError> {
-    let stat = fstat(dir).map_err(io::Error::from)?;
-    if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
-        return Err(DataDirError::Permissions);
+    private_entry(&fstat(dir).map_err(io::Error::from)?)
+}
+
+fn read_holder(mut file: File) -> io::Result<String> {
+    // The winner may still be publishing its record. Never invent a holder
+    // or modify its inode when the bounded reread ends.
+    let mut text = String::new();
+    for _ in 0..40 {
+        text.clear();
+        file.rewind()?;
+        (&mut file).take(4097).read_to_string(&mut text)?;
+        if serde_json::from_str::<Holder>(&text).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    Ok(())
+    Ok(format!("{text:?}"))
 }
 
 impl DataDir {
@@ -277,26 +305,11 @@ impl DataDir {
             }
             Err(e) => return Err(e.into()),
         };
-        let stat = fstat(&file).map_err(io::Error::from)?;
-        if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
-            return Err(DataDirError::Permissions);
-        }
+        private_file(&file)?;
         let mut lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
             Ok(lock) => lock,
-            Err((mut file, nix::errno::Errno::EWOULDBLOCK)) => {
-                // The winner may still be publishing its record. Never invent
-                // a holder or modify its inode when the bounded reread ends.
-                let mut text = String::new();
-                for _ in 0..40 {
-                    text.clear();
-                    file.rewind()?;
-                    (&mut file).take(4097).read_to_string(&mut text)?;
-                    if serde_json::from_str::<Holder>(&text).is_ok() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(25));
-                }
-                return Err(DataDirError::Held(format!("{text:?}")));
+            Err((file, nix::errno::Errno::EWOULDBLOCK)) => {
+                return Err(DataDirError::Held(read_holder(file)?));
             }
             Err((_, e)) => return Err(io::Error::from(e).into()),
         };
