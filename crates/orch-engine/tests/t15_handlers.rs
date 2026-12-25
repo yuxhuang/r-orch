@@ -5,6 +5,8 @@
 
 #[path = "t15_handlers/batches.rs"]
 mod batches;
+#[path = "t15_handlers/dispatch.rs"]
+mod dispatch;
 #[path = "t15_handlers/reports.rs"]
 mod reports;
 #[path = "t15_handlers/restart.rs"]

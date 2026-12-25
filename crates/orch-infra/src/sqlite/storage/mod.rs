@@ -4,6 +4,8 @@ mod close_slot_tests;
 #[cfg(test)]
 mod containment_tests;
 mod daemon;
+mod dispatch;
+pub use dispatch::SavedDispatchStore;
 mod due;
 pub use due::{DueJob, DueTimeStore};
 mod finish;
