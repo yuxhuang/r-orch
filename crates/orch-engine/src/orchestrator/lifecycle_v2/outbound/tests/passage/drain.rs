@@ -1,7 +1,9 @@
-//! The outbound drain (#782) against real SQLite. Every cut holds a dispatch at
+//! The outbound drain (#782) against real SQLite. Every dispatch cut holds it at
 //! a known point, polls the drain there, and reads the store, the link and the
-//! events at the instant the drain returns.
+//! events at the instant the drain returns. The joined-stop case submits no
+//! work and holds a drain place alone.
 use super::*;
+use crate::container::{NativeRuntime, assembly::with_stop_test_runtime};
 use orch_domain::OrchestratorEvent;
 
 const OTHER: &str = "tsk_b";
@@ -379,4 +381,67 @@ async fn outbound_drain_leaves_a_live_callers_exhaustion_reply() {
 #[tokio::test]
 async fn outbound_drain_outlasts_a_rolled_back_exhaustion_write() {
     exhaustion(Cut::Rollback).await;
+}
+
+/// The joined stop's wait for the outbound drain, with no work submitted. A
+/// detached task holds a drain place, as a retained settlement does once its
+/// caller is lost, and writes through storage before it gives the place back.
+#[test]
+fn native_stop_waits_for_a_held_outbound_place_before_closing_storage() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (owner, _) = open(root, acquire(root)).await;
+        let storage = owner.storage.clone();
+        let outbound = owner.outbound.clone();
+        let place = outbound.drain.admit().expect("admission is open");
+        let (release, held) = oneshot::channel();
+        let settling = storage.clone();
+        // No handle is kept: nothing but the place makes the stop wait for it.
+        tokio::spawn(async move {
+            let _place = place;
+            held.await.unwrap();
+            settling
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = TASK.into();
+                    unit.create(Entity::Task(Box::new(task))).map(|_| ())
+                })
+                .await
+                .expect("storage stayed open for the held place");
+        });
+        let mut stop = NativeRuntime::over(owner).stop();
+
+        tokio::time::timeout(BOUND, async {
+            while outbound.drain.admit().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stop never began the outbound drain");
+        drop(outbound);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stop.wait())
+                .await
+                .is_err(),
+            "stop returned with an outbound place held"
+        );
+        assert!(
+            storage.read(caller()).await.is_ok(),
+            "storage closed with an outbound place held"
+        );
+
+        release.send(()).unwrap();
+        within(stop.wait()).await.as_ref().expect("joined stop");
+        assert!(storage.read(caller()).await.is_err());
+
+        let reopened = SqliteStorage::open(acquire(root), StorageOptions::default()).unwrap();
+        let view = reopened.read(caller()).await.unwrap();
+        assert!(
+            view.get(EntityKind::Task, TASK).await.unwrap().is_some(),
+            "the held place's write was lost"
+        );
+        drop(view);
+        within(reopened.close()).await.unwrap();
+    });
 }

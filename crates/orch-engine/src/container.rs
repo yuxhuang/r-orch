@@ -25,7 +25,8 @@ mod tracked;
 pub use assembly::{
     NativeCompletion, NativeDispatch, NativeDispatchError, NativeFacade as NativePeerOwner,
     NativeJob, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
-    NativeShutdown, PrunePreview, PrunePreviewError, PruneSession, preview_event_prune,
+    NativeShutdown, NativeStop, NativeStopError, PrunePreview, PrunePreviewError, PruneSession,
+    preview_event_prune,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 
