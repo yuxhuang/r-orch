@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -372,7 +372,7 @@ impl Real {
     /// the last frames are taken two at a time.
     pub async fn fill_to(&self, target: u64) {
         // Intents to finish: a row each, written over in place.
-        let mut spare = self.intents_pending(40).await.into_iter();
+        let mut spare = self.intents_pending(40, T0).await.into_iter();
         loop {
             let now = self.frames();
             let room = target
@@ -398,7 +398,7 @@ impl Real {
         }
     }
 
-    async fn intents_pending(&self, count: usize) -> Vec<u64> {
+    pub async fn intents_pending(&self, count: usize, created_at: i64) -> Vec<u64> {
         self.storage
             .transaction(owner(), Lane::Maintenance, move |unit| {
                 (0..count)
@@ -406,7 +406,7 @@ impl Real {
                         let payload = IntentPayload::WorkspaceRemove {
                             task: format!("spare{number}"),
                         };
-                        Ok(unit.add_intent(&payload, T0)?.id)
+                        Ok(unit.add_intent(&payload, created_at)?.id)
                     })
                     .collect()
             })
@@ -536,6 +536,7 @@ impl DueTimes for Due {
 pub struct Writes {
     real: SqliteStorage,
     pub count: AtomicUsize,
+    pub rollback_next: AtomicBool,
 }
 
 #[async_trait]
@@ -547,6 +548,14 @@ impl Storage for Writes {
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> store::Result<()> {
         assert_eq!(lane, Lane::Maintenance);
         self.count.fetch_add(1, Ordering::SeqCst);
+        let work = if self.rollback_next.swap(false, Ordering::SeqCst) {
+            Box::new(move |unit: &mut dyn store::UnitOfWork| {
+                work(unit)?;
+                Err(StoreError::InvalidIntent("synthetic rollback".into()))
+            })
+        } else {
+            work
+        };
         self.real.write(caller, lane, work).await
     }
 
@@ -712,6 +721,7 @@ impl Wired {
         let writes = Arc::new(Writes {
             real: real.storage.clone(),
             count: AtomicUsize::new(0),
+            rollback_next: AtomicBool::new(false),
         });
         let pruner = Arc::new(Pruner {
             real: real.storage.clone(),
