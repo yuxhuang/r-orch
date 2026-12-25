@@ -71,5 +71,6 @@ What gets easier, what gets harder, what must change as a result.
 | [0025](0025-import-access-times.md) | Import preservation excludes access time | accepted |
 | [0026](0026-owner-selected-import-memory.md) | Owner-selected import memory ceiling | proposed. Records the binding owner ruling of 2026-12-02; CLI/JSON details await independent dispositions; adds to 0017 and supersedes no accepted ADR |
 | [0027](0027-yaml-construction-budgets.md) | Budget YAML value construction | proposed. Records the approved constructing-decoder contract and validation-order amendment; qualification pending; supersedes no accepted ADR |
+| [0038](0038-db-export-wire.md) | Define the inactive protocol 3 database export wire contract | accepted for the inactive wire codec |
 
 `docs/reviews/` holds historical gate reviews from the early port-era work; new material does not go there.
