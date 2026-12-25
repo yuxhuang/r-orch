@@ -1,6 +1,6 @@
 # 0037. Read the packed backup as a narrow `ustar` profile, with `tar` decoding its fields
 
-- Status: accepted for the inactive archive reader. Dependency resolution, the checks marked pending below
+- Status: accepted for the inactive archive reader and writer. Dependency resolution, the checks marked pending below
   and first use are open. Supplements [ADR 0017](0017-sqlite-storage.md#packed-backup-for-export-owner-2026-12-24).
 - Date: 2026-12-25
 
@@ -25,7 +25,7 @@ bind us to a format.
    member of 8 GiB or more. Everything else is refused. The spec's
    [Packed archive container](../specs/2026-11-20-sqlite-storage.md#packed-archive-container) is the byte-level
    reference. It adds no limit to E539 B and changes none.
-2. **Use `tar` 0.4.47, default features off, for `Header` and `PaxExtensions` only.** Orch then maintains its
+2. **Use `tar` 0.4.47, default features off, for `Header` and `PaxExtensions`, and for `Builder` as decision 6 allows.** Orch then maintains its
    own profile and admission rules, and no general tar decoder. Nothing is vendored, forked or patched.
 3. **Keep the framing in Orch.** Orch computes member offsets, reads through the held descriptor and checks
    the end of the archive. This part has §4.8's exemption (a), because no iterator in the crate fits:
@@ -41,6 +41,11 @@ bind us to a format.
    line. The profile refuses all of these.
 5. **Leave extraction to the confined-directory module** (R102, R113). `Archive::unpack`, `Entry::unpack` and
    `Entry::unpack_in` are not used.
+6. **The export writer uses `Builder` for member headers, the `size` record and the end blocks only.** It calls
+   `new`, `append` with empty data, `append_pax_extensions`, `get_mut` and `into_inner`. It fills a
+   `Header::new_ustar` through its field setters and copies the name into the raw `name` field. It uses no
+   method that takes a path or reads file metadata. Orch writes every payload byte and its padding, so that
+   each file is compared with its manifest row in the same reading.
 
 ## §4.8 evidence
 
@@ -58,8 +63,7 @@ resolved and nothing has been built with the crate.
 
 ## Consequences
 
-- **The reader is dormant.** No command, daemon operation or other production code calls it, and no export
-  writes the format. This record permits no first use.
+- **The reader and writer are dormant.** First use requires the container proof plan.
 - **First use needs evidence that does not exist yet.** The
   [container proof plan](../plans/2026-11-20-sqlite-storage.md#packed-container-proof-plan) lists it. Results
   from the handwritten reader do not carry over to this one. No archive from an independent writer has been read.

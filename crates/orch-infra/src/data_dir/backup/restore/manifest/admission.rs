@@ -1,10 +1,24 @@
 //! E539 admission for an uncompressed packed backup, before extraction.
 use super::{ArchiveName, DATABASE, DataDirError, FullManifest, parse, refused};
 use crate::{blob::BlobHash, data_dir::backup::blob_name};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io};
 
 pub(crate) const MAX_ARCHIVE_FILES: usize = 1_048_576;
 pub(crate) const MAX_ARCHIVE_MANIFEST_BYTES: usize = 201_326_592;
+
+/// Refuse oversize exports before creating even an unnamed archive file.
+pub(crate) fn check_export(files: usize, manifest_bytes: u64) -> Result<(), DataDirError> {
+    let reason = if files > MAX_ARCHIVE_FILES {
+        format!("the backup has {files} files and an export holds at most {MAX_ARCHIVE_FILES}")
+    } else if manifest_bytes > MAX_ARCHIVE_MANIFEST_BYTES as u64 {
+        format!(
+            "the backup's manifest is {manifest_bytes} bytes and an export holds at most {MAX_ARCHIVE_MANIFEST_BYTES}"
+        )
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::other(format!("export refused: {reason}; use `orch db backup`")).into())
+}
 
 /// Admit the manifest bytes from one archive and return its rows, stated
 /// payload bytes and digest of the original buffer. Extraction must still
@@ -15,6 +29,45 @@ pub(crate) fn admit(
     available_bytes: u64,
     filesystem_bytes: u64,
 ) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
+    let (manifest, payload, digest) = check_layout(bytes, archive_bytes)?;
+    let space_overflow = || refused("packed archive free space requirement overflow");
+    let floor = (5u64 << 30).max(filesystem_bytes.div_ceil(20));
+    let rounding = (manifest.files.len() as u64)
+        .checked_mul(2 * 4096)
+        .ok_or_else(space_overflow)?;
+    let required = floor
+        .checked_add(payload)
+        .and_then(|bytes_needed| bytes_needed.checked_add(bytes.len() as u64))
+        .and_then(|bytes_needed| bytes_needed.checked_add(payload))
+        .and_then(|bytes_needed| bytes_needed.checked_add(rounding))
+        .ok_or_else(space_overflow)?;
+    if available_bytes < required {
+        return Err(refused(
+            "insufficient free space for packed backup extraction and staging",
+        ));
+    }
+    Ok((manifest, payload, digest))
+}
+
+/// Check the container layout without an extraction space budget.
+pub(super) fn check_layout(
+    bytes: &[u8],
+    archive_bytes: u64,
+) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
+    let (manifest, payload, digest) = parse_layout(bytes)?;
+    let aggregate = payload
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| refused("packed archive payload and manifest size overflow"))?;
+    if aggregate > archive_bytes {
+        return Err(refused(
+            "packed archive is shorter than its payload and manifest",
+        ));
+    }
+    Ok((manifest, payload, digest))
+}
+
+/// Admit the manifest layout before an archive exists.
+pub(super) fn parse_layout(bytes: &[u8]) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
     if bytes.len() > MAX_ARCHIVE_MANIFEST_BYTES {
         return Err(refused(
             "manifest.json exceeds the packed archive byte limit",
@@ -39,33 +92,6 @@ pub(crate) fn admit(
         .iter()
         .try_fold(0u64, |total, row| total.checked_add(row.size))
         .ok_or_else(aggregate_overflow)?;
-    let manifest_bytes = bytes.len() as u64;
-    let aggregate = payload
-        .checked_add(manifest_bytes)
-        .ok_or_else(aggregate_overflow)?;
-    if aggregate > archive_bytes {
-        return Err(refused(
-            "packed archive is shorter than its payload and manifest",
-        ));
-    }
-
-    let space_overflow = || refused("packed archive free space requirement overflow");
-    let floor = (5u64 << 30).max(filesystem_bytes.div_ceil(20));
-    let rounding = (manifest.files.len() as u64)
-        .checked_mul(2 * 4096)
-        .ok_or_else(space_overflow)?;
-    // Aggregate already accounts for the first payload copy and the manifest.
-    let required = floor
-        .checked_add(aggregate)
-        .and_then(|bytes| bytes.checked_add(payload))
-        .and_then(|bytes| bytes.checked_add(rounding))
-        .ok_or_else(space_overflow)?;
-    if available_bytes < required {
-        return Err(refused(
-            "insufficient free space for packed backup extraction and staging",
-        ));
-    }
-
     Ok((manifest, payload, BlobHash::of(bytes)))
 }
 
