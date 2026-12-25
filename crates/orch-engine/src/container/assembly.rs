@@ -1,6 +1,10 @@
 //! Normal inactive SQLite assembly; never connected to file-daemon dispatch.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+};
 
 use orch_core::{
     adapter::AdapterRegistry,
@@ -8,8 +12,10 @@ use orch_core::{
     process::ProcessManager,
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
     storage::ConfigStore,
-    store::{Caller, Principal, Storage, leases::restart::PeerAuthority},
+    store::{Caller, Principal, Storage, StoreError, leases::restart::PeerAuthority},
 };
+#[cfg(test)]
+use orch_infra::data_dir::DataDirError;
 use orch_infra::{
     adapters::registry::AdapterRegistryFactory,
     data_dir::DataDir,
@@ -18,12 +24,19 @@ use orch_infra::{
         gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission},
         held::LinuxHeldProcessManager,
     },
-    sqlite::{SqliteStorage, StorageOptions},
+    sqlite::{SqliteStorage, StorageOptions, Synchronous},
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
 };
 
-use crate::orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource};
+use crate::{
+    db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
+    orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource},
+};
+use tokio::{
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
+};
 
 /// The authenticated session source supplied by the command dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +102,8 @@ pub async fn preview_event_prune(
     })
 }
 
-/// One inactive daemon owner. Its storage, authority, scratch and spool all
-/// retain the same acquired data lock. Only explicit shutdown drains its work.
+/// One inactive daemon owner. Its storage, scratch and spool retain the
+/// acquired data lock. Only explicit shutdown or stop drains its work.
 pub(crate) struct Inactive {
     pub(crate) lifecycle: Arc<Lifecycle>,
     pub(crate) storage: Arc<SqliteStorage>,
@@ -104,6 +117,8 @@ pub(crate) struct Inactive {
     scratch: Arc<super::RetryDiagnosticScratch>,
     work: Arc<SpawnWork>,
     workspace: Arc<GitWorkspaceManager>,
+    directory: Weak<DataDir>,
+    reads: Mutex<JoinSet<()>>,
 }
 
 impl Inactive {
@@ -194,6 +209,15 @@ impl Inactive {
         self.work.wait_idle().await;
         report
     }
+
+    fn spawn_drain(self: &Arc<Self>) -> JoinHandle<Report> {
+        let owner = self.clone();
+        tokio::spawn(async move {
+            let report = owner.drain_shutdown().await;
+            owner.workspace.wait_for_custody().await;
+            report
+        })
+    }
 }
 
 impl Drop for Inactive {
@@ -217,6 +241,73 @@ pub struct NativeShutdown {
     /// Workspace duties still outstanding at the custody shutdown bound.
     pub workspace_outstanding: Vec<String>,
 }
+
+impl From<Report> for NativeShutdown {
+    fn from(report: Report) -> Self {
+        Self {
+            completed: report.completed(),
+            failed: report.failed(),
+            restart_remaining: report.restart_remaining(),
+            workspace_outstanding: report.into_workspace_outstanding(),
+        }
+    }
+}
+
+/// The facts known when a joined native stop could not report success.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "native stop failed (drain settled: {}, storage: {storage:?}, directory free: {directory_free})",
+    .settled.is_some()
+)]
+pub struct NativeStopError {
+    /// The drain report, if the drain returned one.
+    pub settled: Option<NativeShutdown>,
+    /// The storage close error or the loss of the stop driver.
+    pub storage: Option<String>,
+    /// Whether the stop proved it released the data directory lock.
+    pub directory_free: bool,
+}
+
+impl NativeStopError {
+    fn outcome(
+        settled: Option<NativeShutdown>,
+        storage: Option<String>,
+        directory_free: bool,
+    ) -> std::result::Result<NativeShutdown, Self> {
+        match (settled, storage, directory_free) {
+            (Some(report), None, true) => Ok(report),
+            (settled, storage, directory_free) => Err(Self {
+                settled,
+                storage,
+                directory_free,
+            }),
+        }
+    }
+}
+
+/// A receipt for the owned native stop. Dropping it leaves the stop running.
+#[must_use]
+pub struct NativeStop {
+    driver: JoinHandle<std::result::Result<NativeShutdown, NativeStopError>>,
+    outcome: Option<std::result::Result<NativeShutdown, NativeStopError>>,
+}
+
+impl NativeStop {
+    /// Wait for settlement, worker joins and directory release. An interrupted
+    /// wait can be retried. Every completed wait returns the same outcome.
+    pub async fn wait(&mut self) -> &std::result::Result<NativeShutdown, NativeStopError> {
+        if self.outcome.is_none() {
+            self.outcome = Some((&mut self.driver).await.unwrap_or_else(|_| {
+                Err(NativeStopError {
+                    settled: None,
+                    storage: Some("stop driver lost".into()),
+                    directory_free: false,
+                })
+            }));
+        }
+        self.outcome.as_ref().expect("joined stop outcome")
+    }
+}
 pub use crate::orchestrator::lifecycle_v2::assembly::{
     Completion as NativeCompletion, Error as NativeDispatchError, Job as NativeJob,
     Request as NativeDispatch,
@@ -233,7 +324,7 @@ pub use native_facade::NativeFacade;
 /// shut down before this owner.
 pub struct NativeRuntime {
     inner: Arc<Inactive>,
-    retained_drain: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Report>>>,
+    retained_drain: tokio::sync::Mutex<Option<JoinHandle<Report>>>,
 }
 
 impl NativeRuntime {
@@ -259,6 +350,56 @@ impl NativeRuntime {
     /// The one owner arc that supplies both peer ports to the transport.
     pub fn owner(&self) -> Arc<native_facade::NativeFacade> {
         self.inner.facade.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn over(inner: Inactive) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            retained_drain: Default::default(),
+        }
+    }
+
+    /// Admit one database status read for the local owner of the served project.
+    /// The runtime owns the read even if the response future is dropped.
+    pub fn db_status(
+        &self,
+        caller: Caller,
+        origin: Origin,
+    ) -> impl Future<Output = std::result::Result<DbStatus, DbStatusError>> + Send + use<> {
+        let read = if origin == Origin::Local
+            && matches!(caller.principal, Principal::Owner { .. })
+            && caller.project == self.inner.caller.project
+        {
+            let (reply, read) = oneshot::channel();
+            let storage = self.inner.storage.clone();
+            let mut reads = self.inner.reads.lock().expect("native status reads");
+            while reads.try_join_next().is_some() {}
+            reads.spawn(async move {
+                let result = db_status::execute(storage.as_ref(), caller, origin, |caller| async {
+                    let facts = storage.database_status(caller).await?;
+                    Ok(DatabaseFacts {
+                        tasks: facts.tasks,
+                        schema_version: facts.schema_version,
+                        journal_mode: facts.journal_mode,
+                        writer_sync: match facts.writer_sync {
+                            Synchronous::Normal => SyncMode::Normal,
+                            Synchronous::Full => SyncMode::Full,
+                        },
+                    })
+                })
+                .await;
+                let _ = reply.send(result);
+            });
+            Some(read)
+        } else {
+            None
+        };
+        async move {
+            read.ok_or(DbStatusError::NotPermitted)?
+                .await
+                .map_err(|_| StoreError::Backend(Error::other("native status read lost")))?
+        }
     }
 
     /// Hand the reserved peer issuer to the transport, once, before it starts.
@@ -332,14 +473,7 @@ impl NativeRuntime {
             self.inner.stop_workspace().await
         };
         let report = if !outstanding.is_empty() {
-            drain.get_or_insert_with(|| {
-                let owner = self.inner.clone();
-                tokio::spawn(async move {
-                    let report = owner.drain_shutdown().await;
-                    owner.workspace.wait_for_custody().await;
-                    report
-                })
-            });
+            drain.get_or_insert_with(|| self.inner.spawn_drain());
             Report::workspace_pending(outstanding)
         } else if let Some(task) = drain.as_mut() {
             // Await by reference so cancellation leaves the join with the owner.
@@ -349,14 +483,57 @@ impl NativeRuntime {
         } else {
             self.inner.drain_shutdown().await
         };
-        NativeShutdown {
-            completed: report.completed(),
-            failed: report.failed(),
-            restart_remaining: report.restart_remaining(),
-            workspace_outstanding: report.into_workspace_outstanding(),
+        report.into()
+    }
+
+    /// Consume the runtime and start an owned stop on the current Tokio runtime.
+    /// Shut down any installed peer transport first. A pending write keeps the
+    /// stop pending. A retained directory owner is reported as an error.
+    pub fn stop(self) -> NativeStop {
+        self.inner.work.seal();
+        NativeStop {
+            driver: tokio::spawn(self.join_stop()),
+            outcome: None,
         }
     }
+
+    async fn join_stop(self) -> std::result::Result<NativeShutdown, NativeStopError> {
+        let Self {
+            inner,
+            retained_drain,
+        } = self;
+        // Keep the directory through every join, then release it on this task
+        // before reporting success. Reading the strong count cannot prove that.
+        let directory = inner.directory.upgrade();
+        let drain = match retained_drain.into_inner() {
+            Some(drain) => drain,
+            None => {
+                inner.stop_workspace().await;
+                inner.spawn_drain()
+            }
+        };
+        let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
+        let storage = inner
+            .storage
+            .close()
+            .await
+            .err()
+            .map(|error| error.to_string());
+        let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
+        while reads.join_next().await.is_some() {}
+        drop(inner);
+        let directory_free = directory
+            .and_then(|data| Arc::try_unwrap(data).ok())
+            .is_some();
+        NativeStopError::outcome(settled.ok().map(Into::into), storage, directory_free)
+    }
 }
+
+#[cfg(test)]
+pub(crate) use stop_tests::with_stop_test_runtime;
+
+#[cfg(test)]
+mod stop_tests;
 
 /// The persisted remote projection and controller id the outbound entry reads,
 /// injected here so the entry names no concrete store.
@@ -700,6 +877,8 @@ async fn build_gated(
         scratch,
         work,
         workspace,
+        directory: Arc::downgrade(&data),
+        reads: Default::default(),
     })
 }
 
