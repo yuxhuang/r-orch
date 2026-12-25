@@ -702,87 +702,115 @@ mod tests {
         assert_eq!(store.purge_expired().await.unwrap(), 0);
     }
 
-    // Only this lock's pre-mutation timeout is safe to retry. Keep the number
-    // of attempts finite even if another store never releases the lock.
+    // Only the explicit pre-mutation lock deadline is safe to retry. The
+    // caller bounds the whole concurrent phase, including all retries.
     async fn retry_contended_mutation<T, F, Fut>(lock_path: &Path, mut operation: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let mut retries_left = 2;
+        let lock_timeout = format!(
+            "Timed out after {} ms waiting for message mutation lock {}; retry the operation",
+            MUTATION_LOCK_TIMEOUT.as_millis(),
+            lock_path.display()
+        );
         loop {
             let result = operation().await;
             match &result {
                 Err(Error::Io {
+                    context,
                     path: Some(path),
                     source,
-                    ..
                 }) if path == lock_path
                     && source.kind() == std::io::ErrorKind::TimedOut
-                    && retries_left > 0 =>
+                    && context == &lock_timeout =>
                 {
-                    retries_left -= 1;
+                    // Even immediately ready errors must let the outer timer
+                    // and other workers make progress.
+                    tokio::task::yield_now().await;
                 }
                 _ => return result,
             }
         }
     }
 
+    fn fixture_lock_timeout(lock_path: &Path) -> Error {
+        Error::io(
+            format!(
+                "Timed out after 5000 ms waiting for message mutation lock {}; retry the operation",
+                lock_path.display()
+            ),
+            lock_path,
+            std::io::ErrorKind::TimedOut.into(),
+        )
+    }
+
     #[tokio::test]
-    async fn mutation_fixture_retries_lock_timeouts_until_success() {
+    async fn mutation_fixture_retries_four_lock_timeouts_before_success() {
         let lock_path = Path::new("messages/.mutation.lock");
         let mut attempts = 0;
         let result = retry_contended_mutation(lock_path, || {
             attempts += 1;
-            std::future::ready(if attempts < 3 {
-                Err(Error::io(
-                    "contended",
-                    lock_path,
-                    std::io::ErrorKind::TimedOut.into(),
-                ))
+            std::future::ready(if attempts <= 4 {
+                Err(fixture_lock_timeout(lock_path))
             } else {
                 Ok(42)
             })
         })
         .await;
-        assert_eq!((result.unwrap(), attempts), (42, 3));
+        assert_eq!((result.unwrap(), attempts), (42, 5));
     }
 
-    #[tokio::test]
-    async fn mutation_fixture_stops_after_three_lock_timeouts() {
+    #[tokio::test(start_paused = true)]
+    async fn mutation_fixture_ready_lock_timeouts_yield_to_the_deadline() {
         let lock_path = Path::new("messages/.mutation.lock");
         let mut attempts = 0;
-        let result: Result<()> = retry_contended_mutation(lock_path, || {
+        let retry = retry_contended_mutation::<(), _, _>(lock_path, || {
             attempts += 1;
-            std::future::ready(Err(Error::io(
-                "contended",
-                lock_path,
-                std::io::ErrorKind::TimedOut.into(),
-            )))
-        })
-        .await;
-        assert!(
-            matches!(result, Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::TimedOut)
-                && attempts == 3
+            // A busy-loop regression should fail this test without hanging it.
+            assert!(attempts < 100, "ready retries starved the deadline");
+            std::future::ready(Err(fixture_lock_timeout(lock_path)))
+        });
+        let budget = Duration::from_secs(1);
+        let (result, ()) = tokio::join!(
+            biased;
+            tokio::time::timeout(budget, retry),
+            tokio::time::advance(budget * 2),
         );
+        assert!(result.is_err(), "the shared deadline must end retries");
     }
 
     #[tokio::test]
     async fn mutation_fixture_returns_unexpected_errors_without_retrying() {
         let lock_path = Path::new("messages/.mutation.lock");
-        for (path, kind) in [
-            (lock_path, std::io::ErrorKind::PermissionDenied),
-            (Path::new("messages/msg.json"), std::io::ErrorKind::TimedOut),
+        let context = fixture_lock_timeout(lock_path).to_string();
+        for (context, path, kind) in [
+            (
+                context.as_str(),
+                lock_path,
+                std::io::ErrorKind::PermissionDenied,
+            ),
+            (
+                context.as_str(),
+                Path::new("messages/msg.json"),
+                std::io::ErrorKind::TimedOut,
+            ),
+            (
+                "Open message mutation lock",
+                lock_path,
+                std::io::ErrorKind::TimedOut,
+            ),
         ] {
             let mut attempts = 0;
             let result: Result<()> = retry_contended_mutation(lock_path, || {
                 attempts += 1;
-                std::future::ready(Err(Error::io("unexpected", path, kind.into())))
+                assert_eq!(attempts, 1, "unexpected error was retried");
+                std::future::ready(Err(Error::io(context, path, kind.into())))
             })
             .await;
             assert!(
-                matches!(result, Err(Error::Io { source, .. }) if source.kind() == kind)
-                    && attempts == 1,
+                matches!(result, Err(Error::Io { context: actual, path: Some(actual_path), source })
+                    if actual == context && actual_path == path && source.kind() == kind),
                 "{path:?}: {kind:?}"
             );
         }

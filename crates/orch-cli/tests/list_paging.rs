@@ -1116,6 +1116,479 @@ mod bounded_replies {
         over_the_ceiling(2).await;
     }
 
+    /// Issue 1091, T17: `message.list` and `message.inbox` pages that the byte
+    /// bound cuts below the row limit. Two encoded bodies fit one frame and
+    /// three do not, although three unencoded bodies would.
+    mod shortened_messages {
+        use super::super::{NOW, owner};
+        use super::Harness;
+        use orch_cli::list_paging::message::{MessageList, list_inbox, list_messages};
+        use orch_cli::list_paging::order::Row;
+        use orch_cli::list_paging::{ListFlags, WALK_PAGE_LIMIT};
+        use orch_core::clock::{Clock, iso_from_epoch_ms};
+        use orch_core::store::{Entity, EntityKind, Lane, StorageExt};
+        use orch_daemon::ops::protocol3::list_page_at;
+        use orch_domain::{Message, MessageChannel, MessageStatus};
+        use orch_infra::clock::SystemClock;
+        use orch_proto::bounded::Id;
+        use orch_proto::error::ErrorBody;
+        use orch_proto::frame::MAX_FRAME_BYTES;
+        use orch_proto::ops::args::{MessageInboxArgs, MessageListArgs};
+        use orch_proto::v3::page::{Cursor, Page, PageArgs, Position, Sort};
+        use orch_proto::v3::request::RequestFrame3;
+        use orch_proto::v3::time;
+        use serde_json::{Value, json};
+
+        const ME: &str = "agt_me";
+
+        fn me() -> Id {
+            Id::new(ME).unwrap()
+        }
+
+        /// A pending message without an expiry.
+        fn message(id: &str, from: &str, to: &str, age_ms: i64) -> Message {
+            let body = "\n\"\\é".repeat(50_000);
+            let encoded = serde_json::to_vec(&body).unwrap().len();
+            assert!(3 * body.len() < MAX_FRAME_BYTES);
+            assert!(2 * encoded < MAX_FRAME_BYTES && 3 * encoded > MAX_FRAME_BYTES);
+            Message {
+                id: id.into(),
+                channel: MessageChannel::Direct,
+                from_agent_id: from.into(),
+                to_agent_id: Some(to.into()),
+                subject: "synthetic \"é\"\n\\".into(),
+                body,
+                created_at: iso_from_epoch_ms(NOW - age_ms),
+                expires_at: None,
+                status: MessageStatus::Pending,
+                delivered_at: None,
+                team_id: None,
+                reply_to: None,
+            }
+        }
+
+        #[derive(PartialEq)]
+        struct Stored {
+            message: Message,
+            position: u64,
+            revision: u64,
+        }
+
+        struct Fixture {
+            harness: Harness,
+            ids: Vec<String>,
+            rows: Vec<Stored>,
+        }
+
+        impl Fixture {
+            /// Saves `messages` in the order given, then moves `msg_a` to the
+            /// end of the save order.
+            async fn new(messages: Vec<Message>) -> Self {
+                let ids = messages.iter().map(|m| m.id.clone()).collect();
+                let harness = Harness::new(
+                    messages
+                        .into_iter()
+                        .map(|m| Entity::Message(Box::new(m)))
+                        .collect(),
+                )
+                .await;
+                harness
+                    .storage
+                    .transaction(owner(), Lane::Entities, |unit| {
+                        let a = unit.get(EntityKind::Message, "msg_a")?.unwrap();
+                        unit.move_to_end(EntityKind::Message, "msg_a", a.revision)
+                            .map(drop)
+                    })
+                    .await
+                    .unwrap();
+                let mut fixture = Self {
+                    harness,
+                    ids,
+                    rows: Vec::new(),
+                };
+                fixture.rows = fixture.stored().await;
+                fixture
+            }
+
+            /// Messages that `agt_me` sent or received, and one it did not.
+            async fn participant() -> Self {
+                let mut rows = vec![
+                    message("msg_a", ME, "agt_other", 200_000),
+                    message("msg_b", "agt_other", ME, 100_000),
+                    message("msg_c", "agt_other", "agt_third", 250_000),
+                    message("msg_d", "agt_other", ME, 200_000),
+                    message("msg_e", ME, "agt_other", 100_000),
+                    message("msg_f", "agt_other", ME, 300_000),
+                ];
+                rows[1].status = MessageStatus::Delivered;
+                rows[1].delivered_at = Some(iso_from_epoch_ms(NOW - 1));
+                // `message.list` keeps an expired message.
+                rows[3].expires_at = Some(iso_from_epoch_ms(NOW - 1));
+                Self::new(rows).await
+            }
+
+            /// For `agt_me` at [`NOW`], `msg_b`, `msg_d`, `msg_f` and `msg_g`
+            /// are not in the inbox. Since then `msg_c` and `msg_e` expired.
+            async fn inbox() -> Self {
+                let to_me = |id, age_ms| message(id, "agt_other", ME, age_ms);
+                let mut rows = vec![
+                    to_me("msg_a", 60_000),
+                    to_me("msg_b", 60_000),
+                    to_me("msg_c", 60_000),
+                    message("msg_d", "agt_other", "agt_third", 60_000),
+                    to_me("msg_e", 60_000),
+                    message("msg_f", ME, "agt_other", 60_000),
+                    to_me("msg_g", 60_000),
+                    to_me("msg_h", 60_000),
+                    to_me("msg_i", 200_000),
+                    to_me("msg_j", 60_000),
+                    to_me("msg_k", 300_000),
+                ];
+                rows[1].status = MessageStatus::Delivered;
+                rows[1].delivered_at = Some(iso_from_epoch_ms(NOW - 1));
+                rows[2].expires_at = Some(iso_from_epoch_ms(NOW));
+                rows[4].expires_at = Some(iso_from_epoch_ms(NOW + 5_000));
+                rows[6].expires_at = Some(iso_from_epoch_ms(NOW - 1));
+                // About a century ahead.
+                rows[7].expires_at = Some(iso_from_epoch_ms(NOW + 3_200_000_000_000));
+                Self::new(rows).await
+            }
+
+            async fn stored(&self) -> Vec<Stored> {
+                let ids = self.ids.clone();
+                self.harness
+                    .storage
+                    .transaction(owner(), Lane::Entities, move |unit| {
+                        ids.iter()
+                            .map(|id| {
+                                let record = unit.get(EntityKind::Message, id)?.unwrap();
+                                let Entity::Message(message) = record.entity else {
+                                    panic!("{id} is not a message");
+                                };
+                                Ok(Stored {
+                                    message: *message,
+                                    position: record.position,
+                                    revision: record.revision.get(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .await
+                    .unwrap()
+            }
+
+            fn row(&self, id: &str) -> &Stored {
+                self.rows.iter().find(|row| row.message.id == id).unwrap()
+            }
+
+            fn messages(&self, ids: &[&str]) -> Vec<Message> {
+                ids.iter().map(|id| self.row(id).message.clone()).collect()
+            }
+
+            /// One read through the bounded dispatcher and the protocol client.
+            async fn page(
+                &self,
+                op: &str,
+                agent: Option<&Id>,
+                page: PageArgs,
+            ) -> Result<Page<Row<Message>>, ErrorBody> {
+                let ok = self.harness.read(request(op, agent, page)).await?;
+                Ok(serde_json::from_str(&ok).unwrap())
+            }
+
+            fn check_page(&self, page: &Page<Row<Message>>, ids: &[&str], has_next: bool) {
+                let found: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|row| row.entity.entity.id.as_str())
+                    .collect();
+                assert_eq!(found, ids, "the rows of one page");
+                for (row, id) in page.items.iter().zip(ids) {
+                    let stored = self.row(id);
+                    assert!(row.entity.entity == stored.message, "whole message {id}");
+                    assert_eq!(
+                        row.entity.position.map(Position::get),
+                        Some(stored.position),
+                        "position of {id}"
+                    );
+                    assert_eq!(row.revision.get(), stored.revision, "revision of {id}");
+                }
+                assert_eq!(page.total, None);
+                assert_eq!(page.next_cursor.is_some(), has_next);
+            }
+        }
+
+        fn request(op: &str, agent: Option<&Id>, page: PageArgs) -> Value {
+            let mut args = json!({"limit": page.limit, "with_count": page.with_count});
+            if let Some(agent) = agent {
+                args["agent_id"] = json!(agent);
+            }
+            if page.sort != Sort::Default {
+                args["sort"] = json!(page.sort);
+            }
+            if let Some(cursor) = page.cursor {
+                args["cursor"] = json!(cursor.as_str());
+            }
+            json!({"id": 1, "req": {"op": op, "args": args}})
+        }
+
+        /// The instant that a timed cursor carries.
+        fn instant(cursor: &Cursor) -> i64 {
+            time::open(cursor).expect("a timed cursor").0
+        }
+
+        /// The default `list_messages` walk. Each fetch must resume the walk by
+        /// ID and receive the next of `pages`.
+        async fn walk_messages(fixture: &Fixture, pages: &[&[&str]]) -> MessageList {
+            let mut fetches = 0;
+            let mut resume = None;
+            let listed = list_messages(
+                MessageListArgs {
+                    agent_id: Some(me()),
+                },
+                ListFlags::default(),
+                async |args, page| {
+                    assert_eq!(args.agent_id, Some(me()));
+                    assert_eq!(page.sort, Sort::Id);
+                    assert_eq!(page.limit, WALK_PAGE_LIMIT);
+                    assert_eq!(page.cursor, resume);
+                    let answer = fixture
+                        .page("message.list", args.agent_id.as_ref(), page)
+                        .await?;
+                    fixture.check_page(&answer, pages[fetches], fetches + 1 < pages.len());
+                    fetches += 1;
+                    resume.clone_from(&answer.next_cursor);
+                    Ok(answer)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fetches, pages.len());
+            listed
+        }
+
+        /// The default `list_inbox` walk, and the instant of each continuation.
+        ///
+        /// The bounded dispatcher reads the system clock. With `first_at`, the
+        /// first page is instead listed at that instant with the row count the
+        /// byte bound allows, and the dispatcher serves every later page.
+        async fn walk_inbox(
+            fixture: &Fixture,
+            pages: &[&[&str]],
+            first_at: Option<i64>,
+        ) -> (MessageList, Vec<i64>) {
+            let mut fetches = 0;
+            let mut resume = None;
+            let mut instants = Vec::new();
+            let listed = list_inbox(
+                MessageInboxArgs { agent_id: me() },
+                ListFlags::default(),
+                async |args: MessageInboxArgs, mut page: PageArgs| {
+                    assert_eq!(args.agent_id, me());
+                    assert_eq!(page.sort, Sort::Id);
+                    assert_eq!(page.limit, WALK_PAGE_LIMIT);
+                    assert_eq!(page.cursor, resume);
+                    let answer = match first_at {
+                        Some(at) if fetches == 0 => {
+                            page.limit = u32::try_from(pages[0].len()).unwrap();
+                            let wire = request("message.inbox", Some(&args.agent_id), page);
+                            let frame = RequestFrame3::parse(&wire.to_string()).unwrap();
+                            let rows = list_page_at(&*fixture.harness.storage, owner(), &frame, at)
+                                .await?;
+                            serde_json::from_value(serde_json::to_value(rows).unwrap()).unwrap()
+                        }
+                        _ => {
+                            fixture
+                                .page("message.inbox", Some(&args.agent_id), page)
+                                .await?
+                        }
+                    };
+                    fixture.check_page(&answer, pages[fetches], fetches + 1 < pages.len());
+                    fetches += 1;
+                    resume.clone_from(&answer.next_cursor);
+                    instants.extend(answer.next_cursor.as_ref().map(instant));
+                    Ok(answer)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fetches, pages.len());
+            (listed, instants)
+        }
+
+        #[tokio::test]
+        async fn shortened_message_walk_resumes_id_pages_and_restores_save_order() {
+            let fixture = Fixture::participant().await;
+
+            let listed = walk_messages(
+                &fixture,
+                &[&["msg_a", "msg_b"], &["msg_d", "msg_e"], &["msg_f"]],
+            )
+            .await;
+
+            let save_order = fixture.messages(&["msg_f", "msg_d", "msg_a", "msg_b", "msg_e"]);
+            assert!(
+                listed == MessageList::All(save_order),
+                "every message of the participant once, in save order"
+            );
+        }
+
+        #[tokio::test]
+        async fn shortened_explicit_message_pages_keep_position_revision_and_cursor() {
+            let fixture = Fixture::participant().await;
+            let pages: [&[&str]; 3] = [&["msg_f", "msg_d"], &["msg_a", "msg_b"], &["msg_e"]];
+            let mut resume: Option<Cursor> = None;
+
+            for (index, ids) in pages.into_iter().enumerate() {
+                let mut calls = 0;
+                let listed = list_messages(
+                    MessageListArgs {
+                        agent_id: Some(me()),
+                    },
+                    ListFlags {
+                        limit: Some(3),
+                        cursor: resume.as_ref().map(|c| c.as_str().to_owned()),
+                    },
+                    async |args, page| {
+                        calls += 1;
+                        assert_eq!(page.sort, Sort::Default);
+                        assert_eq!(page.limit, 3);
+                        assert_eq!(page.cursor, resume);
+                        fixture
+                            .page("message.list", args.agent_id.as_ref(), page)
+                            .await
+                    },
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(calls, 1, "one fetch for an explicit page");
+                let MessageList::Page(page) = listed else {
+                    panic!("an explicit page keeps its metadata");
+                };
+                fixture.check_page(&page, ids, index < 2);
+                resume = page.next_cursor;
+            }
+        }
+
+        #[tokio::test]
+        async fn shortened_inbox_walk_returns_the_recipients_pending_messages_in_save_order() {
+            let fixture = Fixture::inbox().await;
+
+            let before = SystemClock.now_ms();
+            let (listed, instants) = walk_inbox(
+                &fixture,
+                &[&["msg_a", "msg_h"], &["msg_i", "msg_j"], &["msg_k"]],
+                None,
+            )
+            .await;
+            let after = SystemClock.now_ms();
+
+            let save_order = fixture.messages(&["msg_k", "msg_i", "msg_h", "msg_j", "msg_a"]);
+            assert!(
+                listed == MessageList::All(save_order),
+                "every pending unexpired message of the recipient once, in save order"
+            );
+            assert!((before..=after).contains(&instants[0]));
+            assert_eq!(instants, [instants[0]; 2], "one instant for the walk");
+        }
+
+        #[tokio::test]
+        async fn shortened_inbox_walk_keeps_rows_that_expired_after_its_first_page() {
+            let fixture = Fixture::inbox().await;
+
+            let (listed, instants) = walk_inbox(
+                &fixture,
+                &[
+                    &["msg_a", "msg_c"],
+                    &["msg_e", "msg_h"],
+                    &["msg_i", "msg_j"],
+                    &["msg_k"],
+                ],
+                Some(NOW),
+            )
+            .await;
+
+            assert_eq!(instants, [NOW; 3], "every cursor keeps the first instant");
+            let save_order = fixture.messages(&[
+                "msg_k", "msg_i", "msg_c", "msg_e", "msg_h", "msg_j", "msg_a",
+            ]);
+            assert!(
+                listed == MessageList::All(save_order),
+                "the walk evaluates expiry at its first instant"
+            );
+        }
+
+        #[tokio::test]
+        async fn shortened_explicit_inbox_pages_keep_position_revision_and_first_instant() {
+            let fixture = Fixture::inbox().await;
+            let pages: [&[&str]; 3] = [&["msg_k", "msg_i"], &["msg_h", "msg_j"], &["msg_a"]];
+            let mut resume: Option<Cursor> = None;
+            let mut instants = Vec::new();
+
+            for (index, ids) in pages.into_iter().enumerate() {
+                let mut calls = 0;
+                let listed = list_inbox(
+                    MessageInboxArgs { agent_id: me() },
+                    ListFlags {
+                        limit: Some(3),
+                        cursor: resume.as_ref().map(|c| c.as_str().to_owned()),
+                    },
+                    async |args, page| {
+                        calls += 1;
+                        assert_eq!(page.sort, Sort::Default);
+                        assert_eq!(page.limit, 3);
+                        assert_eq!(page.cursor, resume);
+                        fixture
+                            .page("message.inbox", Some(&args.agent_id), page)
+                            .await
+                    },
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(calls, 1, "one fetch for an explicit page");
+                let MessageList::Page(page) = listed else {
+                    panic!("an explicit page keeps its metadata");
+                };
+                fixture.check_page(&page, ids, index < 2);
+                instants.extend(page.next_cursor.as_ref().map(instant));
+                resume = page.next_cursor;
+            }
+
+            assert_eq!(instants, [instants[0]; 2], "one instant for all pages");
+        }
+
+        #[tokio::test]
+        async fn shortened_message_and_inbox_reads_write_no_delivery() {
+            let fixture = Fixture::inbox().await;
+
+            walk_messages(
+                &fixture,
+                &[
+                    &["msg_a", "msg_b"],
+                    &["msg_c", "msg_e"],
+                    &["msg_f", "msg_g"],
+                    &["msg_h", "msg_i"],
+                    &["msg_j", "msg_k"],
+                ],
+            )
+            .await;
+            // Last, so that no later read sees what this walk might write.
+            walk_inbox(
+                &fixture,
+                &[&["msg_a", "msg_h"], &["msg_i", "msg_j"], &["msg_k"]],
+                None,
+            )
+            .await;
+
+            assert!(
+                fixture.stored().await == fixture.rows,
+                "a read changed a stored message, its revision or its position"
+            );
+        }
+    }
+
     fn context_row(key: &str, value: &str) -> Entity {
         Entity::Context(ContextEntry {
             key: key.into(),
