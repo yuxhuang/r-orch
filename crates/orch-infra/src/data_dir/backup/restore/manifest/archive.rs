@@ -1,5 +1,5 @@
-//! The reader of a packed backup (R113, R114), before extraction. Nothing calls
-//! it, and it writes nothing.
+//! The reader of a packed backup (R113, R114). Nothing calls it. [`read`] writes
+//! nothing; [`unpack`] makes the same reading into new private scratch.
 //!
 //! The container is the narrow `ustar` profile of the spec's "Packed archive
 //! container": regular files and the layout's directories, with one `pax` `size`
@@ -26,9 +26,12 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::{File, Metadata},
+    io::Write,
     os::unix::fs::{FileExt, MetadataExt},
 };
 use tar::{Header, PaxExtensions};
+
+pub(crate) mod unpack;
 
 const BLOCK: u64 = 512;
 /// Payload bytes held at a time.
@@ -52,7 +55,7 @@ const PAX: u8 = b'x';
 /// restore.
 #[derive(Debug)]
 pub(crate) struct PackedBackup {
-    /// The descriptor that was read, for extraction from the same file.
+    /// The descriptor that was read.
     pub file: File,
     pub manifest: FullManifest,
     /// Of the manifest member's bytes, which were the ones admitted.
@@ -99,6 +102,48 @@ fn read_then(
     filesystem_bytes: u64,
     before_recheck: impl FnOnce(),
 ) -> Result<PackedBackup, DataDirError> {
+    let Admitted {
+        file,
+        opened,
+        bytes,
+        manifest,
+        payload_bytes,
+        manifest_digest,
+        next,
+    } = open(dir, name, available_bytes, filesystem_bytes)?;
+    drop(bytes);
+    walk(&file, next, opened.len(), owed(&manifest)?, |_, _| Ok(None))?;
+
+    before_recheck();
+    check_unchanged(&file, &opened)?;
+    Ok(PackedBackup {
+        file,
+        manifest,
+        manifest_digest,
+        payload_bytes,
+    })
+}
+
+/// An archive held open, its manifest admitted and no payload read.
+struct Admitted {
+    file: File,
+    /// As the file was when it was opened.
+    opened: Metadata,
+    /// The manifest member's bytes, which were the ones admitted.
+    bytes: Vec<u8>,
+    manifest: FullManifest,
+    payload_bytes: u64,
+    manifest_digest: BlobHash,
+    /// Offset of the header after the manifest.
+    next: u64,
+}
+
+fn open(
+    dir: &ConfinedDir,
+    name: &OsStr,
+    available_bytes: u64,
+    filesystem_bytes: u64,
+) -> Result<Admitted, DataDirError> {
     let file = dir.open_file(name, FileAccess::Untrusted)?;
     let opened = file.metadata().map_err(ConfinedError::from)?;
     let length = opened.len();
@@ -113,24 +158,46 @@ fn read_then(
             "manifest.json exceeds the packed archive byte limit",
         ));
     }
-    let mut at = first.end(length)?;
+    let next = first.end(length)?;
     let mut bytes = vec![0; first.size as usize];
     read_at(&file, &mut bytes, first.data)?;
     let (manifest, payload_bytes, manifest_digest) =
         admission::admit(&bytes, length, available_bytes, filesystem_bytes)?;
-    drop(bytes);
+    Ok(Admitted {
+        file,
+        opened,
+        bytes,
+        manifest,
+        payload_bytes,
+        manifest_digest,
+        next,
+    })
+}
 
-    let mut owed = owed(&manifest)?;
+/// Read every member from `at` to the end of the archive, and hold the members
+/// to `owed`, each once. `output` is asked for each one under the name that the
+/// manifest or the layout gave it, never the header's, and a file that it
+/// returns receives that member's payload as it is hashed.
+fn walk(
+    file: &File,
+    mut at: u64,
+    length: u64,
+    mut owed: BTreeMap<&str, Option<&Row>>,
+    mut output: impl FnMut(&str, Option<&Row>) -> Result<Option<File>, DataDirError>,
+) -> Result<(), DataDirError> {
     let mut buffer = vec![0; COPY];
-    while let Some(found) = member(&file, at, length)? {
-        let row = owed.remove(found.name.as_str()).ok_or_else(|| {
+    while let Some(found) = member(file, at, length)? {
+        let (name, row) = owed.remove_entry(found.name.as_str()).ok_or_else(|| {
             refused("the packed archive holds an entry the manifest does not owe, or one twice")
         })?;
         let wrong_kind = || refused("a packed archive entry is not the kind the layout states");
         match row {
-            None if found.kind == DIRECTORY && found.size == 0 => {}
+            None if found.kind == DIRECTORY && found.size == 0 => {
+                output(name, None)?;
+            }
             Some(row) if found.kind == FILE => {
-                verify_payload(&file, &found, row, length, &mut buffer)?;
+                let into = output(name, Some(row))?;
+                verify_payload(file, &found, row, length, &mut buffer, into)?;
             }
             _ => return Err(wrong_kind()),
         }
@@ -141,20 +208,15 @@ fn read_then(
             "the packed archive lacks a member that its manifest owes",
         ));
     }
-    drop(owed);
-    check_trailer(&file, at, length)?;
+    check_trailer(file, at, length)
+}
 
-    before_recheck();
+fn check_unchanged(file: &File, opened: &Metadata) -> Result<(), DataDirError> {
     let closing = file.metadata().map_err(ConfinedError::from)?;
-    if stamp(&opened) != stamp(&closing) {
+    if stamp(opened) != stamp(&closing) {
         return Err(refused("the packed archive changed while it was read"));
     }
-    Ok(PackedBackup {
-        file,
-        manifest,
-        manifest_digest,
-        payload_bytes,
-    })
+    Ok(())
 }
 
 /// Every member due after the manifest: a file with its row, or a directory of
@@ -185,6 +247,7 @@ fn verify_payload(
     row: &Row,
     length: u64,
     buffer: &mut [u8],
+    mut output: Option<File>,
 ) -> Result<(), DataDirError> {
     let differs = || {
         // The name is the layout's: admission accepted it.
@@ -202,11 +265,19 @@ fn verify_payload(
     while done < found.size {
         let step = (found.size - done).min(buffer.len() as u64) as usize;
         read_at(file, &mut buffer[..step], found.data + done)?;
+        if let Some(output) = &mut output {
+            output
+                .write_all(&buffer[..step])
+                .map_err(ConfinedError::from)?;
+        }
         digest.update(&buffer[..step]);
         done += step as u64;
     }
     if BlobHash::from_digest(digest.finalize().into()).to_string() != row.sha256 {
         return Err(differs());
+    }
+    if let Some(output) = output {
+        output.sync_all().map_err(ConfinedError::from)?;
     }
     Ok(())
 }
