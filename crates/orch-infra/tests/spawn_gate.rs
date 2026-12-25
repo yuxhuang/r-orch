@@ -848,9 +848,161 @@ fn assert_held_left_runs(crates: &Path) {
     );
 }
 
+// Observation paths through the real SQLite assembly. These grant no
+// constructor exception and are independent of BORROWERS.
+const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
+    (
+        "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
+        "#[test] fn a_saved_off_survives_a_joined_stop_and_a_new_runtime()",
+        "fixture_root(",
+        1,
+        1,
+    ),
+    (
+        "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
+        "#[test] fn a_saved_off_survives_a_joined_stop_and_a_new_runtime()",
+        "open(&path, lock(&path)).await",
+        3,
+        3,
+    ),
+    (
+        "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
+        "async fn open(root: &Path, data: Arc<DataDir>) -> NativeRuntime",
+        "NativeRuntime::build(",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "#[test] fn joined_owner_session_refuses_before_read_and_retires_on_disconnect()",
+        "exercise_session",
+        1,
+        2, // Includes the declaration.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "#[test] fn joined_owner_session_returns_one_bounded_status_frame()",
+        "exercise_bounded_status",
+        1,
+        2, // Includes the declaration.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "fn within<F: Future<Output = ()>>(exercise: impl FnOnce() -> F + Send + 'static)",
+        "exercise()",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "async fn exercise_session()",
+        "start(",
+        1,
+        3, // Includes the declaration and the status exercise's call.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "async fn exercise_bounded_status()",
+        "start(",
+        1,
+        3, // Includes the declaration and the session exercise's call.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "async fn start(root: &Path, data: &Path, served: &ServedProject) -> NativeRuntime",
+        "NativeRuntime::build(",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "#[test] fn off_dispatch_warning_is_absent_before_ten_minutes_and_open_at_ten()",
+        "within(exercise_ten_minute_boundary)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn exercise_ten_minute_boundary()",
+        "stopped_owner(",
+        1,
+        4,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "#[test] fn off_dispatch_warning_resolves_once_the_waiting_task_is_cancelled()",
+        "within(exercise_cancelled_work)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn exercise_cancelled_work()",
+        "stopped_owner(",
+        1,
+        4,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "#[test] fn unreadable_stored_warning_is_an_error_and_never_an_empty_queue()",
+        "within(exercise_unreadable_warning)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn exercise_unreadable_warning()",
+        "stopped_owner(",
+        1,
+        4,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn stopped_owner() -> Stopped",
+        "start(",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs",
+        "#[test] fn joined_status_reports_scoped_facts_and_preserves_the_seeded_records()",
+        "within(exercise_status_facts)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs",
+        "async fn exercise_status_facts()",
+        "start(",
+        1,
+        1,
+    ),
+];
+
+fn assert_joined_runtime_observations(crates: &Path) {
+    for &(path, header, site, body_count, file_count) in JOINED_RUNTIME_OBSERVATIONS {
+        let source = std::fs::read_to_string(crates.join(path)).unwrap();
+        let source = tokens(&source);
+        let header = tokens(header);
+        let header: Vec<_> = header.iter().map(String::as_str).collect();
+        let bodies = direct_bodies(&source, 0..source.len(), &header);
+        let [body] = bodies.as_slice() else {
+            panic!("{path}: expected one observation scope {header:?}");
+        };
+        let site = tokens(site);
+        let count = |scope: &[String]| scope.windows(site.len()).filter(|w| *w == site).count();
+        assert_eq!(
+            (count(&source[body.clone()]), count(&source)),
+            (body_count, file_count),
+            "{path}: changed observation site {site:?} in {header:?}"
+        );
+    }
+}
+
 #[test]
 fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    assert_joined_runtime_observations(crates);
     // The synthetic shell launch and the mkfifo path are invisible to the tokenizer.
     let coordinator = std::fs::read_to_string(crates.join(LIFECYCLE_COORDINATOR)).unwrap();
     let coordinator = tokens(&coordinator);

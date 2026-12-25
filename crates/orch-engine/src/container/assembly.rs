@@ -16,6 +16,8 @@ use orch_core::{
 };
 #[cfg(test)]
 use orch_infra::data_dir::DataDirError;
+#[cfg(test)]
+use orch_infra::sqlite::{ConnectionRole, SavedDispatchStore, open_connection};
 use orch_infra::{
     adapters::registry::AdapterRegistryFactory,
     data_dir::DataDir,
@@ -2716,6 +2718,9 @@ defaults:
         let _report = engine.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod joined_dispatch_tests;
 
 #[cfg(test)]
 mod outbound_tests;
