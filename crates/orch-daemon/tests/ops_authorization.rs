@@ -244,6 +244,7 @@ const DAEMON_OPERATIONS: &[(DaemonOperation, bool)] = &[
     (DaemonOperation::RecordEventGap, false),
     (DaemonOperation::PruneEvents, false),
     (DaemonOperation::ReadMetrics, false),
+    (DaemonOperation::ReadDbStatus, false),
 ];
 
 fn request(name: &str, args: &str) -> Request {
@@ -538,7 +539,9 @@ fn a_read_only_session_changes_nothing_through_a_port_operation() {
         );
         if matches!(
             operation,
-            DaemonOperation::ReadIntents | DaemonOperation::ReadMetrics
+            DaemonOperation::ReadIntents
+                | DaemonOperation::ReadMetrics
+                | DaemonOperation::ReadDbStatus
         ) {
             result.expect("a read");
         } else {
