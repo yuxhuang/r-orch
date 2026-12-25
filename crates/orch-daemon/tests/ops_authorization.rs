@@ -590,6 +590,55 @@ fn session_modes_and_the_mcp_allowlist_still_narrow_the_owner() {
     ask(&session(CallerKind::Agent, SessionMode::Normal), &cancel).expect("agent context");
 }
 
+/// AP3 preserves the 1.0 catalogue for agent sessions. The daemon-owned state spec
+/// preserves it for CLI, TUI and web sessions. Read-only mode still narrows each.
+#[test]
+fn every_1_0_operation_keeps_its_owner_sessions() {
+    // Later operations declare their own session rules (R54).
+    assert_eq!(OPERATIONS.len(), 111);
+    let listed: Vec<_> = OPERATIONS.iter().map(|(name, ..)| *name).collect();
+    let catalogue: Vec<_> = CATALOGUE.iter().map(|(name, _)| *name).collect();
+    assert_eq!(listed, catalogue);
+
+    let owner = owner("me", "p");
+    let mut wrong = Vec::new();
+    for ((name, args, _), (_, class)) in OPERATIONS.iter().zip(CATALOGUE) {
+        let request = request(name, args);
+        let in_read_only = *class == OpClass::Read
+            || matches!(*name, "subscribe" | "unsubscribe" | "request.cancel");
+        for kind in [
+            CallerKind::Cli,
+            CallerKind::Tui,
+            CallerKind::Web,
+            CallerKind::Agent,
+        ] {
+            for mode in [
+                SessionMode::Normal,
+                SessionMode::ReadOnly,
+                SessionMode::AllowDestructive,
+            ] {
+                let connection = session(kind, mode);
+                let result = authorize(
+                    &authority(&owner, &connection, None),
+                    Subject::Request(&request),
+                );
+                let expected = if mode != SessionMode::ReadOnly || in_read_only {
+                    Ok(())
+                } else {
+                    Err((ErrorCode::NotPermitted, Execution::NotExecuted))
+                };
+                let actual = result.map_err(|error| (error.code, error.execution));
+                if actual != expected {
+                    wrong.push(format!(
+                        "{name}, {kind:?}, {mode:?}: {actual:?}, expected {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_wire_request_without_a_session_is_refused() {
     let owner = owner("me", "p");
