@@ -166,8 +166,8 @@ pub(crate) mod events;
 mod read_pool;
 mod writer;
 pub use events::{
-    EventBatch, EventProducer, EventProducerOptions, Rejected, Submission, SubmitFailure,
-    TransactionReport,
+    CustodyClaim, CustodyOwner, EventBatch, EventProducer, EventProducerOptions, ProducerHeld,
+    RefusedRows, Rejected, Submission, SubmitFailure, TransactionReport,
 };
 pub use read_pool::{CheckpointObservation, ReadPool};
 pub use writer::contain::CallbackPanic;
@@ -316,7 +316,7 @@ mod non_task_cursor;
 )]
 mod storage;
 pub use storage::{
-    ImportTaskSession, RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt,
+    CustodyRefused, ImportTaskSession, RetainedWrite, SqliteStorage, StorageOptions, WriteAttempt,
     import_working_bytes,
 };
 

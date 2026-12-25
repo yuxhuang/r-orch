@@ -40,8 +40,9 @@ pub use retained::{RetainedWrite, WriteAttempt};
 #[cfg(test)]
 use super::open_connection;
 use super::{
-    ConnectionHandle, ConnectionRole, FailureSource, FailureState, ReadPool, Result, SqliteError,
-    SqliteMemory, Synchronous, Writer, WriterHandle, migrations, open_connection_with_memory,
+    ConnectionHandle, ConnectionRole, CustodyOwner, EventProducerOptions, FailureSource,
+    FailureState, ProducerHeld, ReadPool, Result, SqliteError, SqliteMemory, Synchronous, Writer,
+    WriterHandle, migrations, open_connection_with_memory,
     writer::WriterEnded,
     writer::wal::{Counted, WalLog},
 };
@@ -57,7 +58,7 @@ use orch_core::{
 };
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -529,6 +530,11 @@ struct Owner {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// See `SqliteStorage::stop_record_turn`.
     publication: Arc<tokio::sync::Mutex<()>>,
+    /// Set by the first retained event producer and never cleared.
+    producer: AtomicBool,
+    /// Set by `fail_next_read`; the next snapshot takes it and is refused.
+    #[cfg(any(test, feature = "test-support"))]
+    read_fault: AtomicBool,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
@@ -555,14 +561,33 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub struct SqliteStorage {
     owner: Arc<Owner>,
-    _life: Arc<ClientLife>,
+    /// `None` only in the handle that the custody producer holds: the storage's
+    /// own parts must not keep its workers running.
+    life: Option<Arc<ClientLife>>,
 }
 // Snapshot handles retain the reply state, not write admission. The last
 // Storage handle stops workers even when a client leaks a snapshot handle.
-struct ClientLife(Arc<Owner>);
+struct ClientLife {
+    owner: Arc<Owner>,
+    /// The one custody owner, made on first use. It goes with the last client.
+    custody: OnceLock<CustodyOwner>,
+    /// Held while the owner is made, so that simultaneous callers get one.
+    making: Mutex<()>,
+}
+
+/// Why a storage gave no custody owner.
+#[derive(Debug, thiserror::Error)]
+pub enum CustodyRefused {
+    /// The writer's one producer place was taken, and not by the owner: see
+    /// [`ProducerHeld`].
+    #[error(transparent)]
+    ProducerHeld(#[from] ProducerHeld),
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+}
 impl Drop for ClientLife {
     fn drop(&mut self) {
-        self.0.stop();
+        self.owner.stop();
     }
 }
 impl SqliteStorage {
@@ -574,6 +599,18 @@ impl SqliteStorage {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or(SqliteError::WriterClosed)
+    }
+
+    /// Refuse the next snapshot of this storage, asked through any handle, with
+    /// a backend error. For a test of the reread after a lost commit reply.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_read(&self) {
+        self.owner.read_fault.store(true, Ordering::SeqCst);
+    }
+    /// Whether the fault of `fail_next_read` still waits for a snapshot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_fault_pending(&self) -> bool {
+        self.owner.read_fault.load(Ordering::SeqCst)
     }
 
     pub fn open(data: Arc<DataDir>, options: StorageOptions) -> Result<Self> {
@@ -861,12 +898,19 @@ impl SqliteStorage {
                     stop,
                     thread: Mutex::new(Some(thread)),
                     publication: Arc::default(),
+                    producer: AtomicBool::new(false),
+                    #[cfg(any(test, feature = "test-support"))]
+                    read_fault: AtomicBool::new(false),
                     #[cfg(test)]
                     close_control,
                 });
                 Ok(Self {
                     owner: owner.clone(),
-                    _life: Arc::new(ClientLife(owner)),
+                    life: Some(Arc::new(ClientLife {
+                        owner,
+                        custody: OnceLock::new(),
+                        making: Mutex::new(()),
+                    })),
                 })
             }
             Err(error) => {
@@ -905,6 +949,43 @@ impl SqliteStorage {
     }
     pub fn failure_state(&self) -> FailureState {
         self.owner.shared.state.clone()
+    }
+    /// Take the writer's one producer place, shared by every handle. `true` for
+    /// the first caller only: nothing gives the place back.
+    pub(in crate::sqlite) fn take_producer_place(&self) -> bool {
+        !self.owner.producer.swap(true, Ordering::SeqCst)
+    }
+    /// The one custody owner of this storage (T16), made on the first call with
+    /// the storage's own writer and the producer's default limits. Every handle
+    /// answers with the same one. Disabled: nothing in production calls it.
+    /// Needs a Tokio runtime. Refused once the storage is closing, and when
+    /// another producer has taken the writer's one place (`ProducerHeld`).
+    pub fn custody_owner(&self) -> std::result::Result<&CustodyOwner, CustodyRefused> {
+        port(self.owner.shared.readable())?;
+        let life = self
+            .life
+            .as_ref()
+            .ok_or_else(|| backend("custody needs a client handle of the storage"))?;
+        if let Some(owner) = life.custody.get() {
+            return Ok(owner);
+        }
+        let _making = life
+            .making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(owner) = life.custody.get() {
+            return Ok(owner);
+        }
+        let producer_storage = Self {
+            owner: self.owner.clone(),
+            life: None,
+        };
+        let owner = CustodyOwner::new(
+            producer_storage,
+            self.owner.writer.clone(),
+            EventProducerOptions::default(),
+        )?;
+        Ok(life.custody.get_or_init(|| owner))
     }
     /// The writer's part of the ordered stop (R139). Admission is closed before
     /// the first wait and no blocking slot is waited for, so a busy executor
@@ -1353,6 +1434,10 @@ fn read_worker(
 }
 impl SqliteStorage {
     async fn snapshot(&self, caller: Caller) -> store::Result<Snapshot> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.owner.read_fault.swap(false, Ordering::SeqCst) {
+            return Err(backend("synthetic read fault"));
+        }
         port(self.owner.shared.readable())?;
         let observed = self.owner.shared.state.fatal_observations();
         let (commands, receiver) = mpsc::sync_channel(SNAPSHOT_CALL_CAPACITY);

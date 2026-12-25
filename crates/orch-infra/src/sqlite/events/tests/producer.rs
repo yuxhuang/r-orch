@@ -10,8 +10,8 @@
 //! a hang guard, not a latency target.
 
 use super::super::producer::{
-    EventBatch, EventProducer, EventProducerOptions, Expected, Rejected, Submission, SubmitFailure,
-    TransactionReport, accounted_bytes, encoded_events, rows_are_durable,
+    EventBatch, EventProducer, EventProducerOptions, Expected, ProducerHeld, Rejected, Submission,
+    SubmitFailure, TransactionReport, accounted_bytes, encoded_events, rows_are_durable,
 };
 use super::{event, owner};
 use crate::sqlite::{SqliteStorage, StorageOptions};
@@ -1058,13 +1058,11 @@ async fn closing_answers_what_waits_and_refuses_more() {
     let waiting = producer.submit(fx.batch("p", "run", 1..=5).await).unwrap();
     producer.flush().await;
     assert_eq!(waiting.await.unwrap(), counts(5, 0));
-    let late = fx.batch("p", "late", 1..=1).await;
     producer.close().await;
     assert_eq!(fx.stored("p", "run").await.len(), 5);
-    // A new producer on the same storage owns the lane again.
-    let again = fx.producer();
-    assert_eq!(again.submit(late).unwrap().await.unwrap(), counts(1, 0));
-    again.close().await;
+    // The stopped producer keeps the place: the storage takes no other.
+    let again = EventProducer::try_new(fx.storage.clone(), EventProducerOptions::default());
+    assert_eq!(again.err(), Some(ProducerHeld));
 }
 
 #[tokio::test]
@@ -1354,7 +1352,9 @@ async fn the_byte_limit_is_exact_and_a_batch_past_it_is_returned_whole() {
     );
     assert_eq!(producer.retained(), (0, 0, 0));
     producer.close().await;
-    // One byte less can never be admitted, however little waits.
+    // One byte less can never be admitted, however little waits. A storage
+    // takes one producer, so this half has a fixture of its own.
+    let mut fx = fixture();
     let other = fx.batch("p", "other", 1..=5).await;
     let held_other = accounted_bytes(&other);
     fx.options.byte_limit = held_other - 1;
@@ -1489,22 +1489,28 @@ async fn capacity_returns_after_completion_after_a_refusal_and_exactly_fills_aga
 
 // ---- The producer's task ends: nothing is left waiting (code review I1) ----
 
-/// A second producer on the same storage commits a batch: the writer that the
-/// first one used is healthy, and the failure was the task's, not the store's.
+/// The producer whose task panicked keeps the writer's place, so no second one
+/// is built. The writer itself still commits: the failure was the task's, not
+/// the store's.
 async fn the_writer_still_serves(fx: &Fixture) {
     assert!(fx.storage.failure_state().failure().is_none());
-    let next = EventProducer::new(fx.storage.clone(), EventProducerOptions::default());
+    let next = EventProducer::try_new(fx.storage.clone(), EventProducerOptions::default());
+    assert_eq!(next.err(), Some(ProducerHeld));
     let batch = fx.batch("p", "after", 1..=2).await;
-    assert_eq!(
-        answered(next.submit(batch).unwrap()).await.unwrap(),
-        counts(2, 0)
-    );
+    let (lineage, epoch, events) = (batch.lineage, batch.epoch, batch.events);
+    let appended = fx
+        .storage
+        .transaction(owner("p"), Lane::Events, move |unit| {
+            unit.append_events("after", &lineage, epoch, &events)
+        })
+        .await
+        .unwrap();
+    assert_eq!(appended, counts(2, 0));
     assert_eq!(fx.stored("p", "after").await.len(), 2);
     fx.storage
         .transaction(owner("p"), Lane::Maintenance, |_| Ok(()))
         .await
         .unwrap();
-    next.close().await;
 }
 
 #[tokio::test]
