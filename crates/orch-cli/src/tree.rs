@@ -20,15 +20,17 @@ use clap::{Args, Parser, Subcommand};
 ///
 /// Used by the pre-parse routing guard, which has to decide whether the first
 /// non-flag token is a real subcommand *before* clap sees the argv.
-pub const ALL_KNOWN_COMMANDS: [&str; 21] = [
+pub const ALL_KNOWN_COMMANDS: [&str; 22] = [
     "task", "agent", "status", "logs", "config", "context", "msg", "goal", "team", "org", "run",
-    "doctor", "tui", "serve", "web", "init", "update", "remote", "mcp", "daemon", "import",
+    "doctor", "tui", "serve", "web", "init", "update", "remote", "mcp", "daemon", "import", "db",
 ];
 
 /// Commands that bypass the legacy container guard. `daemon` performs its
-/// own discovery after parsing; `doctor` also
+/// own discovery after parsing, as does `db`, whose `--project` may name
+/// another directory; `doctor` also
 /// takes a container when a project exists.
-pub const CONTAINER_LESS_COMMANDS: [&str; 5] = ["init", "update", "doctor", "daemon", "import"];
+pub const CONTAINER_LESS_COMMANDS: [&str; 6] =
+    ["init", "update", "doctor", "daemon", "import", "db"];
 
 /// The version `--version` prints and the dashboard reports: this crate's own
 /// release version.
@@ -41,6 +43,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct Cli {
     /// Caller identity; supplied before the command to distinguish filter flags.
     pub agent: Option<String>,
+    /// The project `db` reads; refused with any other command.
+    pub project: Option<std::path::PathBuf>,
     pub json: bool,
     pub yaml: bool,
     pub quiet: bool,
@@ -67,6 +71,12 @@ struct RawCli {
         help = "Caller identity (overrides ORCH_AGENT_ID; place before the command)"
     )]
     agent: Option<String>,
+    #[arg(
+        long,
+        value_name = "path",
+        help = "Project directory for `db` (place before the command)"
+    )]
+    project: Option<std::path::PathBuf>,
     #[arg(long, global = true, help = "Output as JSON")]
     json: bool,
     #[arg(long, global = true, conflicts_with = "json", help = "Output as YAML")]
@@ -104,6 +114,7 @@ impl clap::FromArgMatches for Cli {
     fn from_arg_matches_mut(matches: &mut clap::ArgMatches) -> Result<Self, clap::Error> {
         let RawCli {
             agent,
+            project,
             json,
             yaml,
             quiet,
@@ -119,6 +130,7 @@ impl clap::FromArgMatches for Cli {
         }
         Ok(Cli {
             agent,
+            project,
             json,
             yaml,
             quiet,
@@ -187,6 +199,8 @@ pub enum Command {
     Import(crate::commands::import::ImportCmd),
     /// Check for updates and install the latest version
     Update(UpdateCmd),
+    /// Read the database status of a trial status server
+    Db(crate::commands::db::DbCmd),
 }
 
 impl Command {
@@ -214,6 +228,7 @@ impl Command {
             Command::Init(_) => "init",
             Command::Import(_) => "import",
             Command::Update(_) => "update",
+            Command::Db(_) => "db",
         }
     }
 }

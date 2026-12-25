@@ -561,6 +561,7 @@ const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
         "",
         "ClaudeAdapter::new(",
     ),
+    (DB_STATUS_TRIAL, "", "Server::start("),
 ];
 
 const PACK_WRITER: &str =
@@ -574,6 +575,7 @@ const PROTECTED_CUTS_SCENARIO: &str = "Scoped: each generation re-executes this 
      a watchdog, is waited for, and observes no other process";
 const WRITER_STOP: &str = "crates/orch-infra/src/sqlite/writer/tests/stop.rs";
 const R119_CONSENT: &str = "crates/orch-cli/tests/import_typed_consent.rs";
+const DB_STATUS_TRIAL: &str = "crates/orch-cli/tests/db_status_trial.rs";
 const R119_CHILD: &str = "Scoped: Project::launch starts only the fixture-owned import CLI \
      with a cleared environment, private temporary paths, a PTY and process group. Each wait \
      is bounded and the fixture kills and reaps its own child on failure.";
@@ -692,6 +694,14 @@ const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[
         "Scoped: a native held launch of a private fake claude and then its version \
      diagnostic, both with a private PATH and HOME in a cleared environment under a \
      30-second bound; it observes no other process",
+    ),
+    (
+        DB_STATUS_TRIAL,
+        "the_trial_server_and_command_line_report_a_copy_and_leave_the_original_unchanged",
+        "Scoped: it starts the import, trial server and command line with a cleared environment \
+     under its own temporary directory, bounds the wait for each, kills and reaps a child that \
+     outlives it and its server on failure, signals only that server and observes no other \
+     process",
     ),
 ];
 

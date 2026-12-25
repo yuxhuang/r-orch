@@ -7,6 +7,7 @@ pub mod agent;
 pub mod config;
 pub mod context;
 pub mod daemon;
+pub mod db;
 pub mod goal;
 pub mod init;
 pub mod msg;

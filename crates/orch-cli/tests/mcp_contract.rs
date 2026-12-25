@@ -201,6 +201,10 @@ const DISPOSITION: &[(&str, Disposition)] = &[
         Excluded("offline import is restricted to the owner; confirmation grants no MCP operation"),
     ),
     ("update", Excluded("host software management")),
+    (
+        "db status",
+        Excluded("status-only trial read, for the owner's command line alone"),
+    ),
 ];
 
 /// The global presentation flags (`global = true`) and nothing else. They are
@@ -535,6 +539,9 @@ LEAF import
   --yes flag
 LEAF update
   --check flag
+GROUP db
+LEAF db status
+  --socket required
 ";
 
 // ── normalisation ─────────────────────────────────────────────────────────

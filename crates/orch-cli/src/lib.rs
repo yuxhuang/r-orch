@@ -67,11 +67,15 @@ pub fn run() -> ExitCode {
             skip_identity = false;
             continue;
         }
-        if before_command && arg == "--agent" {
+        // Root options with a value: the value is not the subcommand.
+        if before_command && (arg == "--agent" || arg == "--project") {
             skip_identity = true;
             continue;
         }
-        if before_command && arg.to_string_lossy().starts_with("--agent=") {
+        if before_command
+            && (arg.to_string_lossy().starts_with("--agent=")
+                || arg.to_string_lossy().starts_with("--project="))
+        {
             continue;
         }
         if !arg.to_string_lossy().starts_with('-') {
@@ -144,6 +148,11 @@ fn dispatch_parsed(mut cli: Cli, env: EnvFlags, shape: ArgvShape) -> ExitCode {
     // `orch mcp` owns its runtime: its shutdown must be bounded, and nothing
     // of the ordinary command path may write to stdout.
     inherit_root_agent(&mut cli);
+    // Never silently ignored: only `db` reads it.
+    if cli.project.is_some() && !matches!(cli.command, Some(Command::Db(_))) {
+        print_error(&styles, "--project is accepted only by `db`", None);
+        return ExitCode::from(2);
+    }
     if let Some(Command::Mcp(args)) = &cli.command {
         return mcp::run(args, &styles);
     }
@@ -226,6 +235,12 @@ async fn dispatch(cli: &Cli, env: EnvFlags, shape: &ArgvShape) -> Result<ExitCod
     match &cli.command {
         Some(Command::Init(args)) => run_init(cli, env, &cwd, args).await,
         Some(Command::Import(args)) => Ok(commands::import::run(cli, args, &cwd).await),
+        Some(Command::Db(args)) => match &args.command {
+            Some(commands::db::DbSub::Status { socket }) => {
+                commands::db::status(cli, &cwd, socket).await
+            }
+            None => Ok(print_group_help(&["db"])),
+        },
         // Container-less: the version check reads no project state, so it
         // needs neither a project nor a daemon.
         Some(Command::Update(args)) => {

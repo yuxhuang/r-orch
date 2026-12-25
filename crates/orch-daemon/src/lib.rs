@@ -41,6 +41,8 @@ mod listener;
 pub mod ops;
 mod peer;
 mod session;
+mod status_only;
+pub use status_only::{StatusOnlyError, StatusOnlyOptions, serve_status_only};
 #[cfg(all(test, not(feature = "testing")))]
 #[path = "testing/output.rs"]
 mod test_output;
