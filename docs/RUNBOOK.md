@@ -2215,7 +2215,15 @@ Stop both daemons before you import, whatever the field says.
 
 **Draft #1156.** The catch-up write and verification repairs are implemented. Linux CI
 qualification is pending. A named local run whose process or group still exists also needs
-`--yes`, on a resume too (#1152).
+confirmation, including on resume. With terminal stdin and stderr on Linux, the CLI prints the findings
+after the first pass returns and releases its locks. Type `confirm import` within five minutes, including
+display time, or supply `--yes` on the command line. Dry runs and redirected stdin or stderr use `--yes`.
+The answer covers every explicit `--assume-stopped` name as `--yes` does, including a changed PID for a
+named run. It also authorizes preapproval when the source uses automatic approval, granting implicit trust
+to agents. The fresh pass checks the source, listener and destination again and asks no second question.
+New unnamed live or remote entries and missing names still refuse. An incorrect answer, EOF, timeout,
+SIGINT or SIGTERM while asking keeps the initial refusal. A retained destination may already have undergone
+the spec's permitted locked WAL/SHM housekeeping during preflight.
 
 When an unfinished destination contains an `assume_stopped` manifest row, an older
 importer that lacks the family refuses `--resume`. The import result reports

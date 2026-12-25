@@ -95,6 +95,19 @@ const PORT_REUSE_HELPERS: &[&str] = &["free_loopback_port()", "probe_reusable_pe
 /// stale and fails, so a deleted or fixed pattern cannot leave a lie behind.
 const LEDGER: &[(&str, Verdict)] = &[
     (
+        "crates/orch-cli/src/commands/import/consent.rs",
+        Verdict::Scoped(
+            "reopens only the current CLI's own terminal stdin and stderr via /proc/self/fd",
+        ),
+    ),
+    (
+        R119_CONSENT,
+        Verdict::Scoped(
+            "observes only the fixture's own import child's thread wait channels to establish \
+             that its private stdout pipe has stalled",
+        ),
+    ),
+    (
         "crates/orch-daemon/src/import.rs",
         Verdict::PerProcess(
             "the cfg(test) SERIAL and COMPLETION_PAUSE mutexes are local to each nextest process: \
@@ -529,11 +542,12 @@ const LEDGER: &[(&str, Verdict)] = &[
     ),
 ];
 
-/// Files whose tests start a process yet match no pattern below, so a LEDGER row
-/// would be stale: `(file, indent of its tests, the call that starts one)`.
-/// UNMATCHED_SPAWNERS must name the test around every such call in the file, so
-/// a missing row fails even when it was the file's last.
+/// Files whose test launch helpers need per-test classification:
+/// `(file, indent of its tests, the call that starts one)`. R119 also has a
+/// LEDGER row for its wait-channel observation. UNMATCHED_SPAWNERS must name
+/// the test around every launch call, even when it was the file's last.
 const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
+    (R119_CONSENT, "", ".launch("),
     (
         "crates/orch-infra/src/data_dir/stop_record.rs",
         "    ",
@@ -553,12 +567,67 @@ const PROTECTED_CUTS_SCENARIO: &str = "Scoped: each generation re-executes this 
      an exact selector, a cleared environment and a private temporary root, bounds itself with \
      a watchdog, is waited for, and observes no other process";
 const WRITER_STOP: &str = "crates/orch-infra/src/sqlite/writer/tests/stop.rs";
+const R119_CONSENT: &str = "crates/orch-cli/tests/import_typed_consent.rs";
+const R119_CHILD: &str = "Scoped: Project::launch starts only the fixture-owned import CLI \
+     with a cleared environment, private temporary paths, a PTY and process group. Each wait \
+     is bounded and the fixture kills and reaps its own child on failure.";
 const WRITER_SCENARIO: &str = "Scoped: in_scenario_child re-executes its own test binary with \
      an exact selector, a cleared environment and a private temporary root, bounds the wait, \
      kills and reaps the child, and observes no other process";
 
 /// The tests of those files: `(file, test, why it needs no entry)`.
 const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[
+    (
+        R119_CONSENT,
+        "an_explicitly_named_run_that_becomes_live_is_covered_without_a_second_question",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "fixed_phrase_restarts_after_unlock_and_covers_a_changed_named_pid_and_preapproval",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "wrong_partial_and_eof_answers_leave_the_source_unimported",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "interrupt_and_terminate_cancel_the_question",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "both_signals_exit_when_the_final_stdout_pipe_is_full",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "dry_run_redirection_and_hard_refusals_do_not_prompt",
+        R119_CHILD,
+    ),
+    (R119_CONSENT, "yes_confirms_without_asking", R119_CHILD),
+    (
+        R119_CONSENT,
+        "new_unnamed_local_remote_and_missing_names_refuse_the_second_pass",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "second_pass_rechecks_the_listener_and_destination",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "typed_consent_refuses_a_retargeted_alias_or_replaced_source_directory",
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "unfinished_resume_asks_again_after_releasing_the_retained_lock",
+        R119_CHILD,
+    ),
     (
         "crates/orch-infra/src/data_dir/stop_record.rs",
         "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
@@ -1268,10 +1337,20 @@ fn a_spawning_test_that_matches_no_pattern_is_named() {
             .iter()
             .find(|(file, _)| file == path)
             .unwrap_or_else(|| panic!("{path} is gone"));
-        assert!(
-            hits(lines).is_empty(),
-            "{path} now matches a pattern: classify it in LEDGER instead"
-        );
+        let found = hits(lines);
+        if *path == R119_CONSENT {
+            let observations: Vec<_> = found.iter().map(|line| lines[line - 1].trim()).collect();
+            assert_eq!(
+                observations,
+                [r#"let tasks = format!("/proc/{}/task", self.child.id());"#],
+                "{path}: only the fixture child's thread wait channels are classified"
+            );
+        } else {
+            assert!(
+                found.is_empty(),
+                "{path} now matches a pattern: classify it in LEDGER instead"
+            );
+        }
         let calls = |lines: &[String]| lines.iter().filter(|line| line.contains(call)).count();
         let mut named = BTreeMap::new();
         for (_, test, _) in UNMATCHED_SPAWNERS.iter().filter(|row| row.0 == *path) {

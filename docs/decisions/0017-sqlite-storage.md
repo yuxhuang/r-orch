@@ -690,7 +690,12 @@ retained statement's positive recording time, the same project's retained `state
 hash and that project's recovery proof for the run. It can detect inconsistent surviving
 rows. A wholly missing statement cannot be inferred. Completed replay can repair a missing
 pointer and creates no statements. A named local run whose process or group still exists
-needs `--yes` too (#1152; no typed prompt; Linux CI qualification is pending).
+needs confirmation. On Linux the CLI may ask for `confirm import` on terminal stdin and
+stderr after the initial refusal returns and releases its locks. The answer gives the
+same consent as `--yes` for the original names, including a named run whose PID or finding
+changes, and for R133 preapproval. The CLI discloses both before the answer. One fresh
+pass can refuse again and asks no second question. Dry runs and redirected terminal
+streams require `--yes` when confirmation is needed. Linux CI qualification is pending.
 
 The previous importer refuses an unfinished destination containing this family. To roll
 back, keep the unfinished destination intact and start a fresh import from the untouched
