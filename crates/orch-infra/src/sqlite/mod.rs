@@ -317,7 +317,7 @@ mod non_task_cursor;
 mod storage;
 pub use storage::{
     CustodyRefused, DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession, RetainedWrite,
-    SqliteStorage, StorageOptions, WriteAttempt, import_working_bytes,
+    SavedDispatchStore, SqliteStorage, StorageOptions, WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]
