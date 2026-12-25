@@ -628,7 +628,8 @@ fn assert_generation(fixture: &Fixture, staged: &Staged) {
 
 #[tokio::test]
 async fn a_full_backup_is_staged_beside_an_untouched_live_state() {
-    let fixture = Fixture::new().await;
+    let mut fixture = Fixture::new().await;
+    fixture.tamper("INSERT INTO daemon_config VALUES('dispatch','on',7)");
     let before = fixture.live();
     let old_lineage = text(&fixture.backup.join("orch.db"), LINEAGE);
     let staged = fixture.run().unwrap();
@@ -663,6 +664,13 @@ async fn a_full_backup_is_staged_beside_an_untouched_live_state() {
     }
 
     let database = staging.join("orch.db");
+    assert_eq!(
+        text(
+            &database,
+            "SELECT value || ':' || revision FROM daemon_config WHERE key='dispatch'"
+        ),
+        "off:8"
+    );
     assert_eq!(staged.number, 8);
     assert_generation(&fixture, &staged);
     assert_eq!(text(&database, LINEAGE), staged.lineage);
@@ -915,8 +923,10 @@ async fn a_failed_write_rolls_back_every_lease_run_and_the_lineage() {
         "BEFORE UPDATE ON runs",
         "BEFORE DELETE ON leases WHEN old.project_id='q'",
         "BEFORE UPDATE ON daemon_config",
+        "BEFORE UPDATE ON daemon_config WHEN new.key='dispatch'",
     ] {
         let mut fixture = Fixture::new().await;
+        fixture.tamper("INSERT INTO daemon_config VALUES('dispatch','on',7)");
         fixture.tamper(&format!(
             "CREATE TRIGGER synthetic {trigger} BEGIN SELECT RAISE(ABORT,'synthetic'); END"
         ));
@@ -927,6 +937,22 @@ async fn a_failed_write_rolls_back_every_lease_run_and_the_lineage() {
         assert_eq!(text(&database, LEASES), "2", "{trigger}");
         assert_eq!(text(&database, LINEAGE), lineage, "{trigger}");
         assert_eq!(text(&database, STATES), UNCHANGED_STATES, "{trigger}");
+        assert_eq!(
+            text(
+                &database,
+                "SELECT value || ':' || revision FROM daemon_config WHERE key='dispatch'"
+            ),
+            "on:7",
+            "{trigger}"
+        );
+        assert_eq!(
+            text(
+                &database,
+                "SELECT CAST(count(*) AS TEXT) FROM daemon_config WHERE key='generation'"
+            ),
+            "0",
+            "{trigger}"
+        );
     }
 }
 

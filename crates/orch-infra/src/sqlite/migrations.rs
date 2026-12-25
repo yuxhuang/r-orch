@@ -243,6 +243,17 @@ fn apply_migrations_inner(
         super::growth::rollback_journal(conn)?;
     }
     let scripts: Vec<String> = steps.iter().enumerate().map(|(i, sql)| format!("{sql};\nINSERT INTO schema_migrations(version, applied_at) VALUES({}, CAST(unixepoch('subsec') * 1000 AS INTEGER));", i+1)).collect();
+    // A new database has no saved state. For an upgrade, each committed
+    // step must leave dispatch off even if a later step or startup fails.
+    let reset_dispatch = move |tx: &rusqlite::Transaction<'_>| {
+        if version > 0 {
+            super::storage::save_dispatch_off(tx).map_err(|error| match error {
+                SqliteError::Sql(error) => error.into(),
+                error => rusqlite_migration::HookError::Hook(error.to_string()),
+            })?;
+        }
+        Ok(())
+    };
     let migrations = Migrations::new(
         scripts
             .iter()
@@ -255,33 +266,37 @@ fn apply_migrations_inner(
                     M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
                         refuse_lossy_tasks(tx)?;
                         tx.execute_batch(&sql)?;
-                        Ok(())
+                        reset_dispatch(tx)
                     })
                 } else if *step == AGENT_TEAM_RUN {
                     let sql = sql.clone();
                     M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
                         refuse_lossy_entities(tx)?;
                         tx.execute_batch(&sql)?;
-                        Ok(())
+                        reset_dispatch(tx)
                     })
                 } else if *step == CONTEXT_CONFIG_TEMPLATE_GOAL {
                     let sql = sql.clone();
                     M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
                         refuse_lossy_settings(tx)?;
                         tx.execute_batch(&sql)?;
-                        Ok(())
+                        reset_dispatch(tx)
                     })
                 } else if *step == MESSAGE_FORMAT {
                     let sql = sql.clone();
                     M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
                         refuse_lossy_messages(tx)?;
-                        apply_message_format(tx, &sql)
+                        apply_message_format(tx, &sql)?;
+                        reset_dispatch(tx)
                     })
                 } else if *step == RETRY_OCCURRENCES {
                     let sql = sql.clone();
                     M::up_with_hook("", move |tx: &rusqlite::Transaction<'_>| {
-                        retry_occurrences::apply(tx, &sql)
+                        retry_occurrences::apply(tx, &sql)?;
+                        reset_dispatch(tx)
                     })
+                } else if version > 0 {
+                    M::up_with_hook(sql, reset_dispatch)
                 } else {
                     M::up(sql)
                 }

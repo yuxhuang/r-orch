@@ -291,7 +291,7 @@ fn single_file(conn: &Connection) -> Result<()> {
 type Stamp = (String, String, Vec<(String, Lease)>);
 
 /// In one transaction: every lease ended and its run closed, a new lineage and a
-/// new generation. Then the checks, and a close that leaves no log.
+/// new generation, and dispatch saved off. Then checks and a close that leaves no log.
 fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Stamp> {
     let mut conn = Connection::open_with_flags(
         database,
@@ -317,6 +317,7 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=revision+1",
         [&generation],
     )?;
+    super::storage::save_dispatch_off(&tx)?;
     tx.commit()?;
     check(&conn, full)?;
     conn.close().map_err(|(_, error)| error)?;
