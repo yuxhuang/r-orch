@@ -1,9 +1,10 @@
 //! The maintenance driver's jobs over the steps that are built: event pruning,
-//! the removal of finished intents, request-key expiry, lease expiry and the
-//! write-ahead-log checkpoint. Inactive: nothing in the daemon builds one.
+//! the removal of finished intents, request-key, attention and lease expiry,
+//! and the write-ahead-log checkpoint. Inactive: nothing in the daemon builds one.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::clock::Clock;
@@ -13,7 +14,8 @@ use super::driver::{CheckpointTrigger, JobError, Jobs, Ran, WalSample};
 use super::jobs::wal::{Trigger, WalCheckpoint};
 use super::prune::{self, EventPruner, Retention};
 use super::timer::{Job, next_due_at};
-use super::{finished_intents, request_keys};
+use super::{attention_expiry, finished_intents, request_keys};
+use crate::attention::persist::Evaluator;
 
 /// From a completed removal of finished intents to the next (spec,
 /// "Maintenance jobs").
@@ -32,7 +34,8 @@ pub trait LeaseExpiry: Send + Sync {
     async fn pass(&self) -> Result<i64, JobError>;
 }
 
-/// Where the due times of the other jobs are kept. Nothing implements it yet.
+/// Where the due times of the other jobs are kept. The daemon supplies no
+/// implementation.
 #[async_trait]
 pub trait DueTimes: Send + Sync {
     /// Durably replace the due time of `job`.
@@ -55,6 +58,22 @@ pub struct Handlers {
 }
 
 impl Handlers {
+    /// Include expiry for the caller's queue (daemon-wide for an empty project).
+    /// Use the shared evaluator and bind `due` to that same queue. Deletion
+    /// commits before the driver saves the next time, so a refused save leaves
+    /// the old deadline eligible for another bounded pass.
+    pub fn with_attention_expiry<'a>(
+        &'a self,
+        evaluator: &'a Evaluator,
+        retention: Duration,
+    ) -> impl Jobs + 'a {
+        AttentionExpiry {
+            handlers: self,
+            evaluator,
+            retention,
+        }
+    }
+
     /// The due time after a delete of at most `limit` rows that took `deleted`.
     /// A full batch may have left some, so the job is due again at once: the
     /// driver paces it and starts older due work first.
@@ -71,6 +90,45 @@ impl Handlers {
             now
         };
         Ok(Ran::Completed { next_due_at })
+    }
+}
+
+struct AttentionExpiry<'a> {
+    handlers: &'a Handlers,
+    evaluator: &'a Evaluator,
+    retention: Duration,
+}
+
+#[async_trait]
+impl Jobs for AttentionExpiry<'_> {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        if job != Job::ExpireAttention {
+            return self.handlers.run(job).await;
+        }
+
+        let done = attention_expiry::step(
+            self.evaluator,
+            &self.handlers.caller.project,
+            self.handlers.clock.as_ref(),
+            self.retention,
+        )
+        .await?;
+        tracing::debug!(deleted = done.deleted, "attention.expire");
+        Ok(Ran::Completed {
+            next_due_at: done.next_due_at,
+        })
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        self.handlers.look().await
+    }
+
+    async fn checkpoint(&self, trigger: CheckpointTrigger) -> Result<i64, JobError> {
+        self.handlers.checkpoint(trigger).await
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.handlers.save_due(job, due_at).await
     }
 }
 
@@ -154,4 +212,4 @@ impl Jobs for Handlers {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

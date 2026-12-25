@@ -1,8 +1,7 @@
-//! The stored due times of `request_keys.expire` and `intents.perform` (R43),
-//! one `maintenance/<job>` row of `daemon_config` each. It is inactive: the
-//! daemon does not build it.
+//! Stored maintenance due times (R43), one row of `daemon_config` per
+//! daemon-wide job or attention queue. The daemon does not build this adapter.
 //!
-//! The rows are daemon-wide, and no diagnostic view shows them (R74). Lease
+//! No diagnostic view shows the rows (R74). Lease
 //! expiry keeps its due time in `maintenance_jobs`, not here.
 use super::daemon::Evidence;
 use super::*;
@@ -17,15 +16,25 @@ const VALUE_BYTES: i64 = 20;
 pub enum DueJob {
     ExpireRequestKeys,
     PerformIntents,
+    /// The caller's project queue, or the daemon-wide queue for an empty project.
+    ExpireAttention,
 }
 
 impl DueJob {
-    const ALL: [Self; 2] = [Self::ExpireRequestKeys, Self::PerformIntents];
+    const ALL: [Self; 3] = [
+        Self::ExpireRequestKeys,
+        Self::PerformIntents,
+        Self::ExpireAttention,
+    ];
 
-    fn key(self) -> &'static str {
+    fn key(self, project: &str) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::ExpireRequestKeys => "maintenance/request_keys.expire",
-            Self::PerformIntents => "maintenance/intents.perform",
+            Self::ExpireRequestKeys => "maintenance/request_keys.expire".into(),
+            Self::PerformIntents => "maintenance/intents.perform".into(),
+            Self::ExpireAttention if project.is_empty() => "maintenance/attention.expire".into(),
+            Self::ExpireAttention => {
+                format!("maintenance/attention.expire/project/{project}").into()
+            }
         }
     }
 }
@@ -47,15 +56,15 @@ struct Change {
 
 /// The read-back of one save after an unknown COMMIT.
 struct DueEvidence {
-    job: DueJob,
+    key: Arc<str>,
     change: Arc<OnceLock<Change>>,
 }
 
 #[async_trait]
 impl Evidence for DueEvidence {
     async fn committed(&self, snapshot: &Snapshot) -> store::Result<bool> {
-        let job = self.job;
-        let found = snapshot.call(move |view| read(view.tx, job)).await?;
+        let key = self.key.clone();
+        let found = snapshot.call(move |view| read(view.tx, &key)).await?;
         // Only a unit that returned reaches COMMIT, and it has staged this.
         let change = self
             .change
@@ -73,7 +82,7 @@ impl Evidence for DueEvidence {
     }
 }
 
-/// The due times of the two jobs, bound to one storage and to the local owner
+/// Due times bound to one storage and to the local owner
 /// that composition supplies. Only [`SqliteStorage::due_times`] makes one, and
 /// neither operation takes a caller.
 #[derive(Clone)]
@@ -84,7 +93,7 @@ pub struct DueTimeStore {
 
 impl SqliteStorage {
     /// `caller` must be an owner. Any other principal is refused here, before
-    /// anything is admitted. Its project does not select the rows.
+    /// anything is admitted. Its project selects only the attention queue.
     pub fn due_times(&self, caller: Caller) -> store::Result<DueTimeStore> {
         super::outbound::owner(&caller)?;
         Ok(DueTimeStore {
@@ -95,16 +104,17 @@ impl SqliteStorage {
 }
 
 impl DueTimeStore {
-    /// The stored due times, both from one committed snapshot. Only a job
-    /// without a row is absent: damage in either row refuses the whole read.
+    /// The stored due times from one committed snapshot. Only a job
+    /// without a row is absent: damage in a selected row refuses the whole read.
     pub async fn load(&self) -> store::Result<BTreeMap<DueJob, i64>> {
+        let project = self.caller.project.clone();
         self.storage
             .snapshot(self.caller.clone())
             .await?
-            .call(|view| {
+            .call(move |view| {
                 let mut due = BTreeMap::new();
                 for job in DueJob::ALL {
-                    if let Some(row) = read(view.tx, job)? {
+                    if let Some(row) = read(view.tx, &job.key(&project))? {
                         due.insert(job, row.due_at);
                     }
                 }
@@ -120,6 +130,8 @@ impl DueTimeStore {
     /// An error does not prove that nothing was stored: load again, or save the
     /// same time again.
     pub async fn save(&self, job: DueJob, due_at: i64) -> store::Result<()> {
+        let key: Arc<str> = Arc::from(job.key(&self.caller.project).as_ref());
+        let write_key = key.clone();
         let change = Arc::new(OnceLock::new());
         let staged = change.clone();
         let (result, _) = self
@@ -129,10 +141,10 @@ impl DueTimeStore {
                 store::Lane::Maintenance,
                 Box::new(move |unit| {
                     // The writer runs a unit once, so nothing is staged twice.
-                    let _ = staged.set(unit.replace_due(job, due_at)?);
+                    let _ = staged.set(unit.replace_due(&write_key, due_at)?);
                     Ok(())
                 }),
-                Arc::new(DueEvidence { job, change }),
+                Arc::new(DueEvidence { key, change }),
             )
             .await;
         result
@@ -141,15 +153,15 @@ impl DueTimeStore {
 
 impl Unit<'_, '_> {
     /// Damage and an exhausted revision refuse the replacement and keep the row.
-    fn replace_due(&mut self, job: DueJob, due_at: i64) -> store::Result<Change> {
+    fn replace_due(&mut self, key: &str, due_at: i64) -> store::Result<Change> {
         port(self.ensure_committable())?;
-        let result = replace(self.tx, job, due_at);
+        let result = replace(self.tx, key, due_at);
         self.observed(result)
     }
 }
 
-fn replace(tx: &Transaction<'_>, job: DueJob, due_at: i64) -> Result<Change> {
-    let before = read(tx, job)?;
+fn replace(tx: &Transaction<'_>, key: &str, due_at: i64) -> Result<Change> {
+    let before = read(tx, key)?;
     if let Some(row) = before
         && row.due_at == due_at
     {
@@ -165,7 +177,7 @@ fn replace(tx: &Transaction<'_>, job: DueJob, due_at: i64) -> Result<Change> {
     tx.execute(
         "INSERT INTO daemon_config(key, value, revision) VALUES(?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, revision = excluded.revision",
-        params![job.key(), due_at.to_string(), revision],
+        params![key, due_at.to_string(), revision],
     )?;
     Ok(Change {
         before,
@@ -175,12 +187,12 @@ fn replace(tx: &Transaction<'_>, job: DueJob, due_at: i64) -> Result<Change> {
 
 /// `None` only when the row is absent. Anything but a canonical decimal `i64`
 /// at a positive revision is damage.
-fn read(tx: &Transaction<'_>, job: DueJob) -> Result<Option<Row>> {
+fn read(tx: &Transaction<'_>, key: &str) -> Result<Option<Row>> {
     let stored = tx
         .query_row(
             "SELECT CASE WHEN octet_length(value) <= ?2 THEN value END, revision
                FROM daemon_config WHERE key = ?1",
-            params![job.key(), VALUE_BYTES],
+            params![key, VALUE_BYTES],
             |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?;
@@ -255,7 +267,7 @@ mod tests {
             self.raw()
                 .execute(
                     "INSERT OR REPLACE INTO daemon_config(key, value, revision) VALUES(?1, ?2, ?3)",
-                    params![job.key(), value, revision],
+                    params![job.key("p").as_ref(), value, revision],
                 )
                 .unwrap();
         }
@@ -264,7 +276,7 @@ mod tests {
             self.raw()
                 .query_row(
                     "SELECT value, revision FROM daemon_config WHERE key = ?1",
-                    [job.key()],
+                    [job.key("p").as_ref()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
@@ -277,7 +289,7 @@ mod tests {
             self.raw()
                 .query_row(
                     "SELECT hex(value), revision FROM daemon_config WHERE key = ?1",
-                    [job.key()],
+                    [job.key("p").as_ref()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap()
@@ -400,7 +412,7 @@ mod tests {
                 .raw()
                 .execute(
                     "UPDATE daemon_config SET value = CAST(x'35ff' AS TEXT) WHERE key = ?1",
-                    [job.key()],
+                    [job.key("p").as_ref()],
                 )
                 .unwrap();
             // The revision is still that of the last case above.
@@ -425,7 +437,10 @@ mod tests {
             assert_eq!(fixture.encoded(job), unreadable, "after the other save");
             fixture
                 .raw()
-                .execute("DELETE FROM daemon_config WHERE key = ?1", [job.key()])
+                .execute(
+                    "DELETE FROM daemon_config WHERE key = ?1",
+                    [job.key("p").as_ref()],
+                )
                 .unwrap();
         }
         fixture.close().await;
@@ -622,7 +637,7 @@ mod tests {
                     tx.execute_batch("COMMIT").unwrap();
                     tx.execute(
                         "UPDATE daemon_config SET value = ?1 WHERE key = ?2",
-                        [found, KEYS.key()],
+                        [found, KEYS.key("p").as_ref()],
                     )
                     .unwrap();
                     Some(Err(rusqlite::Error::SqliteFailure(
