@@ -30,6 +30,8 @@ mod restart;
 #[cfg(test)]
 pub(in crate::sqlite) mod restart_tests;
 mod retained;
+mod status;
+pub use status::DatabaseStatus;
 #[cfg(test)]
 mod tests;
 pub(in crate::sqlite) mod view;

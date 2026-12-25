@@ -8,9 +8,9 @@
 use std::future::Future;
 
 use orch_core::store::wal::WalStore;
-use orch_core::store::{Caller, Storage, StoreError};
+use orch_core::store::{self, Caller, StoreError};
 
-use super::{DbStatus, DbStatusError, Origin, execute, permit};
+use super::{DatabaseFacts, DbStatus, DbStatusError, Origin, execute, permit};
 
 /// A check of R73 that a walk which reached its end did not make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub enum Unchecked {
     Blobs,
 }
 
-/// What one verification established. Counts only, as in [`DbStatus`].
+/// What one verification established. Counts only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verification {
     /// No verification ran.
@@ -65,7 +65,8 @@ pub enum Outcome {
 }
 
 /// A verification and the status read after it. They are separate reads: nothing
-/// here shows that they saw one state of the database.
+/// here shows that they saw one state of the database. A change or a new failure
+/// can land between them, so no outcome says that the database is healthy now.
 #[derive(Debug)]
 pub struct Report {
     pub verification: Verification,
@@ -98,24 +99,25 @@ impl Report {
 
 /// Runs `verify` and then reads the status, for the local owner alone: anyone
 /// else is refused before `verify` is called. Damage ends the report before the
-/// status is read. A status read that fails is kept in the report, so that it
-/// does not discard what the verification found.
-pub async fn execute_verified<F>(
-    storage: &dyn Storage,
+/// log is sampled and before `read` is called. A status read that fails is kept
+/// in the report, so that it does not discard what the verification found.
+pub async fn execute_verified<V, F>(
     wal: &dyn WalStore,
     caller: Caller,
     origin: Origin,
-    verify: impl FnOnce() -> F,
+    verify: impl FnOnce() -> V,
+    read: impl FnOnce(Caller) -> F,
 ) -> Result<Report, DbStatusError>
 where
-    F: Future<Output = Verification>,
+    V: Future<Output = Verification>,
+    F: Future<Output = store::Result<DatabaseFacts>>,
 {
     permit(&caller, origin)?;
     let verification = verify().await;
     let status = if verification == Verification::Damaged {
         Facts::NotRead
     } else {
-        match execute(storage, wal, caller, origin).await {
+        match execute(wal, caller, origin, read).await {
             Ok(status) => Facts::Read(status),
             Err(DbStatusError::Store(error)) => Facts::Failed(error),
             Err(refusal @ DbStatusError::NotPermitted) => return Err(refusal),
