@@ -625,6 +625,16 @@ fn reviewed_fixture_scope(
     Some(scope)
 }
 
+// The R37 cancel before the acknowledgement builds no `Command`: its shell
+// child starts through the native held manager inside the shared
+// `run_with_attempts`, so no count here sees it. The row is the test, the call
+// it makes to that helper and the helper's launch.
+const HELD_BEFORE_ACKNOWLEDGEMENT: (&str, &str, &str) = (
+    "a_cancel_before_the_acknowledgement_numbers_no_later_line",
+    r#"run_with_attempts(kind, "pi", "pi", &body, 1, Interrupt::CancelEarly)"#,
+    "let (manager, work, seal) = real(root.path());",
+);
+
 #[test]
 fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -661,6 +671,33 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
         1,
         "the reviewed R37 fixture starts one background writer"
     );
+    let (test, call, launch) = HELD_BEFORE_ACKNOWLEDGEMENT;
+    let usage = tokens(&usage);
+    let header = tokens(&format!("#[tokio::test] async fn {test}()"));
+    let header: Vec<_> = header.iter().map(String::as_str).collect();
+    let [body] = &direct_bodies(&usage, 0..usage.len(), &header)[..] else {
+        panic!("{test} is not a tokio test of the R37 file");
+    };
+    let helper = tokens("async fn run_with_attempts(");
+    let at = usage
+        .windows(helper.len())
+        .position(|w| w == helper)
+        .expect("the R37 file has its shared launch helper");
+    let open = at + usage[at..].iter().position(|s| s == "{").unwrap();
+    for (within, site) in [
+        (body.clone(), call),
+        (open + 1..closing(&usage, open), launch),
+    ] {
+        let site = tokens(site);
+        assert_eq!(
+            usage[within]
+                .windows(site.len())
+                .filter(|w| *w == site)
+                .count(),
+            1,
+            "{test} has one reviewed launch path: {site:?}"
+        );
+    }
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap() {
         let src = entry.unwrap().path().join("src");
