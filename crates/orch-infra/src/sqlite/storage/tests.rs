@@ -2361,3 +2361,307 @@ async fn database_facts_only_query_pragmas_and_bound_each_failure() {
         storage.close().await.unwrap();
     }
 }
+
+/// The status an independent connection leads one to expect of a `Normal` writer.
+fn expected_status(fixture: &rusqlite::Connection, tasks: u64) -> DatabaseStatus {
+    DatabaseStatus {
+        tasks,
+        schema_version: fixture
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        journal_mode: fixture
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap(),
+        writer_sync: Synchronous::Normal,
+    }
+}
+
+#[tokio::test]
+async fn database_status_reports_the_writers_mode_while_the_reader_uses_the_opposite_one() {
+    for (mode, writer, reader) in [
+        (Synchronous::Normal, 1_i64, 2_i64),
+        (Synchronous::Full, 2, 1),
+    ] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let (send, mut observed) = oneshot::channel();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                synchronous: mode,
+                read_connections: 1,
+                writer_setup: Some(Box::new(move |conn| {
+                    let value = conn
+                        .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                        .unwrap();
+                    send.send(value).unwrap();
+                })),
+                reader_setup: Some(Box::new(move |conn| {
+                    conn.pragma_update(None, "synchronous", reader).unwrap();
+                })),
+                ..without_admission_expiry()
+            },
+        )
+        .unwrap();
+        assert_eq!(observed.try_recv().unwrap(), writer, "writer {mode:?}");
+
+        let status = storage.database_status(owner()).await.unwrap();
+
+        assert_eq!(status.writer_sync, mode);
+        // The only reader, which served the status, holds the other mode.
+        let snapshot = storage.snapshot(owner()).await.unwrap();
+        let held = snapshot
+            .call(|v| {
+                Ok(v.tx.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(held, reader, "reader beside {mode:?}");
+        drop(snapshot);
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn database_status_reads_the_pinned_snapshot_and_not_the_present() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&storage, owner(), "first").await;
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    let old = expected_status(&fixture, 1);
+
+    let pinned = storage.snapshot(owner()).await.unwrap();
+    create_count_task(&storage, owner(), "late").await;
+    // Another number than the binary's shows that the persisted one is read.
+    let later = old.schema_version + 1;
+    fixture.pragma_update(None, "user_version", later).unwrap();
+
+    assert_eq!(
+        status::read(&pinned, Synchronous::Normal).await.unwrap(),
+        old
+    );
+    drop(pinned);
+    assert_eq!(
+        storage.database_status(owner()).await.unwrap(),
+        expected_status(&fixture, 2)
+    );
+    assert_eq!(expected_status(&fixture, 2).schema_version, later);
+
+    // A project with no task is a zero that was counted, beside the same facts.
+    let empty = Caller {
+        project: "empty".into(),
+        ..owner()
+    };
+    assert_eq!(
+        storage.database_status(empty).await.unwrap(),
+        expected_status(&fixture, 0)
+    );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_status_refuses_a_worker_or_task_before_a_snapshot_opens() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let storage = SqliteStorage::open(Arc::new(data), without_admission_expiry()).unwrap();
+    storage.close().await.unwrap();
+
+    for principal in [
+        Principal::Worker {
+            identity: "worker".into(),
+        },
+        Principal::Task {
+            identity: "task".into(),
+            task: "tsk_a".into(),
+            run: "run_a".into(),
+            lineage: "lineage".into(),
+            epoch: 1,
+        },
+    ] {
+        let caller = Caller {
+            principal,
+            ..owner()
+        };
+        let error = storage.database_status(caller).await.unwrap_err();
+        assert!(matches!(error, StoreError::Unrepresentable), "{error}");
+    }
+    // The owner reaches admission and finds the storage closed, so each refusal
+    // above came before it.
+    assert_eq!(
+        storage
+            .database_status(owner())
+            .await
+            .unwrap_err()
+            .to_string(),
+        backend("SQLite writer is closed").to_string()
+    );
+}
+
+#[tokio::test]
+async fn database_status_of_an_unfinished_import_is_an_error_and_not_partial_facts() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&storage, owner(), "task").await;
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    fixture
+        .execute(
+            "INSERT INTO daemon_config VALUES (?1, ?2, 1)",
+            ["import:p", r#"{"status":"unfinished"}"#],
+        )
+        .unwrap();
+
+    assert_eq!(
+        storage
+            .database_status(owner())
+            .await
+            .unwrap_err()
+            .to_string(),
+        backend("SQLite storage operation failed").to_string()
+    );
+    assert!(storage.failure_state().failure().is_none());
+    assert!(storage.admits_writes());
+    // The marker is the project's, not the database's.
+    let other = Caller {
+        project: "other".into(),
+        ..owner()
+    };
+    assert_eq!(storage.database_status(other).await.unwrap().tasks, 0);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_status_counts_a_task_with_damaged_details_and_a_read_still_detects_it() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&storage, owner(), "damaged").await;
+    create_count_task(&storage, owner(), "healthy").await;
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    assert_eq!(
+        fixture
+            .execute(
+                "DELETE FROM task_details WHERE project_id = ? AND task_id = ?",
+                ["p", "damaged"]
+            )
+            .unwrap(),
+        1
+    );
+    drop(fixture);
+
+    // The count reads no detail, so it neither finds the damage nor latches.
+    assert_eq!(storage.database_status(owner()).await.unwrap().tasks, 2);
+    assert!(storage.failure_state().failure().is_none());
+    assert!(storage.admits_writes());
+
+    let snapshot = storage.snapshot(owner()).await.unwrap();
+    assert_eq!(
+        snapshot
+            .get(EntityKind::Task, "damaged")
+            .await
+            .unwrap_err()
+            .to_string(),
+        backend("storage_unavailable").to_string()
+    );
+    drop(snapshot);
+    assert_eq!(
+        storage.failure_state().failure().unwrap().source,
+        FailureSource::Reader
+    );
+    assert!(!storage.admits_writes());
+    // A latch set before it does not refuse the status (issue 389).
+    assert_eq!(storage.database_status(owner()).await.unwrap().tasks, 2);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn database_status_bounds_each_refused_probe_and_returns_no_part_of_the_status() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    for denied in ["tasks", "user_version", "journal_mode"] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let deny = Arc::new(AtomicBool::new(true));
+        let denying = deny.clone();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                read_connections: 1,
+                reader_setup: Some(Box::new(move |connection| {
+                    let denying = denying.clone();
+                    connection
+                        .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                            AuthAction::Read {
+                                table_name: name, ..
+                            }
+                            | AuthAction::Pragma {
+                                pragma_name: name, ..
+                            } if name == denied && denying.load(Ordering::SeqCst) => {
+                                Authorization::Deny
+                            }
+                            _ => Authorization::Allow,
+                        }))
+                        .unwrap();
+                })),
+                ..without_admission_expiry()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            storage
+                .database_status(owner())
+                .await
+                .unwrap_err()
+                .to_string(),
+            backend("SQLite storage operation failed").to_string(),
+            "denied {denied}"
+        );
+        assert!(storage.failure_state().failure().is_none());
+        assert!(storage.admits_writes());
+
+        // The same probes answer once they are allowed.
+        deny.store(false, Ordering::SeqCst);
+        assert_eq!(storage.database_status(owner()).await.unwrap().tasks, 0);
+        storage.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn database_status_that_detects_corruption_latches_the_writer() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let seed = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    create_count_task(&seed, owner(), "task").await;
+    seed.close().await.unwrap();
+
+    // As for the aggregate's own control: damage every Task b-tree of the
+    // closed fixture, so that any index the planner selects is corrupt.
+    let fixture = rusqlite::Connection::open(data.database_path()).unwrap();
+    let roots = fixture
+        .prepare("SELECT name FROM sqlite_schema WHERE tbl_name = 'tasks'")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(fixture);
+    assert!(roots.iter().any(|name| name == "tasks"));
+    for name in roots {
+        crate::sqlite::corrupt_root_page(&data, &name);
+    }
+
+    let storage = SqliteStorage::open(data, without_admission_expiry()).unwrap();
+    assert!(storage.admits_writes());
+    assert_eq!(
+        storage
+            .database_status(owner())
+            .await
+            .unwrap_err()
+            .to_string(),
+        backend("storage_unavailable").to_string()
+    );
+    assert_eq!(
+        storage.failure_state().failure().unwrap().source,
+        FailureSource::Reader
+    );
+    assert!(!storage.admits_writes());
+    storage.close().await.unwrap();
+}
