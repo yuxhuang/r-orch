@@ -31,7 +31,7 @@ use crate::orchestrator::tick::epoch_ms_from_iso;
 #[cfg(test)]
 use crate::review_runner::{ReviewRunner, ReviewRunnerOptions, all_passed, format_report};
 
-mod custody;
+pub(in crate::orchestrator) mod custody;
 mod tap_bound;
 #[cfg(test)]
 mod tap_bound_tests;

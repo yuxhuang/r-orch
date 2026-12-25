@@ -1064,6 +1064,40 @@ fn owning_binary(path: &str) -> Option<&str> {
         .flatten()
 }
 
+/// A spawning test of [`R37_USAGE`] that the file's LEDGER row does not speak
+/// for, and that UNMATCHED_SPAWNERS cannot take: the file matches a pattern.
+/// `(test, the call that starts its child, why it needs no entry)`.
+const PRE_ACKNOWLEDGEMENT_SPAWNER: (&str, &str, &str) = (
+    "a_cancel_before_the_acknowledgement_numbers_no_later_line",
+    r#"run_with_attempts(kind, "pi", "pi", &body, 1, Interrupt::CancelEarly)"#,
+    "Scoped: run_with_attempts starts the test's own shell child through the native held \
+     manager with a sealed PATH under a private temporary root; the fixture requires that \
+     child's reap proof and observes no other process",
+);
+
+/// Keeps [`PRE_ACKNOWLEDGEMENT_SPAWNER`] on the test that it names.
+fn assert_pre_acknowledgement_spawner(lines: &[String]) {
+    let (test, call, _) = PRE_ACKNOWLEDGEMENT_SPAWNER;
+    let header = format!("async fn {test}() {{");
+    let start = lines
+        .windows(2)
+        .position(|pair| pair[0] == "#[tokio::test]" && pair[1] == header)
+        .unwrap_or_else(|| panic!("{R37_USAGE}: {test} is not a test there"));
+    let calls = lines[start..]
+        .iter()
+        .take_while(|line| *line != "}")
+        .filter(|line| line.contains(call))
+        .count();
+    assert_eq!(
+        calls, 1,
+        "{R37_USAGE}: {test} no longer makes its one launch, so its row is stale"
+    );
+    assert!(
+        !CONFIG.contains(test),
+        "{R37_USAGE}: {test} is Scoped, so .config/nextest.toml must not name it"
+    );
+}
+
 #[test]
 fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
     let files = sources(&workspace());
@@ -1115,6 +1149,7 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 [".observe(writer_pid)", ".observe(writer_pid)"],
                 "only the two reviewed samples of the fixture's own writer are classified"
             );
+            assert_pre_acknowledgement_spawner(lines);
         }
         if path == WATCH_SHUTDOWN {
             let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();

@@ -1,7 +1,8 @@
 //! The collector half of claim custody (R61, R63, R129): bounded retention,
 //! safe diagnostics, the usage that freezes at stream end and what a loss puts
 //! into the finish record. Disabled: nothing outside the tests constructs it,
-//! and the live collector beside it is unchanged.
+//! and the live collector beside it is unchanged. R37's inactive route reaches
+//! the seam through [`CustodyInventory`], which leaves the usage to the run.
 //!
 //! # Seam with the custody owner
 //!
@@ -40,13 +41,18 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use orch_core::adapter::{AdapterTestResult, AgentEvent};
 use orch_core::store::events::SequencedEvent;
+use orch_core::store::leases::Lease;
+use orch_core::store::{Caller, StoreError};
 use orch_core::usage::RunUsage;
 use orch_domain::RunEvent;
 
-use self::buffer::{ClaimBuffer, Offered, OutOfOrder};
-use self::handle::{ClaimCustody, Outstanding};
+use self::buffer::{AGGREGATE_BYTES, Budget, Claim, ClaimBuffer, Offered, OutOfOrder};
+use self::handle::Outstanding;
+pub(in crate::orchestrator) use self::handle::{ClaimCustody, Handover, Refused};
 use super::{ObservedUsage, UsageSeed};
 use crate::container::finish_spool::port::FinishRecord;
 
@@ -139,5 +145,67 @@ impl CustodyCollector {
         custody.seal()?;
         self.buffer.seal();
         Ok(())
+    }
+}
+
+/// The aggregate that the claims of one runtime share (R63).
+#[derive(Clone)]
+pub(in crate::orchestrator) struct CustodyBudget(Arc<Budget>);
+
+impl Default for CustodyBudget {
+    fn default() -> Self {
+        Self(Budget::new(AGGREGATE_BYTES))
+    }
+}
+
+/// One claim's bounded inventory and the handle that settles it.
+pub(in crate::orchestrator) struct CustodyInventory {
+    buffer: ClaimBuffer,
+    custody: Box<dyn ClaimCustody>,
+    outstanding: Outstanding,
+}
+
+impl CustodyInventory {
+    /// `lease` is the stored one and `high` is what the owner took it at.
+    pub(in crate::orchestrator) fn new(
+        caller: &Caller,
+        lease: &Lease,
+        budget: &CustodyBudget,
+        high: u64,
+        custody: Box<dyn ClaimCustody>,
+    ) -> Self {
+        Self {
+            buffer: ClaimBuffer::new(Claim::new(caller, lease), budget.0.clone(), high),
+            custody,
+            outstanding: Outstanding::default(),
+        }
+    }
+
+    /// Rows and loss intervals that are still in memory.
+    #[cfg(test)]
+    pub(in crate::orchestrator) fn held(&self) -> usize {
+        self.buffer.len() + self.buffer.pending_losses()
+    }
+
+    /// Number one line through the owner and keep it.
+    pub(in crate::orchestrator) fn keep(
+        &mut self,
+        event: RunEvent,
+    ) -> orch_core::store::Result<u64> {
+        let seq = self.custody.number().ok_or(StoreError::CounterExhausted)?;
+        self.buffer
+            .offer(Ok(SequencedEvent { seq, event }))
+            .map_err(|OutOfOrder| StoreError::Unrepresentable)?;
+        Ok(seq)
+    }
+
+    /// The cut, then a row or a gap for every number up to it. After an error
+    /// or a dropped wait the inventory is still here and the next call goes on.
+    pub(in crate::orchestrator) async fn settle(&mut self) -> orch_core::store::Result<()> {
+        self.custody.seal()?;
+        self.buffer.seal();
+        self.outstanding
+            .drain(&mut self.buffer, self.custody.as_mut())
+            .await
     }
 }
