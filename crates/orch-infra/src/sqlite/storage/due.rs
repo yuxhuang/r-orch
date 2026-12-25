@@ -271,6 +271,18 @@ mod tests {
                 .unwrap()
         }
 
+        /// The stored bytes in hex and the revision. It also reads a value
+        /// that is not text.
+        fn encoded(&self, job: DueJob) -> (String, i64) {
+            self.raw()
+                .query_row(
+                    "SELECT hex(value), revision FROM daemon_config WHERE key = ?1",
+                    [job.key()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        }
+
         async fn close(self) {
             self.storage.close().await.unwrap();
         }
@@ -315,6 +327,33 @@ mod tests {
         fixture.close().await;
     }
 
+    /// The mapped answer to a stored value that cannot be converted. A refused
+    /// admission or an expired snapshot answers differently.
+    const UNCONVERTED: &str = "SQLite storage operation failed";
+
+    /// The attempts that one storage operation gets while it is refused.
+    const ADMISSION_ATTEMPTS: usize = 5;
+
+    /// The storage answers `overloaded` to a call that it did not admit in time,
+    /// as it may on a busy host. Ask again, up to [`ADMISSION_ATTEMPTS`] times.
+    /// Every other outcome is returned at once, and `overloaded` to the last
+    /// attempt fails the test, also where any error would satisfy the caller.
+    async fn admitted<T, F>(
+        what: impl std::fmt::Debug,
+        operation: impl Fn() -> F,
+    ) -> store::Result<T>
+    where
+        F: Future<Output = store::Result<T>>,
+    {
+        for _ in 0..ADMISSION_ATTEMPTS {
+            match operation().await {
+                Err(StoreError::Backend(error)) if error.to_string() == "overloaded" => {}
+                outcome => return outcome,
+            }
+        }
+        panic!("{what:?}: overloaded in all {ADMISSION_ATTEMPTS} attempts");
+    }
+
     #[tokio::test]
     async fn a_damaged_row_is_refused_and_never_overwritten() {
         let fixture = fixture();
@@ -338,14 +377,16 @@ mod tests {
             for (value, revision) in damaged {
                 fixture.put(job, value, revision);
                 let label = (job, &value[..value.len().min(24)], revision);
-                let error = fixture.due.load().await.unwrap_err().to_string();
+                let loaded = admitted(label, || fixture.due.load()).await;
+                let error = loaded.unwrap_err().to_string();
                 assert!(
                     error.contains("damaged maintenance due time"),
                     "{label:?}: {error}"
                 );
                 // Also the time that the damaged row seems to hold already.
                 for due_at in [5, 6] {
-                    let error = fixture.due.save(job, due_at).await.unwrap_err();
+                    let saved = admitted((label, due_at), || fixture.due.save(job, due_at)).await;
+                    let error = saved.unwrap_err();
                     assert!(
                         error.to_string().contains("damaged maintenance due time"),
                         "{label:?}: {error}"
@@ -362,20 +403,26 @@ mod tests {
                     [job.key()],
                 )
                 .unwrap();
-            assert!(fixture.due.load().await.is_err(), "{job:?}");
-            assert!(fixture.due.save(job, 5).await.is_err(), "{job:?}");
-            let bytes: String = fixture
-                .raw()
-                .query_row(
-                    "SELECT hex(value) FROM daemon_config WHERE key = ?1",
-                    [job.key()],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(bytes, "35FF", "{job:?}");
+            // The revision is still that of the last case above.
+            let unreadable = ("35FF".to_owned(), -1);
+            assert_eq!(fixture.encoded(job), unreadable, "{job:?}");
+            let loaded = admitted(job, || fixture.due.load()).await;
+            assert!(
+                matches!(&loaded, Err(StoreError::Backend(error)) if error.to_string() == UNCONVERTED),
+                "load of {job:?}: {loaded:?}"
+            );
+            let saved = admitted(job, || fixture.due.save(job, 5)).await;
+            assert!(
+                matches!(&saved, Err(StoreError::Backend(error)) if error.to_string() == UNCONVERTED),
+                "save of {job:?}: {saved:?}"
+            );
+            assert_eq!(fixture.encoded(job), unreadable, "refused {job:?}");
             // Damage in one row does not refuse a save of the other.
-            fixture.due.save(other, 8).await.unwrap();
+            admitted(other, || fixture.due.save(other, 8))
+                .await
+                .unwrap();
             assert_eq!(fixture.row(other), stored("8", 4));
+            assert_eq!(fixture.encoded(job), unreadable, "after the other save");
             fixture
                 .raw()
                 .execute("DELETE FROM daemon_config WHERE key = ?1", [job.key()])

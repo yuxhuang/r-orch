@@ -590,15 +590,20 @@ mod bounded_replies {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    use orch_cli::list_paging::{WalkError, walk_all};
+    use orch_cli::list_paging::agent::{AgentList, list_agents};
+    use orch_cli::list_paging::order::Row;
+    use orch_cli::list_paging::{ListFlags, WALK_PAGE_LIMIT, WalkError, walk_all};
     use orch_client::{ClientError, Project, protocol3::invoke_with_transport};
     use orch_core::storage::ContextEntry;
-    use orch_core::store::{Caller, Entity, Lane, StorageExt};
+    use orch_core::store::{Caller, Entity, EntityKind, Lane, StorageExt};
+    use orch_core::test_support::make_agent;
     use orch_daemon::ops::OpContext;
     use orch_daemon::ops::authorization::Authority;
     use orch_daemon::ops::protocol3::{dispatch_get_reply, dispatch_list_reply};
-    use orch_domain::{Goal, Task};
+    use orch_domain::remote::RemoteRef;
+    use orch_domain::{Agent, Goal, Task};
     use orch_infra::sqlite::SqliteStorage;
+    use orch_infra::storage::agent::host_capability;
     use orch_proto::bounded::{BoundedString, Id};
     use orch_proto::error::{ErrorBody, ErrorCode, Execution};
     use orch_proto::frame::MAX_FRAME_BYTES;
@@ -607,7 +612,7 @@ mod bounded_replies {
     };
     use orch_proto::ndjson::{self, FrameReader};
     use orch_proto::ops::results::GoalView;
-    use orch_proto::v3::page::{Cursor, Page};
+    use orch_proto::v3::page::{Cursor, Page, PageArgs, Position, Sort};
     use orch_proto::v3::response::ErrFrame3;
     use orch_proto::v3::revision::Versioned;
     use orch_proto::v3::{PROTOCOL, request::RequestFrame3, time};
@@ -808,6 +813,137 @@ mod bounded_replies {
             serde_json::to_value(view).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+
+    async fn typed_agent_page(
+        harness: &Harness,
+        page: PageArgs,
+    ) -> Result<Page<Row<Agent>>, ErrorBody> {
+        let mut args = json!({"limit": page.limit, "with_count": page.with_count});
+        if page.sort != Sort::Default {
+            args["sort"] = json!(page.sort);
+        }
+        if let Some(cursor) = page.cursor {
+            args["cursor"] = json!(cursor.as_str());
+        }
+        let ok = harness
+            .read(json!({"id": 1, "req": {"op": "agent.list", "args": args}}))
+            .await?;
+        Ok(serde_json::from_str(&ok).unwrap())
+    }
+
+    #[tokio::test]
+    async fn shortened_sqlite_agent_pages_resume_and_restore_save_order() {
+        // Each escaped role fits one frame, while two cannot. The unescaped
+        // text of all three roles would fit, and both limits exceed one row.
+        let role = "\n\"\\é".repeat(67_000);
+        assert!(3 * role.len() < MAX_FRAME_BYTES);
+        let encoded_role = serde_json::to_vec(&role).unwrap().len();
+        assert!(encoded_role < MAX_FRAME_BYTES && 2 * encoded_role > MAX_FRAME_BYTES);
+
+        let [a, b, c] = ["agt_a", "agt_b", "agt_c"].map(|id| Agent {
+            id: id.into(),
+            name: id.into(),
+            role: Some(role.clone()),
+            capabilities: vec!["synthetic-stored-cap".into()],
+            ..make_agent()
+        });
+        let mut c = c;
+        c.remote = Some(RemoteRef {
+            alias: "synthetic-peer".into(),
+            online: true,
+        });
+        c.capabilities = vec!["synthetic-peer-cap".into()];
+        let harness = Harness::new(
+            [&b, &c, &a]
+                .into_iter()
+                .map(|agent| Entity::Agent(Box::new(agent.clone())))
+                .collect(),
+        )
+        .await;
+        let save_metadata = harness
+            .storage
+            .transaction(super::owner(), Lane::Entities, |unit| {
+                let b = unit.get(EntityKind::Agent, "agt_b")?.unwrap();
+                let b = unit.move_to_end(EntityKind::Agent, "agt_b", b.revision)?;
+                let c = unit.get(EntityKind::Agent, "agt_c")?.unwrap();
+                let a = unit.get(EntityKind::Agent, "agt_a")?.unwrap();
+                Ok([c, a, b].map(|row| (row.position, row.revision.get())))
+            })
+            .await
+            .unwrap();
+
+        let [a, b] = [a, b].map(|mut agent| {
+            agent.capabilities = vec![host_capability()];
+            agent
+        });
+        let mut fetches = 0;
+        let mut continuation = None;
+        let listed = list_agents(ListFlags::default(), async |args| {
+            assert_eq!(args.sort, Sort::Id);
+            assert_eq!(args.limit, WALK_PAGE_LIMIT);
+            assert_eq!(args.cursor, continuation);
+            let expected = [&a, &b, &c][fetches];
+            let page = typed_agent_page(&harness, args).await?;
+            assert_eq!(
+                page.items.len(),
+                1,
+                "the encoded byte limit shortens the page"
+            );
+            assert_eq!(page.items[0].entity.entity.id, expected.id);
+            fetches += 1;
+            assert_eq!(page.next_cursor.is_some(), fetches < 3);
+            continuation.clone_from(&page.next_cursor);
+            Ok(page)
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetches, 3);
+        let AgentList::All(agents) = listed else {
+            panic!("the default list must return plain agents");
+        };
+        let save_order = [c, a, b];
+        assert!(
+            agents == save_order,
+            "the complete list must preserve every field and capability in save order"
+        );
+
+        let mut resume = None;
+        for (index, (expected, (position, revision))) in
+            save_order.iter().zip(save_metadata).enumerate()
+        {
+            let mut calls = 0;
+            let flags = ListFlags {
+                limit: Some(3),
+                cursor: resume
+                    .as_ref()
+                    .map(|cursor: &Cursor| cursor.as_str().to_owned()),
+            };
+            let listed = list_agents(flags, async |args| {
+                calls += 1;
+                assert_eq!(args.sort, Sort::Default);
+                assert_eq!(args.limit, 3);
+                assert_eq!(args.cursor, resume);
+                typed_agent_page(&harness, args).await
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls, 1, "one fetch per explicit page");
+            let AgentList::Page(page) = listed else {
+                panic!("an explicit page must keep its metadata");
+            };
+            assert_eq!(page.items.len(), 1, "explicit pages share the byte limit");
+            let item = &page.items[0];
+            assert!(
+                item.entity.entity == *expected,
+                "unexpected agent on page {index}"
+            );
+            assert_eq!(item.entity.position.map(Position::get), Some(position));
+            assert_eq!(item.revision.get(), revision);
+            assert_eq!(page.total, None);
+            assert_eq!(page.next_cursor.is_some(), index < 2);
+            resume = page.next_cursor;
+        }
     }
 
     async fn typed_context_page(

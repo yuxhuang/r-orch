@@ -10,6 +10,7 @@
 mod tui_support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use orch_cli::tui::DaemonBackend;
@@ -1278,15 +1279,246 @@ async fn a_refresh_reads_the_daemons_current_state_every_time() {
 
 // ── no daemon (goal row 3; spec R4–R6) ───────────────────────────────────
 
-/// The daemon going away under an open dashboard ends the session: the next
-/// call fails, the loss latch holds the frozen message, and the draw loop's
-/// stop flag is up so `tui::command` can show the no-daemon screen. Nothing
-/// is retried and nothing is started.
+const LOSS_TIMEOUT: Duration = Duration::from_secs(10);
+const DAEMON_UNREACHABLE: &str = "the orch daemon is no longer reachable";
+// The request deadline records the same warning as a lost reply, so the two
+// waits on a lost reply, for the relay and for the call, must end before it.
+const _: () =
+    assert!(2 * LOSS_TIMEOUT.as_secs() < orch_cli::tui::backend::REQUEST_TIMEOUT.as_secs());
+
+#[derive(Clone, Copy)]
+enum LostLane {
+    Observation,
+    MutationReply,
+}
+
+/// Gate only the selected lane. Both lanes still use the synthetic daemon for
+/// handshake and bootstrap, and the eager history connection can finish normally.
+async fn launch_with_loss_gate(
+    daemon: &TestDaemon,
+    lane: LostLane,
+) -> (DaemonBackend, Arc<AtomicBool>, LossGate) {
+    use std::sync::atomic::AtomicUsize;
+
+    let target = match lane {
+        LostLane::Observation => 0,
+        LostLane::MutationReply => 1,
+    };
+    let opened = AtomicUsize::new(0);
+    let config = daemon.client_config();
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let connector = orch_cli::tui::Connector::new(daemon.root().to_path_buf(), false, move || {
+        // Launch subscribes first, opens the foreground client second, and
+        // starts history only after bootstrap.
+        let gated = opened.fetch_add(1, Ordering::Relaxed) == target;
+        let config = config.clone();
+        let send = send.clone();
+        Box::pin(async move {
+            if !gated {
+                return orch_client::Client::connect(&config).await;
+            }
+            let project = config.project().expect("synthetic project");
+            let socket = config.socket.as_ref().expect("fixture socket");
+            assert_eq!(socket.parent(), config.test_socket_root.as_deref());
+            let server = tokio::net::UnixStream::connect(socket)
+                .await
+                .expect("synthetic daemon socket");
+            let (client, relay) = tokio::io::duplex(65536);
+            let (trigger, triggered) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(relay_until_loss(lane, relay, server, triggered));
+            send.send(LossGate {
+                trigger: Some(trigger),
+                task,
+            })
+            .unwrap_or_else(|_| panic!("loss gate receiver dropped before launch"));
+            orch_client::Client::from_stream(project, client, config.caller, config.mode).await
+        })
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let backend = DaemonBackend::launch(
+        connector,
+        "9.9.9",
+        daemon.root().to_path_buf(),
+        Arc::clone(&stop),
+    )
+    .await
+    .expect("launch");
+    let gate = receive.try_recv().expect("selected transport was gated");
+    (backend, stop, gate)
+}
+
+struct LossGate {
+    trigger: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LossGate {
+    async fn arm(&mut self) {
+        let (ready, armed) = tokio::sync::oneshot::channel();
+        self.trigger
+            .take()
+            .expect("trigger once")
+            .send(ready)
+            .unwrap();
+        tokio::time::timeout(LOSS_TIMEOUT, armed)
+            .await
+            .expect("relay armed the loss")
+            .expect("relay acknowledged the trigger");
+    }
+
+    async fn join(&mut self) {
+        tokio::time::timeout(LOSS_TIMEOUT, &mut self.task)
+            .await
+            .expect("gated relay closed")
+            .expect("gated relay succeeded");
+    }
+}
+
+impl Drop for LossGate {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn relay_until_loss(
+    lane: LostLane,
+    mut relay: tokio::io::DuplexStream,
+    mut server: tokio::net::UnixStream,
+    triggered: tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>>,
+) {
+    use orch_proto::{frame::MAX_FRAME_BYTES, ndjson::FrameReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let ready = tokio::select! {
+        result = triggered => result.expect("test triggered the loss gate"),
+        result = tokio::io::copy_bidirectional(&mut relay, &mut server) => {
+            panic!("gated connection closed before the test triggered loss: {result:?}");
+        }
+    };
+    ready.send(()).expect("test is waiting for the gate");
+    if matches!(lane, LostLane::MutationReply) {
+        // The test arms the relay after bootstrap and waits for readiness
+        // before sending the mutation, so no request bytes are in transit
+        // when the bidirectional copy is cancelled.
+        let mut request = FrameReader::new(BufReader::new(&mut relay))
+            .read_line(MAX_FRAME_BYTES)
+            .await
+            .expect("read mutation frame")
+            .expect("mutation frame");
+        request.push(b'\n');
+        server.write_all(&request).await.expect("forward mutation");
+        FrameReader::new(BufReader::new(&mut server))
+            .read_line(MAX_FRAME_BYTES)
+            .await
+            .expect("read daemon reply")
+            .expect("daemon replied to mutation");
+    }
+    // EOF reaches only the gated client. In the mutation case the daemon
+    // has replied, but the client has received none of that reply.
+}
+
+async fn wait_for_session_stop(stop: &AtomicBool) {
+    tokio::time::timeout(LOSS_TIMEOUT, async {
+        while !stop.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the draw loop stopped without a foreground call");
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_daemon_going_away_ends_the_session_with_the_frozen_message() {
+async fn observation_loss_first_freezes_the_restart_message() {
     let temp = project_tree().await;
     let daemon = TestDaemon::start_default(temp.path()).await;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (backend, stop, mut gate) = launch_with_loss_gate(&daemon, LostLane::Observation).await;
+    gate.arm().await;
+    gate.join().await;
+    wait_for_session_stop(&stop).await;
+
+    let expected = format!(
+        "  ✕ No orch daemon is running for {} (connection lost)\n    Start it with: orch daemon start",
+        daemon.root().display()
+    );
+    let loss = backend.session_loss();
+    assert_eq!(loss.failure().as_deref(), Some(expected.as_str()));
+
+    let (backend, later) = on_draw_thread(backend, |backend| backend.refresh_tasks()).await;
+    assert_eq!(later.unwrap_err(), DAEMON_UNREACHABLE);
+    assert_eq!(loss.failure().as_deref(), Some(expected.as_str()));
+    drop(backend);
+    tokio::time::timeout(LOSS_TIMEOUT, daemon.shutdown())
+        .await
+        .expect("synthetic daemon shut down");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutation_reply_lost_first_freezes_the_unknown_outcome_warning() {
+    const TITLE: &str = "Synthetic task with a lost reply";
+
+    let temp = project_tree().await;
+    let daemon = TestDaemon::start_default(temp.path()).await;
+    let (backend, stop, mut gate) = launch_with_loss_gate(&daemon, LostLane::MutationReply).await;
+    gate.arm().await;
+
+    let call = tokio::spawn(on_draw_thread(backend, |backend| {
+        backend.create_task(TITLE, CreateTaskOpts::default())
+    }));
+    gate.join().await;
+    let (backend, result) = tokio::time::timeout(LOSS_TIMEOUT, call)
+        .await
+        .expect("the draw call ended on the lost reply")
+        .expect("draw call task");
+    assert_eq!(result.unwrap_err(), DAEMON_UNREACHABLE);
+    assert!(stop.load(Ordering::SeqCst));
+    let expected = format!(
+        "  ✕ Cannot confirm the orch request outcome for {} (request outcome unknown)\n    the request may have been applied; inspect state before retrying.",
+        daemon.root().display()
+    );
+    let loss = backend.session_loss();
+    assert_eq!(loss.failure().as_deref(), Some(expected.as_str()));
+
+    let (backend, later) = on_draw_thread(backend, |backend| {
+        backend.create_task(TITLE, CreateTaskOpts::default())
+    })
+    .await;
+    assert_eq!(later.unwrap_err(), DAEMON_UNREACHABLE);
+    let tasks = daemon
+        .task_service
+        .list(&Default::default())
+        .await
+        .expect("inspect daemon state after loss");
+    let titles: Vec<_> = tasks.iter().map(|task| task.title.as_str()).collect();
+    assert_eq!(titles, [TITLE], "the lost mutation applied only once");
+    assert_eq!(loss.failure().as_deref(), Some(expected.as_str()));
+    drop(backend);
+    tokio::time::timeout(LOSS_TIMEOUT, daemon.shutdown())
+        .await
+        .expect("synthetic daemon shut down");
+}
+
+#[test]
+fn session_loss_keeps_the_first_record_after_a_late_failure_in_either_order() {
+    use orch_cli::tui::backend::SessionLoss;
+    use orch_proto::error::NoDaemonDetail;
+
+    let render =
+        |detail| orch_client::NoDaemon::no_daemon("synthetic-project", detail).render(false);
+    let observation = render(NoDaemonDetail::ConnectionLost);
+    let mutation = render(NoDaemonDetail::RequestOutcomeUnknown);
+    for (first, late) in [(&observation, &mutation), (&mutation, &observation)] {
+        let loss = SessionLoss::new(Arc::new(AtomicBool::new(false)));
+        loss.record(first.clone());
+        loss.record(late.clone());
+        assert_eq!(loss.failure().as_ref(), Some(first));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_shutdown_stops_the_session_without_a_foreground_call() {
+    let temp = project_tree().await;
+    let daemon = TestDaemon::start_default(temp.path()).await;
+    let stop = Arc::new(AtomicBool::new(false));
     let backend = DaemonBackend::launch(
         daemon.connector(),
         "9.9.9",
@@ -1295,38 +1527,18 @@ async fn the_daemon_going_away_ends_the_session_with_the_frozen_message() {
     )
     .await
     .expect("launch");
-    let root = daemon.root().display().to_string();
     let loss = backend.session_loss();
-    daemon.shutdown().await;
+    tokio::time::timeout(LOSS_TIMEOUT, daemon.shutdown())
+        .await
+        .expect("synthetic daemon shut down");
+    // Observation and eager history are both allowed to report shutdown.
+    // Their relative order is irrelevant to whether an idle dashboard stops.
+    wait_for_session_stop(&stop).await;
+    let first = loss.failure().expect("shutdown recorded a session failure");
 
-    let (backend, refreshed) = on_draw_thread(backend, |backend| backend.refresh_tasks()).await;
-    let refreshed = refreshed.expect_err("a call after the daemon stopped succeeded");
-    eprintln!("after stop: {refreshed}");
-    // The feed notices too, even with no call in flight.
-    for _ in 0..300 {
-        if stop.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        stop.load(std::sync::atomic::Ordering::SeqCst),
-        "the draw loop was not stopped"
-    );
-    let message = loss.failure().expect("the loss is recorded");
-    assert!(
-        message.starts_with(&format!("  ✕ No orch daemon is running for {root} (")),
-        "{message}"
-    );
-    assert!(
-        message.ends_with("Start it with: orch daemon start"),
-        "{message}"
-    );
-
-    // Every later call fails fast without touching a socket.
     let (_backend, later) = on_draw_thread(backend, |backend| backend.refresh_goals()).await;
-    assert_eq!(later.unwrap_err(), "the orch daemon is no longer reachable");
-    drop(temp);
+    assert_eq!(later.unwrap_err(), DAEMON_UNREACHABLE);
+    assert_eq!(loss.failure().as_deref(), Some(first.as_str()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
