@@ -23,25 +23,26 @@ const FIXTURE_TASK: &str = "tsk_session";
 const ADDITIONAL_TASK: &str = "tsk_status_scope";
 
 fn reopen_storage(data: &Path) -> SqliteStorage {
-    let dir = Arc::new(DataDir::acquire(data, &holder()).unwrap());
-    SqliteStorage::open(dir, StorageOptions::default()).unwrap()
+    let dir =
+        Arc::new(DataDir::acquire(data, &holder()).expect("no one else holds the data directory"));
+    SqliteStorage::open(dir, StorageOptions::default()).expect("the fixture database opens")
 }
 
 async fn task_record(storage: &SqliteStorage, caller: &Caller, id: &str) -> Record {
     storage
         .read(caller.clone())
         .await
-        .unwrap()
+        .expect("a read snapshot of the fixture database opens")
         .get(EntityKind::Task, id)
         .await
-        .unwrap()
+        .expect("the task read succeeds")
         .expect("the seeded task is readable")
 }
 
 async fn exercise_status_facts() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().expect("a temporary project root");
     let root = temp.path();
-    std::fs::create_dir(root.join(".orchestry")).unwrap();
+    std::fs::create_dir(root.join(".orchestry")).expect("the project marker directory is created");
     let served = ServedProject::from_root(root);
     let data = root.join("data");
 
@@ -63,15 +64,15 @@ async fn exercise_status_facts() {
             unit.create(Entity::Task(additional))
         })
         .await
-        .unwrap();
-    fixture.close().await.unwrap();
+        .expect("the second fixture task is stored");
+    fixture.close().await.expect("the fixture storage closes");
     drop(fixture);
 
     // start seeds one more task in the served project. The wire count must be
     // two, with three tasks in the database and one sharing an ID across scopes.
     let runtime = start(root, &data, &served).await;
     let mut hello = Hello::session(
-        WirePath::new(root).unwrap(),
+        WirePath::new(root).expect("the fixture root is a valid wire path"),
         served.directory,
         &WireCaller {
             kind: CallerKind::Cli,
@@ -82,13 +83,13 @@ async fn exercise_status_facts() {
     );
     hello.protocol = orch_proto::v3::PROTOCOL;
     let request = DbStatusFrame {
-        id: RequestId(17.try_into().unwrap()),
+        id: RequestId(17.try_into().expect("seventeen is a valid request ID")),
         req: DbStatusRequest::Status(DbStatusArgs {}),
     };
-    let payload = ndjson::encode(&request, MAX_FRAME_BYTES).unwrap();
+    let payload = ndjson::encode(&request, MAX_FRAME_BYTES).expect("the status request encodes");
     let probe = ReadProbe::default();
     let (status, reply) = exchange_status(root, &served, &runtime, &probe, hello, &payload).await;
-    let status = status.unwrap();
+    let status = status.expect("the status request is served");
     let reply = reply.expect("one bounded status reply");
     assert_eq!(reply.id, request.id);
     assert_eq!(probe.factories.get(), 1);
@@ -109,10 +110,10 @@ async fn exercise_status_facts() {
             Missing::LegacyChanges,
         ]
     );
-    let mut body: Value = serde_json::from_str(reply.ok.get()).unwrap();
+    let mut body: Value = serde_json::from_str(reply.ok.get()).expect("the reply body is JSON");
     let backlog = body
         .as_object_mut()
-        .unwrap()
+        .expect("the reply body is a JSON object")
         .remove("wal_backlog_bytes")
         .expect("the WAL backlog member is required");
     assert_eq!(backlog, json!(status.wal_backlog_bytes));
@@ -146,7 +147,7 @@ async fn exercise_status_facts() {
     assert_eq!(served_task.entity, foreign_task.entity);
     assert_eq!(served_task.revision, foreign_task.revision);
     assert!(served_task.position > additional_task.position);
-    reopened.close().await.unwrap();
+    reopened.close().await.expect("the reopened storage closes");
 }
 
 #[test]
