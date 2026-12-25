@@ -51,8 +51,10 @@ struct ServedProject {
 impl ServedProject {
     fn from_root(root: &Path) -> Self {
         Self {
-            directory: crate::discovery::project_identity(root).unwrap().0,
-            key: default_name(root).unwrap(),
+            directory: crate::discovery::project_identity(root)
+                .expect("the fixture project root has an identity")
+                .0,
+            key: default_name(root).expect("the fixture project root has a default name"),
         }
     }
 }
@@ -132,9 +134,9 @@ impl ReadProbe {
     ) {
         let status = binding
             .admit(project, ctx, |authority| self.factory(runtime, authority))
-            .unwrap()
+            .expect("the served owner binding admits the status read")
             .await
-            .unwrap();
+            .expect("the admitted read of the fixture database succeeds");
         assert_eq!(status.tasks, 1, "the served project's invented task");
         assert_eq!(self.factories.get(), 1);
         assert_eq!(self.read_calls.get(), 1);
@@ -159,16 +161,16 @@ async fn seed(data: &Path, project: &str) -> Caller {
         project: project.into(),
     };
     let storage = SqliteStorage::open(
-        Arc::new(DataDir::acquire(data, &holder()).unwrap()),
+        Arc::new(DataDir::acquire(data, &holder()).expect("the fixture data directory is free")),
         StorageOptions::default(),
     )
-    .unwrap();
+    .expect("the fixture database opens");
     storage
         .saved_dispatch(caller.clone())
-        .unwrap()
+        .expect("the fixture database offers saved dispatch state")
         .save(false)
         .await
-        .unwrap();
+        .expect("the fixture saves dispatch off");
     let row = serde_json::from_value(serde_json::json!({
         "id": "tsk_session",
         "title": "Synthetic session task",
@@ -180,14 +182,14 @@ async fn seed(data: &Path, project: &str) -> Caller {
         "attempts": 0,
         "max_attempts": 3
     }))
-    .unwrap();
+    .expect("the literal fixture row is a valid task");
     storage
         .transaction(caller.clone(), Lane::Entities, move |unit| {
             unit.create(Entity::Task(Box::new(row))).map(|_| ())
         })
         .await
-        .unwrap();
-    storage.close().await.unwrap();
+        .expect("the fixture task row is stored");
+    storage.close().await.expect("the seeding storage closes");
     caller
 }
 
@@ -200,13 +202,14 @@ fn connection(stream: &UnixStream, kind: CallerKind) -> (Peer, OpContext) {
 
 async fn start(root: &Path, data: &Path, served: &ServedProject) -> NativeRuntime {
     let image = root.join("unused-held-image");
-    std::fs::write(&image, b"#!/bin/sh\nexit 127\n").unwrap();
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("the unused image is written");
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+        .expect("the unused image is made owner-executable");
     // Finish fixture creation and close its writer before the runtime opens.
     let caller = seed(data, &served.key).await;
     NativeRuntime::build(
         root.to_path_buf(),
-        Arc::new(DataDir::acquire(data, &holder()).unwrap()),
+        Arc::new(DataDir::acquire(data, &holder()).expect("seeding released the data directory")),
         caller,
         image,
         EnvSnapshot {
@@ -220,16 +223,17 @@ async fn start(root: &Path, data: &Path, served: &ServedProject) -> NativeRuntim
         },
     )
     .await
-    .unwrap()
+    .expect("the joined owner builds over the seeded fixture")
 }
 
 async fn exercise_session() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("a temporary project root");
     let root = root.path();
-    std::fs::create_dir(root.join(".orchestry")).unwrap();
+    std::fs::create_dir(root.join(".orchestry")).expect("the project marker directory is created");
     let served = ServedProject::from_root(root);
-    let other = tempfile::tempdir().unwrap();
-    std::fs::create_dir(other.path().join(".orchestry")).unwrap();
+    let other = tempfile::tempdir().expect("a second temporary project root");
+    std::fs::create_dir(other.path().join(".orchestry"))
+        .expect("the second project marker directory is created");
     let other = ServedProject::from_root(other.path());
     assert_ne!(served.directory, other.directory);
     assert_ne!(served.key, other.key);
@@ -237,7 +241,7 @@ async fn exercise_session() {
     let data = root.join("data");
     let runtime = start(root, &data, &served).await;
 
-    let (client, server) = UnixStream::pair().unwrap();
+    let (client, server) = UnixStream::pair().expect("a private socket pair");
     let (peer, first) = connection(&server, CallerKind::Cli);
     let (mut server, mut binding) = open_session(
         server,
@@ -247,7 +251,7 @@ async fn exercise_session() {
         Origin::Local,
         &first,
     )
-    .unwrap();
+    .expect("the local same-user CLI session opens");
     ReadProbe::default()
         .admitted(&runtime, &binding, &served.key, &first)
         .await;
@@ -310,7 +314,7 @@ async fn exercise_session() {
             CallerKind::Web,
         ),
     ] {
-        let (mut client, server) = UnixStream::pair().unwrap();
+        let (mut client, server) = UnixStream::pair().expect("a private socket pair");
         let (peer, ctx) = connection(&server, kind);
         let probe = ReadProbe::default();
         let result =
@@ -322,7 +326,10 @@ async fn exercise_session() {
             };
         probe.refused(scenario, result).await;
         assert_eq!(
-            client.read(&mut [0]).await.unwrap(),
+            client
+                .read(&mut [0])
+                .await
+                .expect("the refused client reads its end of stream"),
             0,
             "{scenario}: no reply"
         );
@@ -363,7 +370,14 @@ async fn exercise_session() {
     }
 
     drop(client);
-    assert_eq!(server.read(&mut [0]).await.unwrap(), 0, "disconnect EOF");
+    assert_eq!(
+        server
+            .read(&mut [0])
+            .await
+            .expect("the server reads after the client drops"),
+        0,
+        "disconnect EOF"
+    );
     binding.retire();
     let probe = ReadProbe::default();
     probe
@@ -373,7 +387,7 @@ async fn exercise_session() {
         )
         .await;
     drop(server);
-    let (_new_client, new_server) = UnixStream::pair().unwrap();
+    let (_new_client, new_server) = UnixStream::pair().expect("a replacement socket pair");
     let (new_peer, fresh) = connection(&new_server, CallerKind::Cli);
     assert_ne!(fresh.session_id, first.session_id);
     let (new_server, mut replacement) = open_session(
@@ -384,7 +398,7 @@ async fn exercise_session() {
         Origin::Local,
         &fresh,
     )
-    .unwrap();
+    .expect("a replacement local CLI session opens");
     let probe = ReadProbe::default();
     probe
         .refused(
@@ -409,7 +423,11 @@ async fn exercise_session() {
 
 async fn stop_and_reopen(runtime: NativeRuntime, data: &Path) {
     let mut stop = runtime.stop();
-    let outcome = stop.wait().await.as_ref().unwrap();
+    let outcome = stop
+        .wait()
+        .await
+        .as_ref()
+        .expect("the joined stop succeeds");
     assert!(outcome.workspace_outstanding.is_empty());
     DataDir::acquire(data, &holder()).expect("joined stop releases the directory immediately");
 }
@@ -421,7 +439,7 @@ fn within<F: Future<Output = ()>>(exercise: impl FnOnce() -> F + Send + 'static)
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
+            .expect("a current-thread test runtime builds");
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             runtime.block_on(async {
                 tokio::time::timeout(BOUND, exercise())
@@ -430,12 +448,14 @@ fn within<F: Future<Output = ()>>(exercise: impl FnOnce() -> F + Send + 'static)
             });
         }));
         runtime.shutdown_timeout(BOUND);
-        finished.send(outcome).unwrap();
+        finished
+            .send(outcome)
+            .expect("the watchdog still holds its receiver");
     });
     let outcome = result
         .recv_timeout(BOUND * 3)
         .expect("joined session watchdog");
-    thread.join().unwrap();
+    thread.join().expect("the exercise thread exits cleanly");
     if let Err(error) = outcome {
         resume_unwind(error);
     }
@@ -516,16 +536,16 @@ async fn serve_status(
         let welcome = HandshakeReply::welcome(Welcome {
             protocol: PROTOCOL,
             binary: hello.binary,
-            project_root: WirePath::new(root).unwrap(),
+            project_root: WirePath::new(root).expect("the fixture root is a valid wire path"),
             project_id: served.directory,
-            instance: Id::new("test-joined-status").unwrap(),
+            instance: Id::new("test-joined-status").expect("the literal instance ID is valid"),
             pid: std::process::id(),
             compatible: true,
             stop_state: None,
         });
         ndjson::write_frame(&mut writer, &welcome, MAX_HANDSHAKE_BYTES)
             .await
-            .unwrap();
+            .expect("the welcome is written to the test client");
         let line = match io.read_line(MAX_FRAME_BYTES).await {
             Ok(Some(line)) => line,
             Err(CodecError::Oversize { .. }) => return Err(StatusRefusal::Oversize),
@@ -540,12 +560,13 @@ async fn serve_status(
             .map_err(|_| StatusRefusal::Binding)?
             .await
             .map_err(|_| StatusRefusal::Storage)?;
-        let body = serde_json::value::to_raw_value(&status_result(&status)?).unwrap();
+        let body = serde_json::value::to_raw_value(&status_result(&status)?)
+            .expect("the projected status serializes");
         // This stand-in for the inactive transport has no commit ordinal.
         let reply = OkFrame3::applied(frame.id, body, 0);
         ndjson::write_frame(&mut writer, &reply, MAX_FRAME_BYTES)
             .await
-            .unwrap();
+            .expect("the status reply is written to the test client");
         Ok(status)
     }
     .await;
@@ -561,17 +582,17 @@ async fn exchange_status(
     hello: Hello,
     payload: &[u8],
 ) -> (Result<DbStatus, StatusRefusal>, Option<OkFrame3>) {
-    let (client, server) = UnixStream::pair().unwrap();
+    let (client, server) = UnixStream::pair().expect("a private socket pair");
     let client = async {
         let (reader, mut writer) = client.into_split();
         let mut reader = FrameReader::new(BufReader::new(reader));
         ndjson::write_frame(&mut writer, &HelloFrame { hello }, MAX_HANDSHAKE_BYTES)
             .await
-            .unwrap();
+            .expect("the hello is written to the test server");
         let Some(welcome) = reader
             .read::<HandshakeReply>(MAX_HANDSHAKE_BYTES)
             .await
-            .unwrap()
+            .expect("the hello is answered by a frame or a clean close")
         else {
             // A refused hello is closed with no welcome. Written out because
             // `?` would leave this block's type to be inferred.
@@ -584,24 +605,36 @@ async fn exchange_status(
         assert_eq!(welcome.protocol, PROTOCOL);
         assert_eq!(welcome.binary.as_str(), orch_proto::BINARY_VERSION);
         assert_eq!(welcome.project_id, served.directory);
-        writer.write_all(payload).await.unwrap();
-        let reply = reader.read(MAX_FRAME_BYTES).await.unwrap();
-        assert!(reader.read_line(MAX_FRAME_BYTES).await.unwrap().is_none());
+        writer
+            .write_all(payload)
+            .await
+            .expect("the request payload is written to the test server");
+        let reply = reader
+            .read(MAX_FRAME_BYTES)
+            .await
+            .expect("the request is answered by a frame or a clean close");
+        assert!(
+            reader
+                .read_line(MAX_FRAME_BYTES)
+                .await
+                .expect("the stream stays readable after the reply")
+                .is_none()
+        );
         reply
     };
     tokio::join!(serve_status(server, root, served, runtime, probe), client)
 }
 
 async fn exercise_bounded_status() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("a temporary project root");
     let root = root.path();
-    std::fs::create_dir(root.join(".orchestry")).unwrap();
+    std::fs::create_dir(root.join(".orchestry")).expect("the project marker directory is created");
     let served = ServedProject::from_root(root);
     let data = root.join("data");
     let runtime = start(root, &data, &served).await;
     let hello = || {
         let mut hello = Hello::session(
-            WirePath::new(root).unwrap(),
+            WirePath::new(root).expect("the fixture root is a valid wire path"),
             served.directory,
             &WireCaller {
                 kind: CallerKind::Cli,
@@ -613,12 +646,12 @@ async fn exercise_bounded_status() {
         hello.protocol = PROTOCOL;
         hello
     };
-    let id = RequestId(7.try_into().unwrap());
+    let id = RequestId(7.try_into().expect("seven is a valid request ID"));
     let request = DbStatusFrame {
         id,
         req: DbStatusRequest::Status(DbStatusArgs {}),
     };
-    let bytes = ndjson::encode(&request, MAX_FRAME_BYTES).unwrap();
+    let bytes = ndjson::encode(&request, MAX_FRAME_BYTES).expect("the status request encodes");
     let mut wrong_version = hello();
     wrong_version.protocol = orch_proto::LOCAL_PROTOCOL;
     let mut wrong_project = hello();
@@ -648,7 +681,7 @@ async fn exercise_bounded_status() {
         let probe = ReadProbe::default();
         let (status, reply) =
             exchange_status(root, &served, &runtime, &probe, offer, payload).await;
-        assert_eq!(status.unwrap_err(), expected);
+        assert_eq!(status.expect_err("this offer must be refused"), expected);
         assert!(reply.is_none(), "{expected:?} leaked a success reply");
         assert_eq!(
             probe.factories.get(),
@@ -660,14 +693,15 @@ async fn exercise_bounded_status() {
 
     let probe = ReadProbe::default();
     let (status, reply) = exchange_status(root, &served, &runtime, &probe, hello(), &bytes).await;
-    let status = status.unwrap();
-    let reply = reply.unwrap();
+    let status = status.expect("the well-formed status request is served");
+    let reply = reply.expect("a served request gets a success reply");
     assert_eq!(reply.id, id);
     assert!(!reply.replayed && !reply.result_truncated);
-    let wire: DbStatusResult = ndjson::decode(reply.ok.get().as_bytes()).unwrap();
+    let wire: DbStatusResult =
+        ndjson::decode(reply.ok.get().as_bytes()).expect("the reply body is a status result");
     assert_eq!(wire.tasks, 1, "the one seeded task");
     assert_eq!(
-        usize::try_from(wire.schema_version).unwrap(),
+        usize::try_from(wire.schema_version).expect("the schema version fits usize"),
         orch_infra::sqlite::migrations::SCHEMA_VERSION,
     );
     assert_eq!(wire.journal_mode.as_str(), "wal");

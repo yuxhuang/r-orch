@@ -42,8 +42,9 @@ struct Stopped {
 /// The joined owner starts over one seeded task with dispatch saved off, stops
 /// and releases its directory.
 async fn stopped_owner() -> Stopped {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+    let root = tempfile::tempdir().expect("a temporary project root");
+    std::fs::create_dir(root.path().join(".orchestry"))
+        .expect("the project marker directory is created");
     let served = ServedProject::from_root(root.path());
     let data = root.path().join("data");
     let runtime = start(root.path(), &data, &served).await;
@@ -62,10 +63,10 @@ async fn stopped_owner() -> Stopped {
 
 fn open_storage(data: &Path) -> SqliteStorage {
     SqliteStorage::open(
-        Arc::new(DataDir::acquire(data, &holder()).unwrap()),
+        Arc::new(DataDir::acquire(data, &holder()).expect("no one else holds the data directory")),
         StorageOptions::default(),
     )
-    .unwrap()
+    .expect("the released fixture database opens")
 }
 
 fn evaluator(storage: &SqliteStorage, caller: &Caller) -> Evaluator {
@@ -142,16 +143,18 @@ async fn exercise_ten_minute_boundary() {
 
     let early = evaluate(&evaluator, &storage, &owner.caller, DUE_MS - 1)
         .await
-        .unwrap();
+        .expect("evaluation before ten minutes succeeds");
     assert_eq!(early, None, "not yet ten minutes");
     assert_eq!(
-        open_queue(&storage, &owner.caller).await.unwrap(),
+        open_queue(&storage, &owner.caller)
+            .await
+            .expect("the open queue is readable"),
         (Vec::new(), Some(0))
     );
 
     let opened = evaluate(&evaluator, &storage, &owner.caller, DUE_MS)
         .await
-        .unwrap()
+        .expect("evaluation at ten minutes succeeds")
         .expect("the warning is due at ten minutes");
     assert_eq!(
         opened.facts,
@@ -162,12 +165,17 @@ async fn exercise_ten_minute_boundary() {
     );
     assert_eq!(opened.facts.severity(), Severity::Warning);
     assert_eq!(
-        open_queue(&storage, &owner.caller).await.unwrap(),
+        open_queue(&storage, &owner.caller)
+            .await
+            .expect("the open queue is readable"),
         (vec![opened], Some(1))
     );
 
     evaluator.retire().await;
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the evaluator's storage closes");
 }
 
 async fn exercise_cancelled_work() {
@@ -176,7 +184,7 @@ async fn exercise_cancelled_work() {
     let evaluator = evaluator(&storage, &owner.caller);
     let opened = evaluate(&evaluator, &storage, &owner.caller, DUE_MS)
         .await
-        .unwrap()
+        .expect("evaluation at ten minutes succeeds")
         .expect("the warning is due at ten minutes");
 
     storage
@@ -192,11 +200,11 @@ async fn exercise_cancelled_work() {
             Ok(())
         })
         .await
-        .unwrap();
+        .expect("the fixture task is cancelled through storage");
 
     let resolved = evaluate(&evaluator, &storage, &owner.caller, DUE_MS + 1)
         .await
-        .unwrap()
+        .expect("evaluation after the cancellation succeeds")
         .expect("no waiting work remains");
     assert_eq!(resolved.id, opened.id);
     assert_eq!(
@@ -207,12 +215,17 @@ async fn exercise_cancelled_work() {
         })
     );
     assert_eq!(
-        open_queue(&storage, &owner.caller).await.unwrap(),
+        open_queue(&storage, &owner.caller)
+            .await
+            .expect("the open queue is readable"),
         (Vec::new(), Some(0))
     );
 
     evaluator.retire().await;
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the evaluator's storage closes");
 }
 
 /// Rename one field of the stored facts, at the same length, with no connection
@@ -224,12 +237,18 @@ async fn damage_stored_warning(data: &Path) {
 
     // Put every committed page in the database file before dropping the log.
     let storage = open_storage(data);
-    let checkpoint = storage.checkpoint().await.unwrap();
+    let checkpoint = storage
+        .checkpoint()
+        .await
+        .expect("the write-ahead log checkpoints");
     assert_eq!(
         checkpoint.checkpointed_frames, checkpoint.log_frames,
         "partial checkpoint"
     );
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the checkpointed storage closes");
     for sidecar in ["orch.db-wal", "orch.db-shm"] {
         match std::fs::remove_file(data.join(sidecar)) {
             Ok(()) => {}
@@ -238,7 +257,7 @@ async fn damage_stored_warning(data: &Path) {
     }
 
     let database = data.join("orch.db");
-    let mut bytes = std::fs::read(&database).unwrap();
+    let mut bytes = std::fs::read(&database).expect("the closed database file is readable");
     let found: Vec<usize> = bytes
         .windows(STORED.len())
         .enumerate()
@@ -249,7 +268,7 @@ async fn damage_stored_warning(data: &Path) {
     for at in found {
         bytes[at..at + DAMAGED.len()].copy_from_slice(DAMAGED);
     }
-    std::fs::write(&database, bytes).unwrap();
+    std::fs::write(&database, bytes).expect("the damaged database file is written back");
 }
 
 async fn exercise_unreadable_warning() {
@@ -258,16 +277,18 @@ async fn exercise_unreadable_warning() {
     let first = evaluator(&storage, &owner.caller);
     let opened = evaluate(&first, &storage, &owner.caller, DUE_MS)
         .await
-        .unwrap()
+        .expect("evaluation at ten minutes succeeds")
         .expect("the warning is due at ten minutes");
     // The same reader answers before the damage, so its refusal below is not vacuous.
     assert_eq!(
-        open_queue(&storage, &owner.caller).await.unwrap(),
+        open_queue(&storage, &owner.caller)
+            .await
+            .expect("the undamaged queue is readable"),
         (vec![opened], Some(1))
     );
     first.retire().await;
     drop(first);
-    storage.close().await.unwrap();
+    storage.close().await.expect("the undamaged storage closes");
 
     damage_stored_warning(&owner.data).await;
 
@@ -294,7 +315,7 @@ async fn exercise_unreadable_warning() {
     assert_eq!(samples, 0, "no decision is taken over an unreadable queue");
 
     second.retire().await;
-    storage.close().await.unwrap();
+    storage.close().await.expect("the damaged storage closes");
 }
 
 #[test]
