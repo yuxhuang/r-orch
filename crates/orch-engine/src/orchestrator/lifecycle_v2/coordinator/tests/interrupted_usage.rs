@@ -2176,7 +2176,14 @@ async fn a_dropped_cancel_wait_opens_no_intake() {
         let stored = reopen_stored(kind, f, held).await;
         assert!(stored.leases.is_empty(), "{kind}");
         assert_eq!(stored.status, RunStatus::Cancelled, "{kind}");
-        assert!(stored.gaps.is_empty(), "{kind}: {:?}", stored.gaps);
+        assert_eq!(
+            stored.gaps,
+            [EventGap {
+                after_seq: 1,
+                dropped: 1
+            }],
+            "{kind}"
+        );
         assert_eq!(
             stored.events,
             [SequencedEvent {

@@ -1007,6 +1007,47 @@ fn a_test_that_borrows_a_counted_constructor_is_named() {
         "the imported R39 fixture has one gated CLI and Git launch site"
     );
     assert_held_left_runs(crates);
+    let pause_cases = std::fs::read_to_string(
+        crates.join("orch-engine/src/orchestrator/lifecycle_v2/pause/retention.rs"),
+    )
+    .unwrap();
+    assert_eq!(pause_cases.matches("real(root.path())").count(), 1);
+    assert_eq!(pause_cases.matches(".dispatch(Dispatch {").count(), 1);
+    let pause_launches = [
+        ("p1_pause_settles_selected_controls_before_release", 2),
+        (
+            "p2_refused_second_settlement_preserves_both_leases_and_intake",
+            2,
+        ),
+        ("p3_pause_reselects_before_writing_anything", 2),
+        ("p7_abandoned_pause_retires_left_entries_before_shutdown", 1),
+        (
+            "p10_assembled_pause_holds_the_claim_gate_across_a_finish",
+            1,
+        ),
+    ];
+    for (test, count) in pause_launches {
+        let header = format!("#[tokio::test]\nasync fn {test}() {{");
+        let body = pause_cases
+            .split_once(&header)
+            .unwrap()
+            .1
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert_eq!(body.matches("fixture.start(").count(), count, "{test}");
+    }
+    assert_eq!(pause_cases.matches("fixture.start(").count(), 8);
+    assert_eq!(pause_cases.matches(".launch(").count(), 2);
+    assert_eq!(pause_cases.matches("self.launch(task).await").count(), 1);
+    let gate_case = pause_cases
+        .split_once("async fn p10_assembled_pause_holds_the_claim_gate_across_a_finish() {")
+        .unwrap()
+        .1
+        .split("\n}")
+        .next()
+        .unwrap();
+    assert_eq!(gate_case.matches("fixture.launch(OTHER)").count(), 1);
     // The exit 1 and signalled outcome cases share one native held launch, in
     // `run_with_attempts`. Its fixture seals the child's PATH and HOME.
     let usage = std::fs::read_to_string(crates.join(R37_USAGE)).unwrap();

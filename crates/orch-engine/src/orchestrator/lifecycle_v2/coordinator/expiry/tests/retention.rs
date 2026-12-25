@@ -88,6 +88,15 @@ async fn read_sqlite(data: Arc<FixtureData>, run: &str) -> Stored {
 /// Lines `first..=last` are each stored once under their own numbers, and one
 /// gap names exactly the lines before them.
 fn assert_lines(stored: &Stored, first: u64, last: u64) {
+    assert_rows(stored, first, last);
+    let gaps = (first > 1).then(|| EventGap {
+        after_seq: 0,
+        dropped: first - 1,
+    });
+    assert_eq!(stored.gaps, gaps.into_iter().collect::<Vec<_>>());
+}
+
+fn assert_rows(stored: &Stored, first: u64, last: u64) {
     assert_eq!(
         stored.events.iter().map(|row| row.seq).collect::<Vec<_>>(),
         (first..=last).collect::<Vec<_>>()
@@ -99,11 +108,6 @@ fn assert_lines(stored: &Stored, first: u64, last: u64) {
             row.seq
         );
     }
-    let gaps = (first > 1).then(|| EventGap {
-        after_seq: 0,
-        dropped: first - 1,
-    });
-    assert_eq!(stored.gaps, gaps.into_iter().collect::<Vec<_>>());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1125,8 +1129,7 @@ async fn e9_a_stopped_pass_submits_no_settlement() {
     assert_eq!(numbers(&stored), (vec![], vec![]));
 }
 
-/// A run that R37 failed to release has a sealed claim, which only counts.
-/// Over the port the given-up cut numbers on instead.
+/// After R37 rolls back, the surviving lease resumes numbering on every backend.
 #[tokio::test]
 async fn e10_lines_after_a_failed_cancel_are_all_named() {
     for backend in [Backend::Retained, Backend::Port, Backend::Files] {
@@ -1139,11 +1142,7 @@ async fn e10_lines_after_a_failed_cancel_are_all_named() {
         let stored = left.reopened().await;
         assert_eq!(stored.status, RunStatus::Cancelled, "{backend:?}");
         assert_eq!(stored.leases, 0, "{backend:?}");
-        if backend == Backend::Retained {
-            assert_eq!(numbers(&stored), (vec![1], vec![(1, 3)]));
-        } else {
-            assert_lines(&stored, 1, 4);
-        }
+        assert_lines(&stored, 1, 4);
     }
 }
 
@@ -1595,9 +1594,7 @@ async fn a_join_held_across_the_release_leaves_no_entry_on_sqlite() {
         let stored = left.reopened().await;
         assert_eq!(stored.status, RunStatus::Cancelled, "{backend:?}");
         assert_eq!(stored.leases, 0, "{backend:?}");
-        // Line 2 was counted after the settlement: naming it is not this
-        // slice's work.
-        assert_lines(&stored, 1, 1);
+        assert_release_sample(&stored);
     }
 }
 
@@ -1616,7 +1613,19 @@ async fn a_join_held_across_the_release_leaves_no_entry_on_native_files() {
     let stored = left.reopened().await;
     assert_eq!(stored.status, RunStatus::Cancelled);
     assert_eq!(stored.leases, 0);
-    assert_lines(&stored, 1, 1);
+    assert_release_sample(&stored);
+}
+
+fn assert_release_sample(stored: &Stored) {
+    assert_rows(stored, 1, 1);
+    // Line 2 arrives after settlement and before the release samples the cut.
+    assert_eq!(
+        stored.gaps,
+        [EventGap {
+            after_seq: 1,
+            dropped: 1,
+        }]
+    );
 }
 
 /// The release committed and its answer was lost: the readback that proves the
