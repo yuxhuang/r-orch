@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "swap_tests.rs"]
 mod swap_tests;
+#[path = "sweep_tests.rs"]
+mod sweep_tests;
 use crate::{
     blob::DiskBlobStore,
     data_dir::{Holder, LockKind},

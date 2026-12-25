@@ -1,0 +1,1 @@
+Add an inactive library step that removes what a SQLite restore stopped before its marker leaves in the data directory: staging directories, temporary marker files and empty directories for the replaced state; nothing calls it yet, so restore is not available.
