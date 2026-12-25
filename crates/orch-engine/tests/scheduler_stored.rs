@@ -43,8 +43,8 @@ use orch_domain::{Agent, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
-    Admission, AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Selection,
-    StoredInputError, TickContext, TickSettings, TickSource, select,
+    Admission, AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Provider, Refresh,
+    Selection, StoredInputError, TickContext, TickSettings, TickSource, select,
 };
 use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -3238,7 +3238,8 @@ async fn tied_deadlines_are_claimed_one_by_one_in_stored_order(storage: &dyn Sto
     assert!(choose(&desk, Request::Tick, DUE).await.is_none());
 }
 
-/// Forwards the real store's selection reads, with a malformed first retry cursor.
+/// Forwards the real store's selection reads, with a malformed first retry cursor
+/// and a list of goals that ends at its first page.
 struct MalformedRetrySnapshot(Box<dyn ReadSnapshot>);
 
 #[async_trait]
@@ -3252,7 +3253,11 @@ impl ReadSnapshot for MalformedRetrySnapshot {
     }
 
     async fn list(&self, filter: &Filter, page: &PageRequest) -> Result<Page<Record>, StoreError> {
-        self.0.list(filter, page).await
+        let mut rows = self.0.list(filter, page).await?;
+        if matches!(filter, Filter::Goals { .. }) {
+            rows.next_cursor = None;
+        }
+        Ok(rows)
     }
 }
 
@@ -3272,8 +3277,10 @@ impl RetryRead for MalformedRetrySnapshot {
         limit: usize,
     ) -> Result<RetryPage, StoreError> {
         let mut page = self.0.read_retries(after, limit).await?;
-        if after.is_none() {
-            page.next.as_mut().expect("a second page").task = "tsk_zzz".into();
+        if after.is_none()
+            && let Some(next) = page.next.as_mut()
+        {
+            next.task = "tsk_zzz".into();
         }
         Ok(page)
     }
@@ -4714,6 +4721,242 @@ async fn retirement_publishes_no_unfenced_refresh(storage: &dyn Storage) {
     a_refresh_during_retirement(storage, false).await;
 }
 
+// ── One bound authority and the stored pauses (#1057) ──────────────────────
+
+type Bound<'a> = Provider<&'a dyn Storage>;
+
+fn bound(storage: &dyn Storage) -> Bound<'_> {
+    Provider::bind(storage, caller(), AdmissionPolicy::new(5)).expect("an owner")
+}
+
+async fn bound_choice(
+    provider: &Bound<'_>,
+    request: Request,
+) -> Option<Selection<LegacyScheduler>> {
+    provider
+        .select(LegacyScheduler, 1, request, DUE)
+        .await
+        .unwrap()
+}
+
+async fn bound_pair(provider: &Bound<'_>) -> Selection<LegacyScheduler> {
+    bound_choice(provider, Request::Tick).await.expect("a pair")
+}
+
+async fn spend(
+    provider: &Bound<'_>,
+    selection: Selection<LegacyScheduler>,
+    caller: Caller,
+    run: &str,
+) -> ClaimAttempt {
+    let clock = Arc::new(FixedClock::at(DUE));
+    provider
+        .claim(selection, caller, run.into(), clock)
+        .await
+        .unwrap()
+}
+
+/// Callers that differ from [`caller`] in one way each.
+fn strangers() -> [Caller; 4] {
+    let other = |principal| Caller {
+        principal,
+        ..caller()
+    };
+    [
+        Caller {
+            project: "other-project".into(),
+            ..caller()
+        },
+        other(Principal::Owner {
+            identity: "other-owner".into(),
+        }),
+        other(Principal::Worker {
+            identity: "test".into(),
+        }),
+        other(Principal::Task {
+            identity: "test".into(),
+            task: "tsk_r".into(),
+            run: "run_synthetic".into(),
+            lineage: "synthetic".into(),
+            epoch: 1,
+        }),
+    ]
+}
+
+/// Neither binding nor a refresh takes another authority, and a refused one
+/// leaves the facts and the generation alone.
+async fn a_provider_stays_with_its_owner_and_project(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let provider = bound(storage);
+    let held = bound_pair(&provider).await;
+    let before = claimable_state(storage).await;
+    let mut shut = AdmissionPolicy::new(5);
+    shut.dispatch = false;
+    shut.explicit_launch = false;
+
+    for stranger in strangers() {
+        if !matches!(stranger.principal, Principal::Owner { .. }) {
+            let other = Provider::bind(storage, stranger.clone(), AdmissionPolicy::new(5));
+            assert!(other.is_none(), "{stranger:?}");
+        }
+        let refresh = provider.refresh(&stranger, shut.clone()).await.unwrap();
+        assert_eq!(refresh, Refresh::Unauthorized, "{stranger:?}");
+        // Still selectable under the old facts, and not claimable by them.
+        let selection = bound_pair(&provider).await;
+        let claim = spend(&provider, selection, stranger, "run_stranger").await;
+        assert!(unauthorized(&claim), "{claim:?}");
+    }
+    assert_eq!(claimable_state(storage).await, before);
+
+    let claim = spend(&provider, held, caller(), "run_held").await;
+    assert!(granted(&claim), "{claim:?}");
+}
+
+/// A refresh, another provider over the store and a retirement each end what
+/// was selected before. The one grant after them has one typed loser and moves
+/// no agent.
+async fn a_provider_grants_only_its_current_generation(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let provider = bound(storage);
+    let before = claimable_state(storage).await;
+
+    // Equal facts are still a new generation.
+    let held = bound_pair(&provider).await;
+    let refresh = provider.refresh(&caller(), AdmissionPolicy::new(5)).await;
+    assert_eq!(refresh.unwrap(), Refresh::Fenced);
+    let claim = spend(&provider, held, caller(), "run_old").await;
+    assert!(stale(&claim), "{claim:?}");
+
+    // A lowered project limit reaches the old selection and the next one.
+    let held = bound_pair(&provider).await;
+    let mut full = AdmissionPolicy::new(5);
+    full.run_cap = Some(0);
+    provider.refresh(&caller(), full).await.unwrap();
+    let claim = spend(&provider, held, caller(), "run_over").await;
+    assert!(stale(&claim), "{claim:?}");
+    assert!(bound_choice(&provider, Request::Tick).await.is_none());
+    let reopened = provider.refresh(&caller(), AdmissionPolicy::new(5)).await;
+    assert_eq!(reopened.unwrap(), Refresh::Fenced);
+
+    // Another provider over the same store, as after a restart.
+    let held = bound_pair(&provider).await;
+    let restarted = bound(storage);
+    let claim = spend(&restarted, held, caller(), "run_carried").await;
+    assert!(stale(&claim), "{claim:?}");
+
+    let held = bound_pair(&provider).await;
+    provider.retire().await.unwrap();
+    let claim = spend(&provider, held, caller(), "run_retired").await;
+    assert!(stale(&claim), "{claim:?}");
+    assert!(bound_choice(&provider, Request::Tick).await.is_none());
+    assert_eq!(claimable_state(storage).await, before);
+
+    let (first, second) = (bound_pair(&restarted).await, bound_pair(&restarted).await);
+    let claim = spend(&restarted, first, caller(), "run_next").await;
+    assert!(granted(&claim), "{claim:?}");
+    let claim = spend(&restarted, second, caller(), "run_lost").await;
+    assert!(stale(&claim), "{claim:?}");
+    let after = claimable_state(storage).await;
+    assert_eq!(agent_rows(&after.0), agent_rows(&before.0));
+}
+
+/// Goals paused in the store are passed over at selection, though the daemon's
+/// facts name none of them, so the work behind them is still chosen. Two paused
+/// goals span two pages of one. The goal made last comes first in the goal
+/// order, so the pages do not follow the stored positions. The same list cut
+/// short gives no selection.
+async fn stored_pauses_do_not_hold_back_the_next_task(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let mut also = task("tsk_also", Todo);
+    also.goal_id = Some("goal_also".into());
+    seed(storage, vec![also, task("tsk_free", Todo)], Vec::new()).await;
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.create(Entity::Goal(Box::new(Goal {
+                id: "goal_also".into(),
+                title: "Synthetic goal".into(),
+                description: String::new(),
+                status: GoalStatus::Paused,
+                assignee: None,
+                created_at: iso_from_epoch_ms(DUE),
+                updated_at: Some(iso_from_epoch_ms(DUE)),
+            })))?;
+            let row = unit.get(EntityKind::Goal, "goal_work")?.expect("goal");
+            let Entity::Goal(mut goal) = row.entity else {
+                panic!("expected goal");
+            };
+            goal.status = GoalStatus::Paused;
+            unit.update(Entity::Goal(goal), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let provider = bound(storage);
+
+    for paused in ["tsk_r", "tsk_also"] {
+        let choice = bound_choice(&provider, launch(paused)).await;
+        assert!(choice.is_none(), "{paused}");
+    }
+    let cut = MalformedRetries(storage);
+    let refused = select(LegacyScheduler, &admit(&cut, 5), 1, Request::Tick, DUE).await;
+    let Err(StoredInputError::Incomplete { list, defect }) = refused else {
+        panic!("a short list of paused goals gave a selection");
+    };
+    assert_eq!(
+        (list, defect),
+        ("goals", Defect::Count { total: 2, read: 1 })
+    );
+    let selection = bound_pair(&provider).await;
+    assert_eq!(selection.pair().task_id, "tsk_free");
+    let claim = spend(&provider, selection, caller(), "run_free").await;
+    assert!(granted(&claim), "{claim:?}");
+}
+
+/// A selection another provider made arrives with the caller it was made for.
+/// The receiving provider holds that caller to its own binding, so another
+/// project's or owner's takes no turn on its writer. Under the same owner and
+/// project the carried selection is stale, and the provider's own is granted.
+async fn a_foreign_selection_takes_no_turn_on_the_receiving_writer(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let provider = bound(storage);
+    let writes = AtomicUsize::new(0);
+    let counted = WriterProbe::new(storage, |work| {
+        writes.fetch_add(1, Ordering::SeqCst);
+        work
+    });
+    let before = claimable_state(storage).await;
+
+    let [other_project, other_owner, ..] = strangers();
+    for other in [other_project, other_owner] {
+        let receiver = Provider::bind(
+            &counted as &dyn Storage,
+            other.clone(),
+            AdmissionPolicy::new(5),
+        )
+        .expect("an owner");
+        // The selection's own caller, and then the receiver's.
+        for presented in [caller(), other.clone()] {
+            let held = bound_pair(&provider).await;
+            let claim = spend(&receiver, held, presented, "run_foreign").await;
+            assert!(unauthorized(&claim), "{other:?}: {claim:?}");
+        }
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "{other:?}");
+    }
+    assert_eq!(claimable_state(storage).await, before);
+
+    let receiver = bound(&counted);
+    let held = bound_pair(&provider).await;
+    let claim = spend(&receiver, held, caller(), "run_carried").await;
+    assert!(stale(&claim), "{claim:?}");
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(claimable_state(storage).await, before);
+
+    let own = bound_pair(&receiver).await;
+    let claim = spend(&receiver, own, caller(), "run_own").await;
+    assert!(granted(&claim), "{claim:?}");
+    assert_eq!(writes.load(Ordering::SeqCst), 2);
+}
+
 fn sqlite(root: &Path) -> SqliteStorage {
     let data_dir = DataDir::acquire(
         &root.join("data"),
@@ -4927,6 +5170,10 @@ on_both_stores!(
     a_refresh_after_retirement_does_not_reopen_it,
     a_refresh_during_retirement_does_not_reopen_it,
     retirement_publishes_no_unfenced_refresh,
+    a_provider_stays_with_its_owner_and_project,
+    a_provider_grants_only_its_current_generation,
+    stored_pauses_do_not_hold_back_the_next_task,
+    a_foreign_selection_takes_no_turn_on_the_receiving_writer,
 );
 
 /// Scenarios that also damage the stored objects under `root`.
