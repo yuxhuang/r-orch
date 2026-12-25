@@ -1,0 +1,1 @@
+Add inactive protocol 3 adapters for Team and Run lists. Full lists sort teams by original creation timestamp text and runs by original start timestamp text descending, with ties by ID. Explicit pages retain the daemon's order, row revisions and continuation cursor.

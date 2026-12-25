@@ -17,6 +17,8 @@
 //! the walk. It never returns a partial or a repeated list.
 
 pub mod context;
+pub mod run;
+pub mod team;
 
 use orch_client::ClientError;
 use orch_proto::error::ErrorBody;
