@@ -17,13 +17,16 @@
 //! the walk. It never returns a partial or a repeated list.
 
 pub mod context;
+pub mod goal;
 pub mod order;
 pub mod run;
+pub mod task;
 pub mod team;
 
 use orch_client::ClientError;
 use orch_proto::error::ErrorBody;
 use orch_proto::v3::page::{Cursor, MAX_LIMIT, Page, is_invalid_cursor};
+use orch_proto::v3::revision::Versioned;
 
 /// How many times a walk starts again after an invalid cursor, beyond its first
 /// attempt. The number is T17's (spec "Walkers (R49)"): a walk that is evicted four
@@ -143,6 +146,23 @@ impl WalkError {
             WalkError::Daemon(error) => ClientError::Remote(error.clone()).exit_code(),
             _ => 1,
         }
+    }
+}
+
+/// One page of a positioned list as a caller gets it: `position` only places the
+/// rows of a completed walk ([`order`]) and is no part of what a list shows.
+fn without_position<T>(page: Page<order::Row<T>>) -> Page<Versioned<T>> {
+    Page {
+        items: page
+            .items
+            .into_iter()
+            .map(|row| Versioned {
+                entity: row.entity.entity,
+                revision: row.revision,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+        total: page.total,
     }
 }
 

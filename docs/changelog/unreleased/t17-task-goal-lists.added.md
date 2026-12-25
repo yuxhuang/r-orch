@@ -1,0 +1,1 @@
+Add inactive protocol 3 adapters for task, goal-task and goal lists. A full list is put in the 1.0 order when every row carries its stored position and otherwise keeps the order received; an explicit page keeps the daemon's order, row revisions and continuation cursor.
