@@ -552,6 +552,63 @@ async fn a_key_that_does_not_apply_is_ignored() {
 }
 
 #[tokio::test]
+async fn definition_transfer_keys_are_refused_after_authorization_without_touching_storage() {
+    let storage = Counting::new();
+    let me = owner("me", "p");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let denied = ErrorBody::new(
+        ErrorCode::NotPermitted,
+        "not permitted",
+        Execution::NotExecuted,
+    );
+    for op in ["task.definition.apply", "agent.definition.apply"] {
+        let mut request = keyed(
+            KEY,
+            &format!(
+                r#"{{"op":"{op}","args":{{"id":"fixture","definition":{{"kind":"patch","input":{{"format":"json","input_transfer":"fixture-transfer"}}}}}}}}"#
+            ),
+        );
+        let error = execute_change(
+            &*storage,
+            me.clone(),
+            |_| Err(denied.clone()),
+            &request,
+            T0,
+            creating(&runs, "tsk_fixture"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, denied);
+        let error = execute_change(
+            &*storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            creating(&runs, "tsk_fixture"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            code(&error),
+            (ErrorCode::InvalidArguments, Execution::NotExecuted)
+        );
+        assert_eq!(storage.touches(), 0);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        request.key = None;
+        // With no key, the same transfer form reaches the executor's change.
+        let result = execute_change(&*storage, me.clone(), allow, &request, T0, |_| {
+            Ok("null".into())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Executed::Applied("null".into()));
+        assert_eq!(storage.writes.swap(0, Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_scope_is_refused_before_anything_runs() {
     // A task principal without a run or epoch cannot hold a scope (the port's rule).
     let storage = Counting::new();

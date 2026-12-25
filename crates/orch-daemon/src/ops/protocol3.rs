@@ -471,7 +471,8 @@ enum Outcome {
 /// already stored with the same request hash is a replay and makes no change, and
 /// a replay never fails with `stale_revision`; with another hash it is `conflict`
 /// (R46). A change that fails stores no key. A request whose key does not apply
-/// to its operation runs as if it had none.
+/// to its operation runs as if it had none, except that a keyed definition
+/// apply with a transfer is refused before writer admission (E394).
 ///
 /// `change` returns the result as JSON text. The caller is the authenticated
 /// principal of the connection: its run and epoch, for a task, are the lease's and
@@ -555,6 +556,17 @@ where
     F: Future<Output = Result<(), ErrorBody>>,
 {
     authorize(&caller)?;
+    if request.key.is_some()
+        && match &request.req {
+            Request::TaskDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
+            Request::AgentDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
+            _ => false,
+        }
+    {
+        return Err(refuse(
+            "a request key cannot be used with a definition input transfer",
+        ));
+    }
     let keyed = match request.effective_key() {
         None => None,
         Some(key) => {

@@ -110,7 +110,7 @@ use orch_proto::error::NoDaemonDetail;
 use orch_proto::frame::{MAX_FRAME_BYTES, PartFrame, WRITE_TIMEOUT};
 use orch_proto::handshake::{Caller, Intent, SessionMode};
 use orch_proto::ndjson::{self, CodecError};
-use orch_proto::ops::OpClass;
+use orch_proto::ops::{OpClass, Request};
 use orch_proto::v3::{
     PROTOCOL,
     key::{KeyRule, RequestKey, key_rule},
@@ -335,7 +335,18 @@ async fn invoke_inner(
     clock: &dyn Clock,
     mut connect: impl Connect,
 ) -> Result<OkFrame3, ClientError> {
-    match key_rule(frame.req.name(), frame.req.class()) {
+    let uses_definition_transfer = match &frame.req {
+        Request::TaskDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
+        Request::AgentDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
+        _ => false,
+    };
+    let rule = if uses_definition_transfer {
+        // E394: a transfer-backed apply is never eligible for reconciliation.
+        KeyRule::Ignored
+    } else {
+        key_rule(frame.req.name(), frame.req.class())
+    };
+    match rule {
         KeyRule::Applies if frame.key.is_none() => frame.key = Some(new_key()?),
         KeyRule::Refused if frame.key.is_some() => {
             return Err(ClientError::InvalidArguments(
@@ -422,6 +433,9 @@ async fn invoke_inner(
             if let Ok(ok) = ndjson::decode::<OkFrame3>(&reply)
                 && ok.id == frame.id
             {
+                if ok.replayed && !keyed {
+                    return Err(unknown());
+                }
                 // Classify the reply to a resend: a replay is returned whenever
                 // it comes; a fresh application only if it arrives while the
                 // budget allows; a later one is unknown. This is the client's

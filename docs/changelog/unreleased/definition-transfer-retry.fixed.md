@@ -1,0 +1,1 @@
+The inactive protocol 3 client sends task and agent definition transfers without a request key or automatic retry. A lost reply leaves commitment unknown. The inactive daemon executor refuses keyed transfers, and inline definitions remain eligible for keyed retry.
