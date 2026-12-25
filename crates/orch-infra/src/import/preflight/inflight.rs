@@ -3,7 +3,7 @@ use super::PreflightError;
 use super::check::Check;
 use super::names::{escape, is_id, relative, short};
 use super::probe::{Found, ask};
-use super::report::Confirmation;
+use super::report::{Confirmation, REPORT_LIMIT};
 use crate::import::document::Limits;
 use crate::import::literal::Literal;
 use crate::import::memory::{MemoryFailure, Reservation};
@@ -447,10 +447,13 @@ impl Check<'_> {
             return Err(self.plan_stopped(failure));
         }
         let mut seen = crate::import::memory::Catalogue::new();
+        let mut recovery_skips = 0u64;
         for entry in &state.retry_queue {
-            if seen.insert(entry.task_id.clone(), ()).is_some()
-                || closed.contains_key(&entry.task_id)
-            {
+            if seen.insert(entry.task_id.clone(), ()).is_some() {
+                continue;
+            }
+            if closed.contains_key(&entry.task_id) {
+                recovery_skips += 1;
                 continue;
             }
             use super::state_values::{Deadline, deadline};
@@ -502,6 +505,21 @@ impl Check<'_> {
             onboarding_position: self.config.rows.len() as u64 + 1,
         });
         self.state_hold = Some(plan_hold);
+        if recovery_skips > 0 && !self.report.refused() {
+            // Keep the reconciliation total visible even when earlier notes filled
+            // the preview. The displaced note still counts toward the omitted total.
+            let notes = &mut self.report.notes;
+            if notes.listed.len() == REPORT_LIMIT {
+                notes.listed.pop();
+                notes.more += 1;
+            }
+            self.note(
+                "state.json",
+                "state_retry_recovery_skip",
+                Some(recovery_skips.to_string()),
+                "distinct retries omitted for tasks closed by recovery",
+            );
+        }
         Ok(())
     }
 }
@@ -631,6 +649,48 @@ mod plan_tests {
         let snapshot = populated(&mut c, running, retries);
         let result = c.plan_state(&orch, Some(snapshot));
         (result, c, limit)
+    }
+
+    #[test]
+    fn the_recovery_note_counts_distinct_retries_even_with_a_full_preview() {
+        let options = limited(1 << 30);
+        let probe = SystemProbe;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut check = check(&options, &probe, &runtime);
+        let mut snapshot = populated(&mut check, 1, 1);
+        check
+            .identities
+            .tasks
+            .insert("orphan".into(), TaskStatus::InProgress);
+        let retained = snapshot.state.retry_queue[0].clone();
+        let mut running = retained.clone();
+        running.task_id = "t0".into();
+        let mut orphan = retained.clone();
+        orphan.task_id = "orphan".into();
+        snapshot
+            .state
+            .retry_queue
+            .extend([running.clone(), orphan, retained, running]);
+        for _ in 0..REPORT_LIMIT {
+            check.note("synthetic", "fixture", None, "earlier note");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let orch = ConfinedDir::open(dir.path()).unwrap();
+        check.plan_state(&orch, Some(snapshot)).unwrap();
+
+        assert!(!check.report.refused());
+        let retries = &check.state_plan.as_ref().unwrap().retries;
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].task, "q0");
+        let notes = &check.report.notes;
+        assert_eq!(notes.listed.len(), REPORT_LIMIT);
+        assert_eq!(notes.more, 1);
+        let note = notes.listed.last().unwrap();
+        assert_eq!(note.rule, "state_retry_recovery_skip");
+        assert_eq!(note.observed.as_deref(), Some("2"));
     }
 
     #[test]
