@@ -592,6 +592,7 @@ mod bounded_replies {
 
     use orch_cli::list_paging::agent::{AgentList, list_agents};
     use orch_cli::list_paging::order::Row;
+    use orch_cli::list_paging::team::{TeamList, list_teams};
     use orch_cli::list_paging::{ListFlags, WALK_PAGE_LIMIT, WalkError, walk_all};
     use orch_client::{ClientError, Project, protocol3::invoke_with_transport};
     use orch_core::storage::ContextEntry;
@@ -601,7 +602,7 @@ mod bounded_replies {
     use orch_daemon::ops::authorization::Authority;
     use orch_daemon::ops::protocol3::{dispatch_get_reply, dispatch_list_reply};
     use orch_domain::remote::RemoteRef;
-    use orch_domain::{Agent, Goal, Task};
+    use orch_domain::{Agent, Goal, Task, Team, TeamStatus};
     use orch_infra::sqlite::SqliteStorage;
     use orch_infra::storage::agent::host_capability;
     use orch_proto::bounded::{BoundedString, Id};
@@ -812,6 +813,88 @@ mod bounded_replies {
         assert_eq!(
             serde_json::to_value(view).unwrap(),
             serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_team_walk_resumes_at_the_row_limit_and_restores_creation_order() {
+        let limit = WALK_PAGE_LIMIT as usize;
+        let by_id: Vec<_> = (0..=limit)
+            .map(|index| {
+                let id = format!("team_{index:04}");
+                Team {
+                    name: id.clone(),
+                    id,
+                    description: None,
+                    status: TeamStatus::Active,
+                    members: Vec::new(),
+                    task_pool: Vec::new(),
+                    lead_agent_id: "agt_lead".into(),
+                    // The two tied rows straddle the ID page boundary. They
+                    // sort first by stored text, even though their instant is later.
+                    created_at: if index >= limit - 1 {
+                        "2026-01-01T00:00:00Z"
+                    } else {
+                        "2026-01-01T00:30:00+02:00"
+                    }
+                    .into(),
+                    updated_at: "2026-01-02T00:00:00Z".into(),
+                    config: Default::default(),
+                }
+            })
+            .collect();
+        let harness = Harness::new(
+            by_id
+                .iter()
+                .rev()
+                .map(|team| Entity::Team(Box::new(team.clone())))
+                .collect(),
+        )
+        .await;
+
+        let expected_pages = [&by_id[..limit], &by_id[limit..]];
+        let mut fetches = 0;
+        let mut continuation = None;
+        let listed = list_teams(ListFlags::default(), async |args| {
+            let expected = expected_pages[fetches];
+            assert_eq!(args.limit, WALK_PAGE_LIMIT);
+            assert_eq!(args.sort, Sort::Id);
+            assert!(!args.with_count);
+            assert_eq!(args.cursor, continuation);
+            let mut wire = json!({
+                "limit": args.limit,
+                "sort": args.sort,
+                "with_count": args.with_count,
+            });
+            if let Some(cursor) = &args.cursor {
+                wire["cursor"] = json!(cursor.as_str());
+            }
+            let body = harness
+                .read(json!({"id": 1, "req": {"op": "team.list", "args": wire}}))
+                .await?;
+            let page: Page<Versioned<Team>> = serde_json::from_str(&body).unwrap();
+            assert_eq!(page.items.len(), expected.len(), "page {fetches}");
+            for (row, team) in page.items.iter().zip(expected) {
+                assert_eq!(&row.entity, team, "page {fetches}");
+                assert_eq!(row.revision.get(), 1);
+            }
+            assert_eq!(page.total, None);
+            fetches += 1;
+            assert_eq!(page.next_cursor.is_some(), fetches < expected_pages.len());
+            continuation.clone_from(&page.next_cursor);
+            Ok(page)
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetches, expected_pages.len());
+
+        let TeamList::All(teams) = listed else {
+            panic!("the default list must return plain teams");
+        };
+        let (other_teams, tied_teams) = by_id.split_at(limit - 1);
+        assert!(
+            teams.iter().eq(tied_teams.iter().chain(other_teams)),
+            "the complete list must contain each stored team once in creation-text and ID order"
         );
     }
 
