@@ -436,6 +436,11 @@ mod tests {
 
             let mut payload = json!(before.entity)["value"].clone();
             payload["revision"] = json!(2);
+            // A local agent is read with the host's capability; its row is not (#1228).
+            if kind == EntityKind::Agent {
+                let host = orch_infra::storage::agent::host_capability();
+                payload["capabilities"] = json!([host]);
+            }
             // `goal.get` and `agent.get` keep the shape protocol 2 gives them.
             let payload = match kind {
                 EntityKind::Goal => json!({"goal": payload, "tasks": []}),

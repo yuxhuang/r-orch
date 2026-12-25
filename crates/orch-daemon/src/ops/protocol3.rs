@@ -44,6 +44,7 @@ use orch_core::store::{
     StoreError, UnitOfWork, WriteWork,
 };
 use orch_domain::DomainError;
+use orch_engine::agent_service::project_local_capability;
 use orch_infra::clock::SystemClock;
 use orch_infra::sqlite::SqliteStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -310,10 +311,20 @@ pub fn entity_value(entity: &Entity) -> Result<Value, ErrorBody> {
     })
 }
 
-/// An entity with the `revision` of its row (R48).
+/// An entity as a read returns it, with the `revision` of its row (R48). A local
+/// agent carries the host's capability, as 1.0 read it, and its row keeps what
+/// was stored (R142). The reply to a change is not built here.
 pub fn versioned(record: &Record) -> Result<Versioned<Value>, ErrorBody> {
+    let entity = match &record.entity {
+        Entity::Agent(stored) => {
+            let mut read = stored.clone();
+            project_local_capability(&mut read);
+            entity_value(&Entity::Agent(read))?
+        }
+        entity => entity_value(entity)?,
+    };
     Ok(Versioned {
-        entity: entity_value(&record.entity)?,
+        entity,
         revision: wire_revision(record.revision)?,
     })
 }

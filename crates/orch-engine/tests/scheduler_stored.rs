@@ -1715,12 +1715,13 @@ async fn a_dependent_waits_for_every_prerequisite_across_pages_whatever_their_or
     assert!(released.held.is_empty(), "{released:?}");
 }
 
-/// An agent holding exactly these capabilities, named so a task can pin it.
+/// A peer's agent advertising exactly these capabilities, named so a task can
+/// pin it. A local agent's are the host's, whatever its row holds (#1228).
 fn capable(id: &str, name: &str, capabilities: &[&str]) -> Agent {
     Agent {
         name: name.into(),
         capabilities: capabilities.iter().map(|cap| (*cap).into()).collect(),
-        ..agent(id)
+        ..remote_agent(id)
     }
 }
 
@@ -5200,6 +5201,108 @@ macro_rules! on_both_stores_with_root {
 }
 
 on_both_stores_with_root!(an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample);
+
+// ── The capability a local agent is read with (#1228) ───────────────────────
+
+/// A local agent is picked and claimed by the host's capability, not by the list
+/// its row holds, after the store is shut and opened again. A peer's agent keeps
+/// its advertisement, and the stored rows of both are as they were (R142).
+mod a_local_agent_is_picked_and_claimed_by_the_host_capability_after_a_reopen {
+    use orch_infra::storage::agent::host_capability;
+
+    use super::*;
+
+    const STORED: &str = "synthetic-stored";
+    const PEER: &str = "synthetic-peer-cap";
+
+    fn needing(id: &str, priority: i64, capability: &str) -> Task {
+        Task {
+            priority,
+            labels: vec![format!("cap:{capability}")],
+            ..task(id, Todo)
+        }
+    }
+
+    async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
+        let host = host_capability();
+        let local = Agent {
+            capabilities: vec![STORED.into()],
+            ..agent("agt_1_local")
+        };
+        let peer = capable("agt_2_peer", "agt_2_peer", &[PEER]);
+        let storage = open();
+        seed(
+            &storage,
+            vec![
+                needing("tsk_1_stored", 1, STORED),
+                needing("tsk_2_host", 2, &host),
+                needing("tsk_3_peer", 3, PEER),
+            ],
+            vec![local, peer],
+        )
+        .await;
+        let before = claimable_state(&storage).await;
+        close(storage).await;
+
+        let storage = open();
+        let (decision, view, _, _) = tapped_tick(&storage, 1, DUE, 5).await;
+        assert_eq!(
+            view.agents
+                .iter()
+                .map(|a| (a.agent.id.as_str(), a.agent.capabilities.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("agt_1_local", vec![host]),
+                ("agt_2_peer", vec![PEER.to_owned()]),
+            ]
+        );
+        assert_eq!(
+            pairs(&decision),
+            [("tsk_2_host", "agt_1_local"), ("tsk_3_peer", "agt_2_peer")],
+            "the stored capability of a local agent takes no task"
+        );
+
+        let desk = admit(&storage, 5);
+        let unmatched = Request::Launch {
+            task_id: "tsk_1_stored".into(),
+            override_retry_wait: false,
+        };
+        assert!(choose(&desk, unmatched, DUE).await.is_none());
+        let selection = due_pair(&desk).await;
+        assert_eq!(chosen(&selection), ("tsk_2_host", "agt_1_local"));
+        assert_eq!(
+            claimable_state(&storage).await,
+            before,
+            "a tick and a selection write nothing"
+        );
+        // The claim reads the agent again on the writer and asks the same rules.
+        let result = attempt(&desk, selection, "run_host").await;
+        assert!(granted(&result), "{result:?}");
+        let (rows, _, _) = claimable_state(&storage).await;
+        assert_eq!(agent_rows(&rows), agent_rows(&before.0));
+        close(storage).await;
+    }
+
+    #[tokio::test]
+    async fn on_files() {
+        let root = tempfile::tempdir().unwrap();
+        scenario(
+            || FileStorage::new(root.path()),
+            async |storage| drop(storage),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn on_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        scenario(
+            || sqlite(root.path()),
+            async |storage| storage.close().await.unwrap(),
+        )
+        .await;
+    }
+}
 
 // ── Tied rotation across a refused claim and reopens (R56) ──────────────────
 

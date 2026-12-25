@@ -102,7 +102,7 @@ mod tests {
     use orch_core::storage::{
         AgentStore, GoalFilter, GoalStore, MessageStore, TaskFilter, TaskStore,
     };
-    use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt};
+    use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, Storage, StorageExt};
     use orch_daemon::ops::protocol3::list_page_at;
     use orch_infra::clock::SystemClock;
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -382,18 +382,23 @@ mod tests {
         let Restored::Legacy(restored) = agents(rows) else {
             panic!("every row has a position");
         };
-        let restored_ids: Vec<_> = restored.iter().map(|row| row.id.as_str()).collect();
-        assert_eq!(restored_ids, order);
+        // Every field, the order and the host's capability included (#1228).
+        assert_eq!(restored, expected);
+        for row in &restored {
+            assert_eq!(row.capabilities, [host_capability()], "{}", row.id);
+        }
 
-        // The stores disagree on `capabilities`, a gap open as issue #1228: the
-        // file store derives the host's when it reads a local agent, and SQLite
-        // returns the stored list, here empty. Every other field is the same.
-        for (from_sqlite, mut from_file) in restored.into_iter().zip(expected) {
-            let id = from_sqlite.id.as_str();
-            assert!(from_sqlite.capabilities.is_empty(), "SQLite: {id}");
-            assert_eq!(from_file.capabilities, [host_capability()], "file: {id}");
-            from_file.capabilities.clear();
-            assert_eq!(from_sqlite, from_file, "{id}");
+        // The capability belongs to the read: SQLite still holds the stored
+        // list, here empty (R142).
+        let snapshot = storage.read(owner()).await.unwrap();
+        for row in &inserted {
+            let stored = snapshot
+                .get(EntityKind::Agent, &row.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(row.capabilities.is_empty(), "{}", row.id);
+            assert_eq!(stored.entity, Entity::Agent(Box::new(row.clone())));
         }
     }
 

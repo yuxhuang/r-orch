@@ -1,10 +1,14 @@
 use super::tests::{NOW, at, cli, context, list_authority, owner, reply_body, request, sqlite};
 use super::*;
 use orch_core::store::StorageExt;
-use orch_domain::{Message, MessageChannel, MessageStatus};
+use orch_domain::{Message, MessageChannel, MessageStatus, RemoteRef};
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::StorageOptions;
+use orch_infra::storage::agent::host_capability;
 use orch_infra::storage::v2::FileStorage;
 use orch_proto::frame::RequestId;
 use serde_json::json;
+use std::sync::Arc;
 
 fn task(id: &str, status: &str, goal: &str) -> Entity {
     Entity::Task(Box::new(
@@ -73,10 +77,12 @@ async fn read_reply<S: Storage>(
 fn assert_item(body: &Value, expected: &Entity, revision: u64, position: Option<u64>) {
     let page: Page<Versioned<Positioned<Value>>> = serde_json::from_value(body.clone()).unwrap();
     assert_eq!(page.items.len(), 1);
-    assert_eq!(
-        page.items[0].entity.entity,
-        serde_json::to_value(expected).unwrap()["value"]
-    );
+    let mut entity = serde_json::to_value(expected).unwrap()["value"].take();
+    // A local agent is listed with the host's capability; its row is not (#1228).
+    if matches!(expected, Entity::Agent(row) if row.remote.is_none()) {
+        entity["capabilities"] = json!([host_capability()]);
+    }
+    assert_eq!(page.items[0].entity.entity, entity);
     assert_eq!(page.items[0].entity.position.map(Position::get), position);
     assert_eq!(page.items[0].revision.get(), revision);
 }
@@ -621,4 +627,98 @@ async fn a_page_shortened_by_the_byte_bound_still_carries_positions() {
         cursor = page.next_cursor;
     }
     assert!(cursor.is_none());
+}
+
+/// `agent.list` and `agent.get` give a local agent the host's capability in
+/// place of its stored list. A peer's agent keeps what it advertised, and each
+/// row stays as it was stored (R142, #1228).
+async fn assert_local_capability_is_a_read_property<S: Storage>(storage: &S, rows: &[Entity]) {
+    let expected = [
+        ("agt_local", json!([host_capability()])),
+        ("agt_peer", json!(["synthetic-peer-cap"])),
+    ];
+
+    let mut frame = request("agent.list", "", None);
+    frame.page.as_mut().unwrap().limit = 100;
+    let body = read_reply(storage, frame, 61, 71).await;
+    let listed: Vec<_> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["id"].as_str().unwrap(), row["capabilities"].clone()))
+        .collect();
+    assert_eq!(listed, expected, "agent.list");
+
+    for (id, capabilities) in &expected {
+        let frame = RequestFrame3::parse(&format!(
+            r#"{{"id":1,"req":{{"op":"agent.get","args":{{"id":"{id}"}}}}}}"#
+        ))
+        .unwrap();
+        let reply = dispatch_get_reply(storage, &list_authority(&owner(), &cli()), &frame, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            &reply_body(reply, 1, 0)["agent"]["capabilities"],
+            capabilities,
+            "agent.get reply of {id}"
+        );
+        let got = dispatch_get(storage, &list_authority(&owner(), &cli()), &frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &got.entity["capabilities"], capabilities,
+            "agent.get of {id}"
+        );
+    }
+
+    let stored: Vec<_> = records(storage, rows)
+        .await
+        .into_iter()
+        .map(|record| record.entity)
+        .collect();
+    assert_eq!(stored, rows, "the reads rewrite nothing");
+}
+
+#[tokio::test]
+async fn agent_reads_project_the_local_capability_after_a_reopen_on_both_stores() {
+    let capable = |id: &str, capability: &str, remote: Option<RemoteRef>| {
+        let Entity::Agent(mut row) = agent(id) else {
+            unreachable!("an agent row")
+        };
+        row.capabilities = vec![capability.into()];
+        row.remote = remote;
+        Entity::Agent(row)
+    };
+    let peer = RemoteRef {
+        alias: "synthetic-peer".into(),
+        online: true,
+    };
+    let rows = vec![
+        capable("agt_local", "synthetic-stored", None),
+        capable("agt_peer", "synthetic-peer-cap", Some(peer)),
+    ];
+
+    let (storage, root) = sqlite(rows.clone()).await;
+    storage.close().await.unwrap();
+    // The handle holds the data directory's lock until it is dropped.
+    drop(storage);
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .unwrap();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    assert_local_capability_is_a_read_property(&storage, &rows).await;
+    storage.close().await.unwrap();
+
+    let (storage, root) = file(rows.clone()).await;
+    drop(storage);
+    assert_local_capability_is_a_read_property(&FileStorage::new(root.path()), &rows).await;
 }
