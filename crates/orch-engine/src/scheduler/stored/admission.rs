@@ -6,7 +6,8 @@
 //! it stands, and [`Selection::claim`] grants only while it still stands. None
 //! of it is stored: a restarted daemon or a reopened store has a new admission,
 //! so nothing selected before it can be claimed. The admission's identity is
-//! the daemon generation a selection is held to; no number is compared.
+//! the daemon generation a selection is held to; no number is compared. A
+//! [`Provider`](super::Provider) keeps one admission to one owner and project.
 //!
 //! The daemon calls [`Admission::replace`] whenever a fact here changes and
 //! after anything that resets row identities under an open store. A store that

@@ -1,9 +1,10 @@
 //! One chosen pair, from its snapshot to its claim.
 //!
 //! Inactive: nothing in the production tick or the daemon calls it. [`select`]
-//! reads one snapshot of the store an [`Admission`] is bound to, decides over it
-//! and keeps the first pair, the two rows as that snapshot holds them and the
-//! admission as it stood. [`Selection::claim`] spends it on one write unit,
+//! reads one snapshot of the store an [`Admission`] is bound to, decides over it,
+//! holding back the goals the snapshot has paused besides those the admission
+//! names, and keeps the first pair, the two rows as that snapshot holds them and
+//! the admission as it stood. [`Selection::claim`] spends it on one write unit,
 //! which grants only if that admission still stands, both rows are the same
 //! ones, unchanged, and the same scheduler, asked again about the pair, still
 //! gives it at the writer's current time. The unit reads the task and its
@@ -19,7 +20,7 @@
 //! part of starting a run (R35) and no authority to launch. A trusted provider
 //! of the admission's facts is a prerequisite for wiring this path.
 //!
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -29,13 +30,13 @@ use orch_core::scheduler::{
 };
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::{
-    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Revision, Storage,
-    StorageExt, StoreError, UnitOfWork,
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Revision, Sort,
+    Storage, StorageExt, StoreError, UnitOfWork,
 };
 use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context};
-use super::{StoredInputError, snapshot_view};
+use super::{PageSource, StoredInputError, snapshot_view, walk};
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
 /// one attempt.
@@ -64,7 +65,8 @@ pub enum ClaimAttempt {
     /// the task or the agent is not the row that was selected, or a start check
     /// no longer gives the pair.
     Stale,
-    /// The caller is not the one the selection was admitted for.
+    /// The caller is not the one the selection was admitted for, or not the one
+    /// the receiving [`Provider`](super::Provider) is bound to.
     Unauthorized,
     /// The lease port holds the task, the agent or the run id.
     Held(Lease),
@@ -106,6 +108,8 @@ where
         return Ok(None);
     }
     view.request = request.clone();
+    view.paused_goals
+        .extend(paused_goals(snapshot.as_ref(), page_limit).await?);
     let Some(pair) = scheduler.decide(&view).assignments.into_iter().next() else {
         return Ok(None);
     };
@@ -135,6 +139,27 @@ where
         request,
         admitted,
     }))
+}
+
+/// The goals the snapshot holds as paused, read `limit` rows a page by the walk
+/// of the tasks and agents: the selection is refused unless the pages keep moving
+/// and give as many goals as the store counted, each once. This only keeps a
+/// selection off a pair its claim would refuse: the claim reads the chosen
+/// task's goal again on the writer.
+///
+/// The count is the store's own. A store that leaves a paused goal out of both
+/// the count and the pages, or gives another goal in its place, is not noticed
+/// here. The claim still refuses the missed goal's tasks, so such a pair can be
+/// chosen again and hold back later work.
+pub(super) async fn paused_goals<P: PageSource + ?Sized>(
+    source: &P,
+    limit: usize,
+) -> Result<BTreeSet<String>, StoredInputError> {
+    let filter = Filter::Goals {
+        status: Some(GoalStatus::Paused),
+    };
+    let rows = walk(source, "goals", &filter, Sort::Default, limit).await?;
+    Ok(rows.iter().map(|row| row.entity.id().to_owned()).collect())
 }
 
 impl<S: Scheduler + 'static> Selection<S> {
