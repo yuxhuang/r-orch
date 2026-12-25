@@ -24,6 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod export;
+
 // Keep the inventory tied to the schema whose references it checks.
 const SUPPORTED_SCHEMA: u32 = 11;
 const MANIFEST: &str = "manifest.json";
@@ -110,7 +112,29 @@ fn copy_at(
     at: Timestamp,
     #[cfg(test)] after_first_step: impl FnOnce(&StepResult),
 ) -> Result<BackupCopy> {
-    let _hold = exclusion.hold();
+    copy_then(
+        data,
+        exclusion,
+        generation,
+        at,
+        #[cfg(test)]
+        after_first_step,
+        |_, copy| Ok(copy),
+    )
+}
+
+/// Make the copy and hand it to `then` while its directory is still held, so
+/// that `then` can remove it. The source connection and the deletion hold are
+/// released first: the copy shares no file with the live state.
+fn copy_then<T>(
+    data: &DataDir,
+    exclusion: &DeletionExclusion,
+    generation: u64,
+    at: Timestamp,
+    #[cfg(test)] after_first_step: impl FnOnce(&StepResult),
+    then: impl FnOnce(&Attempt<'_>, BackupCopy) -> Result<T>,
+) -> Result<T> {
+    let hold = exclusion.hold();
     let mut source = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)?;
     match_fixed(&data.root().open_dir("repos")?, &[])
         .map_err(|error| refused(format!("expected empty 1.1 repositories: {error}")))?;
@@ -219,15 +243,24 @@ fn copy_at(
             files,
         })
     })();
-    if let Err(operation) = result {
-        if let Err(cleanup) = attempt.discard() {
-            return Err(refused(format!(
-                "{operation}; cleanup of {name} failed: {cleanup}"
-            )));
-        }
-        return Err(operation);
+    let copy = match result {
+        Ok(copy) => copy,
+        Err(operation) => return Err(abandon(&attempt, operation)),
+    };
+    drop(source);
+    drop(hold);
+    then(&attempt, copy)
+}
+
+/// Remove a failed attempt's own entries, and say so if that fails too.
+fn abandon(attempt: &Attempt<'_>, operation: SqliteError) -> SqliteError {
+    match attempt.discard() {
+        Ok(()) => operation,
+        Err(cleanup) => refused(format!(
+            "{operation}; cleanup of {} failed: {cleanup}",
+            attempt.name
+        )),
     }
-    result
 }
 
 /// Read the finished attempt back through new descriptors. The manifest must be
