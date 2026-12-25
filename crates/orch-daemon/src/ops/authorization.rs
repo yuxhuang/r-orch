@@ -14,6 +14,8 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::{CallerKind, SessionMode};
 use orch_proto::ops::Request;
 
+#[allow(dead_code, reason = "db.status is inactive until it is registered")]
+pub(crate) mod db_status;
 #[allow(dead_code, reason = "intent reads are inactive until T24")]
 mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
@@ -40,6 +42,8 @@ pub enum DaemonOperation {
     PruneEvents,
     /// The owner's read of the scheduler metrics (R57).
     ReadMetrics,
+    /// The owner's read of the database status (R72).
+    ReadDbStatus,
 }
 
 /// What is asked for.
@@ -221,7 +225,8 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::DeleteFinishedIntents
             | Port::RecordEventGap
             | Port::PruneEvents
-            | Port::ReadMetrics,
+            | Port::ReadMetrics
+            | Port::ReadDbStatus,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
@@ -318,7 +323,9 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
             let session = &context.session;
             let reads = matches!(
                 operation,
-                DaemonOperation::ReadIntents | DaemonOperation::ReadMetrics
+                DaemonOperation::ReadIntents
+                    | DaemonOperation::ReadMetrics
+                    | DaemonOperation::ReadDbStatus
             );
             if matches!(session.caller.kind, CallerKind::Mcp | CallerKind::Agent)
                 || (session.mode == SessionMode::ReadOnly && !reads)
