@@ -15,11 +15,13 @@
 //! `ok` frame is returned undecoded, so whoever converts it has to refuse
 //! duplicate members first.
 
+use std::fmt;
+
 use crate::{ClientConfig, ClientError, Project, Transport};
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{
-    Request,
+    Op, Request,
     args::{
         TeamAddTaskArgs, TeamCreateArgs, TeamDisbandArgs, TeamJoinArgs, TeamLeaveArgs,
         TeamRemoveTaskArgs, TeamSetLeadArgs,
@@ -32,7 +34,7 @@ use orch_proto::v3::{
 /// One change to a team. A change of a stored team may name the revision it
 /// expects; without one it applies whatever the stored revision is. Creation has
 /// no stored revision, so it has no place for one.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum TeamChange {
     Create(TeamCreateArgs),
     Join {
@@ -61,12 +63,45 @@ pub enum TeamChange {
     },
 }
 
+impl TeamChange {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Create(..) => TeamCreateArgs::NAME,
+            Self::Join { .. } => TeamJoinArgs::NAME,
+            Self::Leave { .. } => TeamLeaveArgs::NAME,
+            Self::AddTask { .. } => TeamAddTaskArgs::NAME,
+            Self::RemoveTask { .. } => TeamRemoveTaskArgs::NAME,
+            Self::SetLead { .. } => TeamSetLeadArgs::NAME,
+            Self::Disband { .. } => TeamDisbandArgs::NAME,
+        }
+    }
+}
+
+impl fmt::Debug for TeamChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TeamChange")
+            .field("operation", &self.operation())
+            .finish()
+    }
+}
+
 /// One keyed team change. A caller that may have to reconcile it keeps a clone.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KeyedTeamChange {
     pub id: RequestId,
     pub change: TeamChange,
     pub key: RequestKey,
+}
+
+impl fmt::Debug for KeyedTeamChange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyedTeamChange")
+            .field("operation", &self.change.operation())
+            .field("id", &self.id)
+            .finish()
+    }
 }
 
 impl KeyedTeamChange {
@@ -145,6 +180,101 @@ mod tests {
     use tokio::io::{AsyncWriteExt, BufReader, DuplexStream};
 
     const KEY: &str = "fixture-change-key";
+
+    #[test]
+    fn debug_shows_only_change_metadata() {
+        const MARKER: &str = "s6-debug-argument";
+        let id = || Id::new(MARKER).unwrap();
+        let revision = Revision::new(734);
+        let cases = [
+            (
+                "team.create",
+                TeamChange::Create(TeamCreateArgs {
+                    name: BoundedString::new(MARKER).unwrap(),
+                    description: Some(BoundedString::new(MARKER).unwrap()),
+                    lead_agent_id: id(),
+                    member_agent_ids: Some(BoundedVec::new(vec![id()]).unwrap()),
+                    max_concurrent_tasks: Some(731),
+                    auto_claim: Some(true),
+                    message_ttl_ms: Some(733),
+                }),
+            ),
+            (
+                "team.join",
+                TeamChange::Join {
+                    args: TeamJoinArgs {
+                        team_id: id(),
+                        agent_id: id(),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "team.leave",
+                TeamChange::Leave {
+                    args: TeamLeaveArgs {
+                        team_id: id(),
+                        agent_id: id(),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "team.add_task",
+                TeamChange::AddTask {
+                    args: TeamAddTaskArgs {
+                        team_id: id(),
+                        task_id: id(),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "team.remove_task",
+                TeamChange::RemoveTask {
+                    args: TeamRemoveTaskArgs {
+                        team_id: id(),
+                        task_id: id(),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "team.set_lead",
+                TeamChange::SetLead {
+                    args: TeamSetLeadArgs {
+                        team_id: id(),
+                        agent_id: id(),
+                    },
+                    expected_revision: revision,
+                },
+            ),
+            (
+                "team.disband",
+                TeamChange::Disband {
+                    args: TeamDisbandArgs { id: id() },
+                    expected_revision: revision,
+                },
+            ),
+        ];
+
+        let request_id = RequestId(std::num::NonZeroU64::new(735).unwrap());
+        for (operation, change) in cases {
+            assert_eq!(
+                format!("{change:?}"),
+                format!("TeamChange {{ operation: {operation:?} }}"),
+            );
+            let keyed = KeyedTeamChange {
+                id: request_id,
+                change,
+                key: RequestKey::new("s6-debug-request-key").unwrap(),
+            };
+            assert_eq!(
+                format!("{keyed:?}"),
+                format!("KeyedTeamChange {{ operation: {operation:?}, id: {request_id:?} }}"),
+            );
+        }
+    }
 
     fn keyed(change: TeamChange) -> KeyedTeamChange {
         KeyedTeamChange {
