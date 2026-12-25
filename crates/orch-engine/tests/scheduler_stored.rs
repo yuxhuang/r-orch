@@ -43,8 +43,8 @@ use orch_domain::{Agent, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
-    Admission, AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Provider, Refresh,
-    Selection, StoredInputError, TickContext, TickSettings, TickSource, select,
+    AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Provider, Refresh, Selection,
+    StoredInputError, TickContext, TickSettings, TickSource,
 };
 use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -3112,11 +3112,28 @@ async fn an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample(
 
 const DUE: i64 = 5_000;
 
-/// The daemon's admission of one test, over the store under test.
-type Desk<'a> = Admission<&'a dyn Storage>;
+/// The daemon's provider of one test, with the store under test it was bound to.
+struct Desk<'a> {
+    provider: Provider<&'a dyn Storage>,
+    store: &'a dyn Storage,
+}
+
+fn admit_as(storage: &dyn Storage, owner: Caller, policy: AdmissionPolicy) -> Desk<'_> {
+    Desk {
+        provider: Provider::bind(storage, owner, policy).expect("an owner"),
+        store: storage,
+    }
+}
 
 fn admit(storage: &dyn Storage, max_local_runs: usize) -> Desk<'_> {
-    Admission::new(storage, caller(), AdmissionPolicy::new(max_local_runs))
+    admit_as(storage, caller(), AdmissionPolicy::new(max_local_runs))
+}
+
+/// New facts for the bound owner, which the provider takes.
+async fn refresh(desk: &Desk<'_>, policy: AdmissionPolicy) -> Result<(), StoreError> {
+    let outcome = desk.provider.refresh(&caller(), policy).await?;
+    assert_eq!(outcome, Refresh::Fenced);
+    Ok(())
 }
 
 /// One pair chosen from a fresh snapshot, read one row to a page.
@@ -3125,7 +3142,8 @@ async fn choose(
     request: Request,
     now_ms: i64,
 ) -> Option<Selection<LegacyScheduler>> {
-    select(LegacyScheduler, desk, 1, request, now_ms)
+    desk.provider
+        .select(LegacyScheduler, 1, request, now_ms)
         .await
         .unwrap()
 }
@@ -3154,8 +3172,9 @@ async fn attempt_as(
     caller: Caller,
     run: &str,
 ) -> ClaimAttempt {
-    selection
-        .claim(desk, caller, run.into(), Arc::new(FixedClock::at(DUE)))
+    let clock = Arc::new(FixedClock::at(DUE));
+    desk.provider
+        .claim(selection, caller, run.into(), clock)
         .await
         .unwrap()
 }
@@ -3412,7 +3431,10 @@ async fn a_malformed_continuation_refuses_selection_without_writing(storage: &dy
     let malformed = MalformedRetries(storage);
     let desk = admit(&malformed, 5);
 
-    let refused = select(LegacyScheduler, &desk, 1, Request::Tick, DUE).await;
+    let refused = desk
+        .provider
+        .select(LegacyScheduler, 1, Request::Tick, DUE)
+        .await;
     let Err(StoredInputError::Incomplete { list, defect }) = refused else {
         panic!("selection did not propagate the malformed retry page");
     };
@@ -3476,8 +3498,9 @@ async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
     assert_eq!(chosen(&one), chosen(&two));
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::at(DUE));
     let results = tokio::join!(
-        one.claim(&desk, caller(), "run_one".into(), Arc::clone(&clock)),
-        two.claim(&desk, caller(), "run_two".into(), clock)
+        desk.provider
+            .claim(one, caller(), "run_one".into(), Arc::clone(&clock)),
+        desk.provider.claim(two, caller(), "run_two".into(), clock)
     );
     assert!(
         matches!(&results, (Ok(ClaimAttempt::Claimed { .. }), other)
@@ -3509,7 +3532,7 @@ async fn refused(
     selection: Selection<LegacyScheduler>,
     refused: fn(&ClaimAttempt) -> bool,
 ) {
-    let storage = *desk.store();
+    let storage = desk.store;
     let before = claimable_state(storage).await;
     let result = attempt(desk, selection, "run_refused").await;
     assert!(refused(&result), "{result:?}");
@@ -3711,14 +3734,11 @@ async fn a_claim_is_one_unit(storage: &dyn Storage) {
         })
     });
     let desk = admit(&failing, 5);
-    let error = due_pair(&desk)
-        .await
-        .claim(
-            &desk,
-            caller(),
-            "run_lost".into(),
-            Arc::new(FixedClock::at(DUE)),
-        )
+    let selection = due_pair(&desk).await;
+    let clock = Arc::new(FixedClock::at(DUE));
+    let error = desk
+        .provider
+        .claim(selection, caller(), "run_lost".into(), clock)
         .await
         .expect_err("the unit failed");
     assert!(error.to_string().contains(LATE_FAILURE), "{error}");
@@ -3730,6 +3750,84 @@ async fn a_claim_is_one_unit(storage: &dyn Storage) {
         panic!("the claim after the failure was not made");
     };
     assert_eq!(lease.epoch, 1, "the failed claim used no epoch");
+}
+
+const LOST_ANSWER: &str = "synthetic answer lost after commit";
+
+/// A store that commits its first request write and then loses the answer.
+struct LostAnswer<'a> {
+    inner: &'a dyn Storage,
+    writes: AtomicUsize,
+}
+
+#[async_trait]
+impl Storage for LostAnswer<'_> {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<(), StoreError> {
+        let first = self.writes.fetch_add(1, Ordering::SeqCst) == 0;
+        self.inner.write(caller, lane, work).await?;
+        if first {
+            return Err(orch_core::Error::other(LOST_ANSWER).into());
+        }
+        Ok(())
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+/// The claim committed and its answer did not come back. Nothing claims again by
+/// itself: the rows, read by the run id the caller chose, say what happened, and
+/// the pair is not granted a second time.
+async fn a_claim_whose_answer_is_lost_is_settled_by_reading_the_rows(storage: &dyn Storage) {
+    seed_tied_retries(storage).await;
+    let lost = LostAnswer {
+        inner: storage,
+        writes: AtomicUsize::new(0),
+    };
+    let desk = admit(&lost, 5);
+    let (selection, other) = (due_pair(&desk).await, due_pair(&desk).await);
+    let clock = Arc::new(FixedClock::at(DUE));
+    let error = desk
+        .provider
+        .claim(selection, caller(), "run_lost".into(), clock)
+        .await
+        .expect_err("the answer was lost");
+    assert!(error.to_string().contains(LOST_ANSWER), "{error}");
+    assert_eq!(lost.writes.load(Ordering::SeqCst), 1, "not tried again");
+
+    let snapshot = storage.read(caller()).await.unwrap();
+    let lease = snapshot
+        .read_lease("tsk_b")
+        .await
+        .unwrap()
+        .expect("a lease");
+    assert_eq!((lease.run.as_str(), lease.epoch), ("run_lost", 1));
+    let run = snapshot.get(EntityKind::Run, "run_lost").await.unwrap();
+    let Some(Entity::Run(run)) = run.map(|row| row.entity) else {
+        panic!("the claimed run is stored");
+    };
+    assert_eq!(run.status, RunStatus::Preparing);
+    assert_eq!(claimable_state(storage).await.2, [retry("tsk_a", DUE)]);
+
+    // The other selection of the same pair is spent for nothing, and the next
+    // one is of the task that is left.
+    refused(&desk, other, stale).await;
+    let next = due_pair(&desk).await;
+    assert_eq!(chosen(&next), ("tsk_a", "agt_2"));
+    assert!(granted(&attempt(&desk, next, "run_next").await));
 }
 
 /// Move time only after entry to the real writer, beyond the lifetime a
@@ -3756,8 +3854,9 @@ async fn a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time(storage
     for (selection, now_ms) in [(before_due, shifted - 1), (due, shifted)] {
         clock.set_ms(DUE);
         writer_now.store(now_ms, Ordering::SeqCst);
-        let claim = selection
-            .claim(&desk, caller(), "run_delayed".into(), clock.clone())
+        let claim = desk
+            .provider
+            .claim(selection, caller(), "run_delayed".into(), clock.clone())
             .await
             .unwrap();
         if now_ms < shifted {
@@ -3830,13 +3929,10 @@ async fn a_goal_paused_after_selection_refuses_tick_and_explicit_override(storag
 
     // At the new deadline, the pause alone should refuse the tick.
     let before = claimable_state(storage).await;
-    let tick = tick
-        .claim(
-            &desk,
-            caller(),
-            "run_tick".into(),
-            Arc::new(FixedClock::at(DUE + 1)),
-        )
+    let clock = Arc::new(FixedClock::at(DUE + 1));
+    let tick = desk
+        .provider
+        .claim(tick, caller(), "run_tick".into(), clock)
         .await
         .unwrap();
     assert!(stale(&tick), "{tick:?}");
@@ -3860,21 +3956,15 @@ async fn a_claim_refuses_a_different_project_or_caller_before_opening_the_writer
     worker.principal = Principal::Worker {
         identity: "test-worker".into(),
     };
-    let workers = Admission::new(storage, worker.clone(), AdmissionPolicy::new(5));
-    let capture = Capture::default();
-    let chosen = select(capture.clone(), &workers, 1, Request::Tick, DUE).await;
-    assert!(chosen.unwrap().is_none());
-    assert!(!capture.decided());
+    let workers = Provider::bind(storage, worker.clone(), AdmissionPolicy::new(5));
+    assert!(workers.is_none(), "only an owner is bound");
     let desk = admit(&writer, 5);
     for other in [project, owner, worker] {
-        let result = due_pair(&desk)
-            .await
-            .claim(
-                &desk,
-                other,
-                "run_refused".into(),
-                Arc::new(FixedClock::at(DUE)),
-            )
+        let selection = due_pair(&desk).await;
+        let clock = Arc::new(FixedClock::at(DUE));
+        let result = desk
+            .provider
+            .claim(selection, other, "run_refused".into(), clock)
             .await
             .unwrap();
         assert!(unauthorized(&result), "{result:?}");
@@ -3932,7 +4022,6 @@ async fn seed_admission(storage: &dyn Storage) {
 /// A replacement of the daemon's facts, and what can be selected after it.
 struct Change {
     name: &'static str,
-    caller: Caller,
     policy: AdmissionPolicy,
     tick_after: bool,
     launch_after: bool,
@@ -3944,14 +4033,11 @@ fn changes() -> Vec<Change> {
         edit(&mut policy);
         Change {
             name,
-            caller: caller(),
             policy,
             tick_after,
             launch_after,
         }
     };
-    let mut project = change("project substitution", |_| {}, false, false);
-    project.caller.project = "other-project".into();
     vec![
         change("generation rollover", |_| {}, true, true),
         change(
@@ -3973,7 +4059,6 @@ fn changes() -> Vec<Change> {
         change("dispatch off", |p| p.dispatch = false, false, true),
         change("launch denied", |p| p.explicit_launch = false, true, false),
         change("disk floor", |p| p.below_disk_floor = true, false, false),
-        project,
     ]
 }
 
@@ -3985,10 +4070,10 @@ async fn a_replaced_admission_refuses_the_selection(storage: &dyn Storage) {
     let desk = admit(storage, 5);
     let open = || AdmissionPolicy::new(5);
     for change in changes() {
-        desk.replace(caller(), open()).await.unwrap();
+        refresh(&desk, open()).await.unwrap();
         let tick = due_pair(&desk).await;
         let explicit = choose(&desk, launch("tsk_r"), DUE).await.expect("a launch");
-        desk.replace(change.caller, change.policy).await.unwrap();
+        refresh(&desk, change.policy).await.unwrap();
         let before = claimable_state(storage).await;
         for selection in [tick, explicit] {
             let result = attempt(&desk, selection, "run_stale").await;
@@ -4002,7 +4087,7 @@ async fn a_replaced_admission_refuses_the_selection(storage: &dyn Storage) {
     }
 
     // The unchanged control: one grant, the first of the epoch and the budget.
-    desk.replace(caller(), open()).await.unwrap();
+    refresh(&desk, open()).await.unwrap();
     let (first, second) = (due_pair(&desk).await, due_pair(&desk).await);
     let ClaimAttempt::Claimed { task, lease, .. } = attempt(&desk, first, "run_once").await else {
         panic!("the unchanged control was not granted");
@@ -4028,7 +4113,7 @@ async fn another_or_a_retired_admission_grants_nothing(storage: &dyn Storage) {
     refused(&restarted, carried, stale).await;
 
     let held = due_pair(&desk).await;
-    desk.retire().await.unwrap();
+    desk.provider.retire().await.unwrap();
     refused(&desk, held, stale).await;
     assert!(choose(&desk, Request::Tick, DUE).await.is_none());
     assert_eq!(claimable_state(storage).await, before);
@@ -4060,7 +4145,7 @@ async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
     seed_admission(storage).await;
     let mut policy = AdmissionPolicy::new(5);
     policy.run_cap = Some(1);
-    let desk = Admission::new(storage, caller(), policy);
+    let desk = admit_as(storage, caller(), policy);
 
     // The daemon's limit, consumed after the selection.
     let selection = due_pair(&desk).await;
@@ -4086,13 +4171,10 @@ async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
     let selection = due_pair(&desk).await;
     put_run_cap(storage, "not a number").await;
     let before = claimable_state(storage).await;
-    let error = selection
-        .claim(
-            &desk,
-            caller(),
-            "run_unread".into(),
-            Arc::new(FixedClock::at(DUE)),
-        )
+    let clock = Arc::new(FixedClock::at(DUE));
+    let error = desk
+        .provider
+        .claim(selection, caller(), "run_unread".into(), clock)
         .await
         .expect_err("an unreadable cap");
     assert!(matches!(error, StoreError::Unrepresentable), "{error:?}");
@@ -4235,7 +4317,8 @@ async fn an_overlapping_task_in_progress_beyond_the_first_page_refuses_the_claim
     let desk = admit(storage, 5);
     // The default page size, so the selection does not read a task at a time.
     let pick = async || {
-        select(LegacyScheduler, &desk, 100, Request::Tick, DUE)
+        desk.provider
+            .select(LegacyScheduler, 100, Request::Tick, DUE)
             .await
             .unwrap()
             .expect("a pair")
@@ -4309,8 +4392,8 @@ async fn replacement_during_a_claim(storage: &dyn Storage, abandoned: bool, reti
     });
     let desk = admit(&writer, 5);
     let selection = due_pair(&desk).await;
-    let mut claiming = Box::pin(selection.claim(
-        &desk,
+    let mut claiming = Box::pin(desk.provider.claim(
+        selection,
         caller(),
         "run_parked".into(),
         Arc::new(FixedClock::at(DUE)),
@@ -4322,9 +4405,9 @@ async fn replacement_during_a_claim(storage: &dyn Storage, abandoned: bool, reti
     let claiming = (!abandoned).then_some(claiming);
     let mut replacing = Box::pin(async {
         if retire {
-            desk.retire().await
+            desk.provider.retire().await
         } else {
-            desk.replace(caller(), AdmissionPolicy::new(1)).await
+            refresh(&desk, AdmissionPolicy::new(1)).await
         }
     });
     let early = tokio::time::timeout(Duration::from_millis(200), &mut replacing).await;
@@ -4383,8 +4466,9 @@ impl Storage for Delayed<'_> {
 }
 
 /// The admission is asked about on the writer: a claim that entered the store
-/// before a replacement, and reaches the writer after it returned, is stale.
-async fn a_claim_reaching_the_writer_after_a_replacement_is_stale(storage: &dyn Storage) {
+/// before a replacement or a retirement, and reaches the writer after it
+/// returned, is stale.
+async fn a_claim_reaching_the_writer_too_late(storage: &dyn Storage, retire: bool) {
     seed_tied_retries(storage).await;
     let delayed = Delayed {
         inner: storage,
@@ -4394,8 +4478,8 @@ async fn a_claim_reaching_the_writer_after_a_replacement_is_stale(storage: &dyn 
     let desk = admit(&delayed, 5);
     let selection = due_pair(&desk).await;
     let before = claimable_state(storage).await;
-    let mut claiming = Box::pin(selection.claim(
-        &desk,
+    let mut claiming = Box::pin(desk.provider.claim(
+        selection,
         caller(),
         "run_late".into(),
         Arc::new(FixedClock::at(DUE)),
@@ -4404,13 +4488,23 @@ async fn a_claim_reaching_the_writer_after_a_replacement_is_stale(storage: &dyn 
         result = &mut claiming => panic!("the claim did not wait: {result:?}"),
         () = delayed.entered.notified() => {}
     }
-    desk.replace(caller(), AdmissionPolicy::new(5))
-        .await
-        .unwrap();
+    if retire {
+        desk.provider.retire().await.unwrap();
+    } else {
+        refresh(&desk, AdmissionPolicy::new(5)).await.unwrap();
+    }
     delayed.release.notify_one();
     let result = claiming.await.unwrap();
     assert!(stale(&result), "{result:?}");
     assert_eq!(claimable_state(storage).await, before);
+}
+
+async fn a_claim_reaching_the_writer_after_a_replacement_is_stale(storage: &dyn Storage) {
+    a_claim_reaching_the_writer_too_late(storage, false).await;
+}
+
+async fn a_claim_reaching_the_writer_after_a_retirement_is_stale(storage: &dyn Storage) {
+    a_claim_reaching_the_writer_too_late(storage, true).await;
 }
 
 /// A store whose daemon writes fail: a replacement cannot be fenced.
@@ -4443,8 +4537,7 @@ async fn an_unfenced_replacement_leaves_admission_closed(storage: &dyn Storage) 
     let unfenced = Unfenced(storage);
     let desk = admit(&unfenced, 5);
     let selection = due_pair(&desk).await;
-    let error = desk
-        .replace(caller(), AdmissionPolicy::new(5))
+    let error = refresh(&desk, AdmissionPolicy::new(5))
         .await
         .expect_err("not fenced");
     assert!(error.to_string().contains(LATE_FAILURE), "{error}");
@@ -4557,9 +4650,7 @@ fn launches_alone() -> AdmissionPolicy {
 
 /// The unchanged control: a fenced replacement admits again and grants once.
 async fn a_fenced_replacement_grants_once(desk: &Desk<'_>) {
-    desk.replace(caller(), AdmissionPolicy::new(5))
-        .await
-        .unwrap();
+    refresh(desk, AdmissionPolicy::new(5)).await.unwrap();
     let (first, second) = (due_pair(desk).await, due_pair(desk).await);
     let ClaimAttempt::Claimed { lease, .. } = attempt(desk, first, "run_fenced").await else {
         panic!("the fenced replacement did not grant");
@@ -4575,8 +4666,7 @@ async fn a_rolled_back_fence_admits_nothing(storage: &dyn Storage) {
     let desk = admit(&fences, 5);
     let selection = due_pair(&desk).await;
     fences.next(Fence::RolledBack);
-    let error = desk
-        .replace(caller(), AdmissionPolicy::new(5))
+    let error = refresh(&desk, AdmissionPolicy::new(5))
         .await
         .expect_err("not fenced");
     assert!(error.to_string().contains(LATE_FAILURE), "{error}");
@@ -4596,8 +4686,8 @@ async fn a_replacement_is_admitted_by_its_own_fence(storage: &dyn Storage) {
     let desk = admit(&fences, 5);
 
     let (open_older, open_newer) = (fences.hold(), fences.hold());
-    let mut older = Box::pin(desk.replace(caller(), ticks_alone()));
-    let mut newer = Box::pin(desk.replace(caller(), launches_alone()));
+    let mut older = Box::pin(refresh(&desk, ticks_alone()));
+    let mut newer = Box::pin(refresh(&desk, launches_alone()));
     assert!(futures::poll!(older.as_mut()).is_pending());
     assert!(futures::poll!(newer.as_mut()).is_pending());
     open_older.send(()).unwrap();
@@ -4608,9 +4698,9 @@ async fn a_replacement_is_admitted_by_its_own_fence(storage: &dyn Storage) {
     assert_eq!(selectable(&desk).await, (false, true));
 
     let open_older = fences.hold();
-    let mut older = Box::pin(desk.replace(caller(), launches_alone()));
+    let mut older = Box::pin(refresh(&desk, launches_alone()));
     assert!(futures::poll!(older.as_mut()).is_pending());
-    desk.replace(caller(), ticks_alone()).await.unwrap();
+    refresh(&desk, ticks_alone()).await.unwrap();
     assert_eq!(selectable(&desk).await, (true, false));
     open_older.send(()).unwrap();
     older.await.unwrap();
@@ -4627,9 +4717,9 @@ async fn a_failed_newer_replacement_leaves_admission_closed(storage: &dyn Storag
     let selection = due_pair(&desk).await;
     let open_older = fences.hold();
     fences.next(Fence::Refused);
-    let mut older = Box::pin(desk.replace(caller(), ticks_alone()));
+    let mut older = Box::pin(refresh(&desk, ticks_alone()));
     assert!(futures::poll!(older.as_mut()).is_pending());
-    desk.replace(caller(), launches_alone())
+    refresh(&desk, launches_alone())
         .await
         .expect_err("not fenced");
     open_older.send(()).unwrap();
@@ -4650,7 +4740,7 @@ async fn an_abandoned_replacement_admits_nothing(storage: &dyn Storage) {
     let selection = due_pair(&desk).await;
     let (park, parked, go) = Park::new();
     fences.next(Fence::Parked(park));
-    let mut replacing = Box::pin(desk.replace(caller(), AdmissionPolicy::new(5)));
+    let mut replacing = Box::pin(refresh(&desk, AdmissionPolicy::new(5)));
     tokio::select! {
         result = &mut replacing => panic!("the fence did not park: {result:?}"),
         entered = parked => entered.unwrap(),
@@ -4672,7 +4762,7 @@ async fn an_abandoned_replacement_admits_nothing(storage: &dyn Storage) {
 /// A retired admission selects and grants nothing; a new one over the store,
 /// which a new store generation gets, grants once.
 async fn stays_retired(desk: &Desk<'_>, held: Selection<LegacyScheduler>) {
-    let storage = *desk.store();
+    let storage = desk.store;
     let before = claimable_state(storage).await;
     assert_eq!(selectable(desk).await, (false, false), "reopened");
     refused(desk, held, stale).await;
@@ -4687,10 +4777,8 @@ async fn a_refresh_after_retirement_does_not_reopen_it(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let desk = admit(storage, 5);
     let held = due_pair(&desk).await;
-    desk.retire().await.unwrap();
-    desk.replace(caller(), AdmissionPolicy::new(5))
-        .await
-        .unwrap();
+    desk.provider.retire().await.unwrap();
+    refresh(&desk, AdmissionPolicy::new(5)).await.unwrap();
     stays_retired(&desk, held).await;
 }
 
@@ -4705,10 +4793,10 @@ async fn a_refresh_during_retirement(storage: &dyn Storage, fenced: bool) {
     if !fenced {
         fences.next(Fence::Refused);
     }
-    let mut retiring = Box::pin(desk.retire());
+    let mut retiring = Box::pin(desk.provider.retire());
     assert!(futures::poll!(retiring.as_mut()).is_pending());
-    let refresh = desk.replace(caller(), AdmissionPolicy::new(5)).await;
-    assert_eq!(refresh.is_ok(), fenced, "{refresh:?}");
+    let refreshed = refresh(&desk, AdmissionPolicy::new(5)).await;
+    assert_eq!(refreshed.is_ok(), fenced, "{refreshed:?}");
     open_retirement.send(()).unwrap();
     retiring.await.unwrap();
     stays_retired(&desk, held).await;
@@ -4899,7 +4987,10 @@ async fn stored_pauses_do_not_hold_back_the_next_task(storage: &dyn Storage) {
         assert!(choice.is_none(), "{paused}");
     }
     let cut = MalformedRetries(storage);
-    let refused = select(LegacyScheduler, &admit(&cut, 5), 1, Request::Tick, DUE).await;
+    let refused = admit(&cut, 5)
+        .provider
+        .select(LegacyScheduler, 1, Request::Tick, DUE)
+        .await;
     let Err(StoredInputError::Incomplete { list, defect }) = refused else {
         panic!("a short list of paused goals gave a selection");
     };
@@ -5004,18 +5095,24 @@ mod a_reopened_store_claims_only_in_the_current_project_and_generation {
 
         let old_admission = admit(&storage, 5);
         let carried = due_pair(&old_admission).await;
+        let crossed = due_pair(&old_admission).await;
         let retired = due_pair(&old_admission).await;
-        old_admission.retire().await.unwrap();
+        old_admission.provider.retire().await.unwrap();
         assert!(choose(&old_admission, Request::Tick, DUE).await.is_none());
         refused(&old_admission, retired, stale).await;
         drop(old_admission);
         close(storage).await;
 
         let storage = open();
-        let admission: Desk<'_> = Admission::new(&storage, second.clone(), AdmissionPolicy::new(5));
-        // Present the original caller so the generation fence must reject the old selection.
-        let stale_result = attempt_as(&admission, carried, first.clone(), "run_stale").await;
+        // The same owner and project: the new generation alone refuses it.
+        let reopened = admit(&storage, 5);
+        let stale_result = attempt(&reopened, carried, "run_stale").await;
         assert!(stale(&stale_result), "{stale_result:?}");
+
+        let admission = admit_as(&storage, second.clone(), AdmissionPolicy::new(5));
+        // Another project's provider takes no selection of the first one.
+        let crossed_over = attempt_as(&admission, crossed, first.clone(), "run_crossed").await;
+        assert!(unauthorized(&crossed_over), "{crossed_over:?}");
 
         // Only the project differs from the caller bound to this fresh selection.
         let wrong_project = attempt_as(
@@ -5151,6 +5248,7 @@ on_both_stores!(
     a_claim_rechecks_the_deadline_and_the_rules_in_its_unit,
     an_explicit_override_skips_the_deadline_alone,
     a_claim_is_one_unit,
+    a_claim_whose_answer_is_lost_is_settled_by_reading_the_rows,
     a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time,
     a_goal_paused_after_selection_refuses_tick_and_explicit_override,
     a_claim_refuses_a_different_project_or_caller_before_opening_the_writer,
@@ -5164,6 +5262,7 @@ on_both_stores!(
     an_unfenced_replacement_leaves_admission_closed,
     a_retirement_waits_for_a_claim_on_the_writer,
     a_claim_reaching_the_writer_after_a_replacement_is_stale,
+    a_claim_reaching_the_writer_after_a_retirement_is_stale,
     a_rolled_back_fence_admits_nothing,
     a_replacement_is_admitted_by_its_own_fence,
     a_failed_newer_replacement_leaves_admission_closed,

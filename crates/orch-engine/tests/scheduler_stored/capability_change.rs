@@ -66,30 +66,24 @@ async fn current_marks_still_require_eligible_capabilities(
     old_decision: Decision,
     projected: &str,
 ) {
-    let storage = *desk.store();
+    let storage = desk.store;
     let before = claimable_state(storage).await;
     assert!(choose(desk, Request::Tick, DUE).await.is_none());
     let writer = Capture::default();
-    let selection = select(
-        ReplayPick {
-            first: Mutex::new(Some(old_decision)),
-            writer: writer.clone(),
-        },
-        desk,
-        1,
-        Request::Tick,
-        DUE,
-    )
-    .await
-    .unwrap()
-    .expect("the fixture nominates the pair with its current row marks");
-    let result = selection
-        .claim(
-            desk,
-            caller(),
-            "run_refused".into(),
-            Arc::new(FixedClock::at(DUE)),
-        )
+    let replay = ReplayPick {
+        first: Mutex::new(Some(old_decision)),
+        writer: writer.clone(),
+    };
+    let selection = desk
+        .provider
+        .select(replay, 1, Request::Tick, DUE)
+        .await
+        .unwrap()
+        .expect("the fixture nominates the pair with its current row marks");
+    let clock = Arc::new(FixedClock::at(DUE));
+    let result = desk
+        .provider
+        .claim(selection, caller(), "run_refused".into(), clock)
         .await
         .unwrap();
     let view = writer.view();
@@ -101,7 +95,7 @@ async fn current_marks_still_require_eligible_capabilities(
 }
 
 async fn fresh_claim_keeps_the_raw_agent(desk: &Desk<'_>, raw_cap: &str, peer: bool) {
-    let storage = *desk.store();
+    let storage = desk.store;
     let before = claimable_state(storage).await;
     let agents = agent_rows(&before.0);
     let [record] = agents.as_slice() else {
