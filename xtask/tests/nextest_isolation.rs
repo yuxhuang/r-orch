@@ -388,6 +388,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        JOINED_T22,
+        Verdict::Scoped(
+            "the scoped status facts test calls shared start once on a private directory, \
+             reaching the production boot UUID and uptime reads. The pure wire test has no startup",
+        ),
+    ),
+    (
         "crates/orch-infra/src/import/event.rs",
         Verdict::Scoped(
             "the cfg(test) calibration child reads only this process's own \
@@ -969,6 +976,7 @@ const NATIVE_STORAGE: &str = "crates/orch-infra/src/storage/v2.rs";
 const JOINED_SAVED_OFF: &str = "crates/orch-engine/src/container/assembly/joined_dispatch_tests.rs";
 const JOINED_SESSION: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests.rs";
 const JOINED_T19: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests/t19.rs";
+const JOINED_T22: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs";
 
 // The assembly's readers are inventoried at their definitions. Check the
 // indirect entry sites explicitly before attributing them to a Scoped row.
@@ -1383,6 +1391,14 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                     ("stopped_owner(", 4),
                     ("start(", 1),
                 ],
+            );
+        }
+        if path == JOINED_T22 {
+            found = joined_runtime_observations(
+                path,
+                lines,
+                &found,
+                &[("within(exercise_status_facts)", 1), ("start(", 1)],
             );
         }
         if path == BACKUP_TESTS {

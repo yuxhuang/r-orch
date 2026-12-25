@@ -39,6 +39,7 @@ use crate::ops::OpContext;
 use crate::session::Peer;
 
 mod t19;
+mod t22;
 
 const BOUND: Duration = Duration::from_secs(15);
 

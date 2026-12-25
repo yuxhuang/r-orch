@@ -963,6 +963,20 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
         1,
         1,
     ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs",
+        "#[test] fn joined_status_reports_scoped_facts_and_preserves_the_seeded_records()",
+        "within(exercise_status_facts)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs",
+        "async fn exercise_status_facts()",
+        "start(",
+        1,
+        1,
+    ),
 ];
 
 fn assert_joined_runtime_observations(crates: &Path) {
