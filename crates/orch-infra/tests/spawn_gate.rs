@@ -452,6 +452,28 @@ const R37_USAGE: &str =
     "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/interrupted_usage.rs";
 const RECONCILIATION: &str = "orch-engine/src/orchestrator/lifecycle_v2/start/tests.rs";
 
+// R37_USAGE cases whose fixture child starts through the native held manager.
+// They build no `Command`, and BORROWED reads only `#[test] fn`, so each row is
+// a test and the whole body that takes it to the shared launch.
+const HELD_OUTCOMES: &[(&str, &str)] = &[
+    (
+        "reported_terminal_outcomes_exit_one_file",
+        r#"assert_reported_terminal_outcomes("file", Some(1)).await;"#,
+    ),
+    (
+        "reported_terminal_outcomes_exit_one_sqlite",
+        r#"assert_reported_terminal_outcomes("sqlite", Some(1)).await;"#,
+    ),
+    (
+        "reported_terminal_outcomes_signalled_file",
+        r#"assert_reported_terminal_outcomes("file", None).await;"#,
+    ),
+    (
+        "reported_terminal_outcomes_signalled_sqlite",
+        r#"assert_reported_terminal_outcomes("sqlite", None).await;"#,
+    ),
+];
+
 // Index of the brace that closes the one opened at `open`.
 fn closing(t: &[String], open: usize) -> usize {
     let mut depth = 0;
@@ -741,6 +763,25 @@ fn a_test_that_borrows_a_counted_constructor_is_named() {
         1,
         "the imported R39 fixture has one gated CLI and Git launch site"
     );
+    // The exit 1 and signalled outcome cases share one native held launch, in
+    // `run_with_attempts`. Its fixture seals the child's PATH and HOME.
+    let usage = std::fs::read_to_string(crates.join(R37_USAGE)).unwrap();
+    for (test, body) in HELD_OUTCOMES {
+        let case = format!("#[tokio::test]\nasync fn {test}() {{\n    {body}\n}}\n");
+        assert_eq!(usage.matches(&case).count(), 1, "{test} is not that case");
+    }
+    let usage = tokens(&usage);
+    for site in [
+        "run_with_attempts(backend, &case.adapter, command, &body,",
+        "let (manager, work, seal) = real(root.path());",
+    ] {
+        let site = tokens(site);
+        assert_eq!(
+            usage.windows(site.len()).filter(|w| *w == site).count(),
+            1,
+            "the held outcome cases have one launch path: {site:?}"
+        );
+    }
     for (file, test, _, _) in BORROWED {
         assert!(
             BORROWERS.iter().any(|(borrower, _, _)| borrower == file),

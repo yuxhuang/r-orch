@@ -738,6 +738,36 @@ const IMPORTED_R39: &str = "crates/orch-engine/src/orchestrator/lifecycle_v2/coo
 
 const R37_USAGE: &str =
     "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/interrupted_usage.rs";
+
+/// Spawning tests of a file whose LEDGER row speaks only for its writer.
+/// UNMATCHED_SPAWNERS takes files with no row and reads only `#[test] fn`:
+/// `(file, test, why it needs no entry)`.
+const LEDGERED_SPAWNERS: &[(&str, &str, &str)] = &[
+    (
+        R37_USAGE,
+        "reported_terminal_outcomes_exit_one_file",
+        HELD_OUTCOME_SCENARIO,
+    ),
+    (
+        R37_USAGE,
+        "reported_terminal_outcomes_exit_one_sqlite",
+        HELD_OUTCOME_SCENARIO,
+    ),
+    (
+        R37_USAGE,
+        "reported_terminal_outcomes_signalled_file",
+        HELD_OUTCOME_SCENARIO,
+    ),
+    (
+        R37_USAGE,
+        "reported_terminal_outcomes_signalled_sqlite",
+        HELD_OUTCOME_SCENARIO,
+    ),
+];
+const HELD_OUTCOME_SCENARIO: &str = "Scoped: each fixture row is one native held launch of a \
+     private fake provider CLI with a private PATH and HOME in a cleared environment, reaped by \
+     its original owner; a signalled child kills only itself and no other process is observed";
+
 const WATCH_SHUTDOWN: &str = "crates/orch-cli/tests/watch_shutdown.rs";
 
 // Pin the six observations this Scoped row covers so an added or changed
@@ -1239,6 +1269,23 @@ fn a_spawning_test_that_matches_no_pattern_is_named() {
             calls(lines),
             named.values().sum::<usize>(),
             "{path}: the test around every `{call}` must be in UNMATCHED_SPAWNERS, which names {named:?}"
+        );
+    }
+    for (path, test, _) in LEDGERED_SPAWNERS {
+        let (_, lines) = files
+            .iter()
+            .find(|(file, _)| file == path)
+            .unwrap_or_else(|| panic!("{path} is gone"));
+        let header = format!("async fn {test}() {{");
+        assert!(
+            lines.windows(3).any(|w| w[0] == "#[tokio::test]"
+                && w[1] == header
+                && w[2].starts_with("    assert_reported_terminal_outcomes(")),
+            "{path}: {test} no longer starts a process, so its row is stale"
+        );
+        assert!(
+            !CONFIG.contains(test),
+            "{path}: {test} is Scoped, so .config/nextest.toml must not name it"
         );
     }
 }
