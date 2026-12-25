@@ -221,6 +221,7 @@ const BORROWERS: &[(&str, &str, &[&str])] = &[
         &["#", "[", "cfg", "(", "test", ")", "]", "mod", "tests"],
     ),
     (WRITER_STOP, "in_scenario_child", &[]),
+    (R119_CONSENT, ".launch", &[]),
     (
         "orch-engine/tests/usage_accounting_absence.rs",
         "ClaudeAdapter",
@@ -229,11 +230,76 @@ const BORROWERS: &[(&str, &str, &[&str])] = &[
 ];
 
 const WRITER_STOP: &str = "orch-infra/src/sqlite/writer/tests/stop.rs";
+const R119_CONSENT: &str = "orch-cli/tests/import_typed_consent.rs";
+const R119_CHILD: &str = "Project::launch starts the real import CLI only, in its own process \
+     group with a cleared environment and private root, PTY and output. Waits are bounded and \
+     the child is killed and reaped on failure.";
 const WRITER_SCENARIO: &str = "cfg(test) writer stop scenario in a re-executed test binary; \
      in_scenario_child bounds, kills and reaps it";
 
 // Each row is a BORROWERS file, a test in it and its true number of calls.
 const BORROWED: &[(&str, &str, usize, &str)] = &[
+    (
+        R119_CONSENT,
+        "fixed_phrase_restarts_after_unlock_and_covers_a_changed_named_pid_and_preapproval",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "wrong_partial_and_eof_answers_leave_the_source_unimported",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "interrupt_and_terminate_cancel_the_question",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "both_signals_exit_when_the_final_stdout_pipe_is_full",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "dry_run_redirection_and_hard_refusals_do_not_prompt",
+        4,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "an_explicitly_named_run_that_becomes_live_is_covered_without_a_second_question",
+        1,
+        R119_CHILD,
+    ),
+    (R119_CONSENT, "yes_confirms_without_asking", 1, R119_CHILD),
+    (
+        R119_CONSENT,
+        "new_unnamed_local_remote_and_missing_names_refuse_the_second_pass",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "second_pass_rechecks_the_listener_and_destination",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "typed_consent_refuses_a_retargeted_alias_or_replaced_source_directory",
+        1,
+        R119_CHILD,
+    ),
+    (
+        R119_CONSENT,
+        "unfinished_resume_asks_again_after_releasing_the_retained_lock",
+        2,
+        R119_CHILD,
+    ),
     (
         "orch-infra/src/data_dir/stop_record.rs",
         "a_stop_record_is_whole_after_a_kill_at_each_step_of_its_publication",
@@ -835,7 +901,13 @@ fn a_test_that_borrows_a_counted_constructor_is_named() {
             };
             body.clone()
         };
-        let count = |t: &[String]| t.iter().filter(|s| s.as_str() == *helper).count();
+        let count = |t: &[String]| match helper.strip_prefix('.') {
+            Some(method) => t
+                .windows(3)
+                .filter(|w| w[0] == "." && w[1] == method && w[2] == "(")
+                .count(),
+            None => t.iter().filter(|s| s.as_str() == *helper).count(),
+        };
         let mut named = BTreeMap::new();
         for (_, test, calls, reason) in BORROWED.iter().filter(|row| row.0 == *file) {
             let header = ["#", "[", "test", "]", "fn", test, "(", ")"];

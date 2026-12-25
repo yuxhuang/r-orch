@@ -675,16 +675,20 @@ below are not built.
 
 `orch import` refuses a 1.0 source that records a remote run, or a local run whose process or process group still
 exists, unless you name that run with `--assume-stopped <run id>`, once for each run. The name is your statement that
-the run has ended. A named local run whose process or group still exists also needs `--yes`, on a dry run too. The
-import stops no process: it closes the run in the database only. If the run is still working, its task can be dispatched
+the run has ended. Import closes the run in the database only. If the run is still working, its task can be dispatched
 again beside it and the work done twice.
 
-`--yes` has two uses, and one flag gives both: it confirms each such named local run, and, for a project whose agents
-use the `auto` approval policy, it turns preapproval on, which is implicit trust of those agents. It names no run and
-clears no refusal.
+If a named local run's process or group still exists, use `--yes` or answer the Linux terminal prompt. After an
+initial refusal, the CLI releases the import locks and lists the findings on stderr if stdin and stderr are terminals.
+Type `confirm import` within five minutes, including display time. The answer counts as `--yes` for every run
+named on the command line, even if its PID changes, and enables preapproval if the source uses the `auto`
+approval policy. Preapproval grants implicit trust to agents. The CLI makes one fresh pass after the answer.
+A newly observed unnamed live local or remote run, a missing name, or any hard refusal still stops the import.
+An incorrect answer, end of input, or timeout keeps the initial refusal and exit status 2.
 
-To resume an unfinished import, give each `--assume-stopped <run id>` and `--yes` again. What the destination already
-records does not stand in for them. Replaying a completed import needs neither.
+Dry runs and imports with redirected stdin or stderr require `--yes` in this case. Preapproval on its own
+also requires `--yes`. To resume an unfinished import, repeat each required `--assume-stopped <run id>`
+and confirm again when required. Replaying a completed import needs neither.
 
 The destination records each accepted name with the run, the source hash and the first recording time. Earlier importers
 refuse to resume an unfinished destination once it contains these records. Keep that destination intact. To return to an

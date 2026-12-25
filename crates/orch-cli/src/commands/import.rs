@@ -1,12 +1,19 @@
 //! The CLI passes typed offline inputs, signals cancellation and renders output.
 use clap::Args;
 use std::io::Write;
+use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use tokio::signal::unix::{Signal, SignalKind, signal};
+
+#[cfg(target_os = "linux")]
+mod consent;
 
 #[derive(Debug, Args)]
 pub struct ImportCmd {
@@ -24,9 +31,10 @@ pub struct ImportCmd {
     pub yes: bool,
     /// State that a recorded run has ended; give it once for each run. A remote run,
     /// and a local run whose process or process group still exists, is refused
-    /// without it; such a local run also needs --yes. Give both again to resume an
-    /// unfinished import. No process is stopped: if the run is still working, its
-    /// task can be dispatched again and the work done twice.
+    /// without it. A live local run also needs the terminal's fixed confirmation
+    /// phrase or --yes. Confirm again when resuming an unfinished import if asked.
+    /// No process is stopped. If a run is still working, its task can be dispatched
+    /// again and the work done twice.
     #[arg(long, value_name = "RUN_ID")]
     pub assume_stopped: Vec<String>,
     /// Upper limit on the import's accounted memory, in bytes: one ASCII decimal
@@ -61,6 +69,27 @@ fn single_selection(values: &[String]) -> Result<Option<String>, ()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(PartialEq, Eq)]
+struct SourceIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl SourceIdentity {
+    fn read(source: &Path) -> Option<Self> {
+        let path = source.canonicalize().ok()?;
+        let metadata = path.symlink_metadata().ok()?;
+        metadata.is_dir().then_some(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
 pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode {
     // A usage error, so it comes first, as the clap refusal it replaces did.
     let Ok(memory_limit) = single_selection(&args.memory_limit_bytes) else {
@@ -78,46 +107,147 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
         eprintln!("import is owner-only");
         return ExitCode::from(2);
     }
-    let request = orch_daemon::ImportRequest {
-        source: args.from.clone().unwrap_or_else(|| cwd.to_owned()),
-        data_home,
-        data_dir: std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from),
-        tmp_dir: std::env::temp_dir(),
-        socket: std::env::var_os("ORCH_SOCKET").map(PathBuf::from),
+    let data_dir = std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from);
+    let tmp_dir = std::env::temp_dir();
+    let socket = std::env::var_os("ORCH_SOCKET").map(PathBuf::from);
+    let source = args.from.as_deref().unwrap_or(cwd);
+    let request = |source: &Path, confirmed| orch_daemon::ImportRequest {
+        source: source.to_owned(),
+        data_home: data_home.clone(),
+        data_dir: data_dir.clone(),
+        tmp_dir: tmp_dir.clone(),
+        socket: socket.clone(),
         dry_run: args.dry_run,
         resume: args.resume,
-        confirm_preapproval: args.yes,
+        confirm_preapproval: confirmed,
         assume_stopped: args.assume_stopped.clone(),
-        memory_limit,
+        memory_limit: memory_limit.clone(),
+    };
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        eprintln!("cannot install import signal handlers");
+        return ExitCode::from(2);
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let binding = if !args.dry_run
+        && !args.yes
+        && !args.assume_stopped.is_empty()
+        // Keep the facade's owner refusal ahead of any source inspection.
+        && std::env::var_os("ORCH_TASK_ID").is_none()
+        && std::env::var_os("ORCH_AGENT_ID").is_none()
+    {
+        SourceIdentity::read(source)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let first_source = binding
+        .as_ref()
+        .map_or(source, |bound| bound.path.as_path());
+    #[cfg(not(target_os = "linux"))]
+    let first_source = source;
+    let outcome = import(
+        request(first_source, args.yes),
+        &cancel,
+        &mut interrupt,
+        &mut terminate,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    let outcome = if let Some(bound) = binding
+        && !cancel.load(Ordering::Relaxed)
+        && outcome.exit_code == 2
+        && outcome.imported == 0
+        && outcome.detail == "source refused; no import batches admitted"
+    {
+        // The first worker has returned, including its source and destination
+        // guards. The prompt borrows only its serialized report.
+        let accepted = tokio::select! {
+            biased;
+            _ = stop(&cancel, &mut interrupt, &mut terminate) => false,
+            accepted = consent::ask(&outcome.report_json) => accepted,
+        };
+        if !accepted {
+            outcome
+        } else if SourceIdentity::read(source).as_ref() == Some(&bound) {
+            drop(outcome);
+            import(
+                request(&bound.path, true),
+                &cancel,
+                &mut interrupt,
+                &mut terminate,
+            )
+            .await
+        } else {
+            refusal("source project changed while awaiting confirmation")
+        }
+    } else {
+        outcome
+    };
+    let exit_code = outcome.exit_code;
+    let json = cli.json;
+    let write = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        // Use an owned descriptor so the pending write has no shared stdout
+        // buffer or lock for process-exit cleanup to flush or acquire.
+        let mut output = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
+        if !json {
+            // Source paths and names are untrusted terminal text.
+            writeln!(output, "{}", outcome.detail.escape_debug())?;
+        }
+        write_outcome(&mut output, &outcome)
+    });
+    tokio::select! {
+        biased;
+        // The importer has joined and released its guards. Exiting directly
+        // also skips Tokio shutdown, which would wait for the output worker.
+        _ = stop(&cancel, &mut interrupt, &mut terminate) => std::process::exit(exit_code.into()),
+        result = write => match result {
+            Ok(Ok(())) => ExitCode::from(exit_code),
+            _ => ExitCode::from(1),
+        },
+    }
+}
+
+fn refusal(detail: &str) -> orch_daemon::ImportOutcome {
+    orch_daemon::ImportOutcome {
+        exit_code: 2,
+        report_json: "null".into(),
+        imported: 0,
+        unfinished: false,
+        procedural_exclusion: false,
+        detail: detail.into(),
+    }
+}
+
+async fn stop(cancel: &AtomicBool, interrupt: &mut Signal, terminate: &mut Signal) {
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+    cancel.store(true, Ordering::Relaxed);
+}
+
+async fn import(
+    request: orch_daemon::ImportRequest,
+    cancel: &Arc<AtomicBool>,
+    interrupt: &mut Signal,
+    terminate: &mut Signal,
+) -> orch_daemon::ImportOutcome {
+    // A signal queued at the end of the question must not start another worker.
+    tokio::select! {
+        biased;
+        _ = stop(cancel, interrupt, terminate) => return refusal("cancelled before import started"),
+        _ = std::future::ready(()) => {}
+    }
     let operation = orch_daemon::import_offline(request, cancel.clone());
     tokio::pin!(operation);
-    let mut terminate =
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(signal) => signal,
-            Err(_) => {
-                eprintln!("cannot install import termination handler");
-                return ExitCode::from(2);
-            }
-        };
-    let outcome: orch_daemon::ImportOutcome = tokio::select! {
+    tokio::select! {
         answer = &mut operation => answer,
-        _ = tokio::signal::ctrl_c() => { cancel.store(true, Ordering::Relaxed); operation.await },
-        _ = terminate.recv() => { cancel.store(true, Ordering::Relaxed); operation.await },
-    };
-    let stdout = std::io::stdout();
-    let mut output = stdout.lock();
-    if !cli.json {
-        // Source paths and names are untrusted terminal text.
-        if writeln!(output, "{}", outcome.detail.escape_debug()).is_err() {
-            return ExitCode::from(1);
-        }
+        _ = stop(cancel, interrupt, terminate) => operation.await,
     }
-    if write_outcome(&mut output, &outcome).is_err() {
-        return ExitCode::from(1);
-    }
-    ExitCode::from(outcome.exit_code)
 }
 
 /// The facade already serialized the report. Validate without constructing its
