@@ -1,12 +1,18 @@
-use super::super::{MANIFEST, copy};
+use super::super::{BACKUP_API_FAULT, BackupApiPhase, MANIFEST, copy};
 use super::*;
 use crate::{
     blob::DiskBlobStore,
     data_dir::{
         Holder, LockKind,
-        confined::{PUBLICATION_FAULT, PublicationPhase},
+        confined::{
+            OWNED_DIR_FAULT, OWNED_DIR_ROLLBACK_FAULT, OwnedDirStep, PUBLICATION_FAULT,
+            PublicationPhase,
+        },
     },
-    sqlite::{ConnectionRole, SqliteError, Synchronous, migrations::migrate, open_connection},
+    sqlite::{
+        ConnectionRole, FailureSource, SqliteError, Synchronous, migrations::migrate,
+        open_connection,
+    },
 };
 use rusqlite::{Connection, OpenFlags, params, types::ValueRef};
 use sha2::{Digest, Sha256};
@@ -21,6 +27,14 @@ use std::{
 
 const NAME: &str = "export.tar";
 const FIVE_GIB: u64 = 5 << 30;
+/// A synthetic stored id.
+const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+const EVERY: [ExportSubject; 4] = [
+    ExportSubject::Destination,
+    ExportSubject::DataDirectory,
+    ExportSubject::Backups,
+    ExportSubject::Workspaces,
+];
 /// R80's line, stated here apart from the constant under test.
 const LINE: &str = "note: the export holds private project data, including historical machine details \
 (paths, process ids, boot ids); anyone who can read the file can read them";
@@ -35,6 +49,8 @@ struct Fixture {
     destination: Box<Path>,
     parent: ConfinedDir,
     exclusion: DeletionExclusion,
+    workspaces: ConfinedDir,
+    state: FailureState,
 }
 
 impl Fixture {
@@ -57,6 +73,7 @@ impl Fixture {
         drop(writer);
         let destination = temp.path().join("destination").into_boxed_path();
         fs::create_dir(&destination).unwrap();
+        fs::create_dir(temp.path().join("workspaces")).unwrap();
         Self {
             backups: data
                 .database_path()
@@ -65,8 +82,10 @@ impl Fixture {
             parent: ConfinedDir::open(&destination).unwrap(),
             destination,
             data,
+            workspaces: ConfinedDir::open(&temp.path().join("workspaces")).unwrap(),
             _temp: temp,
             exclusion: DeletionExclusion::default(),
+            state: FailureState::new(),
         }
     }
 
@@ -93,16 +112,34 @@ impl Fixture {
         hash
     }
 
-    fn export(&self, space: impl FnMut(&ConfinedDir) -> io::Result<DiskSpace>) -> Result<Exported> {
+    fn export_as(
+        &self,
+        name: &str,
+        durable: bool,
+        notify: impl FnOnce(&str) -> io::Result<()>,
+        space: impl FnMut(ExportSubject, &ConfinedDir) -> io::Result<DiskSpace>,
+    ) -> std::result::Result<Exported, Stopped> {
+        let destination =
+            Destination::admitted(ConfinedDir::open(&self.destination).unwrap(), name, durable);
         export_with(
-            &self.data,
-            &self.exclusion,
-            7,
-            &self.parent,
-            OsStr::new(NAME),
-            |_| Ok(()),
+            &Export {
+                data: &self.data,
+                state: &self.state,
+                exclusion: &self.exclusion,
+                generation: GENERATION,
+                workspaces: &self.workspaces,
+                destination: &destination,
+            },
+            notify,
             space,
         )
+    }
+
+    fn export(
+        &self,
+        space: impl FnMut(&ConfinedDir) -> io::Result<DiskSpace>,
+    ) -> std::result::Result<Exported, Stopped> {
+        self.export_as(NAME, true, |_| Ok(()), after_the_copy(space))
     }
 
     /// The backup that is not one of `known`.
@@ -131,6 +168,21 @@ fn ample(_: &ConfinedDir) -> io::Result<DiskSpace> {
         available: 1 << 40,
         total: 1 << 40,
     })
+}
+
+/// `space` answers for the destination once the backup stands, which is when
+/// the writer asks. The measurement before the copy and every other filesystem
+/// are ample.
+fn after_the_copy(
+    mut space: impl FnMut(&ConfinedDir) -> io::Result<DiskSpace>,
+) -> impl FnMut(ExportSubject, &ConfinedDir) -> io::Result<DiskSpace> {
+    let mut measured = false;
+    move |subject, dir| {
+        if subject != ExportSubject::Destination || !std::mem::replace(&mut measured, true) {
+            return ample(dir);
+        }
+        space(dir)
+    }
 }
 
 fn entries(dir: &Path) -> Vec<String> {
@@ -188,22 +240,20 @@ fn the_notice_is_one_exact_line_given_before_any_work() {
     f.seed();
     let released = format!("{:?}", DeletionExclusion::default());
     let mut given = Vec::new();
-    let exported = export_with(
-        &f.data,
-        &f.exclusion,
-        7,
-        &f.parent,
-        OsStr::new(NAME),
-        |line| {
-            assert_eq!(entries(&f.backups), [""; 0]);
-            assert_eq!(entries(&f.destination), [""; 0]);
-            assert_eq!(format!("{:?}", f.exclusion), released);
-            given.push(line.to_owned());
-            Ok(())
-        },
-        ample,
-    )
-    .unwrap();
+    let exported = f
+        .export_as(
+            NAME,
+            true,
+            |line| {
+                assert_eq!(entries(&f.backups), [""; 0]);
+                assert_eq!(entries(&f.destination), [""; 0]);
+                assert_eq!(format!("{:?}", f.exclusion), released);
+                given.push(line.to_owned());
+                Ok(())
+            },
+            |_, dir| ample(dir),
+        )
+        .unwrap();
     assert!(matches!(exported.settlement, Settlement::Complete));
     assert_eq!(given, [LINE]);
     assert_eq!(LINE.lines().count(), 1);
@@ -213,17 +263,17 @@ fn the_notice_is_one_exact_line_given_before_any_work() {
 fn a_notice_that_cannot_be_given_starts_no_work() {
     let f = Fixture::new();
     f.seed();
-    let error = export_with(
-        &f.data,
-        &f.exclusion,
-        7,
-        &f.parent,
-        OsStr::new(NAME),
-        |_| Err(io::ErrorKind::BrokenPipe.into()),
-        |_| panic!("measured after a lost notice"),
-    )
-    .unwrap_err();
-    assert!(matches!(error, SqliteError::Io(e) if e.kind() == io::ErrorKind::BrokenPipe));
+    let stopped = f
+        .export_as(
+            NAME,
+            true,
+            |_| Err(io::ErrorKind::BrokenPipe.into()),
+            |_, _| panic!("measured after a lost notice"),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(stopped.detail.as_deref(), Some(SqliteError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+    );
     assert_eq!(entries(&f.backups), [""; 0]);
     assert_eq!(entries(&f.destination), [""; 0]);
 }
@@ -645,6 +695,9 @@ fn space_is_the_exact_archive_and_the_floor_on_the_destination() {
     let bytes = f.export(ample).unwrap().bytes;
     fs::remove_file(f.output()).unwrap();
 
+    // D13's charge for one entry holding the archive, with 4,096-byte units.
+    let archive = bytes + bytes.div_ceil(64) + 2 * 4096;
+
     for (total, floor) in [
         (1, FIVE_GIB),
         (20 * FIVE_GIB, FIVE_GIB),
@@ -653,9 +706,13 @@ fn space_is_the_exact_archive_and_the_floor_on_the_destination() {
     ] {
         // What is free before the archive is written, and after.
         for (before, after, refused) in [
-            (bytes + floor - 1, floor, Some((bytes, bytes + floor - 1))),
-            (bytes + floor, floor - 1, Some((0, floor - 1))),
-            (bytes + floor, floor, None),
+            (
+                archive + floor - 1,
+                floor,
+                Some((archive + floor, archive + floor - 1)),
+            ),
+            (archive + floor, floor - 1, Some((floor, floor - 1))),
+            (archive + floor, floor, None),
         ] {
             let mut free = [before, after].into_iter();
             let result = f.export(|_| {
@@ -666,13 +723,16 @@ fn space_is_the_exact_archive_and_the_floor_on_the_destination() {
             });
             match refused {
                 Some((needed, available)) => {
+                    let stopped = result.unwrap_err();
                     assert_eq!(
-                        result.unwrap_err().to_string(),
-                        format!(
-                            "export refused: the destination needs {needed} bytes and {floor} \
-                             bytes kept free, and has {available} available"
-                        )
+                        stopped.why,
+                        ExportRefusal::Space {
+                            subject: ExportSubject::Destination,
+                            needed,
+                            free: available,
+                        }
                     );
+                    assert!(stopped.backup_removed);
                     assert_eq!(entries(&f.destination), [""; 0]);
                 }
                 None => {
@@ -702,10 +762,13 @@ fn space_that_cannot_be_known_refuses() {
         "export refused: the destination reports no filesystem capacity, so its free space \
          cannot be checked"
     );
-    let error = f
+    let stopped = f
         .export(|_| Err(io::Error::from_raw_os_error(nix::libc::EIO)))
         .unwrap_err();
-    assert!(matches!(error, SqliteError::Io(e) if e.raw_os_error() == Some(nix::libc::EIO)));
+    assert_eq!(stopped.why, ExportRefusal::Failed);
+    assert!(
+        matches!(stopped.detail.as_deref(), Some(SqliteError::Io(e)) if e.raw_os_error() == Some(nix::libc::EIO))
+    );
     assert_eq!(entries(&f.destination), [""; 0]);
     assert_eq!(entries(&f.backups), [""; 0]);
 
@@ -713,8 +776,8 @@ fn space_that_cannot_be_known_refuses() {
         available: u64::MAX,
         total: u64::MAX,
     };
-    assert!(reserve(largest, 1).is_ok());
-    assert!(reserve(largest, u64::MAX).is_err());
+    assert!(reserve(largest, ExportSubject::Destination, 1).is_ok());
+    assert!(reserve(largest, ExportSubject::Destination, u64::MAX).is_err());
 }
 
 #[test]
@@ -741,24 +804,31 @@ fn a_failure_before_publication_removes_the_backup_and_publishes_nothing() {
         }
         let destination = tree(&f.destination);
         let name = if case == "name" { "a/b" } else { NAME };
-        let error = export_with(
-            &f.data,
-            &f.exclusion,
-            7,
-            &f.parent,
-            OsStr::new(name),
-            |_| Ok(()),
-            |dir| {
-                assert_ne!(case, "source", "measured without a backup");
-                if case == "write" {
-                    // Armed after the backup, so the archive's own write takes it.
-                    PUBLICATION_FAULT.set(Some((PublicationPhase::Write, false)));
-                }
-                ample(dir)
-            },
-        )
-        .unwrap_err();
+        let error = f
+            .export_as(
+                name,
+                true,
+                |_| Ok(()),
+                after_the_copy(|dir| {
+                    assert_ne!(case, "source", "measured without a backup");
+                    if case == "write" {
+                        // Armed after the backup, so the archive's own write takes it.
+                        PUBLICATION_FAULT.set(Some((PublicationPhase::Write, false)));
+                    }
+                    ample(dir)
+                }),
+            )
+            .unwrap_err();
         assert!(PUBLICATION_FAULT.replace(None).is_none(), "{case}");
+        assert!(error.backup_removed, "{case}");
+        assert_eq!(
+            error.why,
+            match case {
+                "taken" => ExportRefusal::Destination(DestinationFault::NameTaken),
+                _ => ExportRefusal::Failed,
+            },
+            "{case}"
+        );
         let expected = match case {
             "taken" => "export refused: the destination name exists; nothing was replaced",
             "write" => "injected publication failure",
@@ -786,8 +856,21 @@ fn a_cleanup_that_cannot_finish_is_reported_beside_the_refusal() {
                 total: 1,
             })
         })
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    // The type of the first failure survives, and the removal is not claimed.
+    assert!(matches!(
+        error.why,
+        ExportRefusal::Space {
+            subject: ExportSubject::Destination,
+            ..
+        }
+    ));
+    assert!(!error.backup_removed);
+    assert_eq!(
+        error.backup_name.as_deref(),
+        f.new_backup(&[]).file_name().unwrap().to_str()
+    );
+    let error = error.to_string();
     let left = f.new_backup(&[]);
     let name = left.file_name().unwrap().to_str().unwrap();
     assert!(
@@ -807,32 +890,125 @@ fn a_cleanup_that_cannot_finish_is_reported_beside_the_refusal() {
 }
 
 #[test]
-fn an_unconfirmed_publication_keeps_the_complete_backup() {
+fn an_unsupported_link_names_the_backup_if_its_removal_cannot_be_proven() {
+    use crate::data_dir::backup::restore::manifest::archive::pack::LINK_FAULT;
+
     let f = Fixture::new();
     f.seed();
-    let mut snapshot = None;
-    let exported = f
+    LINK_FAULT.set(Some(io::ErrorKind::Unsupported));
+    let mut left = None;
+    let stopped = f
         .export(|dir| {
-            snapshot.get_or_insert_with(|| {
-                PUBLICATION_FAULT.set(Some((PublicationPhase::DirectorySync, false)));
-                tree(&f.new_backup(&[]))
-            });
+            if left.is_none() {
+                let backup = f.new_backup(&[]);
+                fs::write(backup.join("foreign"), b"not ours")?;
+                left = backup.file_name().unwrap().to_str().map(str::to_owned);
+            }
             ample(dir)
         })
-        .unwrap();
-    assert!(PUBLICATION_FAULT.replace(None).is_none());
-    let Settlement::Unconfirmed {
-        directory,
-        publication,
-    } = exported.settlement
-    else {
-        panic!("lost the uncertainty: {:?}", exported.settlement)
-    };
-    assert_eq!(publication.to_string(), "injected publication failure");
-    assert_eq!(entries(&f.backups), std::slice::from_ref(&directory));
-    let snapshot = snapshot.unwrap();
-    assert_eq!(tree(&f.backups.join(directory)), snapshot);
-    assert_eq!(unpacked(&f.output()), snapshot);
+        .unwrap_err();
+    assert!(LINK_FAULT.take().is_none());
+    assert_eq!(stopped.why, DestinationFault::UnsupportedLink.into());
+    assert!(!stopped.backup_removed);
+    assert!(left.is_some());
+    assert_eq!(stopped.backup_name, left);
+    assert!(!f.output().exists());
+    assert_eq!(
+        fs::read(f.new_backup(&[]).join("foreign")).unwrap(),
+        b"not ours"
+    );
+}
+
+#[test]
+fn a_child_rollback_is_settled_by_the_removal_of_the_whole_attempt() {
+    // At each phase the next directory made is a child: `blobs`, then a shard.
+    for phase in [
+        super::super::Phase::Created,
+        super::super::Phase::BeforeBlobShard,
+    ] {
+        // Refusing the child's rmdir also keeps the attempt from being removed.
+        for rollback in [OwnedDirStep::RemovalSync, OwnedDirStep::Remove] {
+            let f = Fixture::new();
+            let hash = f.seed();
+            let child = match phase {
+                super::super::Phase::Created => "blobs",
+                _ => &hash[..2],
+            };
+            super::super::PROBE.set(Some(Box::new(move |at| {
+                if at == phase {
+                    OWNED_DIR_FAULT.set(Some(OwnedDirStep::ParentSync));
+                    OWNED_DIR_ROLLBACK_FAULT.set(Some(rollback));
+                }
+                Ok(())
+            })));
+            let stopped = f.export(ample).unwrap_err();
+            super::super::PROBE.take();
+            assert_eq!(OWNED_DIR_FAULT.take(), None);
+            assert_eq!(OWNED_DIR_ROLLBACK_FAULT.take(), None);
+            assert_eq!(stopped.why, ExportRefusal::Failed);
+            let detail = stopped.detail.unwrap().to_string();
+            for part in [
+                "injected directory failure at ParentSync",
+                &format!("injected directory failure at {rollback:?}"),
+                &format!("cleanup of \"{child}\""),
+            ] {
+                assert!(detail.contains(part), "{part}: {detail}");
+            }
+            if rollback == OwnedDirStep::RemovalSync {
+                assert!(stopped.backup_removed, "{detail}");
+                assert_eq!(stopped.backup_name, None);
+                assert_eq!(entries(&f.backups), [""; 0]);
+            } else {
+                assert!(!stopped.backup_removed, "{detail}");
+                let name = stopped.backup_name.expect("the attempt's name");
+                assert!(name.ends_with("-export"), "{name}");
+                assert_eq!(entries(&f.backups), [name]);
+            }
+            assert_eq!(entries(&f.destination), [""; 0]);
+        }
+    }
+}
+
+#[test]
+fn an_unconfirmed_publication_keeps_the_complete_backup() {
+    use crate::data_dir::backup::restore::manifest::archive::pack::LINKED_SYNC_FAULT;
+
+    // Each sync after the link: the linked file's, then the directory's.
+    for file in [true, false] {
+        let f = Fixture::new();
+        f.seed();
+        let mut snapshot = None;
+        let exported = f
+            .export(|dir| {
+                snapshot.get_or_insert_with(|| {
+                    LINKED_SYNC_FAULT.set(file.then_some(nix::libc::EIO));
+                    PUBLICATION_FAULT.set(Some((PublicationPhase::DirectorySync, false)));
+                    tree(&f.new_backup(&[]))
+                });
+                ample(dir)
+            })
+            .unwrap();
+        assert!(LINKED_SYNC_FAULT.take().is_none(), "{file}");
+        // A failed file sync leaves the directory's fault untaken.
+        assert_eq!(PUBLICATION_FAULT.replace(None).is_some(), file);
+        let Settlement::Unconfirmed {
+            directory,
+            publication,
+        } = exported.settlement
+        else {
+            panic!("lost the uncertainty: {:?}", exported.settlement)
+        };
+        let expected = if file {
+            io::Error::from_raw_os_error(nix::libc::EIO).to_string()
+        } else {
+            "injected publication failure".to_owned()
+        };
+        assert_eq!(publication.to_string(), expected);
+        assert_eq!(entries(&f.backups), std::slice::from_ref(&directory));
+        let snapshot = snapshot.unwrap();
+        assert_eq!(tree(&f.backups.join(directory)), snapshot);
+        assert_eq!(unpacked(&f.output()), snapshot);
+    }
 }
 
 #[test]
@@ -880,12 +1056,320 @@ fn a_restrictive_destination_refuses_and_keeps_no_backup() {
     fs::set_permissions(&f.destination, fs::Permissions::from_mode(0o500)).unwrap();
     let result = f.export(ample);
     fs::set_permissions(&f.destination, fs::Permissions::from_mode(0o700)).unwrap();
-    let error = result.unwrap_err();
+    let error = result.unwrap_err().detail;
     assert!(
-        matches!(&error, SqliteError::Confined(ConfinedError::Io(e))
+        matches!(error.as_deref(), Some(SqliteError::Confined(ConfinedError::Io(e)))
             if e.kind() == io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
     assert_eq!(entries(&f.destination), [""; 0]);
     assert_eq!(entries(&f.backups), [""; 0]);
+}
+
+/// The paper's vectors (version 2, section 5), for a floor of 5 GiB and
+/// 4,096-byte units. Each sum is what must be free before the first page.
+#[test]
+fn the_peak_is_the_backup_and_the_archive_together() {
+    for (database, blobs, blob_bytes, needed) in [
+        (7 << 30, 0, 0, 20_652_815_635),
+        (6 << 30, 0, 0, 18_471_777_555),
+        (2 << 30, 20_000, 3 << 30, 16_659_629_435),
+        (4096, 0, 0, 5_385_557_395),
+    ] {
+        assert_eq!(
+            peak(database, blobs, blob_bytes, 4096),
+            Some(needed - FIVE_GIB),
+            "{database} {blobs}"
+        );
+    }
+    assert_eq!(peak(u64::MAX, 0, 0, 4096), None);
+    assert_eq!(peak(0, 0, u64::MAX, 4096), None);
+}
+
+#[test]
+fn each_filesystem_must_hold_both_copies_before_a_page_is_copied() {
+    for short in EVERY {
+        let f = Fixture::new();
+        f.seed();
+        let mut asked = Vec::new();
+        let stopped = f
+            .export_as(
+                NAME,
+                true,
+                |_| Ok(()),
+                |subject, dir| {
+                    asked.push(subject);
+                    if subject != short {
+                        return ample(dir);
+                    }
+                    // Nothing of the database is copied while room is being asked.
+                    let database = f.new_backup(&[]).join("orch.db");
+                    assert_eq!(fs::metadata(database).unwrap().len(), 0, "{short}");
+                    Ok(DiskSpace {
+                        available: FIVE_GIB + 1,
+                        total: FIVE_GIB,
+                    })
+                },
+            )
+            .unwrap_err();
+        let ExportRefusal::Space {
+            subject,
+            needed,
+            free,
+        } = stopped.why
+        else {
+            panic!("{:?}", stopped.why)
+        };
+        assert_eq!((subject, free), (short, FIVE_GIB + 1));
+        // More than the floor: room for the two copies is charged on top of it.
+        assert!(needed > FIVE_GIB + (16 << 20), "{needed}");
+        assert!(stopped.backup_removed);
+        assert_eq!(asked.iter().filter(|&&s| s == short).count(), 1);
+        assert_eq!(entries(&f.backups), [""; 0], "{short}");
+        assert_eq!(entries(&f.destination), [""; 0], "{short}");
+    }
+}
+
+#[test]
+fn every_filesystem_is_measured_again_before_the_archive_and_before_its_link() {
+    for round in [2, 3] {
+        for short in EVERY {
+            let f = Fixture::new();
+            f.seed();
+            let mut rounds = 0;
+            let stopped = f
+                .export_as(
+                    NAME,
+                    true,
+                    |_| Ok(()),
+                    |subject, dir| {
+                        if subject != short {
+                            return ample(dir);
+                        }
+                        rounds += 1;
+                        if rounds != round {
+                            return ample(dir);
+                        }
+                        Ok(DiskSpace {
+                            available: FIVE_GIB - 1,
+                            total: FIVE_GIB,
+                        })
+                    },
+                )
+                .unwrap_err();
+            assert!(
+                matches!(stopped.why, ExportRefusal::Space { subject, free, .. }
+                    if subject == short && free == FIVE_GIB - 1),
+                "{round} {short}: {:?}",
+                stopped.why
+            );
+            assert_eq!(entries(&f.backups), [""; 0], "{round} {short}");
+            assert_eq!(entries(&f.destination), [""; 0], "{round} {short}");
+        }
+    }
+}
+
+#[test]
+fn a_project_with_too_many_blobs_is_refused_before_any_copy() {
+    let f = Fixture::new();
+    let writer = open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    writer
+        .execute_batch(
+            "INSERT INTO blobs
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1048576)
+             SELECT 'p',printf('%064x',i),0,'disk',0,NULL FROM n",
+        )
+        .unwrap();
+    let stopped = f
+        .export_as(NAME, true, |_| Ok(()), |_, dir| ample(dir))
+        .unwrap_err();
+    assert_eq!(
+        stopped.to_string(),
+        "export refused: the backup has 1048577 files and an export holds at most 1048576; use \
+         `orch db backup`"
+    );
+    assert!(matches!(
+        stopped.why,
+        ExportRefusal::TooLarge(over) if over.actual == 1_048_577 && over.limit == 1_048_576
+    ));
+    assert_eq!(entries(&f.backups), [""; 0]);
+}
+
+#[test]
+fn a_destination_that_proves_no_durability_keeps_the_archive_and_the_backup() {
+    let f = Fixture::new();
+    f.seed();
+    let mut snapshot = None;
+    let exported = f
+        .export_as(
+            NAME,
+            false,
+            |_| Ok(()),
+            after_the_copy(|dir| {
+                snapshot.get_or_insert_with(|| tree(&f.new_backup(&[])));
+                ample(dir)
+            }),
+        )
+        .unwrap();
+    let Settlement::Unproven { directory } = exported.settlement else {
+        panic!("removed the only proven copy: {:?}", exported.settlement)
+    };
+    assert_eq!(entries(&f.backups), std::slice::from_ref(&directory));
+    let snapshot = snapshot.unwrap();
+    assert_eq!(tree(&f.backups.join(directory)), snapshot);
+    assert_eq!(unpacked(&f.output()), snapshot);
+}
+
+#[test]
+fn the_backup_is_named_by_the_stored_id_and_ends_in_export() {
+    let f = Fixture::new();
+    f.seed();
+    let exported = f
+        .export_as(NAME, false, |_| Ok(()), |_, dir| ample(dir))
+        .unwrap();
+    let Settlement::Unproven { directory } = exported.settlement else {
+        panic!("{:?}", exported.settlement)
+    };
+    let (time, rest) = directory.split_once("-g").unwrap();
+    assert_eq!(time.len(), 26, "{directory}");
+    assert_eq!(rest, format!("{GENERATION}-export"));
+    assert!(directory.len() <= 96);
+}
+
+#[test]
+fn a_generation_that_is_not_a_stored_id_starts_no_work() {
+    let f = Fixture::new();
+    f.seed();
+    for generation in ["", "7", &"a".repeat(20), &"a".repeat(22), &"/".repeat(21)] {
+        let destination =
+            Destination::admitted(ConfinedDir::open(&f.destination).unwrap(), NAME, true);
+        let stopped = export_with(
+            &Export {
+                data: &f.data,
+                state: &f.state,
+                exclusion: &f.exclusion,
+                generation,
+                workspaces: &f.workspaces,
+                destination: &destination,
+            },
+            |_| panic!("noticed with a bad id"),
+            |_, _| panic!("measured with a bad id"),
+        )
+        .unwrap_err();
+        assert_eq!(stopped.why, ExportRefusal::Generation, "{generation}");
+        assert!(stopped.backup_removed);
+    }
+    assert_eq!(entries(&f.backups), [""; 0]);
+}
+
+/// Damage made through the copy's own connection, so that SQLite reads it.
+const BREAK: &str = "PRAGMA writable_schema=ON;
+    UPDATE sqlite_schema SET rootpage=(SELECT rootpage FROM sqlite_schema WHERE name='counters')
+    WHERE name='context_entries';
+    PRAGMA writable_schema=RESET;";
+
+#[test]
+fn ambiguous_backup_api_errors_latch_only_when_the_live_snapshot_confirms_damage() {
+    for phase in [BackupApiPhase::Init, BackupApiPhase::Step] {
+        for live_damaged in [false, true] {
+            let f = Fixture::new();
+            f.seed();
+            if live_damaged {
+                let writer =
+                    open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+                writer.execute_batch(BREAK).unwrap();
+            }
+            BACKUP_API_FAULT.set(Some(phase));
+            let stopped = f.export(ample).unwrap_err();
+            assert!(BACKUP_API_FAULT.take().is_none(), "reached the backup API");
+            assert!(matches!(
+                stopped.detail.as_deref(),
+                Some(SqliteError::Sql(_))
+            ));
+            assert!(stopped.backup_removed);
+            assert_eq!(
+                f.state.failure().map(|failure| failure.source),
+                live_damaged.then_some(FailureSource::Tool)
+            );
+            assert!(entries(&f.backups).is_empty());
+            assert!(!f.output().exists());
+        }
+    }
+}
+
+#[test]
+fn the_held_backups_directory_owns_attempt_creation_and_cleanup() {
+    let f = Fixture::new();
+    f.seed();
+    let held = ConfinedDir::open(&f.backups).unwrap();
+    let moved = f.backups.with_file_name("moved");
+    fs::rename(&f.backups, &moved).unwrap();
+    fs::create_dir(&f.backups).unwrap();
+    super::super::PROBE.set(Some(Box::new(move |phase| {
+        if phase == super::super::Phase::Created {
+            assert_eq!(
+                entries(&moved).len(),
+                1,
+                "attempt belongs to the held directory"
+            );
+        }
+        Ok(())
+    })));
+    let result: super::super::Result<()> = copy_then(
+        &f.data,
+        &f.exclusion,
+        "controlled-export",
+        Timestamp::now(),
+        |_| {},
+        Watch {
+            admit: &mut |_| panic!("refuse the changed SQLite pathname before copying"),
+            state: Some(&f.state),
+            backups: Some(&held),
+        },
+        |_, _| panic!("must refuse a changed backup hierarchy"),
+    );
+    super::super::PROBE.take();
+    assert!(result.is_err());
+    assert!(entries(&f.backups).is_empty());
+    assert!(entries(&f.backups.with_file_name("moved")).is_empty());
+}
+
+#[test]
+fn damage_that_only_the_copy_holds_leaves_the_writer_usable() {
+    let f = Fixture::new();
+    f.seed();
+    super::super::COPIED.set(Some(Box::new(|copy| copy.execute_batch(BREAK).unwrap())));
+    let stopped = f.export(ample).unwrap_err();
+    assert!(
+        super::super::COPIED.take().is_none(),
+        "the copy was checked"
+    );
+    assert_eq!(stopped.why, ExportRefusal::Failed);
+    assert_eq!(f.state.failure(), None);
+    assert_eq!(entries(&f.backups), [""; 0]);
+    assert_eq!(entries(&f.destination), [""; 0]);
+}
+
+#[test]
+fn damage_that_the_live_source_shows_latches_it_as_a_tool() {
+    let f = Fixture::new();
+    f.seed();
+    let writer = open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    writer.execute_batch(BREAK).unwrap();
+    drop(writer);
+    let stopped = f.export(ample).unwrap_err();
+    assert!(stopped.backup_removed);
+    let failure = f.state.failure().expect("latched");
+    assert_eq!(failure.source, FailureSource::Tool);
+    assert_eq!(entries(&f.backups), [""; 0]);
+    assert_eq!(entries(&f.destination), [""; 0]);
+}
+
+#[test]
+fn a_refused_destination_or_write_is_not_damage() {
+    let f = Fixture::new();
+    f.seed();
+    fs::write(f.output(), b"original").unwrap();
+    f.export(ample).unwrap_err();
+    assert_eq!(f.state.failure(), None);
 }

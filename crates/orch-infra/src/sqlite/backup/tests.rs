@@ -5,8 +5,8 @@ use crate::{
         Holder, LockKind,
         backup::{restore, validate_backup_inventory},
         confined::{
-            OWNED_DIR_EXIT_AFTER_MKDIR, OWNED_DIR_FAULT, OwnedDirStep, PUBLICATION_FAULT,
-            PublicationPhase,
+            OWNED_DIR_EXIT_AFTER_MKDIR, OWNED_DIR_FAULT, OWNED_DIR_ROLLBACK_FAULT, OwnedDirStep,
+            PUBLICATION_FAULT, PublicationPhase,
         },
     },
     sqlite::{
@@ -734,6 +734,24 @@ fn a_failure_right_after_mkdir_leaves_no_attempt() {
             [std::ffi::OsString::from(&prior.directory)],
             "{step:?}"
         );
+    }
+}
+
+#[test]
+fn an_unproven_rollback_of_the_attempt_root_reports_both_errors_and_the_name() {
+    let f = Fixture::new();
+    OWNED_DIR_FAULT.set(Some(OwnedDirStep::ParentSync));
+    OWNED_DIR_ROLLBACK_FAULT.set(Some(OwnedDirStep::RemovalSync));
+    let error = f.copy().unwrap_err().to_string();
+    assert_eq!(OWNED_DIR_FAULT.get(), None);
+    assert_eq!(OWNED_DIR_ROLLBACK_FAULT.get(), None);
+    for part in [
+        "injected directory failure at ParentSync",
+        "injected directory failure at RemovalSync",
+        "cleanup of ",
+        "-g7",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
     }
 }
 

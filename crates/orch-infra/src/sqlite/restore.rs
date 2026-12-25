@@ -55,7 +55,7 @@ fn random_hex() -> String {
 }
 
 /// One id as `nanoid` makes it by default, with nothing before or after.
-fn is_generation(id: &str) -> bool {
+pub(super) fn is_generation(id: &str) -> bool {
     id.len() == 21
         && id
             .bytes()

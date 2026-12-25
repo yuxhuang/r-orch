@@ -1,0 +1,1 @@
+Give the switched-off packed export its safeguards: a checked destination, room on every filesystem before the temporary backup is copied, typed refusals, and the backup kept where a synced file is not proven durable.

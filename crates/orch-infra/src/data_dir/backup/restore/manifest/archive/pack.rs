@@ -18,6 +18,18 @@ use std::{
 };
 use tar::{Builder, EntryType, Header};
 
+/// The final link was unsupported and the staged inode still has zero links.
+#[derive(Debug, thiserror::Error)]
+#[error("archive publication link is unsupported: {0}")]
+pub(crate) struct UnsupportedLink(#[source] io::Error);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LINK_FAULT: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
+    /// Fails the linked file's sync with this errno, in place of the sync.
+    pub(crate) static LINKED_SYNC_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Packed {
@@ -29,7 +41,8 @@ pub(crate) struct Packed {
 #[derive(Debug)]
 #[must_use]
 pub(crate) enum Publication {
-    /// The file and the directory entry in the opened parent were synced.
+    /// The linked file and then the directory entry in the opened parent were
+    /// synced.
     Durable,
     /// The entry was linked or may have been linked. Keep the backup.
     Unconfirmed(ConfinedError),
@@ -141,15 +154,36 @@ fn pack_inner(
     #[cfg(test)]
     probe(Phase::BeforeLink, &staged)?;
 
+    #[cfg(not(test))]
     let linked = parent.link_publication(&staged, name);
+    #[cfg(test)]
+    let linked = match LINK_FAULT.take() {
+        Some(kind) => Err(io::Error::from(kind).into()),
+        None => parent.link_publication(&staged, name),
+    };
     #[cfg(test)]
     let linked =
         linked.and_then(|()| probe(Phase::AfterLink, &staged).map_err(ConfinedError::from));
     let publication = match linked {
-        Ok(()) => match parent.sync_publication(&[]) {
-            Ok(()) => Publication::Durable,
-            Err(error) => Publication::Unconfirmed(error),
-        },
+        Ok(()) => {
+            // The link changed the file's link count, which a directory sync
+            // need not write (ext without a journal does not) and `sync_data`
+            // may skip: `sync_all` the file again, before the directory.
+            #[cfg(not(test))]
+            let synced = staged.sync_all();
+            #[cfg(test)]
+            let synced = match LINKED_SYNC_FAULT.take() {
+                Some(errno) => Err(io::Error::from_raw_os_error(errno)),
+                None => staged.sync_all(),
+            };
+            match synced
+                .map_err(ConfinedError::from)
+                .and_then(|()| parent.sync_publication(&[]))
+            {
+                Ok(()) => Publication::Durable,
+                Err(error) => Publication::Unconfirmed(error),
+            }
+        }
         Err(error)
             if staged
                 .metadata()
@@ -157,12 +191,18 @@ fn pack_inner(
         {
             if matches!(&error, ConfinedError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists)
             {
-                return Err(io::Error::other(
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
                     "export refused: the destination name exists; nothing was replaced",
                 )
                 .into());
             }
-            return Err(error.into());
+            return Err(match error {
+                ConfinedError::Io(error) if error.kind() == io::ErrorKind::Unsupported => {
+                    io::Error::new(io::ErrorKind::Unsupported, UnsupportedLink(error)).into()
+                }
+                error => error.into(),
+            });
         }
         Err(error) => Publication::Unconfirmed(error),
     };
