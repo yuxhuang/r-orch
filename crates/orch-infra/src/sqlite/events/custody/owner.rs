@@ -133,10 +133,7 @@ impl CustodyClaim {
 
     /// Hand over the next rows in number order. A refusal means that nothing
     /// was taken, and gives the rows back.
-    pub fn rows(
-        &mut self,
-        rows: Vec<SequencedEvent>,
-    ) -> std::result::Result<(), Box<RefusedRows>> {
+    pub fn rows(&mut self, rows: Vec<SequencedEvent>) -> std::result::Result<(), Box<RefusedRows>> {
         if let Err(error) = self.free() {
             return Err(Box::new(RefusedRows { error, rows }));
         }
