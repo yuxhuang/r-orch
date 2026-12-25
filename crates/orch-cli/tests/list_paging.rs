@@ -1879,4 +1879,478 @@ mod bounded_replies {
             }
         }
     }
+
+    mod shortened_runs {
+        use super::{Harness, MAX_FRAME_BYTES};
+        use crate::{NOW, make_run, owner};
+        use orch_cli::list_paging::run::{RunFilters, RunList, list_runs};
+        use orch_cli::list_paging::{ListFlags, WALK_PAGE_LIMIT};
+        use orch_core::clock::Clock as _;
+        use orch_core::store::{Entity, EntityKind, Lane, StorageExt};
+        use orch_daemon::ops::protocol3::list_page_at;
+        use orch_domain::Run;
+        use orch_infra::clock::SystemClock;
+        use orch_proto::bounded::Id;
+        use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+        use orch_proto::frame::RequestId;
+        use orch_proto::ops::{Request, args::RunListArgs};
+        use orch_proto::v3::page::{Cursor, MAX_CURSOR_BYTES, Page, PageArgs, Sort};
+        use orch_proto::v3::request::RequestFrame3;
+        use orch_proto::v3::response::OkFrame3;
+        use orch_proto::v3::revision::{Revision, Versioned};
+        use orch_proto::v3::time;
+        use std::num::NonZeroU64;
+
+        const HOUR: u64 = 3_600_000;
+        const ME_TASK: &str = "tsk_me";
+        const ME_AGENT: &str = "agt_me";
+        const OTHER_TASK: &str = "tsk_other";
+        const OTHER_AGENT: &str = "agt_other";
+
+        fn filters(since_ms: Option<u64>) -> RunFilters {
+            RunFilters {
+                task_id: Some(Id::new(ME_TASK).unwrap()),
+                agent_id: Some(Id::new(ME_AGENT).unwrap()),
+                since_ms,
+            }
+        }
+
+        fn make_row(id: &str, task: &str, agent: &str, attempt: u32, start: &str) -> Run {
+            Run {
+                id: id.into(),
+                task_id: task.into(),
+                agent_id: agent.into(),
+                attempt,
+                started_at: format!("2026-01-{start}"),
+                ..make_run()
+            }
+        }
+
+        struct Fixture {
+            harness: Harness,
+            runs: Vec<Run>,
+            updated_a: bool,
+        }
+
+        impl Fixture {
+            async fn new(mut runs: Vec<Run>, small: &[&str], updated_a: bool) -> Self {
+                let prompt = "\n\"\\é".repeat(50_000);
+                assert!(3 * prompt.len() < MAX_FRAME_BYTES);
+                assert!(3 * serde_json::to_vec(&prompt).unwrap().len() > MAX_FRAME_BYTES);
+                for run in &mut runs {
+                    run.prompt = if small.contains(&run.id.as_str()) {
+                        "x".into()
+                    } else {
+                        prompt.clone()
+                    };
+                }
+                // Check even the two largest rows with a maximum-width cursor.
+                let mut by_size: Vec<_> = runs
+                    .iter()
+                    .map(|run| Versioned {
+                        entity: run,
+                        revision: Revision::new(2).unwrap(),
+                    })
+                    .collect();
+                by_size.sort_by_cached_key(|row| {
+                    std::cmp::Reverse(serde_json::to_vec(row).unwrap().len())
+                });
+                by_size.truncate(2);
+                let body = serde_json::value::to_raw_value(&Page {
+                    items: by_size,
+                    next_cursor: Cursor::new("x".repeat(MAX_CURSOR_BYTES)),
+                    total: None,
+                })
+                .unwrap();
+                let frame = OkFrame3::applied(RequestId(NonZeroU64::MIN), body, 5);
+                assert!(serde_json::to_vec(&frame).unwrap().len() <= MAX_FRAME_BYTES);
+
+                let harness = Harness::new(
+                    runs.iter()
+                        .map(|run| Entity::Run(Box::new(run.clone())))
+                        .collect(),
+                )
+                .await;
+                if updated_a {
+                    let a = runs[0].clone();
+                    harness
+                        .storage
+                        .transaction(owner(), Lane::Entities, move |unit| {
+                            let before = unit.get(EntityKind::Run, &a.id)?.unwrap();
+                            unit.update(Entity::Run(Box::new(a)), before.revision)
+                                .map(drop)
+                        })
+                        .await
+                        .unwrap();
+                }
+                Self {
+                    harness,
+                    runs,
+                    updated_a,
+                }
+            }
+
+            async fn ordered() -> Self {
+                Self::new(
+                    vec![
+                        make_row("run_a", ME_TASK, ME_AGENT, 5, "09T23:00:00.000Z"),
+                        make_row("run_b", ME_TASK, OTHER_AGENT, 9, "10T01:00:00.000Z"),
+                        make_row("run_c", ME_TASK, ME_AGENT, 1, "09T23:00:00.000Z"),
+                        make_row("run_d", OTHER_TASK, ME_AGENT, 7, "09T20:00:00.000Z"),
+                        make_row("run_e", ME_TASK, ME_AGENT, 2, "09T22:00:00.000Z"),
+                        make_row("run_f", ME_TASK, ME_AGENT, 4, "09T21:00:00.000Z"),
+                        make_row("run_g", ME_TASK, ME_AGENT, 4, "10T00:30:00.000+02:00"),
+                    ],
+                    &["run_b", "run_d"],
+                    true,
+                )
+                .await
+            }
+
+            async fn timed() -> Self {
+                let runs = [
+                    (
+                        "run_a",
+                        ME_TASK,
+                        ME_AGENT,
+                        "09T20:00:00.000Z",
+                        Some("09T23:59:59.000Z"),
+                    ),
+                    (
+                        "run_b",
+                        ME_TASK,
+                        ME_AGENT,
+                        "09T18:00:00.000Z",
+                        Some("09T22:59:59.999Z"),
+                    ),
+                    (
+                        "run_c",
+                        ME_TASK,
+                        ME_AGENT,
+                        "09T21:00:00.000Z",
+                        Some("09T23:50:00.000Z"),
+                    ),
+                    ("run_d", ME_TASK, OTHER_AGENT, "09T21:00:00.000Z", None),
+                    ("run_e", ME_TASK, ME_AGENT, "09T22:00:00.000Z", None),
+                    (
+                        "run_f",
+                        ME_TASK,
+                        ME_AGENT,
+                        "09T21:00:00.000Z",
+                        Some("09T21:50:00.000-02:00"),
+                    ),
+                    (
+                        "run_g",
+                        ME_TASK,
+                        ME_AGENT,
+                        "09T18:00:00.000Z",
+                        Some("10T00:30:00.000+02:00"),
+                    ),
+                    (
+                        "run_h",
+                        ME_TASK,
+                        ME_AGENT,
+                        "09T19:00:00.000Z",
+                        Some("09T23:00:00.000Z"),
+                    ),
+                    ("run_j", OTHER_TASK, ME_AGENT, "09T21:00:00.000Z", None),
+                    ("run_k", ME_TASK, ME_AGENT, "09T22:30:00.000Z", None),
+                ]
+                .into_iter()
+                .map(|(id, task, agent, start, finish)| Run {
+                    finished_at: finish.map(|finish| format!("2026-01-{finish}")),
+                    ..make_row(id, task, agent, 1, start)
+                })
+                .collect();
+                Self::new(runs, &[], false).await
+            }
+
+            async fn read(
+                &self,
+                args: RunListArgs,
+                page: PageArgs,
+            ) -> Result<Page<Versioned<Run>>, ErrorBody> {
+                let wire = serde_json::to_value(request(args, page)).unwrap();
+                let ok = self.harness.read(wire).await?;
+                Ok(serde_json::from_str(&ok).unwrap())
+            }
+
+            // The dispatcher uses the system clock. Only this first page uses
+            // the fixed instant, with the same row limit as the byte cut.
+            async fn first_at_now(
+                &self,
+                args: RunListArgs,
+                mut page: PageArgs,
+            ) -> Result<Page<Versioned<Run>>, ErrorBody> {
+                page.limit = 2;
+                let wire = serde_json::to_string(&request(args, page)).unwrap();
+                let frame = RequestFrame3::parse(&wire).unwrap();
+                let rows = list_page_at(&*self.harness.storage, owner(), &frame, NOW).await?;
+                Ok(serde_json::from_value(serde_json::to_value(rows).unwrap()).unwrap())
+            }
+
+            fn row(&self, id: &str) -> &Run {
+                self.runs.iter().find(|run| run.id == id).unwrap()
+            }
+
+            fn check_page(&self, page: &Page<Versioned<Run>>, ids: &[&str], has_next: bool) {
+                let found: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|row| row.entity.id.as_str())
+                    .collect();
+                assert_eq!(found, ids, "rows of one page");
+                for (row, id) in page.items.iter().zip(ids) {
+                    assert!(&row.entity == self.row(id), "whole run {id}");
+                    assert_eq!(
+                        row.revision.get(),
+                        if self.updated_a && *id == "run_a" {
+                            2
+                        } else {
+                            1
+                        }
+                    );
+                }
+                assert_eq!(page.total, None);
+                assert_eq!(page.next_cursor.is_some(), has_next);
+            }
+
+            fn check_walk(&self, listed: RunList, ids: &[&str]) {
+                let RunList::All(runs) = listed else {
+                    panic!("expected a complete run list")
+                };
+                assert_eq!(
+                    runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+                    ids
+                );
+                for (run, id) in runs.iter().zip(ids) {
+                    assert!(run == self.row(id), "whole run {id}");
+                }
+            }
+        }
+
+        fn request(args: RunListArgs, page: PageArgs) -> RequestFrame3 {
+            RequestFrame3 {
+                id: RequestId(NonZeroU64::MIN),
+                key: None,
+                req: Request::RunList(args),
+                expected_revision: None,
+                page: Some(page),
+            }
+        }
+
+        fn check_request(
+            args: &RunListArgs,
+            filter: &RunFilters,
+            page: &PageArgs,
+            limit: u32,
+            sort: Sort,
+            resume: &Option<Cursor>,
+        ) {
+            assert_eq!(
+                args,
+                &RunListArgs {
+                    task_id: filter.task_id.clone(),
+                    agent_id: filter.agent_id.clone(),
+                    since_ms: filter.since_ms,
+                    limit: None,
+                }
+            );
+            assert_eq!(page.limit, limit);
+            assert_eq!(page.sort, sort);
+            assert!(!page.with_count);
+            assert_eq!(&page.cursor, resume);
+        }
+
+        async fn walk(
+            fixture: &Fixture,
+            filter: RunFilters,
+            first_at_now: bool,
+            pages: &[&[&str]],
+        ) -> (RunList, Vec<Cursor>) {
+            let mut fetched = 0;
+            let mut resume = None;
+            let mut cursors = Vec::new();
+            let listed = list_runs(filter.clone(), ListFlags::default(), async |args, page| {
+                assert!(fetched < pages.len(), "unexpected fetch");
+                check_request(&args, &filter, &page, WALK_PAGE_LIMIT, Sort::Id, &resume);
+                let answer = if first_at_now && fetched == 0 {
+                    fixture.first_at_now(args, page).await?
+                } else {
+                    fixture.read(args, page).await?
+                };
+                fixture.check_page(&answer, pages[fetched], fetched + 1 < pages.len());
+                fetched += 1;
+                resume.clone_from(&answer.next_cursor);
+                cursors.extend(resume.clone());
+                Ok(answer)
+            })
+            .await
+            .unwrap();
+            assert_eq!(fetched, pages.len());
+            (listed, cursors)
+        }
+
+        fn instants(cursors: &[Cursor]) -> Vec<i64> {
+            cursors
+                .iter()
+                .map(|cursor| time::open(cursor).unwrap().0)
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn shortened_run_walk_resumes_id_pages_and_restores_start_order() {
+            let fixture = Fixture::ordered().await;
+            let (listed, cursors) = walk(
+                &fixture,
+                filters(None),
+                false,
+                &[&["run_a", "run_c"], &["run_e", "run_f"], &["run_g"]],
+            )
+            .await;
+            assert_eq!(cursors.len(), 2);
+            assert!(cursors.iter().all(|cursor| time::open(cursor).is_err()));
+            fixture.check_walk(listed, &["run_g", "run_a", "run_c", "run_e", "run_f"]);
+        }
+
+        #[tokio::test]
+        async fn shortened_explicit_run_pages_keep_the_daemon_order_and_cursor() {
+            let fixture = Fixture::ordered().await;
+            let task_and_agent = filters(None);
+            let agent_only = RunFilters {
+                task_id: None,
+                ..task_and_agent.clone()
+            };
+            let task_pages: [&[&str]; 3] = [&["run_a", "run_f"], &["run_g", "run_e"], &["run_c"]];
+            let agent_pages: [&[&str]; 3] = [
+                &["run_g", "run_a"],
+                &["run_c", "run_e"],
+                &["run_f", "run_d"],
+            ];
+            for (filter, pages) in [(task_and_agent, task_pages), (agent_only, agent_pages)] {
+                let mut resume: Option<Cursor> = None;
+                for (index, ids) in pages.iter().enumerate() {
+                    let flags = ListFlags {
+                        limit: Some(3),
+                        cursor: resume.as_ref().map(|c| c.as_str().to_owned()),
+                    };
+                    let mut fetched = None;
+                    let listed = list_runs(filter.clone(), flags, async |args, page| {
+                        assert!(fetched.is_none(), "one fetch per explicit page");
+                        check_request(&args, &filter, &page, 3, Sort::Default, &resume);
+                        let answer = fixture.read(args, page).await?;
+                        fetched = Some(answer.clone());
+                        Ok(answer)
+                    })
+                    .await
+                    .unwrap();
+                    let answer = fetched.expect("one explicit fetch");
+                    fixture.check_page(&answer, ids, index + 1 < pages.len());
+                    resume.clone_from(&answer.next_cursor);
+                    assert!(
+                        listed == RunList::Page(answer),
+                        "explicit output keeps every row and the cursor"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn shortened_since_walk_keeps_the_instant_the_dispatcher_took() {
+            let fixture = Fixture::timed().await;
+            let before = SystemClock.now_ms();
+            assert!(before > NOW + i64::try_from(HOUR).unwrap());
+            let since = u64::try_from(before - (NOW - 1_800_000)).unwrap();
+            let (listed, cursors) = walk(
+                &fixture,
+                filters(Some(since)),
+                false,
+                &[&["run_a", "run_c"], &["run_e", "run_f"], &["run_k"]],
+            )
+            .await;
+            let after = SystemClock.now_ms();
+            let captured = instants(&cursors);
+            assert_eq!(captured.len(), 2);
+            assert!((before..=after).contains(&captured[0]));
+            assert_eq!(captured, [captured[0]; 2]);
+            fixture.check_walk(listed, &["run_k", "run_e", "run_c", "run_f", "run_a"]);
+        }
+
+        #[tokio::test]
+        async fn shortened_since_walk_keeps_runs_that_left_the_interval_after_its_first_page() {
+            let fixture = Fixture::timed().await;
+            assert!(SystemClock.now_ms() > NOW + i64::try_from(HOUR).unwrap());
+            let (listed, cursors) = walk(
+                &fixture,
+                filters(Some(HOUR)),
+                true,
+                &[
+                    &["run_a", "run_c"],
+                    &["run_e", "run_f"],
+                    &["run_h", "run_k"],
+                ],
+            )
+            .await;
+            assert_eq!(instants(&cursors), [NOW; 2]);
+            fixture.check_walk(
+                listed,
+                &["run_k", "run_e", "run_c", "run_f", "run_a", "run_h"],
+            );
+        }
+
+        #[tokio::test]
+        async fn a_refused_run_resume_starts_again_with_a_new_instant_and_no_earlier_row() {
+            let fixture = Fixture::timed().await;
+            assert!(SystemClock.now_ms() > NOW + i64::try_from(HOUR).unwrap());
+            let filter = filters(Some(HOUR));
+            let mut fetched = 0;
+            let mut resume = None;
+            let listed = list_runs(
+                filter.clone(),
+                ListFlags::default(),
+                async |mut args, page| {
+                    let number = fetched;
+                    fetched += 1;
+                    check_request(&args, &filter, &page, WALK_PAGE_LIMIT, Sort::Id, &resume);
+                    match number {
+                        0 => {
+                            let answer = fixture.first_at_now(args, page).await?;
+                            fixture.check_page(&answer, &["run_a", "run_c"], true);
+                            assert_eq!(
+                                time::open(answer.next_cursor.as_ref().unwrap()).unwrap().0,
+                                NOW
+                            );
+                            resume.clone_from(&answer.next_cursor);
+                            Ok(answer)
+                        }
+                        1 => {
+                            args.since_ms = Some(HOUR + 1);
+                            let answer = fixture.read(args, page).await;
+                            assert_eq!(
+                                answer,
+                                Err(ErrorBody::new(
+                                    ErrorCode::InvalidArguments,
+                                    "invalid cursor",
+                                    Execution::NotExecuted,
+                                )
+                                .with_hint("the list changed under the walk; start again from the first page"))
+                            );
+                            resume = None;
+                            answer
+                        }
+                        2 => {
+                            let answer = fixture.read(args, page).await?;
+                            fixture.check_page(&answer, &["run_e", "run_k"], false);
+                            Ok(answer)
+                        }
+                        _ => panic!("unexpected fetch after restart"),
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(fetched, 3);
+            fixture.check_walk(listed, &["run_k", "run_e"]);
+        }
+    }
 }
