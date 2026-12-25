@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use orch_core::store::attention::{
-    Attention, AttentionFacts, AttentionFilter, AttentionRead, DiskSubject, MAX_ATTENTION_PAGE,
-};
+use orch_core::store::attention::{Attention, AttentionFacts, DiskSubject};
 use orch_core::store::{
     Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
 };
@@ -26,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 mod doctor;
 mod progress;
 
+use self::progress::{newest_in_unit, sight_with};
 use super::{AttentionStep, WaitingWork, dispatch_off_step};
 use crate::disk_floor::{FilesystemSpace, disk_floor_step};
 
@@ -294,32 +293,11 @@ async fn sight(
     caller: Caller,
     subject: &Subject,
 ) -> Result<Option<Attention>> {
-    let snapshot = storage.read(caller).await?;
-    newest_in(snapshot.as_ref(), &snapshot.caller().project, subject).await
-}
-
-async fn newest_in(
-    items: &dyn AttentionRead,
-    project: &str,
-    subject: &Subject,
-) -> Result<Option<Attention>> {
-    let (mut newest, mut after) = (None, None);
-    loop {
-        let page = items
-            .read_attention_page(AttentionFilter::All, after.as_ref(), MAX_ATTENTION_PAGE)
-            .await?;
-        progress::check(&page, project, after.as_ref())?;
-        // Pages ascend by id, so the last match is the newest.
-        newest = page
-            .items
-            .into_iter()
-            .rfind(|row| subject.matches(&row.facts))
-            .or(newest);
-        if page.next.is_none() {
-            return Ok(newest);
-        }
-        after = page.next;
-    }
+    sight_with(subject, async || {
+        let snapshot = storage.read(caller.clone()).await?;
+        Ok((snapshot.caller().project.clone(), snapshot))
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -378,24 +356,7 @@ async fn apply(
                 }
                 let row = match step {
                     AttentionStep::Open(facts) => {
-                        let (mut newest, mut after) = (None, None);
-                        loop {
-                            let page = unit.attention_page(
-                                AttentionFilter::All,
-                                after.as_ref(),
-                                MAX_ATTENTION_PAGE,
-                            )?;
-                            progress::check(&page, &unit.caller().project, after.as_ref())?;
-                            newest = page
-                                .items
-                                .into_iter()
-                                .rfind(|row| subject.matches(&row.facts))
-                                .or(newest);
-                            if page.next.is_none() {
-                                break;
-                            }
-                            after = page.next;
-                        }
+                        let newest = newest_in_unit(unit, &subject)?;
                         // By id only: acknowledging a resolved item is not news.
                         if newest.as_ref().map(|row| row.id) == seen.as_ref().map(|row| row.id) {
                             Some(unit.open_attention(&facts, at)?)

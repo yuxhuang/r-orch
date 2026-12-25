@@ -22,11 +22,13 @@ use orch_core::store::request_keys::{KeyCheck, RequestKeyWrite, RequestScope};
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage, RetryWrite};
 use orch_core::store::{
     Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, Page, PageRequest, Principal,
-    ReadSnapshot, Record, Result, Revision, Storage, StoreError, UnitOfWork, WriteWork,
+    ReadSnapshot, Record, Result, Revision, Storage, StorageExt, StoreError, UnitOfWork, WriteWork,
 };
 
-use super::super::{Evaluator, Subject, newest_in};
+use super::super::{Evaluator, Subject};
+use super::sight_with;
 use crate::attention::WaitingWork;
+use crate::container::diagnostic_fixture::Fixture;
 
 const PROJECT: &str = "p1";
 /// Bounds a wait on the writer or the subject, never a delay the test relies on.
@@ -184,7 +186,10 @@ fn bad_pages() -> Vec<(&'static str, Pages)> {
 }
 
 async fn read_walk(script: &Script) -> Result<Option<Attention>> {
-    newest_in(script, PROJECT, &Subject::Dispatch(PROJECT.into())).await
+    sight_with(&Subject::Dispatch(PROJECT.into()), async || {
+        Ok((PROJECT.into(), script))
+    })
+    .await
 }
 
 #[tokio::test]
@@ -219,7 +224,15 @@ async fn the_sighting_keeps_the_newest_match_of_a_sound_walk() {
 }
 
 #[tokio::test]
-async fn a_later_failed_read_gives_no_sighting() {
+async fn a_failed_read_without_a_lost_continuation_gives_no_sighting() {
+    let script = Script::new([Err(StoreError::InvalidCursor)]);
+    let result = read_walk(&script).await;
+    assert!(
+        matches!(result, Err(StoreError::InvalidCursor)),
+        "{result:?}"
+    );
+    assert_eq!(script.requests(), walk_requests(1, 0));
+
     let script = Script::new([
         page(vec![dispatch_row(5)], next(5)),
         Err(StoreError::Unrepresentable),
@@ -232,17 +245,30 @@ async fn a_later_failed_read_gives_no_sighting() {
     assert_eq!(script.requests(), walk_requests(2, 5));
 }
 
-/// The in-memory store, whose next daemon-owned unit reads its attention pages
+/// A store whose next daemon-owned unit reads its attention pages
 /// from a script. Sightings and every other operation reach the store.
-#[derive(Default)]
 struct Faulty {
-    inner: FakeStorage,
+    inner: Arc<dyn Storage>,
     script: Mutex<Option<Arc<Script>>>,
     /// Attention writes attempted by scripted units.
     writes: Arc<AtomicUsize>,
 }
 
+impl Default for Faulty {
+    fn default() -> Self {
+        Self::new(Arc::new(FakeStorage::default()))
+    }
+}
+
 impl Faulty {
+    fn new(inner: Arc<dyn Storage>) -> Self {
+        Self {
+            inner,
+            script: Mutex::default(),
+            writes: Arc::default(),
+        }
+    }
+
     fn arm(&self, pages: Pages) -> Arc<Script> {
         let script = Arc::new(Script::new(pages));
         *self.script.lock().unwrap() = Some(script.clone());
@@ -331,7 +357,14 @@ async fn the_writer_walk_refuses_a_page_without_progress_and_writes_nothing() {
             Err(StoreError::Unrepresentable),
         ],
     );
-    for (case, pages) in bad_pages().into_iter().chain([later_failure]) {
+    let first_failure = (
+        "initial cursor refusal",
+        vec![Err(StoreError::InvalidCursor)],
+    );
+    for (case, pages) in bad_pages()
+        .into_iter()
+        .chain([first_failure, later_failure])
+    {
         let store = Arc::new(Faulty::default());
         let evaluator = Evaluator::new(store.clone(), principal());
         let expected = walk_requests(pages.len(), 5);
@@ -379,6 +412,177 @@ async fn the_writer_walk_decides_on_the_newest_match_of_a_sound_walk() {
     assert_eq!(store.writes.load(Ordering::SeqCst), 1);
     assert_eq!(store.rows().await, [opened]);
 }
+
+/// A real snapshot with short pages and an injected lost continuation.
+struct LostCursor {
+    snapshot: Box<dyn ReadSnapshot>,
+    lose_resume: bool,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+#[async_trait]
+impl AttentionRead for LostCursor {
+    async fn read_attention(&self, id: u64) -> Result<Option<Attention>> {
+        self.snapshot.read_attention(id).await
+    }
+
+    async fn read_attention_page(
+        &self,
+        filter: AttentionFilter,
+        after: Option<&AttentionCursor>,
+        limit: usize,
+    ) -> Result<AttentionPage> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((filter, after.cloned(), limit));
+        if after.is_some() && self.lose_resume {
+            return Err(StoreError::InvalidCursor);
+        }
+        self.snapshot.read_attention_page(filter, after, 1).await
+    }
+}
+
+async fn sight_restarts(kind: &str, exhaust: bool) {
+    let fixture = Fixture::new(kind).await;
+    let store = fixture.storage.as_ref();
+    store
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.open_attention(&dispatch_row(1).facts, 0)?;
+            unit.open_attention(&other(2).facts, 0)?;
+            unit.open_attention(&other(3).facts, 0)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let mut reads = 0;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let result = sight_with(&Subject::Dispatch(PROJECT.into()), async || {
+        reads += 1;
+        if reads == 2 && !exhaust {
+            // The discarded first page contained a matching row. Remove it
+            // before the next snapshot. Neither new page contains a match.
+            store
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let row = unit.get_attention(1)?.expect("seeded dispatch row");
+                    unit.resolve_attention(1, row.revision, ResolutionReason::DispatchEnabled, 1)?;
+                    assert_eq!(unit.expire_attention(2, 1)?, 1);
+                    Ok(())
+                })
+                .await?;
+        }
+        let snapshot = store.read(caller()).await?;
+        Ok((
+            PROJECT.into(),
+            Box::new(LostCursor {
+                snapshot,
+                lose_resume: exhaust || reads == 1,
+                requests: requests.clone(),
+            }),
+        ))
+    })
+    .await;
+
+    let first = walk_requests(2, 1);
+    if exhaust {
+        assert!(
+            matches!(result, Err(StoreError::InvalidCursor)),
+            "{result:?}"
+        );
+        assert_eq!(reads, 4);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [first.clone(), first.clone(), first.clone(), first].concat()
+        );
+    } else {
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(reads, 2);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [first, walk_requests(2, 2)].concat()
+        );
+    }
+}
+
+async fn writer_restarts(kind: &str, exhaust: bool) {
+    let fixture = Fixture::new(kind).await;
+    let store = Arc::new(Faulty::new(fixture.storage.clone()));
+    let evaluator = Evaluator::new(store.clone(), principal());
+    let prefix = |anchor| {
+        [
+            page(vec![dispatch_row(anchor)], next(anchor)),
+            Err(StoreError::InvalidCursor),
+        ]
+    };
+    let mut expected = walk_requests(2, 5);
+    let mut pages = Vec::from(prefix(5));
+    if exhaust {
+        for anchor in [6, 7, 8] {
+            expected.extend(walk_requests(2, anchor));
+            pages.extend(prefix(anchor));
+        }
+    } else {
+        // The fresh walk has two pages and no match. Keeping the abandoned
+        // matching row would suppress the Open even though the real queue is empty.
+        pages.extend([page(vec![other(2)], next(2)), page(vec![other(3)], None)]);
+        expected.extend(walk_requests(2, 2));
+    }
+    let script = store.arm(pages);
+    let result = evaluate(&evaluator).await;
+    assert_eq!(script.requests(), expected);
+    if exhaust {
+        assert!(
+            matches!(result, Err(StoreError::InvalidCursor)),
+            "{result:?}"
+        );
+        assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+        assert!(store.rows().await.is_empty());
+        let opened = evaluate(&evaluator).await.unwrap().unwrap();
+        assert_eq!(opened.id, 1);
+        assert_eq!(store.rows().await, [opened]);
+    } else {
+        let opened = result.unwrap().unwrap();
+        assert_eq!(opened.id, 1);
+        assert_eq!(store.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(store.rows().await, [opened]);
+    }
+}
+
+macro_rules! restart_cases {
+    ($module:ident, $backend:literal) => {
+        mod $module {
+            use super::*;
+
+            #[tokio::test]
+            async fn sight_discards_the_partial_result() {
+                tokio::time::timeout(PATIENCE, sight_restarts($backend, false))
+                    .await
+                    .unwrap();
+            }
+
+            #[tokio::test]
+            async fn sight_surfaces_restart_exhaustion() {
+                tokio::time::timeout(PATIENCE, sight_restarts($backend, true))
+                    .await
+                    .unwrap();
+            }
+
+            #[tokio::test]
+            async fn writer_discards_the_partial_result() {
+                writer_restarts($backend, false).await;
+            }
+
+            #[tokio::test]
+            async fn writer_surfaces_restart_exhaustion_without_writing() {
+                writer_restarts($backend, true).await;
+            }
+        }
+    };
+}
+
+restart_cases!(on_files, "file");
+restart_cases!(on_sqlite, "sqlite");
 
 /// The store's own unit, with scripted attention pages and counted writes.
 struct Scripted<'a> {

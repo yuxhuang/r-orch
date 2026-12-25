@@ -16,6 +16,7 @@ use orch_core::store::{
 };
 use orch_core::test_support::assert_hermetic;
 use orch_engine::attention::{WaitingWork, persist};
+use orch_engine::attention_page;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
@@ -1501,8 +1502,8 @@ async fn the_dispatch_item_is_found_past_the_first_page(store: Store) {
     assert_eq!(again.map(|r| r.id), Some(opened.id + 1));
 }
 
-/// Doctor's walk refuses an empty page on either side of a cursor, so a store
-/// must hand one out only for an open item its own snapshot can still read.
+/// The inactive paging handler's rows and filtered total use the same
+/// snapshot, including when a concurrent commit removes its cursor's tail.
 async fn a_page_cursor_promises_an_open_item_in_the_same_snapshot(store: Store) {
     let s = store.port();
     let total = MAX_ATTENTION_PAGE as u64 + 1;
@@ -1526,12 +1527,18 @@ async fn a_page_cursor_promises_an_open_item_in_the_same_snapshot(store: Store) 
     .unwrap();
 
     let before = s.read(caller("")).await.unwrap();
-    let first = before
-        .read_attention_page(AttentionFilter::Open, None, MAX_ATTENTION_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(first.items.len(), MAX_ATTENTION_PAGE);
-    let cursor = first.next.expect("one open item is past the page");
+    let first = attention_page::execute(
+        before.as_ref(),
+        AttentionFilter::Open,
+        None,
+        MAX_ATTENTION_PAGE,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.page.items.len(), MAX_ATTENTION_PAGE);
+    assert_eq!(first.total, Some(total));
+    let cursor = first.page.next.expect("one open item is past the page");
 
     // The only item past the cursor is resolved between the two reads.
     s.transaction(caller(""), Lane::Maintenance, move |unit| {
@@ -1546,23 +1553,36 @@ async fn a_page_cursor_promises_an_open_item_in_the_same_snapshot(store: Store) 
     .await
     .unwrap();
 
-    let last = before
-        .read_attention_page(AttentionFilter::Open, Some(&cursor), MAX_ATTENTION_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(last.items.iter().map(|r| r.id).collect::<Vec<_>>(), [total]);
-    assert!(last.next.is_none());
+    let last = attention_page::execute(
+        before.as_ref(),
+        AttentionFilter::Open,
+        Some(&cursor),
+        MAX_ATTENTION_PAGE,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last.page.items.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [total]
+    );
+    assert!(last.page.next.is_none());
+    assert_eq!(last.total, Some(total));
 
-    // A later snapshot has a full page and only a resolved item past it.
-    let full = s
-        .read(caller(""))
-        .await
-        .unwrap()
-        .read_attention_page(AttentionFilter::Open, None, MAX_ATTENTION_PAGE)
-        .await
-        .unwrap();
-    assert_eq!(full.items.len(), MAX_ATTENTION_PAGE);
-    assert!(full.next.is_none());
+    // The same cursor in a new snapshot has an empty tail and a smaller total.
+    let fresh = s.read(caller("")).await.unwrap();
+    let last = attention_page::execute(
+        fresh.as_ref(),
+        AttentionFilter::Open,
+        Some(&cursor),
+        MAX_ATTENTION_PAGE,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(last.page.items.is_empty());
+    assert!(last.page.next.is_none());
+    assert_eq!(last.total, Some(total - 1));
 }
 
 /// SQLite reports an unknown outcome after it really committed, or really
