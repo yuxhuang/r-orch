@@ -344,7 +344,6 @@ pub(super) struct DatabaseFacts {
 
 impl Snapshot {
     /// Query the schema version and journal mode. Neither is set or assumed.
-    #[allow(dead_code, reason = "private facts await T22 status wiring")]
     pub(super) async fn database_facts(&self) -> store::Result<DatabaseFacts> {
         self.call(|view| {
             Ok(DatabaseFacts {
@@ -360,7 +359,6 @@ impl Snapshot {
     }
 
     /// Count Task headers without loading details or walking a page.
-    #[allow(dead_code, reason = "private aggregate awaits T22 status wiring")]
     pub(super) async fn task_count(&self) -> store::Result<u64> {
         self.call(|view| {
             let project = &view.caller.project;

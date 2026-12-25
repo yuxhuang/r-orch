@@ -6,6 +6,7 @@
 )]
 
 use std::{
+    future::{Ready, ready},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -16,20 +17,20 @@ use std::{
 
 use async_trait::async_trait;
 use orch_core::store::{
-    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Storage, StorageExt, StoreError,
-    WriteWork,
+    Caller, Lane, Principal, Result, Storage, StorageExt, StoreError,
     entity::Entity,
-    wal::{WalBacklog, WalStore},
+    wal::{CheckpointCall, WalBacklog, WalStore},
 };
 use orch_core::test_support::{assert_hermetic, make_task};
 use orch_domain::TaskStatus;
 use orch_engine::db_status::{
-    self, DbStatus, DbStatusError, Facts, Missing, Origin, Outcome, Report, Unchecked, Verification,
+    self, DatabaseFacts, DbStatus, DbStatusError, Facts, Missing, Origin, Outcome, Report,
+    SyncMode, Unchecked, Verification,
 };
 use orch_infra::{
     data_dir::{DataDir, Holder, LockKind},
     sqlite::{
-        ConnectionRole, FailureSource, SqliteStorage, StorageOptions, Synchronous, open_connection,
+        ConnectionRole, DatabaseStatus, SqliteStorage, StorageOptions, Synchronous, open_connection,
     },
 };
 
@@ -91,29 +92,128 @@ async fn add_task_as(storage: &SqliteStorage, project: &str, id: &str, status: T
         .unwrap();
 }
 
+/// The storage's own read in the engine's terms, as a daemon would hand it in.
+async fn read_facts(storage: &SqliteStorage, caller: Caller) -> Result<DatabaseFacts> {
+    let DatabaseStatus {
+        tasks,
+        schema_version,
+        journal_mode,
+        writer_sync,
+    } = storage.database_status(caller).await?;
+    Ok(DatabaseFacts {
+        tasks,
+        schema_version,
+        journal_mode,
+        writer_sync: match writer_sync {
+            Synchronous::Normal => SyncMode::Normal,
+            Synchronous::Full => SyncMode::Full,
+        },
+    })
+}
+
 async fn status(storage: &SqliteStorage) -> DbStatus {
-    db_status::execute(storage, storage, owner("synthetic"), Origin::Local)
-        .await
-        .unwrap()
+    db_status::execute(storage, owner("synthetic"), Origin::Local, |caller| {
+        read_facts(storage, caller)
+    })
+    .await
+    .unwrap()
+}
+
+/// Facts that no default could produce.
+fn synthetic_facts() -> DatabaseFacts {
+    DatabaseFacts {
+        tasks: 7,
+        schema_version: 3,
+        journal_mode: "synthetic-mode".into(),
+        writer_sync: SyncMode::Full,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Verify,
+    Wal,
+    Read,
+    Checkpoint,
+}
+
+/// A log port and a status read that record when each is reached.
+struct Observed {
+    /// `None` refuses the sample.
+    log: Option<WalBacklog>,
+    stages: Mutex<Vec<Stage>>,
+}
+
+impl Observed {
+    fn new() -> Self {
+        Self::sampling(Some(WalBacklog {
+            bytes: Some(4096),
+            oldest_read: None,
+        }))
+    }
+
+    fn sampling(log: Option<WalBacklog>) -> Self {
+        Self {
+            log,
+            stages: Mutex::default(),
+        }
+    }
+
+    fn record(&self, stage: Stage) {
+        self.stages.lock().unwrap().push(stage);
+    }
+
+    fn assert_stages(&self, expected: &[Stage]) {
+        assert_eq!(*self.stages.lock().unwrap(), expected);
+    }
+
+    /// A read that records the call of its factory, outside the future it makes.
+    fn read(
+        &self,
+        answer: Result<DatabaseFacts>,
+    ) -> impl FnOnce(Caller) -> Ready<Result<DatabaseFacts>> {
+        move |_| {
+            self.record(Stage::Read);
+            ready(answer)
+        }
+    }
+}
+
+#[async_trait]
+impl WalStore for Observed {
+    fn wal_backlog(&self, _: Caller) -> Result<WalBacklog> {
+        self.record(Stage::Wal);
+        self.log.ok_or(StoreError::Unrepresentable)
+    }
+    async fn checkpoint_wal(&self, _: Caller) -> Result<CheckpointCall> {
+        self.record(Stage::Checkpoint);
+        Err(StoreError::Unrepresentable)
+    }
 }
 
 #[tokio::test]
 async fn an_empty_project_reports_no_tasks() {
     let root = tempfile::tempdir().unwrap();
-    let storage = open(root.path());
+    let data = data_dir(root.path());
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let version: u32 = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
 
     let report = status(&storage).await;
 
     assert_eq!(report.tasks, 0);
+    assert_eq!(report.schema_version, version);
+    assert_eq!(report.journal_mode, "wal");
+    assert_eq!(report.writer_sync, SyncMode::Normal);
     // An absent field must be named, so that it is never read as zero or healthy.
     assert_eq!(
         report.missing,
         [
             Missing::DatabasePath,
             Missing::Sizes,
-            Missing::SchemaVersion,
             Missing::Generation,
-            Missing::JournalAndSyncModes,
             Missing::FreeSpaceAndFloor,
             Missing::OtherRowCounts,
             Missing::MaintenanceJobRuns,
@@ -176,160 +276,114 @@ async fn the_log_backlog_is_the_one_the_port_reports() {
     assert_eq!(report.wal_backlog_bytes, expected);
 }
 
-#[derive(Clone, Copy)]
-enum OnSnapshot {
-    Open,
-    Refuse,
-    InsertLateTask,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Stage {
-    Verify,
-    Wal,
-    OpenSnapshot,
-    SnapshotOpened,
-    Write,
-    DaemonWrite,
-    Checkpoint,
-}
-
-/// Observe the ports without replacing the snapshot's SQLite reads.
-struct Observed {
-    inner: SqliteStorage,
-    on_snapshot: OnSnapshot,
-    wal_sample: Option<WalBacklog>,
-    stages: Mutex<Vec<Stage>>,
-}
-
-impl Observed {
-    fn new(inner: SqliteStorage, on_snapshot: OnSnapshot) -> Self {
-        Self {
-            inner,
-            on_snapshot,
-            wal_sample: None,
-            stages: Mutex::default(),
-        }
-    }
-
-    fn record(&self, stage: Stage) {
-        self.stages.lock().unwrap().push(stage);
-    }
-
-    fn assert_stages(&self, expected: &[Stage]) {
-        assert_eq!(*self.stages.lock().unwrap(), expected);
-    }
-}
-
-#[async_trait]
-impl Storage for Observed {
-    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
-        self.record(Stage::OpenSnapshot);
-        if matches!(self.on_snapshot, OnSnapshot::Refuse) {
-            return Err(StoreError::Backend(orch_core::Error::other("overloaded")));
-        }
-        let snapshot = self.inner.read(caller).await?;
-        self.record(Stage::SnapshotOpened);
-        if matches!(self.on_snapshot, OnSnapshot::InsertLateTask) {
-            add_task(&self.inner, "synthetic", "tsk_late").await;
-        }
-        Ok(snapshot)
-    }
-    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
-        self.record(Stage::Write);
-        Err(StoreError::Unrepresentable)
-    }
-    async fn write_daemon_owned(
-        &self,
-        _: Caller,
-        _: Lane,
-        _: WriteWork,
-        _: Arc<dyn CommitEvidence>,
-    ) -> Result<()> {
-        self.record(Stage::DaemonWrite);
-        Err(StoreError::Unrepresentable)
-    }
-}
-
-#[async_trait]
-impl WalStore for Observed {
-    fn wal_backlog(&self, caller: Caller) -> Result<WalBacklog> {
-        self.record(Stage::Wal);
-        match self.wal_sample {
-            Some(sample) => Ok(sample),
-            None => self.inner.wal_backlog(caller),
-        }
-    }
-    async fn checkpoint_wal(&self, _: Caller) -> Result<orch_core::store::wal::CheckpointCall> {
-        self.record(Stage::Checkpoint);
-        Err(StoreError::Unrepresentable)
-    }
-}
-
 #[tokio::test]
-async fn the_count_comes_from_one_snapshot_and_nothing_is_written() {
-    let root = tempfile::tempdir().unwrap();
-    let inner = open(root.path());
-    add_task(&inner, "synthetic", "tsk_a").await;
-    let storage = Observed::new(inner, OnSnapshot::InsertLateTask);
+async fn the_report_carries_the_facts_it_was_given() {
+    let log = Observed::new();
 
-    let report = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
-        .await
-        .unwrap();
+    let report = db_status::execute(
+        &log,
+        owner("synthetic"),
+        Origin::Local,
+        log.read(Ok(synthetic_facts())),
+    )
+    .await
+    .unwrap();
 
-    assert_eq!(report.tasks, 1);
-    storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+    assert_eq!(
+        report,
+        DbStatus {
+            tasks: 7,
+            schema_version: 3,
+            journal_mode: "synthetic-mode".into(),
+            writer_sync: SyncMode::Full,
+            wal_backlog_bytes: Some(4096),
+            oldest_read: None,
+            missing: db_status::MISSING,
+        }
+    );
 }
 
 #[tokio::test]
 async fn an_unknown_wal_backlog_stays_distinct_from_zero_regardless_of_oldest_read() {
     for bytes in [None, Some(0)] {
         for oldest_read in [None, Some(Duration::from_secs(3))] {
-            let root = tempfile::tempdir().unwrap();
-            let inner = open(root.path());
-            add_task(&inner, "synthetic", "tsk_a").await;
-            let mut storage = Observed::new(inner, OnSnapshot::Open);
-            storage.wal_sample = Some(WalBacklog { bytes, oldest_read });
+            let log = Observed::sampling(Some(WalBacklog { bytes, oldest_read }));
 
-            let report = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
-                .await
-                .unwrap();
+            let report = db_status::execute(
+                &log,
+                owner("synthetic"),
+                Origin::Local,
+                log.read(Ok(synthetic_facts())),
+            )
+            .await
+            .unwrap();
 
             assert_eq!(
                 (report.wal_backlog_bytes, report.oldest_read),
                 (bytes, oldest_read)
             );
-            assert_eq!(report.tasks, 1);
-            storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
+            // The log is sampled first, so the status read is not its own oldest.
+            log.assert_stages(&[Stage::Wal, Stage::Read]);
         }
     }
 }
 
 #[tokio::test]
-async fn snapshot_refusal_after_a_wal_sample_returns_only_the_refusal() {
-    let root = tempfile::tempdir().unwrap();
-    let storage = Observed::new(open(root.path()), OnSnapshot::Refuse);
+async fn a_refused_log_sample_reads_no_status() {
+    let log = Observed::sampling(None);
 
-    let error = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
-        .await
-        .unwrap_err();
+    let error = db_status::execute(
+        &log,
+        owner("synthetic"),
+        Origin::Local,
+        log.read(Ok(synthetic_facts())),
+    )
+    .await
+    .unwrap_err();
 
     assert!(matches!(
         error,
-        DbStatusError::Store(StoreError::Backend(_))
+        DbStatusError::Store(StoreError::Unrepresentable)
     ));
-    assert_eq!(error.to_string(), "overloaded");
-    storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot]);
+    log.assert_stages(&[Stage::Wal]);
 }
 
 #[tokio::test]
-async fn a_failed_task_list_after_opening_the_snapshot_returns_only_the_storage_error() {
+async fn a_refused_read_is_an_error_and_not_a_zero_or_partial_report() {
+    for (refusal, message) in [
+        (
+            StoreError::Unrepresentable,
+            "input cannot be represented by storage",
+        ),
+        (
+            StoreError::Backend(orch_core::Error::other("overloaded")),
+            "overloaded",
+        ),
+    ] {
+        let log = Observed::new();
+
+        let error = db_status::execute(
+            &log,
+            owner("synthetic"),
+            Origin::Local,
+            log.read(Err(refusal)),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, DbStatusError::Store(_)), "{error:?}");
+        assert_eq!(error.to_string(), message);
+        log.assert_stages(&[Stage::Wal, Stage::Read]);
+    }
+}
+
+#[tokio::test]
+async fn a_task_with_damaged_details_is_counted_and_latches_nothing() {
     let root = tempfile::tempdir().unwrap();
     let data = data_dir(root.path());
-    let inner = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
     let task_id = format!("{SENTINEL}-id");
-    add_task(&inner, "synthetic", &task_id).await;
-    // Leave one task countable but make the list fail when it loads that task.
+    add_task(&storage, "synthetic", &task_id).await;
     let removed = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
         .unwrap()
         .execute(
@@ -338,65 +392,12 @@ async fn a_failed_task_list_after_opening_the_snapshot_returns_only_the_storage_
         )
         .unwrap();
     assert_eq!(removed, 1);
-    let state = inner.failure_state();
-    assert!(state.failure().is_none());
-    let storage = Observed::new(inner, OnSnapshot::Open);
 
-    let error = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
-        .await
-        .unwrap_err();
+    // The status counts headers. Finding this damage is the verification's work.
+    let report = status(&storage).await;
 
-    assert!(matches!(
-        error,
-        DbStatusError::Store(StoreError::Backend(_))
-    ));
-    assert_eq!(error.to_string(), "storage_unavailable");
-    storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot, Stage::SnapshotOpened]);
-    assert_eq!(
-        state.failure().unwrap().source,
-        FailureSource::Reader,
-        "the reader must have observed the damaged task during the list"
-    );
-}
-
-/// A storage that only counts how often it is reached.
-#[derive(Default)]
-struct Untouched(AtomicUsize);
-
-impl Untouched {
-    fn reached<T>(&self) -> Result<T> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Err(StoreError::Unrepresentable)
-    }
-}
-
-#[async_trait]
-impl Storage for Untouched {
-    async fn read(&self, _: Caller) -> Result<Box<dyn ReadSnapshot>> {
-        self.reached()
-    }
-    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<()> {
-        self.reached()
-    }
-    async fn write_daemon_owned(
-        &self,
-        _: Caller,
-        _: Lane,
-        _: WriteWork,
-        _: Arc<dyn CommitEvidence>,
-    ) -> Result<()> {
-        self.reached()
-    }
-}
-
-#[async_trait]
-impl WalStore for Untouched {
-    fn wal_backlog(&self, _: Caller) -> Result<orch_core::store::wal::WalBacklog> {
-        self.reached()
-    }
-    async fn checkpoint_wal(&self, _: Caller) -> Result<orch_core::store::wal::CheckpointCall> {
-        self.reached()
-    }
+    assert_eq!(report.tasks, 1);
+    assert!(storage.failure_state().failure().is_none());
 }
 
 /// Every caller and origin that is not the local owner.
@@ -429,13 +430,12 @@ fn refused_callers() -> Vec<(Caller, Origin)> {
 }
 
 #[tokio::test]
-async fn anyone_but_the_local_owner_is_refused_before_storage_is_reached() {
-    let refused = refused_callers();
-    let storage = Untouched::default();
+async fn anyone_but_the_local_owner_is_refused_before_the_log_or_the_status_is_read() {
+    let log = Observed::new();
 
-    for (caller, origin) in refused {
+    for (caller, origin) in refused_callers() {
         let what = format!("{:?} {origin:?}", caller.principal);
-        let error = db_status::execute(&storage, &storage, caller, origin)
+        let error = db_status::execute(&log, caller, origin, log.read(Ok(synthetic_facts())))
             .await
             .unwrap_err();
         assert!(matches!(error, DbStatusError::NotPermitted), "{what}");
@@ -445,32 +445,17 @@ async fn anyone_but_the_local_owner_is_refused_before_storage_is_reached() {
         );
     }
 
-    assert_eq!(storage.0.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn a_storage_failure_is_an_error_and_not_an_empty_report() {
-    let storage = Untouched::default();
-
-    let error = db_status::execute(&storage, &storage, owner("synthetic"), Origin::Local)
-        .await
-        .unwrap_err();
-
-    assert!(matches!(
-        error,
-        DbStatusError::Store(StoreError::Unrepresentable)
-    ));
-    assert_eq!(storage.0.load(Ordering::SeqCst), 1);
+    log.assert_stages(&[]);
 }
 
 /// The combined read with a supplied, synthetic verification outcome.
-async fn combined<S: Storage + WalStore>(storage: &S, verification: Verification) -> Report {
+async fn combined(storage: &SqliteStorage, verification: Verification) -> Report {
     db_status::execute_verified(
-        storage,
         storage,
         owner("synthetic"),
         Origin::Local,
         move || async move { verification },
+        |caller| read_facts(storage, caller),
     )
     .await
     .unwrap()
@@ -480,6 +465,9 @@ async fn combined<S: Storage + WalStore>(storage: &S, verification: Verification
 fn every_fact(wal_backlog_bytes: Option<u64>) -> Facts {
     Facts::Read(DbStatus {
         tasks: 1,
+        schema_version: 1,
+        journal_mode: "wal".into(),
+        writer_sync: SyncMode::Normal,
         wal_backlog_bytes,
         oldest_read: None,
         missing: &[],
@@ -493,66 +481,75 @@ const COMPLETE_WALK: Verification = Verification::Finished {
 
 #[tokio::test]
 async fn anyone_but_the_local_owner_is_refused_before_verification_and_storage() {
-    let storage = Untouched::default();
+    let log = Observed::new();
     let made = AtomicUsize::new(0);
     let polled = AtomicUsize::new(0);
 
     for (caller, origin) in refused_callers() {
         let what = format!("{:?} {origin:?}", caller.principal);
-        let error = db_status::execute_verified(&storage, &storage, caller, origin, || {
-            // Counted outside the future: a future that is made and never
-            // polled has still called the factory.
-            made.fetch_add(1, Ordering::SeqCst);
-            async {
-                polled.fetch_add(1, Ordering::SeqCst);
-                Verification::Damaged
-            }
-        })
+        let error = db_status::execute_verified(
+            &log,
+            caller,
+            origin,
+            || {
+                // Counted outside the future: a future that is made and never
+                // polled has still called the factory.
+                made.fetch_add(1, Ordering::SeqCst);
+                async {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    Verification::Damaged
+                }
+            },
+            log.read(Ok(synthetic_facts())),
+        )
         .await
         .unwrap_err();
         assert!(matches!(error, DbStatusError::NotPermitted), "{what}");
-        let reached = [&made, &polled, &storage.0].map(|count| count.load(Ordering::SeqCst));
-        assert_eq!(reached, [0, 0, 0], "{what}: factory, polls, storage");
+        let verified = [&made, &polled].map(|count| count.load(Ordering::SeqCst));
+        assert_eq!(verified, [0, 0], "{what}: factory, polls");
+        log.assert_stages(&[]);
     }
 }
 
 #[tokio::test]
 async fn damage_is_reported_without_reading_any_status_fact() {
-    let storage = Untouched::default();
+    let log = Observed::new();
 
-    let report = combined(&storage, Verification::Damaged).await;
-
-    assert_eq!(report.outcome(), Outcome::Damaged);
-    assert_eq!(report.verification, Verification::Damaged);
-    assert!(matches!(report.status, Facts::NotRead), "{report:?}");
-    assert_eq!(storage.0.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn the_verification_ends_before_the_first_status_read() {
-    let root = tempfile::tempdir().unwrap();
-    let storage = Observed::new(open(root.path()), OnSnapshot::Open);
-
-    db_status::execute_verified(
-        &storage,
-        &storage,
+    let report = db_status::execute_verified(
+        &log,
         owner("synthetic"),
         Origin::Local,
-        || async {
-            tokio::task::yield_now().await;
-            storage.record(Stage::Verify);
-            COMPLETE_WALK
-        },
+        || async { Verification::Damaged },
+        log.read(Ok(synthetic_facts())),
     )
     .await
     .unwrap();
 
-    storage.assert_stages(&[
-        Stage::Verify,
-        Stage::Wal,
-        Stage::OpenSnapshot,
-        Stage::SnapshotOpened,
-    ]);
+    assert_eq!(report.outcome(), Outcome::Damaged);
+    assert_eq!(report.verification, Verification::Damaged);
+    assert!(matches!(report.status, Facts::NotRead), "{report:?}");
+    log.assert_stages(&[]);
+}
+
+#[tokio::test]
+async fn the_verification_ends_before_the_first_status_read() {
+    let log = Observed::new();
+
+    db_status::execute_verified(
+        &log,
+        owner("synthetic"),
+        Origin::Local,
+        || async {
+            tokio::task::yield_now().await;
+            log.record(Stage::Verify);
+            COMPLETE_WALK
+        },
+        log.read(Ok(synthetic_facts())),
+    )
+    .await
+    .unwrap();
+
+    log.assert_stages(&[Stage::Verify, Stage::Wal, Stage::Read]);
 }
 
 #[tokio::test]
@@ -593,6 +590,39 @@ async fn no_verification_is_clean_beside_the_status_reported_today() {
         assert_eq!(status.tasks, 1);
         assert_eq!(status.missing, db_status::MISSING);
     }
+}
+
+#[tokio::test]
+async fn the_status_is_the_later_read_and_the_verification_keeps_what_it_found() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = open(root.path());
+    add_task(&storage, "synthetic", "tsk_a").await;
+    let verification = Verification::Finished {
+        findings: 2,
+        unchecked: &[Unchecked::Blobs],
+    };
+    let storage = &storage;
+
+    let report = db_status::execute_verified(
+        storage,
+        owner("synthetic"),
+        Origin::Local,
+        || ready(verification),
+        |caller| async move {
+            // Commit after verification and before admitting the status snapshot.
+            add_task(storage, "synthetic", "tsk_after").await;
+            read_facts(storage, caller).await
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.verification, verification);
+    assert_eq!(report.outcome(), Outcome::Faulty);
+    let Facts::Read(status) = report.status else {
+        panic!("{:?}", report.status);
+    };
+    assert_eq!(status.tasks, 2);
 }
 
 #[test]
@@ -672,14 +702,22 @@ fn clean_needs_every_status_fact_and_a_complete_walk_without_findings() {
 #[tokio::test]
 async fn a_failed_status_read_keeps_the_findings_and_is_never_clean() {
     for (findings, expected) in [(0, Outcome::Incomplete), (2, Outcome::Faulty)] {
-        let root = tempfile::tempdir().unwrap();
-        let storage = Observed::new(open(root.path()), OnSnapshot::Refuse);
+        let log = Observed::new();
         let verification = Verification::Finished {
             findings,
             unchecked: &[],
         };
+        let refusal = StoreError::Backend(orch_core::Error::other("overloaded"));
 
-        let report = combined(&storage, verification).await;
+        let report = db_status::execute_verified(
+            &log,
+            owner("synthetic"),
+            Origin::Local,
+            move || async move { verification },
+            log.read(Err(refusal)),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(report.outcome(), expected);
         assert_eq!(report.verification, verification);
@@ -687,6 +725,6 @@ async fn a_failed_status_read_keeps_the_findings_and_is_never_clean() {
             panic!("{report:?}");
         };
         assert_eq!(error.to_string(), "overloaded");
-        storage.assert_stages(&[Stage::Wal, Stage::OpenSnapshot]);
+        log.assert_stages(&[Stage::Wal, Stage::Read]);
     }
 }
