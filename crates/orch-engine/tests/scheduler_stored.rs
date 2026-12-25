@@ -5202,6 +5202,9 @@ macro_rules! on_both_stores_with_root {
 
 on_both_stores_with_root!(an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample);
 
+#[path = "scheduler_stored/capability_change.rs"]
+mod capability_change;
+
 // ── The capability a local agent is read with (#1228) ───────────────────────
 
 /// A local agent is picked and claimed by the host's capability, not by the list

@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use rusqlite::Connection;
@@ -251,6 +251,76 @@ fn findings_redact_unsafe_and_oversized_keys() {
             Finding::DoneWithoutLandingState(TaskName::Unavailable),
         ]
     );
+}
+
+#[test]
+fn refuses_an_ended_snapshot_before_sql_progress_or_findings() {
+    let mut db = conn();
+    seed(&db, "project", &[("a-fault", "done", Some("skipped"))]);
+    damage(&db);
+    let steps = Arc::new(AtomicUsize::new(0));
+    // Installing and clearing need the connection itself, so both happen
+    // outside the transaction's borrow.
+    let count_progress = |db: &mut Connection| {
+        let steps = Arc::clone(&steps);
+        db.progress_handler(
+            1,
+            Some(move || {
+                steps.fetch_add(1, Ordering::SeqCst);
+                false
+            }),
+        )
+        .unwrap();
+    };
+
+    count_progress(&mut db);
+    let tx = db.transaction().unwrap();
+    tx.execute_batch("COMMIT").unwrap();
+    assert!(tx.is_autocommit());
+    steps.store(0, Ordering::SeqCst);
+    let ended = collect(&tx, "project", 1, 1);
+    let ended_steps = steps.load(Ordering::SeqCst);
+    drop(tx);
+    db.progress_handler(0, None::<fn() -> bool>).unwrap();
+    assert_eq!(ended, (Outcome::Incomplete(Stop::Snapshot), vec![]));
+    assert_eq!(ended_steps, 0);
+
+    // The control: under a live snapshot the same hook counts the walk.
+    count_progress(&mut db);
+    let tx = db.transaction().unwrap();
+    assert!(!tx.is_autocommit());
+    steps.store(0, Ordering::SeqCst);
+    let active = collect(&tx, "project", 1, 1);
+    let active_steps = steps.load(Ordering::SeqCst);
+    drop(tx);
+    db.progress_handler(0, None::<fn() -> bool>).unwrap();
+    assert_eq!(active, (Outcome::Faulty, vec![named("a-fault")]));
+    assert!(active_steps > 0);
+}
+
+#[test]
+fn reports_snapshot_loss_after_a_continuing_sink_commits() {
+    let mut db = conn();
+    seed(&db, "project", &[("a-fault", "done", Some("skipped"))]);
+    damage(&db);
+    let tx = db.transaction().unwrap();
+
+    let mut findings = Vec::new();
+    let outcome = verify(
+        &tx,
+        "project",
+        1,
+        1,
+        || false,
+        |finding| {
+            findings.push(finding);
+            tx.execute_batch("COMMIT").unwrap();
+            assert!(tx.is_autocommit());
+            ControlFlow::Continue(())
+        },
+    );
+    assert_eq!(outcome, Outcome::Incomplete(Stop::Snapshot));
+    assert_eq!(findings, [named("a-fault")]);
 }
 
 #[test]
