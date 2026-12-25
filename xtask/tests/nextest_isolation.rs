@@ -374,7 +374,10 @@ const LEDGER: &[(&str, Verdict)] = &[
     (
         JOINED_SESSION,
         Verdict::Scoped(
-            "the joined owner-session test builds once on its private directory. The runtime +             reaches the production boot UUID and uptime reads used for elapsed time, and +             peer credentials come from the fixture's own Unix socket pair",
+            "the two joined owner-session tests, refusal/disconnect and bounded status, each \
+             build once on their own private directory through the shared start helper. The \
+             runtime reaches the production boot UUID and uptime reads used for elapsed time, \
+             and peer credentials come from each fixture's own Unix socket pair",
         ),
     ),
     (
@@ -978,7 +981,11 @@ fn joined_runtime_observations(
             .enumerate()
             .filter_map(|(n, line)| line.trim().contains(site).then_some(n + 1))
             .collect();
-        assert_eq!(sites.len(), count, "{path}: changed observation site {site}");
+        assert_eq!(
+            sites.len(),
+            count,
+            "{path}: changed observation site {site}"
+        );
         found.extend(sites);
     }
     found
@@ -1347,7 +1354,13 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 path,
                 lines,
                 &found,
-                &[("exercise_session(", 2), ("NativeRuntime::build(", 1)],
+                &[
+                    ("exercise_session", 2),
+                    ("exercise_bounded_status", 2),
+                    ("exercise()", 1),
+                    ("start(", 3),
+                    ("NativeRuntime::build(", 1),
+                ],
             );
         }
         if path == BACKUP_TESTS {
