@@ -31,6 +31,7 @@ use std::{fmt, io::Read, marker::PhantomData};
 const MANIFEST: &str = "manifest.json";
 
 pub(crate) mod admission;
+pub(crate) mod archive;
 
 /// What reading one manifest may hold. The caller states both, inclusive: no
 /// number is signed for either.
@@ -50,7 +51,10 @@ pub(crate) struct Row<Name = String> {
     pub sha256: String,
 }
 
-/// A manifest whose backup matched it.
+/// The schema version and file rows that a full backup's manifest states. The
+/// type alone is no proof about any payload: [`read`] returns it after the
+/// directory matched it, [`archive::read`] after the archive's members did, and
+/// [`admission::admit`] before any payload was read.
 #[derive(Debug)]
 pub(crate) struct FullManifest {
     pub schema_version: u32,

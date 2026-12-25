@@ -129,6 +129,8 @@ unicode-normalization = "0.1"
 jiff = "0.2"
 nix = { version = "0.31", default-features = false }
 tempfile = "3.27"
+# Packed backup header and PAX field decoding (ADR 0037).
+tar = { version = "=0.4.47", default-features = false }
 dirs = "7.0"
 globset = "0.4"
 # Model-discovery parsers. `fancy-regex` is needed for the one Claude `--help`
