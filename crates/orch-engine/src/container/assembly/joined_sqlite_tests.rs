@@ -588,7 +588,7 @@ fn the_reachability_guard_notices_each_way_in_and_only_whole_words() {
         (
             "NativeRuntime",
             "orch-cli/src/lib.rs",
-            "#[cfg(feature = \"sqlite\")] use orch_engine::{container::{NativeRuntime as Owner}};",
+            "#[cfg(unix)] use orch_engine::{container::{NativeRuntime as Owner}};",
         ),
         (
             "NativeFacade",
