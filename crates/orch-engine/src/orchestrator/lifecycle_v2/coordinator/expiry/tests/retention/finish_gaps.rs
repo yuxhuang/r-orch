@@ -123,6 +123,119 @@ async fn t16_replay_settles_the_uncut_record_and_the_record_after_it() {
 }
 
 #[tokio::test]
+async fn t16_sqlite_finish_preserves_interior_coverage_across_inventory_pages() {
+    assert_paged_finish_coverage(false).await;
+}
+
+#[tokio::test]
+async fn t16_sqlite_replay_preserves_interior_coverage_across_inventory_pages() {
+    assert_paged_finish_coverage(true).await;
+}
+
+async fn assert_paged_finish_coverage(replay_record: bool) {
+    let claim = claimed(Backend::Port).await;
+    let mut record = claim.record.clone();
+    record.policy.remove_workspace = false;
+    record.last_event_number = Some(268);
+    record.event_gaps = vec![(1, 266)]; // Offer loss for sequences 2 through 267.
+    let expected_status = record.outcome.status;
+
+    // The first inventory page inside the offer is exactly 256 rows (3..=258).
+    // A hole at 259 separates it from the first row of page two, at 260.
+    // The two prior gaps (261..=262 and 265..=266) are strictly inside the offer.
+    let original_rows: Vec<_> = [1]
+        .into_iter()
+        .chain(3..=258)
+        .chain([260, 264, 268])
+        .map(|seq| SequencedEvent {
+            seq,
+            event: RunEvent {
+                timestamp: "2025-01-01T00:00:00.000Z".into(),
+                event_type: RunEventType::AgentOutput,
+                data: serde_json::json!(mark(seq)),
+            },
+        })
+        .collect();
+    let rows = original_rows.clone();
+    let lease = claim.lease.clone();
+    claim
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.append_events("r1", &lease.lineage, lease.epoch, &rows)?;
+            unit.record_event_gap("r1", 260, 2)?;
+            unit.record_event_gap("r1", 264, 2)
+        })
+        .await
+        .expect("seed SQLite with stored events and prior gaps");
+
+    let fixture = diagnostic_fixture::Fixture::new("memory").await;
+    let spool = spool(&fixture).await;
+    let owner = owner(&claim, spool.clone());
+    if replay_record {
+        spool
+            .persist(record)
+            .await
+            .expect("spool the paged finish for replay");
+        let gate = FinishGate::for_test().await;
+        within("replay the paged finish", replay(&owner, gate))
+            .await
+            .expect("replay the paged finish");
+    } else {
+        assert_eq!(
+            within("submit the paged finish", owner.submit(record)).await,
+            Ok(Disposition::Committed)
+        );
+    }
+    within("join the finish owner", owner.shutdown())
+        .await
+        .expect("join the finish owner");
+    drop(owner);
+    assert_eq!(
+        within(
+            "inspect the finish spool",
+            spool.traverse(&FinishTraversal::default())
+        )
+        .await
+        .expect("inspect the finish spool")
+        .pending,
+        0
+    );
+
+    let stored = within("reopen the finished SQLite run", claim.reopened()).await;
+    assert_eq!(stored.status, expected_status);
+    assert_eq!(stored.leases, 0);
+    assert_eq!(stored.events, original_rows);
+    let (_, gaps) = numbers(&stored);
+    let coverage_error = |gaps: &[(u64, u64)]| {
+        let mut counts = [0; 269];
+        for row in &stored.events {
+            counts[row.seq as usize] += 1;
+        }
+        for &(after, dropped) in gaps {
+            for seq in (after + 1)..=(after + dropped) {
+                counts[seq as usize] += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .enumerate()
+            .skip(1)
+            .find(|&(_, count)| count != 1)
+    };
+    assert_eq!(coverage_error(&gaps), None, "sequence and coverage count");
+    assert_eq!(
+        gaps,
+        [(1, 1), (258, 1), (260, 2), (262, 1), (264, 2), (266, 1)]
+    );
+
+    // Negative control: ending inventory after page one would count 260
+    // as missing as well as stored.
+    let mut first_page_only = gaps;
+    first_page_only[1] = (258, 2);
+    assert_eq!(coverage_error(&first_page_only), Some((260, 2)));
+}
+
+#[tokio::test]
 async fn t16_unconfirmed_closure_keeps_rows_and_releases_the_lease() {
     for backend in STORES {
         let stored = finish_after_fault(backend, 300, Fault::LostReply, true).await;
