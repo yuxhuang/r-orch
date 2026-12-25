@@ -136,7 +136,7 @@ fn is_staging(name: &str) -> bool {
 }
 
 /// `restore-in-progress.tmp-<random>`, as the publication of a marker names it.
-fn is_temporary(name: &str) -> bool {
+pub(super) fn is_temporary(name: &str) -> bool {
     name.strip_prefix(marker::NAME)
         .and_then(|rest| rest.strip_prefix(".tmp-"))
         .is_some_and(|random| marker::is_hex(random, 32))
@@ -161,7 +161,7 @@ fn directory(parent: &ConfinedDir, name: &OsStr) -> Result<Option<ConfinedDir>> 
 /// The file at `name`, held, where it is a regular file with no second name, as
 /// one that was created exclusively and never linked is. A mount there is an
 /// error.
-fn own_file(parent: &ConfinedDir, name: &OsStr) -> Result<Option<File>> {
+pub(super) fn own_file(parent: &ConfinedDir, name: &OsStr) -> Result<Option<File>> {
     // By name first, so that no other kind of entry is opened.
     match parent.check_file(name, FileAccess::Modify) {
         Ok(()) => Ok(Some(
