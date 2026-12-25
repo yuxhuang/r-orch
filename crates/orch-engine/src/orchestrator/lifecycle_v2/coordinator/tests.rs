@@ -5823,14 +5823,16 @@ mod peer_contest {
                 .lock()
                 .unwrap()
                 .push(transition.clone());
-            let challenge = self
-                .link
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .challenge(transition)
-                .unwrap();
+            let challenge = |transition| {
+                self.link
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .challenge(transition)
+                    .unwrap()
+            };
+            let held = challenge(transition.clone());
             self.attached.notify_one();
             self.attach_release.acquire().await.unwrap().forget();
             if self.fail_attachments.load(Ordering::SeqCst) {
@@ -5848,7 +5850,15 @@ mod peer_contest {
                     review_results: None,
                     tokens: None,
                 });
-            Ok(challenge.confirm_terminal(outcome).unwrap())
+            // The test's own work, a competing child's start included, can hold this reply
+            // past the authority's five-second window. Answer a fresh challenge for the same
+            // transition on the same link; it supersedes the held one.
+            let fresh = challenge(transition);
+            assert!(matches!(
+                held.confirm_terminal(outcome.clone()),
+                Err(StoreError::StaleEpoch)
+            ));
+            Ok(fresh.confirm_terminal(outcome).unwrap())
         }
 
         fn acknowledge_closed(&self, closure: &KnownPeerClosure) -> orch_core::Result<()> {

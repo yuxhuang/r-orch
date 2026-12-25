@@ -17,7 +17,9 @@ use orch_core::store::{
 };
 use orch_daemon::ops::OpContext;
 use orch_daemon::ops::authorization::Authority;
-use orch_daemon::ops::protocol3::{ReadReply, dispatch_get_reply, dispatch_list_reply};
+use orch_daemon::ops::protocol3::{
+    ReadReply, dispatch_get_reply, dispatch_list_reply, list_page_at,
+};
 use orch_domain::{Goal, Message, MessageChannel, MessageStatus, PromptMode, Task, Team};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -659,6 +661,61 @@ async fn p8_a_shortened_page_resumes_from_every_kind_of_cursor() {
         }
         db.storage.close().await.unwrap();
     }
+}
+
+/// P8: a shortened Task reply carries the cursor kind of its visible anchor.
+#[tokio::test]
+async fn p8_shortened_task_pages_name_the_visible_anchor_kind() {
+    let long_id = format!("tsk_b{}", "b".repeat(1_500));
+    let keys = ["tsk_a", long_id.as_str(), "tsk_c", "tsk_d"];
+    let description = "a".repeat(600_000);
+    assert!(2 * description.len() > MAX_FRAME_BYTES);
+    let db = db(keys
+        .iter()
+        .rev()
+        .map(|id| row("task", id, &description))
+        .collect())
+    .await;
+
+    // The unsized page anchors on the long ID; using its cursor skips that row.
+    let initial = list("task.list", 2, None);
+    let full = list_page_at(&db.storage, me(), &initial, 0).await.unwrap();
+    let full_ids: Vec<_> = full.items.iter().map(|item| id_of(&item.entity)).collect();
+    assert_eq!(full_ids, keys[..2]);
+    let full_cursor = full.next_cursor.expect("two tasks remain");
+    assert_eq!(full_cursor.as_str().get(..2), Some("02"));
+    let resume = list("task.list", 2, Some(full_cursor.as_str()));
+    let control = answer(&list_as(&db.storage, &me(), &resume).await.unwrap());
+    assert_eq!(ids(&control.result), ["tsk_c"]);
+
+    let mut cursor = None;
+    for (index, (key, expected_kind)) in keys
+        .into_iter()
+        .zip([Some("01"), Some("02"), Some("01"), None])
+        .enumerate()
+    {
+        let request = list("task.list", 2, cursor.as_deref());
+        let page = answer(&list_as(&db.storage, &me(), &request).await.unwrap());
+
+        one_line(&page);
+        assert_eq!(ids(&page.result), [key], "Task page {index}");
+        assert_eq!(
+            page.result["items"][0]["description"].as_str(),
+            Some(description.as_str()),
+            "Task page {index} description"
+        );
+        assert_eq!(page.result["total"], 4, "Task page {index} count");
+
+        cursor = page
+            .result
+            .get("next_cursor")
+            .map(|next| next.as_str().unwrap().to_owned());
+        let kind = cursor
+            .as_deref()
+            .map(|next| next.get(..2).expect("SQLite cursor kind"));
+        assert_eq!(kind, expected_kind, "Task page {index} anchor kind");
+    }
+    db.storage.close().await.unwrap();
 }
 
 /// P8: the timed SQLite cursor anchors on the row that fits in the reply.
