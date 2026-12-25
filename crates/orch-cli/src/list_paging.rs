@@ -19,6 +19,7 @@
 pub mod agent;
 pub mod context;
 pub mod goal;
+pub mod message;
 pub mod order;
 pub mod run;
 pub mod task;
