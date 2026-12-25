@@ -1065,4 +1065,209 @@ mod bounded_replies {
             assert_eq!(rest.next_cursor, None, "attempt {attempt}");
         }
     }
+
+    mod shortened_goals {
+        use super::{Harness, caller_of_the_session};
+        use orch_cli::list_paging::goal::{GoalList, list_goals};
+        use orch_cli::list_paging::order::{Restored, Row};
+        use orch_cli::list_paging::{ListFlags, WALK_PAGE_LIMIT};
+        use orch_core::store::{Entity, EntityKind, Lane, StorageExt};
+        use orch_daemon::ops::OpContext;
+        use orch_daemon::ops::authorization::Authority;
+        use orch_daemon::ops::protocol3::dispatch_list_reply;
+        use orch_domain::{Goal, GoalStatus};
+        use orch_proto::error::ErrorBody;
+        use orch_proto::frame::MAX_FRAME_BYTES;
+        use orch_proto::handshake::{Session, SessionMode};
+        use orch_proto::ops::args::GoalListArgs;
+        use orch_proto::v3::page::{Page, PageArgs, Position, Sort};
+        use orch_proto::v3::request::RequestFrame3;
+        use orch_proto::v3::response::OkFrame3;
+        use serde_json::json;
+
+        const FILTER: GoalListArgs = GoalListArgs {
+            status: Some(GoalStatus::Paused),
+        };
+
+        struct Fixture {
+            harness: Harness,
+            // Indexed by ID order (a, b, c). Save order after the move is c, a, b.
+            goals: [Goal; 3],
+            positions: [u64; 3],
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                let description = "\n\"\\é".repeat(67_000);
+                // Unescaped text for all three fits. Each JSON row fits by
+                // itself, and two escaped descriptions alone exceed the frame.
+                assert!(3 * description.len() < MAX_FRAME_BYTES);
+                let encoded = serde_json::to_vec(&description).unwrap().len();
+                assert!(2 * encoded > MAX_FRAME_BYTES);
+                let make_goal = |id: &str, status, description: String| Goal {
+                    id: id.into(),
+                    title: id.into(),
+                    description,
+                    status,
+                    ..super::goal()
+                };
+                let goals = ["goal_a", "goal_b", "goal_c"]
+                    .map(|id| make_goal(id, GoalStatus::Paused, description.clone()));
+                assert!(serde_json::to_vec(&goals[0]).unwrap().len() < MAX_FRAME_BYTES);
+                let [a, b, c] = &goals;
+                let active = make_goal("goal_0", GoalStatus::Active, String::new());
+                let achieved = make_goal("goal_bb", GoalStatus::Achieved, String::new());
+                let harness = Harness::new(
+                    [b, &active, c, &achieved, a]
+                        .into_iter()
+                        .map(|goal| Entity::Goal(Box::new(goal.clone())))
+                        .collect(),
+                )
+                .await;
+                let positions = harness
+                    .storage
+                    .transaction(super::super::owner(), Lane::Entities, |unit| {
+                        let a = unit.get(EntityKind::Goal, "goal_a")?.unwrap();
+                        let b = unit.get(EntityKind::Goal, "goal_b")?.unwrap();
+                        let c = unit.get(EntityKind::Goal, "goal_c")?.unwrap();
+                        let b = unit.move_to_end(EntityKind::Goal, "goal_b", b.revision)?;
+                        Ok([a.position, b.position, c.position])
+                    })
+                    .await
+                    .unwrap();
+                assert!(positions[2] < positions[0] && positions[0] < positions[1]);
+                Self {
+                    harness,
+                    goals,
+                    positions,
+                }
+            }
+
+            async fn page(
+                &self,
+                filters: GoalListArgs,
+                args: PageArgs,
+            ) -> Result<Page<Row<Goal>>, ErrorBody> {
+                assert_eq!(filters.status, FILTER.status, "status on every fetch");
+                assert!(!args.with_count);
+                let mut wire = json!({
+                    "status": filters.status,
+                    "limit": args.limit,
+                    "with_count": args.with_count,
+                });
+                if args.sort != Sort::Default {
+                    wire["sort"] = json!(args.sort);
+                }
+                if let Some(cursor) = args.cursor {
+                    wire["cursor"] = json!(cursor.as_str());
+                }
+                let request = RequestFrame3::parse(
+                    &json!({"id": 1, "req": {"op": "goal.list", "args": wire}}).to_string(),
+                )
+                .unwrap();
+                let owner = super::super::owner();
+                let session = OpContext::new(Session {
+                    caller: caller_of_the_session(),
+                    mode: SessionMode::Normal,
+                });
+                let authority = Authority {
+                    project: "p",
+                    caller: &owner,
+                    session: Some(&session),
+                    lease: None,
+                };
+                let reply =
+                    dispatch_list_reply(&*self.harness.storage, &authority, &request, 5).await?;
+                let mut lines = reply.lines();
+                let line = lines.next().expect("one bounded reply");
+                assert!(lines.next().is_none(), "one goal fits without reply parts");
+                let frame: OkFrame3 = serde_json::from_slice(&line).unwrap();
+                Ok(serde_json::from_str(frame.ok.get()).unwrap())
+            }
+
+            fn check_page(&self, page: &Page<Row<Goal>>, goal_index: usize, has_next: bool) {
+                assert_eq!(page.items.len(), 1, "the byte bound cuts the row limit");
+                let row = &page.items[0];
+                assert_eq!(row.entity.entity.id, self.goals[goal_index].id);
+                assert!(
+                    row.entity.entity == self.goals[goal_index],
+                    "whole goal on the shortened page"
+                );
+                assert_eq!(
+                    row.entity.position.map(Position::get),
+                    Some(self.positions[goal_index])
+                );
+                assert_eq!(row.revision.get(), if goal_index == 1 { 2 } else { 1 });
+                assert_eq!(page.total, None);
+                assert_eq!(page.next_cursor.is_some(), has_next);
+            }
+        }
+
+        #[tokio::test]
+        async fn filtered_goal_walk_resumes_short_pages_and_restores_save_order() {
+            let fixture = Fixture::new().await;
+            let mut fetched = 0;
+            let mut resume = None;
+            let listed = list_goals(FILTER, ListFlags::default(), async |filters, args| {
+                assert!(fetched < 3, "unexpected extra fetch");
+                assert_eq!(args.limit, WALK_PAGE_LIMIT);
+                assert_eq!(args.sort, Sort::Id);
+                assert_eq!(args.cursor, resume);
+                let page = fixture.page(filters, args).await?;
+                fixture.check_page(&page, fetched, fetched < 2);
+                fetched += 1;
+                resume.clone_from(&page.next_cursor);
+                Ok(page)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(fetched, 3);
+            let GoalList::All(Restored::Legacy(goals)) = listed else {
+                panic!("expected a complete list in save order");
+            };
+            let [a, b, c] = fixture.goals;
+            assert!(goals == [c, a, b], "every matching goal once in save order");
+        }
+
+        #[tokio::test]
+        async fn filtered_explicit_goal_pages_keep_the_shortened_cursor_and_revision() {
+            let fixture = Fixture::new().await;
+            let mut resume = None;
+            for (index, goal_index) in [2, 0, 1].into_iter().enumerate() {
+                let flags = ListFlags {
+                    limit: Some(3),
+                    cursor: resume
+                        .as_ref()
+                        .map(|cursor: &orch_proto::v3::page::Cursor| cursor.as_str().to_owned()),
+                };
+                let mut calls = 0;
+                let listed = list_goals(FILTER, flags, async |filters, args| {
+                    calls += 1;
+                    assert_eq!(args.limit, 3);
+                    assert_eq!(args.sort, Sort::Default);
+                    assert_eq!(args.cursor, resume);
+                    let page = fixture.page(filters, args).await?;
+                    fixture.check_page(&page, goal_index, index < 2);
+                    resume.clone_from(&page.next_cursor);
+                    Ok(page)
+                })
+                .await
+                .unwrap();
+
+                assert_eq!(calls, 1, "one fetch per explicit page");
+                let GoalList::Page(page) = listed else {
+                    panic!("expected one page with metadata");
+                };
+                assert_eq!(page.items.len(), 1);
+                assert!(page.items[0].entity == fixture.goals[goal_index]);
+                assert_eq!(
+                    page.items[0].revision.get(),
+                    if goal_index == 1 { 2 } else { 1 }
+                );
+                assert_eq!(page.total, None);
+                assert_eq!(page.next_cursor, resume);
+            }
+        }
+    }
 }
