@@ -14,6 +14,8 @@ use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
+mod completed_import_tests;
+#[cfg(test)]
 mod position_indexes;
 mod retry_occurrences;
 
@@ -206,8 +208,15 @@ fn apply_migrations_inner(
     {
         refuse_lossy_messages(conn).map_err(preflight_error)?;
     }
+    // T21 can complete an import without creating a row in projects. The
+    // completion key is enough to require a copy and needs no value decoding.
     let holds_project = version > 0
-        && conn.query_row::<i64, _, _>("SELECT count(*) FROM projects", [], |r| r.get(0))? > 0;
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects)
+                 OR EXISTS(SELECT 1 FROM daemon_config WHERE key GLOB 'import-complete:v1:*')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
     if holds_project {
         let pages = u64::from(conn.pragma_query_value(None, "page_count", |r| r.get::<_, u32>(0))?);
         let page_size =
