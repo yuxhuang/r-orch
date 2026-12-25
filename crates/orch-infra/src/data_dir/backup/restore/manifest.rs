@@ -21,7 +21,7 @@ use crate::blob::MAX_BLOB_BYTES;
 use serde::{
     Deserialize,
     de::{
-        DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+        DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
         value::MapAccessDeserializer,
     },
 };
@@ -29,6 +29,8 @@ use serde_json::value::RawValue;
 use std::{fmt, io::Read, marker::PhantomData};
 
 const MANIFEST: &str = "manifest.json";
+
+pub(crate) mod admission;
 
 /// What reading one manifest may hold. The caller states both, inclusive: no
 /// number is signed for either.
@@ -42,8 +44,8 @@ pub(crate) struct Limits {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Row {
-    pub name: String,
+pub(crate) struct Row<Name = String> {
+    pub name: Name,
     pub size: u64,
     pub sha256: String,
 }
@@ -91,7 +93,7 @@ pub(crate) fn read(root: &ConfinedDir, limits: Limits) -> Result<FullManifest, D
     if bytes.len() as u64 > limits.bytes {
         return Err(refused("manifest.json is larger than the caller's limit"));
     }
-    let manifest = parse(&bytes, limits.files)?;
+    let manifest = parse::<String>(&bytes, limits.files)?;
     validate_produced_inventory(root, manifest.files.iter().map(|row| row.name.as_str()))?;
     verify(
         root,
@@ -102,7 +104,10 @@ pub(crate) fn read(root: &ConfinedDir, limits: Limits) -> Result<FullManifest, D
     Ok(manifest)
 }
 
-fn parse(bytes: &[u8], limit: usize) -> Result<FullManifest, DataDirError> {
+fn parse<'de, Name>(bytes: &'de [u8], limit: usize) -> Result<FullManifest, DataDirError>
+where
+    Name: Deserialize<'de> + Into<String>,
+{
     // The parser's own message can repeat text from the file, so it is dropped.
     let malformed = || refused("manifest.json is not a full backup's manifest");
     let Object(document) =
@@ -110,7 +115,7 @@ fn parse(bytes: &[u8], limit: usize) -> Result<FullManifest, DataDirError> {
     if document.kind != "full" {
         return Err(malformed());
     }
-    let files = Rows(limit)
+    let files = Rows::<Name>(limit, PhantomData)
         .deserialize(&mut serde_json::Deserializer::from_str(
             document.files.get(),
         ))
@@ -154,9 +159,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 }
 
 /// At most this many rows; `None` says that there were more.
-struct Rows(usize);
+struct Rows<Name>(usize, PhantomData<Name>);
 
-impl<'de> DeserializeSeed<'de> for Rows {
+impl<'de, Name: Deserialize<'de> + Into<String>> DeserializeSeed<'de> for Rows<Name> {
     type Value = Option<Vec<Row>>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
@@ -164,7 +169,7 @@ impl<'de> DeserializeSeed<'de> for Rows {
     }
 }
 
-impl<'de> Visitor<'de> for Rows {
+impl<'de, Name: Deserialize<'de> + Into<String>> Visitor<'de> for Rows<Name> {
     type Value = Option<Vec<Row>>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -173,14 +178,51 @@ impl<'de> Visitor<'de> for Rows {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut rows = Vec::new();
-        while let Some(Object(row)) = seq.next_element::<Object<Row>>()? {
+        while let Some(Object(row)) = seq.next_element::<Object<Row<Name>>>()? {
             if rows.len() == self.0 {
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 return Ok(None);
             }
-            rows.push(row);
+            rows.push(Row {
+                name: row.name.into(),
+                size: row.size,
+                sha256: row.sha256,
+            });
         }
         Ok(Some(rows))
+    }
+}
+
+struct ArchiveName(String);
+
+impl<'de> Deserialize<'de> for ArchiveName {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NameVisitor;
+
+        impl Visitor<'_> for NameVisitor {
+            type Value = ArchiveName;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a packed archive name of at most 83 bytes")
+            }
+
+            fn visit_str<E: Error>(self, name: &str) -> Result<ArchiveName, E> {
+                // JSON escapes may use decoder scratch. Check the decoded bytes
+                // before copying them into a name owned by the row.
+                if name.len() > 83 {
+                    return Err(E::invalid_length(name.len(), &self));
+                }
+                Ok(ArchiveName(name.to_owned()))
+            }
+        }
+
+        deserializer.deserialize_str(NameVisitor)
+    }
+}
+
+impl From<ArchiveName> for String {
+    fn from(name: ArchiveName) -> Self {
+        name.0
     }
 }
 
