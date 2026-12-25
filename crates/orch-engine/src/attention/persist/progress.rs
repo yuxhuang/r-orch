@@ -11,7 +11,8 @@ use super::Subject;
 
 // Match the full-walk policy in orch-cli::list_paging. The fourth attempt
 // returns its typed error. Page validation failures are terminal on any attempt.
-const MAX_RESTARTS: usize = 3;
+// Doctor's reading restarts under the same policy.
+pub(super) const MAX_RESTARTS: usize = 3;
 
 #[derive(Default)]
 struct Walk {

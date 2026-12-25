@@ -1,17 +1,21 @@
 //! Doctor's reading of the open attention queue (R84, R131). Inactive: no
 //! command, rendering, sampler, authorization or exit status uses it.
 //!
-//! One call reads one scope of one snapshot. `disk_floor`, the only blocking
+//! A reading is of one scope in one snapshot. `disk_floor`, the only blocking
 //! kind, is daemon-wide, so a project's reading never holds it: an answer about
 //! the daemon reads the empty project too, in a session of its own.
 //!
 //! Retry deletion reports are not covered. The port has no such kind yet (#876),
 //! so a reading says nothing about their count or their listing.
 
+use std::ops::Deref;
+
 use orch_core::store::attention::{
     AttentionCursor, AttentionFacts, AttentionFilter, AttentionRead, MAX_ATTENTION_PAGE, Severity,
 };
 use orch_core::store::{ReadSnapshot, Result, StoreError};
+
+use super::progress::MAX_RESTARTS;
 
 /// What a completed walk of one scope's open items found. It holds nothing about
 /// retry deletion reports (#876).
@@ -38,20 +42,60 @@ pub(super) async fn read_open(
     snapshot: &dyn ReadSnapshot,
     each: impl FnMut(u64, &AttentionFacts),
 ) -> Result<OpenItems> {
-    walk(snapshot, &snapshot.caller().project, each).await
+    walk(snapshot, &snapshot.caller().project, each)
+        .await?
+        .ok_or(StoreError::InvalidCursor)
 }
 
-async fn walk(
-    items: &dyn AttentionRead,
+/// [`read_open`] for a caller that can take another snapshot. When the store
+/// loses a continuation, the scope is read again from its first page, at most
+/// [`MAX_RESTARTS`] times, and then `InvalidCursor` is the answer. Every other
+/// failure ends the reading at once.
+///
+/// `snapshot` gives each attempt an authorized snapshot of its own and that
+/// snapshot's project. `each` adds an item to the attempt's listing. The counts
+/// and the listing returned both come from the attempt that completed; an
+/// abandoned attempt's are dropped whole.
+pub(super) async fn read_open_with<S, T>(
+    mut snapshot: impl AsyncFnMut() -> Result<(String, S)>,
+    mut each: impl FnMut(&mut T, u64, &AttentionFacts),
+) -> Result<(OpenItems, T)>
+where
+    S: Deref,
+    S::Target: AttentionRead,
+    T: Default,
+{
+    let mut attempt = 0;
+    loop {
+        let (project, items) = snapshot().await?;
+        let mut listed = T::default();
+        let found = walk(&*items, &project, |id, facts| each(&mut listed, id, facts)).await?;
+        match found {
+            Some(found) => return Ok((found, listed)),
+            None if attempt < MAX_RESTARTS => attempt += 1,
+            None => return Err(StoreError::InvalidCursor),
+        }
+    }
+}
+
+/// One attempt. `None` means the store refused the continuation it had handed
+/// out. A first request has none to lose, and a page refused here is a fault in
+/// the store, so both are errors.
+async fn walk<I: AttentionRead + ?Sized>(
+    items: &I,
     project: &str,
     mut each: impl FnMut(u64, &AttentionFacts),
-) -> Result<OpenItems> {
+) -> Result<Option<OpenItems>> {
     let mut found = OpenItems::default();
     let (mut last, mut after) = (0, None);
     loop {
         let page = items
             .read_attention_page(AttentionFilter::Open, after.as_ref(), MAX_ATTENTION_PAGE)
-            .await?;
+            .await;
+        if after.is_some() && matches!(page, Err(StoreError::InvalidCursor)) {
+            return Ok(None);
+        }
+        let page = page?;
         // A store hands out a cursor only after seeing an item past the page, in
         // the same snapshot. An empty page on either side of one could undercount
         // the queue or never end the walk.
@@ -69,7 +113,7 @@ async fn walk(
             each(row.id, &row.facts);
         }
         let Some(next) = page.next else {
-            return Ok(found);
+            return Ok(Some(found));
         };
         // A cursor anywhere else could pass over an open item.
         if next != AttentionCursor::after(project, AttentionFilter::Open, last) {
@@ -94,6 +138,7 @@ mod tests {
     use orch_core::store::{Caller, Lane, Principal, Revision, Storage, StorageExt};
 
     use super::*;
+    use crate::container::diagnostic_fixture::Fixture;
 
     /// The daemon-wide queue.
     const DAEMON: &str = "";
@@ -362,7 +407,9 @@ mod tests {
     /// The walk's answer and the ids it delivered before giving it.
     async fn scripted(source: &Scripted, project: &str) -> (Result<OpenItems>, Vec<u64>) {
         let mut seen = Vec::new();
-        let result = walk(source, project, |id, _| seen.push(id)).await;
+        let result = walk(source, project, |id, _| seen.push(id))
+            .await
+            .and_then(|found| found.ok_or(StoreError::InvalidCursor));
         (result, seen)
     }
 
@@ -502,6 +549,226 @@ mod tests {
 
         // A pending response returns from this poll and fails the panic assertion.
         let _ = scripted(&source, "p1").now_or_never();
+    }
+
+    /// [`read_open_with`] over one script shared by every snapshot it takes, and
+    /// how many it took. The listing is the ids it delivered.
+    async fn restarting(source: &Scripted) -> (Result<(OpenItems, Vec<u64>)>, usize) {
+        let mut snapshots = 0;
+        let result = read_open_with(
+            async || {
+                snapshots += 1;
+                Ok((DAEMON.to_string(), source))
+            },
+            |ids: &mut Vec<u64>, id, _| ids.push(id),
+        )
+        .await;
+        (result, snapshots)
+    }
+
+    /// An attempt that reads one item and then loses its continuation.
+    fn lost_after(id: u64) -> [Result<AttentionPage>; 2] {
+        [
+            page(vec![row(id, data_directory())], next(DAEMON, id)),
+            Err(StoreError::InvalidCursor),
+        ]
+    }
+
+    fn requests_after(anchors: &[u64]) -> Vec<Request> {
+        anchors
+            .iter()
+            .flat_map(|&id| [None, next(DAEMON, id)])
+            .map(|after| (AttentionFilter::Open, after, MAX_ATTENTION_PAGE))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn three_lost_continuations_are_restarted_and_leave_nothing_behind() {
+        let mut pages: Vec<_> = [1, 2, 3].into_iter().flat_map(lost_after).collect();
+        pages.push(page(vec![row(9, workspaces("p9"))], None));
+        let source = Scripted::new(pages);
+
+        let (result, snapshots) = restarting(&source).await;
+
+        // The three discarded attempts each saw a blocking item.
+        assert_eq!(result.unwrap(), (found(1, 1), vec![9]));
+        assert_eq!(snapshots, 4);
+        let mut expected = requests_after(&[1, 2, 3]);
+        expected.push((AttentionFilter::Open, None, MAX_ATTENTION_PAGE));
+        assert_eq!(*source.requests.lock().unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_fourth_lost_continuation_is_the_answer() {
+        let source = Scripted::new([1, 2, 3, 4].into_iter().flat_map(lost_after));
+
+        let (result, snapshots) = restarting(&source).await;
+
+        assert!(
+            matches!(result, Err(StoreError::InvalidCursor)),
+            "{result:?}"
+        );
+        assert_eq!(snapshots, 4);
+        assert_eq!(
+            *source.requests.lock().unwrap(),
+            requests_after(&[1, 2, 3, 4])
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_lost_continuation_is_restarted() {
+        let first = || page(vec![row(2, data_directory())], next(DAEMON, 2));
+        let cases = [
+            (
+                "first request refused",
+                vec![Err(StoreError::InvalidCursor)],
+            ),
+            (
+                "another error on a resume",
+                vec![first(), Err(StoreError::CounterExhausted)],
+            ),
+            ("page guard", vec![first(), page(vec![], None)]),
+            (
+                "subject check",
+                vec![first(), page(vec![row(3, dispatch_off())], None)],
+            ),
+        ];
+        for (case, pages) in cases {
+            let requests = pages.len();
+            let source = Scripted::new(pages);
+            let (result, snapshots) = restarting(&source).await;
+            let error = result.unwrap_err();
+            let expected = match case {
+                "another error on a resume" => matches!(error, StoreError::CounterExhausted),
+                "subject check" => matches!(error, StoreError::InvalidAttention(_)),
+                _ => matches!(error, StoreError::InvalidCursor),
+            };
+            assert!(expected, "{case}: {error:?}");
+            assert_eq!(snapshots, 1, "{case}");
+            assert_eq!(source.requests.lock().unwrap().len(), requests, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_snapshot_that_fails_ends_the_restarts() {
+        let source = Scripted::new(lost_after(1));
+        let mut snapshots = 0;
+
+        let result = read_open_with(
+            async || {
+                snapshots += 1;
+                match snapshots {
+                    1 => Ok((DAEMON.to_string(), &source)),
+                    _ => Err(StoreError::CounterExhausted),
+                }
+            },
+            |_: &mut (), _, _| {},
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(StoreError::CounterExhausted)),
+            "{result:?}"
+        );
+        assert_eq!(snapshots, 2);
+    }
+
+    /// A real snapshot read one item at a time, which can lose a continuation.
+    struct ShortPages {
+        snapshot: Box<dyn ReadSnapshot>,
+        lose_resume: bool,
+    }
+
+    #[async_trait]
+    impl AttentionRead for ShortPages {
+        async fn read_attention(&self, id: u64) -> Result<Option<Attention>> {
+            self.snapshot.read_attention(id).await
+        }
+
+        async fn read_attention_page(
+            &self,
+            filter: AttentionFilter,
+            after: Option<&AttentionCursor>,
+            _limit: usize,
+        ) -> Result<AttentionPage> {
+            if after.is_some() && self.lose_resume {
+                return Err(StoreError::InvalidCursor);
+            }
+            self.snapshot.read_attention_page(filter, after, 1).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_reading_answers_from_the_new_snapshot_in_both_scopes() {
+        for backend in ["file", "sqlite"] {
+            for (scope, facts, reason, blocking) in [
+                (
+                    DAEMON,
+                    [data_directory(), workspaces("p1"), workspaces("p2")],
+                    ResolutionReason::DiskSpaceRecovered,
+                    2,
+                ),
+                (
+                    "p1",
+                    [dispatch_off(), stranded("run_1"), stranded("run_2")],
+                    ResolutionReason::DispatchEnabled,
+                    0,
+                ),
+            ] {
+                let fixture = Fixture::new(backend).await;
+                let store = fixture.storage.as_ref();
+                let seed = facts.clone();
+                store
+                    .transaction(caller(scope), Lane::Entities, move |unit| {
+                        for fact in &seed {
+                            unit.open_attention(fact, 0)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+
+                let mut snapshots = 0;
+                let result = read_open_with(
+                    async || {
+                        snapshots += 1;
+                        if snapshots == 2 {
+                            // The abandoned attempt has already delivered item 1.
+                            store
+                                .transaction(caller(scope), Lane::Entities, move |unit| {
+                                    let row = unit.get_attention(1)?.expect("seeded row");
+                                    unit.resolve_attention(1, row.revision, reason, 1)?;
+                                    Ok(())
+                                })
+                                .await?;
+                        }
+                        let snapshot = store.read(caller(scope)).await?;
+                        let project = snapshot.caller().project.clone();
+                        let lose_resume = snapshots == 1;
+                        Ok((
+                            project,
+                            Box::new(ShortPages {
+                                snapshot,
+                                lose_resume,
+                            }),
+                        ))
+                    },
+                    |seen: &mut Vec<(u64, AttentionFacts)>, id, facts| {
+                        seen.push((id, facts.clone()));
+                    },
+                )
+                .await
+                .unwrap();
+
+                let remaining: Vec<_> = (2..).zip(facts.into_iter().skip(1)).collect();
+                assert_eq!(
+                    result,
+                    (found(2, blocking), remaining),
+                    "{backend} {scope:?}"
+                );
+                assert_eq!(snapshots, 2, "{backend} {scope:?}");
+            }
+        }
     }
 
     #[tokio::test]
