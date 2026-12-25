@@ -50,7 +50,10 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
 use orch_proto::ndjson;
 use orch_proto::ops::Request;
-use orch_proto::v3::page::{Cursor, MAX_CURSOR_BYTES, Page, Sort, invalid_cursor_error};
+use orch_proto::v3::page::{
+    Cursor, MAX_CURSOR_BYTES, POSITIONED_OPS, Page, Position, Positioned, Sort,
+    invalid_cursor_error,
+};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::{ErrFrame3, OkFrame3};
 use orch_proto::v3::revision::{Revision, Versioned};
@@ -312,6 +315,28 @@ pub fn versioned(record: &Record) -> Result<Versioned<Value>, ErrorBody> {
     Ok(Versioned {
         entity: entity_value(&record.entity)?,
         revision: wire_revision(record.revision)?,
+    })
+}
+
+/// [`versioned`] with the record's `position`, for a row of a positioned list.
+/// All three come from the one record, so they agree.
+fn versioned_with_position(record: &Record) -> Result<Versioned<Value>, ErrorBody> {
+    let row = versioned(record)?;
+    let position = Position::new(record.position).ok_or_else(|| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "a stored position is zero",
+            Execution::NotExecuted,
+        )
+    })?;
+    let entity = serde_json::to_value(Positioned {
+        entity: row.entity,
+        position: Some(position),
+    })
+    .map_err(|_| encoding_refusal())?;
+    Ok(Versioned {
+        entity,
+        revision: row.revision,
     })
 }
 
@@ -681,9 +706,10 @@ fn filter_for(req: &Request, as_of: i64) -> Result<Filter, ErrorBody> {
 }
 
 /// One page of a list (R49), from one committed snapshot: the rows with their
-/// revisions, a cursor while more remain, and the count when it was asked for. A
-/// cursor of another filter or sort, or one the adapter no longer holds, is the
-/// refusal a walker restarts on ([`orch_proto::v3::page::is_invalid_cursor`]).
+/// revisions, a cursor while more remain, and the count when it was asked for.
+/// Rows of the [`POSITIONED_OPS`] lists also carry `position`. A cursor of
+/// another filter or sort, or one the adapter no longer holds, is the refusal a
+/// walker restarts on ([`orch_proto::v3::page::is_invalid_cursor`]).
 ///
 /// A timed walk takes its instant from the system clock on the first page.
 pub async fn list_page<S: Storage + ?Sized>(
@@ -716,6 +742,8 @@ struct ListQuery {
     /// The walk's captured instant; only a timed walk seals it in its cursor.
     as_of: i64,
     timed: bool,
+    /// Whether the rows carry `position`.
+    positioned: bool,
 }
 
 fn list_query(request: &RequestFrame3, now_ms: i64) -> Result<ListQuery, ErrorBody> {
@@ -743,6 +771,7 @@ fn list_query(request: &RequestFrame3, now_ms: i64) -> Result<ListQuery, ErrorBo
         page,
         as_of,
         timed,
+        positioned: POSITIONED_OPS.contains(&request.req.name()),
     })
 }
 
@@ -756,11 +785,12 @@ impl ListQuery {
             .list(&self.filter, &self.page)
             .await
             .map_err(|e| read_error(&e))?;
-        let items = found
-            .items
-            .iter()
-            .map(versioned)
-            .collect::<Result<Vec<_>, _>>()?;
+        let row = if self.positioned {
+            versioned_with_position
+        } else {
+            versioned
+        };
+        let items = found.items.iter().map(row).collect::<Result<Vec<_>, _>>()?;
         let next_cursor = found
             .next_cursor
             .map(|c| {

@@ -231,6 +231,11 @@ across a crash, lists that do not load everything, and a retried request that ru
     and a present empty text counting as present; the original `updated_at` text descending; `position`; id. Text is
     compared by its original UTF-8 bytes, and a cursor continues the same key.
 
+    *Amended 2026-12-25.* Inactive protocol 3 adds read-only, optional `position` metadata to rows of six
+    lists. A client can use it to apply the 1.0 ordering keys to the rows observed in a completed walk by
+    `id`. If any row lacks the field, the whole walk keeps its received order. See the
+    [protocol 3 list position reference](../reference/protocol-3-list-position.md).
+
 16. **A restore starts a new generation and a new lineage; no pair of lineage and epoch is issued twice.** The
     owner decided this on 2026-11-20 (the spec's AP11) and amended gate line 9 to match. The lineage is a
     random 128-bit id made with the database, replaced by every restore, kept by every other start, stored in
