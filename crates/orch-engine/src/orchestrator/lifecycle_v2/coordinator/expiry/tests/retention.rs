@@ -13,6 +13,7 @@ use crate::orchestrator::lifecycle_v2::{
     cancel,
     coordinator::{Dependencies, Error as WorkerError, retained::JOIN_DECIDED},
     finish::collector::Collector,
+    start::same_lease,
 };
 use futures::FutureExt;
 use orch_core::{
@@ -152,18 +153,22 @@ async fn left_by_worker(backend: Backend, unresolved: Unresolved, lines: u64) ->
 }
 
 /// When the ended worker is joined.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Join {
     /// Its lease stands, and nothing else runs.
     Alone,
     /// While R37 releases it: [`join_during_release`].
     DuringRelease,
+    /// After R37 rolled back and a retry ended the run, both while the child
+    /// still ran: [`retried_after_rollback`].
+    AfterRollback,
 }
 
 /// [`left_by_worker`]; with `late` lines, R37 cuts the run and the child prints
 /// those afterwards: an R37 that first fails between its settlement and its
-/// release, or with [`Join::DuringRelease`] the one that releases. With
-/// `faulting`, SQLite takes commit faults and has no expiry writer.
+/// release, with [`Join::DuringRelease`] the one that releases, or with
+/// [`Join::AfterRollback`] one whose release rolls back. With `faulting`, SQLite
+/// takes commit faults and has no expiry writer.
 async fn left_after(
     backend: Backend,
     unresolved: Unresolved,
@@ -181,8 +186,10 @@ async fn left_after(
     let command = format!(
         "i=1; while [ $i -le {lines} ]; do printf 'left-line-%03d.\\n' $i; i=$((i+1)); done; \
          : > '{dir}/up'; \
-         while [ -d '{dir}' ] && [ ! -f '{dir}/release' ]; do /bin/sleep 0.02; done; \
-         while [ $i -le {all} ]; do printf 'left-line-%03d.\\n' $i; i=$((i+1)); done"
+         while [ -d '{dir}' ] && [ ! -f '{dir}/go' ] && [ ! -f '{dir}/release' ]; \
+         do /bin/sleep 0.02; done; \
+         while [ $i -le {all} ]; do printf 'left-line-%03d.\\n' $i; i=$((i+1)); done; \
+         while [ -d '{dir}' ] && [ ! -f '{dir}/release' ]; do /bin/sleep 0.02; done"
     );
     // The lint criterion's command, found first on the child's PATH.
     let npm = root.path().join("npm");
@@ -348,6 +355,19 @@ async fn left_after(
             ));
             join_during_release(&runtime, transaction, request, &release).await;
         }
+        Join::AfterRollback => {
+            retried_after_rollback(
+                &runtime,
+                &authority,
+                storage.as_ref(),
+                clock.clone(),
+                root.path(),
+                lines + late,
+            )
+            .await;
+            std::fs::write(release, []).expect("let the child exit");
+            within("the worker is joined", runtime.drain()).await;
+        }
     }
     let latch = (unresolved == Unresolved::Criterion).then(|| {
         criterion_latch
@@ -365,19 +385,24 @@ async fn left_after(
     let standing = view.read_lease(TASK).await.expect("read the lease");
     let lease = match join {
         Join::Alone => standing.expect("the lease stands"),
-        Join::DuringRelease => {
+        Join::DuringRelease | Join::AfterRollback => {
             assert!(standing.is_none(), "R37 released the lease");
             nominated
         }
     };
-    // Only an R37 has stored anything: what was there when it cut.
+    // Only an R37 has stored anything: what was there when it cut, or all that
+    // the child printed where a retry ran after its last line.
     assert_eq!(
         view.read_events(&lease.run, 0, 512)
             .await
             .expect("read events")
             .len() as u64,
-        if late > 0 { lines } else { 0 },
-        "the later lines must be in memory only"
+        match join {
+            Join::AfterRollback => lines + late,
+            _ if late > 0 => lines,
+            _ => 0,
+        },
+        "lines that no R37 took must be in memory only"
     );
     let Some(Entity::Run(run)) = view
         .get(EntityKind::Run, &lease.run)
@@ -494,6 +519,101 @@ async fn join_during_release(
         "the ended lease left an entry, or the successor lost its own"
     );
     left.clear();
+}
+
+/// Creates the child's `release` file if the test unwinds, so that a child that
+/// still waits for its next signal ends before the fixture's seal looks for it.
+struct ReleaseOnUnwind(std::path::PathBuf);
+
+impl Drop for ReleaseOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The test has already failed; a second panic here would abort it.
+            let _ = std::fs::write(&self.0, []);
+        }
+    }
+}
+
+/// R37 on the live worker, whose release samples the cut, records its gap and is
+/// then refused inside the same unit. The child, which holds line 1, prints on
+/// only once that answer is back, and R37 is retried while it still runs.
+/// `printed` is the number of its lines.
+///
+/// The two lines counted behind the cut are put into the live collector from
+/// inside the unit, not printed by the child: the worker reads its output in the
+/// loop that renews the lease, and a renewal waits for the writer the unit holds.
+async fn retried_after_rollback(
+    runtime: &Arc<Runtime>,
+    authority: &Arc<Authority>,
+    storage: &dyn Storage,
+    clock: Arc<FixedClock>,
+    root: &Path,
+    printed: u64,
+) {
+    // A failure here, a cancel that does not answer in time included, lets the
+    // child go at once.
+    let _unwind = ReleaseOnUnwind(root.join("release"));
+    let (lease, collector) = runtime
+        .cancels
+        .lock()
+        .expect("control registry")
+        .get(TASK)
+        .and_then(|control| control.retained())
+        .expect("a retained run");
+    // The gap that the unit records names line 90. Line 91 arrives during the
+    // sample that then fails.
+    collector.on_sample(Box::new(|collector, sampled| {
+        let number = if sampled { 91 } else { 90 };
+        push(&mut collector.share(), number..=number);
+        if sampled {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic refused release",
+            )));
+        }
+        Ok(())
+    }));
+
+    let refused = within(
+        "the refused release answers",
+        request_cancel(runtime, authority, storage, clock.clone(), false),
+    )
+    .await;
+    let error = refused.expect_err("the release is refused");
+    assert!(
+        matches!(&error, StoreError::Backend(cause) if cause.to_string() == "synthetic refused release"),
+        "{error:?}"
+    );
+    // The answer is back and the child has not been told to print on.
+    let rolled_back = read_run(storage, &lease.run).await;
+    assert_eq!(numbers(&rolled_back), (vec![1], vec![]));
+    assert_eq!(rolled_back.status, RunStatus::Running);
+    let view = storage.read(caller()).await.expect("read the rollback");
+    let standing = view.read_leases().await.expect("read the leases");
+    assert!(
+        matches!(standing.as_slice(), [held] if same_lease(held, &lease)),
+        "{standing:?}"
+    );
+    assert!(standing[0].expires_at > clock.now_ms(), "a live lease");
+    drop(view);
+    assert_eq!(collector.last_sequence(), 3, "both counted lines");
+
+    std::fs::write(root.join("go"), []).expect("let the child print on");
+    // Numbers 2 and 3 are the counted lines', so the child's start at 4.
+    within("the later lines are numbered", async {
+        while collector.last_sequence() < printed + 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let retried = within(
+        "the retried cancel answers",
+        request_cancel(runtime, authority, storage, clock, false),
+    )
+    .await;
+    assert_eq!(
+        retried.expect("retry on the standing lease"),
+        cancel::Outcome::Cancelled
+    );
 }
 
 /// R37 whose caller stops waiting once the release is running. It goes on when
@@ -1129,20 +1249,46 @@ async fn e9_a_stopped_pass_submits_no_settlement() {
     assert_eq!(numbers(&stored), (vec![], vec![]));
 }
 
-/// After R37 rolls back, the surviving lease resumes numbering on every backend.
+/// After R37 fails, the surviving lease resumes numbering on every backend. One
+/// that stopped before its release leaves every later line a row, for expiry or
+/// the next R37. One that rolled back inside its release leaves one gap over the
+/// lines counted behind its cut, and the retry stores what was printed since.
 #[tokio::test]
 async fn e10_lines_after_a_failed_cancel_are_all_named() {
-    for backend in [Backend::Retained, Backend::Port, Backend::Files] {
-        let left = left_after(backend, Unresolved::Agent, 1, 3, false, Join::Alone).await;
-        if backend == Backend::Files {
-            left.cancel().await;
-        } else {
-            left.expire().await;
+    for (backend, join) in [
+        (Backend::Retained, Join::Alone),
+        (Backend::Port, Join::Alone),
+        (Backend::Files, Join::Alone),
+        (Backend::Retained, Join::AfterRollback),
+        (Backend::Port, Join::AfterRollback),
+        (Backend::Files, Join::AfterRollback),
+    ] {
+        let left = left_after(backend, Unresolved::Agent, 1, 3, false, join).await;
+        match (join, backend) {
+            (Join::Alone, Backend::Files) => left.cancel().await,
+            (Join::Alone, _) => left.expire().await,
+            _ => {}
         }
         let stored = left.reopened().await;
-        assert_eq!(stored.status, RunStatus::Cancelled, "{backend:?}");
-        assert_eq!(stored.leases, 0, "{backend:?}");
-        assert_lines(&stored, 1, 4);
+        assert_eq!(stored.status, RunStatus::Cancelled, "{backend:?} {join:?}");
+        assert_eq!(stored.leases, 0, "{backend:?} {join:?}");
+        if join == Join::Alone {
+            assert_lines(&stored, 1, 4);
+            continue;
+        }
+        // Each number from 1 to 6 once: a row, or inside the one gap.
+        assert_eq!(
+            numbers(&stored),
+            (vec![1, 4, 5, 6], vec![(1, 2)]),
+            "{backend:?}"
+        );
+        for (row, line) in stored.events.iter().zip(1..) {
+            assert!(
+                row.event.data.to_string().contains(&mark(line)),
+                "{backend:?}: row {} holds other bytes",
+                row.seq
+            );
+        }
     }
 }
 
