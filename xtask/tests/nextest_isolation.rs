@@ -372,6 +372,12 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        JOINED_SESSION,
+        Verdict::Scoped(
+            "the joined owner-session test builds once on its private directory. The runtime +             reaches the production boot UUID and uptime reads used for elapsed time, and +             peer credentials come from the fixture's own Unix socket pair",
+        ),
+    ),
+    (
         "crates/orch-infra/src/import/event.rs",
         Verdict::Scoped(
             "the cfg(test) calibration child reads only this process's own \
@@ -951,6 +957,7 @@ const BACKUP_TESTS_OBSERVATIONS: &[&str] =
 
 const NATIVE_STORAGE: &str = "crates/orch-infra/src/storage/v2.rs";
 const JOINED_SAVED_OFF: &str = "crates/orch-engine/src/container/assembly/joined_dispatch_tests.rs";
+const JOINED_SESSION: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests.rs";
 
 // The assembly's readers are inventoried at their definitions. Check the
 // indirect entry sites explicitly before attributing them to a Scoped row.
@@ -1333,6 +1340,14 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                     ("let runtime = open(", 3),
                     ("NativeRuntime::build(", 1),
                 ],
+            );
+        }
+        if path == JOINED_SESSION {
+            found = joined_runtime_observations(
+                path,
+                lines,
+                &found,
+                &[("exercise_session(", 2), ("NativeRuntime::build(", 1)],
             );
         }
         if path == BACKUP_TESTS {

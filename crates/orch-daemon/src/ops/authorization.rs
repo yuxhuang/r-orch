@@ -28,6 +28,9 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, target_os = "linux"))]
+mod joined_session_tests;
+
 /// A storage-port operation that no request names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonOperation {
