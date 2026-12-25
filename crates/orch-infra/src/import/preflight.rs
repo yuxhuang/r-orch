@@ -56,8 +56,8 @@ pub use events::ImportEventStream;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 /// R111, "Import bounds": the listing of a source holds at most this many entries.
 pub const ENTRY_LIMIT: u64 = 1_000_000;
@@ -1313,7 +1313,7 @@ pub async fn prepare(
     options: Options,
     probe: Arc<dyn ProcessProbe>,
 ) -> Result<PreparedImport, PreflightError> {
-    prepare_inner(project, options, probe, false).await
+    prepare_inner(project, options, probe, None).await
 }
 
 /// The genuine offline caller acquires the legacy guard from the same pinned
@@ -1323,14 +1323,32 @@ pub async fn prepare_offline(
     options: Options,
     probe: Arc<dyn ProcessProbe>,
 ) -> Result<PreparedImport, PreflightError> {
-    prepare_inner(project, options, probe, true).await
+    prepare_offline_observed(project, options, probe)
+        .await
+        .map_err(|(error, _)| error)
 }
 
+/// [`prepare_offline`], with a refusal also carrying what its own guard saw, as
+/// [`PreparedImport::procedural_exclusion`] would report it: `Some(true)` for no
+/// lock, `Some(false)` for a lock it held, `None` when preparation ended before it
+/// saw either. It is copied at acquisition and never looked up again.
+pub async fn prepare_offline_observed(
+    project: PathBuf,
+    options: Options,
+    probe: Arc<dyn ProcessProbe>,
+) -> Result<PreparedImport, (PreflightError, Option<bool>)> {
+    let observed = Arc::new(OnceLock::new());
+    prepare_inner(project, options, probe, Some(observed.clone()))
+        .await
+        .map_err(|error| (error, observed.get().copied()))
+}
+
+/// A caller that asks for the guard passes the slot for what it observes.
 async fn prepare_inner(
     project: PathBuf,
     options: Options,
     probe: Arc<dyn ProcessProbe>,
-    guarded: bool,
+    guarded: Option<Arc<OnceLock<bool>>>,
 ) -> Result<PreparedImport, PreflightError> {
     tokio::task::spawn_blocking(move || {
         use crate::data_dir::confined::ConfinedDir;
@@ -1339,11 +1357,15 @@ async fn prepare_inner(
         let orch = root
             .open_dir(".orchestry")
             .map_err(|_| PreflightError::NotInitialised)?;
-        let legacy = if guarded {
-            crate::data_dir::LegacyGuard::acquire_from(&orch)
-                .map_err(|_| PreflightError::Source("cannot acquire source owner lock".into()))?
-        } else {
-            None
+        let legacy = match guarded {
+            Some(observed) => {
+                let legacy = crate::data_dir::LegacyGuard::acquire_from(&orch).map_err(|_| {
+                    PreflightError::Source("cannot acquire source owner lock".into())
+                })?;
+                let _ = observed.set(legacy.is_none());
+                legacy
+            }
+            None => None,
         };
         let mut options = options;
         options.scratch_exclusions.push(project.canonicalize()?);
