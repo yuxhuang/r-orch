@@ -971,31 +971,44 @@ fn a_child_rollback_is_settled_by_the_removal_of_the_whole_attempt() {
 
 #[test]
 fn an_unconfirmed_publication_keeps_the_complete_backup() {
-    let f = Fixture::new();
-    f.seed();
-    let mut snapshot = None;
-    let exported = f
-        .export(|dir| {
-            snapshot.get_or_insert_with(|| {
-                PUBLICATION_FAULT.set(Some((PublicationPhase::DirectorySync, false)));
-                tree(&f.new_backup(&[]))
-            });
-            ample(dir)
-        })
-        .unwrap();
-    assert!(PUBLICATION_FAULT.replace(None).is_none());
-    let Settlement::Unconfirmed {
-        directory,
-        publication,
-    } = exported.settlement
-    else {
-        panic!("lost the uncertainty: {:?}", exported.settlement)
-    };
-    assert_eq!(publication.to_string(), "injected publication failure");
-    assert_eq!(entries(&f.backups), std::slice::from_ref(&directory));
-    let snapshot = snapshot.unwrap();
-    assert_eq!(tree(&f.backups.join(directory)), snapshot);
-    assert_eq!(unpacked(&f.output()), snapshot);
+    use crate::data_dir::backup::restore::manifest::archive::pack::LINKED_SYNC_FAULT;
+
+    // Each sync after the link: the linked file's, then the directory's.
+    for file in [true, false] {
+        let f = Fixture::new();
+        f.seed();
+        let mut snapshot = None;
+        let exported = f
+            .export(|dir| {
+                snapshot.get_or_insert_with(|| {
+                    LINKED_SYNC_FAULT.set(file.then_some(nix::libc::EIO));
+                    PUBLICATION_FAULT.set(Some((PublicationPhase::DirectorySync, false)));
+                    tree(&f.new_backup(&[]))
+                });
+                ample(dir)
+            })
+            .unwrap();
+        assert!(LINKED_SYNC_FAULT.take().is_none(), "{file}");
+        // A failed file sync leaves the directory's fault untaken.
+        assert_eq!(PUBLICATION_FAULT.replace(None).is_some(), file);
+        let Settlement::Unconfirmed {
+            directory,
+            publication,
+        } = exported.settlement
+        else {
+            panic!("lost the uncertainty: {:?}", exported.settlement)
+        };
+        let expected = if file {
+            io::Error::from_raw_os_error(nix::libc::EIO).to_string()
+        } else {
+            "injected publication failure".to_owned()
+        };
+        assert_eq!(publication.to_string(), expected);
+        assert_eq!(entries(&f.backups), std::slice::from_ref(&directory));
+        let snapshot = snapshot.unwrap();
+        assert_eq!(tree(&f.backups.join(directory)), snapshot);
+        assert_eq!(unpacked(&f.output()), snapshot);
+    }
 }
 
 #[test]

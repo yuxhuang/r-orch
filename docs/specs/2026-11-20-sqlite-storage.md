@@ -9770,10 +9770,12 @@ The export of R80 writes this profile. Its writer is built and switched off, and
 
 R80 writes the archive to an unnamed file, syncs it and checks it with the import reader before trying
 to link it at the requested name. A refusal means this attempt published nothing. Publication is durable
-once the link and sync of the opened destination directory succeed. Report publication as unconfirmed
-if the link succeeds and the directory sync fails, or if the link reports an error and the writer cannot
-establish from the staged inode that it has zero links. Retain the directory backup in both unconfirmed
-cases. Export leaves any entry at the destination in place.
+once the link succeeds and then, in this order, a second sync of the linked file and a sync of the opened
+destination directory succeed. Report publication as unconfirmed if the link succeeds and the linked
+file's sync fails (the directory sync is then not attempted), if the link succeeds and the directory sync
+fails, or if the link reports an error and the writer cannot establish from the staged inode that it has
+zero links. Retain the directory backup in all three unconfirmed cases. Export leaves any entry at the
+destination in place.
 
 The export caller, also switched off, adds these rules.
 
