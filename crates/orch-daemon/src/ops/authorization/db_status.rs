@@ -3,8 +3,7 @@
 //!
 //! It adds no rule of its own. The session entry decides under
 //! [`DaemonOperation::ReadDbStatus`], and only an admitted call runs the factory
-//! that may open and read storage. A further narrowing of the frontends, such as
-//! to the command line alone, is its caller's to make.
+//! that may open and read storage. The matrix restricts admission to CLI sessions.
 
 use orch_core::store::{Caller, Principal};
 use orch_proto::error::ErrorBody;
@@ -125,35 +124,38 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_and_the_dashboard_enter_once_as_local_owner_with_no_lease() {
-        for kind in [CallerKind::Cli, CallerKind::Tui] {
-            for mode in MODES {
-                // Printed for the case that fails.
-                println!("{kind:?}, {mode:?}");
-                let connection = session(kind, mode);
-                let binding = DbStatusBinding::local_owner(&connection, PROJECT);
-                let mut admitted = Vec::new();
-                for request in [1, 2] {
-                    let request = connection.for_request(
-                        RequestId(request.try_into().unwrap()),
-                        OpClass::Read,
-                        None,
-                    );
-                    binding
-                        .admit(PROJECT, &request, |authority| {
-                            assert!(authority.lease.is_none());
-                            admitted.push(authority.caller.clone());
-                        })
-                        .unwrap();
-                }
-                assert_eq!(admitted, [local_owner(), local_owner()]);
+    fn the_command_line_enters_once_as_local_owner_with_no_lease() {
+        for mode in MODES {
+            // Printed for the case that fails.
+            println!("{mode:?}");
+            let connection = session(CallerKind::Cli, mode);
+            let binding = DbStatusBinding::local_owner(&connection, PROJECT);
+            let mut admitted = Vec::new();
+            for request in [1, 2] {
+                let request = connection.for_request(
+                    RequestId(request.try_into().unwrap()),
+                    OpClass::Read,
+                    None,
+                );
+                binding
+                    .admit(PROJECT, &request, |authority| {
+                        assert!(authority.lease.is_none());
+                        admitted.push(authority.caller.clone());
+                    })
+                    .unwrap();
             }
+            assert_eq!(admitted, [local_owner(), local_owner()]);
         }
     }
 
     #[test]
-    fn a_declared_web_agent_or_mcp_session_reaches_no_factory() {
-        for kind in [CallerKind::Web, CallerKind::Agent, CallerKind::Mcp] {
+    fn a_non_cli_session_reaches_no_factory() {
+        for kind in [
+            CallerKind::Tui,
+            CallerKind::Web,
+            CallerKind::Agent,
+            CallerKind::Mcp,
+        ] {
             for mode in MODES {
                 let connection = session(kind, mode);
                 let binding = DbStatusBinding::local_owner(&connection, PROJECT);

@@ -89,7 +89,7 @@ enum Row {
     /// The 1.0 catalogue's owner operations, which an agent's session and the web
     /// server keep (AP3). A later owner-only operation is not one of them.
     CatalogueOwner,
-    /// The owner's own command line or dashboard, and the daemon's own work.
+    /// The owner's CLI session and the daemon's own work.
     LocalOwner,
     OwnerAndTask,
     /// Bound to a lease, for its holder.
@@ -304,16 +304,12 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
     if !admitted {
         return Err(refusal());
     }
-    // Before requests and port calls part, so that a request given this row is held
-    // to it too (R54, AP3). Only these two frontends are the owner's own; the kind
-    // is declared by the client, which attributes a call and authenticates nothing.
+    // Apply the CLI restriction to both requests and port calls. Caller kind is
+    // client-declared attribution; owner authority comes from the principal.
     if matches!(row, Row::LocalOwner)
-        && authority.session.is_some_and(|context| {
-            !matches!(
-                context.session.caller.kind,
-                CallerKind::Cli | CallerKind::Tui
-            )
-        })
+        && authority
+            .session
+            .is_some_and(|context| context.session.caller.kind != CallerKind::Cli)
     {
         return Err(refusal());
     }

@@ -594,30 +594,33 @@ const LOCAL_OWNER: [(DaemonOperation, bool); 9] = [
     (DaemonOperation::ExportDatabase, false),
 ];
 
-/// Every session that does not speak for the local owner, in every mode.
-fn other_sessions() -> Vec<OpContext> {
-    [CallerKind::Web, CallerKind::Agent, CallerKind::Mcp]
-        .into_iter()
-        .flat_map(|kind| MODES.map(|mode| session(kind, mode)))
-        .collect()
+/// Every non-CLI session, in every mode.
+fn non_cli_sessions() -> Vec<OpContext> {
+    [
+        CallerKind::Tui,
+        CallerKind::Web,
+        CallerKind::Agent,
+        CallerKind::Mcp,
+    ]
+    .into_iter()
+    .flat_map(|kind| MODES.map(|mode| session(kind, mode)))
+    .collect()
 }
 
 #[test]
 fn an_owner_only_port_operation_admits_the_local_owner_alone() {
     let current = held_lease();
     let (owner, foreign) = (owner(PROJECT), owner("other"));
-    let others = other_sessions();
+    let others = non_cli_sessions();
     for (operation, reads) in LOCAL_OWNER {
         let subject = Subject::Daemon(operation);
-        for kind in [CallerKind::Cli, CallerKind::Tui] {
-            for mode in MODES {
-                let connection = session(kind, mode);
-                let result = super::authorize(&authority(&owner, &connection), subject);
-                if reads || mode != SessionMode::ReadOnly {
-                    result.unwrap_or_else(|_| panic!("{operation:?}, {kind:?}, {mode:?}"));
-                } else {
-                    assert_refused(result);
-                }
+        for mode in MODES {
+            let connection = session(CallerKind::Cli, mode);
+            let result = super::authorize(&authority(&owner, &connection), subject);
+            if reads || mode != SessionMode::ReadOnly {
+                result.unwrap_or_else(|_| panic!("{operation:?}, {mode:?}"));
+            } else {
+                assert_refused(result);
             }
         }
         for connection in &others {
@@ -652,7 +655,7 @@ async fn another_session_reaches_no_intent_storage_and_no_tick_recorder() {
     let served = served(None);
     let mut recorder = TickRecorder::new(SystemMonotonic::new());
     record_a_tick(&mut recorder);
-    for connection in other_sessions() {
+    for connection in non_cli_sessions() {
         // Printed for the case that fails.
         println!("{:?}", connection.session);
         let record = authenticated(&connection, owner(PROJECT), None);
@@ -711,9 +714,8 @@ async fn a_new_operation_without_an_entry_is_refused_before_anything_is_admitted
     .unwrap();
     let later = LaterOperation::entered(None);
 
-    let mut connections = other_sessions();
+    let mut connections = non_cli_sessions();
     connections.push(cli());
-    connections.push(session(CallerKind::Tui, SessionMode::Normal));
     for connection in &connections {
         for (caller, lease) in [
             (owner(PROJECT), None),
@@ -787,7 +789,7 @@ fn a_later_local_owner_request_is_refused_to_every_other_session_before_it_opens
     let (read, write) = (a_read(), a_write());
     let later = LaterOperation::entered(Some(Row::LocalOwner));
 
-    for connection in other_sessions() {
+    for connection in non_cli_sessions() {
         // Printed for the case that fails.
         println!("{:?}", connection.session);
         let record = authenticated(&connection, owner(PROJECT), None);
@@ -796,23 +798,30 @@ fn a_later_local_owner_request_is_refused_to_every_other_session_before_it_opens
             assert_never_opens(&served, &connection, Some(&record), subject, "later");
         }
     }
-    for kind in [CallerKind::Cli, CallerKind::Tui] {
-        let connection = session(kind, SessionMode::Normal);
+    for mode in MODES {
+        let connection = session(CallerKind::Cli, mode);
         let record = authenticated(&connection, owner(PROJECT), None);
         let mut opened = 0;
-        for request in [&read, &write] {
-            let subject = Subject::Request(request);
+        enter(
+            &served,
+            &connection,
+            Some(&record),
+            Subject::Request(&read),
+            |_| opened += 1,
+        )
+        .unwrap();
+
+        let subject = Subject::Request(&write);
+        if mode == SessionMode::ReadOnly {
+            assert_never_opens(&served, &connection, Some(&record), subject, "read only");
+            assert_eq!(opened, 1, "{mode:?}");
+        } else {
             enter(&served, &connection, Some(&record), subject, |_| {
                 opened += 1
             })
             .unwrap();
+            assert_eq!(opened, 2, "{mode:?}");
         }
-        assert_eq!(opened, 2, "{kind:?}");
-
-        let connection = session(kind, SessionMode::ReadOnly);
-        let record = authenticated(&connection, owner(PROJECT), None);
-        let subject = Subject::Request(&write);
-        assert_never_opens(&served, &connection, Some(&record), subject, "read only");
     }
     let connection = cli();
     for caller in [worker(), task(), owner("other")] {
@@ -827,12 +836,13 @@ fn a_later_local_owner_request_is_refused_to_every_other_session_before_it_opens
     };
     assert_refused(super::authorize(&without_session, Subject::Request(&read)));
 
-    // The refusal is the row's: entered with the 1.0 catalogue instead, an agent's
-    // session would be admitted.
+    // The 1.0 catalogue still admits the very same read from these sessions.
     drop(later);
     let _later = LaterOperation::entered(Some(Row::CatalogueOwner));
-    let agent = session(CallerKind::Agent, SessionMode::Normal);
-    super::authorize(&authority(&owner, &agent), Subject::Request(&read)).unwrap();
+    for kind in [CallerKind::Tui, CallerKind::Agent] {
+        let connection = session(kind, SessionMode::Normal);
+        super::authorize(&authority(&owner, &connection), Subject::Request(&read)).unwrap();
+    }
 }
 
 /// The 1.0 catalogue and the lease-bound port calls admit who they did before (AP3).
@@ -878,12 +888,8 @@ async fn an_owner_without_a_lease_reads_intents_through_one_snapshot_each() {
             .await
             .unwrap();
         let port = Counted::new(storage.as_ref());
-        for (kind, mode) in [
-            (CallerKind::Cli, SessionMode::Normal),
-            (CallerKind::Cli, SessionMode::ReadOnly),
-            (CallerKind::Tui, SessionMode::Normal),
-        ] {
-            let connection = session(kind, mode);
+        for mode in MODES {
+            let connection = session(CallerKind::Cli, mode);
             let record = authenticated(&connection, owner(PROJECT), None);
             let served = served(None);
 
