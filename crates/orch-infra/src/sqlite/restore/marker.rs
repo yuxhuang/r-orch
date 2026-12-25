@@ -62,6 +62,7 @@ pub(crate) enum Confirmation {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Direction {
     Forward,
+    Back,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +218,18 @@ mod tests {
             marker.pre_restore_directory(),
             "pre-restore-20260101T000000.000000000Z"
         );
+    }
+
+    #[test]
+    fn back_direction_round_trips_with_its_wire_spelling() {
+        let mut marker = marker();
+        marker.direction = Direction::Back;
+        let bytes = marker.encode().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["direction"],
+            "back"
+        );
+        assert_eq!(Marker::decode(&bytes).unwrap(), marker);
     }
 
     #[test]

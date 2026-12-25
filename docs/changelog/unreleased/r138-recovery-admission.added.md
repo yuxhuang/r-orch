@@ -1,0 +1,1 @@
+Add inactive SQLite restore recovery checks that preserve the standing marker and leave temporary markers in place whenever recovery is refused or needs final verification. Restore remains unavailable.
