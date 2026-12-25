@@ -872,6 +872,20 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
         1,
         1,
     ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "#[test] fn joined_owner_session_refuses_before_read_and_retires_on_disconnect()",
+        "exercise_session(",
+        1,
+        2, // Includes the declaration.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "async fn exercise_session()",
+        "NativeRuntime::build(",
+        1,
+        1,
+    ),
 ];
 
 fn assert_joined_runtime_observations(crates: &Path) {

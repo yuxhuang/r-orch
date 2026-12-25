@@ -459,6 +459,7 @@ const SITES: &[(&str, &[&str])] = &[
             "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
             DRAIN_TESTS,
             CRATE_ROOT,
+            "orch-daemon/src/ops/authorization/joined_session_tests.rs",
             GUARD,
         ],
     ),
