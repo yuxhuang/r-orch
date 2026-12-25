@@ -837,6 +837,76 @@ const HELD_OUTCOME_SCENARIO: &str = "Scoped: each fixture row is one native held
      private fake provider CLI with a private PATH and HOME in a cleared environment, reaped by \
      its original owner; a signalled child kills only itself and no other process is observed";
 
+/// Spawning tests of [`LEFT_RUNS`]. The file matches no pattern, and
+/// UNMATCHED_SPAWNERS reads only `#[test] fn`.
+const LEFT_RUNS: &str =
+    "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/expiry/tests/retention.rs";
+const HELD_LEFT_RUN_TESTS: &[&str] = &[
+    "e1_an_unresolved_agent_reap_keeps_its_line_through_expiry",
+    "e2_an_unresolved_criterion_reap_keeps_its_line_through_expiry",
+    "e3_r37_after_the_join_stores_the_line",
+    "e4_the_newest_lines_are_stored_and_one_gap_names_the_rest",
+    "e10_lines_after_a_failed_cancel_are_all_named",
+    "an_abandoned_cancel_retires_the_left_run_before_its_holds_drop",
+    "a_join_held_across_the_release_leaves_no_entry_on_sqlite",
+    "a_join_held_across_the_release_leaves_no_entry_on_native_files",
+    "a_cancel_whose_reply_is_lost_retires_the_left_run",
+    "a_cancel_keeps_the_left_run_while_its_lease_may_stand",
+    "a_lost_reply_over_a_replaced_lease_retires_only_the_old_run",
+    "an_abandoned_cancel_of_an_unleased_task_retires_its_stale_run",
+    "a_cancel_passes_over_the_stale_entry_of_an_earlier_run",
+];
+const HELD_LEFT_RUN_SCENARIO: &str = "Scoped: each case's shell child, and the synthetic npm of a \
+     criterion case, start through the native held manager under a private temporary root; the \
+     fixture observes only the PID of that child";
+
+/// Keeps [`HELD_LEFT_RUN_TESTS`] equal to the tests that reach the launch, and
+/// the observation on the fixture's own child.
+fn assert_held_left_runs(lines: &[String]) {
+    let observations: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains(".observe("))
+        .map(|line| line.trim())
+        .collect();
+    assert_eq!(
+        observations,
+        ["while !matches!(runtime.deps.process.observe(pid), Ok(None)) {"],
+        "{LEFT_RUNS}: {HELD_LEFT_RUN_SCENARIO}"
+    );
+    let reaches = |line: &String| {
+        ["left_after(", "left_by_worker(", "through_expiry("]
+            .iter()
+            .any(|call| line.contains(call))
+    };
+    let mut launching = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if !line.starts_with("#[tokio::test") {
+            continue;
+        }
+        let name = lines[at + 1]
+            .strip_prefix("async fn ")
+            .and_then(|header| header.strip_suffix("() {"))
+            .unwrap_or_else(|| panic!("{LEFT_RUNS}:{}: a test header", at + 2));
+        if lines[at + 2..]
+            .iter()
+            .take_while(|line| *line != "}")
+            .any(reaches)
+        {
+            launching.push(name);
+        }
+    }
+    assert_eq!(
+        launching, HELD_LEFT_RUN_TESTS,
+        "{LEFT_RUNS}: {HELD_LEFT_RUN_SCENARIO}"
+    );
+    for test in HELD_LEFT_RUN_TESTS {
+        assert!(
+            !CONFIG.contains(test),
+            "{LEFT_RUNS}: {test} is Scoped, so .config/nextest.toml must not name it"
+        );
+    }
+}
+
 const WATCH_SHUTDOWN: &str = "crates/orch-cli/tests/watch_shutdown.rs";
 
 // Pin the six observations this Scoped row covers so an added or changed
@@ -1385,6 +1455,11 @@ fn a_spawning_test_that_matches_no_pattern_is_named() {
             "{path}: the test around every `{call}` must be in UNMATCHED_SPAWNERS, which names {named:?}"
         );
     }
+    let (_, lines) = files
+        .iter()
+        .find(|(file, _)| file == LEFT_RUNS)
+        .unwrap_or_else(|| panic!("{LEFT_RUNS} is gone"));
+    assert_held_left_runs(lines);
     for (path, test, _) in LEDGERED_SPAWNERS {
         let (_, lines) = files
             .iter()

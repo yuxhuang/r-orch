@@ -43,6 +43,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 mod binding;
+mod retention;
 
 const PID: u32 = 12345;
 
