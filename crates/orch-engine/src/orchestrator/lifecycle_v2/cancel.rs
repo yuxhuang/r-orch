@@ -17,7 +17,7 @@ use orch_domain::{AgentStatus, RunStatus, TaskStatus, can_transition};
 
 use super::super::claim_v2;
 use super::{
-    finish::collector::{Collector, Cut, joined},
+    finish::collector::{Collector, Cut, joined, standing_leases},
     start::same_lease,
 };
 use crate::container::{held_launch::request_hash, restart_authority::Authority};
@@ -60,6 +60,9 @@ pub(super) struct Transaction {
     /// Holds the next release inside its admitted write.
     #[cfg(test)]
     pub(super) admitted: std::sync::Mutex<Option<Admitted>>,
+    /// Signals when the original answer has reached survivor readback.
+    #[cfg(test)]
+    pub(super) readback_started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// Told when the release is running, and waited for before it goes on.
@@ -79,6 +82,8 @@ impl Transaction {
             interrupt: Default::default(),
             #[cfg(test)]
             admitted: Default::default(),
+            #[cfg(test)]
+            readback_started: Default::default(),
         }
     }
 
@@ -168,23 +173,17 @@ impl Transaction {
         } else {
             // The cut follows what storage holds, not what this call heard: a
             // release whose reply was lost has still ended the lease.
-            match self.still_leased(storage, lease).await {
-                Ok(true) => cut.give_up(),
-                Ok(false) => cut.release(),
+            #[cfg(test)]
+            if let Some(started) = self.readback_started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            match standing_leases(storage, self.caller.clone(), vec![lease]).await {
+                Ok(standing) if standing[0] => cut.give_up(),
+                Ok(_) => cut.release(),
                 // Unavailable readback leaves both counts behind the cut.
                 Err(_) => {}
             }
         }
-    }
-
-    async fn still_leased(&self, storage: &dyn Storage, lease: Lease) -> Result<bool, StoreError> {
-        storage
-            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
-                Ok(unit
-                    .get_lease(&lease.task)?
-                    .is_some_and(|current| same_lease(&current, &lease)))
-            })
-            .await
     }
 
     /// Whether `request` would release `lease` now. It reads in a unit of its

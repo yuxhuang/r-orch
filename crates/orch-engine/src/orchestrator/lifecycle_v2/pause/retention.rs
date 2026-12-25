@@ -68,12 +68,16 @@ struct Fixture {
 
 impl Fixture {
     async fn new(sqlite: bool) -> Self {
+        Self::with_sqlite(sqlite.then_some(recovery_fixture::sqlite)).await
+    }
+
+    async fn with_sqlite(open: Option<recovery_fixture::OpenSqlite>) -> Self {
         let root = tempfile::tempdir().unwrap();
         orch_core::test_support::assert_hermetic(root.path());
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data = recovery_fixture::data(&root.path().join("data"));
-        let (sqlite, faults) = if sqlite {
-            let (storage, faults) = recovery_fixture::sqlite(&data);
+        let (sqlite, faults) = if let Some(open) = open {
+            let (storage, faults) = open(&data);
             (Some(storage), Some(faults))
         } else {
             (None, None)
@@ -805,6 +809,128 @@ async fn p9_release_sample_excludes_later_lines_unless_it_rolls_back() {
 }
 
 #[tokio::test]
+async fn p9_cancel_resumes_after_rollback_past_the_sqlite_request_deadline() {
+    let fixture =
+        Fixture::with_sqlite(Some(recovery_fixture::sqlite_with_production_admission)).await;
+    let (lease, revision) = fixture
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let lease = unregistered(unit, FIRST, THIRD_RUN)?;
+            Ok((lease, unit.get(EntityKind::Task, FIRST)?.unwrap().revision))
+        })
+        .await
+        .unwrap();
+    let mut collector = retained(&fixture, &lease);
+    assert_eq!(line(&mut collector, "before the cut"), Some(1));
+    let (sampled, sample_seen) = tokio::sync::oneshot::channel();
+    let (rollback, release_sample) = std::sync::mpsc::channel();
+    let mut latch = Some((sampled, release_sample));
+    collector.on_sample(Box::new(move |collector, sampled| {
+        if sampled {
+            let (notify, release) = latch.take().unwrap();
+            notify.send(()).unwrap();
+            release.recv_timeout(WAIT).unwrap();
+            return Err(refused());
+        }
+        assert_eq!(line(&mut collector.share(), "before the sample"), None);
+        Ok(())
+    }));
+
+    let transaction = cancel::Transaction::new(
+        fixture.authority.clone(),
+        caller(),
+        Arc::new(FixedClock::new()),
+    );
+    let (readback, readback_seen) = tokio::sync::oneshot::channel();
+    *transaction.readback_started.lock().unwrap() = Some(readback);
+    {
+        let mut cancel = std::pin::pin!(transaction.apply_retained(
+            cancel::Request {
+                task: FIRST.into(),
+                revision,
+                key: "synthetic-cancel-delayed-readback".into(),
+            },
+            Some((lease.clone(), collector.share())),
+        ));
+        tokio::select! {
+            outcome = &mut cancel => panic!("cancel answered before sampling: {outcome:?}"),
+            reached = tokio::time::timeout(WAIT, sample_seen) => reached.unwrap().unwrap(),
+        }
+        assert_eq!(line(&mut collector, "after the sample"), None);
+
+        // Queue a real write behind the sampled release while it still owns
+        // the writer. This write can only enter after the rollback.
+        let (entered, writer_held) = tokio::sync::oneshot::channel();
+        let (unblock, release_writer) = std::sync::mpsc::channel();
+        let sqlite = fixture.sqlite.as_ref().unwrap();
+        let mut write = sqlite.retained_write(caller(), Lane::Entities, None);
+        let mut busy = std::pin::pin!(write.attempt(Box::new(move |_| {
+            entered.send(()).unwrap();
+            release_writer.recv_timeout(WAIT).unwrap();
+            Ok(())
+        })));
+        assert!(futures::poll!(&mut busy).is_pending());
+        rollback.send(()).unwrap();
+        tokio::time::timeout(WAIT, writer_held)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Poll cancel itself so an ordinary readback has already queued when
+        // we start waiting past its 200 ms Entities admission deadline.
+        tokio::select! {
+            outcome = &mut cancel => panic!("cancel answered before readback: {outcome:?}"),
+            reached = tokio::time::timeout(WAIT, readback_seen) => reached.unwrap().unwrap(),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        unblock.send(()).unwrap();
+        tokio::time::timeout(WAIT, busy)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let outcome = tokio::time::timeout(WAIT, cancel).await.unwrap();
+        assert!(
+            matches!(outcome, Err(StoreError::Backend(cause)) if cause.to_string() == "synthetic refused settlement")
+        );
+    }
+    assert_eq!(
+        line(&mut collector, "numbering resumed"),
+        Some(4),
+        "the surviving run must resume numbering after delayed readback"
+    );
+    let before = fixture.storage.read(caller()).await.unwrap();
+    assert_eq!(
+        before.read_leases().await.unwrap(),
+        std::slice::from_ref(&lease)
+    );
+    assert!(before.read_event_gaps(THIRD_RUN).await.unwrap().is_empty());
+    drop(before);
+    collector
+        .settle(fixture.storage.clone(), &caller(), &lease)
+        .await
+        .unwrap();
+    drop((collector, transaction));
+    let (_root, reopened) = fixture.reopen().await;
+    let view = reopened.read(caller()).await.unwrap();
+    let rows = view.read_events(THIRD_RUN, 0, 10).await.unwrap();
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| (row.seq, row.event.data))
+            .collect::<Vec<_>>(),
+        [
+            (1, serde_json::json!("before the cut")),
+            (4, serde_json::json!("numbering resumed"))
+        ],
+    );
+    let gaps = view.read_event_gaps(THIRD_RUN).await.unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!((gaps[0].after_seq, gaps[0].dropped), (1, 2));
+    assert_eq!(view.read_leases().await.unwrap(), [lease]);
+}
+
+#[tokio::test]
 async fn p6_lost_reply_and_refused_readback_keep_the_cut_for_replay() {
     let fixture = Fixture::new(true).await;
     let lease = fixture
@@ -837,12 +963,15 @@ async fn p6_lost_reply_and_refused_readback_keep_the_cut_for_replay() {
     let first = PAUSE_HOOKS
         .scope(
             std::cell::RefCell::new(hooks),
-            pause.apply_retained(request(), vec![(lease.clone(), collector.share())], |_| {}),
+            pause.apply_retained(request(), vec![(lease.clone(), collector.share())], |_| {
+                panic!("an unconfirmed release must keep its entry")
+            }),
         )
         .await;
     assert!(first.is_err());
     assert!(!collector.released());
     assert_eq!(line(&mut collector, "after unconfirmed release"), None);
+    let retirements = std::cell::Cell::new(0);
     assert_eq!(
         pause
             .apply_retained(
@@ -852,11 +981,17 @@ async fn p6_lost_reply_and_refused_readback_keep_the_cut_for_replay() {
                     assert!(crate::orchestrator::lifecycle_v2::start::same_lease(
                         retired, &lease
                     ));
+                    retirements.set(retirements.get() + 1);
                 }
             )
             .await
             .unwrap(),
         Outcome::Replay,
+    );
+    assert_eq!(
+        retirements.get(),
+        1,
+        "replay must retire the exact released entry once"
     );
     assert!(collector.released());
     drop((pause, collector));
