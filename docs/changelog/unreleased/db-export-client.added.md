@@ -1,0 +1,1 @@
+The inactive SQLite database export now has a client call that shows the export notice before it sends the request and reports a lost reply as an unknown outcome, and an authorization that admits only the local owner on the command line; no command exports the database yet.

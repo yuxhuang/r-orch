@@ -100,6 +100,7 @@
 //! of the resend, and every other error on it, leaves the outcome unknown.
 
 pub mod assign;
+pub mod db_export;
 pub mod db_status;
 mod read_reply;
 pub mod task_change;
