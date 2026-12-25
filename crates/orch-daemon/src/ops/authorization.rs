@@ -14,6 +14,8 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::{CallerKind, SessionMode};
 use orch_proto::ops::Request;
 
+#[allow(dead_code, reason = "db.export is inactive until it is registered")]
+pub(crate) mod db_export;
 #[allow(dead_code, reason = "db.status is inactive until it is registered")]
 pub(crate) mod db_status;
 #[allow(dead_code, reason = "intent reads are inactive until T24")]
@@ -44,6 +46,8 @@ pub enum DaemonOperation {
     ReadMetrics,
     /// The owner's read of the database status (R72).
     ReadDbStatus,
+    /// The owner's export of the database to a file (R80).
+    ExportDatabase,
 }
 
 /// What is asked for.
@@ -226,7 +230,8 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::RecordEventGap
             | Port::PruneEvents
             | Port::ReadMetrics
-            | Port::ReadDbStatus,
+            | Port::ReadDbStatus
+            | Port::ExportDatabase,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
