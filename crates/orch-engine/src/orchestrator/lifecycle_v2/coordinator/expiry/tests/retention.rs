@@ -330,9 +330,12 @@ async fn left_after(
         })
         .await;
         if join == Join::Alone {
-            request_cancel(&runtime, &authority, storage.as_ref(), clock.clone(), true)
-                .await
-                .expect_err("R37 stops before its release");
+            within(
+                "the interrupted R37 cancellation returns before release",
+                request_cancel(&runtime, &authority, storage.as_ref(), clock.clone(), true),
+            )
+            .await
+            .expect_err("R37 stops before its release");
         }
     }
     if unresolved == Unresolved::Agent {
@@ -718,12 +721,15 @@ impl Dropped {
     }
 
     async fn cancel(&self) {
-        let outcome = request_cancel(
-            &self.runtime,
-            &self.authority,
-            self.storage.as_ref(),
-            self.clock.clone(),
-            false,
+        let outcome = within(
+            "cancelling the left run returns",
+            request_cancel(
+                &self.runtime,
+                &self.authority,
+                self.storage.as_ref(),
+                self.clock.clone(),
+                false,
+            ),
         )
         .await
         .expect("cancel the left run");
