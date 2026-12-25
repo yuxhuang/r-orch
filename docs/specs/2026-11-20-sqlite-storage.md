@@ -7142,7 +7142,7 @@ precedence still require separate decisions and evidence.
 | Terminal frame | Optional `replayed`, `result_truncated`. |
 | Entities | Every entity object gains `revision`. |
 | Changes | Optional `expected_revision` on every operation that changes one entity. |
-| Paged reads (R49) | `limit`, `cursor`, `sort`, `with_count` in; `items`, `next_cursor`, `total` out. |
+| Paged reads (R49) | Requests take `limit`, `cursor`, `sort` and `with_count`. Replies carry `items`, `next_cursor` and `total` as applicable. In inactive protocol 3, only rows of `task.list`, `goal.tasks`, `goal.list`, `agent.list`, `message.list` and `message.inbox` may carry `position`, the record's stored position as a positive unsigned 64-bit integer. After a complete walk by `id`, the client orders the observed rows by 1.0's keys and then by observed `position`. If any row lacks `position`, it keeps the received order of the whole walk. Pages may come from different states. See the [wire reference](../reference/protocol-3-list-position.md). |
 | Welcome | Optional `project` (the project id) and `generation`. The frozen fields, including `project_id {dev, ino}` of `<project>/.orchestry`, are unchanged. |
 | New operations | `db.status`, `db.verify`, `db.query`, `metrics.get`, `attention.list`, `attention.get`, `policy.get` (read); `db.backup`, `db.export`, `attention.ack`, `policy.set` (mutate); `db.prune` (destructive). |
 | Kept operations | All 111 stay. `state.get` returns the same fields as before, assembled from leases, retries and counters. |

@@ -17,6 +17,7 @@
 //! the walk. It never returns a partial or a repeated list.
 
 pub mod context;
+pub mod order;
 pub mod run;
 pub mod team;
 
