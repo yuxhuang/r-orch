@@ -548,6 +548,7 @@ const LEDGER: &[(&str, Verdict)] = &[
 /// the test around every launch call, even when it was the file's last.
 const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
     (R119_CONSENT, "", ".launch("),
+    (PACK_WRITER, "", ".spawn("),
     (
         "crates/orch-infra/src/data_dir/stop_record.rs",
         "    ",
@@ -562,6 +563,11 @@ const UNMATCHED_SPAWNING_FILES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+const PACK_WRITER: &str =
+    "crates/orch-infra/src/data_dir/backup/restore/manifest/archive/pack/tests.rs";
+const PACK_CHILD: &str = "Scoped: a cleared environment and a private temporary directory for each \
+    child; only the exact publication child sets its own umask. The test bounds the wait, kills \
+    only its own child on timeout and reaps it before cleanup.";
 const PROTECTED_CUTS: &str = "crates/orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/cascade_events/protected_recovery/cuts.rs";
 const PROTECTED_CUTS_SCENARIO: &str = "Scoped: each generation re-executes this test binary with \
      an exact selector, a cleared environment and a private temporary root, bounds itself with \
@@ -577,6 +583,16 @@ const WRITER_SCENARIO: &str = "Scoped: in_scenario_child re-executes its own tes
 
 /// The tests of those files: `(file, test, why it needs no entry)`.
 const UNMATCHED_SPAWNERS: &[(&str, &str, &str)] = &[
+    (
+        PACK_WRITER,
+        "system_tar_lists_the_emitted_members_in_order",
+        PACK_CHILD,
+    ),
+    (
+        PACK_WRITER,
+        "publication_survives_the_after_link_cut_and_preserves_mode_in_each_umask",
+        PACK_CHILD,
+    ),
     (
         R119_CONSENT,
         "an_explicitly_named_run_that_becomes_live_is_covered_without_a_second_question",

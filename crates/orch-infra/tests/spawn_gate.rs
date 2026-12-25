@@ -70,6 +70,13 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) exact crash-child re-exec with a cleared environment and private fixture; parent waits for exit 73",
     ),
     (
+        "orch-infra/src/data_dir/backup/restore/manifest/archive/pack/tests.rs",
+        2,
+        "cfg(test) system_tar_lists_the_emitted_members_in_order invokes system tar on one synthetic archive; \
+         publication_survives_the_after_link_cut_and_preserves_mode_in_each_umask re-executes one exact test \
+         that sets its own umask and ends at a publication boundary. Both clear the environment and bound and reap their children.",
+    ),
+    (
         "orch-infra/src/process/held.rs",
         2,
         "cfg(test) /bin/sleep holds a duplicate descriptor in the fixture; \

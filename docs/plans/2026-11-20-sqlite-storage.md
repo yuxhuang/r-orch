@@ -3969,7 +3969,8 @@ archives. Every row is pending. Results from the earlier handwritten reader do n
 | Memory | Peak resident memory at both E539 limits is at most 1 GiB. Above that, stop the slice and record the result for E539 disposition. | Landing |
 | Reviews and CI | Independent code and security reviews of the same head, then hosted Linux `check` and `test` on the actual merge. | Landing |
 | Independent archive | The reader accepts a conforming archive that a separately sourced tool wrote. None has been read so far. | First use |
-| Export writer | The writer of R80 meets its obligations in the spec, with lengths on both sides of 8 GiB. | First use |
+| Inactive export writer | R80's writer passes the limit, framing, source, space callback, staged readback and publication vectors with seeded failure controls. Measure peak resident memory at both real E539 limits and stop above 1 GiB. | Landing of the writer |
+| Export writer | Exercise a real archive past 8 GiB, check interoperability in both directions with an independent tool and prove publication on each supported filesystem. | First use |
 | Extraction | Confined extraction verifies again what it writes (R113, R114), and the [archive import proof plan](#archive-import-proof-plan) passes. | First use |
 
 ## Rollback / compatibility
