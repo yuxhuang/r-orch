@@ -875,13 +875,41 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
     (
         "orch-daemon/src/ops/authorization/joined_session_tests.rs",
         "#[test] fn joined_owner_session_refuses_before_read_and_retires_on_disconnect()",
-        "exercise_session(",
+        "exercise_session",
         1,
         2, // Includes the declaration.
     ),
     (
         "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "#[test] fn joined_owner_session_returns_one_bounded_status_frame()",
+        "exercise_bounded_status",
+        1,
+        2, // Includes the declaration.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "fn within<F: Future<Output = ()>>(exercise: impl FnOnce() -> F + Send + 'static)",
+        "exercise()",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
         "async fn exercise_session()",
+        "start(",
+        1,
+        3, // Includes the declaration and the status exercise's call.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "async fn exercise_bounded_status()",
+        "start(",
+        1,
+        3, // Includes the declaration and the session exercise's call.
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests.rs",
+        "async fn start(root: &Path, data: &Path, served: &ServedProject) -> NativeRuntime",
         "NativeRuntime::build(",
         1,
         1,
