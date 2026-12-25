@@ -4,7 +4,7 @@
 //! in the data directory and makes the empty directory for the replaced state.
 //! It writes no marker, moves nothing and opens no database at a live name. A
 //! failure leaves what was built: R138 has the next command or start remove it
-//! unread, and that is not built. [`swap`] publishes the marker and moves the
+//! unread, which [`sweep`] does. [`swap`] publishes the marker and moves the
 //! members; R138's end step is not built.
 //!
 //! The staged copy is the one database written and the scratch directory holds
@@ -37,6 +37,7 @@ mod close;
 mod layout;
 mod marker;
 mod swap;
+mod sweep;
 
 /// The staged file and the `daemon_config` key that hold the generation.
 const GENERATION: &str = "generation";
