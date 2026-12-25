@@ -1,0 +1,635 @@
+//! The joined SQLite owner on an invented folder, with only its entry test-only:
+//! started, refused to a second holder, stopped, drained, closed and reopened.
+//! The guard at the end keeps product code from reaching that owner at all.
+//!
+//! Nothing is given out here: no dispatch is ever asked for.
+
+use super::tests::{environment, fixture_root, holder, seams};
+use super::*;
+use orch_core::store::{
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, StorageExt,
+    StoreError,
+};
+use orch_domain::{AgentStatus, TaskStatus, WorkspaceMode};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::{Future, poll_fn},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    path::Path,
+    pin::{Pin, pin},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    task::Poll,
+    time::{Duration, Instant},
+};
+
+/// How long the whole lifecycle may take before the test fails instead of
+/// hanging. A normal run takes seconds.
+const BOUND: Duration = Duration::from_secs(60);
+/// How long a close is watched not to end while an accepted write is parked. A
+/// loaded host can only make this pass, never fail a correct close.
+const PARKED: Duration = Duration::from_millis(200);
+const TASK: &str = "tsk_joined01";
+const AGENT: &str = "agt_joined01";
+/// What tells the two holder records of this test apart.
+const FIRST: &str = "synthetic-first-holder";
+const NEXT: &str = "synthetic-next-holder";
+
+fn caller() -> Caller {
+    Caller {
+        project: "synthetic-joined".into(),
+        principal: Principal::Owner {
+            identity: "owner".into(),
+        },
+    }
+}
+
+/// Where a body under [`within`] names the step it is about to take.
+type Steps = mpsc::Sender<&'static str>;
+
+/// Runs `body` on a thread of its own and fails the calling one when it has not
+/// ended within `limit`, naming the last step it reported. A timer inside the
+/// runtime cannot do that: the start opens SQLite without yielding, and dropping
+/// a runtime waits for its blocking joins, also while a failed test unwinds. A
+/// stalled thread is left behind and ends with the test process.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    body: impl FnOnce(&Steps) -> T + Send + 'static,
+) -> T {
+    let (step, steps) = mpsc::channel();
+    // The sender goes last, after everything `body` owns was dropped.
+    let work = std::thread::spawn(move || body(&step));
+    let until = Instant::now() + limit;
+    let mut last = "its first step";
+    loop {
+        match steps.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(next) => last = next,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("no end within {limit:?}: stalled at {last}")
+            }
+        }
+    }
+    work.join().unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// A runtime like the one `#[tokio::test]` makes, owned by the caller.
+fn current_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await
+}
+
+/// An image of this test's own that would start nothing. The start only opens
+/// and checks it, so the shared one and the lock that publishes it stay unused.
+fn inert_image(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let image = root.join("inert-image");
+    std::fs::write(&image, b"#!/bin/sh\nexit 97\n").unwrap();
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    image
+}
+
+/// The one way in: the public entry, given the data lock the caller took.
+async fn start(root: &Path, data: Arc<DataDir>) -> NativeRuntime {
+    NativeRuntime::build(
+        root.to_path_buf(),
+        data,
+        caller(),
+        inert_image(root),
+        environment(root),
+        seams(root),
+    )
+    .await
+    .unwrap()
+}
+
+fn task(id: &str) -> Entity {
+    let mut task = orch_core::test_support::make_task();
+    task.id = id.into();
+    task.status = TaskStatus::Todo;
+    task.attempts = 0;
+    task.assignee = None;
+    task.workspace_mode = Some(WorkspaceMode::Shared);
+    Entity::Task(Box::new(task))
+}
+
+/// A ready task and an idle local agent: work that a dispatch could give out.
+async fn seed(runtime: &NativeRuntime) {
+    let mut agent = orch_core::test_support::make_agent();
+    agent.id = AGENT.into();
+    agent.adapter = "shell".into();
+    agent.status = AgentStatus::Idle;
+    agent.current_task = None;
+    agent.config.command = Some("printf given-out > given-out".into());
+    runtime
+        .inner
+        .storage
+        .transaction(caller(), Lane::Maintenance, move |unit| {
+            unit.create(task(TASK))?;
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn row(runtime: &NativeRuntime, kind: EntityKind, id: &str) -> Option<Record> {
+    let view = runtime.inner.storage.read(caller()).await.unwrap();
+    view.get(kind, id).await.unwrap()
+}
+
+async fn seeded(runtime: &NativeRuntime) -> [Record; 2] {
+    [
+        row(runtime, EntityKind::Task, TASK).await.unwrap(),
+        row(runtime, EntityKind::Agent, AGENT).await.unwrap(),
+    ]
+}
+
+/// The seeded rows as first stored, with no run, lease, intent or live work.
+async fn assert_nothing_given_out(runtime: &NativeRuntime, before: &[Record; 2]) {
+    assert_eq!(&seeded(runtime).await, before);
+    let view = runtime.inner.storage.read(caller()).await.unwrap();
+    let runs = Filter::Runs {
+        task: None,
+        agent: None,
+        finished_since: None,
+    };
+    let runs = view.list(&runs, &PageRequest::default()).await.unwrap();
+    assert!(runs.items.is_empty(), "{:?}", runs.items);
+    assert!(view.read_leases().await.unwrap().is_empty());
+    assert!(view.read_pending_intents(0, 16).await.unwrap().is_empty());
+    assert!(runtime.inner.work.is_idle());
+}
+
+/// A second holder is refused, and told who actually holds the folder.
+fn assert_refused_naming(path: &Path, actual: &str) {
+    let mut held = holder();
+    held.started_at = actual.into();
+    let mut second = holder();
+    second.pid = held.pid.wrapping_add(1);
+    second.started_at = "synthetic-second-holder".into();
+    let refused = DataDir::acquire(path, &second).expect_err("a second holder was admitted");
+    assert_eq!(refused.exit_code(), 4);
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "data directory held by {:?}",
+            serde_json::to_string(&held).unwrap()
+        )
+    );
+}
+
+/// The stop with no work of the owner outstanding.
+async fn stop_owner(runtime: &NativeRuntime) {
+    assert_eq!(
+        runtime.shutdown().await,
+        NativeShutdown {
+            completed: 0,
+            failed: 0,
+            restart_remaining: 0,
+            workspace_outstanding: vec![],
+        }
+    );
+}
+
+/// Drop every holder of the data lock, then take it again with one attempt: no
+/// wait and no retry, so a holder left behind fails here.
+fn release_and_retake(
+    runtime: NativeRuntime,
+    storage: Arc<SqliteStorage>,
+    path: &Path,
+    next: &str,
+) -> Arc<DataDir> {
+    let mut taker = holder();
+    taker.started_at = next.into();
+    let owner = Arc::downgrade(&runtime.inner);
+    drop(storage);
+    drop(runtime);
+    assert!(owner.upgrade().is_none(), "something still holds the owner");
+    Arc::new(DataDir::acquire(path, &taker).expect("the closed owner still holds its folder"))
+}
+
+#[test]
+fn the_joined_owner_refuses_a_second_holder_drains_its_stop_and_reopens_at_once() {
+    within(BOUND, |step| current_thread().block_on(lifecycle(step)));
+}
+
+async fn lifecycle(step: &Steps) {
+    // Only names a stall; nothing waits for these.
+    let at = |name: &'static str| {
+        let _ = step.send(name);
+    };
+    let root = fixture_root();
+    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+    let path = root.path().join("data");
+    let mut first = holder();
+    first.started_at = FIRST.into();
+
+    // Start. The owner gets the only handle on the data lock.
+    let data = Arc::new(DataDir::acquire(&path, &first).unwrap());
+    let database = data.database_path();
+    at("the start");
+    let runtime = start(root.path(), data).await;
+    assert!(database.is_file(), "the owner did not open SQLite");
+    assert!(
+        std::fs::read_dir(path.join("run"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(!root.path().join(".orchestry/daemon.json").exists());
+    at("the seed and its readback");
+    seed(&runtime).await;
+    let before = seeded(&runtime).await;
+    assert_nothing_given_out(&runtime, &before).await;
+    let session = runtime
+        .inner
+        .storage
+        .transaction(caller(), Lane::Maintenance, |unit| {
+            unit.get_restart_session()
+        })
+        .await
+        .unwrap()
+        .expect("a started owner has a restart session");
+
+    // A second holder is refused, changes nothing and leaves the first usable.
+    let lock = path.join("orch.lock");
+    let record = std::fs::read(&lock).unwrap();
+    assert_eq!(record, serde_json::to_vec(&first).unwrap());
+    assert_refused_naming(&path, FIRST);
+    assert_eq!(std::fs::read(&lock).unwrap(), record);
+    let storage = runtime.inner.storage.clone();
+    at("the write after the refusal");
+    storage
+        .transaction(caller(), Lane::Maintenance, |unit| {
+            unit.create(task("tsk_after001"))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // The owner stop ends with nothing outstanding and leaves the rows alone.
+    at("the owner stop");
+    stop_owner(&runtime).await;
+    assert_nothing_given_out(&runtime, &before).await;
+
+    // The stopped owner leaves storage open. The block ends the borrows of it.
+    {
+        // Two accepted writes: one parked inside its transaction, one queued
+        // behind it. Dropping `release` on a failure ends the parked one too.
+        let (entered, running) = tokio::sync::oneshot::channel();
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let mut accepted = pin!(
+            storage.transaction(caller(), Lane::Maintenance, move |unit| {
+                unit.create(task("tsk_parked01"))?;
+                let _ = entered.send(());
+                parked
+                    .recv_timeout(BOUND)
+                    .map_err(|error| StoreError::Backend(Error::other(error.to_string())))
+            })
+        );
+        at("the parked write");
+        tokio::select! {
+            early = &mut accepted => panic!("the parked write ended early: {early:?}"),
+            entered = running => entered.unwrap(),
+        }
+        let applied = Arc::new(AtomicBool::new(false));
+        let ran = applied.clone();
+        let mut queued = pin!(
+            storage.transaction(caller(), Lane::Maintenance, move |unit| {
+                unit.create(task("tsk_queued01"))?;
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        );
+        assert!(poll_once(queued.as_mut()).await.is_pending());
+
+        // Close: no new call is admitted, and it waits for the accepted writes.
+        at("the calls on a closing storage");
+        let mut close = pin!(storage.close());
+        assert!(poll_once(close.as_mut()).await.is_pending());
+        assert!(storage.read(caller()).await.is_err());
+        let late = storage
+            .transaction(caller(), Lane::Maintenance, |unit| {
+                unit.create(task("tsk_late0001"))?;
+                Ok(())
+            })
+            .await;
+        assert!(late.is_err(), "a closing storage admitted a write");
+        assert!(
+            tokio::time::timeout(PARKED, &mut close).await.is_err(),
+            "close ended while an accepted write was unfinished"
+        );
+        assert_refused_naming(&path, FIRST);
+        release.send(()).unwrap();
+        at("the close");
+        close.await.unwrap();
+        // The writer was joined, so the queued write has run by now.
+        assert!(
+            applied.load(Ordering::SeqCst),
+            "close returned before an accepted write ran"
+        );
+        at("the receipts of the accepted writes");
+        accepted.await.unwrap();
+        queued.await.unwrap();
+    }
+
+    // Release every holder and reopen the same folder in this process.
+    let data = release_and_retake(runtime, storage, &path, NEXT);
+    at("the second start");
+    let runtime = start(root.path(), data).await;
+    assert_refused_naming(&path, NEXT);
+    at("the readback after the reopen");
+    for id in ["tsk_after001", "tsk_parked01", "tsk_queued01"] {
+        assert!(row(&runtime, EntityKind::Task, id).await.is_some(), "{id}");
+    }
+    assert!(
+        row(&runtime, EntityKind::Task, "tsk_late0001")
+            .await
+            .is_none()
+    );
+    assert_nothing_given_out(&runtime, &before).await;
+    let reopened = runtime
+        .inner
+        .storage
+        .transaction(caller(), Lane::Maintenance, |unit| {
+            unit.get_restart_session()
+        })
+        .await
+        .unwrap()
+        .expect("a reopened owner has a restart session");
+    assert_eq!(reopened.lineage, session.lineage);
+    assert_eq!(reopened.sequence, session.sequence + 1);
+    assert_eq!(reopened.previous, Some(session.sequence));
+    assert_ne!(reopened.identity, session.identity);
+
+    // The same stop again leaves the folder free.
+    at("the second owner stop");
+    stop_owner(&runtime).await;
+    let storage = runtime.inner.storage.clone();
+    at("the second close");
+    storage.close().await.unwrap();
+    drop(release_and_retake(runtime, storage, &path, FIRST));
+    assert!(!root.path().join("given-out").exists());
+    at("the runtime teardown");
+}
+
+/// What [`within`] says about a body that does not end.
+fn stall_of(body: impl FnOnce(&Steps) + Send + 'static) -> String {
+    let limit = Duration::from_secs(2);
+    let failed = catch_unwind(AssertUnwindSafe(|| within(limit, body)))
+        .expect_err("a stalled body passed its bound");
+    *failed.downcast::<String>().unwrap()
+}
+
+/// The bound itself, held by a wait that only this test ends: once by a body that
+/// never yields, once by the teardown of a runtime after its body failed.
+#[test]
+fn the_lifecycle_bound_fails_a_stalled_start_and_a_stalled_teardown() {
+    let (release, held) = mpsc::channel::<()>();
+    let message = stall_of(move |step| {
+        current_thread().block_on(async {
+            step.send("a held start").unwrap();
+            let _ = held.recv();
+        });
+    });
+    assert_eq!(message, "no end within 2s: stalled at a held start");
+    drop(release);
+
+    let (release, held) = mpsc::channel::<()>();
+    let message = stall_of(move |step| {
+        current_thread().block_on(async {
+            let (entered, running) = mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+            });
+            // A job that has not started would be dropped, not waited for.
+            running.recv().unwrap();
+            step.send("a held teardown").unwrap();
+            panic!("synthetic failure ahead of the teardown");
+        });
+    });
+    assert_eq!(message, "no end within 2s: stalled at a held teardown");
+    drop(release);
+}
+
+// The reachability guard. It looks for whole words in the source text, comments
+// and strings included, and reads no Rust. Code that reaches the joined owner
+// has to write one of these names somewhere, however it imports it, since a
+// rename writes the original name too. So each name may appear only in the files
+// listed for it. It is a tripwire with limits: a listed file is trusted with
+// whatever it does with a name, so a wrapper or a re-export under another name
+// added there goes unnoticed, as do a name built by a macro and source compiled
+// from outside `crates/*/src`.
+
+const GUARD: &str = "orch-engine/src/container/assembly/joined_sqlite_tests.rs";
+const ASSEMBLY: &str = "orch-engine/src/container/assembly.rs";
+const CONTAINER: &str = "orch-engine/src/container.rs";
+const WORKSPACE_TESTS: &str = "orch-engine/src/container/assembly/workspace_tests.rs";
+const CRATE_ROOT: &str = "orch-engine/src/lib.rs";
+const LIFECYCLE: &str = "orch-engine/src/orchestrator/lifecycle_v2/assembly.rs";
+const R40_CALLER: &str = "orch-engine/src/orchestrator/r40_caller.rs";
+const CANCEL_RETENTION: &str =
+    "orch-engine/src/orchestrator/lifecycle_v2/cancel/tests/retention.rs";
+const FINISH_RETENTION: &str =
+    "orch-engine/src/orchestrator/lifecycle_v2/finish/tests/retention.rs";
+const STOP_TESTS: &str = "orch-engine/src/container/assembly/stop_tests.rs";
+const DRAIN_TESTS: &str =
+    "orch-engine/src/orchestrator/lifecycle_v2/outbound/tests/passage/drain.rs";
+
+/// Each way to the joined owner, with every source file that writes it today.
+const SITES: &[(&str, &[&str])] = &[
+    (
+        "NativeRuntime",
+        &[
+            CONTAINER,
+            ASSEMBLY,
+            STOP_TESTS,
+            WORKSPACE_TESTS,
+            DRAIN_TESTS,
+            CRATE_ROOT,
+            GUARD,
+        ],
+    ),
+    ("NativeFacade", &[CONTAINER, ASSEMBLY, GUARD]),
+    // The public alias of `NativeFacade`.
+    ("NativePeerOwner", &[CONTAINER, CRATE_ROOT, GUARD]),
+    ("native_facade", &[ASSEMBLY, LIFECYCLE, GUARD]),
+    (
+        "build_with",
+        &[
+            ASSEMBLY,
+            "orch-engine/src/container/assembly/outbound_tests.rs",
+            GUARD,
+        ],
+    ),
+    (
+        "build_with_seam",
+        &[
+            ASSEMBLY,
+            WORKSPACE_TESTS,
+            "orch-engine/src/orchestrator/collect/custody/replay/tests.rs",
+            "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests.rs",
+            "orch-engine/src/orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
+            "orch-engine/src/orchestrator/lifecycle_v2/outbound/tests/passage.rs",
+            R40_CALLER,
+            GUARD,
+        ],
+    ),
+    ("build_gated", &[ASSEMBLY, GUARD]),
+    // The crate-private builder, named apart from every other `build` so that a
+    // word finds it.
+    (
+        "build_inactive_sqlite",
+        &[
+            ASSEMBLY,
+            LIFECYCLE,
+            CANCEL_RETENTION,
+            FINISH_RETENTION,
+            GUARD,
+        ],
+    ),
+];
+
+/// Fewer sources than this means the inventory lost part of the tree.
+const INVENTORY_FLOOR: usize = 700;
+
+/// The ways to the joined owner that one source writes.
+fn writes(text: &str) -> BTreeSet<&'static str> {
+    let words: BTreeSet<&str> = text
+        .split(|c: char| c != '_' && !c.is_alphanumeric())
+        .collect();
+    SITES
+        .iter()
+        .map(|(way, _)| *way)
+        .filter(|way| words.contains(way))
+        .collect()
+}
+
+/// Every Rust source under every crate's `src/`, keyed from `crates/`.
+fn crate_sources() -> BTreeMap<String, String> {
+    fn walk(base: &Path, dir: &Path, into: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(base, &path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let name = path.strip_prefix(base).unwrap().to_str().unwrap();
+                into.insert(name.to_owned(), std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut sources = BTreeMap::new();
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let source = entry.unwrap().path().join("src");
+        if source.is_dir() {
+            walk(crates, &source, &mut sources);
+        }
+    }
+    sources
+}
+
+#[test]
+fn no_product_code_leads_to_the_joined_sqlite_owner() {
+    let sources = crate_sources();
+    assert!(
+        sources.len() >= INVENTORY_FLOOR,
+        "only {} sources inventoried",
+        sources.len()
+    );
+    let written: BTreeSet<(&str, &str)> = sources
+        .iter()
+        .flat_map(|(file, text)| {
+            writes(text)
+                .into_iter()
+                .map(move |way| (way, file.as_str()))
+        })
+        .collect();
+    let listed: BTreeSet<(&str, &str)> = SITES
+        .iter()
+        .flat_map(|(way, files)| files.iter().map(move |file| (*way, *file)))
+        .collect();
+    // Equality also holds every listed file to existing and writing its name.
+    assert_eq!(
+        written, listed,
+        "a file started or stopped writing a way to the joined SQLite owner: \
+         only tests may start it"
+    );
+}
+
+#[test]
+fn the_reachability_guard_notices_each_way_in_and_only_whole_words() {
+    let sources = crate_sources();
+    // What an inventoried source that writes no way in would with `added`.
+    let with = |file: &str, added: &str| {
+        let text = &sources[file];
+        assert!(writes(text).is_empty(), "{file} is no clean control");
+        writes(&format!("{text}\n{added}"))
+    };
+    let lock = "orch-engine/src/lock.rs";
+
+    for (way, file, added) in [
+        (
+            "NativeRuntime",
+            "orch-daemon/src/lifecycle.rs",
+            "fn start() { let _ = orch_engine::NativeRuntime::build; }",
+        ),
+        (
+            "NativeRuntime",
+            "orch-cli/src/lib.rs",
+            "#[cfg(feature = \"sqlite\")] use orch_engine::{container::{NativeRuntime as Owner}};",
+        ),
+        (
+            "NativeFacade",
+            lock,
+            "use crate::container::{assembly::{NativeFacade}};",
+        ),
+        (
+            "NativePeerOwner",
+            "orch-tui/src/lib.rs",
+            "use orch_engine::NativePeerOwner;",
+        ),
+        (
+            "native_facade",
+            "orch-peer/src/lib.rs",
+            "type Owner = native_facade::Owner;",
+        ),
+        (
+            "build_with",
+            lock,
+            "use crate::container::assembly::{build_with};",
+        ),
+        ("build_with_seam", lock, "use r#build_with_seam as open;"),
+        ("build_gated", lock, "fn f() { build_gated(); }"),
+        (
+            "build_inactive_sqlite",
+            lock,
+            "use crate::{container::{assembly::{build_inactive_sqlite as open}}};",
+        ),
+        // A call that writes no path, its import being in another file.
+        (
+            "build_inactive_sqlite",
+            "orch-engine/src/container/finish_spool.rs",
+            "fn f() { build_inactive_sqlite(); }",
+        ),
+    ] {
+        assert!(
+            with(file, added).contains(way),
+            "{way} in {file} went unnoticed: {added}"
+        );
+    }
+    let others = "struct NativeRuntimePorts; fn build_without_native_facades() {} \
+                  fn build() {} fn build_inactive_sqlite_rows() {}";
+    assert!(with(lock, others).is_empty(), "another word was counted");
+}
