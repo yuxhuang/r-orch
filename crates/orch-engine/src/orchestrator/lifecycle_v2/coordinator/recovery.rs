@@ -1,6 +1,6 @@
 //! Pending starts and unfinished runs belong to startup judgment. Reading either
 //! grants no launch or release authority, even if it remains across a restart.
-use super::{Error, FinishReport, Owner, Result, replay};
+use super::{Error, FinishGate, FinishReport, Owner, Result, replay};
 use crate::container::restart_authority::{Authority, RenewError};
 use crate::orchestrator::lifecycle_v2::process_stop;
 use orch_core::{
@@ -69,16 +69,27 @@ impl<'a> PendingStarts<'a> {
     /// pending start names are judged one by one, and only by the first use of
     /// `owner`: this process has then claimed, launched and registered nothing,
     /// so every lease it reads is an earlier generation's (R41, E445).
+    #[cfg(test)]
     pub(super) async fn recover(&self, owner: &Arc<Owner>) -> Result<FinishReport> {
+        self.recover_gated(owner, FinishGate::for_test().await)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    pub(super) async fn recover_gated(
+        &self,
+        owner: &Arc<Owner>,
+        gate: FinishGate,
+    ) -> Result<(FinishReport, FinishGate)> {
         let startup = owner.first_use().await;
-        let mut finish = replay(owner).await?;
+        let (mut finish, mut gate) = replay(owner, gate).await?;
         // A retained finish ends a replay call at its bound. A start goes on,
         // so that every finish it can apply is applied before R41 judges a run
         // (R129). A call that examines nothing further ends it.
         let mut left = usize::MAX;
         while startup && !owner.examined().await && finish.unexamined < left {
             left = finish.unexamined;
-            finish = replay(owner).await?;
+            (finish, gate) = replay(owner, gate).await?;
         }
         if startup {
             owner.note_parked().await;
@@ -92,7 +103,7 @@ impl<'a> PendingStarts<'a> {
             finish.kept_runs = self.sweep(owner).await?;
             owner.report_kept(finish.kept_runs).await;
         }
-        Ok(finish)
+        Ok((finish, gate))
     }
 
     /// Carry out committed stops before R41 changes any lease. Visit each page

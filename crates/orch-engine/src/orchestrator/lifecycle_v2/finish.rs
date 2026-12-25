@@ -19,6 +19,7 @@ type Result<T> = orch_core::store::Result<T>;
 
 /// No timeout or cancellation race surrounds the admitted write. Its owned
 /// caller must retain this future until the adapter settles its one submission.
+#[cfg(test)]
 async fn finish_once(
     storage: &dyn Storage,
     caller: Caller,
@@ -34,6 +35,7 @@ struct Attempt {
     events: Vec<OrchestratorEvent>,
 }
 
+#[cfg(test)]
 async fn finish_attempt(
     storage: &dyn Storage,
     caller: Caller,
@@ -42,6 +44,7 @@ async fn finish_attempt(
     finish_attempt_guarded(storage, caller, record, false).await
 }
 
+#[cfg(test)]
 async fn finish_attempt_guarded(
     storage: &dyn Storage,
     caller: Caller,

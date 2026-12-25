@@ -573,7 +573,7 @@ async fn only_confirmed_renewal_reanchors_grace_and_refusal_waits_a_full_tick() 
 async fn a_free_gate_leaves_the_grace_cutoff_where_it_was() {
     let grant = tokio::time::Instant::now();
     let mut grace = SupervisionGrace::new(grant);
-    let serial = Mutex::new(());
+    let serial = Arc::new(Mutex::new(()));
     let mut left = GATE_WAIT;
     drop(grace.wait_for_gate(&serial, &mut left).await.unwrap());
     assert_eq!(grace.deadline, grant + SUPERVISION_GRACE);
@@ -584,7 +584,7 @@ async fn a_free_gate_leaves_the_grace_cutoff_where_it_was() {
 async fn waiting_for_the_gate_spends_no_grace_and_is_capped_in_total() {
     let grant = tokio::time::Instant::now();
     let mut grace = SupervisionGrace::new(grant);
-    let serial = Mutex::new(());
+    let serial = Arc::new(Mutex::new(()));
     let mut left = GATE_WAIT;
     let held = serial.lock().await;
     let release = async {

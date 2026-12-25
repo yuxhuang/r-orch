@@ -23,7 +23,7 @@ use orch_core::{
     test_support::{FakeSkillLoader, SeqIdGenerator},
 };
 use orch_domain::{RunEvent, RunEventType};
-use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{os::unix::fs::PermissionsExt, path::Path, sync::atomic::AtomicUsize, time::Duration};
 
 const TASK: &str = "tsk_left01";
 const AGENT: &str = "agent";
@@ -1159,6 +1159,10 @@ struct Faulty {
     inner: Arc<dyn Storage>,
     /// The fault, and how many writes go through before it.
     armed: StdMutex<Option<(usize, Fault)>>,
+    read_fault: AtomicBool,
+    held_read: HoldSlot,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
 }
 
 impl Faulty {
@@ -1166,17 +1170,32 @@ impl Faulty {
         Arc::new(Self {
             inner,
             armed: StdMutex::default(),
+            read_fault: AtomicBool::new(false),
+            held_read: StdMutex::default(),
+            reads: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
         })
     }
 
     fn arm(&self, after: usize, fault: Fault) {
         *self.armed.lock().expect("armed fault") = Some((after, fault));
     }
+
+    fn hold_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        arm(&self.held_read, "inventory")
+    }
 }
 
 #[async_trait::async_trait]
 impl Storage for Faulty {
     async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.read_fault.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic read refusal",
+            )));
+        }
+        stop_at(&self.held_read, "inventory").await;
         self.inner.read(caller).await
     }
     async fn write(
@@ -1194,6 +1213,7 @@ impl Storage for Faulty {
         work: WriteWork,
         evidence: Arc<dyn CommitEvidence>,
     ) -> orch_core::store::Result<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
         let fault = {
             let mut armed = self.armed.lock().expect("armed fault");
             match armed.take() {
@@ -1313,6 +1333,8 @@ fn numbers(stored: &Stored) -> (Vec<u64>, Vec<(u64, u64)>) {
             .collect(),
     )
 }
+
+mod finish_gaps;
 
 #[tokio::test]
 async fn e10_counted_lines_get_a_gap_whether_or_not_a_row_waits() {
