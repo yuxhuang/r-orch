@@ -656,12 +656,21 @@ impl Lifecycle {
         &self,
         request: pause::Request,
     ) -> Result<pause::Outcome, cancel::Error> {
-        let _gate = match self.inner.admit_transition().await {
+        let gate = match self.inner.admit_transition().await {
             Ok(Ok(gate)) => gate,
             Ok(Err(_)) => return Ok(pause::Outcome::RecoveryPending),
             Err(error) => return Err(cancel::Error::Admission(error.into())),
         };
-        Ok(self.pause.apply(request).await?)
+        let releasing = self.inner.hold_release().await?;
+        Ok(self
+            .pause
+            .apply_owned(
+                (gate, releasing),
+                request,
+                self.inner.retained_runs(),
+                self.inner.pause_retirement(),
+            )
+            .await?)
     }
     /// The serial claim gate alone, for tests that hold or contend it.
     #[cfg(test)]

@@ -120,6 +120,15 @@ impl Runtime {
         retire(&self.left, lease);
     }
 
+    /// Retire only the exact lease the pause task confirmed ended. This
+    /// shares the lock used by a worker joining across the release.
+    pub(in crate::orchestrator::lifecycle_v2) fn pause_retirement(
+        &self,
+    ) -> impl Fn(&Lease) + Send + 'static + use<> {
+        let left = self.left.clone();
+        move |lease| retire(&left, lease)
+    }
+
     /// R37 over `retained` as one owned operation: the release, then the entry
     /// of the lease it ended, and only then `hold`. A caller that stops waiting
     /// withdraws none of the three.
