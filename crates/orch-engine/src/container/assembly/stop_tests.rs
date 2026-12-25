@@ -1,16 +1,50 @@
 use super::*;
-use orch_core::store::{Entity, EntityKind, Lane, StorageExt};
+use orch_core::{
+    clock::{Clock, iso_from_epoch_ms},
+    store::{
+        Entity, EntityKind, Filter, Lane, PageRequest, Record, StorageExt,
+        events::{EventGap, EventTail, SequencedEvent, read_event_tail_with_gaps},
+        leases::{ClaimOutcome, NewLease},
+    },
+};
+use orch_domain::{AgentStatus, RunEvent, RunEventType, RunStatus, TaskStatus, WorkspaceMode};
 use std::{
-    os::unix::fs::PermissionsExt,
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::Path,
     time::Duration,
 };
 
 const BOUND: Duration = Duration::from_secs(15);
+/// The export syncs a backup and an archive, which a loaded disk slows down.
+const EXPORT_BOUND: Duration = Duration::from_secs(30);
 const TASK: &str = "tsk_status";
 
+const READY: &str = "tsk_ready";
+const AGENT: &str = "agt_ready";
+const LONG: &str = "tsk_long";
+const DURING: &str = "tsk_during";
+const AFTER: &str = "tsk_after";
+const OLD_RUN: &str = "run_old";
+const RECENT_RUN: &str = "run_recent";
+/// `OLD_FINISH` is 91 days before this, and `RECENT_FINISH` one day before it.
+const PRUNE_NOW_MS: i64 = 1_767_225_600_000 + 91 * 86_400_000;
+const OLD_FINISH: &str = "2026-01-01T00:00:00Z";
+const RECENT_FINISH: &str = "2026-04-01T00:00:00Z";
+const DRAINED: &str = "synthetic seeded event read";
+/// A made-up stored id of the data directory, in the shape the export requires.
+const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+
 pub(crate) fn with_stop_test_runtime<F: Future<Output = ()>>(
+    test: impl FnOnce() -> F + Send + 'static,
+) {
+    within_bound(BOUND, test);
+}
+
+fn within_bound<F: Future<Output = ()>>(
+    bound: Duration,
     test: impl FnOnce() -> F + Send + 'static,
 ) {
     // The outside watchdog also covers synchronous storage startup and runtime
@@ -23,16 +57,16 @@ pub(crate) fn with_stop_test_runtime<F: Future<Output = ()>>(
             .unwrap();
         let result = catch_unwind(AssertUnwindSafe(|| {
             runtime.block_on(async {
-                tokio::time::timeout(BOUND, test())
+                tokio::time::timeout(bound, test())
                     .await
                     .expect("native stop test timed out");
             });
         }));
-        runtime.shutdown_timeout(BOUND);
+        runtime.shutdown_timeout(bound);
         let _ = finished.send(result);
     });
     let result = result
-        .recv_timeout(BOUND * 3)
+        .recv_timeout(bound * 3)
         .expect("native stop fixture did not finish startup, test and teardown");
     worker.join().unwrap();
     if let Err(error) = result {
@@ -306,5 +340,535 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
             Err(DbStatusError::Store(_)) => {}
             Err(error) => panic!("admitted read was refused: {error}"),
         }
+    });
+}
+
+// The joined event reads and the joined export. Everything below is invented,
+// written through storage, and dispatch is saved off and never asked for.
+
+fn foreign() -> Caller {
+    Caller {
+        project: "synthetic-foreign".into(),
+        ..caller()
+    }
+}
+
+async fn save_off(storage: &SqliteStorage) {
+    let saved = storage.saved_dispatch(caller()).unwrap();
+    saved.save(false).await.unwrap();
+}
+
+async fn saved_dispatch(storage: &SqliteStorage) -> Option<bool> {
+    let saved = storage.saved_dispatch(caller()).unwrap();
+    saved.load().await.unwrap()
+}
+
+async fn create_task(storage: &SqliteStorage, id: &str, description: String) {
+    let mut task = orch_core::test_support::make_task();
+    task.id = id.into();
+    task.description = description;
+    task.status = TaskStatus::Todo;
+    task.attempts = 0;
+    task.assignee = None;
+    task.workspace_mode = Some(WorkspaceMode::Shared);
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(task))).map(|_| ())
+        })
+        .await
+        .unwrap();
+}
+
+/// A ready task and an idle local agent: work that could be given out.
+async fn seed_ready_work(storage: &SqliteStorage) {
+    create_task(storage, READY, "synthetic ready work".into()).await;
+    let mut agent = orch_core::test_support::make_agent();
+    agent.id = AGENT.into();
+    agent.adapter = "shell".into();
+    agent.status = AgentStatus::Idle;
+    agent.current_task = None;
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.create(Entity::Agent(Box::new(agent))).map(|_| ())
+        })
+        .await
+        .unwrap();
+}
+
+/// Every task and agent record, whole, with its revision and position.
+async fn records(storage: &SqliteStorage) -> Vec<Record> {
+    let view = storage.read(caller()).await.unwrap();
+    let tasks = Filter::Tasks {
+        status: None,
+        goal: None,
+    };
+    let mut records = Vec::new();
+    for filter in [tasks, Filter::Agents] {
+        let page = view.list(&filter, &PageRequest::default()).await.unwrap();
+        records.extend(page.items);
+    }
+    records
+}
+
+fn without_task(mut records: Vec<Record>, id: &str) -> Vec<Record> {
+    records.retain(|record| !matches!(&record.entity, Entity::Task(task) if task.id == id));
+    records
+}
+
+async fn run_ids(storage: &SqliteStorage, caller: Caller) -> Vec<String> {
+    let view = storage.read(caller).await.unwrap();
+    let runs = Filter::Runs {
+        task: None,
+        agent: None,
+        finished_since: None,
+    };
+    let runs = view.list(&runs, &PageRequest::default()).await.unwrap();
+    runs.items
+        .into_iter()
+        .map(|record| match record.entity {
+            Entity::Run(run) => run.id,
+            other => panic!("not a run: {other:?}"),
+        })
+        .collect()
+}
+
+async fn assert_no_claim_or_intent(storage: &SqliteStorage, caller: Caller) {
+    let view = storage.read(caller).await.unwrap();
+    assert!(view.read_leases().await.unwrap().is_empty());
+    assert!(view.read_pending_intents(0, 16).await.unwrap().is_empty());
+}
+
+/// The change that a claim would count, written through storage. It shows that
+/// the record comparison can fail.
+async fn count_an_attempt(storage: &SqliteStorage) {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Task, READY)?.expect("seeded task");
+            let Entity::Task(mut task) = row.entity else {
+                panic!("the seeded task changed kind");
+            };
+            task.attempts += 1;
+            unit.update(Entity::Task(task), row.revision).map(|_| ())
+        })
+        .await
+        .unwrap();
+}
+
+fn event(seq: u64, text: &str) -> SequencedEvent {
+    SequencedEvent {
+        seq,
+        event: RunEvent {
+            timestamp: OLD_FINISH.into(),
+            event_type: RunEventType::AgentOutput,
+            data: serde_json::json!({ "text": text }),
+        },
+    }
+}
+
+/// A succeeded run with its events and gap. The lease that admits the events is
+/// released in the same transaction.
+async fn seed_run(
+    storage: &SqliteStorage,
+    caller: Caller,
+    id: &str,
+    finished_at: &str,
+    events: Vec<SequencedEvent>,
+    gap: Option<EventGap>,
+) {
+    let mut run = orch_core::test_support::make_run();
+    run.id = id.into();
+    run.task_id = format!("tsk_of_{id}");
+    run.agent_id = format!("agt_of_{id}");
+    run.status = RunStatus::Succeeded;
+    run.finished_at = Some(finished_at.into());
+    storage
+        .transaction(caller, Lane::Entities, move |unit| {
+            let claim = NewLease {
+                task: run.task_id.clone(),
+                agent: run.agent_id.clone(),
+                run: run.id.clone(),
+            };
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(&claim, 0)? else {
+                panic!("fresh seeded claim is blocked");
+            };
+            unit.append_events(&run.id, &lease.lineage, lease.epoch, &events)?;
+            if let Some(gap) = gap {
+                unit.record_event_gap(&run.id, gap.after_seq, gap.dropped)?;
+            }
+            unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+            unit.create(Entity::Run(Box::new(run))).map(|_| ())
+        })
+        .await
+        .unwrap();
+}
+
+/// What one snapshot says about a run's events.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    from_start: Vec<SequencedEvent>,
+    after_first: Vec<SequencedEvent>,
+    last: EventTail,
+}
+
+async fn seen(
+    storage: &SqliteStorage,
+    caller: Caller,
+    run: &str,
+) -> orch_core::store::Result<Seen> {
+    let view = storage.read(caller).await?;
+    Ok(Seen {
+        from_start: view.read_events(run, 0, 10).await?,
+        after_first: view.read_events(run, 1, 10).await?,
+        last: read_event_tail_with_gaps(view.as_ref(), run, 1).await?,
+    })
+}
+
+#[derive(Debug)]
+struct PruneClock;
+
+impl Clock for PruneClock {
+    fn now_ms(&self) -> i64 {
+        PRUNE_NOW_MS
+    }
+
+    fn now_iso(&self) -> String {
+        iso_from_epoch_ms(PRUNE_NOW_MS)
+    }
+}
+
+#[test]
+fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = open(root.path()).await;
+        let storage = runtime.inner.storage.clone();
+        save_off(&storage).await;
+        seed_ready_work(&storage).await;
+        let seeded = records(&storage).await;
+
+        // Stored out of order, with a gap between the two.
+        let gap = EventGap {
+            after_seq: 1,
+            dropped: 2,
+        };
+        let old = vec![event(4, "fourth"), event(1, "first")];
+        seed_run(&storage, caller(), OLD_RUN, OLD_FINISH, old, Some(gap)).await;
+        let recent = vec![event(1, "recent")];
+        seed_run(&storage, caller(), RECENT_RUN, RECENT_FINISH, recent, None).await;
+        // The same run id, as old, in another project.
+        let other = vec![event(1, "foreign")];
+        seed_run(&storage, foreign(), OLD_RUN, OLD_FINISH, other, None).await;
+        assert_eq!(records(&storage).await, seeded);
+        assert_eq!(run_ids(&storage, caller()).await, [OLD_RUN, RECENT_RUN]);
+        assert_no_claim_or_intent(&storage, caller()).await;
+        assert_no_claim_or_intent(&storage, foreign()).await;
+        assert!(runtime.inner.work.is_idle());
+        let expected = Seen {
+            from_start: vec![event(1, "first"), event(4, "fourth")],
+            after_first: vec![event(4, "fourth")],
+            last: EventTail {
+                events: vec![event(4, "fourth")],
+                gaps: vec![gap],
+            },
+        };
+
+        // The retained drain reads only once the stop is already waiting for it.
+        let (release, held) = oneshot::channel();
+        let (entered, entry) = oneshot::channel();
+        let (report_read, read) = oneshot::channel();
+        *runtime.retained_drain.lock().await = Some(tokio::spawn(async move {
+            entered.send(()).unwrap();
+            held.await.unwrap();
+            let _ = report_read.send(seen(&storage, caller(), OLD_RUN).await);
+            drop(storage);
+            Report::workspace_pending(vec![DRAINED.into()])
+        }));
+        let mut stop = runtime.stop();
+        entry.await.unwrap();
+        // The wait also lets the stop's own task run up to the held drain.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stop.wait())
+                .await
+                .is_err(),
+            "stop returned before its retained drain ended"
+        );
+        release.send(()).unwrap();
+        let during = read.await.expect("the drain ran to its read");
+        assert_eq!(during.expect("storage was open for the drain"), expected);
+        let report = stop.wait().await.as_ref().expect("the joined stop");
+        assert_eq!(report.workspace_outstanding, [DRAINED]);
+
+        // One attempt: nothing still holds the directory.
+        let data = DataDir::acquire(&root.path().join("data"), &tests::holder())
+            .expect("the stopped owner released its directory");
+        let options = StorageOptions {
+            clock: Arc::new(PruneClock),
+            ..Default::default()
+        };
+        let storage = SqliteStorage::open(Arc::new(data), options).unwrap();
+        assert_eq!(
+            seen(&storage, caller(), OLD_RUN).await.unwrap(),
+            expected,
+            "the stop or the reopen changed the events"
+        );
+        assert_eq!(records(&storage).await, seeded);
+        assert_eq!(run_ids(&storage, caller()).await, [OLD_RUN, RECENT_RUN]);
+        assert_no_claim_or_intent(&storage, caller()).await;
+        let recent_before = seen(&storage, caller(), RECENT_RUN).await.unwrap();
+        assert_eq!(recent_before.from_start, [event(1, "recent")]);
+        let foreign_before = seen(&storage, foreign(), OLD_RUN).await.unwrap();
+        assert_eq!(foreign_before.from_start, [event(1, "foreign")]);
+
+        let pruned = storage
+            .prune_retained_run_events(caller(), Some(90), Some(365))
+            .await
+            .unwrap();
+        assert_eq!(pruned, (1, 2), "(runs, events)");
+        assert_eq!(
+            seen(&storage, caller(), OLD_RUN).await.unwrap(),
+            Seen {
+                from_start: vec![],
+                after_first: vec![],
+                last: EventTail {
+                    events: vec![],
+                    gaps: vec![gap],
+                },
+            }
+        );
+        assert_eq!(
+            seen(&storage, caller(), RECENT_RUN).await.unwrap(),
+            recent_before
+        );
+        assert_eq!(
+            seen(&storage, foreign(), OLD_RUN).await.unwrap(),
+            foreign_before
+        );
+        assert_eq!(run_ids(&storage, caller()).await, [OLD_RUN, RECENT_RUN]);
+        assert_eq!(run_ids(&storage, foreign()).await, [OLD_RUN]);
+        assert_eq!(records(&storage).await, seeded);
+        count_an_attempt(&storage).await;
+        assert_ne!(records(&storage).await, seeded);
+        storage.close().await.unwrap();
+    });
+}
+
+/// The members of a packed archive, read without Orch's own reader: the narrow
+/// `ustar` profile of the spec, ended by zero blocks.
+fn tar_members(mut rest: &[u8]) -> Vec<(String, u8, &[u8])> {
+    let text = |field: &[u8]| {
+        let field = field.split(|&byte| byte == 0).next().unwrap();
+        String::from_utf8(field.to_vec()).unwrap()
+    };
+    let mut members = Vec::new();
+    loop {
+        let (header, after) = rest.split_at(512);
+        if header.iter().all(|&byte| byte == 0) {
+            assert!(rest.len() >= 1024 && rest.iter().all(|&byte| byte == 0));
+            return members;
+        }
+        assert_eq!(&header[257..263], b"ustar\0");
+        let size = usize::from_str_radix(text(&header[124..136]).trim(), 8).unwrap();
+        members.push((text(&header[..100]), header[156], &after[..size]));
+        rest = &after[size.next_multiple_of(512)..];
+    }
+}
+
+fn entries(directory: &Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[test]
+fn a_live_joined_owner_exports_its_snapshot_and_leaves_the_seeded_records_unchanged() {
+    within_bound(EXPORT_BOUND, || async {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = open(root.path()).await;
+        let storage = runtime.inner.storage.clone();
+        save_off(&storage).await;
+        seed_ready_work(&storage).await;
+        // Too long to be stored inline, so the archive has to carry a blob.
+        create_task(&storage, LONG, "x".repeat(65_537)).await;
+        let seeded = records(&storage).await;
+
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let to = out.join("export.tar");
+        let workspaces = root.path().join(".orchestry/workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let workspaces = ConfinedDir::open(&workspaces).unwrap();
+        let backups = root.path().join("data/backups");
+
+        // The export runs on the live owner's storage and is held at its notice.
+        let (notice, noticed) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let exporting = tokio::task::spawn_blocking({
+            let storage = storage.clone();
+            let to = to.clone();
+            move || {
+                let exclusion = DeletionExclusion::default();
+                storage.export_to(
+                    caller(),
+                    &exclusion,
+                    GENERATION,
+                    &workspaces,
+                    &to,
+                    move |line| {
+                        let _ = notice.send(line.to_owned());
+                        held.recv_timeout(BOUND).map_err(std::io::Error::other)
+                    },
+                )
+            }
+        });
+        let Ok(line) = noticed.await else {
+            panic!("the export gave no notice: {:?}", exporting.await);
+        };
+        assert_eq!(line, EXPORT_NOTICE);
+        assert!(entries(&backups).is_empty() && entries(&out).is_empty());
+
+        // Committed after the notice and before the copy, so the archive owes it.
+        create_task(&storage, DURING, "synthetic work during export".into()).await;
+        let at_snapshot = records(&storage).await;
+        let session = storage
+            .transaction(caller(), Lane::Maintenance, |unit| {
+                unit.get_restart_session()
+            })
+            .await
+            .unwrap()
+            .expect("a started owner has a restart session");
+        release.send(()).unwrap();
+        let report = exporting.await.unwrap().expect("a healthy export");
+
+        let archive = std::fs::read(&to).unwrap();
+        let file = std::fs::metadata(&to).unwrap();
+        assert_eq!(
+            (file.len(), file.mode() & 0o7777, file.nlink()),
+            (report.bytes, 0o600, 1)
+        );
+        // The temporary backup stays only where durability is unproven.
+        match &report.backup {
+            ExportBackup::Removed => assert!(entries(&backups).is_empty()),
+            ExportBackup::Retained { name } => {
+                assert!(name.ends_with("-export"), "{name}");
+                assert_eq!(entries(&backups), std::slice::from_ref(name));
+            }
+            other => panic!("the export did not settle: {other:?}"),
+        }
+
+        // The owner keeps working, and the finished archive does not follow it.
+        create_task(&storage, AFTER, "synthetic work after export".into()).await;
+        let status = runtime.db_status(caller(), Origin::Local).await.unwrap();
+        assert_eq!(status.tasks, 4);
+        assert_eq!(std::fs::read(&to).unwrap(), archive);
+        let live = without_task(records(&storage).await, AFTER);
+        assert_eq!(live, at_snapshot);
+        assert_eq!(without_task(live, DURING), seeded);
+        assert_eq!(saved_dispatch(&storage).await, Some(false));
+        assert!(run_ids(&storage, caller()).await.is_empty());
+        assert_no_claim_or_intent(&storage, caller()).await;
+        assert!(runtime.inner.work.is_idle());
+        let before_change = records(&storage).await;
+        count_an_attempt(&storage).await;
+        assert_ne!(records(&storage).await, before_change);
+
+        // The export has ended, so the stop leaves the directory free at once.
+        drop(storage);
+        assert_eq!(
+            runtime.stop().wait().await,
+            &Ok(NativeShutdown {
+                completed: 0,
+                failed: 0,
+                restart_remaining: 0,
+                workspace_outstanding: vec![],
+            })
+        );
+        let data = DataDir::acquire(&root.path().join("data"), &tests::holder())
+            .expect("the stopped owner released its directory");
+
+        // The manifest comes first and names every other file by size and hash.
+        let members = tar_members(&archive);
+        let (first, _, manifest) = &members[0];
+        assert_eq!(first, "manifest.json");
+        assert_eq!(BlobHash::of(manifest), report.manifest_sha256);
+        let manifest: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        let by_name: BTreeMap<&str, (u8, &[u8])> = members
+            .iter()
+            .map(|(name, kind, bytes)| (name.as_str(), (*kind, *bytes)))
+            .collect();
+        assert_eq!(by_name.len(), members.len(), "a member appears twice");
+        let mut owed: BTreeSet<&str> =
+            ["manifest.json", "blobs/", "blobs/sha256/", "repos/"].into();
+        let mut blobs = BTreeSet::new();
+        for row in manifest["files"].as_array().unwrap() {
+            let name = row["name"].as_str().unwrap();
+            let sha256 = row["sha256"].as_str().unwrap();
+            let (kind, bytes) = by_name[name];
+            assert_eq!(
+                (kind, bytes.len() as u64, BlobHash::of(bytes).to_string()),
+                (b'0', row["size"].as_u64().unwrap(), sha256.to_owned()),
+                "{name}"
+            );
+            owed.insert(name);
+            if name != "orch.db" {
+                assert_eq!(name[19..], *sha256, "{name}");
+                owed.extend([&name[..16], &name[..19]]);
+                blobs.insert(sha256);
+            }
+        }
+        assert_eq!(by_name.keys().copied().collect::<BTreeSet<_>>(), owed);
+        assert!(
+            by_name
+                .iter()
+                .filter(|(name, _)| name.ends_with('/'))
+                .all(|(_, (kind, bytes))| (*kind, bytes.len()) == (b'5', 0))
+        );
+        let stored: String = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+            .unwrap()
+            .query_row(
+                "SELECT coalesce(group_concat(sha256, ' '), '') FROM blobs",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!blobs.is_empty(), "the long description was not a blob");
+        assert_eq!(blobs, stored.split_whitespace().collect::<BTreeSet<_>>());
+
+        // A readback into a second scratch directory, never a restore: no owner
+        // is started on this copy.
+        let readback = root.path().join("readback");
+        let copy = DataDir::acquire(&readback, &tests::holder()).unwrap();
+        for (name, kind, bytes) in &members {
+            if *kind != b'0' || name == "manifest.json" {
+                continue;
+            }
+            let path = readback.join(name);
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path.parent().unwrap())
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(bytes)
+                .unwrap();
+        }
+        let copy = SqliteStorage::open(Arc::new(copy), StorageOptions::default()).unwrap();
+        assert_eq!(records(&copy).await, at_snapshot);
+        assert_eq!(saved_dispatch(&copy).await, Some(false));
+        let copied_session = copy
+            .transaction(caller(), Lane::Maintenance, |unit| {
+                unit.get_restart_session()
+            })
+            .await
+            .unwrap();
+        assert_eq!(copied_session, Some(session));
+        assert!(run_ids(&copy, caller()).await.is_empty());
+        assert_no_claim_or_intent(&copy, caller()).await;
+        copy.close().await.unwrap();
     });
 }

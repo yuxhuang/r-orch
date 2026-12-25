@@ -30,6 +30,13 @@ use orch_infra::{
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
 };
+// What the joined export test names; its own file may not reach `orch-infra`.
+#[cfg(test)]
+use orch_infra::{
+    blob::BlobHash,
+    data_dir::confined::ConfinedDir,
+    sqlite::{DeletionExclusion, EXPORT_NOTICE, ExportBackup},
+};
 
 use crate::{
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
