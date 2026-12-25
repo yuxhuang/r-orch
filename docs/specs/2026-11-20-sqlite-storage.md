@@ -2518,6 +2518,8 @@ Rows the daemon keeps without a table of their own: the generation, the restore 
 dispatch state in `daemon_config`; maintenance times under `maintenance/<job>` in `daemon_config` except
 `leases.expire`, whose due and evidence are in [`maintenance_jobs`](#due-time-and-evidence-od-2-and-od-3); 1.0's totals in
 `counters`; `run_cap`, `preapproval`, the retention settings and `legacy.config` in `project_config`.
+The saved dispatch state (R44) is the `daemon_config` row `dispatch`: its value is the text `on` or `off`, any
+other value is refused and never read as on, and its revision starts at 1 and rises only when the value changes.
 
 ### What the stored format does not version (issue 485)
 
