@@ -1,0 +1,1 @@
+Lay more groundwork for restoring SQLite backups: read a packed backup through one open file and check every member against its manifest without writing anything. The packed backup commands remain inactive.
