@@ -522,7 +522,9 @@ fn agent_fixture() {
         ),
     )
     .unwrap();
-    std::fs::write(dir.join("marker"), b"once").unwrap();
+    // The parent polls for the name, so publish it only with its content.
+    std::fs::write(dir.join("marker.tmp"), b"once").unwrap();
+    std::fs::rename(dir.join("marker.tmp"), dir.join("marker")).unwrap();
     until(|| dir.join("done").exists());
 }
 fn prove_image(image: &str) {
