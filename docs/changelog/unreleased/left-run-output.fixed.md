@@ -1,0 +1,1 @@
+Keep the output of a run whose worker ended on an unresolved reap until expiry or a task cancel stores it, and record a gap for lines counted behind a cut, in the new lifecycle that is not yet active.
