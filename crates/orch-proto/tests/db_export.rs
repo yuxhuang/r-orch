@@ -38,6 +38,32 @@ fn absolute_paths_round_trip_byte_for_byte() {
 }
 
 #[test]
+fn raw_path_hex_accepts_all_cases_and_round_trips_as_lowercase() {
+    let canonical = FRAME.replace("\"/a/b\"", r#"{"hex":"2f612fff"}"#);
+
+    for hex in ["2F612FFF", "2f612FfF", "2f612fff"] {
+        let line = FRAME.replace("\"/a/b\"", &json!({"hex": hex}).to_string());
+        let frame = decode(&line).unwrap_or_else(|error| panic!("{hex}: {error}"));
+        let DbExportRequest::Export(args) = &frame.req;
+        assert_eq!(
+            args.to.as_path().as_os_str().as_bytes(),
+            b"/a/\xff",
+            "{hex}"
+        );
+
+        let encoded = serde_json::to_string(&frame).unwrap();
+        assert_eq!(encoded, canonical, "{hex}");
+        let decoded_again = decode(&encoded).unwrap();
+        assert_eq!(decoded_again, frame, "{hex}");
+        assert_eq!(
+            serde_json::to_string(&decoded_again).unwrap(),
+            encoded,
+            "{hex}"
+        );
+    }
+}
+
+#[test]
 fn invalid_raw_paths_are_refused() {
     for path in [
         json!("a"),
