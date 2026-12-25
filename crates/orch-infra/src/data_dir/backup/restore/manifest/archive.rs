@@ -31,6 +31,7 @@ use std::{
 };
 use tar::{Header, PaxExtensions};
 
+pub(crate) mod pack;
 pub(crate) mod unpack;
 
 const BLOCK: u64 = 512;
@@ -145,6 +146,17 @@ fn open(
     filesystem_bytes: u64,
 ) -> Result<Admitted, DataDirError> {
     let file = dir.open_file(name, FileAccess::Untrusted)?;
+    open_held(file, |bytes, length| {
+        admission::admit(bytes, length, available_bytes, filesystem_bytes)
+    })
+}
+
+type AdmittedLayout = (FullManifest, u64, BlobHash);
+
+fn open_held(
+    file: File,
+    admit: impl FnOnce(&[u8], u64) -> Result<AdmittedLayout, DataDirError>,
+) -> Result<Admitted, DataDirError> {
     let opened = file.metadata().map_err(ConfinedError::from)?;
     let length = opened.len();
 
@@ -161,8 +173,7 @@ fn open(
     let next = first.end(length)?;
     let mut bytes = vec![0; first.size as usize];
     read_at(&file, &mut bytes, first.data)?;
-    let (manifest, payload_bytes, manifest_digest) =
-        admission::admit(&bytes, length, available_bytes, filesystem_bytes)?;
+    let (manifest, payload_bytes, manifest_digest) = admit(&bytes, length)?;
     Ok(Admitted {
         file,
         opened,
@@ -172,6 +183,42 @@ fn open(
         manifest_digest,
         next,
     })
+}
+
+fn check_staged(file: &File) -> Result<(), DataDirError> {
+    let metadata = file.metadata().map_err(ConfinedError::from)?;
+    if !metadata.is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.mode() & 0o7777 != 0o600
+        || metadata.nlink() != 0
+    {
+        return Err(refused("the staged archive is not an unnamed private file"));
+    }
+    Ok(())
+}
+
+fn read_staged(file: &File, expected_digest: BlobHash) -> Result<(), DataDirError> {
+    check_staged(file)?;
+    let Admitted {
+        file,
+        opened,
+        bytes,
+        manifest,
+        manifest_digest,
+        next,
+        ..
+    } = open_held(
+        file.try_clone().map_err(ConfinedError::from)?,
+        admission::check_layout,
+    )?;
+    drop(bytes);
+    if manifest_digest != expected_digest {
+        return Err(refused(
+            "the staged archive manifest differs from the backup manifest",
+        ));
+    }
+    walk(&file, next, opened.len(), owed(&manifest)?, |_, _| Ok(None))?;
+    check_unchanged(&file, &opened)
 }
 
 /// Read every member from `at` to the end of the archive, and hold the members

@@ -9760,13 +9760,17 @@ The archive is opened once, without following a link, and must be a regular file
 reads use that descriptor. Its length and its modification and change times must be the same at the end as at
 the start.
 
-The export of R80 writes this profile. Its writer still has to be built, and owes the following:
+The export of R80 writes this profile. Its writer is built and switched off, and owes the following:
 
 - It adds a length record exactly when the length is 8 GiB or more, and never writes base-256.
 - It puts an octal number in the size field beside a length record. The reader ignores the value. Zero is the
   safest choice, because some older readers skip the record when that field is not zero
   ([RUSTSEC-2026-0068](https://rustsec.org/advisories/RUSTSEC-2026-0068.html)).
 - Its output passes this reader, with lengths on both sides of 8 GiB.
+
+R80 writes the archive to an unnamed file, syncs it, checks it with the import reader and only then links
+it to its name. Export reports this attempt as refused, durable, or linked with its directory entry
+unconfirmed. It never removes an entry at the destination.
 
 No release has written an archive in this format, so nothing binds it yet. The first export that ships does.
 
