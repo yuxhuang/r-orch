@@ -1824,9 +1824,10 @@ fn request_hash(request: &Dispatch) -> Result<String> {
 }
 
 /// The SQLite collector treated a message on any Error event as a run failure.
-/// Keep that fallback for ambiguous reports, but let a later provider
-/// completion supersede it on a clean exit. The stream independently raises
-/// explicitly failed results and owns the adapter's final verdict.
+/// Keep that fallback for ambiguous reports, but let a provider completion
+/// supersede it at any exit status, as the legacy collector does. The stream
+/// independently raises explicitly failed results and owns the adapter's
+/// final verdict.
 fn is_reported_completion(adapter: &str, event: &orch_core::adapter::AgentEvent) -> bool {
     match adapter {
         "codex" => event.data["raw"]["type"].as_str() == Some("turn.completed"),
@@ -2541,7 +2542,7 @@ async fn execute(
         reaped = &mut reap => reaped,
     };
     let reaped = reaped.map(|outcome| {
-        if ordinary_eof && reported_completion && outcome.code == Some(0) {
+        if ordinary_eof && reported_completion {
             error = None;
         }
 

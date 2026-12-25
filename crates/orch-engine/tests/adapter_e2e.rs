@@ -786,12 +786,21 @@ async fn failing_rig(
 
 /// Write `lines` to the child's stdout, then end it with `exit_code`.
 async fn script_child(rig: &Rig, lines: &[serde_json::Value], exit_code: i32) {
+    let outcome = ExitOutcome {
+        code: Some(exit_code),
+        signal: None,
+    };
+    script_child_ending(rig, lines, outcome).await;
+}
+
+/// Write `lines` to the child's stdout, then end it with `outcome`.
+async fn script_child_ending(rig: &Rig, lines: &[serde_json::Value], outcome: ExitOutcome) {
     for line in lines {
         rig.processes.write_line(&line.to_string()).await;
     }
     rig.processes.close_stdout();
     rig.processes.close_stderr();
-    rig.processes.exit(exit_code);
+    rig.processes.exit_with(outcome);
 }
 
 async fn failed_run(rig: &Rig) -> orch_domain::Run {
@@ -2042,8 +2051,14 @@ async fn reported_terminal_outcomes() {
         legacy_failed: bool,
         #[serde(default)]
         exit_code: i32,
+        signal: Option<i32>,
+        error: Option<String>,
         model: Option<String>,
         input: Option<i64>,
+        output: Option<i64>,
+        reasoning: Option<i64>,
+        cache_read: Option<i64>,
+        cache_write: Option<i64>,
     }
 
     #[derive(Default)]
@@ -2085,7 +2100,13 @@ async fn reported_terminal_outcomes() {
         rig.orchestrator.set_run_usage_observer(observed.clone());
         rig.orchestrator.daemon_tick(true).await.unwrap();
         assert_eq!(rig.task(FAILED_TASK).status, TaskStatus::InProgress);
-        script_child(&rig, &case.reports, case.exit_code).await;
+        // A signalled child has no exit code. This outcome is scripted; the
+        // coordinator test of these rows kills a real child.
+        let outcome = ExitOutcome {
+            code: case.signal.is_none().then_some(case.exit_code),
+            signal: case.signal,
+        };
+        script_child_ending(&rig, &case.reports, outcome).await;
         let (status, task_status) = if case.legacy_failed {
             (RunStatus::Failed, TaskStatus::Retrying)
         } else {
@@ -2098,6 +2119,13 @@ async fn reported_terminal_outcomes() {
         let run = only_run(&rig);
         assert_eq!(run.status, status, "{}", case.name);
         assert_eq!(rig.task(FAILED_TASK).status, task_status, "{}", case.name);
+        // The run's summary is separate from the raw event checked below.
+        assert_eq!(
+            run.error.as_deref(),
+            case.error.as_deref().filter(|_| case.legacy_failed),
+            "{}: run summary",
+            case.name
+        );
 
         let expected = match case.diagnostic {
             serde_json::Value::String(text) => text,
@@ -2119,6 +2147,23 @@ async fn reported_terminal_outcomes() {
         let usage = observed.0.lock().unwrap();
         let usage = usage.as_ref().unwrap();
         assert_eq!(usage.model, case.model, "{}", case.name);
-        assert_eq!(usage.tokens_input, case.input, "{}", case.name);
+        assert_eq!(
+            [
+                usage.tokens_input,
+                usage.tokens_output,
+                usage.tokens_reasoning,
+                usage.tokens_cache_read,
+                usage.tokens_cache_write,
+            ],
+            [
+                case.input,
+                case.output,
+                case.reasoning,
+                case.cache_read,
+                case.cache_write,
+            ],
+            "{}: input, output, reasoning, cache read, cache write",
+            case.name
+        );
     }
 }
