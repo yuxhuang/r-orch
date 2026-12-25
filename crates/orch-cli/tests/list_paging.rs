@@ -2353,4 +2353,403 @@ mod bounded_replies {
             fixture.check_walk(listed, &["run_k", "run_e"]);
         }
     }
+
+    mod shortened_tasks {
+        use std::num::NonZeroU64;
+
+        use super::{
+            Authority, Cursor, Entity, EntityKind, ErrorBody, Harness, Id, Lane, ListFlags,
+            MAX_FRAME_BYTES, OpContext, Page, PageArgs, Position, RequestFrame3, Row, Session,
+            SessionMode, Sort, StorageExt, Task, Versioned, WALK_PAGE_LIMIT, caller_of_the_session,
+            dispatch_list_reply, ndjson, time,
+        };
+        use crate::owner;
+        use orch_cli::list_paging::order::Restored;
+        use orch_cli::list_paging::task::{TaskList, list_goal_tasks, list_tasks};
+        use orch_core::test_support::make_task;
+        use orch_domain::TaskStatus::{Done, InProgress, Todo};
+        use orch_proto::frame::RequestId;
+        use orch_proto::ops::Request;
+        use orch_proto::ops::args::{GoalTasksArgs, TaskListArgs};
+        use orch_proto::v3::page::{MAX_CURSOR_BYTES, Positioned};
+        use orch_proto::v3::response::OkFrame3;
+        use orch_proto::v3::revision::Revision;
+
+        struct Fixture {
+            harness: Harness,
+            rows: Vec<Row<Task>>,
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                const D1: &str = "2026-01-01T00:00:00.000Z";
+                const D2: &str = "2026-01-02T00:00:00.000Z";
+                const D3: &str = "2026-01-03T00:00:00.000Z";
+                let description = "\n\"\\é".repeat(50_000);
+                assert!(3 * description.len() < MAX_FRAME_BYTES);
+                let tasks: Vec<_> = [
+                    ("tsk_g", Todo, D3, "goal_a"),
+                    ("tsk_c", Todo, D2, "goal_a"),
+                    ("tsk_f", Todo, D2, "goal_b"),
+                    ("tsk_e", Todo, D2, "goal_a"),
+                    ("tsk_b", Done, D3, "goal_a"),
+                    ("tsk_d", InProgress, D1, "goal_b"),
+                    ("tsk_a", Todo, D1, "goal_a"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, status, updated_at, goal))| Task {
+                    id: id.into(),
+                    status,
+                    created_at: format!("2025-12-31T00:00:00.{index:03}Z"),
+                    updated_at: updated_at.into(),
+                    goal_id: Some(goal.into()),
+                    description: description.clone(),
+                    ..make_task()
+                })
+                .collect();
+                let harness = Harness::new(
+                    tasks
+                        .iter()
+                        .map(|task| Entity::Task(Box::new(task.clone())))
+                        .collect(),
+                )
+                .await;
+                let rows = harness
+                    .storage
+                    .transaction(owner(), Lane::Entities, move |unit| {
+                        let before = unit.get(EntityKind::Task, "tsk_c")?.unwrap();
+                        let moved = unit.move_to_end(EntityKind::Task, "tsk_c", before.revision)?;
+                        assert_eq!(moved.revision.get(), before.revision.get() + 1);
+                        tasks
+                            .into_iter()
+                            .map(|task| {
+                                let record = unit.get(EntityKind::Task, &task.id)?.unwrap();
+                                Ok(Versioned {
+                                    entity: Positioned {
+                                        entity: task,
+                                        position: Some(Position::new(record.position).unwrap()),
+                                    },
+                                    revision: Revision::new(record.revision.get()).unwrap(),
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .await
+                    .unwrap();
+                let fixture = Self { harness, rows };
+                assert!(
+                    fixture.row("tsk_f").entity.position < fixture.row("tsk_e").entity.position
+                        && fixture.row("tsk_e").entity.position
+                            < fixture.row("tsk_c").entity.position
+                );
+                fixture.check_frame_sizes();
+                fixture
+            }
+
+            fn row(&self, id: &str) -> &Row<Task> {
+                self.rows
+                    .iter()
+                    .find(|row| row.entity.entity.id == id)
+                    .unwrap()
+            }
+
+            fn check_frame_sizes(&self) {
+                let mut by_size: Vec<_> = self.rows.iter().collect();
+                by_size.sort_by_cached_key(|row| serde_json::to_vec(row).unwrap().len());
+                let frame_bytes = |rows: &[&Row<Task>], next_cursor| {
+                    let body = serde_json::value::to_raw_value(&Page {
+                        items: rows.to_vec(),
+                        next_cursor,
+                        total: None,
+                    })
+                    .unwrap();
+                    let frame = OkFrame3::applied(RequestId(NonZeroU64::MIN), body, 5);
+                    serde_json::to_vec(&frame).unwrap().len()
+                };
+                let reserve = Cursor::new("x".repeat(MAX_CURSOR_BYTES)).unwrap();
+                assert!(
+                    frame_bytes(&by_size[by_size.len() - 2..], Some(reserve)) <= MAX_FRAME_BYTES
+                );
+                assert!(frame_bytes(&by_size[..3], None) > MAX_FRAME_BYTES);
+            }
+
+            async fn read(
+                &self,
+                req: Request,
+                page: PageArgs,
+            ) -> Result<Page<Row<Task>>, ErrorBody> {
+                let frame = RequestFrame3 {
+                    id: RequestId(NonZeroU64::MIN),
+                    key: None,
+                    req,
+                    expected_revision: None,
+                    page: Some(page),
+                };
+                let wire = serde_json::to_value(frame).unwrap();
+
+                // The transport reassembles parts transparently. Check the
+                // dispatcher's framing on the same unchanged fixture as well.
+                let request = RequestFrame3::parse(&wire.to_string()).unwrap();
+                let session = OpContext::new(Session {
+                    caller: caller_of_the_session(),
+                    mode: SessionMode::Normal,
+                });
+                let authority = Authority {
+                    project: "p",
+                    caller: &owner(),
+                    session: Some(&session),
+                    lease: None,
+                };
+                let reply =
+                    dispatch_list_reply(&*self.harness.storage, &authority, &request, 5).await?;
+                let mut lines = reply.lines();
+                let line = lines.next().expect("one reply frame");
+                assert!(lines.next().is_none(), "no result parts");
+                let ok: OkFrame3 = ndjson::decode(&line).expect("single terminal success frame");
+                assert_eq!(ok.id, request.id);
+
+                let body = self.harness.read(wire).await?;
+                let received: Page<Row<Task>> = serde_json::from_str(&body).unwrap();
+                let framed: Page<Row<Task>> = serde_json::from_str(ok.ok.get()).unwrap();
+                // Each dispatch can issue the cursor at a different instant.
+                assert!(received.items == framed.items, "same page rows");
+                assert_eq!(received.total, framed.total);
+                assert_eq!(received.next_cursor.is_some(), framed.next_cursor.is_some());
+                Ok(received)
+            }
+
+            fn check_page(&self, page: &Page<Row<Task>>, ids: &[&str], has_next: bool) {
+                let found: Vec<_> = page
+                    .items
+                    .iter()
+                    .map(|row| row.entity.entity.id.as_str())
+                    .collect();
+                assert_eq!(found, ids, "rows of one page");
+                for (row, id) in page.items.iter().zip(ids) {
+                    let expected = self.row(id);
+                    assert!(
+                        row.entity.entity == expected.entity.entity,
+                        "whole task {id}"
+                    );
+                    assert_eq!(
+                        row.entity.position, expected.entity.position,
+                        "position of {id}"
+                    );
+                    assert_eq!(row.revision, expected.revision, "revision of {id}");
+                }
+                assert_eq!(page.total, None);
+                assert_eq!(page.next_cursor.is_some(), has_next);
+                if let Some(cursor) = &page.next_cursor {
+                    assert!(cursor.as_str().starts_with("01"), "storage cursor");
+                    assert!(time::open(cursor).is_err(), "untimed cursor");
+                }
+            }
+
+            fn check_walk(&self, listed: TaskList, ids: &[&str]) {
+                let TaskList::All(Restored::Legacy(tasks)) = listed else {
+                    panic!("expected the complete list in legacy order")
+                };
+                assert_eq!(
+                    tasks
+                        .iter()
+                        .map(|task| task.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ids
+                );
+                for (task, id) in tasks.iter().zip(ids) {
+                    assert!(task == &self.row(id).entity.entity, "whole task {id}");
+                }
+            }
+        }
+
+        fn check_request(page: &PageArgs, limit: u32, sort: Sort, resume: &Option<Cursor>) {
+            assert_eq!(page.limit, limit);
+            assert_eq!(page.sort, sort);
+            assert!(!page.with_count);
+            assert_eq!(&page.cursor, resume);
+        }
+
+        struct Walk<'a> {
+            fixture: &'a Fixture,
+            pages: &'a [&'a [&'a str]],
+            fetched: usize,
+            resume: Option<Cursor>,
+        }
+
+        impl<'a> Walk<'a> {
+            fn new(fixture: &'a Fixture, pages: &'a [&'a [&'a str]]) -> Self {
+                Self {
+                    fixture,
+                    pages,
+                    fetched: 0,
+                    resume: None,
+                }
+            }
+
+            async fn fetch(
+                &mut self,
+                req: Request,
+                page: PageArgs,
+            ) -> Result<Page<Row<Task>>, ErrorBody> {
+                let ids = self.pages.get(self.fetched).expect("unexpected fetch");
+                check_request(&page, WALK_PAGE_LIMIT, Sort::Id, &self.resume);
+                let answer = self.fixture.read(req, page).await?;
+                self.fetched += 1;
+                self.fixture
+                    .check_page(&answer, ids, self.fetched < self.pages.len());
+                self.resume.clone_from(&answer.next_cursor);
+                Ok(answer)
+            }
+
+            fn check_result(self, listed: TaskList, ids: &[&str]) {
+                assert_eq!(self.fetched, self.pages.len());
+                self.fixture.check_walk(listed, ids);
+            }
+        }
+
+        #[tokio::test]
+        async fn shortened_task_walk_resumes_id_pages_and_restores_legacy_order() {
+            let fixture = Fixture::new().await;
+            let mut walk = Walk::new(
+                &fixture,
+                &[
+                    &["tsk_a", "tsk_b"],
+                    &["tsk_c", "tsk_d"],
+                    &["tsk_e", "tsk_f"],
+                    &["tsk_g"],
+                ],
+            );
+            let filter = TaskListArgs {
+                status: None,
+                goal_id: None,
+            };
+            let listed = list_tasks(filter.clone(), ListFlags::default(), async |sent, page| {
+                assert_eq!(sent, filter);
+                walk.fetch(Request::TaskList(sent), page).await
+            })
+            .await
+            .unwrap();
+            walk.check_result(
+                listed,
+                &[
+                    "tsk_d", "tsk_g", "tsk_f", "tsk_e", "tsk_c", "tsk_a", "tsk_b",
+                ],
+            );
+        }
+
+        #[tokio::test]
+        async fn shortened_task_walk_keeps_the_status_filter_on_every_page() {
+            let fixture = Fixture::new().await;
+            let mut walk = Walk::new(
+                &fixture,
+                &[&["tsk_a", "tsk_c"], &["tsk_e", "tsk_f"], &["tsk_g"]],
+            );
+            let filter = TaskListArgs {
+                status: Some(Todo),
+                goal_id: None,
+            };
+            let listed = list_tasks(filter.clone(), ListFlags::default(), async |sent, page| {
+                assert_eq!(sent, filter);
+                walk.fetch(Request::TaskList(sent), page).await
+            })
+            .await
+            .unwrap();
+            walk.check_result(listed, &["tsk_g", "tsk_f", "tsk_e", "tsk_c", "tsk_a"]);
+        }
+
+        async fn explicit_pages(fixture: &Fixture, filter: TaskListArgs, pages: &[&[&str]]) {
+            let mut resume: Option<Cursor> = None;
+            for (index, ids) in pages.iter().enumerate() {
+                let flags = ListFlags {
+                    limit: Some(3),
+                    cursor: resume.as_ref().map(|cursor| cursor.as_str().to_owned()),
+                };
+                let mut fetched = None;
+                let listed = list_tasks(filter.clone(), flags, async |sent, page| {
+                    assert!(fetched.is_none(), "one fetch per explicit page");
+                    assert_eq!(sent, filter);
+                    check_request(&page, 3, Sort::Default, &resume);
+                    let answer = fixture.read(Request::TaskList(sent), page).await?;
+                    fixture.check_page(&answer, ids, index + 1 < pages.len());
+                    fetched = Some(Page {
+                        items: ids
+                            .iter()
+                            .map(|id| {
+                                let row = fixture.row(id);
+                                Versioned {
+                                    entity: row.entity.entity.clone(),
+                                    revision: row.revision,
+                                }
+                            })
+                            .collect(),
+                        next_cursor: answer.next_cursor.clone(),
+                        total: None,
+                    });
+                    Ok(answer)
+                })
+                .await
+                .unwrap();
+                let expected = fetched.expect("one explicit fetch");
+                resume.clone_from(&expected.next_cursor);
+                assert!(
+                    listed == TaskList::Page(expected),
+                    "explicit output keeps tasks, revisions and cursor"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn shortened_explicit_task_pages_resume_inside_the_default_order_tie() {
+            let fixture = Fixture::new().await;
+            explicit_pages(
+                &fixture,
+                TaskListArgs {
+                    status: None,
+                    goal_id: None,
+                },
+                &[
+                    &["tsk_d", "tsk_g"],
+                    &["tsk_f", "tsk_e"],
+                    &["tsk_c", "tsk_a"],
+                    &["tsk_b"],
+                ],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn shortened_explicit_task_pages_keep_the_status_filter_and_cursor() {
+            let fixture = Fixture::new().await;
+            explicit_pages(
+                &fixture,
+                TaskListArgs {
+                    status: Some(Todo),
+                    goal_id: None,
+                },
+                &[&["tsk_g", "tsk_f"], &["tsk_e", "tsk_c"], &["tsk_a"]],
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn shortened_goal_task_walk_keeps_the_goal_filter_and_restores_legacy_order() {
+            let fixture = Fixture::new().await;
+            let mut walk = Walk::new(
+                &fixture,
+                &[&["tsk_a", "tsk_b"], &["tsk_c", "tsk_e"], &["tsk_g"]],
+            );
+            let filter = GoalTasksArgs {
+                id: Id::new("goal_a").unwrap(),
+            };
+            let listed =
+                list_goal_tasks(filter.clone(), ListFlags::default(), async |sent, page| {
+                    assert_eq!(sent, filter);
+                    walk.fetch(Request::GoalTasks(sent), page).await
+                })
+                .await
+                .unwrap();
+            walk.check_result(listed, &["tsk_g", "tsk_e", "tsk_c", "tsk_a", "tsk_b"]);
+        }
+    }
 }

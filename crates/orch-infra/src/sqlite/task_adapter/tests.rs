@@ -132,12 +132,20 @@ impl Fixture<'_> {
         &self,
         work: impl FnOnce(&mut TaskWrite<'_, '_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.write_in("p", work)
+    }
+
+    fn write_in<T: Send + 'static>(
+        &self,
+        project: &'static str,
+        work: impl FnOnce(&mut TaskWrite<'_, '_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let (disk, state) = (self.disk.clone(), self.state.clone());
         submit(self.handle, move |tx| {
             let caller = owner();
             let sql = TaskSql {
                 tx,
-                project: "p",
+                project,
                 state,
                 source: FailureSource::Writer,
                 disk: &disk,
@@ -713,6 +721,187 @@ fn one_damaged_record_fails_the_whole_page_and_the_shared_state() {
             )]
         );
         assert!(fx.state.ensure_available().is_err());
+    });
+}
+
+/// The other project's one Task. It shares its ID with the row the continuation
+/// tests damage in `p`.
+fn namesake() -> Task {
+    Task {
+        title: "the other project's t3".into(),
+        ..task("t3", TaskStatus::Todo, 2, 3, None)
+    }
+}
+
+/// `p` holds `tasks()`, written in an order that is not the ID order, and `q`
+/// holds `namesake()`. In ID order at two rows a page, `t3` is page one's
+/// lookahead and the first record of page two, and `t4` follows it.
+fn seed_two_projects(fx: &Fixture<'_>) {
+    fx.seed(tasks());
+    fx.write_in("q", |write| write.create(namesake()).map(drop))
+        .unwrap();
+}
+
+fn seeded(id: &str) -> Entity {
+    Entity::Task(Box::new(
+        tasks().into_iter().find(|t| t.id == id).expect("seeded ID"),
+    ))
+}
+
+fn entities(page: &Page<Record>) -> Vec<Entity> {
+    page.items.iter().map(|r| r.entity.clone()).collect()
+}
+
+#[derive(Debug, PartialEq)]
+struct StoredRows {
+    /// Project, ID and native title.
+    headers: Vec<(String, String, String)>,
+    /// Project, ID, inline detail and its recorded hash.
+    details: Vec<(String, String, Option<String>, String)>,
+}
+
+/// Both projects' rows, read raw: nothing is hydrated, so looking cannot latch
+/// the state before the page under test. SQLite's structure and foreign key
+/// checks pass, so the damage is logical. A read-only handle skips `CHECK`
+/// constraints, and neither damage here touches one.
+fn stored_rows(fx: &Fixture<'_>) -> StoredRows {
+    fx.pool
+        .read(Instant::now() + Duration::from_secs(15), |tx| {
+            let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            assert_eq!(check, "ok");
+            assert!(!tx.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            let headers = tx
+                .prepare("SELECT project_id,id,title FROM tasks ORDER BY project_id,id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let details = tx
+                .prepare(
+                    "SELECT project_id,task_id,detail,detail_sha256 FROM task_details
+                     ORDER BY project_id,task_id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(StoredRows { headers, details })
+        })
+        .unwrap()
+}
+
+/// Page one is whole and latches nothing, though `t3` is its lookahead. The
+/// cursor it returned then fails on `t3`, and that latches the live reader.
+fn assert_page_two_fails_on_t3(fx: &Fixture<'_>, check: &str, locator: &str) {
+    let other = fx
+        .adapter
+        .list(
+            "q",
+            &filter(),
+            &request(Sort::Id, 2),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .unwrap();
+    assert_eq!(entities(&other), [Entity::Task(Box::new(namesake()))]);
+    assert_eq!((other.total, other.next_cursor), (Some(1), None));
+
+    let (last, following) = task_page_continuation(fx, &filter(), Sort::Id);
+    assert_eq!(last.seek(), [rusqlite::types::Value::Text("t2".into())]);
+    assert_eq!(following, [rusqlite::types::Value::Text("t3".into())]);
+    let first = fx.list(&filter(), &request(Sort::Id, 2)).unwrap();
+    assert_eq!(entities(&first), [seeded("t1"), seeded("t2")]);
+    assert_eq!(first.total, Some(9));
+    let token = first.next_cursor.expect("page one continues");
+    assert!(fx.state.failure().is_none());
+    fx.state.ensure_available().unwrap();
+
+    let error = fx.list(&filter(), &resumed(&token, Sort::Id)).unwrap_err();
+    let SqliteError::TaskCorrupt {
+        task,
+        check: found_check,
+        locator: found_locator,
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        (task.as_str(), *found_check, *found_locator),
+        ("t3", check, locator)
+    );
+    let failure = fx
+        .state
+        .failure()
+        .expect("page two corruption latches the live reader");
+    assert_eq!(failure.source, FailureSource::Reader);
+    assert_eq!(
+        failure.causes,
+        vec![(
+            crate::sqlite::Role::Operation,
+            crate::sqlite::FatalCause::LogicalCorruption
+        )]
+    );
+    assert!(fx.state.ensure_available().is_err());
+}
+
+#[test]
+fn an_undamaged_continuation_starts_at_the_lookahead_row_and_returns_each_record_once() {
+    scenario(1, |fx| {
+        seed_two_projects(fx);
+        let pages = fx.walk(&filter(), request(Sort::Id, 2));
+        assert_eq!(
+            pages.iter().map(Fixture::ids).collect::<Vec<_>>(),
+            [
+                vec!["t1", "t2"],
+                vec!["t3", "t4"],
+                vec!["t5", "t6"],
+                vec!["t7", "t8"],
+                vec!["t9"],
+            ]
+        );
+        assert_eq!(entities(&pages[1]), [seeded("t3"), seeded("t4")]);
+        fx.state.ensure_available().unwrap();
+    });
+}
+
+#[test]
+fn a_detail_first_missing_on_page_two_fails_that_page_and_latches_the_live_reader() {
+    scenario(1, |fx| {
+        seed_two_projects(fx);
+        let mut expected = stored_rows(fx);
+        let deleted = submit(fx.handle, |tx| {
+            Ok(tx.execute(
+                "DELETE FROM task_details WHERE project_id = 'p' AND task_id = 't3'",
+                [],
+            )?)
+        })
+        .unwrap();
+        assert_eq!(deleted, 1);
+        expected
+            .details
+            .retain(|(project, id, ..)| (project.as_str(), id.as_str()) != ("p", "t3"));
+        assert_eq!(stored_rows(fx), expected);
+
+        assert_page_two_fails_on_t3(fx, "detail missing", "detail");
+    });
+}
+
+#[test]
+fn a_native_title_first_drifted_on_page_two_fails_that_page_and_latches_the_live_reader() {
+    scenario(1, |fx| {
+        seed_two_projects(fx);
+        let mut expected = stored_rows(fx);
+        let updated = submit(fx.handle, |tx| {
+            Ok(tx.execute(
+                "UPDATE tasks SET title = 'drifted native title' WHERE project_id = 'p' AND id = 't3'",
+                [],
+            )?)
+        })
+        .unwrap();
+        assert_eq!(updated, 1);
+        for (project, id, title) in &mut expected.headers {
+            if (project.as_str(), id.as_str()) == ("p", "t3") {
+                *title = "drifted native title".into();
+            }
+        }
+        assert_eq!(stored_rows(fx), expected);
+
+        assert_page_two_fails_on_t3(fx, "projection", "title");
     });
 }
 
