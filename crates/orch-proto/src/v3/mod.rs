@@ -26,6 +26,7 @@
 //! are only named, in [`FUTURE_OPERATIONS`], so that the rules above are checked
 //! against them before their argument and result types exist.
 
+pub mod db_status;
 pub mod key;
 pub mod page;
 pub mod request;

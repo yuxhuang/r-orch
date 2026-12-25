@@ -1,0 +1,215 @@
+//! Inactive `db.status` session binding (T22, R52–R54): `db.status` is not
+//! registered and no connection reaches this.
+//!
+//! It adds no rule of its own. The session entry decides under
+//! [`DaemonOperation::ReadDbStatus`], and only an admitted call runs the factory
+//! that may open and read storage. A further narrowing of the frontends, such as
+//! to the command line alone, is its caller's to make.
+
+use orch_core::store::{Caller, Principal};
+use orch_proto::error::ErrorBody;
+
+use super::session::{Authenticated, Served, enter};
+use super::{Authority, DaemonOperation, Subject};
+use crate::ops::OpContext;
+
+/// The owner the schema seeds and the importer writes as.
+const LOCAL_OWNER: &str = "local_owner";
+
+/// The `db.status` authority of one connection. It is bound when it is made,
+/// holds no lease and cannot be bound again.
+pub(crate) struct DbStatusBinding {
+    authenticated: Option<Authenticated>,
+}
+
+impl DbStatusBinding {
+    /// For the connection's owner, once it has made its own checks of the peer.
+    /// `project` is the served one: nothing the peer declares or sends chooses
+    /// the identity or the project.
+    pub(crate) fn local_owner(connection: &OpContext, project: &str) -> Self {
+        Self {
+            authenticated: Some(Authenticated {
+                session_id: connection.session_id,
+                caller: Caller {
+                    principal: Principal::Owner {
+                        identity: LOCAL_OWNER.into(),
+                    },
+                    project: project.into(),
+                },
+                lease: None,
+            }),
+        }
+    }
+
+    /// For the connection's owner, when the connection ends.
+    pub(crate) fn retire(&mut self) {
+        self.authenticated = None;
+    }
+
+    /// `open` runs once for an admitted call, with the authority the matrix
+    /// admitted, and not at all for a refused one.
+    pub(crate) fn admit<'a, T>(
+        &'a self,
+        project: &'a str,
+        connection: &'a OpContext,
+        open: impl FnOnce(Authority<'a>) -> T,
+    ) -> Result<T, ErrorBody> {
+        // No lease is served, so no expiry is checked and the time is not read.
+        let served = Served {
+            project,
+            lease: None,
+            now_ms: 0,
+        };
+        enter(
+            &served,
+            connection,
+            self.authenticated.as_ref(),
+            Subject::Daemon(DaemonOperation::ReadDbStatus),
+            open,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_core::store::{Caller, Principal};
+    use orch_proto::frame::RequestId;
+    use orch_proto::handshake::{CallerKind, SessionMode};
+    use orch_proto::ops::OpClass;
+
+    use super::*;
+    use crate::ops::authorization::tests::{PROJECT, assert_refused, owner, session, task, worker};
+
+    const MODES: [SessionMode; 3] = [
+        SessionMode::Normal,
+        SessionMode::ReadOnly,
+        SessionMode::AllowDestructive,
+    ];
+
+    fn local_owner() -> Caller {
+        Caller {
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+            project: PROJECT.into(),
+        }
+    }
+
+    fn cli() -> OpContext {
+        session(CallerKind::Cli, SessionMode::Normal)
+    }
+
+    /// A record the binding would not make for itself.
+    fn injected(connection: &OpContext, caller: Caller) -> DbStatusBinding {
+        DbStatusBinding {
+            authenticated: Some(Authenticated {
+                session_id: connection.session_id,
+                caller,
+                lease: None,
+            }),
+        }
+    }
+
+    /// The entry refuses and never calls the factory, so nothing is opened or read.
+    #[track_caller]
+    fn assert_no_factory(
+        binding: &DbStatusBinding,
+        project: &str,
+        connection: &OpContext,
+        what: &str,
+    ) {
+        let mut calls = 0;
+        let result = binding.admit(project, connection, |_| calls += 1);
+        assert_eq!(calls, 0, "{what} reached the factory");
+        assert_refused(result);
+    }
+
+    #[test]
+    fn the_command_line_and_the_dashboard_enter_once_as_local_owner_with_no_lease() {
+        for kind in [CallerKind::Cli, CallerKind::Tui] {
+            for mode in MODES {
+                // Printed for the case that fails.
+                println!("{kind:?}, {mode:?}");
+                let connection = session(kind, mode);
+                let binding = DbStatusBinding::local_owner(&connection, PROJECT);
+                let mut admitted = Vec::new();
+                for request in [1, 2] {
+                    let request = connection.for_request(
+                        RequestId(request.try_into().unwrap()),
+                        OpClass::Read,
+                        None,
+                    );
+                    binding
+                        .admit(PROJECT, &request, |authority| {
+                            assert!(authority.lease.is_none());
+                            admitted.push(authority.caller.clone());
+                        })
+                        .unwrap();
+                }
+                assert_eq!(admitted, [local_owner(), local_owner()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_declared_web_agent_or_mcp_session_reaches_no_factory() {
+        for kind in [CallerKind::Web, CallerKind::Agent, CallerKind::Mcp] {
+            for mode in MODES {
+                let connection = session(kind, mode);
+                let binding = DbStatusBinding::local_owner(&connection, PROJECT);
+                assert_no_factory(
+                    &binding,
+                    PROJECT,
+                    &connection,
+                    &format!("{kind:?}, {mode:?}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_worker_or_task_record_reaches_no_factory() {
+        let connection = cli();
+        for (what, caller) in [("a worker", worker()), ("a task", task())] {
+            assert_no_factory(&injected(&connection, caller), PROJECT, &connection, what);
+        }
+    }
+
+    #[test]
+    fn another_project_reaches_no_factory() {
+        let connection = cli();
+        let here = DbStatusBinding::local_owner(&connection, PROJECT);
+        assert_no_factory(&here, "other", &connection, "another served project");
+        let elsewhere = DbStatusBinding::local_owner(&connection, "other");
+        assert_no_factory(
+            &elsewhere,
+            PROJECT,
+            &connection,
+            "a binding for another project",
+        );
+        let foreign = injected(&connection, owner("other"));
+        assert_no_factory(
+            &foreign,
+            PROJECT,
+            &connection,
+            "an owner of another project",
+        );
+    }
+
+    #[test]
+    fn the_binding_of_another_connection_reaches_no_factory() {
+        let binding = DbStatusBinding::local_owner(&cli(), PROJECT);
+        assert_no_factory(&binding, PROJECT, &cli(), "another connection");
+    }
+
+    #[test]
+    fn a_retired_binding_reaches_no_factory() {
+        let connection = cli();
+        let mut binding = DbStatusBinding::local_owner(&connection, PROJECT);
+        binding.admit(PROJECT, &connection, |_| ()).unwrap();
+        binding.retire();
+        assert_no_factory(&binding, PROJECT, &connection, "retired");
+        binding.retire();
+        assert_no_factory(&binding, PROJECT, &connection, "retired twice");
+    }
+}
