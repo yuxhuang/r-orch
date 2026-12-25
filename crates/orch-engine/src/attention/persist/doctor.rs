@@ -98,8 +98,11 @@ async fn walk<I: AttentionRead + ?Sized>(
         let page = page?;
         // A store hands out a cursor only after seeing an item past the page, in
         // the same snapshot. An empty page on either side of one could undercount
-        // the queue or never end the walk.
-        if page.items.is_empty() && (after.is_some() || page.next.is_some()) {
+        // the queue or never end the walk. A page over the requested size is
+        // refused whole, before any of its rows is delivered.
+        if page.items.len() > MAX_ATTENTION_PAGE
+            || page.items.is_empty() && (after.is_some() || page.next.is_some())
+        {
             return Err(StoreError::InvalidCursor);
         }
         for row in page.items {
@@ -646,6 +649,49 @@ mod tests {
             assert!(expected, "{case}: {error:?}");
             assert_eq!(snapshots, 1, "{case}");
             assert_eq!(source.requests.lock().unwrap().len(), requests, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_page_is_refused_before_delivery_and_without_restart() {
+        for resume in [false, true] {
+            let after = if resume { next(DAEMON, 1) } else { None };
+            let first_id = if resume { 2 } else { 1 };
+            // Valid ascending rows and no cursor, so only the size is wrong.
+            let oversized = (first_id..=first_id + MAX_ATTENTION_PAGE as u64)
+                .map(|id| row(id, workspaces(&format!("p{id}"))))
+                .collect();
+            let mut pages = Vec::new();
+            if resume {
+                pages.push(page(vec![row(1, data_directory())], after.clone()));
+            }
+            pages.push(page(oversized, None));
+            let source = Scripted::new(pages);
+            let mut snapshots = 0;
+            let mut delivered = Vec::new();
+
+            let result = read_open_with(
+                async || {
+                    snapshots += 1;
+                    Ok((DAEMON.to_string(), &source))
+                },
+                // Records outside the attempt's listing, so a row handed over
+                // and later discarded still shows.
+                |_: &mut (), id, _| delivered.push(id),
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(StoreError::InvalidCursor)),
+                "resume {resume}: {result:?}"
+            );
+            assert_eq!(snapshots, 1, "resume {resume}");
+            assert_eq!(delivered, if resume { &[1][..] } else { &[] });
+            let mut requests = vec![(AttentionFilter::Open, None, MAX_ATTENTION_PAGE)];
+            if resume {
+                requests.push((AttentionFilter::Open, after, MAX_ATTENTION_PAGE));
+            }
+            assert_eq!(*source.requests.lock().unwrap(), requests);
         }
     }
 
