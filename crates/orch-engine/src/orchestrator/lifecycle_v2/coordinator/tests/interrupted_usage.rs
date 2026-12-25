@@ -989,15 +989,38 @@ async fn a_failure_with_no_pi_report_keeps_unknown_counters_and_the_requested_mo
 
 #[tokio::test]
 async fn reported_terminal_outcomes_file() {
-    assert_reported_terminal_outcomes("file").await;
+    assert_reported_terminal_outcomes("file", Some(0)).await;
 }
 
 #[tokio::test]
 async fn reported_terminal_outcomes_sqlite() {
-    assert_reported_terminal_outcomes("sqlite").await;
+    assert_reported_terminal_outcomes("sqlite", Some(0)).await;
 }
 
-async fn assert_reported_terminal_outcomes(backend: &str) {
+#[tokio::test]
+async fn reported_terminal_outcomes_exit_one_file() {
+    assert_reported_terminal_outcomes("file", Some(1)).await;
+}
+
+#[tokio::test]
+async fn reported_terminal_outcomes_exit_one_sqlite() {
+    assert_reported_terminal_outcomes("sqlite", Some(1)).await;
+}
+
+#[tokio::test]
+async fn reported_terminal_outcomes_signalled_file() {
+    assert_reported_terminal_outcomes("file", None).await;
+}
+
+#[tokio::test]
+async fn reported_terminal_outcomes_signalled_sqlite() {
+    assert_reported_terminal_outcomes("sqlite", None).await;
+}
+
+/// Runs the fixture rows whose child exits with `exit_code`, or with `None`
+/// the rows whose child a signal kills. Each row is a real child process, so
+/// each ending is a separate test.
+async fn assert_reported_terminal_outcomes(backend: &str, exit_code: Option<i32>) {
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
@@ -1008,8 +1031,14 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
         failed: bool,
         #[serde(default)]
         exit_code: i32,
+        signal: Option<i32>,
+        error: Option<String>,
         model: Option<String>,
         input: Option<i64>,
+        output: Option<i64>,
+        reasoning: Option<i64>,
+        cache_read: Option<i64>,
+        cache_write: Option<i64>,
     }
 
     for line in include_str!(concat!(
@@ -1019,6 +1048,16 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
     .lines()
     {
         let case: Case = serde_json::from_str(line).unwrap();
+        assert!(
+            matches!((case.exit_code, case.signal), (0 | 1, None) | (0, Some(9))),
+            "{}",
+            case.name
+        );
+        // A child that a signal killed has no exit code.
+        let code = case.signal.is_none().then_some(case.exit_code);
+        if code != exit_code {
+            continue;
+        }
         let mut script = String::from("/bin/cat <<'REPORTS'\n");
         for report in &case.reports {
             script.push_str(&report.to_string());
@@ -1030,10 +1069,13 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
         } else {
             &case.adapter
         };
-        let body = format!(
-            "{script}printf '%s\\n' 'synthetic interrupted stream' >&2\nexit {}",
-            case.exit_code
-        );
+        // The shell's builtin kills only the fixture child itself, after its
+        // reports are written.
+        let ending = match case.signal {
+            Some(_) => "kill -KILL $$".to_owned(),
+            None => format!("exit {}", case.exit_code),
+        };
+        let body = format!("{script}printf '%s\\n' 'synthetic interrupted stream' >&2\n{ending}");
         let Seen {
             settled,
             replayed,
@@ -1046,7 +1088,14 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
         } else {
             RunStatus::Succeeded
         };
-        assert_eq!(exit.code, Some(case.exit_code), "{label}");
+        assert_eq!(
+            exit,
+            orch_core::process::ExitOutcome {
+                code,
+                signal: case.signal
+            },
+            "{label}"
+        );
         assert_eq!(settled.status, status, "{label}");
         assert_eq!(settled.retried, case.failed, "{label}");
         assert_eq!(settled.leases, 0, "{label}");
@@ -1061,17 +1110,36 @@ async fn assert_reported_terminal_outcomes(backend: &str) {
             Some(&case.diagnostic),
             "{label}"
         );
+        // The run's summary is the failure the collector settled on, not the
+        // provider payload above. An exit failure also carries the child's
+        // synthetic stderr tail, which is not part of the case.
+        let summary = settled.error.as_deref().map(|error| {
+            error
+                .split_once("\n--- ")
+                .map_or(error, |(message, _)| message)
+        });
+        assert_eq!(
+            summary,
+            case.error.as_deref().filter(|_| case.failed),
+            "{label}: run summary"
+        );
         let usage = settled.usage.unwrap();
         assert_eq!(
             usage.model.as_deref(),
             case.model.as_deref().or(Some(REQUESTED)),
             "{label}"
         );
-        // A report in this fixture states no token count or an input count only,
-        // so the other four stay unknown: never zero, never a copy of the input.
+        // A counter that no report states stays unknown: never zero, and never
+        // a copy of another counter.
         assert_eq!(
             counters(&usage),
-            [case.input, None, None, None, None],
+            [
+                case.input,
+                case.output,
+                case.reasoning,
+                case.cache_read,
+                case.cache_write
+            ],
             "{label}: input, output, reasoning, cache read, cache write"
         );
     }
