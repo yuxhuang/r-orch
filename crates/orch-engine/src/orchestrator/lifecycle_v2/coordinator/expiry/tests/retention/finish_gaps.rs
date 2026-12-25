@@ -249,11 +249,13 @@ async fn t16_same_run_settlement_waits_for_the_collected_finish() {
     for backend in STORES {
         let claim = claimed(backend).await;
         let fixture = diagnostic_fixture::Fixture::new("memory").await;
-        let owner = owner(&claim, spool(&fixture).await);
+        let spool = spool(&fixture).await;
+        let owner = owner(&claim, spool.clone());
         let serial = Arc::new(tokio::sync::Mutex::new(()));
         let gate = Arc::new(FinishGate(serial.clone().lock_owned().await));
         let mut record = claim.record.clone();
         record.policy.remove_workspace = false;
+        let expected_status = record.outcome.status;
         let batch = collector(300);
         let retained = batch.share();
         let (observed, resume) = claim.storage.hold_read();
@@ -263,6 +265,9 @@ async fn t16_same_run_settlement_waits_for_the_collected_finish() {
             observed = within("the collected finish inventory", observed) => observed.unwrap(),
             result = &mut finish => panic!("finish ended before reading inventory: {result:?}"),
         }
+        // Only the worker should keep the gate while the inventory is held.
+        drop(finish);
+        drop(gate);
         let mut second_gate = Box::pin(serial.lock());
         assert!(futures::poll!(&mut second_gate).is_pending(), "{backend:?}");
         assert_eq!(
@@ -271,8 +276,6 @@ async fn t16_same_run_settlement_waits_for_the_collected_finish() {
             "{backend:?}"
         );
         resume.send(()).unwrap();
-        assert_eq!(within("finish", finish).await, Ok(Disposition::Committed));
-        drop(gate);
         let second = async {
             let _gate = second_gate.await;
             claim.settle(&retained).await
@@ -281,11 +284,27 @@ async fn t16_same_run_settlement_waits_for_the_collected_finish() {
             within("second settlement", second).await,
             Err(StoreError::StaleEpoch)
         ));
-        owner.shutdown().await.unwrap();
+        let report = within("join the collected finish", owner.shutdown())
+            .await
+            .expect("join the finish owner");
+        assert_eq!(report.last_error, None, "{backend:?}");
+        assert_eq!(report.removed, 1, "{backend:?}");
         drop(owner);
-        let stored = claim.reopened().await;
+        let stored = within("reopen the finished run", claim.reopened()).await;
+        assert_eq!(stored.status, expected_status, "{backend:?}");
         assert_lines(&stored, 45, 300);
         assert_eq!(stored.leases, 0, "{backend:?}");
+        assert_eq!(
+            within(
+                "inspect the finish spool",
+                spool.traverse(&FinishTraversal::default())
+            )
+            .await
+            .expect("inspect the finish spool")
+            .pending,
+            0,
+            "{backend:?}"
+        );
     }
 }
 
