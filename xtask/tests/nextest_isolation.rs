@@ -366,6 +366,12 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        JOINED_SAVED_OFF,
+        Verdict::Scoped(
+            "the saved-off restart test uses assembly's own-UID fixture_root and calls open +             three times on its private directory. Its one runtime builder site reaches +             the production boot UUID and uptime reads used for elapsed time",
+        ),
+    ),
+    (
         "crates/orch-infra/src/import/event.rs",
         Verdict::Scoped(
             "the cfg(test) calibration child reads only this process's own \
@@ -944,6 +950,33 @@ const BACKUP_TESTS_OBSERVATIONS: &[&str] =
     &[r#"let limits = fs::read_to_string("/proc/self/limits").unwrap();"#];
 
 const NATIVE_STORAGE: &str = "crates/orch-infra/src/storage/v2.rs";
+const JOINED_SAVED_OFF: &str = "crates/orch-engine/src/container/assembly/joined_dispatch_tests.rs";
+
+// The assembly's readers are inventoried at their definitions. Check the
+// indirect entry sites explicitly before attributing them to a Scoped row.
+fn joined_runtime_observations(
+    path: &str,
+    lines: &[String],
+    direct: &[usize],
+    expected: &[(&str, usize)],
+) -> Vec<usize> {
+    assert!(
+        direct.is_empty(),
+        "{path}: unexpected direct isolation hits {direct:?}"
+    );
+    let mut found = Vec::new();
+    for &(site, count) in expected {
+        let sites: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(n, line)| line.trim().contains(site).then_some(n + 1))
+            .collect();
+        assert_eq!(sites.len(), count, "{path}: changed observation site {site}");
+        found.extend(sites);
+    }
+    found
+}
+
 const NATIVE_STORAGE_CFG: &str = r#"#[cfg(any(test, feature = "test-support"))]"#;
 const NATIVE_STORAGE_REGISTRIES: &[&str] = &[
     "    static STARTED: OnceLock<Mutex<Vec<Weak<DataDir>>>> = OnceLock::new();",
@@ -1289,6 +1322,18 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
         }
         if path == NATIVE_STORAGE {
             assert_native_storage_registry_scope(lines, &found);
+        }
+        if path == JOINED_SAVED_OFF {
+            found = joined_runtime_observations(
+                path,
+                lines,
+                &found,
+                &[
+                    ("fixture_root(", 1),
+                    ("let runtime = open(", 3),
+                    ("NativeRuntime::build(", 1),
+                ],
+            );
         }
         if path == BACKUP_TESTS {
             let observations: Vec<_> = found.iter().map(|&line| lines[line - 1].trim()).collect();
