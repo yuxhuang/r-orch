@@ -339,7 +339,7 @@ impl NativeRuntime {
         environment: EnvSnapshot,
         seams: super::EngineSeams,
     ) -> Result<Self> {
-        build(project_root, data, caller, image, environment, seams)
+        build_inactive_sqlite(project_root, data, caller, image, environment, seams)
             .await
             .map(|inner| Self {
                 inner: Arc::new(inner),
@@ -532,9 +532,6 @@ impl NativeRuntime {
 #[cfg(test)]
 pub(crate) use stop_tests::with_stop_test_runtime;
 
-#[cfg(test)]
-mod stop_tests;
-
 /// The persisted remote projection and controller id the outbound entry reads,
 /// injected here so the entry names no concrete store.
 struct PersistedRemote {
@@ -566,7 +563,7 @@ fn store_error(error: orch_core::store::StoreError) -> Error {
 /// Normal compiled construction, kept separate from FullEngine and its active
 /// file orchestrator. The caller already holds the exact exclusive DataDir.
 /// An installed absolute bootstrap image is mandatory; no PATH discovery.
-pub(crate) async fn build(
+pub(crate) async fn build_inactive_sqlite(
     project_root: PathBuf,
     data: Arc<DataDir>,
     caller: Caller,
@@ -1819,7 +1816,7 @@ mod tests {
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -1865,7 +1862,7 @@ mod tests {
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let path = root.path().join("data");
         let data = Arc::new(DataDir::acquire(&path, &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data.clone(),
             caller(),
@@ -2018,7 +2015,7 @@ mod tests {
             )
             .unwrap();
             let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-            let engine = build(
+            let engine = build_inactive_sqlite(
                 root.path().into(),
                 data,
                 caller(),
@@ -2159,7 +2156,7 @@ mod tests {
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -2213,7 +2210,7 @@ mod tests {
             identity: "worker".into(),
         };
         assert!(
-            build(
+            build_inactive_sqlite(
                 root.path().into(),
                 data.clone(),
                 denied,
@@ -2230,7 +2227,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            build(
+            build_inactive_sqlite(
                 root.path().into(),
                 data,
                 caller(),
@@ -2260,7 +2257,7 @@ defaults:
     max_turns: 7
 "#).unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -2461,7 +2458,7 @@ defaults:
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data.clone(),
             caller(),
@@ -2494,7 +2491,7 @@ defaults:
         drop(engine);
         drop(data);
         let data = reacquire(&root.path().join("data")).await;
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -2610,7 +2607,7 @@ defaults:
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -2659,7 +2656,7 @@ defaults:
         )
         .unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
-        let engine = build(
+        let engine = build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -2725,6 +2722,12 @@ mod outbound_tests;
 
 #[cfg(test)]
 mod workspace_tests;
+
+#[cfg(test)]
+mod joined_sqlite_tests;
+
+#[cfg(test)]
+mod stop_tests;
 
 #[cfg(test)]
 mod peer_runtime_tests {
@@ -3694,7 +3697,7 @@ mod peer_runtime_tests {
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data =
             Arc::new(DataDir::acquire(&root.path().join("data"), &super::tests::holder()).unwrap());
-        let engine = super::build(
+        let engine = super::build_inactive_sqlite(
             root.path().into(),
             data,
             caller(),
@@ -4050,7 +4053,7 @@ mod inbound_tests {
         /// The normal assembly over a data directory that may already hold
         /// rows, serving one admitted controller.
         async fn over(root: tempfile::TempDir, data: Arc<DataDir>, policy: ApprovalPolicy) -> Self {
-            let engine = build(
+            let engine = build_inactive_sqlite(
                 root.path().into(),
                 data,
                 caller(),
@@ -6186,7 +6189,7 @@ mod native_facade_tests {
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data =
             Arc::new(DataDir::acquire(&root.path().join("data"), &super::tests::holder()).unwrap());
-        let engine = super::build(
+        let engine = super::build_inactive_sqlite(
             root.path().into(),
             data,
             Caller {

@@ -28,7 +28,7 @@ use super::super::{Outcome, Request};
 use crate::{
     container::{
         EngineSeams,
-        assembly::{FileInactive, Inactive, build, build_file_native},
+        assembly::{FileInactive, Inactive, build_file_native, build_inactive_sqlite},
     },
     orchestrator::lifecycle_v2::{
         assembly::{Job, Lifecycle, Request as Dispatch, recovery_fixture},
@@ -214,7 +214,7 @@ impl Daemon {
         };
         match backend {
             Backend::Sqlite => {
-                let engine = build(
+                let engine = build_inactive_sqlite(
                     root.into(),
                     data,
                     caller(),
