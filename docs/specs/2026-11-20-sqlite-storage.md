@@ -9768,9 +9768,12 @@ The export of R80 writes this profile. Its writer is built and switched off, and
   ([RUSTSEC-2026-0068](https://rustsec.org/advisories/RUSTSEC-2026-0068.html)).
 - Its output passes this reader, with lengths on both sides of 8 GiB.
 
-R80 writes the archive to an unnamed file, syncs it, checks it with the import reader and only then links
-it to its name. Export reports this attempt as refused, durable, or linked with its directory entry
-unconfirmed. It never removes an entry at the destination.
+R80 writes the archive to an unnamed file, syncs it and checks it with the import reader before trying
+to link it at the requested name. A refusal means this attempt published nothing. Publication is durable
+once the link and sync of the opened destination directory succeed. Report publication as unconfirmed
+if the link succeeds and the directory sync fails, or if the link reports an error and the writer cannot
+establish from the staged inode that it has zero links. Retain the directory backup in both unconfirmed
+cases. Export leaves any entry at the destination in place.
 
 No release has written an archive in this format, so nothing binds it yet. The first export that ships does.
 
