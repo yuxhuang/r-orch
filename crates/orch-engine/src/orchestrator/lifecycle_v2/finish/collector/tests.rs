@@ -2,14 +2,19 @@
 //! counter, is the number that becomes durable, and is never given again.
 use super::*;
 use crate::container::diagnostic_fixture::Fixture;
+use crate::container::finish_spool::port::FinishTraversal;
+use crate::orchestrator::lifecycle_v2::assembly::recovery_fixture::OfflineDatabase;
 use crate::orchestrator::lifecycle_v2::finish::{
-    owner::{Disposition, Owner},
+    owner::{Disposition, Failure, Owner},
     owner_tests::{CommitFault, spool, synthetic_sqlite},
     tests::seed,
 };
 use orch_core::store::{StorageExt, events::EventGap};
 
 const MAX: u64 = i64::MAX as u64;
+/// The longest that one step of an unconfirmed drain or its finish may take, on
+/// the real clock.
+const WAIT: Duration = Duration::from_secs(10);
 const BACKENDS: [&str; 3] = ["memory", "file", "sqlite"];
 
 fn caller() -> Caller {
@@ -228,4 +233,147 @@ async fn an_unsettled_drain_keeps_its_numbers_and_a_resume_continues_above_them(
         owner.shutdown().await.unwrap();
         sql.close().await.unwrap();
     }
+}
+
+/// The drain's COMMIT answers unknown, its first readback is refused and storage
+/// stops before the next, so the drain never learns which it was. Its finish
+/// cannot settle on stopped storage and stays spooled. A later start replays it
+/// over what the database holds: `rows` from the drain's COMMIT, then `gaps`
+/// for what is missing.
+async fn replay_an_unconfirmed_drain(
+    fault: CommitFault,
+    rows: Vec<SequencedEvent>,
+    gaps: Vec<EventGap>,
+) {
+    let (_root, _data, sql, control) = synthetic_sqlite();
+    let mut record = seed(&sql).await;
+    let mut collector = Collector::default();
+    for seq in 1..=3 {
+        collector.push(numbered(seq).event).unwrap();
+    }
+    control.arm(fault).unwrap();
+    sql.fail_next_read();
+
+    // The next readback waits on this clock, which stands still while this task
+    // keeps yielding.
+    tokio::time::pause();
+    let mut drain = Box::pin(collector.drain(&sql, caller(), &mut record));
+    let limit = std::time::Instant::now() + WAIT;
+    while sql.read_fault_pending() {
+        assert!(std::time::Instant::now() < limit, "no readback was tried");
+        tokio::select! {
+            biased;
+            _ = &mut drain => panic!("the drain ended without a readback"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    // Armed again: any later readback would take it.
+    sql.fail_next_read();
+    // Closing stops storage on its first poll, before the drain's write can run.
+    tokio::time::resume();
+    let offline = tokio::time::timeout(WAIT, OfflineDatabase::close(sql.clone()))
+        .await
+        .expect("storage stops")
+        .unwrap();
+    assert!(
+        tokio::time::timeout(WAIT, drain)
+            .await
+            .expect("the drain ends")
+    );
+    assert!(sql.read_fault_pending(), "storage was read back again");
+    assert_eq!(record.last_event_number, Some(3));
+    assert_eq!(record.event_gaps, [(0, 3)]);
+
+    let f = Fixture::new("memory").await;
+    let owner = Owner::new(
+        Arc::new(sql.clone()),
+        spool(&f).await,
+        caller(),
+        record.lineage.clone(),
+    );
+    let waiter = tokio::spawn({
+        let (owner, record) = (owner.clone(), record.clone());
+        async move { owner.submit_collected(record, Collector::default()).await }
+    });
+    tokio::time::timeout(WAIT, async {
+        while !owner.holds_unconfirmed_finish(&record).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the finish is spooled");
+    tokio::time::timeout(WAIT, owner.shutdown())
+        .await
+        .expect("the owner stops")
+        .unwrap();
+    assert_eq!(waiter.await.unwrap(), Err(Failure::Stopped));
+    drop(owner);
+
+    // Reopened and not yet replayed: only the drain's own COMMIT shows.
+    let (sql, _) = offline.reopen(Default::default()).unwrap();
+    assert_eq!(
+        stored(&sql, &record.run, 0).await,
+        (rows.clone(), Vec::new())
+    );
+    let view = sql.read(caller()).await.unwrap();
+    assert!(view.read_run_result(&record.run).await.unwrap().is_none());
+    drop(view);
+
+    let spooled = spool(&f).await;
+    let owner = Owner::new(
+        Arc::new(sql.clone()),
+        spooled.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    // The first pass settles the record and changes the spool; the second
+    // examines what it left.
+    let report = tokio::time::timeout(WAIT, async {
+        owner.recover().await.unwrap();
+        owner.recover().await.unwrap()
+    })
+    .await
+    .expect("the replay ends");
+    assert!(report.claims_allowed(), "{report:?}");
+    let left = spooled.traverse(&FinishTraversal::default()).await.unwrap();
+    assert_eq!(left.pending, 0);
+    tokio::time::timeout(WAIT, owner.shutdown())
+        .await
+        .expect("the owner stops")
+        .unwrap();
+
+    // Reopened again: what the replay made durable.
+    let offline = OfflineDatabase::close(sql).await.unwrap();
+    let (sql, _) = offline.reopen(Default::default()).unwrap();
+    let view = sql.read(caller()).await.unwrap();
+    assert!(view.read_run_result(&record.run).await.unwrap().is_some());
+    drop(view);
+    assert_eq!(stored(&sql, &record.run, 0).await, (rows, gaps));
+    let mut next = resumed(&sql, &record.run, 0).await;
+    next.push(output("after")).unwrap();
+    assert_eq!(next.last_sequence(), 4);
+    sql.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_committed_drain_never_confirmed_is_replayed_as_rows_without_a_gap() {
+    replay_an_unconfirmed_drain(
+        CommitFault::CommittedUnknown,
+        (1..=3).map(numbered).collect(),
+        Vec::new(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_rolled_back_drain_never_confirmed_is_replayed_as_one_gap_without_rows() {
+    replay_an_unconfirmed_drain(
+        CommitFault::RolledBackUnknown,
+        Vec::new(),
+        vec![EventGap {
+            after_seq: 0,
+            dropped: 3,
+        }],
+    )
+    .await;
 }
