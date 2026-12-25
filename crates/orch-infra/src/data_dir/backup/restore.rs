@@ -3,10 +3,10 @@
 //! copy of those files that R138's second step makes.
 //!
 //! No restore is built and no command is connected. [`verify`] only reads. The
-//! caller parses the manifest (E487 agreed the shape; no reader of a full
-//! backup's manifest is built), keeps the tree stable and holds no SQLite
-//! connection on a file in it. A pass is not permission to restore. The restore
-//! that connects this still owes, among the rest of R138:
+//! caller holds the manifest's rows ([`manifest::read`] parses a full backup's),
+//! keeps the tree stable and holds no SQLite connection on a file in it. A pass
+//! is not permission to restore. The restore that connects this still owes,
+//! among the rest of R138:
 //!
 //! - Before anything is written: R117 on the backup's task ids and on the
 //!   project's workspaces.
@@ -26,6 +26,8 @@ use std::{
     fs::File,
     io::{self, Read, Write},
 };
+
+pub(crate) mod manifest;
 
 const DATABASE: &str = "orch.db";
 /// SQLite's database header holds `user_version`, big-endian, at offset 60.
