@@ -1024,3 +1024,506 @@ fn every_claim_field_and_the_first_pin_bind_the_proof() {
     proofs.pin(&caller(), &request, later, None, 1_000).unwrap();
     assert_eq!(reply(&mut proofs), Reply::StopUnconfirmed);
 }
+
+/// The collector over the storage's own custody owner and real SQLite: the
+/// cross-crate join of T16. Only a test names the storage type.
+mod owner_handoff {
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use orch_core::adapter::{AgentEvent, AgentEventKind};
+    use orch_core::store::events::{EventGap, SequencedEvent};
+    use orch_core::store::leases::Lease;
+    use orch_core::store::{Entity, Lane, ReadSnapshot, Result, Revision, Storage, StorageExt};
+    use orch_core::usage::UsageFeed;
+    use orch_domain::{AgentStatus, RunEvent, RunEventType, TaskStatus, WorkspaceMode};
+    use orch_infra::data_dir::DataDir;
+    use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
+    use orch_infra::sqlite::{CustodyClaim, RefusedRows, SqliteStorage, StorageOptions};
+    use serde_json::{Value, json};
+    use tokio::task::JoinHandle;
+
+    use super::{AGENT, TASK, WAIT, caller, holder};
+    use crate::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult};
+    use crate::orchestrator::collect::UsageSeed;
+    use crate::orchestrator::collect::custody::CustodyCollector;
+    use crate::orchestrator::collect::custody::buffer::{
+        AGGREGATE_BYTES, BATCH_BYTES, Budget, Claim, ClaimBuffer, Offered,
+    };
+    use crate::orchestrator::collect::custody::handle::{ClaimCustody, Handover, Refused};
+
+    const RUN: &str = "run_replay_owner";
+    const AT: &str = "2026-01-01T00:00:00.000Z";
+    /// Above what a row holds inline, so the payload is a file of its own.
+    const LARGE: usize = 100_000;
+    const PAUSE: Duration = Duration::from_millis(100);
+
+    /// What assembly would give the collector: one claim in the owner.
+    struct Handle {
+        claim: CustodyClaim,
+        project: String,
+        lease: Lease,
+    }
+
+    #[async_trait]
+    impl ClaimCustody for Handle {
+        fn number(&mut self) -> Option<u64> {
+            self.claim.number()
+        }
+
+        fn submit(&mut self, fragment: Handover) -> std::result::Result<(), Box<Refused>> {
+            match fragment {
+                Handover::Rows(rows) => self.claim.rows(rows).map_err(|refused| {
+                    let RefusedRows { error, rows } = *refused;
+                    let fragment = Handover::Rows(rows);
+                    Box::new(Refused { error, fragment })
+                }),
+                Handover::Lost(gap) => self.claim.lost(gap).map_err(|error| {
+                    let fragment = Handover::Lost(gap);
+                    Box::new(Refused { error, fragment })
+                }),
+            }
+        }
+
+        fn seal(&mut self) -> Result<()> {
+            self.claim.seal(&self.project, &self.lease)
+        }
+
+        async fn settled(&mut self) -> Result<()> {
+            self.claim.settled().await
+        }
+    }
+
+    struct Running {
+        collector: CustodyCollector,
+        custody: Handle,
+        budget: Arc<Budget>,
+    }
+
+    impl Running {
+        fn say(&mut self, text: &str) -> Offered {
+            let event = AgentEvent::new(AgentEventKind::Output, AT, json!(text));
+            let run_event = RunEvent {
+                timestamp: AT.into(),
+                event_type: RunEventType::AgentOutput,
+                data: Value::String(text.into()),
+            };
+            self.collector
+                .receive(&mut self.custody, &event, run_event)
+                .unwrap()
+        }
+
+        async fn drain(&mut self) -> Result<()> {
+            self.collector.drain(&mut self.custody).await
+        }
+    }
+
+    /// Wait, with the outer bound, for what another task or thread will do.
+    async fn until(done: impl Fn() -> bool) {
+        tokio::time::timeout(WAIT, async {
+            while !done() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the other side gets there");
+    }
+
+    /// One physical reader, so that a test decides who has it.
+    fn one_reader() -> StorageOptions {
+        StorageOptions {
+            read_connections: 1,
+            snapshot_idle: Duration::from_secs(60),
+            ..StorageOptions::default()
+        }
+    }
+
+    /// One claimed run in a storage of its own.
+    struct Claimed {
+        _root: tempfile::TempDir,
+        storage: SqliteStorage,
+        faults: CommitControl,
+        lease: Lease,
+    }
+
+    impl Claimed {
+        async fn new() -> Self {
+            Self::with(StorageOptions::default()).await
+        }
+
+        async fn with(options: StorageOptions) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let data = DataDir::acquire(&root.path().join("data"), &holder()).unwrap();
+            let (storage, faults) = test_support::open(Arc::new(data), options).unwrap();
+            storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let mut agent = orch_core::test_support::make_agent();
+                    agent.id = AGENT.into();
+                    agent.status = AgentStatus::Idle;
+                    agent.current_task = None;
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = TASK.into();
+                    task.status = TaskStatus::Todo;
+                    task.attempts = 0;
+                    task.assignee = None;
+                    task.workspace_mode = Some(WorkspaceMode::Shared);
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let request = ClaimRequest {
+                task_id: TASK.into(),
+                task_revision: Revision::ONE,
+                agent_id: AGENT.into(),
+                agent_revision: Revision::ONE,
+                run_id: RUN.into(),
+                now_ms: 1_000,
+            };
+            let claimed = claim_v2::claim(&storage, caller(), request).await.unwrap();
+            let ClaimResult::Reserved { lease, .. } = claimed else {
+                panic!("{claimed:?}");
+            };
+            Self {
+                _root: root,
+                storage,
+                faults,
+                lease,
+            }
+        }
+
+        /// The run's collector, resumed at `high`, over the storage's owner.
+        fn run(&self, high: u64) -> Running {
+            self.resumed(high, high)
+        }
+
+        /// The owner's counter resumed at `stored`, the collector at `after`.
+        fn resumed(&self, stored: u64, after: u64) -> Running {
+            let claim = self
+                .storage
+                .custody_owner()
+                .unwrap()
+                .claim(&caller(), &self.lease, stored)
+                .unwrap();
+            let budget = Budget::new(AGGREGATE_BYTES);
+            let claimed = Claim::new(&caller(), &self.lease);
+            let buffer = ClaimBuffer::new(claimed, budget.clone(), after);
+            let seed = UsageSeed {
+                adapter: "claude",
+                requested_model: None,
+                feed: UsageFeed::new("claude"),
+            };
+            Running {
+                collector: CustodyCollector::new(buffer, seed),
+                custody: Handle {
+                    claim,
+                    project: caller().project,
+                    lease: self.lease.clone(),
+                },
+                budget,
+            }
+        }
+
+        /// A pinned view, asked for until a reader takes it.
+        async fn view(&self) -> Box<dyn ReadSnapshot> {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    match self.storage.read(caller()).await {
+                        Ok(view) => return view,
+                        Err(_) => tokio::task::yield_now().await,
+                    }
+                }
+            })
+            .await
+            .expect("a reader comes free")
+        }
+
+        /// The run's stored numbers, each with the data of its row.
+        async fn stored(&self) -> Vec<(u64, Value)> {
+            let view = self.view().await;
+            let rows = view.read_events(RUN, 0, 1_000).await.unwrap();
+            rows.into_iter()
+                .map(|row| (row.seq, row.event.data))
+                .collect()
+        }
+
+        /// The run's stored numbers and gaps.
+        async fn coverage(&self) -> (Vec<u64>, Vec<(u64, u64)>) {
+            let view = self.view().await;
+            let rows = view.read_events(RUN, 0, 1_000).await.unwrap();
+            let gaps = view.read_event_gaps(RUN).await.unwrap();
+            let gaps = gaps.iter().map(|gap| (gap.after_seq, gap.dropped));
+            (rows.iter().map(|row| row.seq).collect(), gaps.collect())
+        }
+
+        /// Keep the writer in one transaction until the sender speaks.
+        async fn hold_writer(&self) -> (mpsc::Sender<()>, JoinHandle<Result<()>>) {
+            let storage = self.storage.clone();
+            let (entered, running) = tokio::sync::oneshot::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let held = tokio::spawn(async move {
+                storage
+                    .transaction(caller(), Lane::Entities, move |_| {
+                        let _ = entered.send(());
+                        let _ = released.recv_timeout(WAIT);
+                        Ok(())
+                    })
+                    .await
+            });
+            running.await.unwrap();
+            (release, held)
+        }
+    }
+
+    /// Numbers continue from the stored high, a line that cannot be kept
+    /// becomes a gap under its own number, and the cut ends intake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_collector_hands_its_numbers_to_the_one_owner() {
+        let fx = Claimed::new().await;
+        // A row an earlier writer stored. The high is still the caller's to
+        // supply: the owner reads none.
+        let lease = fx.lease.clone();
+        fx.storage
+            .transaction(caller(), Lane::Events, move |unit| {
+                let prior = SequencedEvent {
+                    seq: 40,
+                    event: RunEvent {
+                        timestamp: AT.into(),
+                        event_type: RunEventType::AgentOutput,
+                        data: json!("prior"),
+                    },
+                };
+                unit.append_events(RUN, &lease.lineage, lease.epoch, &[prior])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut run = fx.run(40);
+        // No second counter for the run, through any handle of the storage.
+        let handle = fx.storage.clone();
+        let owner = handle.custody_owner().unwrap();
+        assert!(std::ptr::eq(owner, fx.storage.custody_owner().unwrap()));
+        assert!(owner.claim(&caller(), &fx.lease, 40).is_err());
+
+        assert_eq!(run.say("first"), Offered::Retained);
+        assert_eq!(run.say(&"x".repeat(BATCH_BYTES)), Offered::Lost);
+        assert_eq!(run.say("third"), Offered::Retained);
+        run.drain().await.unwrap();
+        assert_eq!(fx.coverage().await, (vec![40, 41, 43], vec![(41, 1)]));
+        assert_eq!(run.collector.buffer_mut().pending_losses(), 0);
+
+        run.collector.cut(&mut run.custody).unwrap();
+        assert_eq!(run.say("late"), Offered::AfterCut);
+        run.drain().await.unwrap();
+        assert_eq!(fx.coverage().await, (vec![40, 41, 43], vec![(41, 1)]));
+        assert!(owner.close(Instant::now() + WAIT).await);
+    }
+
+    /// A wait dropped after admission withdraws nothing: the owner stores the
+    /// rows with nobody waiting, and the next drain hands over only the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_drain_loses_and_repeats_nothing() {
+        let fx = Claimed::new().await;
+        let mut run = fx.run(0);
+        let (release, held) = fx.hold_writer().await;
+        for text in ["one", "two", "three"] {
+            assert_eq!(run.say(text), Offered::Retained);
+        }
+        let admitted = run.custody.claim.admission_witness();
+        assert!(!admitted());
+        {
+            let mut drain = Box::pin(run.drain());
+            assert!(tokio::time::timeout(PAUSE, &mut drain).await.is_err());
+            // The producer holds the fragment; only then is the wait dropped.
+            until(admitted).await;
+        }
+        assert_eq!(run.say("four"), Offered::Retained);
+        assert!(tokio::time::timeout(PAUSE, run.drain()).await.is_err());
+        assert_eq!(fx.coverage().await, (vec![], vec![]));
+
+        release.send(()).unwrap();
+        // Only the writer's release matters, not the holding call's answer.
+        let _ = held.await.unwrap();
+        tokio::time::timeout(WAIT, async {
+            while fx.coverage().await.0 != [1, 2, 3] {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the owner carries the fragment with nobody waiting");
+        run.drain().await.unwrap();
+        assert_eq!(fx.coverage().await, (vec![1, 2, 3, 4], vec![]));
+    }
+
+    /// The owner refuses a fragment while it still holds another. The collector
+    /// keeps the rows, their numbers and their charge, and delivers them once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_the_owner_refused_are_kept_and_stored_once() {
+        let fx = Claimed::new().await;
+        // Number 1 goes to the owner beside the collector, so that the owner is
+        // busy when the collector's rows reach it.
+        let mut run = fx.resumed(0, 1);
+        let (release, held) = fx.hold_writer().await;
+        assert_eq!(run.custody.claim.number(), Some(1));
+        let first = EventGap {
+            after_seq: 0,
+            dropped: 1,
+        };
+        run.custody.claim.lost(first).unwrap();
+        for text in ["two", "three"] {
+            assert_eq!(run.say(text), Offered::Retained);
+        }
+        let charged = run.budget.used();
+        assert!(charged > 0);
+        for _ in 0..2 {
+            assert!(run.drain().await.is_err());
+            assert_eq!(run.budget.used(), charged);
+        }
+        assert_eq!(fx.coverage().await, (vec![], vec![]));
+
+        release.send(()).unwrap();
+        let _ = held.await.unwrap();
+        run.custody.claim.settled().await.unwrap();
+        assert_eq!(fx.coverage().await, (vec![], vec![(0, 1)]));
+
+        run.drain().await.unwrap();
+        run.drain().await.unwrap();
+        let expected = vec![(2, json!("two")), (3, json!("three"))];
+        assert_eq!(fx.stored().await, expected);
+        assert_eq!(fx.coverage().await, (vec![2, 3], vec![(0, 1)]));
+        assert_eq!(run.budget.used(), 0);
+    }
+
+    /// The commit's reply is lost and the first reread fails. The same plan is
+    /// read again and finds the row or its absence: the row once or one gap,
+    /// and the charge held until then.
+    async fn a_failed_first_reread(fault: CommitFault, rows: &[u64], gaps: &[(u64, u64)]) {
+        let fx = Claimed::new().await;
+        let mut run = fx.run(0);
+        // One row is one statement, which the producer's 20 ms cut cannot
+        // divide: the commit that meets the fault holds the complete unit.
+        let large = "x".repeat(LARGE);
+        assert_eq!(run.say(&large), Offered::Retained);
+        let budget = run.budget.clone();
+        fx.faults.arm(fault).unwrap();
+        fx.storage.fail_next_read();
+        let mut drain = Box::pin(run.drain());
+        // The failed read is looked for first each time, so the drain is not
+        // polled again once it is seen.
+        tokio::select! {
+            biased;
+            () = until(|| !fx.storage.read_fault_pending()) => {}
+            answer = &mut drain => panic!("no reread failed: {answer:?}"),
+        }
+        assert!(budget.used() > 0);
+        // A second fault meets the next COMMIT. A row that is there needs none
+        // before the follow-up; a missing one needs one for its gap, so there
+        // the fault is armed only after it.
+        let committed = matches!(fault, CommitFault::CommittedUnknown);
+        if committed {
+            fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        }
+        drain.await.unwrap();
+        if committed {
+            // No second COMMIT was attempted: the second fault still waits.
+            assert!(fx.faults.arm(CommitFault::CommittedUnknown).is_err());
+        } else {
+            fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        }
+
+        // An append made again would show here as a stored row and no gap.
+        let stored: Vec<_> = rows.iter().map(|&seq| (seq, json!(large))).collect();
+        assert_eq!(fx.stored().await, stored);
+        assert_eq!(fx.coverage().await, (rows.to_vec(), gaps.to_vec()));
+        assert_eq!(budget.used(), 0);
+        // The second reread answered: the producer lives on and the claim is
+        // not degraded. The next row meets the second fault and is stored.
+        assert_eq!(run.say("two"), Offered::Retained);
+        run.drain().await.unwrap();
+        fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        let mut rows = rows.to_vec();
+        rows.push(2);
+        assert_eq!(fx.coverage().await, (rows, gaps.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_reread_is_read_again_and_stores_nothing_twice() {
+        a_failed_first_reread(CommitFault::CommittedUnknown, &[1], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_reread_of_a_missing_row_ends_in_one_gap() {
+        a_failed_first_reread(CommitFault::RolledBackUnknown, &[], &[(0, 1)]).await;
+    }
+
+    /// No reread succeeds. The claim is then settled from what is stored:
+    /// committed rows stay, missing ones are one gap, and the charge is held
+    /// until one of the two is known.
+    async fn no_reread_succeeds(fault: CommitFault, rows: &[u64], gaps: &[(u64, u64)]) {
+        let fx = Claimed::with(one_reader()).await;
+        let mut run = fx.run(0);
+        for text in ["one", "two", "three"] {
+            assert_eq!(run.say(text), Offered::Retained);
+        }
+        let budget = run.budget.clone();
+        let held = fx.view().await;
+        fx.faults.arm(fault).unwrap();
+        // The first reread is refused by this fault, which shows that it was
+        // reached; the others get no reader.
+        fx.storage.fail_next_read();
+        let mut drain = Box::pin(run.drain());
+        // Submit once on the current-thread runtime, then leave the drain
+        // unpolled while the spawned task carries the fragment.
+        std::future::poll_fn(|cx| {
+            assert!(drain.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        until(|| !fx.storage.read_fault_pending()).await;
+        assert!(budget.used() > 0);
+        tokio::time::timeout(WAIT, drain).await.unwrap().unwrap();
+        drop(held);
+
+        assert_eq!(budget.used(), 0);
+        assert_eq!(fx.coverage().await, (rows.to_vec(), gaps.to_vec()));
+        // The producer ended with the last reread: what follows is a gap.
+        assert_eq!(run.say("four"), Offered::Retained);
+        run.drain().await.unwrap();
+        let mut gaps = gaps.to_vec();
+        gaps.push((3, 1));
+        assert_eq!(fx.coverage().await, (rows.to_vec(), gaps));
+    }
+
+    #[tokio::test]
+    async fn committed_rows_that_cannot_be_reread_are_not_covered() {
+        no_reread_succeeds(CommitFault::CommittedUnknown, &[1, 2, 3], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn missing_rows_that_cannot_be_reread_become_one_gap() {
+        no_reread_succeeds(CommitFault::RolledBackUnknown, &[], &[(0, 3)]).await;
+    }
+
+    /// The commit's reply is lost. The owner rereads: rows that are there stay
+    /// as they are, and rows that are not become one gap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_commit_reply_ends_in_rows_or_one_gap() {
+        for (fault, expected) in [
+            (CommitFault::CommittedUnknown, (vec![1, 2, 3], vec![])),
+            (CommitFault::RolledBackUnknown, (vec![], vec![(0, 3)])),
+        ] {
+            let fx = Claimed::new().await;
+            let mut run = fx.run(0);
+            for text in ["one", "two", "three"] {
+                assert_eq!(run.say(text), Offered::Retained);
+            }
+            fx.faults.arm(fault).unwrap();
+            run.drain().await.unwrap();
+            assert_eq!(fx.coverage().await, expected, "{fault:?}");
+            // A commit met the fault: a second arm is accepted.
+            fx.faults.arm(fault).unwrap();
+        }
+    }
+}

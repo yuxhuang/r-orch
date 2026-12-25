@@ -1,0 +1,283 @@
+//! The custody owner (T16): the one retained producer of a writer, each claim's
+//! inventory, and a task per handed-over fragment that carries it to rows or
+//! gaps whether or not anyone waits.
+//!
+//! Disabled: a storage hands out its one owner
+//! ([`SqliteStorage::custody_owner`]) and nothing in production asks for it. The
+//! release entry points of custody are not reachable through it.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::future::poll_fn;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use orch_core::store::events::{EventGap, SequencedEvent};
+use orch_core::store::leases::Lease;
+use orch_core::store::{Caller, Result, StoreError};
+use tokio::task::JoinHandle;
+
+use super::{Claim, Custody, Envelope, MAX_STORED, Span, settlement};
+use crate::sqlite::events::{EventProducer, EventProducerOptions, ProducerHeld};
+use crate::sqlite::{SqliteError, SqliteStorage, WriterHandle};
+
+/// The pause before a refused submission is made again.
+const FIRST_WAIT: Duration = Duration::from_millis(5);
+const LONGEST_WAIT: Duration = Duration::from_millis(100);
+
+fn backend(message: &str) -> StoreError {
+    StoreError::Backend(orch_core::Error::other(message.to_owned()))
+}
+
+/// Backend text goes no further.
+fn port(error: SqliteError) -> StoreError {
+    match error {
+        SqliteError::Store(error) => error,
+        _ => backend("SQLite custody failed"),
+    }
+}
+
+/// Rows refused before anything was taken, as they were handed over.
+#[derive(Debug)]
+pub struct RefusedRows {
+    pub error: StoreError,
+    pub rows: Vec<SequencedEvent>,
+}
+
+type Inventory = Arc<Mutex<Custody>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One for each storage. The storage, its writer and the producer built here
+/// serve every claim.
+pub struct CustodyOwner {
+    producer: Arc<EventProducer>,
+    writer: WriterHandle,
+    options: EventProducerOptions,
+    /// By project and run. An inventory stays here when its handle is dropped,
+    /// so no second counter can start for the run.
+    claims: Mutex<HashMap<(String, String), Inventory>>,
+}
+
+impl CustodyOwner {
+    /// `writer` must be the writer of `storage`. Needs a Tokio runtime. Outside
+    /// tests only the storage's accessor calls this. Refused once the writer
+    /// has had another producer.
+    pub(in crate::sqlite) fn new(
+        storage: SqliteStorage,
+        writer: WriterHandle,
+        options: EventProducerOptions,
+    ) -> std::result::Result<Self, ProducerHeld> {
+        Ok(Self {
+            producer: Arc::new(EventProducer::try_new(storage, options.clone())?),
+            writer,
+            options,
+            claims: Mutex::default(),
+        })
+    }
+
+    /// Take custody of one run. The caller was approved by the dispatcher,
+    /// `lease` is the stored one and `high` is the run's stored high. A run that
+    /// this owner already holds is refused.
+    pub fn claim(&self, caller: &Caller, lease: &Lease, high: u64) -> Result<CustodyClaim> {
+        if high > MAX_STORED {
+            return Err(StoreError::Unrepresentable);
+        }
+        let mut claims = lock(&self.claims);
+        let key = (caller.project.clone(), lease.run.clone());
+        let Entry::Vacant(slot) = claims.entry(key) else {
+            return Err(backend("custody already holds this run"));
+        };
+        let claim = Claim {
+            caller: caller.clone(),
+            lease: lease.clone(),
+        };
+        let state = Arc::new(Mutex::new(Custody::from_stored(claim, high)));
+        slot.insert(state.clone());
+        Ok(CustodyClaim {
+            state,
+            producer: self.producer.clone(),
+            writer: self.writer.clone(),
+            envelope: Envelope::for_producer(&self.options),
+            driving: None,
+        })
+    }
+
+    /// Stop intake and end the producer by `deadline`. What claims hand over
+    /// afterwards is covered by gaps. `true`: this call saw the drain complete
+    /// no later than `deadline`. `false`: it did not: the producer had to be
+    /// ended, had stopped on a failure, was seen too late, or an earlier call
+    /// had taken it. After either answer the writer admits no other producer.
+    pub async fn close(&self, deadline: Instant) -> bool {
+        self.producer.close_by(deadline).await
+    }
+}
+
+/// One claim's side of the owner. It holds at most one fragment at a time.
+pub struct CustodyClaim {
+    pub(super) state: Inventory,
+    producer: Arc<EventProducer>,
+    writer: WriterHandle,
+    envelope: Envelope,
+    /// The task that carries the outstanding fragment, until its answer is read.
+    driving: Option<JoinHandle<Result<()>>>,
+}
+
+impl CustodyClaim {
+    /// The run's next number. `None` once no further number is given.
+    pub fn number(&mut self) -> Option<u64> {
+        lock(&self.state).number().1
+    }
+
+    /// Hand over the next rows in number order. A refusal means that nothing
+    /// was taken, and gives the rows back.
+    pub fn rows(&mut self, rows: Vec<SequencedEvent>) -> std::result::Result<(), Box<RefusedRows>> {
+        if let Err(error) = self.free() {
+            return Err(Box::new(RefusedRows { error, rows }));
+        }
+        {
+            let mut claim = lock(&self.state);
+            match claim.admits(&rows) {
+                Ok(Some(span)) => claim.take(&self.envelope, span, rows),
+                Ok(None) => {}
+                Err(error) => {
+                    let error = port(error);
+                    return Err(Box::new(RefusedRows { error, rows }));
+                }
+            }
+        }
+        self.drive();
+        Ok(())
+    }
+
+    /// Hand over the next interval that gets no row. An error means that nothing
+    /// was taken.
+    pub fn lost(&mut self, gap: EventGap) -> Result<()> {
+        self.free()?;
+        let first = gap.after_seq.saturating_add(1);
+        Span::new(first, gap.after_seq.saturating_add(gap.dropped))
+            .and_then(|span| lock(&self.state).loss(span))
+            .map_err(port)?;
+        self.drive();
+        Ok(())
+    }
+
+    fn free(&self) -> Result<()> {
+        if self.driving.is_some() {
+            return Err(backend("a custody fragment is still outstanding"));
+        }
+        Ok(())
+    }
+
+    /// For a test that must know the producer has admitted a piece and not yet
+    /// answered for it, while the claim's wait is borrowed elsewhere.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn admission_witness(&self) -> Box<dyn Fn() -> bool + Send> {
+        let state = self.state.clone();
+        Box::new(move || lock(&state).admitted.is_some())
+    }
+
+    /// The cut (E481), for the exact claim the release's precheck selected: a
+    /// number that the producer refused is not offered again.
+    pub fn seal(&mut self, project: &str, lease: &Lease) -> Result<()> {
+        lock(&self.state)
+            .join(Some((project, lease)))
+            .map(|_| ())
+            .map_err(port)
+    }
+
+    fn drive(&mut self) {
+        self.driving = Some(tokio::spawn(carry(
+            self.state.clone(),
+            self.producer.clone(),
+            self.writer.clone(),
+        )));
+    }
+
+    /// Wait until every number handed over has a row or a gap. Dropping the wait
+    /// withdraws nothing. After an error the inventory is still held, and the
+    /// next call tries again.
+    pub async fn settled(&mut self) -> Result<()> {
+        if self.driving.is_none() {
+            if lock(&self.state).idle() {
+                return Ok(());
+            }
+            self.drive();
+        }
+        let Some(driving) = self.driving.as_mut() else {
+            return Ok(());
+        };
+        let answer = driving.await;
+        self.driving = None;
+        answer.unwrap_or_else(|_| Err(backend("custody task did not finish")))
+    }
+}
+
+/// What the task of a fragment does next.
+enum Step {
+    Done,
+    Defect,
+    Receipt,
+    Settle(settlement::Plan),
+    /// The producer refused and the piece waits to be offered again.
+    Again,
+}
+
+impl Custody {
+    fn idle(&self) -> bool {
+        !self.defect
+            && self.admitted.is_none()
+            && self.coverage.is_none()
+            && self.pending.is_empty()
+    }
+
+    fn step(&self) -> Step {
+        if self.defect {
+            Step::Defect
+        } else if self.admitted.is_some() {
+            Step::Receipt
+        } else if let Some(plan) = self.fragment_plan() {
+            Step::Settle(plan)
+        } else if self.idle() {
+            Step::Done
+        } else {
+            Step::Again
+        }
+    }
+}
+
+async fn pause(wait: &mut Duration) {
+    tokio::time::sleep(*wait).await;
+    *wait = (*wait * 2).min(LONGEST_WAIT);
+}
+
+/// Carry one fragment to rows or gaps. The receipt and the inventory stay in the
+/// claim across every await, so an error here loses neither.
+async fn carry(state: Inventory, producer: Arc<EventProducer>, writer: WriterHandle) -> Result<()> {
+    let mut wait = FIRST_WAIT;
+    loop {
+        let step = {
+            let mut claim = lock(&state);
+            claim.drive(&producer);
+            claim.step()
+        };
+        match step {
+            Step::Done => return Ok(()),
+            Step::Defect => return Err(backend("custody coverage defect")),
+            Step::Receipt => poll_fn(|cx| lock(&state).poll_receipt(cx)).await,
+            Step::Settle(plan) => {
+                let writer = writer.clone();
+                match tokio::task::spawn_blocking(move || plan.settle(&writer)).await {
+                    Ok(Ok(proof)) => lock(&state).fragment_settled(proof).map_err(port)?,
+                    // Refused at the writer's door: nothing ran.
+                    Ok(Err(SqliteError::Overloaded)) => pause(&mut wait).await,
+                    Ok(Err(error)) => return Err(port(error)),
+                    Err(_) => return Err(backend("custody settlement did not finish")),
+                }
+            }
+            Step::Again => pause(&mut wait).await,
+        }
+    }
+}
