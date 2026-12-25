@@ -27,6 +27,15 @@ pub enum ConfinedError {
 
 pub type Result<T> = std::result::Result<T, ConfinedError>;
 
+/// The primary creation failure and the failure to prove durable rollback.
+#[derive(Debug, thiserror::Error)]
+#[error("{operation}; cleanup of {name:?} failed: {cleanup}")]
+pub(crate) struct OwnedDirRollback {
+    pub operation: ConfinedError,
+    pub cleanup: ConfinedError,
+    pub name: OsString,
+}
+
 /// Data-root reads allow snapshots made with hard links. Untrusted trees and
 /// in-place writes do not: a write could otherwise modify an outside inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +160,63 @@ impl ConfinedDir {
         })
     }
 
+    /// The owner's export directory (R80): the links in the path are followed
+    /// once, and everything after works from this descriptor. Not for a data
+    /// or project path.
+    pub(crate) fn open_following(path: &Path) -> io::Result<Self> {
+        let fd = open(
+            path,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOCTTY,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            file: File::from(fd),
+        })
+    }
+
+    /// The directory above this one; the file system root is above itself. On
+    /// Linux the handle only identifies, so a parent without read access opens.
+    pub(crate) fn parent_dir(&self) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        const HOLD: OFlag = OFlag::O_PATH;
+        #[cfg(not(target_os = "linux"))]
+        const HOLD: OFlag = OFlag::O_RDONLY;
+        let fd = openat(
+            &self.file,
+            "..",
+            HOLD | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self {
+            file: File::from(fd),
+        })
+    }
+
+    /// Whether any entry has this name. A link is not followed.
+    pub(crate) fn has_entry(&self, name: &OsStr) -> io::Result<bool> {
+        match fstatat(&self.file, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(nix::errno::Errno::ENOENT) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Make an unnamed file here and drop it, which leaves nothing behind.
+    pub(crate) fn try_unnamed_file(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            openat(
+                &self.file,
+                ".",
+                OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+                Mode::S_IRUSR | Mode::S_IWUSR,
+            )?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Create only the last component; its parent must already exist.
     pub fn create(root: &Path) -> Result<Self> {
         let parent = root
@@ -265,11 +331,17 @@ impl ConfinedDir {
                 if step == OwnedDirStep::Observe && OWNED_DIR_EXIT_AFTER_MKDIR.get() {
                     std::process::exit(73);
                 }
-                if OWNED_DIR_FAULT.get() != Some(step) {
+                let fault = match step {
+                    OwnedDirStep::Remove | OwnedDirStep::RemovalSync => &OWNED_DIR_ROLLBACK_FAULT,
+                    _ => &OWNED_DIR_FAULT,
+                };
+                if fault.get() != Some(step) {
                     return Ok(());
                 }
-                OWNED_DIR_FAULT.set(None);
-                Err(io::Error::other("injected directory failure"))
+                fault.set(None);
+                Err(io::Error::other(format!(
+                    "injected directory failure at {step:?}"
+                )))
             },
         )
     }
@@ -335,7 +407,7 @@ impl ConfinedDir {
                 Ok((dir, EntryIdentity::from_stat(held)))
             })();
             result.map_err(|failure| {
-                let remove = || -> Result<()> {
+                let removed = (|| -> Result<()> {
                     if let Some(held) = opened.as_ref() {
                         self.check_held_entry(name, held)?;
                     } else if let Some(made) = observed.as_ref() {
@@ -346,15 +418,21 @@ impl ConfinedDir {
                         }
                     }
                     // After mkdir, an unopened directory gets only an empty-only rmdir.
+                    #[cfg(test)]
+                    step(OwnedDirStep::Remove)?;
                     unlinkat(&self.file, name, UnlinkatFlags::RemoveDir)
                         .map_err(|e| error(name, e))?;
+                    #[cfg(test)]
+                    step(OwnedDirStep::RemovalSync)?;
                     self.sync()
-                };
-                match remove() {
+                })();
+                match removed {
                     Ok(()) => failure,
-                    Err(cleanup) => io::Error::other(format!(
-                        "{failure}; cleanup of {name:?} failed: {cleanup}"
-                    ))
+                    Err(cleanup) => io::Error::other(OwnedDirRollback {
+                        operation: failure,
+                        cleanup,
+                        name: name.to_owned(),
+                    })
                     .into(),
                 }
             })
@@ -1099,6 +1177,8 @@ pub(crate) enum OwnedDirStep {
     Chmod,
     Sync,
     ParentSync,
+    Remove,
+    RemovalSync,
 }
 
 #[cfg(test)]
@@ -1106,6 +1186,7 @@ thread_local! {
     pub(crate) static OWNED_DIR_EXIT_AFTER_MKDIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Fails the next `create_dir_owned` at this step after its mkdir.
     pub(crate) static OWNED_DIR_FAULT: std::cell::Cell<Option<OwnedDirStep>> = const { std::cell::Cell::new(None) };
+    pub(crate) static OWNED_DIR_ROLLBACK_FAULT: std::cell::Cell<Option<OwnedDirStep>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -2561,8 +2642,19 @@ mod tests {
             }
             Ok(())
         });
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("cleanup of"), "{error}");
+        let ConfinedError::Io(error) = result.unwrap_err() else {
+            panic!("rollback error lost its I/O wrapper");
+        };
+        let rollback = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<OwnedDirRollback>())
+            .expect("typed rollback error");
+        assert_eq!(rollback.name, "task");
+        assert_eq!(
+            rollback.operation.to_string(),
+            "injected observation failure"
+        );
+        assert!(matches!(rollback.cleanup, ConfinedError::Io(_)));
         assert_eq!(std::fs::read(path.join("canary")).unwrap(), b"collision");
     }
 

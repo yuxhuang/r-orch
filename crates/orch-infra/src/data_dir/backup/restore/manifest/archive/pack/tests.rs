@@ -436,6 +436,48 @@ fn publication_uncertainty_keeps_the_complete_readable_archive() {
 }
 
 #[test]
+fn a_failed_sync_of_the_linked_file_is_unconfirmed_and_stops_before_the_directory_sync() {
+    // With the name gone again, the staged inode has zero links: the failure
+    // still follows a successful link and must not turn into a refusal.
+    for gone in [false, true] {
+        let f = Fixture::new(&[]);
+        LINKED_SYNC_FAULT.set(Some(nix::libc::EIO));
+        PUBLICATION_FAULT.set(Some((PublicationPhase::DirectorySync, false)));
+        let mut seen = Vec::new();
+        let result = f
+            .probe(&mut |phase, _| {
+                if matches!(phase, Phase::BeforeLink | Phase::AfterLink) {
+                    let armed = LINKED_SYNC_FAULT.get().is_some();
+                    seen.push((phase, f.output().exists(), armed));
+                }
+                if gone && phase == Phase::AfterLink {
+                    fs::remove_file(f.output())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            seen,
+            [
+                (Phase::BeforeLink, false, true),
+                (Phase::AfterLink, true, true)
+            ]
+        );
+        let Publication::Unconfirmed(ConfinedError::Io(error)) = result.publication else {
+            panic!("lost the file sync failure: {:?}", result.publication)
+        };
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EIO));
+        assert!(LINKED_SYNC_FAULT.take().is_none());
+        // Still armed: the directory sync was never attempted.
+        assert!(PUBLICATION_FAULT.replace(None).is_some());
+        assert_eq!(f.output().exists(), !gone);
+        if !gone {
+            f.read_name();
+        }
+    }
+}
+
+#[test]
 fn failures_before_link_publish_nothing_and_readback_detects_changed_bytes() {
     for (phase, raw_error) in [
         (Phase::WritePayloads, nix::libc::EIO),
@@ -751,7 +793,8 @@ fn publication_child() {
     nix::sys::stat::umask(Mode::from_bits_truncate(mask));
     let action = std::env::var("PACK_TEST_ACTION").unwrap();
     if action == "after" {
-        // The existing hook exits at the real publication boundary, before sync.
+        // The existing hook exits after the link and the linked file's sync,
+        // before the directory sync.
         PUBLICATION_FAULT.set(Some((PublicationPhase::AfterLink, true)));
     }
     let result = pack_inner(
