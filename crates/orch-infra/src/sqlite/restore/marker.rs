@@ -153,12 +153,12 @@ impl Marker {
     }
 }
 
-fn is_hex(text: &str, length: usize) -> bool {
+pub(super) fn is_hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `YYYYmmddTHHMMSS.nnnnnnnnnZ`, as staging writes it.
-fn is_time(text: &str) -> bool {
+pub(super) fn is_time(text: &str) -> bool {
     text.len() == 26
         && text.bytes().enumerate().all(|(at, b)| match at {
             8 => b == b'T',
