@@ -1120,28 +1120,77 @@ fn a_later_copy_preserves_lookalikes_and_damaged_prior_backups() {
     manifest_matches(&backups.join(&later.directory), &later);
 }
 
-/// The restore's check takes exactly what the copy returns and publishes.
+/// Run the restore's check on the rows decoded from the published manifest's
+/// bytes. The product has no reader of a full backup's manifest yet.
+fn check_published_rows(root: &Path) -> std::result::Result<(), String> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(MANIFEST)).unwrap()).unwrap();
+    assert_eq!(manifest["kind"], "full");
+    let schema = manifest["schema_version"].as_u64().unwrap() as u32;
+    let files: Vec<_> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| restore::Entry {
+            name: file["name"].as_str().unwrap(),
+            size: file["size"].as_u64().unwrap(),
+            sha256: file["sha256"].as_str().unwrap(),
+        })
+        .collect();
+    let dir = ConfinedDir::open(root).unwrap();
+    restore::verify(&dir, restore::Kind::Full, schema, &files).map_err(|error| error.to_string())
+}
+
+/// The restore's check takes exactly what the copy publishes, and names the one
+/// file that a manifest row and its payload no longer agree on.
 #[test]
 fn the_restore_check_takes_the_copys_entries() {
     let f = Fixture::new();
-    let hash = f.create_blob(b"synthetic attachment");
+    let attached = b"synthetic attachment";
+    let hash = f.create_blob(attached);
     let writer = f.writer();
-    register(&writer, "p", &hash, b"synthetic attachment".len());
+    register(&writer, "p", &hash, attached.len());
     attachment(&writer, &hash);
     let copy = f.copy().unwrap();
     let root = f.backups().join(&copy.directory);
-    let dir = ConfinedDir::open(&root).unwrap();
-    let files: Vec<_> = copy
-        .files
-        .iter()
-        .map(|file| restore::Entry {
-            name: &file.name,
-            size: file.size,
-            sha256: &file.sha256,
-        })
-        .collect();
-    let verify = || restore::verify(&dir, restore::Kind::Full, copy.schema_version, &files);
-    verify().unwrap();
-    fs::write(root.join(blob_name(&hash)), b"synthetic attachmenT").unwrap();
-    assert!(verify().is_err());
+    let blob = blob_name(&hash);
+    let database = fs::read(root.join("orch.db")).unwrap();
+    let database_hash = BlobHash::of(&database).to_string();
+    let published = fs::read_to_string(root.join(MANIFEST)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&published).unwrap(),
+        serde_json::json!({"kind": "full", "schema_version": SCHEMA_VERSION, "files": [
+            {"name": blob, "size": attached.len(), "sha256": hash},
+            {"name": "orch.db", "size": database.len(), "sha256": database_hash},
+        ]})
+    );
+    check_published_rows(&root).unwrap();
+
+    // Only the database's stated hash changes. Every payload stays as published.
+    assert_eq!(published.matches(&database_hash).count(), 1);
+    let other = BlobHash::of(b"not the database").to_string();
+    fs::write(
+        root.join(MANIFEST),
+        published.replace(&database_hash, &other),
+    )
+    .unwrap();
+    assert_eq!(
+        check_published_rows(&root).unwrap_err(),
+        "invalid data location: backup refused: orch.db differs from the manifest in size or \
+         SHA-256"
+    );
+    assert_eq!(fs::read(root.join("orch.db")).unwrap(), database);
+    assert_eq!(fs::read(root.join(&blob)).unwrap(), attached);
+
+    // The published manifest again, over a payload of the same size.
+    fs::write(root.join(MANIFEST), &published).unwrap();
+    check_published_rows(&root).unwrap();
+    fs::write(root.join(&blob), b"synthetic attachmenT").unwrap();
+    assert_eq!(
+        check_published_rows(&root).unwrap_err(),
+        format!(
+            "invalid data location: backup refused: {blob} differs from the manifest in size or \
+             SHA-256"
+        )
+    );
 }
