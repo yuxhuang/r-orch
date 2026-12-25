@@ -1,0 +1,1 @@
+The inactive protocol 3 authorization matrix now admits the intent, event and scheduler-metrics operations that no request names only from the local command line or dashboard, so web server sessions are refused them like agent and MCP sessions; production requests still use protocol 2 and file storage.
