@@ -4,6 +4,8 @@ mod close_slot_tests;
 #[cfg(test)]
 mod containment_tests;
 mod daemon;
+mod due;
+pub use due::{DueJob, DueTimeStore};
 mod finish;
 mod import_batch;
 pub use import_batch::{ImportTaskSession, import_working_bytes};
