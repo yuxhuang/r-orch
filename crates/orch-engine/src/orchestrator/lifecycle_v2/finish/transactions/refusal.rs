@@ -446,13 +446,14 @@ async fn the_roots_event_gaps_are_judged_before_any_dependent() {
         );
         assert_eq!(state(s).await, before, "{kind}");
 
-        // The owner answers for the root's fault and announces nothing.
+        // The guarded owner subtracts this already recorded interval. The
+        // dependent's own refusal can now be reached, with no effects emitted.
         let (bus, seen) = listen();
         let storage = Submissions::over(f.storage.clone(), None);
         let owner = owner_over(storage.clone(), spool(&f).await, &record.lineage, &bus);
         assert_eq!(
             owner.submit(record).await,
-            Err(super::super::owner::Failure::Invalid),
+            Ok(Disposition::RecoveryRequired),
             "{kind}"
         );
         assert_eq!(storage.count(), 1, "{kind}");

@@ -1,5 +1,6 @@
 //! Owned lifecycle operations, inactive until the executable acceptance gate.
 use super::*;
+use crate::orchestrator::lifecycle_v2::coordinator::FinishGate;
 use crate::{
     container::finish_spool::port::{
         FinishSpool, FinishTraversal, SelectedFinish, SpoolError, StoredFinish,
@@ -458,8 +459,18 @@ impl Owner {
         self.capacity.clone().acquire_many_owned(32).await.unwrap()
     }
 
-    /// Only an ended/reaped supervisor may submit a finish. The trusted daemon
-    /// generation supplies current_lineage; it is not inferred from caller data.
+    /// Failed starts have no collector. Refuse gap data before admitting them.
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit_gap_free(
+        self: &Arc<Self>,
+        record: FinishRecord,
+    ) -> OwnedResult<Disposition> {
+        if !record.event_gaps.is_empty() {
+            return Err(Failure::Invalid);
+        }
+        self.submit_inner(record, None).await
+    }
+
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn submit(
         self: &Arc<Self>,
         record: FinishRecord,
@@ -467,11 +478,37 @@ impl Owner {
         self.submit_collected(record, super::collector::Collector::default())
             .await
     }
+
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn submit_collected(
         self: &Arc<Self>,
-        mut record: FinishRecord,
+        record: FinishRecord,
         collector: super::collector::Collector,
     ) -> OwnedResult<Disposition> {
+        self.submit_collected_gated(record, collector, &Arc::new(FinishGate::for_test().await))
+            .await
+    }
+
+    /// The ended/reaped supervisor's gate must survive the worker and its waiter.
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit_collected_gated(
+        self: &Arc<Self>,
+        record: FinishRecord,
+        collector: super::collector::Collector,
+        gate: &Arc<FinishGate>,
+    ) -> OwnedResult<Disposition> {
+        self.submit_inner(record, Some((collector, gate.clone())))
+            .await
+    }
+
+    async fn submit_inner(
+        self: &Arc<Self>,
+        mut record: FinishRecord,
+        collected: Option<(super::collector::Collector, Arc<FinishGate>)>,
+    ) -> OwnedResult<Disposition> {
+        let (collector, gate) = match collected {
+            Some((collector, gate)) => (collector, Some(gate)),
+            None => (super::collector::Collector::default(), None),
+        };
         self.state.lock().await.used = true;
         replay::bound_summary(&mut record.result);
         // Only a stored record may lack decision provenance: absence is the
@@ -572,7 +609,7 @@ impl Owner {
                     .expect("admitted record")
                     .record = record.clone();
             }
-            let result = owner.live(record).await;
+            let result = owner.live(record, gate.as_deref()).await;
             let mut state = owner.state.lock().await;
             state.report.active -= 1;
             if let Err(error) = result {
@@ -704,7 +741,11 @@ impl Owner {
         published
     }
 
-    async fn live(&self, record: FinishRecord) -> OwnedResult<Disposition> {
+    async fn live(
+        &self,
+        record: FinishRecord,
+        gate: Option<&FinishGate>,
+    ) -> OwnedResult<Disposition> {
         let previous = self
             .state
             .lock()
@@ -733,7 +774,7 @@ impl Owner {
         };
         let disposition = match previous {
             Some(d) => d, // never resubmit a known committed finish to get a token
-            None => self.apply(&record).await?,
+            None => self.apply(&record, gate).await?,
         };
         if matches!(
             disposition,
@@ -849,7 +890,14 @@ impl Owner {
         Ok(matched)
     }
 
-    async fn apply(&self, record: &FinishRecord) -> OwnedResult<Disposition> {
+    async fn apply(
+        &self,
+        record: &FinishRecord,
+        gate: Option<&FinishGate>,
+    ) -> OwnedResult<Disposition> {
+        if gate.is_none() && !record.event_gaps.is_empty() {
+            return Err(Failure::Invalid);
+        }
         let key = budget_key(record);
         if self.state.lock().await.refused.contains_key(&key) {
             return Ok(Disposition::RecoveryRequired);
@@ -891,15 +939,20 @@ impl Owner {
             }
             // No timeout/select wraps the admitted call. An operation admitted
             // before the budget boundary is retained until settlement.
-            let result = if closing {
-                close_ended(self.storage.as_ref(), self.caller.clone(), record.clone())
-                    .await
-                    .map(|()| Disposition::Closed)
-            } else {
-                match finish_unit(
+            // The snapshot and writer submission share the coordinator gate.
+            // The original record remains the key for publication and ack.
+            let prepared = self.prepare_submission(record).await;
+            let result = match prepared {
+                Err(error) => Err(error),
+                Ok(submission) if closing => {
+                    close_ended(self.storage.as_ref(), self.caller.clone(), submission)
+                        .await
+                        .map(|()| Disposition::Closed)
+                }
+                Ok(submission) => match finish_unit(
                     self.storage.as_ref(),
                     self.caller.clone(),
-                    record.clone(),
+                    submission,
                     self.runtime_policy,
                 )
                 .await
@@ -949,7 +1002,7 @@ impl Owner {
                             _ => Disposition::Committed,
                         })
                     }
-                }
+                },
             };
             match result {
                 Ok(Disposition::Closed) if !closing => {
@@ -1033,23 +1086,53 @@ impl Owner {
         }
     }
 
+    async fn prepare_submission(&self, record: &FinishRecord) -> Result<FinishRecord> {
+        let mut submission = record.clone();
+        if !record.event_gaps.is_empty() {
+            submission.event_gaps = super::collector::uncovered_gaps(
+                self.storage.as_ref(),
+                &self.caller,
+                &record.run,
+                &record.event_gaps,
+            )
+            .await?;
+        }
+        Ok(submission)
+    }
+
     /// Recovery runs to a stable examined inventory before any claim can be
     /// enabled. Each call performs a bounded pass; changes require a fresh pass.
     /// Caller cancellation cannot abandon a selected writer: recovery itself is
     /// registered and drained just like a live finish.
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn recover(
         self: &Arc<Self>,
     ) -> OwnedResult<Report> {
         self.recover_with(|_| async { Handoff::default() }).await
     }
 
-    /// Keep the recovery handoff owned if the admission waiter is dropped. The
-    /// worker stays active through the handoff and records what it left
-    /// unresolved in the shared report, so a dropped waiter loses no diagnostic.
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn recover_with<F, Fut>(
         self: &Arc<Self>,
         handoff: F,
     ) -> OwnedResult<Report>
+    where
+        F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Handoff> + Send,
+    {
+        self.recover_with_gate(FinishGate::for_test().await, handoff)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// Keep the recovery handoff owned if the admission waiter is dropped. The
+    /// worker stays active through the handoff and records what it left
+    /// unresolved in the shared report, so a dropped waiter loses no diagnostic.
+    pub(in crate::orchestrator::lifecycle_v2) async fn recover_with_gate<F, Fut>(
+        self: &Arc<Self>,
+        gate: FinishGate,
+        handoff: F,
+    ) -> OwnedResult<(Report, FinishGate)>
     where
         F: FnOnce(Arc<Self>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Handoff> + Send,
@@ -1081,7 +1164,7 @@ impl Owner {
             let _permit = permit;
             let _serial = owner.serial.lock().await;
             owner.state.lock().await.refreshing = true;
-            let result = owner.recover_pass().await;
+            let result = owner.recover_pass(&gate).await;
             // A pass that failed before its handoff has judged nothing: it must
             // neither replace an earlier refusal count nor hide a ticket it
             // acknowledged, so only a completed handoff assigns the count.
@@ -1129,7 +1212,7 @@ impl Owner {
                 state.tally();
                 result.map(|()| state.report.clone())
             };
-            let _ = send.send(answer);
+            let _ = send.send(answer.map(|report| (report, gate)));
         });
         drop(workers);
         receive.await.map_err(|_| Failure::Stopped)?
@@ -1380,7 +1463,7 @@ impl Owner {
         Ok(())
     }
     /// Whether the traversal reached its end, as opposed to its per-call bound.
-    async fn recover_pass(&self) -> OwnedResult<bool> {
+    async fn recover_pass(&self, gate: &FinishGate) -> OwnedResult<bool> {
         {
             let mut state = self.state.lock().await;
             state.report.recovered = false;
@@ -1425,7 +1508,7 @@ impl Owner {
                 .collect()
         };
         for record in retry {
-            match self.live(record).await {
+            match self.live(record, Some(gate)).await {
                 Err(Failure::RetrySpent) => {}
                 answer => {
                     answer?;
@@ -1462,7 +1545,7 @@ impl Owner {
                     Ok(selected) => {
                         let answer = match selected.record() {
                             StoredFinish::V2(record) if record.project == self.caller.project => {
-                                self.apply(record).await
+                                self.apply(record, Some(gate)).await
                             }
                             StoredFinish::Damaged => Ok(Disposition::Closed),
                             StoredFinish::Legacy {
@@ -1717,7 +1800,12 @@ mod rejection_tests {
             let mut submission = std::pin::pin!(owner.submit_collected(record.clone(), collector));
             assert!(futures::poll!(&mut submission).is_pending());
             assert_eq!(owner.report().await.active, 1);
-            assert!(owner.recover_pass().await.unwrap());
+            assert!(
+                owner
+                    .recover_pass(&FinishGate::for_test().await)
+                    .await
+                    .unwrap()
+            );
             let running_during_recovery = {
                 let view = f.storage.read(caller()).await.unwrap();
                 view.read_lease(&record.task).await.unwrap().is_some()
@@ -1767,7 +1855,12 @@ mod rejection_tests {
         let serial = owner.serial.lock().await;
         let mut submission = std::pin::pin!(owner.submit(record.clone()));
         assert!(futures::poll!(&mut submission).is_pending());
-        assert!(owner.recover_pass().await.unwrap());
+        assert!(
+            owner
+                .recover_pass(&FinishGate::for_test().await)
+                .await
+                .unwrap()
+        );
         assert_eq!(owner.unsafe_finishes().await, vec![record.run.clone()]);
         assert_eq!(owner.submit(record).await, Err(Failure::Full));
         assert_eq!(owner.report().await.active, 1);
@@ -1939,7 +2032,7 @@ mod rejection_tests {
             );
             tokio::time::pause();
             let start = Instant::now();
-            assert_eq!(owner.apply(&r).await, Err(Failure::RetrySpent));
+            assert_eq!(owner.apply(&r, None).await, Err(Failure::RetrySpent));
             let times = storage.times.lock().unwrap().clone();
             assert!(times.len() > 2);
             assert!(times.iter().all(|t| *t < start + Duration::from_secs(60)));
@@ -1950,7 +2043,7 @@ mod rejection_tests {
             );
             let elapsed = Instant::now() - start;
             assert!((Duration::from_secs(60)..=Duration::from_millis(60_001)).contains(&elapsed));
-            assert_eq!(owner.apply(&r).await, Err(Failure::RetrySpent));
+            assert_eq!(owner.apply(&r, None).await, Err(Failure::RetrySpent));
             assert_eq!(
                 storage.calls.load(std::sync::atomic::Ordering::SeqCst),
                 times.len()
@@ -1985,7 +2078,7 @@ mod rejection_tests {
             record.lineage.clone(),
         );
         tokio::time::pause();
-        assert_eq!(owner.apply(&record).await, Err(Failure::RetrySpent));
+        assert_eq!(owner.apply(&record, None).await, Err(Failure::RetrySpent));
         let times = storage.times.lock().unwrap();
         let first_answer = times[0] + Duration::from_secs(70);
         let deadline = first_answer + RETRY_BUDGET;
@@ -2065,7 +2158,7 @@ mod rejection_tests {
                 assert!(retained.published && retained.disposition.is_none());
                 assert_eq!(retained.record, record);
             }
-            assert_eq!(owner.apply(&record).await, Err(Failure::RetrySpent));
+            assert_eq!(owner.apply(&record, None).await, Err(Failure::RetrySpent));
             assert_eq!(storage.calls.load(SeqCst), 1);
             assert!(matches!(events.lock().unwrap().as_slice(),
                 [FinishEvent::Published(body)] if body == &record));

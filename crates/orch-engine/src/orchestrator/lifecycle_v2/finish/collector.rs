@@ -180,6 +180,76 @@ fn holes(mut after: u64, last: u64, rows: &[SequencedEvent]) -> Vec<(u64, u64)> 
     }
     holes
 }
+
+/// Subtract durable coverage from the collector's offered losses. The caller
+/// holds the coordinator gate across this snapshot and the ensuing submission.
+pub(super) async fn uncovered_gaps(
+    storage: &dyn Storage,
+    caller: &Caller,
+    run: &str,
+    offered: &[(u64, u64)],
+) -> Result<Vec<(u64, u64)>> {
+    let view = storage
+        .read(caller.clone())
+        .await
+        .map_err(inventory_error)?;
+    let stored = view.read_event_gaps(run).await.map_err(inventory_error)?;
+    let mut missing = Vec::new();
+    for &(mut after, dropped) in offered {
+        let last = after
+            .checked_add(dropped)
+            .ok_or(StoreError::Unrepresentable)?;
+        for gap in &stored {
+            if after >= last || gap.after_seq >= last {
+                break;
+            }
+            let end = gap
+                .after_seq
+                .checked_add(gap.dropped)
+                .ok_or_else(|| inventory_error(StoreError::Unrepresentable))?;
+            if end <= after {
+                continue;
+            }
+            append_row_holes(view.as_ref(), run, after, gap.after_seq, &mut missing).await?;
+            after = end;
+        }
+        append_row_holes(view.as_ref(), run, after, last, &mut missing).await?;
+    }
+    Ok(missing)
+}
+
+async fn append_row_holes(
+    view: &dyn orch_core::store::ReadSnapshot,
+    run: &str,
+    mut after: u64,
+    last: u64,
+    missing: &mut Vec<(u64, u64)>,
+) -> Result<()> {
+    const PAGE: usize = 256;
+    while after < last {
+        let mut rows = view
+            .read_events(run, after, PAGE)
+            .await
+            .map_err(inventory_error)?;
+        let short = rows.len() < PAGE;
+        rows.truncate(rows.partition_point(|row| row.seq <= last));
+        let through = if short || rows.len() < PAGE {
+            last
+        } else {
+            rows[PAGE - 1].seq
+        };
+        missing.extend(holes(after, through, &rows));
+        after = through;
+    }
+    Ok(())
+}
+
+fn inventory_error(error: StoreError) -> StoreError {
+    // No uncertainty about inventory may fall back to submitting the offer.
+    // Retry all inventory failures through the existing storage budget.
+    StoreError::Backend(orch_core::Error::other(error.to_string()))
+}
+
 impl Default for Collector {
     fn default() -> Self {
         Self::new(RunEventSequence::resume(0, 0, 0))
