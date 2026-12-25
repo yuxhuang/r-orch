@@ -353,6 +353,50 @@ async fn worker_snapshot(storage: &SqliteStorage) -> Snapshot {
 }
 
 #[tokio::test]
+async fn owner_sync_matches_the_writer_when_the_reader_uses_the_opposite_mode() {
+    for (mode, writer, reader) in [
+        (Synchronous::Normal, 1_i64, 2_i64),
+        (Synchronous::Full, 2, 1),
+    ] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let (send, mut observed) = oneshot::channel();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                synchronous: mode,
+                read_connections: 1,
+                writer_setup: Some(Box::new(move |conn| {
+                    let value = conn
+                        .query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
+                        .unwrap();
+                    send.send(value).unwrap();
+                })),
+                reader_setup: Some(Box::new(move |conn| {
+                    conn.pragma_update(None, "synchronous", reader).unwrap();
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Open completes after writer_setup, so the observation must already be ready.
+        let writer_sync = observed.try_recv().unwrap();
+        let snapshot = worker_snapshot(&storage).await;
+        let reader_sync = snapshot
+            .call(|v| {
+                Ok(v.tx.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap();
+        drop(snapshot);
+        storage.close().await.unwrap();
+
+        assert_eq!(writer_sync, writer, "writer pragma for {mode:?}");
+        assert_eq!(reader_sync, reader, "opposite reader pragma for {mode:?}");
+        assert_eq!(storage.owner.sync, mode, "owner mode for {mode:?}");
+    }
+}
+
+#[tokio::test]
 async fn reader_operation_panic_retires_view_without_losing_worker() {
     let (_temp, data) = crate::sqlite::test_data();
     let storage = SqliteStorage::open(
