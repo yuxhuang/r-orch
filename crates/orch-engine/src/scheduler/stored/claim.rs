@@ -36,7 +36,7 @@ use orch_core::store::{
 use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context};
-use super::{PageSource, StoredInputError, snapshot_view, walk};
+use super::{PageSource, StoredInputError, sched_agent, snapshot_view, walk};
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
 /// one attempt.
@@ -343,7 +343,7 @@ fn stored_run_cap(unit: &dyn UnitOfWork) -> Result<Option<usize>, StoreError> {
 fn agent_row(unit: &dyn UnitOfWork, id: &str) -> Result<Option<(SchedAgent, RowMark)>, StoreError> {
     Ok(unit.get(EntityKind::Agent, id)?.and_then(|row| {
         let mark = (row.revision, row.position);
-        SchedAgent::from_record(row).map(|agent| (agent, mark))
+        sched_agent(row).map(|agent| (agent, mark))
     }))
 }
 

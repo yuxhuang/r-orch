@@ -1,0 +1,1 @@
+Protocol 3 Agent reads and the stored scheduler, both not yet connected, now give a local agent the host's capability as 1.0 does, so a `cap:` requirement for the operating system still matches; peer agents and stored rows are unchanged.
