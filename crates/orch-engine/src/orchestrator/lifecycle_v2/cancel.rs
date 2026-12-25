@@ -17,7 +17,7 @@ use orch_domain::{AgentStatus, RunStatus, TaskStatus, can_transition};
 
 use super::super::claim_v2;
 use super::{
-    finish::collector::{Collector, joined},
+    finish::collector::{Collector, Cut, joined, standing_leases},
     start::same_lease,
 };
 use crate::container::{held_launch::request_hash, restart_authority::Authority};
@@ -60,6 +60,9 @@ pub(super) struct Transaction {
     /// Holds the next release inside its admitted write.
     #[cfg(test)]
     pub(super) admitted: std::sync::Mutex<Option<Admitted>>,
+    /// Signals when the original answer has reached survivor readback.
+    #[cfg(test)]
+    pub(super) readback_started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 /// Told when the release is running, and waited for before it goes on.
@@ -79,13 +82,15 @@ impl Transaction {
             interrupt: Default::default(),
             #[cfg(test)]
             admitted: Default::default(),
+            #[cfg(test)]
+            readback_started: Default::default(),
         }
     }
 
     pub(super) async fn apply(&self, request: Request) -> Result<Outcome, StoreError> {
         self.authority.sample()?;
         let storage = self.authority.storage(&self.caller)?;
-        self.commit(storage.as_ref(), request).await
+        self.commit_retained(storage.as_ref(), request, None).await
     }
 
     /// [`Self::apply_retained`] in a task of its own, which keeps `hold` until
@@ -122,7 +127,13 @@ impl Transaction {
             .would_end(storage.as_ref(), &request, lease.clone())
             .await?
         {
-            return self.commit(storage.as_ref(), request).await;
+            let outcome = self
+                .commit_retained(storage.as_ref(), request, Some((lease.clone(), None)))
+                .await;
+            if let Some(cut) = collector.pending_cut() {
+                self.end_cut(storage.as_ref(), lease, cut, &outcome).await;
+            }
+            return outcome;
         }
         let cut = collector.cut();
         let outcome = async {
@@ -138,33 +149,41 @@ impl Transaction {
                     "interrupted before release".to_owned(),
                 )));
             }
-            self.commit(storage.as_ref(), request).await
+            self.commit_retained(
+                storage.as_ref(),
+                request,
+                Some((lease.clone(), Some(collector.share()))),
+            )
+            .await
         }
         .await;
+        self.end_cut(storage.as_ref(), lease, cut, &outcome).await;
+        outcome
+    }
+
+    async fn end_cut(
+        &self,
+        storage: &dyn Storage,
+        lease: Lease,
+        cut: Cut,
+        outcome: &Result<Outcome, StoreError>,
+    ) {
         if matches!(outcome, Ok(Outcome::Cancelled)) {
             cut.release();
         } else {
             // The cut follows what storage holds, not what this call heard: a
             // release whose reply was lost has still ended the lease.
-            match self.still_leased(storage.as_ref(), lease).await {
-                Ok(true) => cut.give_up(),
-                Ok(false) => cut.release(),
-                // Unknown: the run stays cut, and its finish names what is
-                // counted.
+            #[cfg(test)]
+            if let Some(started) = self.readback_started.lock().unwrap().take() {
+                let _ = started.send(());
+            }
+            match standing_leases(storage, self.caller.clone(), vec![lease]).await {
+                Ok(standing) if standing[0] => cut.give_up(),
+                Ok(_) => cut.release(),
+                // Unavailable readback leaves both counts behind the cut.
                 Err(_) => {}
             }
         }
-        outcome
-    }
-
-    async fn still_leased(&self, storage: &dyn Storage, lease: Lease) -> Result<bool, StoreError> {
-        storage
-            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
-                Ok(unit
-                    .get_lease(&lease.task)?
-                    .is_some_and(|current| same_lease(&current, &lease)))
-            })
-            .await
     }
 
     /// Whether `request` would release `lease` now. It reads in a unit of its
@@ -208,7 +227,17 @@ impl Transaction {
             .await
     }
 
+    #[cfg(test)]
     async fn commit(&self, storage: &dyn Storage, request: Request) -> Result<Outcome, StoreError> {
+        self.commit_retained(storage, request, None).await
+    }
+
+    async fn commit_retained(
+        &self,
+        storage: &dyn Storage,
+        request: Request,
+        retained: Option<(Lease, Option<Collector>)>,
+    ) -> Result<Outcome, StoreError> {
         let scope = RequestScope::of(&self.caller, &request.key)?;
         let hash = hash_of(&request)?;
         let now = self.clock.now_ms();
@@ -243,7 +272,16 @@ impl Transaction {
                 // without a running task, and rows that disagree are custody
                 // that recovery or the run's supervisor settles.
                 let running = task.status == TaskStatus::InProgress;
-                let execution = match unit.get_lease(&request.task)? {
+                let current = unit.get_lease(&request.task)?;
+                if let Some((expected, collector)) = &retained
+                    && (current
+                        .as_ref()
+                        .is_some_and(|lease| !same_lease(lease, expected))
+                        || (collector.is_some() && current.is_none()))
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                let execution = match current {
                     Some(lease) if running => match Execution::of(unit, lease)? {
                         Some(execution) => Some(execution),
                         None => return Ok(Outcome::ActiveExecution),
@@ -255,6 +293,10 @@ impl Transaction {
                     return Ok(Outcome::NotCancellable);
                 }
 
+                if let (Some(execution), Some((_, collector))) = (&execution, retained) {
+                    let collector = collector.ok_or(StoreError::StaleEpoch)?;
+                    collector.sample_release(unit, &execution.lease.run)?;
+                }
                 task.status = TaskStatus::Cancelled;
                 task.updated_at = iso_from_epoch_ms(now);
                 unit.update(Entity::Task(task), row.revision)?;
@@ -304,6 +346,10 @@ impl Execution {
             && stored.agent_id == lease.agent
             && bound.current_task.as_deref() == Some(lease.task.as_str());
         Ok((live && agreed).then_some(Self { lease, run, agent }))
+    }
+
+    pub(super) fn lease(&self) -> &Lease {
+        &self.lease
     }
 
     /// End the run, free the agent and release the lease. No workspace removal

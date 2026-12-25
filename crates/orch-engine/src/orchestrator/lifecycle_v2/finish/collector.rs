@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 const CAPACITY: usize = 256;
@@ -26,7 +27,12 @@ pub(in crate::orchestrator::lifecycle_v2) struct Collector {
     held: Arc<Mutex<Held>>,
     /// Held by a flush from its first read of `held` to its confirmation.
     turn: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    sample_hook: Arc<Mutex<Option<SampleHook>>>,
 }
+#[cfg(test)]
+type SampleHook = Box<dyn FnMut(&Collector, bool) -> Result<()> + Send>;
+
 struct Held {
     /// The run's high when this collector began. Every number it holds or
     /// drops is above it.
@@ -34,7 +40,11 @@ struct Held {
     /// Every number up to here has its row or its gap in storage.
     settled: u64,
     intake: Intake,
-    source: Source,
+    /// SQLite's initial inventory, kept through any unconfirmed settlement.
+    claim: Option<Claim>,
+    /// Native file output, or the numbered tail once the SQLite claim is cut.
+    rows: VecDeque<SequencedEvent>,
+    numbers: RunEventSequence,
     /// A gap `(after_seq, dropped)` for counted lines that a settlement has
     /// offered to storage and not seen confirmed. A repeat offers these very
     /// numbers, since storage refuses a second count for one start; lines
@@ -46,40 +56,47 @@ enum Intake {
     Open,
     /// The cut (E481): lines are counted and get no number.
     Cut(u64),
+    /// The running release unit fixed the gap. Later lines count only if the
+    /// exact lease proves that unit did not release this run.
+    Sampled {
+        counted: u64,
+        later: u64,
+    },
     /// The release committed: what follows is not this run's record.
     Released,
 }
-enum Source {
-    /// Rows kept here and written through the port.
-    Port {
-        rows: VecDeque<SequencedEvent>,
-        numbers: RunEventSequence,
-    },
-    /// The retained writer's claim, which holds the counter and the rows.
-    Claim {
-        inventory: Arc<tokio::sync::Mutex<CustodyInventory>>,
-        last: u64,
-    },
+struct Claim {
+    inventory: Arc<tokio::sync::Mutex<CustodyInventory>>,
+    last: u64,
+    accepts_output: bool,
 }
+
+impl Intake {
+    fn counted(self) -> u64 {
+        match self {
+            Self::Cut(counted) => counted,
+            Self::Sampled { counted, later } => counted.saturating_add(later),
+            Self::Open | Self::Released => 0,
+        }
+    }
+}
+
 impl Held {
     fn last(&self) -> u64 {
-        match &self.source {
-            Source::Port { numbers, .. } => numbers.last(),
-            Source::Claim { last, .. } => *last,
-        }
+        self.claim.as_ref().map_or(self.numbers.last(), |claim| {
+            claim.last.max(self.numbers.last())
+        })
     }
     /// The run's greatest number, counting the lines behind a cut.
     fn high(&self) -> u64 {
-        let counted = match self.intake {
-            Intake::Cut(counted) => counted,
-            _ => 0,
-        };
-        self.last().saturating_add(counted).min(MAX_SEQUENCE)
+        self.last()
+            .saturating_add(self.intake.counted())
+            .min(MAX_SEQUENCE)
     }
     /// Whether a line of this run lacks a confirmed row or gap, one counted
     /// behind a cut included.
     fn unsettled(&self) -> bool {
-        self.last() > self.settled || matches!(self.intake, Intake::Cut(1..))
+        !matches!(self.intake, Intake::Released) && self.high() > self.settled
     }
     /// The gap the next settlement offers for the lines behind the cut.
     fn offer(&mut self) -> Option<(u64, u64)> {
@@ -93,14 +110,11 @@ impl Held {
     /// line may take one of them.
     fn confirm(&mut self, end: u64) {
         let taken = end.saturating_sub(self.last());
-        if taken > 0 {
-            if let Intake::Cut(counted) = &mut self.intake {
-                *counted = counted.saturating_sub(taken);
-            }
-            match &mut self.source {
-                Source::Port { numbers, .. } => *numbers = RunEventSequence::resume(end, 0, 0),
-                Source::Claim { last, .. } => *last = end,
-            }
+        if let Intake::Cut(counted) = &mut self.intake {
+            *counted = counted.saturating_sub(taken);
+        }
+        if self.numbers.last() < end {
+            self.numbers = RunEventSequence::resume(end, 0, 0);
         }
         self.settled = end;
         if self
@@ -109,9 +123,7 @@ impl Held {
         {
             self.offered = None;
         }
-        if let Source::Port { rows, .. } = &mut self.source {
-            rows.retain(|row| row.seq > end);
-        }
+        self.rows.retain(|row| row.seq > end);
     }
 }
 /// The cut of one release attempt, ended by what storage holds. Dropped
@@ -120,20 +132,21 @@ pub(in crate::orchestrator::lifecycle_v2) struct Cut(Collector);
 impl Cut {
     /// The lease is gone.
     pub(in crate::orchestrator::lifecycle_v2) fn release(self) {
+        self.mark_released();
+    }
+    pub(in crate::orchestrator::lifecycle_v2) fn mark_released(&self) {
         self.0.held().intake = Intake::Released;
     }
-    /// The lease still stands, so the run goes on.
+    /// The lease still stands, so number new output. Counted lines take numbers
+    /// before the next row. A SQLite claim stays sealed: only the port tail
+    /// accepts new rows, and the claim's own rows must still settle first.
     pub(in crate::orchestrator::lifecycle_v2) fn give_up(self) {
         let mut held = self.0.held();
-        let Intake::Cut(counted) = held.intake else {
-            return;
-        };
-        // The counted lines take numbers that no row holds, so the next
-        // settlement names them in a gap. A sealed claim accepts no further
-        // row: on that side the run stays cut until its finish.
-        if let Source::Port { numbers, .. } = &mut held.source {
-            let high = numbers.last().saturating_add(counted).min(MAX_SEQUENCE);
-            *numbers = RunEventSequence::resume(high, 0, 0);
+        if matches!(held.intake, Intake::Cut(_) | Intake::Sampled { .. }) {
+            held.numbers = RunEventSequence::resume(held.high(), 0, 0);
+            if let Some(claim) = &mut held.claim {
+                claim.accepts_output = false;
+            }
             held.intake = Intake::Open;
         }
     }
@@ -176,38 +189,37 @@ impl Collector {
     /// `numbers` is the run's one counter (R61), resumed by the caller above
     /// what the store and the stop record already hold.
     pub(in crate::orchestrator::lifecycle_v2) fn new(numbers: RunEventSequence) -> Self {
-        let high = numbers.last();
-        Self::from_source(
-            high,
-            Source::Port {
-                rows: VecDeque::new(),
-                numbers,
-            },
-        )
+        Self::with_claim(numbers, None)
     }
     /// The same run over the retained writer; `high` is what it was claimed at.
     pub(in crate::orchestrator::lifecycle_v2) fn retaining(
         inventory: CustodyInventory,
         high: u64,
     ) -> Self {
-        Self::from_source(
-            high,
-            Source::Claim {
+        Self::with_claim(
+            RunEventSequence::resume(high, 0, 0),
+            Some(Claim {
                 inventory: Arc::new(tokio::sync::Mutex::new(inventory)),
                 last: high,
-            },
+                accepts_output: true,
+            }),
         )
     }
-    fn from_source(high: u64, source: Source) -> Self {
+    fn with_claim(numbers: RunEventSequence, claim: Option<Claim>) -> Self {
+        let high = numbers.last();
         Self {
             held: Arc::new(Mutex::new(Held {
                 began: high,
                 settled: high,
                 intake: Intake::Open,
-                source,
+                claim,
+                numbers,
+                rows: VecDeque::new(),
                 offered: None,
             })),
             turn: Arc::default(),
+            #[cfg(test)]
+            sample_hook: Arc::default(),
         }
     }
     /// Another handle on the same inventory, for the release route.
@@ -215,6 +227,8 @@ impl Collector {
         Self {
             held: self.held.clone(),
             turn: self.turn.clone(),
+            #[cfg(test)]
+            sample_hook: self.sample_hook.clone(),
         }
     }
     fn held(&self) -> MutexGuard<'_, Held> {
@@ -241,44 +255,44 @@ impl Collector {
         let mut held = self.held();
         match &mut held.intake {
             Intake::Open => {}
-            Intake::Cut(counted) => {
+            Intake::Cut(counted) | Intake::Sampled { later: counted, .. } => {
                 *counted = counted.saturating_add(1);
                 return Ok(None);
             }
             Intake::Released => return Ok(None),
         }
-        match &mut held.source {
-            Source::Port { rows, numbers } => {
-                let row = numbers
-                    .handover(event)
-                    .map_err(|_| StoreError::CounterExhausted)?;
-                let seq = row.seq;
-                rows.push_back(row);
-                if rows.len() > CAPACITY {
-                    rows.pop_front();
-                }
-                Ok(Some(seq))
-            }
-            Source::Claim { inventory, last } => {
-                // Only a settlement holds this lock, and only behind the cut.
-                let mut inventory = inventory
-                    .try_lock()
-                    .map_err(|_| StoreError::Unrepresentable)?;
-                *last = inventory.keep(event)?;
-                Ok(Some(*last))
-            }
+        if let Some(claim) = &mut held.claim
+            && claim.accepts_output
+        {
+            let mut inventory = claim
+                .inventory
+                .try_lock()
+                .map_err(|_| StoreError::Unrepresentable)?;
+            claim.last = inventory.keep(event)?;
+            return Ok(Some(claim.last));
         }
+        let row = held
+            .numbers
+            .handover(event)
+            .map_err(|_| StoreError::CounterExhausted)?;
+        let seq = row.seq;
+        held.rows.push_back(row);
+        if held.rows.len() > CAPACITY {
+            held.rows.pop_front();
+        }
+        Ok(Some(seq))
     }
     /// Rows and loss intervals that are still in memory.
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) fn inventory(&self) -> usize {
         let held = self.held();
-        match &held.source {
-            Source::Port { rows, .. } => rows.iter().filter(|row| row.seq > held.settled).count(),
-            Source::Claim { inventory, .. } => inventory
+        let claim = held.claim.as_ref().map_or(0, |claim| {
+            claim
+                .inventory
                 .try_lock()
-                .map_or(usize::MAX, |inventory| inventory.held()),
-        }
+                .map_or(usize::MAX, |inventory| inventory.held())
+        });
+        claim.saturating_add(held.rows.len())
     }
     /// Stop numbering until the release commits or is given up.
     pub(in crate::orchestrator::lifecycle_v2) fn cut(&self) -> Cut {
@@ -289,6 +303,54 @@ impl Collector {
         drop(held);
         Cut(self.share())
     }
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) fn on_sample(&self, hook: SampleHook) {
+        *self.sample_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// Fix the count only in the writer unit, after it fenced the exact
+    /// lease. The unit owns the gap and rolls it back with the release.
+    pub(in crate::orchestrator::lifecycle_v2) fn sample_release(
+        &self,
+        unit: &mut dyn UnitOfWork,
+        run: &str,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let mut hook = self.sample_hook.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hook) = &mut hook {
+            hook(self, false)?;
+        }
+        let (after, dropped) = {
+            let mut held = self.held();
+            let Intake::Cut(counted) = held.intake else {
+                return Err(StoreError::Unrepresentable);
+            };
+            let after = held.last();
+            if held.settled != after || held.offered.is_some() {
+                return Err(StoreError::Unrepresentable);
+            }
+            let dropped = held.high() - after;
+            held.intake = Intake::Sampled { counted, later: 0 };
+            (after, dropped)
+        };
+        if dropped > 0 {
+            unit.record_event_gap(run, after, dropped)?;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &mut hook {
+            hook(self, true)?;
+        }
+        Ok(())
+    }
+
+    /// A previous owner left the cut pending a readback. Finding it takes
+    /// no new cut, including when the current request is a replay.
+    pub(in crate::orchestrator::lifecycle_v2) fn pending_cut(&self) -> Option<Cut> {
+        matches!(self.held().intake, Intake::Cut(_) | Intake::Sampled { .. })
+            .then(|| Cut(self.share()))
+    }
+
     /// Whether a release ended the cut: its lease was confirmed ended, or read
     /// as gone.
     pub(in crate::orchestrator::lifecycle_v2) fn released(&self) -> bool {
@@ -298,7 +360,10 @@ impl Collector {
     /// of this run. A finish may not release the run before it has one.
     pub(in crate::orchestrator::lifecycle_v2) fn owes_settlement(&self) -> bool {
         let held = self.held();
-        matches!(held.source, Source::Claim { .. }) && held.unsettled()
+        held.claim
+            .as_ref()
+            .is_some_and(|claim| claim.last > held.settled)
+            && !matches!(held.intake, Intake::Released)
     }
     /// [`Self::owes_settlement`] for either source.
     pub(in crate::orchestrator::lifecycle_v2) fn unsettled(&self) -> bool {
@@ -317,9 +382,11 @@ impl Collector {
         if high > held.began {
             record.last_event_number = Some(high);
         }
-        record
-            .event_gaps
-            .extend(divide(held.offered, held.settled, high));
+        if !matches!(held.intake, Intake::Released) {
+            record
+                .event_gaps
+                .extend(divide(held.offered, held.settled, high));
+        }
     }
 
     /// Put a row or a gap in storage for every number given so far and for every
@@ -336,6 +403,12 @@ impl Collector {
         let (collector, caller, lease) = (self.share(), caller.clone(), lease.clone());
         joined(tokio::spawn(async move {
             let _turn = collector.turn.lock().await;
+            if !collector
+                .resolve_sample(storage.as_ref(), &caller, &lease)
+                .await?
+            {
+                return Err(StoreError::StaleEpoch);
+            }
             match collector.account(storage.as_ref(), &caller, &lease).await {
                 Err(StoreError::StaleEpoch) => Err(refused(storage.as_ref(), caller, lease).await),
                 settled => settled,
@@ -349,7 +422,9 @@ impl Collector {
     /// one, then what was counted since.
     async fn account(&self, storage: &dyn Storage, caller: &Caller, lease: &Lease) -> Result<()> {
         let (run, lineage, epoch) = (&lease.run, &lease.lineage, lease.epoch);
-        self.write(storage, caller, run, lineage, epoch).await?;
+        self.write_claim().await?;
+        self.write_port(storage, caller, run, lineage, epoch)
+            .await?;
         for _ in 0..2 {
             let Some((after, dropped)) = self.held().offer() else {
                 break;
@@ -361,8 +436,27 @@ impl Collector {
         Ok(())
     }
 
-    /// The rows and the holes among them. The caller holds `turn`.
-    async fn write(
+    /// Only a failed claim settlement leaves the original inventory unsettled.
+    /// The port tail starts where the claim ends.
+    async fn write_claim(&self) -> Result<()> {
+        let pending = {
+            let mut held = self.held();
+            let settled = held.settled;
+            held.claim.as_mut().and_then(|claim| {
+                claim.accepts_output = false;
+                (claim.last > settled).then(|| (claim.inventory.clone(), claim.last))
+            })
+        };
+        if let Some((inventory, last)) = pending {
+            inventory.lock().await.settle().await?;
+            self.held().confirm(last);
+        }
+        Ok(())
+    }
+
+    /// The rows and holes of the native file collector or the SQLite tail.
+    /// The caller holds `turn` and has settled the initial claim, if any.
+    async fn write_port(
         &self,
         storage: &dyn Storage,
         caller: &Caller,
@@ -372,23 +466,16 @@ impl Collector {
     ) -> Result<Vec<(u64, u64)>> {
         let (rows, after, last, offered) = {
             let held = self.held();
-            let (after, last) = (held.settled, held.last());
+            let (after, last) = (held.settled, held.numbers.last());
             if last == after {
                 return Ok(Vec::new());
             }
-            let rows = match &held.source {
-                Source::Port { rows, .. } => Ok(rows.iter().cloned().collect::<Vec<_>>()),
-                Source::Claim { inventory, .. } => Err(inventory.clone()),
-            };
-            (rows, after, last, held.offered)
-        };
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(inventory) => {
-                inventory.lock().await.settle().await?;
-                self.held().confirm(last);
-                return Ok(Vec::new());
-            }
+            (
+                held.rows.iter().cloned().collect::<Vec<_>>(),
+                after,
+                last,
+                held.offered,
+            )
         };
         let gaps: Vec<_> = holes(after, last, &rows)
             .into_iter()
@@ -399,47 +486,108 @@ impl Collector {
         Ok(gaps)
     }
 
-    /// Called by the lifecycle's owned worker, never the disposable request wait.
-    /// A failed settled flush becomes a captured gap before finish publication.
-    /// `false`: the retained writer did not confirm its settlement, so the
-    /// finish must not release the lease.
+    /// An earlier release lost its answer. Before another owner accounts for
+    /// these lines, find out whether its sample went to storage with the lease.
+    async fn resolve_sample(
+        &self,
+        storage: &dyn Storage,
+        caller: &Caller,
+        lease: &Lease,
+    ) -> Result<bool> {
+        match self.held().intake {
+            Intake::Released => return Ok(false),
+            Intake::Sampled { .. } => {}
+            _ => return Ok(true),
+        }
+        let stands = standing_leases(storage, caller.clone(), vec![lease.clone()]).await?[0];
+        let mut held = self.held();
+        if matches!(held.intake, Intake::Sampled { .. }) {
+            held.intake = if stands {
+                Intake::Cut(held.intake.counted())
+            } else {
+                Intake::Released
+            };
+        }
+        Ok(stands)
+    }
+
+    /// A failed port flush falls back to the finish's gap. Only an unsettled
+    /// initial claim requires recovery instead of the finish.
     pub(in crate::orchestrator::lifecycle_v2) async fn drain(
         self,
         storage: &dyn Storage,
         caller: Caller,
         record: &mut FinishRecord,
     ) -> bool {
-        let (began, last, high, retained) = {
+        let _turn = self.turn.lock().await;
+        let lease = Lease {
+            task: record.task.clone(),
+            agent: record.agent.clone(),
+            run: record.run.clone(),
+            lineage: record.lineage.clone(),
+            epoch: record.epoch,
+            expires_at: 0, // Only the identity participates in readback.
+        };
+        let answer = self.resolve_sample(storage, &caller, &lease).await;
+        let (began, last, high, has_tail) = {
             let held = self.held();
-            let retained = matches!(held.source, Source::Claim { .. });
-            (held.began, held.last(), held.high(), retained)
+            (held.began, held.last(), held.high(), held.claim.is_some())
         };
         if high == began {
             return true;
         }
         record.last_event_number = Some(high);
-        let written = {
-            let _turn = self.turn.lock().await;
-            self.write(storage, &caller, &record.run, &record.lineage, record.epoch)
-                .await
+        match answer {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(_) => {
+                // The finish unit only accepts gaps while it holds the exact
+                // lease. Keep the whole count available if the readback failed.
+                self.capture_loss(record);
+                return true;
+            }
+        }
+        if let Err(error) = self.write_claim().await {
+            return matches!(error, StoreError::StaleEpoch)
+                && matches!(
+                    refused(storage, caller, lease).await,
+                    StoreError::StaleEpoch
+                );
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut delay = Duration::from_millis(25);
+        let written = loop {
+            let result = self
+                .write_port(storage, &caller, &lease.run, &lease.lineage, lease.epoch)
+                .await;
+            if !has_tail
+                || !result.as_ref().is_err_and(|error| {
+                    matches!(
+                        error,
+                        StoreError::Backend(cause) if cause.to_string() == "overloaded"
+                    )
+                })
+            {
+                break result;
+            }
+            let now = tokio::time::Instant::now();
+            if now + delay >= deadline {
+                break result;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(250));
+            if tokio::time::Instant::now() >= deadline {
+                break result;
+            }
         };
         match written {
             Ok(gaps) => {
                 record.event_gaps.extend(gaps);
-                let offered = self.held().offered;
-                record.event_gaps.extend(divide(offered, last, high));
+                record
+                    .event_gaps
+                    .extend(divide(self.held().offered, last, high));
             }
-            // The claim is gone with its lease: the finish only fills in the
-            // run, as it does over the port.
-            Err(error) if retained && !matches!(error, StoreError::StaleEpoch) => return false,
-            // The owned entry returned only after settlement. A known failed
-            // flush cannot release the lease without its durable loss interval,
-            // which starts where the last confirmed flush ended.
-            Err(_) => {
-                let held = self.held();
-                let gaps = divide(held.offered, held.settled, high);
-                record.event_gaps.extend(gaps);
-            }
+            Err(_) => self.capture_loss(record),
         }
         true
     }
@@ -510,6 +658,48 @@ async fn refused(storage: &dyn Storage, caller: Caller, lease: Lease) -> StoreEr
         )),
     }
 }
+
+/// Read all cut leases at one writer boundary. Readback is daemon-owned so
+/// an overloaded request lane has no authority to reopen or discard a cut.
+pub(in crate::orchestrator::lifecycle_v2) async fn standing_leases(
+    storage: &dyn Storage,
+    caller: Caller,
+    leases: Vec<Lease>,
+) -> Result<Vec<bool>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    storage
+        .write_daemon_owned(
+            caller,
+            Lane::Entities,
+            Box::new(move |unit| {
+                let stands = leases
+                    .iter()
+                    .map(|lease| {
+                        Ok(unit
+                            .get_lease(&lease.task)?
+                            .is_some_and(|current| same_lease(&current, lease)))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let _ = send.send(stands);
+                Ok(())
+            }),
+            Arc::new(ReadOnly),
+        )
+        .await?;
+    receive.await.map_err(|_| StoreError::Unrepresentable)
+}
+
+struct ReadOnly;
+
+#[async_trait::async_trait]
+impl CommitEvidence for ReadOnly {
+    async fn committed(&self, _: &dyn ReadSnapshot) -> Result<bool> {
+        // The callback never stages a write. Its own answer still has to be
+        // present in the channel, even if the transaction reply was lost.
+        Ok(true)
+    }
+}
+
 struct CollectorEvidence {
     caller: Caller,
     run: String,

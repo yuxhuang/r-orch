@@ -1460,6 +1460,31 @@ fn a_spawning_test_that_matches_no_pattern_is_named() {
         .find(|(file, _)| file == LEFT_RUNS)
         .unwrap_or_else(|| panic!("{LEFT_RUNS} is gone"));
     assert_held_left_runs(lines);
+    let pause_path = "crates/orch-engine/src/orchestrator/lifecycle_v2/pause/retention.rs";
+    let (_, pause_cases) = files.iter().find(|(path, _)| path == pause_path).unwrap();
+    let pause_launches = [
+        "p1_pause_settles_selected_controls_before_release",
+        "p3_pause_reselects_before_writing_anything",
+        "p2_refused_second_settlement_preserves_both_leases_and_intake",
+        "p7_abandoned_pause_retires_left_entries_before_shutdown",
+        "p10_assembled_pause_holds_the_claim_gate_across_a_finish",
+    ];
+    // Scoped: each launch uses its own native held manager and temporary
+    // project. The lifecycle shuts down before that project is reopened.
+    let registered: Vec<_> = pause_cases
+        .split(|line| line.starts_with("#[tokio::test]"))
+        .filter(|body| body.iter().any(|line| line.contains("fixture.start(")))
+        .map(|body| {
+            body[0]
+                .strip_prefix("async fn ")
+                .and_then(|header| header.strip_suffix("() {"))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(registered, pause_launches, "{pause_path}");
+    for test in pause_launches {
+        assert!(!CONFIG.contains(test), "{pause_path}: {test} is Scoped");
+    }
     for (path, test, _) in LEDGERED_SPAWNERS {
         let (_, lines) = files
             .iter()
