@@ -1209,11 +1209,21 @@ the installed transport; it does not settle phases, run the lifecycle shutdown
 or report outcomes. Its purpose is to cut the cycle through the hub, so that an
 owner dropped without shutdown still lets go of its storage. Neither call
 releases the data directory lock as such, because the lock lives in `DataDir`.
-Storage, the authority, the scratch area and the spool each hold a reference to
-it, and the caller may keep clones of the `DataDir` it passed to the owner. The
+Storage, the scratch area and the spool each hold a strong reference to it.
+The restart and peer authorities hold weak references. The caller may keep
+clones of the `DataDir` it passed to the owner. The
 lock is released when the final `DataDir` reference is dropped, including any
 the caller retains, which can follow either path by some time. The spec and plan
 rows for native consumption stay pending until first use is proven.
+
+`NativeRuntime::stop` consumes the inactive runtime and seals spawn admission.
+An owned task settles the lifecycle and outstanding remote dispatches, closes
+and joins SQLite, then joins admitted status reads and drops the owner. A
+successful wait confirms directory release, so the caller can acquire it
+immediately. The wait can be interrupted and resumed with the same receipt.
+A stuck write keeps the stop pending. A retained directory owner is reported
+as an error. The runtime's narrow database status read admits only a local
+owner of the served project and gives the caller a reply without exposing storage.
 
 ### 6.2 Tick loop
 

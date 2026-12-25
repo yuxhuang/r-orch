@@ -135,6 +135,7 @@ pub use container::{
 pub use container::{
     NativeCompletion, NativeDispatch, NativeDispatchError, NativeJob, NativePeerOwner,
     NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown,
+    NativeStop, NativeStopError,
 };
 pub use doctor_service::{CheckStatus, DoctorCheck, DoctorReport, DoctorService};
 pub use events::{EventBus, EventHandler, EventSubscription, Unsubscribe};
