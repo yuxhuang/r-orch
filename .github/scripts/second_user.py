@@ -140,13 +140,14 @@ def exercise(root, endpoint, hello, daemon, log, peer_in, peer_out):
     send(peer_in, {"stage": "filesystem", "socket": str(endpoint)})
     expect(peer_out, "EACCES")
     refusals(0)
-    print("Stage A: owner served, foreign connect EACCES, no credential refusal", flush=True)
+    print("Stage A: owner served, foreign connect EACCES, no credential refusal",
+          file=sys.stderr, flush=True)
 
     widen_disposable_socket_access(root, endpoint)
     send(peer_in, {"stage": "silent", "socket": str(endpoint)})
     expect(peer_out, {"eof": True, "reset": False})
     wait_until(lambda: len(refusals(1)) == 1, "silent peer refusal missing", daemon)
-    print("Stage B silent: connected, zero bytes, EOF", flush=True)
+    print("Stage B silent: connected, zero bytes, EOF", file=sys.stderr, flush=True)
 
     # Queue the complete hello before the listener can accept and close the
     # stream. Otherwise a correct daemon can beat sendall and yield EPIPE.
@@ -164,14 +165,15 @@ def exercise(root, endpoint, hello, daemon, log, peer_in, peer_out):
     outcome = receive(peer_out)
     require(outcome in ({"eof": True, "reset": False}, {"eof": True, "reset": True}), repr(outcome))
     wait_until(lambda: len(refusals(2)) == 2, "hello peer refusal missing", daemon)
-    print(f"Stage B hello: connected, complete hello sent, zero bytes, EOF, reset={outcome['reset']}")
+    print(f"Stage B hello: connected, complete hello sent, zero bytes, EOF, reset={outcome['reset']}",
+          file=sys.stderr)
     owner_control(endpoint, hello, "owner-2", ["owner-1", "owner-2"])
     final = endpoint.lstat()
     require((final.st_dev, final.st_ino) == (meta.st_dev, meta.st_ino), "endpoint replaced")
     require(daemon.poll() is None, "daemon exited before final owner control")
     for line in refusals(2):
-        print(line)
-    print("Stage B: owner served after both refusals on the same daemon")
+        print(line, file=sys.stderr)
+    print("Stage B: owner served after both refusals on the same daemon", file=sys.stderr)
 
 
 class ProofSignals:
@@ -208,7 +210,8 @@ def stop_daemon(daemon):
 def owner(binary, peer_in, peer_out, signals):
     binary = Path(binary).resolve(strict=True)
     with binary.open("rb") as artifact:
-        print(f"orch sha256={hashlib.file_digest(artifact, 'sha256').hexdigest()}", flush=True)
+        print(f"orch sha256={hashlib.file_digest(artifact, 'sha256').hexdigest()}",
+              file=sys.stderr, flush=True)
     root = Path(tempfile.mkdtemp(prefix="orch-peer-", dir="/tmp"))
     daemon = None
     try:
@@ -231,7 +234,7 @@ def owner(binary, peer_in, peer_out, signals):
         options = {"cwd": project, "env": env, "stdin": subprocess.DEVNULL}
         signals.check()
         subprocess.run([binary, "init", "--name", "second-user-proof", "--adapter", "shell"],
-                       check=True, timeout=DEADLINE, **options)
+                       check=True, timeout=DEADLINE, stdout=sys.stderr, **options)
         signals.check()
         version = subprocess.check_output([binary, "--version"], timeout=DEADLINE, **options)
         metadata = (project / ".orchestry").stat()
@@ -253,7 +256,8 @@ def owner(binary, peer_in, peer_out, signals):
             signals.check()
             wait_until(lambda: f"listening {endpoint}" in ready.read_text().splitlines(),
                        "listener not ready", daemon)
-            print(f"daemon pid={daemon.pid}, owner uid={os.geteuid()}, peer uid={PEER_UID}", flush=True)
+            print(f"daemon pid={daemon.pid}, owner uid={os.geteuid()}, peer uid={PEER_UID}",
+                  file=sys.stderr, flush=True)
             exercise(root, endpoint, hello, daemon, log, peer_in, peer_out)
             signals.raise_immediately = False
         except Exception as error:
@@ -305,8 +309,7 @@ def main():
         foreign_peer()
         signals.check()
     else:
-        with os.fdopen(4, "wb") as peer_in, os.fdopen(3, "rb") as peer_out:
-            owner(sys.argv[2], peer_in, peer_out, signals)
+        owner(sys.argv[2], sys.stdout.buffer, sys.stdin.buffer, signals)
 
 
 if __name__ == "__main__":

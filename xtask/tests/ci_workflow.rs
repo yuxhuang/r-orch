@@ -61,10 +61,11 @@ const PROOF_LAUNCHER: &str = r#"{
     exec /usr/bin/setpriv --reuid=1002 --regid=65534 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py peer
   }
   peer_pid=$PEER_PID
-  exec 3<&"${PEER[0]}" 4>&"${PEER[1]}"
+  peer_read=${PEER[0]} peer_write=${PEER[1]}
   proof_status=0
-  /usr/bin/setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py owner target/ci-second-user/debug/orch || proof_status=$?
-  exec 3<&- 4>&-
+  # Coprocess descriptors are close-on-exec. Pass them as stdin and stdout.
+  /usr/bin/setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py owner target/ci-second-user/debug/orch <&"$peer_read" >&"$peer_write" || proof_status=$?
+  exec {peer_write}>&- {peer_read}<&-
   peer_status=0
   wait "$peer_pid" || peer_status=$?
   if (( proof_status != 0 )); then
