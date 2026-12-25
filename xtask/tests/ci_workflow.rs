@@ -47,6 +47,32 @@ const HOST_LABEL: &str = "          HOST_LABEL: ${{ runner.environment }}-linux"
 /// The suite runner, pinned. A job that runs tests installs exactly this.
 const INSTALL: &str = "      - run: cargo install cargo-nextest --locked --version 0.9.152 --target-dir \"$RUNNER_TEMP/nextest-install\" --root \"$HOME/.nextest-bin\"";
 const INSTALL_SUITE_TOOLS: &str = "      - run: apt-get update && apt-get install -y tmux rsync";
+const INSTALL_HOSTED_PROOF_TOOLS: &str =
+    "      - run: apt-get update && apt-get install -y tmux rsync python3";
+const PEER_USER: &str = "          useradd --uid 1002 --gid nogroup --no-user-group --no-create-home --shell /usr/sbin/nologin ci-peer";
+const PROOF: &str = "Prove second-user socket refusal";
+// Every command in the privileged launcher is fixed. Its only children that
+// consume checkout code run after the identity drop.
+const PROOF_LAUNCHER: &str = r#"{
+  set -euo pipefail
+  /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci git show -s --format='Proof commit %H tree %T' HEAD
+  /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci cargo build --locked -p orch-cli --bin orch --target-dir target/ci-second-user
+  coproc PEER {
+    exec /usr/bin/setpriv --reuid=1002 --regid=65534 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py peer
+  }
+  peer_pid=$PEER_PID
+  exec 3<&"${PEER[0]}" 4>&"${PEER[1]}"
+  proof_status=0
+  /usr/bin/setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py owner target/ci-second-user/debug/orch || proof_status=$?
+  exec 3<&- 4>&-
+  peer_status=0
+  wait "$peer_pid" || peer_status=$?
+  if (( proof_status != 0 )); then
+    exit "$proof_status"
+  fi
+  exit "$peer_status"
+}
+"#;
 /// One step per pass, in `nextest::PROFILES` order. The pass split itself is
 /// defined only in `.config/nextest.toml`; this pins that the ambient job runs
 /// both halves of it, and `xtask/tests/nextest_isolation.rs` pins that the
@@ -365,10 +391,7 @@ fn contract(ci: &str) {
                 "{name}: {s} must run unprivileged"
             );
         }
-        assert!(
-            lane.lines().any(|line| line == INSTALL_SUITE_TOOLS),
-            "{name}: must install tmux and rsync"
-        );
+        assert!(lane.lines().any(|line| line == suite_tools(name)));
     }
     assert_eq!(test.matches(UNPRIVILEGED).count(), 2);
     for pass in [AMBIENT_PASSES[0], AMBIENT_PASSES[1], AMBIENT_DOC] {
@@ -378,6 +401,7 @@ fn contract(ci: &str) {
         );
     }
     assert_eq!(ci.matches(UNPRIVILEGED).count(), 5);
+    second_user_contract(ci);
     assert!(check.contains("test -s Cargo.lock"));
     assert!(check.contains("! grep -qE '^name = \"(terminfo|termwiz)\"$' Cargo.lock"));
     assert!(test.contains("timeout-minutes: 50"));
@@ -391,6 +415,39 @@ fn contract(ci: &str) {
             assert!(!line.contains("${{"), "event expression in shell");
         }
     }
+}
+
+fn suite_tools(lane: &str) -> &'static str {
+    if lane == "test" {
+        INSTALL_HOSTED_PROOF_TOOLS
+    } else {
+        INSTALL_SUITE_TOOLS
+    }
+}
+
+fn second_user_contract(ci: &str) {
+    let test = job(ci, "test");
+    let setup = step(test, "Hand the checkout to the suite user");
+    assert_eq!(ci.matches(PEER_USER).count(), 1);
+    assert!(setup.lines().any(|line| line == PEER_USER));
+    assert_eq!(ci.matches("useradd ").count(), 3);
+    let proof = step(test, PROOF);
+    assert_eq!(
+        proof.split_once("        run: |\n").unwrap().0,
+        format!(
+            "      - name: {PROOF}\n        timeout-minutes: 10\n        shell: /usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -eo pipefail {{0}}\n"
+        )
+    );
+    assert_eq!(script(proof), PROOF_LAUNCHER);
+    assert_eq!(ci.matches(".github/scripts/second_user.py").count(), 2);
+    assert_eq!(test.matches(&format!("      - name: {PROOF}\n")).count(), 1);
+    let proof_at = test.find(PROOF).unwrap();
+    assert!(
+        test.find("      - name: Hand the checkout to the suite user")
+            .unwrap()
+            < proof_at
+    );
+    assert!(proof_at < test.find("      - name: Folded suite").unwrap());
 }
 struct Fixture(PathBuf);
 impl Fixture {
@@ -742,13 +799,42 @@ fn nextest_cache_boundary_regressions_are_rejected_in_both_lanes() {
 fn workflow_rejects_missing_rsync_in_each_test_lane() {
     for name in ["test", "ambient"] {
         let original = job(CI, name);
-        let without_rsync = INSTALL_SUITE_TOOLS.strip_suffix(" rsync").unwrap();
-        let changed = original.replacen(INSTALL_SUITE_TOOLS, without_rsync, 1);
+        let install = suite_tools(name);
+        let without_rsync = install.replace(" rsync", "");
+        let changed = original.replacen(install, &without_rsync, 1);
         assert_ne!(original, changed, "{name}: remove rsync from install step");
         let mutant = CI.replacen(original, &changed, 1);
         assert!(
             std::panic::catch_unwind(|| contract(&mutant)).is_err(),
             "{name}: missing rsync must be rejected"
+        );
+    }
+}
+
+#[test]
+fn workflow_rejects_second_user_proof_boundary_regressions() {
+    for (old, new) in [
+        (PEER_USER, ""),
+        ("--reuid=1002 --regid=65534", "--reuid=1001 --regid=1001"),
+        (
+            "--no-new-privs -- /usr/bin/env -i",
+            "--no-new-privs -- /usr/bin/env",
+        ),
+        (
+            "timeout-minutes: 10\n        shell: /usr/bin/env",
+            "continue-on-error: true\n        shell: /usr/bin/env",
+        ),
+        (
+            "wait \"$peer_pid\" || peer_status=$?",
+            "wait \"$peer_pid\" || true",
+        ),
+        ("(( proof_status != 0 ))", "(( proof_status == 0 ))"),
+    ] {
+        let changed = CI.replacen(old, new, 1);
+        assert_ne!(changed, CI, "{old}");
+        assert!(
+            std::panic::catch_unwind(|| second_user_contract(&changed)).is_err(),
+            "{old} → {new}"
         );
     }
 }

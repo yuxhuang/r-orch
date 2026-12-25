@@ -259,7 +259,7 @@ jobs:
           cache-bin: false
       # The TUI end-to-end tests drive the real binary in tmux and fail when
       # it is missing (AGENTS.md, "TUI end-to-end tests").
-      - run: apt-get update && apt-get install -y tmux rsync
+      - run: apt-get update && apt-get install -y tmux rsync python3
       # The suite runner is pinned: the gate refuses any other version and
       # prints this command. Built from crates.io with the tool's own lockfile
       # rather than fetched as a prebuilt binary or through a third-party
@@ -306,10 +306,37 @@ jobs:
         run: |
           set -euo pipefail
           useradd --uid 1001 --user-group --create-home --home-dir /home/ci ci
+          useradd --uid 1002 --gid nogroup --no-user-group --no-create-home --shell /usr/sbin/nologin ci-peer
           chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME"
           chown ci:ci "$RUNNER_TEMP"
           chmod 0711 "$HOME"
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
+      # Start before other checkout code runs as ci. Parse the entire launch
+      # block before entering the unprivileged build, and use system paths for
+      # every command the launcher starts after the build.
+      - name: Prove second-user socket refusal
+        timeout-minutes: 10
+        shell: /usr/bin/env -u BASH_ENV /bin/bash --noprofile --norc -eo pipefail {0}
+        run: |
+          {
+            set -euo pipefail
+            /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci git show -s --format='Proof commit %H tree %T' HEAD
+            /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci cargo build --locked -p orch-cli --bin orch --target-dir target/ci-second-user
+            coproc PEER {
+              exec /usr/bin/setpriv --reuid=1002 --regid=65534 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py peer
+            }
+            peer_pid=$PEER_PID
+            exec 3<&"${PEER[0]}" 4>&"${PEER[1]}"
+            proof_status=0
+            /usr/bin/setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py owner target/ci-second-user/debug/orch || proof_status=$?
+            exec 3<&- 4>&-
+            peer_status=0
+            wait "$peer_pid" || peer_status=$?
+            if (( proof_status != 0 )); then
+              exit "$proof_status"
+            fi
+            exit "$peer_status"
+          }
       - name: Folded suite
         id: suite
         env:
