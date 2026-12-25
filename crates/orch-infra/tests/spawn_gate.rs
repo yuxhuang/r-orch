@@ -848,9 +848,56 @@ fn assert_held_left_runs(crates: &Path) {
     );
 }
 
+// Observation paths through the real SQLite assembly. These grant no
+// constructor exception and are independent of BORROWERS.
+const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
+    (
+        "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
+        "#[test] fn a_saved_off_survives_a_joined_stop_and_a_new_runtime()",
+        "fixture_root(",
+        1,
+        1,
+    ),
+    (
+        "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
+        "#[test] fn a_saved_off_survives_a_joined_stop_and_a_new_runtime()",
+        "open(&path, lock(&path)).await",
+        3,
+        3,
+    ),
+    (
+        "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
+        "async fn open(root: &Path, data: Arc<DataDir>) -> NativeRuntime",
+        "NativeRuntime::build(",
+        1,
+        1,
+    ),
+];
+
+fn assert_joined_runtime_observations(crates: &Path) {
+    for &(path, header, site, body_count, file_count) in JOINED_RUNTIME_OBSERVATIONS {
+        let source = std::fs::read_to_string(crates.join(path)).unwrap();
+        let source = tokens(&source);
+        let header = tokens(header);
+        let header: Vec<_> = header.iter().map(String::as_str).collect();
+        let bodies = direct_bodies(&source, 0..source.len(), &header);
+        let [body] = bodies.as_slice() else {
+            panic!("{path}: expected one observation scope {header:?}");
+        };
+        let site = tokens(site);
+        let count = |scope: &[String]| scope.windows(site.len()).filter(|w| *w == site).count();
+        assert_eq!(
+            (count(&source[body.clone()]), count(&source)),
+            (body_count, file_count),
+            "{path}: changed observation site {site:?} in {header:?}"
+        );
+    }
+}
+
 #[test]
 fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    assert_joined_runtime_observations(crates);
     // The synthetic shell launch and the mkfifo path are invisible to the tokenizer.
     let coordinator = std::fs::read_to_string(crates.join(LIFECYCLE_COORDINATOR)).unwrap();
     let coordinator = tokens(&coordinator);
