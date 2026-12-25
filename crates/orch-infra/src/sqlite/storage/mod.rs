@@ -572,10 +572,11 @@ struct ClientLife {
     making: Mutex<()>,
 }
 
-/// The writer's one place for a retained event producer. Freed on drop.
+/// The writer's one place for a retained event producer. Only `release` frees
+/// it: a place that is dropped stays taken for as long as the storage is open.
 pub(in crate::sqlite) struct ProducerSlot(Arc<Owner>);
-impl Drop for ProducerSlot {
-    fn drop(&mut self) {
+impl ProducerSlot {
+    pub(in crate::sqlite) fn release(self) {
         self.0.producer.store(false, Ordering::SeqCst);
     }
 }
@@ -583,7 +584,8 @@ impl Drop for ProducerSlot {
 /// Why a storage gave no custody owner.
 #[derive(Debug, thiserror::Error)]
 pub enum CustodyRefused {
-    /// A producer built outside the storage's owner still runs.
+    /// The writer's producer place is not free, and not by the owner: see
+    /// [`ProducerHeld`].
     #[error(transparent)]
     ProducerHeld(#[from] ProducerHeld),
     #[error(transparent)]
@@ -940,8 +942,9 @@ impl SqliteStorage {
     pub fn failure_state(&self) -> FailureState {
         self.owner.shared.state.clone()
     }
-    /// The writer's one producer place, shared by every handle. `None` while a
-    /// producer of this writer still runs.
+    /// The writer's one producer place, shared by every handle. `None` while it
+    /// is taken: by a producer that runs, or for good by one that ended without
+    /// a completed stop and drain.
     pub(in crate::sqlite) fn producer_slot(&self) -> Option<ProducerSlot> {
         self.owner
             .producer
@@ -953,7 +956,7 @@ impl SqliteStorage {
     /// the storage's own writer and the producer's default limits. Every handle
     /// answers with the same one. Disabled: nothing in production calls it.
     /// Needs a Tokio runtime. Refused once the storage is closing, and while
-    /// the writer has a producer that is not the owner's.
+    /// the writer's producer place is not free for the owner (`ProducerHeld`).
     pub fn custody_owner(&self) -> std::result::Result<&CustodyOwner, CustodyRefused> {
         port(self.owner.shared.readable())?;
         let life = self

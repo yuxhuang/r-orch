@@ -251,6 +251,31 @@ async fn a_dropped_producer_keeps_its_place_until_it_has_drained() {
     next.close().await;
 }
 
+/// A producer whose runtime goes away has not drained: the writer takes no
+/// other one, then or after it is closed. A storage opened anew does.
+#[test]
+fn a_producer_dropped_with_its_runtime_keeps_its_place() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (_root, storage) = storage();
+    let first = runtime();
+    let producer = {
+        let _inside = first.enter();
+        another(&storage).unwrap()
+    };
+    drop(first);
+
+    let second = runtime();
+    let _inside = second.enter();
+    assert_eq!(another(&storage).err(), Some(ProducerHeld));
+    second.block_on(producer.close());
+    assert_eq!(another(&storage).err(), Some(ProducerHeld));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn simultaneous_attempts_leave_one_producer() {
     let runtime = tokio::runtime::Handle::current();

@@ -1416,23 +1416,22 @@ mod owner_handoff {
     }
 
     /// The commit's reply is lost and the first reread fails. The same plan is
-    /// read again: rows once, no gap, and the charge held until then.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// read again: the row once, no gap, and the charge held until then.
+    #[tokio::test]
     async fn a_failed_first_reread_is_read_again_and_stores_nothing_twice() {
         let fx = Claimed::with(one_reader()).await;
         let mut run = fx.run(0);
+        // One row is one statement, which the producer's 20 ms cut cannot
+        // divide: the commit that meets the fault holds the complete unit.
         let large = "x".repeat(LARGE);
-        for text in ["one", large.as_str(), "three"] {
-            assert_eq!(run.say(text), Offered::Retained);
-        }
+        assert_eq!(run.say(&large), Offered::Retained);
         let failures = fx.storage.failure_state();
         let budget = run.budget.clone();
         let held = fx.view().await;
         fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
         let mut drain = Box::pin(run.drain());
         assert!(tokio::time::timeout(PAUSE, &mut drain).await.is_err());
-        // A commit met the fault: a second arm is accepted. The follow-up
-        // below meets that one and rereads with a reader free.
+        // A commit met the fault: a second arm is accepted.
         until(|| fx.faults.arm(CommitFault::CommittedUnknown).is_ok()).await;
         let blob = the_blob(fx.root.path());
         let aside = fx.root.path().join("aside");
@@ -1441,23 +1440,22 @@ mod owner_handoff {
 
         drop(held);
         until(|| failures.pool_failure_streak() > 0).await;
-        // Held again before the next try, which therefore waits.
-        let again = fx.view().await;
-        assert!(tokio::time::timeout(PAUSE, &mut drain).await.is_err());
-        assert!(budget.used() > 0);
-        assert!(again.read_event_gaps(RUN).await.unwrap().is_empty());
+        // Nothing is awaited between seeing the failure and putting the blob
+        // back, and this runtime has one thread. The producer tries again.
         std::fs::rename(&aside, &blob).unwrap();
-        drop(again);
+        assert!(budget.used() > 0);
         drain.await.unwrap();
+        // No second COMMIT was attempted: the second fault still waits.
+        assert!(fx.faults.arm(CommitFault::CommittedUnknown).is_err());
 
-        let expected = vec![(1, json!("one")), (2, json!(large)), (3, json!("three"))];
-        assert_eq!(fx.stored().await, expected);
-        assert_eq!(fx.coverage().await, (vec![1, 2, 3], vec![]));
+        assert_eq!(fx.stored().await, vec![(1, json!(large))]);
+        assert_eq!(fx.coverage().await, (vec![1], vec![]));
         assert_eq!(budget.used(), 0);
-        // The producer lives on and the claim is not degraded.
-        assert_eq!(run.say("four"), Offered::Retained);
+        // The producer lives on and the claim is not degraded: the next row
+        // meets the second fault, is reread and stored.
+        assert_eq!(run.say("two"), Offered::Retained);
         run.drain().await.unwrap();
-        assert_eq!(fx.coverage().await, (vec![1, 2, 3, 4], vec![]));
+        assert_eq!(fx.coverage().await, (vec![1, 2], vec![]));
     }
 
     /// No reread gets a reader. The claim is then settled from what is stored:

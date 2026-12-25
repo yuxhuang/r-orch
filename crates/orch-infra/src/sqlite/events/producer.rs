@@ -5,8 +5,13 @@
 //! every batch until the writer has answered for it, and it is the only thing
 //! that submits events, so the event lane never holds more than the one
 //! transaction that R26 allows. A writer therefore has at most one retained
-//! producer: a second one, through any handle of the storage, is refused until
-//! the first has been stopped and its task has ended.
+//! producer: a second one, through any handle of the storage, is refused while
+//! the first holds the writer's place. Only a completed stop and drain gives
+//! the place back. A producer that is ended at a deadline, that stops on a
+//! failure, or whose task panics or is dropped with its runtime keeps it:
+//! nothing then shows that the writer is finished with it (a unit it had
+//! admitted may still commit), so that writer takes no other producer, and
+//! events need the storage opened anew.
 //!
 //! * **Coalescing.** Everything that waits, of any number of runs, goes into
 //!   the next transaction together, in arrival order. A run's events keep their
@@ -376,6 +381,9 @@ struct Queue {
     /// are set, their outcome is unknown.
     in_flight: Vec<u64>,
     closed: Option<String>,
+    /// The writer's producer place, until the drain completes and releases it
+    /// or a bounded close takes it unreleased.
+    place: Option<ProducerSlot>,
 }
 
 /// Why a batch was not admitted.
@@ -434,9 +442,10 @@ impl Shared {
     }
 }
 
-/// The writer already has a retained producer.
+/// The writer's producer place is not free: a producer holds it, or one ended
+/// without a completed stop and drain, after which the writer admits no other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("this writer already has an event producer")]
+#[error("this writer's event producer place is not free")]
 pub struct ProducerHeld;
 
 /// The owner of the event lane's one transaction. Must be created inside a
@@ -453,14 +462,18 @@ impl EventProducer {
         Self::try_new(storage, options).expect("one producer for each storage")
     }
 
-    /// Refused, with nothing started, while the storage's writer has a producer.
+    /// Refused, with nothing started, while the writer's producer place is not
+    /// free.
     pub fn try_new(
         storage: SqliteStorage,
         options: EventProducerOptions,
     ) -> Result<Self, ProducerHeld> {
-        let slot = storage.producer_slot().ok_or(ProducerHeld)?;
+        let place = storage.producer_slot().ok_or(ProducerHeld)?;
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue::default()),
+            queue: Mutex::new(Queue {
+                place: Some(place),
+                ..Queue::default()
+            }),
             work: Notify::new(),
             idle: Notify::new(),
             next: AtomicU64::new(1),
@@ -470,7 +483,6 @@ impl EventProducer {
         let drain = Drain {
             shared: Arc::clone(&shared),
             storage,
-            _slot: slot,
         };
         let task = tokio::spawn(drain.run());
         Ok(Self {
@@ -577,8 +589,14 @@ impl EventProducer {
 
     /// `close`, bounded for the ordered stop (R139). What the task has not
     /// answered by `deadline` is answered as it is ended, and whatever of it
-    /// does not commit is left to the stop record. `false` says that the task
-    /// had to be ended.
+    /// does not commit is left to the stop record.
+    ///
+    /// `true` says that this call saw the stop and drain complete, which frees
+    /// the writer's producer place. `false` says that it did not: the task had
+    /// to be ended, had stopped on a failure, or had been taken by an earlier
+    /// call. Ending the task is terminal. A unit that the writer had already
+    /// admitted runs on and can still commit, and nothing here waits for it, so
+    /// this writer admits no other producer, then or later.
     pub(in crate::sqlite) async fn close_by(&self, deadline: Instant) -> bool {
         self.stop();
         let task = self
@@ -587,15 +605,16 @@ impl EventProducer {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let Some(mut task) = task else {
-            return true;
+            return false;
         };
-        let ended = tokio::time::timeout_at(deadline.into(), &mut task)
-            .await
-            .is_ok();
-        if !ended {
-            task.abort();
-        }
-        ended
+        let _ = tokio::time::timeout_at(deadline.into(), &mut task).await;
+        // The drain releases the place under this lock when it completes. A
+        // place still here says that it did not, and taking it keeps a task
+        // that is past its deadline from ever releasing it.
+        let unreleased = self.shared.queue().place.take();
+        // Nothing happens to a task that is over.
+        task.abort();
+        unreleased.is_none()
     }
 
     /// Waiting batches and whether a transaction is in flight, for tests that
@@ -946,8 +965,6 @@ enum Flow {
 struct Drain {
     shared: Arc<Shared>,
     storage: SqliteStorage,
-    /// Freed when the task is over, after `Drop` has answered what was held.
-    _slot: ProducerSlot,
 }
 
 impl Drop for Drain {
@@ -955,7 +972,8 @@ impl Drop for Drain {
     /// otherwise (a panic in the clock or the observer, which the retained write
     /// resumes on this task, or a runtime that is shutting down), every batch
     /// still held is answered now and intake closes, so that no `Submission`
-    /// waits for a task that no longer exists.
+    /// waits for a task that no longer exists. The writer's place is not given
+    /// back here: only the completed drain in `run` does that.
     fn drop(&mut self) {
         let doubtful = {
             let mut queue = self.shared.queue();
@@ -990,6 +1008,11 @@ impl Drain {
                     queue.busy = false;
                     self.shared.idle.notify_waiters();
                     if queue.closed.is_some() && queue.pending.is_empty() {
+                        // The completed stop and drain: the writer has
+                        // answered for everything, so a successor may come.
+                        if let Some(place) = queue.place.take() {
+                            place.release();
+                        }
                         return;
                     }
                 }

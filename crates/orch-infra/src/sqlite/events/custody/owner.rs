@@ -106,7 +106,10 @@ impl CustodyOwner {
     }
 
     /// Stop intake and end the producer by `deadline`. What claims hand over
-    /// afterwards is covered by gaps. `false`: the producer had to be ended.
+    /// afterwards is covered by gaps. `true`: this call saw the drain complete
+    /// and the writer's producer place is free again. `false`: the producer had
+    /// to be ended or had stopped on a failure, and the writer admits no other
+    /// one (open the storage anew); or an earlier call had taken it.
     pub async fn close(&self, deadline: Instant) -> bool {
         self.producer.close_by(deadline).await
     }

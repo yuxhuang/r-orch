@@ -3,7 +3,7 @@
 use super::super::owner::{CustodyClaim, CustodyOwner};
 use super::composed::writer_of;
 use super::*;
-use crate::sqlite::WriteReceipt;
+use crate::sqlite::{CustodyRefused, ProducerHeld, WriteReceipt};
 use orch_core::store::events::EventGap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -354,7 +354,8 @@ async fn a_lost_reply_and_failed_reread_are_settled_from_presence() {
         assert!(denied.load(Ordering::SeqCst) > 0);
         assert!(claim.state.lock().unwrap().degraded);
         assert_eq!(fx.coverage(), expected, "fault={fault:?}");
-        assert!(owner.close(soon()).await);
+        // The failed reread stopped the producer, so nothing drained.
+        assert!(!owner.close(soon()).await);
         storage.close().await.unwrap();
     }
 }
@@ -472,5 +473,177 @@ async fn a_closed_producer_is_covered_by_gaps() {
     claim.rows(rows).unwrap();
     settled(&mut claim).await.unwrap();
     assert_eq!(fx.coverage(), (vec![], vec![(0, 3)]));
+    storage.close().await.unwrap();
+}
+
+/// A clock that holds one admitted unit. Its first read is the one that the
+/// transaction body makes on the writer's thread: it reports that the unit
+/// runs, then waits until the sender is used or dropped.
+fn held_unit() -> (
+    EventProducerOptions,
+    tokio::sync::oneshot::Receiver<()>,
+    mpsc::SyncSender<()>,
+) {
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (release, released) = mpsc::sync_channel::<()>(1);
+    let gate = std::sync::Mutex::new(Some((entered, released)));
+    let options = EventProducerOptions {
+        now: Arc::new(move || {
+            let first = gate.lock().unwrap().take();
+            if let Some((entered, released)) = first {
+                let _ = entered.send(());
+                let _ = released.recv_timeout(WATCHDOG);
+            }
+            std::time::Instant::now()
+        }),
+        ..EventProducerOptions::default()
+    };
+    (options, running, release)
+}
+
+fn one_event(fx: &Fixture, seq: u64) -> EventBatch {
+    EventBatch {
+        caller: fx.claim.caller.clone(),
+        run: fx.claim.lease.run.clone(),
+        lineage: fx.claim.lease.lineage.clone(),
+        epoch: fx.claim.lease.epoch,
+        events: vec![numbered(seq, output())],
+    }
+}
+
+/// Every way to another producer of this writer is refused.
+fn no_successor(storage: &SqliteStorage, writer: &WriterHandle) {
+    let options = EventProducerOptions::default;
+    assert_eq!(
+        EventProducer::try_new(storage.clone(), options()).err(),
+        Some(ProducerHeld)
+    );
+    assert_eq!(
+        CustodyOwner::new(storage.clone(), writer.clone(), options()).err(),
+        Some(ProducerHeld)
+    );
+    assert!(matches!(
+        storage.custody_owner(),
+        Err(CustodyRefused::ProducerHeld(_))
+    ));
+}
+
+/// A close that ends the producer at its deadline does not end the unit that
+/// the writer admitted. The writer takes no successor while that unit is open,
+/// and none after it has committed; only a storage opened anew does.
+#[tokio::test]
+async fn a_forced_close_leaves_the_writer_without_a_successor() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let writer = writer_of(&storage, &fx).await;
+    let (options, running, release) = held_unit();
+    let producer = EventProducer::new(storage.clone(), options);
+    let submission = producer.submit(one_event(&fx, 1)).unwrap();
+    tokio::time::timeout(WATCHDOG, running)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(50);
+    assert!(!producer.close_by(deadline).await);
+    // The first call took the task: a second one saw no drain either.
+    assert!(!producer.close_by(soon()).await);
+    // The batch is answered as the ended task is dropped.
+    let answer = tokio::time::timeout(WATCHDOG, submission).await.unwrap();
+    assert!(answer.unwrap_err().outcome_unknown);
+    assert_eq!(fx.coverage(), (vec![], vec![]));
+    no_successor(&storage, &writer);
+
+    release.send(()).unwrap();
+    until(|| fx.coverage().0 == [1]).await;
+    no_successor(&storage, &writer);
+    assert!(!producer.close_by(soon()).await);
+    drop(producer);
+    no_successor(&storage, &writer);
+    storage.close().await.unwrap();
+
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    assert!(storage.custody_owner().unwrap().close(soon()).await);
+    storage.close().await.unwrap();
+}
+
+/// A stop that completes within its deadline has drained what was admitted,
+/// and gives the writer's place to one successor.
+#[tokio::test]
+async fn a_completed_stop_and_drain_admits_a_successor() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let writer = writer_of(&storage, &fx).await;
+    let (options, running, release) = held_unit();
+    let producer = EventProducer::new(storage.clone(), options);
+    let submission = producer.submit(one_event(&fx, 1)).unwrap();
+    tokio::time::timeout(WATCHDOG, running)
+        .await
+        .unwrap()
+        .unwrap();
+
+    {
+        let closing = producer.close_by(soon());
+        tokio::pin!(closing);
+        // The stop has begun and waits for the unit: the place is not free.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), closing.as_mut())
+                .await
+                .is_err()
+        );
+        no_successor(&storage, &writer);
+        release.send(()).unwrap();
+        assert!(closing.await);
+    }
+    assert!(submission.await.is_ok());
+    // Only the call that took the task saw the drain.
+    assert!(!producer.close_by(soon()).await);
+
+    let successor =
+        EventProducer::try_new(storage.clone(), EventProducerOptions::default()).unwrap();
+    assert!(successor.submit(one_event(&fx, 2)).unwrap().await.is_ok());
+    assert_eq!(fx.coverage(), (vec![1, 2], vec![]));
+    assert!(successor.close_by(soon()).await);
+    storage.close().await.unwrap();
+}
+
+/// A cancelled wait ends nothing: the drain goes on, holds the place until it
+/// has completed, and then gives it back.
+#[tokio::test]
+async fn a_cancelled_close_leaves_the_drain_to_finish() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let writer = writer_of(&storage, &fx).await;
+    let (options, running, release) = held_unit();
+    let producer = EventProducer::new(storage.clone(), options);
+    let submission = producer.submit(one_event(&fx, 1)).unwrap();
+    tokio::time::timeout(WATCHDOG, running)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), producer.close_by(soon()))
+            .await
+            .is_err()
+    );
+    assert!(!producer.close_by(soon()).await);
+    no_successor(&storage, &writer);
+
+    release.send(()).unwrap();
+    let successor = tokio::time::timeout(WATCHDOG, async {
+        loop {
+            let options = EventProducerOptions::default();
+            if let Ok(next) = EventProducer::try_new(storage.clone(), options) {
+                break next;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the drain never gave up the place");
+    assert!(submission.await.is_ok());
+    assert_eq!(fx.coverage(), (vec![1], vec![]));
+    assert!(successor.close_by(soon()).await);
     storage.close().await.unwrap();
 }
