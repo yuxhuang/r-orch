@@ -1,6 +1,10 @@
 use super::*;
 use crate::{
-    data_dir::{confined::ConfinedDir, destination::DestinationFault},
+    data_dir::{
+        backup::restore::manifest::archive::pack::LINK_FAULT,
+        confined::{ConfinedDir, OWNED_DIR_FAULT, OWNED_DIR_ROLLBACK_FAULT, OwnedDirStep},
+        destination::DestinationFault,
+    },
     sqlite::{
         DeletionExclusion, ExportBackup, ExportRefusal, ExportRefused, FailureSource,
         backup::{ExportReport, NOTICE},
@@ -91,13 +95,14 @@ fn refused(why: ExportRefusal) -> ExportRefused {
     ExportRefused {
         why,
         backup_removed: true,
+        backup_name: None,
     }
 }
 
-/// The host decides: ext4, XFS and Btrfs let the backup go, any other keeps it.
+/// XFS and Btrfs have distinct magic values. The ext family is ambiguous here.
 fn host_proves_durability(dir: &Path) -> bool {
     let magic = nix::sys::statfs::statfs(dir).unwrap().filesystem_type().0;
-    matches!(magic, 0xef53 | 0x58465342 | 0x9123683e)
+    matches!(magic, 0x58465342 | 0x9123683e)
 }
 
 #[test]
@@ -117,7 +122,69 @@ fn the_owner_gets_the_archive_and_the_backup_only_where_durability_is_unproven()
             panic!("{report:?}")
         };
         assert_eq!(f.backups(), std::slice::from_ref(name));
-        assert!(report.notice().is_some());
+        assert_eq!(report.notice(), Some(crate::sqlite::backup::KEPT_NOTICE));
+    }
+}
+
+#[test]
+fn unsupported_link_after_unnamed_admission_preserves_typed_refusal_and_cleanup_evidence() {
+    use std::io::ErrorKind;
+
+    for kind in [ErrorKind::Unsupported, ErrorKind::PermissionDenied] {
+        let f = Fixture::new();
+        let storage = f.open();
+        LINK_FAULT.set(Some(kind));
+        let (result, lines) = f.export(&storage, owner(), &f.output());
+        assert_eq!(LINK_FAULT.take(), None, "reached the exclusive link");
+        assert_eq!(lines, [NOTICE]);
+        let refusal = result.unwrap_err();
+        assert!(refusal.backup_removed);
+        assert!(!f.output().exists());
+        if kind == ErrorKind::Unsupported {
+            assert_eq!(refusal.why, DestinationFault::UnsupportedLink.into());
+            assert!(
+                refusal
+                    .why
+                    .to_string()
+                    .contains("export to a local disk, then copy")
+            );
+        } else {
+            assert_eq!(refusal.why, ExportRefusal::Failed);
+        }
+        assert!(refusal.backup_name.is_none());
+        assert!(f.backups().is_empty());
+    }
+}
+
+#[test]
+fn initial_mkdir_failure_distinguishes_clean_rollback_failed_remove_and_failed_sync() {
+    for rollback_fault in [
+        None,
+        Some(OwnedDirStep::Remove),
+        Some(OwnedDirStep::RemovalSync),
+    ] {
+        let f = Fixture::new();
+        let storage = f.open();
+        OWNED_DIR_FAULT.set(Some(OwnedDirStep::ParentSync));
+        OWNED_DIR_ROLLBACK_FAULT.set(rollback_fault);
+        let (result, _) = f.export(&storage, owner(), &f.output());
+        let refusal = result.unwrap_err();
+        assert_eq!(OWNED_DIR_FAULT.take(), None);
+        assert_eq!(OWNED_DIR_ROLLBACK_FAULT.take(), None);
+        assert_eq!(refusal.why, ExportRefusal::Failed);
+        assert_eq!(refusal.backup_removed, rollback_fault.is_none());
+        assert!(!f.output().exists());
+        match rollback_fault {
+            Some(OwnedDirStep::Remove) => assert_eq!(f.backups(), [refusal.backup_name.unwrap()]),
+            Some(OwnedDirStep::RemovalSync) => {
+                assert!(refusal.backup_name.unwrap().ends_with("-export"));
+                assert!(f.backups().is_empty());
+            }
+            _ => {
+                assert!(refusal.backup_name.is_none());
+                assert!(f.backups().is_empty());
+            }
+        }
     }
 }
 

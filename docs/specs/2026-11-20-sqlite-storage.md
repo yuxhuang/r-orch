@@ -9778,16 +9778,22 @@ cases. Export leaves any entry at the destination in place.
 The export caller, also switched off, adds these rules.
 
 - **Before the backup.** It opens the destination's directory once, following its links. It refuses a path
-  that is not absolute or does not end in a name, a directory inside the data directory, a name that exists,
-  and a filesystem that cannot make an unnamed file, such as a network drive: export to a local disk, then
-  copy the file.
+  that is not absolute or does not end in a name, a directory whose ancestry includes the data root or a
+  fixed member, a name that exists, and a filesystem that cannot make an unnamed file. It creates no trial
+  name. The unnamed file check establishes no hard-link capability.
+- **At the link.** If the final link is unsupported and this attempt published nothing, the refusal says so
+  and advises exporting to a local disk, then copying the file. Other link failures remain ordinary failures.
+  Before or after the link, a refusal says the backup is gone only when no backup was started or its removal
+  and the required sync were proven. Otherwise it identifies the backup directory whose removal is unconfirmed.
 - **Free space.** The destination, the data directory, `backups/` and the project's workspaces directory
   must each keep R85's floor free beyond what remains to be written. This is checked before the first page is
   copied, when it counts the backup and the archive together, again before the archive is staged and again
   before it is linked. Each filesystem is asked by itself: no two are taken to share their space.
-- **The temporary backup.** It is removed only after a durable publication on ext4, XFS or Btrfs. On any other
-  filesystem where the writer works, the archive and the backup are both kept and one line says so. Its
-  name ends in `-export` and holds the stored generation id.
+- **The temporary backup.** It is removed only after durable publication on a positively identified ext4,
+  XFS or Btrfs filesystem. The shared ext-family magic cannot establish ext4. Where publication is confirmed
+  and durability is unproven, both copies are kept and one line says so. Where publication is uncertain, the
+  backup is kept and the result says the archive may have been written. The backup name ends in `-export`
+  and holds the stored generation id.
 
 No release has written an archive in this format, so nothing binds it yet. The first export that ships does.
 

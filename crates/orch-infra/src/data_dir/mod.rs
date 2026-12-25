@@ -17,6 +17,7 @@ use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 pub(crate) const RESTORE_MARKER: &str = "restore-in-progress";
+const FIXED_DIRS: [&str; 5] = ["blobs", "repos", "spool", "backups", "run"];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,7 +167,7 @@ impl ImportGuard {
             writable.rewind()?;
             writable.write_all(&record)?;
             writable.sync_all()?;
-            for name in ["blobs", "repos", "spool", "backups", "run"] {
+            for name in FIXED_DIRS {
                 private_dir(&self.root.ensure_dir(name)?)?;
             }
             let blobs = self.root.open_dir("blobs")?;
@@ -201,7 +202,7 @@ fn check_existing_entries(root: &ConfinedDir) -> Result<bool, DataDirError> {
         private_entry(&stat)?;
         has_database |= name == "orch.db";
     }
-    for name in ["blobs", "repos", "spool", "backups", "run"] {
+    for name in FIXED_DIRS {
         let dir = match root.open_dir(name) {
             Ok(dir) => dir,
             Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -324,7 +325,7 @@ impl DataDir {
         lock.rewind()?;
         lock.write_all(&record)?;
         lock.sync_all()?;
-        for name in ["blobs", "repos", "spool", "backups", "run"] {
+        for name in FIXED_DIRS {
             private_dir(&root.ensure_dir(name)?)?;
         }
         let blobs = root.open_dir("blobs")?;

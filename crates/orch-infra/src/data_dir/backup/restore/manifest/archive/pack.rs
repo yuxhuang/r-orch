@@ -18,6 +18,16 @@ use std::{
 };
 use tar::{Builder, EntryType, Header};
 
+/// The final link was unsupported and the staged inode still has zero links.
+#[derive(Debug, thiserror::Error)]
+#[error("archive publication link is unsupported: {0}")]
+pub(crate) struct UnsupportedLink(#[source] io::Error);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LINK_FAULT: std::cell::Cell<Option<io::ErrorKind>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Packed {
@@ -141,7 +151,13 @@ fn pack_inner(
     #[cfg(test)]
     probe(Phase::BeforeLink, &staged)?;
 
+    #[cfg(not(test))]
     let linked = parent.link_publication(&staged, name);
+    #[cfg(test)]
+    let linked = match LINK_FAULT.take() {
+        Some(kind) => Err(io::Error::from(kind).into()),
+        None => parent.link_publication(&staged, name),
+    };
     #[cfg(test)]
     let linked =
         linked.and_then(|()| probe(Phase::AfterLink, &staged).map_err(ConfinedError::from));
@@ -163,7 +179,12 @@ fn pack_inner(
                 )
                 .into());
             }
-            return Err(error.into());
+            return Err(match error {
+                ConfinedError::Io(error) if error.kind() == io::ErrorKind::Unsupported => {
+                    io::Error::new(io::ErrorKind::Unsupported, UnsupportedLink(error)).into()
+                }
+                error => error.into(),
+            });
         }
         Err(error) => Publication::Unconfirmed(error),
     };

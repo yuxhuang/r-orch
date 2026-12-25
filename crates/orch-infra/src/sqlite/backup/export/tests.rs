@@ -1,4 +1,4 @@
-use super::super::{MANIFEST, copy};
+use super::super::{BACKUP_API_FAULT, BackupApiPhase, MANIFEST, copy};
 use super::*;
 use crate::{
     blob::DiskBlobStore,
@@ -269,7 +269,7 @@ fn a_notice_that_cannot_be_given_starts_no_work() {
         )
         .unwrap_err();
     assert!(
-        matches!(stopped.detail, Some(SqliteError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
+        matches!(stopped.detail.as_deref(), Some(SqliteError::Io(e)) if e.kind() == io::ErrorKind::BrokenPipe)
     );
     assert_eq!(entries(&f.backups), [""; 0]);
     assert_eq!(entries(&f.destination), [""; 0]);
@@ -764,7 +764,7 @@ fn space_that_cannot_be_known_refuses() {
         .unwrap_err();
     assert_eq!(stopped.why, ExportRefusal::Failed);
     assert!(
-        matches!(stopped.detail, Some(SqliteError::Io(e)) if e.raw_os_error() == Some(nix::libc::EIO))
+        matches!(stopped.detail.as_deref(), Some(SqliteError::Io(e)) if e.raw_os_error() == Some(nix::libc::EIO))
     );
     assert_eq!(entries(&f.destination), [""; 0]);
     assert_eq!(entries(&f.backups), [""; 0]);
@@ -863,6 +863,10 @@ fn a_cleanup_that_cannot_finish_is_reported_beside_the_refusal() {
         }
     ));
     assert!(!error.backup_removed);
+    assert_eq!(
+        error.backup_name.as_deref(),
+        f.new_backup(&[]).file_name().unwrap().to_str()
+    );
     let error = error.to_string();
     let left = f.new_backup(&[]);
     let name = left.file_name().unwrap().to_str().unwrap();
@@ -880,6 +884,36 @@ fn a_cleanup_that_cannot_finish_is_reported_beside_the_refusal() {
         Tree::from([("foreign".into(), Some(b"not ours".to_vec()))])
     );
     assert_eq!(entries(&f.destination), [""; 0]);
+}
+
+#[test]
+fn an_unsupported_link_names_the_backup_if_its_removal_cannot_be_proven() {
+    use crate::data_dir::backup::restore::manifest::archive::pack::LINK_FAULT;
+
+    let f = Fixture::new();
+    f.seed();
+    LINK_FAULT.set(Some(io::ErrorKind::Unsupported));
+    let mut left = None;
+    let stopped = f
+        .export(|dir| {
+            if left.is_none() {
+                let backup = f.new_backup(&[]);
+                fs::write(backup.join("foreign"), b"not ours")?;
+                left = backup.file_name().unwrap().to_str().map(str::to_owned);
+            }
+            ample(dir)
+        })
+        .unwrap_err();
+    assert!(LINK_FAULT.take().is_none());
+    assert_eq!(stopped.why, DestinationFault::UnsupportedLink.into());
+    assert!(!stopped.backup_removed);
+    assert!(left.is_some());
+    assert_eq!(stopped.backup_name, left);
+    assert!(!f.output().exists());
+    assert_eq!(
+        fs::read(f.new_backup(&[]).join("foreign")).unwrap(),
+        b"not ours"
+    );
 }
 
 #[test]
@@ -958,7 +992,7 @@ fn a_restrictive_destination_refuses_and_keeps_no_backup() {
     fs::set_permissions(&f.destination, fs::Permissions::from_mode(0o700)).unwrap();
     let error = result.unwrap_err().detail;
     assert!(
-        matches!(&error, Some(SqliteError::Confined(ConfinedError::Io(e)))
+        matches!(error.as_deref(), Some(SqliteError::Confined(ConfinedError::Io(e)))
             if e.kind() == io::ErrorKind::PermissionDenied),
         "{error:?}"
     );
@@ -1167,6 +1201,72 @@ const BREAK: &str = "PRAGMA writable_schema=ON;
     UPDATE sqlite_schema SET rootpage=(SELECT rootpage FROM sqlite_schema WHERE name='counters')
     WHERE name='context_entries';
     PRAGMA writable_schema=RESET;";
+
+#[test]
+fn ambiguous_backup_api_errors_latch_only_when_the_live_snapshot_confirms_damage() {
+    for phase in [BackupApiPhase::Init, BackupApiPhase::Step] {
+        for live_damaged in [false, true] {
+            let f = Fixture::new();
+            f.seed();
+            if live_damaged {
+                let writer =
+                    open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+                writer.execute_batch(BREAK).unwrap();
+            }
+            BACKUP_API_FAULT.set(Some(phase));
+            let stopped = f.export(ample).unwrap_err();
+            assert!(BACKUP_API_FAULT.take().is_none(), "reached the backup API");
+            assert!(matches!(
+                stopped.detail.as_deref(),
+                Some(SqliteError::Sql(_))
+            ));
+            assert!(stopped.backup_removed);
+            assert_eq!(
+                f.state.failure().map(|failure| failure.source),
+                live_damaged.then_some(FailureSource::Tool)
+            );
+            assert!(entries(&f.backups).is_empty());
+            assert!(!f.output().exists());
+        }
+    }
+}
+
+#[test]
+fn the_held_backups_directory_owns_attempt_creation_and_cleanup() {
+    let f = Fixture::new();
+    f.seed();
+    let held = ConfinedDir::open(&f.backups).unwrap();
+    let moved = f.backups.with_file_name("moved");
+    fs::rename(&f.backups, &moved).unwrap();
+    fs::create_dir(&f.backups).unwrap();
+    super::super::PROBE.set(Some(Box::new(move |phase| {
+        if phase == super::super::Phase::Created {
+            assert_eq!(
+                entries(&moved).len(),
+                1,
+                "attempt belongs to the held directory"
+            );
+        }
+        Ok(())
+    })));
+    let result: super::super::Result<()> = copy_then(
+        &f.data,
+        &f.exclusion,
+        "controlled-export",
+        Timestamp::now(),
+        |_| {},
+        Watch {
+            admit: &mut |_| panic!("refuse the changed SQLite pathname before copying"),
+            state: Some(&f.state),
+            backups: Some(&held),
+        },
+        |_, _| panic!("must refuse a changed backup hierarchy"),
+    );
+    super::super::PROBE.take();
+    assert!(result.is_err());
+    assert!(entries(&f.backups).is_empty());
+    assert!(entries(&f.backups.with_file_name("moved")).is_empty());
+}
 
 #[test]
 fn damage_that_only_the_copy_holds_leaves_the_writer_usable() {

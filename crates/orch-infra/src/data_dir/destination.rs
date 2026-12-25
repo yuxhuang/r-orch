@@ -19,12 +19,17 @@ pub enum DestinationFault {
     NotDirectory,
     #[error("export refused: the destination's directory cannot be used by this user")]
     NoAccess,
-    /// No unnamed files or no links here, as on a network drive.
+    /// No unnamed files here.
     #[error(
         "export refused: this destination cannot take an export; export to a local disk, then copy \
          the file"
     )]
     Unsupported,
+    #[error(
+        "export refused: nothing was exported because the destination does not support the publication link; \
+         export to a local disk, then copy the file"
+    )]
+    UnsupportedLink,
     #[error("export refused: the destination is inside the data directory")]
     InsideData,
     #[error("export refused: the destination name exists; nothing was replaced")]
@@ -39,25 +44,29 @@ pub(crate) enum OpenError {
     Io(#[from] io::Error),
 }
 
-/// Whether a file synced on this filesystem type survives a restart: ext4, XFS
-/// and Btrfs. Magic values: Linux UAPI `include/uapi/linux/magic.h`; ext2/3/4
-/// share one value.
+/// XFS and Btrfs are positively identified by their Linux magic values.
+/// The shared ext2/3/4 value cannot establish ext4, so keep both copies there.
 #[cfg(target_os = "linux")]
 fn durable_magic(magic: i64) -> bool {
-    matches!(magic, 0xef53 | 0x58465342 | 0x9123683e)
+    matches!(magic, 0x58465342 | 0x9123683e)
 }
 
 /// Whether a file synced in this directory is durable. An error where no
 /// unnamed file can be made, which the archive writer needs.
 fn filesystem(parent: &ConfinedDir) -> io::Result<bool> {
-    parent.try_unnamed_file()?;
     #[cfg(target_os = "linux")]
     {
         let fs = nix::sys::statfs::fstatfs(parent).map_err(io::Error::from)?;
-        Ok(durable_magic(fs.filesystem_type().0))
+        let magic = fs.filesystem_type().0;
+        // procfs and sysfs are virtual filesystems with no unnamed files.
+        if matches!(magic, 0x9fa0 | 0x62656572) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        parent.try_unnamed_file()?;
+        Ok(durable_magic(magic))
     }
     #[cfg(not(target_os = "linux"))]
-    Ok(false)
+    parent.try_unnamed_file().map(|()| false)
 }
 
 /// The directory's path, its slash included, and the one name in it.
@@ -95,13 +104,25 @@ fn fault(error: io::Error) -> OpenError {
 }
 
 /// Whether `dir` is the data directory or below it, by identity and not by text.
-fn inside(data: &DataDir, dir: &ConfinedDir) -> Result<bool, OpenError> {
+fn data_identities(data: &DataDir) -> io::Result<Vec<super::confined::EntryIdentity>> {
+    let root = data.root();
+    let mut identities = vec![root.identity().map_err(io::Error::other)?];
+    for name in super::FIXED_DIRS {
+        let member = root.open_dir(name).map_err(io::Error::other)?;
+        identities.push(member.identity().map_err(io::Error::other)?);
+    }
+    Ok(identities)
+}
+
+fn inside(
+    dir: &ConfinedDir,
+    identities: &[super::confined::EntryIdentity],
+) -> Result<bool, OpenError> {
     let identity = |dir: &ConfinedDir| dir.identity().map_err(io::Error::other);
-    let root = identity(data.root())?;
     let mut here = identity(dir)?;
     let mut above = dir.parent_dir().map_err(fault)?;
     loop {
-        if here == root {
+        if identities.contains(&here) {
             return Ok(true);
         }
         let next = identity(&above)?;
@@ -137,7 +158,7 @@ impl Destination {
     ) -> Result<Self, OpenError> {
         let (parent, name) = split(to).ok_or(DestinationFault::Invalid)?;
         let parent = ConfinedDir::open_following(parent).map_err(fault)?;
-        if inside(data, &parent)? {
+        if inside(&parent, &data_identities(data)?)? {
             return Err(DestinationFault::InsideData.into());
         }
         if parent.has_entry(name).map_err(fault)? {
@@ -318,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn a_filesystem_without_unnamed_files_or_links_is_refused_before_any_work() {
+    fn a_filesystem_without_unnamed_files_is_refused_before_any_work() {
         let (temp, data) = fixture();
         let to = temp.path().join("out/name");
         for errno in [nix::libc::EOPNOTSUPP, nix::libc::EISDIR, nix::libc::ENOSYS] {
@@ -345,15 +366,31 @@ mod tests {
     }
 
     #[test]
-    fn only_ext4_xfs_and_btrfs_prove_a_synced_file_durable() {
-        for magic in [0xef53, 0x58465342, 0x9123683e] {
+    fn unique_xfs_and_btrfs_magic_proves_durability_but_ext_is_ambiguous() {
+        for magic in [0x58465342, 0x9123683e] {
             assert!(durable_magic(magic), "{magic:#x}");
         }
         // tmpfs, overlay, F2FS, NFS, CIFS, FUSE, 9p, vfat.
         for magic in [
-            0x01021994, 0x794c7630, 0xf2f52010, 0x6969, 0xff534d42, 0x65735546, 0x01021997, 0x4d44,
+            0xef53, 0x01021994, 0x794c7630, 0xf2f52010, 0x6969, 0xff534d42, 0x65735546, 0x01021997,
+            0x4d44,
         ] {
             assert!(!durable_magic(magic), "{magic:#x}");
+        }
+    }
+
+    #[test]
+    fn fixed_members_are_refused_even_with_an_external_parent() {
+        let (temp, data) = fixture();
+        let identities = data_identities(&data).unwrap();
+        // Moving each fixture directory reproduces the ancestry of a direct
+        // bind alias without creating a mount or needing privileges.
+        for name in ["backups", "blobs", "repos", "spool", "run"] {
+            let alias = temp.path().join("out").join(name);
+            fs::rename(temp.path().join("data").join(name), &alias).unwrap();
+            let held = ConfinedDir::open(&alias).unwrap();
+            assert!(inside(&held, &identities).unwrap(), "{name}");
+            assert!(!inside(&held, &identities[..1]).unwrap(), "{name}");
         }
     }
 

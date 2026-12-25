@@ -1,6 +1,5 @@
-//! R80's notice is written twice: beside the export, which shows it before it
-//! copies anything, and in the wire types, whose reply must carry it. The two
-//! crates do not depend on each other; this one depends on both.
+//! R80's notice is defined beside the export for the daemon's before-copy
+//! callback and alongside the wire types for the client's before-send hook.
 
 #[test]
 fn the_export_shows_the_notice_that_the_wire_requires() {

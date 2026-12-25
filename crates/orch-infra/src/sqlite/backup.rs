@@ -2,7 +2,7 @@
 //! payload is synced. A directory without a valid manifest is unfinished.
 use super::{
     ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause, Result,
-    SqliteError, Synchronous, open_connection,
+    SqliteError, Synchronous, classify, open_connection,
 };
 use crate::{
     blob::{BlobHash, MAX_BLOB_BYTES},
@@ -139,6 +139,7 @@ fn copy_at(
         Watch {
             admit: &mut |_| Ok(()),
             state: None,
+            backups: None,
         },
         |_, copy| Ok(copy),
     )
@@ -150,6 +151,8 @@ struct Watch<'a> {
     admit: &'a mut dyn FnMut(&Connection) -> Result<()>,
     /// Told of the damage that the live source itself shows (R140).
     state: Option<&'a FailureState>,
+    /// Export already holds the directory whose space it measures.
+    backups: Option<&'a ConfinedDir>,
 }
 
 /// Make the copy and hand it to `then` while its directory is still held, so
@@ -165,7 +168,11 @@ fn copy_then<T>(
     watch: Watch<'_>,
     then: impl FnOnce(&Attempt<'_>, BackupCopy) -> Result<T>,
 ) -> Result<T> {
-    let Watch { admit, state } = watch;
+    let Watch {
+        admit,
+        state,
+        backups,
+    } = watch;
     // Only the source's own errors are reported: the latch is about live data.
     let live = |error: SqliteError| {
         if let Some(state) = state {
@@ -180,8 +187,15 @@ fn copy_then<T>(
         .map_err(|error| refused(format!("expected empty 1.1 repositories: {error}")))?;
 
     let name = format!("{}-g{label}", at.strftime("%Y%m%dT%H%M%S%.9fZ"));
-    let backups = data.root().open_dir("backups")?;
-    let mut attempt = Attempt::new(&backups, &name)?;
+    let opened;
+    let backups = match backups {
+        Some(held) => held,
+        None => {
+            opened = data.root().open_dir("backups")?;
+            &opened
+        }
+    };
+    let mut attempt = Attempt::new(backups, &name)?;
     let result = (|| -> Result<BackupCopy> {
         #[cfg(test)]
         probe(Phase::Created)?;
@@ -190,6 +204,7 @@ fn copy_then<T>(
         drop(database);
         // As in the migration backup, SQLite opens the fixed, precreated file
         // itself. All other access uses the held directory descriptors.
+        data.root().check_held_dir("backups".as_ref(), backups)?;
         let path = data
             .database_path()
             .with_file_name("backups")
@@ -208,9 +223,22 @@ fn copy_then<T>(
                 .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
                 .map_err(sql)?;
             admit(&snapshot).map_err(live)?;
-            let backup = Backup::new(&snapshot, &mut dest).map_err(sql)?;
+            // Either participant can account for a backup API error. Only an
+            // independent read of the live snapshot can justify a latch here.
+            let api_error = |error: rusqlite::Error| {
+                let error = SqliteError::from(error);
+                if state.is_some() && classify(&error).is_fatal() {
+                    blame(&snapshot, state);
+                }
+                error
+            };
+            #[cfg(test)]
+            backup_api_test_fault(BackupApiPhase::Init).map_err(api_error)?;
+            let backup = Backup::new(&snapshot, &mut dest).map_err(api_error)?;
             let deadline = Instant::now() + Duration::from_secs(5);
-            let mut step = backup.step(128).map_err(sql)?;
+            #[cfg(test)]
+            backup_api_test_fault(BackupApiPhase::Step).map_err(api_error)?;
+            let mut step = backup.step(128).map_err(api_error)?;
             #[cfg(test)]
             after_first_step(&step);
             loop {
@@ -225,7 +253,7 @@ fn copy_then<T>(
                     }
                     _ => return Err(refused("unknown online copy result")),
                 }
-                step = backup.step(128).map_err(sql)?;
+                step = backup.step(128).map_err(api_error)?;
             }
         }
         let journal: String = dest.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
@@ -293,6 +321,30 @@ fn copy_then<T>(
     drop(source);
     drop(hold);
     then(&attempt, copy)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupApiPhase {
+    Init,
+    Step,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BACKUP_API_FAULT: std::cell::Cell<Option<BackupApiPhase>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn backup_api_test_fault(phase: BackupApiPhase) -> rusqlite::Result<()> {
+    if BACKUP_API_FAULT.get() == Some(phase) {
+        BACKUP_API_FAULT.set(None);
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 /// True where `quick_check` answers with its one row, "ok".

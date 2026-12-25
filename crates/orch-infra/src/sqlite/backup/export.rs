@@ -7,9 +7,9 @@ use crate::{
         DataDir, DataDirError,
         backup::restore::manifest::{
             admission::{OverLimit, check_export, floor},
-            archive::pack::{Publication, pack},
+            archive::pack::{Publication, UnsupportedLink, pack},
         },
-        confined::{ConfinedDir, ConfinedError},
+        confined::{ConfinedDir, ConfinedError, OwnedDirRollback},
         destination::{Destination, DestinationFault},
     },
     sqlite::{
@@ -24,10 +24,11 @@ use std::{cell::RefCell, fmt, io};
 pub const NOTICE: &str = "note: the export holds private project data, including historical \
 machine details (paths, process ids, boot ids); anyone who can read the file can read them";
 
-/// Said beside a result that keeps the temporary backup, whether the archive's
-/// filesystem proves nothing or its sync failed.
-pub const KEPT_NOTICE: &str = "note: the archive may not survive a crash where it was written, so \
-the temporary backup is kept as well";
+/// Said beside a confirmed publication on a filesystem of unproven durability.
+pub const KEPT_NOTICE: &str = "note: the archive was written and the temporary backup was kept \
+    because the destination's durability is unproven";
+const UNCONFIRMED_NOTICE: &str =
+    "note: the archive may have been written and the temporary backup was kept";
 
 /// A filesystem that must hold both copies above its floor (R85).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +82,14 @@ pub enum ExportRefusal {
 }
 
 /// A refused export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub why: ExportRefusal,
     /// True also when no backup was made. Only then may the change be reported
     /// as not executed (R51).
     pub backup_removed: bool,
+    /// Generated backup directory name when removal could not be proven.
+    pub backup_name: Option<String>,
 }
 
 /// A complete archive stands at the name, or may: `backup` says which.
@@ -100,17 +103,21 @@ pub struct ExportReport {
 impl ExportReport {
     /// The one sentence owed when the backup is kept.
     pub fn notice(&self) -> Option<&'static str> {
-        matches!(self.backup, ExportBackup::Retained { .. }).then_some(KEPT_NOTICE)
+        match self.backup {
+            ExportBackup::Retained { .. } => Some(KEPT_NOTICE),
+            ExportBackup::PublicationUnconfirmed { .. } => Some(UNCONFIRMED_NOTICE),
+            ExportBackup::Removed | ExportBackup::CleanupFailed { .. } => None,
+        }
     }
 }
 
-/// The temporary backup afterwards. `Retained` is the unconfirmed publication;
-/// the other two follow a durable one.
+/// The temporary backup afterwards, including whether publication was confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportBackup {
     Removed,
     CleanupFailed { name: String },
     Retained { name: String },
+    PublicationUnconfirmed { name: String },
 }
 
 /// A complete archive stands at the name, or may: `settlement` says which.
@@ -147,7 +154,8 @@ pub(in crate::sqlite) enum Settlement {
 pub(in crate::sqlite) struct Stopped {
     pub why: ExportRefusal,
     pub backup_removed: bool,
-    pub detail: Option<SqliteError>,
+    pub backup_name: Option<String>,
+    pub detail: Option<Box<SqliteError>>,
 }
 
 impl fmt::Display for Stopped {
@@ -192,36 +200,50 @@ fn export_with(
         return Err(Stopped {
             why: ExportRefusal::Generation,
             backup_removed: true,
+            backup_name: None,
             detail: None,
         });
     }
     attempt(job, notify, space).map_err(|error| {
-        let (why, backup_removed) = classify(&error);
+        let (why, backup_name) = classify(&error);
         Stopped {
             why,
-            backup_removed,
-            detail: Some(error),
+            backup_removed: backup_name.is_none(),
+            backup_name,
+            detail: Some(Box::new(error)),
         }
     })
 }
 
 /// The refusal that an error carries, and whether the backup is gone.
-fn classify(error: &SqliteError) -> (ExportRefusal, bool) {
+fn classify(error: &SqliteError) -> (ExportRefusal, Option<String>) {
     let inner = match error {
         SqliteError::Io(error) => error.get_ref(),
         _ => None,
     };
     if let Some(left) = inner.and_then(|inner| inner.downcast_ref::<Uncleared>()) {
-        return (classify(&left.operation).0, false);
+        return (classify(&left.operation).0, Some(left.name.clone()));
     }
-    let why = if let Some(&why) = inner.and_then(|inner| inner.downcast_ref()) {
+    if let SqliteError::Confined(ConfinedError::Io(error)) = error
+        && let Some(left) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<OwnedDirRollback>())
+    {
+        return (
+            ExportRefusal::Failed,
+            Some(left.name.to_string_lossy().into_owned()),
+        );
+    }
+    let why = if inner.is_some_and(|inner| inner.is::<UnsupportedLink>()) {
+        ExportRefusal::Destination(DestinationFault::UnsupportedLink)
+    } else if let Some(&why) = inner.and_then(|inner| inner.downcast_ref()) {
         why
     } else if let Some(&over) = inner.and_then(|inner| inner.downcast_ref()) {
         ExportRefusal::TooLarge(over)
     } else {
         ExportRefusal::Failed
     };
-    (why, true)
+    (why, None)
 }
 
 fn attempt(
@@ -271,6 +293,7 @@ fn attempt(
                 )?)
             },
             state: Some(job.state),
+            backups: Some(&backups),
         },
         |attempt, copy| {
             // The writer reads the manifest itself and needs only the count, so
@@ -417,11 +440,6 @@ fn writer_error(error: DataDirError) -> SqliteError {
         // Only the exclusive link answers so: the name appeared meanwhile.
         DataDirError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             fault(DestinationFault::NameTaken)
-        }
-        DataDirError::Confined(ConfinedError::Io(error))
-            if error.kind() == io::ErrorKind::Unsupported =>
-        {
-            fault(DestinationFault::Unsupported)
         }
         DataDirError::Io(error) => error.into(),
         DataDirError::Confined(error) => error.into(),
