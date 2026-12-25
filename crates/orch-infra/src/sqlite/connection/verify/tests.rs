@@ -7,6 +7,9 @@ use std::sync::{
 };
 
 const MODES: [IntegrityMode; 2] = [IntegrityMode::Full, IntegrityMode::Quick];
+const WAL_READER_FLAGS: OpenFlags = OpenFlags::SQLITE_OPEN_READ_ONLY
+    .union(OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    .union(OpenFlags::SQLITE_OPEN_NOFOLLOW);
 
 fn healthy_file(path: &std::path::Path) {
     let database = Connection::open(path).unwrap();
@@ -61,11 +64,8 @@ fn a_read_only_handle_is_refused_even_over_a_healthy_file() {
     assert!(!snapshot.is_autocommit());
 }
 
-#[test]
-fn query_only_wal_snapshot_detects_committed_check_damage_in_both_modes() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("snapshot.db");
-    let mut writer = Connection::open(&path).unwrap();
+fn healthy_wal_writer(path: &std::path::Path) -> Connection {
+    let writer = Connection::open(path).unwrap();
     let journal_mode: String = writer
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .unwrap();
@@ -76,6 +76,37 @@ fn query_only_wal_snapshot_detects_committed_check_damage_in_both_modes() {
              INSERT INTO sample VALUES (1);",
         )
         .unwrap();
+    writer
+}
+
+#[test]
+fn integrity_reader_refuses_writes_in_a_wal_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.db");
+    let _writer = healthy_wal_writer(&path);
+    let reader = Connection::open_with_flags(&path, WAL_READER_FLAGS).unwrap();
+    assert_eq!(
+        reader.query_row("SELECT value FROM sample", [], |row| row.get::<_, i64>(0)),
+        Ok(1)
+    );
+
+    let mut verifier = open_integrity_reader(&path).unwrap();
+    let pinned = verifier.transaction().unwrap();
+    assert_eq!(
+        pinned.query_row("SELECT value FROM sample", [], |row| row.get::<_, i64>(0)),
+        Ok(1)
+    );
+    let write_error = pinned
+        .execute("INSERT INTO sample VALUES (2)", [])
+        .unwrap_err();
+    assert_eq!(write_error.sqlite_error_code(), Some(ErrorCode::ReadOnly));
+}
+
+#[test]
+fn query_only_wal_snapshot_detects_committed_check_damage_in_both_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.db");
+    let mut writer = healthy_wal_writer(&path);
 
     let read_rows = |snapshot: &Transaction<'_>| {
         snapshot
@@ -84,10 +115,7 @@ fn query_only_wal_snapshot_detects_committed_check_damage_in_both_modes() {
             })
             .unwrap()
     };
-    let reader_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut reader = Connection::open_with_flags(&path, reader_flags).unwrap();
+    let mut reader = Connection::open_with_flags(&path, WAL_READER_FLAGS).unwrap();
     let initial = reader.transaction().unwrap();
     assert_eq!(read_rows(&initial), (1, 1));
     initial.commit().unwrap();
@@ -100,11 +128,6 @@ fn query_only_wal_snapshot_detects_committed_check_damage_in_both_modes() {
         MODES.map(|mode| check_integrity(&pinned, mode)),
         [Ok(()); 2]
     );
-    let write_error = pinned
-        .execute("INSERT INTO sample VALUES (2)", [])
-        .unwrap_err();
-    assert_eq!(write_error.sqlite_error_code(), Some(ErrorCode::ReadOnly));
-
     // The separate writer commits a synthetic fixture while verification
     // still holds the snapshot of the original row.
     writer
