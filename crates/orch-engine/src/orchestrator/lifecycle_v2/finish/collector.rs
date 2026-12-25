@@ -5,8 +5,11 @@
 //! and the next one starts at what it confirmed.
 use super::*;
 use crate::orchestrator::collect::custody::CustodyInventory;
+use crate::orchestrator::lifecycle_v2::start::same_lease;
 use crate::run_events::RunEventSequence;
-use orch_core::store::{CommitEvidence, ReadSnapshot, events::SequencedEvent, leases::Lease};
+use orch_core::store::{
+    CommitEvidence, ReadSnapshot, StorageExt, events::SequencedEvent, leases::Lease,
+};
 use std::{
     collections::VecDeque,
     sync::{
@@ -32,6 +35,11 @@ struct Held {
     settled: u64,
     intake: Intake,
     source: Source,
+    /// A gap `(after_seq, dropped)` for counted lines that a settlement has
+    /// offered to storage and not seen confirmed. A repeat offers these very
+    /// numbers, since storage refuses a second count for one start; lines
+    /// counted since form the next gap.
+    offered: Option<(u64, u64)>,
 }
 #[derive(Clone, Copy)]
 enum Intake {
@@ -68,6 +76,43 @@ impl Held {
         };
         self.last().saturating_add(counted).min(MAX_SEQUENCE)
     }
+    /// Whether a line of this run lacks a confirmed row or gap, one counted
+    /// behind a cut included.
+    fn unsettled(&self) -> bool {
+        self.last() > self.settled || matches!(self.intake, Intake::Cut(1..))
+    }
+    /// The gap the next settlement offers for the lines behind the cut.
+    fn offer(&mut self) -> Option<(u64, u64)> {
+        if self.offered.is_none() && matches!(self.intake, Intake::Cut(1..)) {
+            let (after, high) = (self.last(), self.high());
+            self.offered = (high > after).then(|| (after, high - after));
+        }
+        self.offered
+    }
+    /// Storage holds a row or a gap for every number up to `end`, so no later
+    /// line may take one of them.
+    fn confirm(&mut self, end: u64) {
+        let taken = end.saturating_sub(self.last());
+        if taken > 0 {
+            if let Intake::Cut(counted) = &mut self.intake {
+                *counted = counted.saturating_sub(taken);
+            }
+            match &mut self.source {
+                Source::Port { numbers, .. } => *numbers = RunEventSequence::resume(end, 0, 0),
+                Source::Claim { last, .. } => *last = end,
+            }
+        }
+        self.settled = end;
+        if self
+            .offered
+            .is_some_and(|(after, dropped)| after.saturating_add(dropped) <= end)
+        {
+            self.offered = None;
+        }
+        if let Source::Port { rows, .. } = &mut self.source {
+            rows.retain(|row| row.seq > end);
+        }
+    }
 }
 /// The cut of one release attempt, ended by what storage holds. Dropped
 /// without either end, the run stays cut.
@@ -92,6 +137,21 @@ impl Cut {
             held.intake = Intake::Open;
         }
     }
+}
+/// `(after, high]` as `(after_seq, dropped)` gaps, divided at the bounds of the
+/// offered one.
+fn divide(offered: Option<(u64, u64)>, after: u64, high: u64) -> Vec<(u64, u64)> {
+    let mut bounds = vec![after];
+    if let Some((start, dropped)) = offered {
+        let both = [start, start.saturating_add(dropped)];
+        bounds.extend(both.into_iter().filter(|&at| after < at && at < high));
+    }
+    bounds.push(high);
+    bounds
+        .windows(2)
+        .filter(|pair| pair[1] > pair[0])
+        .map(|pair| (pair[0], pair[1] - pair[0]))
+        .collect()
 }
 /// The numbers in `(after, last]` that no row holds, as `(after_seq, dropped)`.
 fn holes(mut after: u64, last: u64, rows: &[SequencedEvent]) -> Vec<(u64, u64)> {
@@ -145,6 +205,7 @@ impl Collector {
                 settled: high,
                 intake: Intake::Open,
                 source,
+                offered: None,
             })),
             turn: Arc::default(),
         }
@@ -228,12 +289,20 @@ impl Collector {
         drop(held);
         Cut(self.share())
     }
+    /// Whether a release ended the cut: its lease was confirmed ended, or read
+    /// as gone.
+    pub(in crate::orchestrator::lifecycle_v2) fn released(&self) -> bool {
+        matches!(self.held().intake, Intake::Released)
+    }
     /// Whether a retained claim still lacks a confirmed row or gap for a line
     /// of this run. A finish may not release the run before it has one.
     pub(in crate::orchestrator::lifecycle_v2) fn owes_settlement(&self) -> bool {
         let held = self.held();
-        matches!(held.source, Source::Claim { .. })
-            && (held.last() > held.settled || matches!(held.intake, Intake::Cut(1..)))
+        matches!(held.source, Source::Claim { .. }) && held.unsettled()
+    }
+    /// [`Self::owes_settlement`] for either source.
+    pub(in crate::orchestrator::lifecycle_v2) fn unsettled(&self) -> bool {
+        self.held().unsettled()
     }
     /// Waits for a flush whose caller stopped waiting, so that what is read
     /// next starts at what it confirmed.
@@ -248,15 +317,16 @@ impl Collector {
         if high > held.began {
             record.last_event_number = Some(high);
         }
-        if high > held.settled {
-            record.event_gaps.push((held.settled, high - held.settled));
-        }
+        record
+            .event_gaps
+            .extend(divide(held.offered, held.settled, high));
     }
 
-    /// Put a row or a gap in storage for every number given so far, while
-    /// `lease` still stands. Nothing is consumed before storage has confirmed
-    /// it. The flush applies its own confirmation in a task of its own: a
-    /// caller that stops waiting withdraws nothing.
+    /// Put a row or a gap in storage for every number given so far and for every
+    /// line counted behind a cut, while `lease` still stands. `StaleEpoch` says
+    /// that the lease was read as gone. Nothing is consumed before storage has
+    /// confirmed it. The flush applies its own confirmation in a task of its
+    /// own: a caller that stops waiting withdraws nothing.
     pub(in crate::orchestrator::lifecycle_v2) async fn settle(
         &self,
         storage: Arc<dyn Storage>,
@@ -265,20 +335,33 @@ impl Collector {
     ) -> Result<()> {
         let (collector, caller, lease) = (self.share(), caller.clone(), lease.clone());
         joined(tokio::spawn(async move {
-            collector
-                .write(
-                    storage.as_ref(),
-                    &caller,
-                    &lease.run,
-                    &lease.lineage,
-                    lease.epoch,
-                )
-                .await
-                .map(drop)
+            let _turn = collector.turn.lock().await;
+            match collector.account(storage.as_ref(), &caller, &lease).await {
+                Err(StoreError::StaleEpoch) => Err(refused(storage.as_ref(), caller, lease).await),
+                settled => settled,
+            }
         }))
         .await
     }
 
+    /// The rows first, then the lines counted behind a cut. A sealed claim
+    /// takes nothing more, so their gaps go through the port: an unconfirmed
+    /// one, then what was counted since.
+    async fn account(&self, storage: &dyn Storage, caller: &Caller, lease: &Lease) -> Result<()> {
+        let (run, lineage, epoch) = (&lease.run, &lease.lineage, lease.epoch);
+        self.write(storage, caller, run, lineage, epoch).await?;
+        for _ in 0..2 {
+            let Some((after, dropped)) = self.held().offer() else {
+                break;
+            };
+            let gap = vec![(after, dropped)];
+            put(storage, caller, run, lineage, epoch, Vec::new(), gap).await?;
+            self.held().confirm(after + dropped);
+        }
+        Ok(())
+    }
+
+    /// The rows and the holes among them. The caller holds `turn`.
     async fn write(
         &self,
         storage: &dyn Storage,
@@ -287,61 +370,32 @@ impl Collector {
         lineage: &str,
         epoch: u64,
     ) -> Result<Vec<(u64, u64)>> {
-        let _turn = self.turn.lock().await;
-        let (rows, after, last) = {
+        let (rows, after, last, offered) = {
             let held = self.held();
             let (after, last) = (held.settled, held.last());
             if last == after {
                 return Ok(Vec::new());
             }
-            match &held.source {
-                Source::Port { rows, .. } => {
-                    (Ok(rows.iter().cloned().collect::<Vec<_>>()), after, last)
-                }
-                Source::Claim { inventory, .. } => (Err(inventory.clone()), after, last),
-            }
+            let rows = match &held.source {
+                Source::Port { rows, .. } => Ok(rows.iter().cloned().collect::<Vec<_>>()),
+                Source::Claim { inventory, .. } => Err(inventory.clone()),
+            };
+            (rows, after, last, held.offered)
         };
         let rows = match rows {
             Ok(rows) => rows,
             Err(inventory) => {
                 inventory.lock().await.settle().await?;
-                self.held().settled = last;
+                self.held().confirm(last);
                 return Ok(Vec::new());
             }
         };
-        let gaps = holes(after, last, &rows);
-        let evidence = Arc::new(CollectorEvidence {
-            caller: caller.clone(),
-            run: run.to_owned(),
-            sequences: rows.iter().map(|r| r.seq).collect(),
-            gaps: gaps.clone(),
-            staged: AtomicBool::new(false),
-        });
-        let proof = evidence.clone();
-        let run = run.to_owned();
-        let lineage = lineage.to_owned();
-        let staged_gaps = gaps.clone();
-        storage
-            .write_daemon_owned(
-                caller.clone(),
-                Lane::Events,
-                Box::new(move |unit| {
-                    // Also for gaps alone: the append is what checks the lease.
-                    unit.append_events(&run, &lineage, epoch, &rows)?;
-                    for (after, dropped) in staged_gaps {
-                        unit.record_event_gap(&run, after, dropped)?;
-                    }
-                    proof.staged.store(true, Ordering::Release);
-                    Ok(())
-                }),
-                evidence,
-            )
-            .await?;
-        let mut held = self.held();
-        held.settled = last;
-        if let Source::Port { rows, .. } = &mut held.source {
-            rows.retain(|row| row.seq > last);
-        }
+        let gaps: Vec<_> = holes(after, last, &rows)
+            .into_iter()
+            .flat_map(|(after, dropped)| divide(offered, after, after + dropped))
+            .collect();
+        put(storage, caller, run, lineage, epoch, rows, gaps.clone()).await?;
+        self.held().confirm(last);
         Ok(gaps)
     }
 
@@ -364,15 +418,16 @@ impl Collector {
             return true;
         }
         record.last_event_number = Some(high);
-        match self
-            .write(storage, &caller, &record.run, &record.lineage, record.epoch)
-            .await
-        {
+        let written = {
+            let _turn = self.turn.lock().await;
+            self.write(storage, &caller, &record.run, &record.lineage, record.epoch)
+                .await
+        };
+        match written {
             Ok(gaps) => {
                 record.event_gaps.extend(gaps);
-                if high > last {
-                    record.event_gaps.push((last, high - last));
-                }
+                let offered = self.held().offered;
+                record.event_gaps.extend(divide(offered, last, high));
             }
             // The claim is gone with its lease: the finish only fills in the
             // run, as it does over the port.
@@ -381,8 +436,9 @@ impl Collector {
             // flush cannot release the lease without its durable loss interval,
             // which starts where the last confirmed flush ended.
             Err(_) => {
-                let settled = self.held().settled;
-                record.event_gaps.push((settled, high - settled));
+                let held = self.held();
+                let gaps = divide(held.offered, held.settled, high);
+                record.event_gaps.extend(gaps);
             }
         }
         true
@@ -398,6 +454,60 @@ pub(in crate::orchestrator::lifecycle_v2) async fn joined<T>(
         Err(error) => Err(StoreError::Backend(orch_core::Error::other(
             error.to_string(),
         ))),
+    }
+}
+/// Rows and gaps in one unit, refused unless the lease still stands.
+async fn put(
+    storage: &dyn Storage,
+    caller: &Caller,
+    run: &str,
+    lineage: &str,
+    epoch: u64,
+    rows: Vec<SequencedEvent>,
+    gaps: Vec<(u64, u64)>,
+) -> Result<()> {
+    let evidence = Arc::new(CollectorEvidence {
+        caller: caller.clone(),
+        run: run.to_owned(),
+        sequences: rows.iter().map(|r| r.seq).collect(),
+        gaps: gaps.clone(),
+        staged: AtomicBool::new(false),
+    });
+    let proof = evidence.clone();
+    let run = run.to_owned();
+    let lineage = lineage.to_owned();
+    storage
+        .write_daemon_owned(
+            caller.clone(),
+            Lane::Events,
+            Box::new(move |unit| {
+                // Also for gaps alone: the append is what checks the lease.
+                unit.append_events(&run, &lineage, epoch, &rows)?;
+                for (after, dropped) in gaps {
+                    unit.record_event_gap(&run, after, dropped)?;
+                }
+                proof.staged.store(true, Ordering::Release);
+                Ok(())
+            }),
+            evidence,
+        )
+        .await
+}
+/// What a settlement answers after a stale refusal. `StaleEpoch` says that these
+/// lines have no lease left to be stored under, so it is given only once a
+/// writer unit has read that exactly this lease is gone.
+async fn refused(storage: &dyn Storage, caller: Caller, lease: Lease) -> StoreError {
+    let task = lease.task.clone();
+    let held = storage
+        .transaction(caller, Lane::Entities, move |unit| unit.get_lease(&task))
+        .await;
+    match held {
+        Ok(held) if !held.as_ref().is_some_and(|held| same_lease(held, &lease)) => {
+            StoreError::StaleEpoch
+        }
+        _ => StoreError::Backend(orch_core::Error::other(
+            "a settlement was refused as stale and its lease is not known to be gone",
+        )),
     }
 }
 struct CollectorEvidence {

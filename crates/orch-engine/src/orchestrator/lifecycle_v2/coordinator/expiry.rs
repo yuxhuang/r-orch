@@ -195,6 +195,29 @@ impl Runtime {
         {
             return Ok(());
         }
+        // An ended worker's lines are stored before the run is judged.
+        if let Some(collector) = self.left_run(&lease) {
+            // Its worker is joined, so nothing reads its pipes: the cut stays
+            // whatever the pass decides.
+            let _cut = collector.cut();
+            let settled = fence
+                .admit(collector.settle(self.deps.storage.clone(), &self.deps.caller, &lease))
+                .await
+                .ok_or(Error::Unchecked)?;
+            match settled {
+                Ok(()) => {}
+                // The lease these lines belong to is gone.
+                Err(StoreError::StaleEpoch) => {
+                    self.forget_left(&lease);
+                    return Ok(());
+                }
+                // Keep the lines and the lease: the next pass tries again.
+                Err(_) => {
+                    tracing::warn!("an ended run's output did not settle; its lease stays");
+                    return Ok(());
+                }
+            }
+        }
         let _custody = match self.finish.expiry_custody(&lease.run).await {
             Ok(custody) => custody,
             // No member can be judged: keep D and this roster position.
@@ -261,12 +284,17 @@ impl Runtime {
         }
         let caller = self.deps.caller.clone();
         let session = authority.session.clone();
-        fence
+        let judged = lease.clone();
+        let released = fence
             .admit(authority.expire_row(writer, move |unit, at| {
-                decide(unit, &caller, &session, &lease, &binding, &record, at)
+                decide(unit, &caller, &session, &judged, &binding, &record, at)
             }))
             .await
             .ok_or(Error::Unchecked)??;
+        // Every row step of an expiry releases its lease.
+        if released {
+            self.forget_left(&lease);
+        }
         Ok(())
     }
 }

@@ -25,6 +25,7 @@ mod expiry;
 pub(super) mod preparing;
 mod recovery;
 mod renewal;
+mod retained;
 use disposal::{Disposals, PendingDisposal};
 use futures::StreamExt;
 use orch_core::{
@@ -451,6 +452,9 @@ pub(super) struct Control {
     /// the startup gate unlocks, for R37 to settle before it releases that
     /// lease.
     retained: std::sync::Mutex<Option<(Lease, Collector)>>,
+    /// Set before the collector goes to the finish owner: what becomes of its
+    /// lines is the finish's to record from then on.
+    finish_submitted: AtomicBool,
     #[cfg(test)]
     seams: Seams,
 }
@@ -633,6 +637,7 @@ impl Control {
             supervision: std::sync::Mutex::new(None),
             live: std::sync::Mutex::new(LiveEvents::default()),
             retained: std::sync::Mutex::new(None),
+            finish_submitted: AtomicBool::new(false),
             #[cfg(test)]
             seams: Seams::default(),
         }
@@ -959,6 +964,8 @@ pub(super) struct Runtime {
     failed: Arc<AtomicBool>,
     closed: AtomicBool,
     cancels: Controls,
+    /// Runs of ended workers that nothing has settled. Locked after `cancels`.
+    left: retained::LeftRuns,
     workers: Mutex<Workers>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
     continuations: Arc<Continuations>,
@@ -1169,6 +1176,7 @@ impl Runtime {
             failed: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
             cancels: continuations.controls.clone(),
+            left: Default::default(),
             workers: Mutex::new(Workers {
                 tasks: JoinSet::new(),
                 retained: Vec::new(),
@@ -1465,10 +1473,7 @@ impl Runtime {
                 result,
                 failure,
             }) => {
-                self.cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&task);
+                self.unregister(&task, result.is_err());
                 match result.as_ref() {
                     Ok(Outcome::Blocked(_)) => workers.report.blocked += 1,
                     Ok(_) => workers.report.completed += 1,
@@ -1605,29 +1610,23 @@ impl Runtime {
     }
     /// R37 for a task that this runtime may be running: the run's retained
     /// output is settled before the cancel releases its lease. `gate` is the
-    /// transition gate, which the release keeps until it has its answer, also
-    /// when this caller stops waiting.
+    /// transition gate, which the release keeps until it has its answer and has
+    /// dropped what it ended, also when this caller stops waiting.
     pub(super) async fn cancel_retained(
         &self,
         gate: tokio::sync::OwnedMutexGuard<()>,
         cancellation: Arc<super::cancel::Transaction>,
         request: super::cancel::Request,
     ) -> orch_core::store::Result<super::cancel::Outcome> {
-        let releasing = self.continuations.releases.clone().read_owned().await;
-        // Read under that hold: `shutdown` closes before it waits for it.
-        if self.closed.load(Ordering::Acquire) {
-            return Err(StoreError::Backend(orch_core::Error::other(
-                "the coordinator is stopping".to_owned(),
-            )));
-        }
+        let releasing = self.hold_release().await?;
+        // Epochs rise with each claim of a task, so the greatest one is the
+        // only run whose lease can stand. A stale left run may sort before it.
         let retained = self
-            .cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&request.task)
-            .and_then(|control| control.retained());
-        cancellation
-            .apply_owned((gate, releasing), request, retained)
+            .retained_runs()
+            .into_iter()
+            .filter(|(lease, _)| lease.task == request.task)
+            .max_by_key(|(lease, _)| lease.epoch);
+        self.release_retained((gate, releasing), cancellation, request, retained)
             .await
     }
     pub(super) fn live_events(
@@ -2962,6 +2961,7 @@ async fn execute(
         .seams
         .finish_submissions
         .fetch_add(1, Ordering::Relaxed);
+    control.finish_submitted.store(true, Ordering::Release);
     let result = settle_completed(
         &deps,
         &finish,

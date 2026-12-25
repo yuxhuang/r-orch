@@ -701,6 +701,146 @@ const HELD_BEFORE_ACKNOWLEDGEMENT: (&str, &str, &str) = (
     "let (manager, work, seal) = real(root.path());",
 );
 
+// The left-run cases build no `Command`: each shell child, and the synthetic npm
+// of a criterion case, starts through the native held manager in `left_after`,
+// which then observes the child by its PID. BORROWED reads only `#[test] fn`,
+// so each row is a function of the file, the helper through which it reaches
+// that launch and its number of calls.
+const LEFT_RUNS: &str =
+    "orch-engine/src/orchestrator/lifecycle_v2/coordinator/expiry/tests/retention.rs";
+const HELD_LEFT_RUNS: &[(&str, &str, usize)] = &[
+    ("left_by_worker", "left_after", 1),
+    ("through_expiry", "left_by_worker", 1),
+    (
+        "e1_an_unresolved_agent_reap_keeps_its_line_through_expiry",
+        "through_expiry",
+        1,
+    ),
+    (
+        "e2_an_unresolved_criterion_reap_keeps_its_line_through_expiry",
+        "through_expiry",
+        1,
+    ),
+    ("e3_r37_after_the_join_stores_the_line", "left_by_worker", 1),
+    (
+        "e4_the_newest_lines_are_stored_and_one_gap_names_the_rest",
+        "left_by_worker",
+        1,
+    ),
+    (
+        "e10_lines_after_a_failed_cancel_are_all_named",
+        "left_after",
+        1,
+    ),
+    (
+        "an_abandoned_cancel_retires_the_left_run_before_its_holds_drop",
+        "left_by_worker",
+        1,
+    ),
+    (
+        "a_cancel_passes_over_the_stale_entry_of_an_earlier_run",
+        "left_by_worker",
+        1,
+    ),
+    (
+        "a_join_held_across_the_release_leaves_no_entry_on_sqlite",
+        "left_after",
+        1,
+    ),
+    (
+        "a_join_held_across_the_release_leaves_no_entry_on_native_files",
+        "left_after",
+        1,
+    ),
+    (
+        "a_cancel_whose_reply_is_lost_retires_the_left_run",
+        "left_after",
+        1,
+    ),
+    (
+        "a_cancel_keeps_the_left_run_while_its_lease_may_stand",
+        "left_after",
+        2,
+    ),
+    (
+        "a_cancel_keeps_the_left_run_while_its_lease_may_stand",
+        "left_by_worker",
+        1,
+    ),
+    (
+        "a_lost_reply_over_a_replaced_lease_retires_only_the_old_run",
+        "left_after",
+        1,
+    ),
+    (
+        "an_abandoned_cancel_of_an_unleased_task_retires_its_stale_run",
+        "left_by_worker",
+        1,
+    ),
+];
+
+// Every route to the left runs' launch and PID observation is named above.
+fn assert_held_left_runs(crates: &Path) {
+    let t = tokens(&std::fs::read_to_string(crates.join(LEFT_RUNS)).unwrap());
+    let count = |t: &[String], site: &str| {
+        let site = tokens(site);
+        t.windows(site.len()).filter(|w| *w == site).count()
+    };
+    let body = |name: &str| {
+        let header = tokens(&format!("fn {name}("));
+        let at: Vec<_> = (0..t.len())
+            .filter(|&i| t[i..].starts_with(&header))
+            .collect();
+        let [at] = at[..] else {
+            panic!("{LEFT_RUNS}: {name} is not one function there");
+        };
+        let open = at + t[at..].iter().position(|s| s == "{").unwrap();
+        &t[open + 1..closing(&t, open)]
+    };
+    for helper in ["left_after", "left_by_worker", "through_expiry"] {
+        let call = format!("{helper}(");
+        let mut named = BTreeMap::new();
+        for (function, _, calls) in HELD_LEFT_RUNS.iter().filter(|row| row.1 == helper) {
+            assert_eq!(
+                count(body(function), &call),
+                *calls,
+                "{LEFT_RUNS}: calls to {helper} in {function}"
+            );
+            assert!(
+                named.insert(*function, *calls).is_none(),
+                "{LEFT_RUNS}: {function} has two rows for {helper}"
+            );
+        }
+        // The one more is the helper's own declaration.
+        assert_eq!(
+            count(&t, &call),
+            named.values().sum::<usize>() + 1,
+            "{LEFT_RUNS}: every call to {helper} must be named in HELD_LEFT_RUNS, which names \
+             {named:?}"
+        );
+    }
+    for site in [
+        "let (manager, _work, seal) = real_returning(root.path(), Some(Duration::from_secs(2)));",
+        "runtime.deps.process.observe(pid)",
+    ] {
+        assert_eq!(
+            (count(body("left_after"), site), count(&t, site)),
+            (1, 1),
+            "{LEFT_RUNS}: the left runs have one launch and one observation: {site}"
+        );
+    }
+    assert_eq!(
+        count(&t, "real_returning("),
+        1,
+        "{LEFT_RUNS}: a second launch"
+    );
+    assert_eq!(
+        count(&t, ".observe("),
+        1,
+        "{LEFT_RUNS}: a second observation"
+    );
+}
+
 #[test]
 fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -866,6 +1006,7 @@ fn a_test_that_borrows_a_counted_constructor_is_named() {
         1,
         "the imported R39 fixture has one gated CLI and Git launch site"
     );
+    assert_held_left_runs(crates);
     // The exit 1 and signalled outcome cases share one native held launch, in
     // `run_with_attempts`. Its fixture seals the child's PATH and HOME.
     let usage = std::fs::read_to_string(crates.join(R37_USAGE)).unwrap();
