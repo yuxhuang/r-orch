@@ -914,6 +914,55 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
         1,
         1,
     ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "#[test] fn off_dispatch_warning_is_absent_before_ten_minutes_and_open_at_ten()",
+        "within(exercise_ten_minute_boundary)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn exercise_ten_minute_boundary()",
+        "stopped_owner(",
+        1,
+        4,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "#[test] fn off_dispatch_warning_resolves_once_the_waiting_task_is_cancelled()",
+        "within(exercise_cancelled_work)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn exercise_cancelled_work()",
+        "stopped_owner(",
+        1,
+        4,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "#[test] fn unreadable_stored_warning_is_an_error_and_never_an_empty_queue()",
+        "within(exercise_unreadable_warning)",
+        1,
+        1,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn exercise_unreadable_warning()",
+        "stopped_owner(",
+        1,
+        4,
+    ),
+    (
+        "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
+        "async fn stopped_owner() -> Stopped",
+        "start(",
+        1,
+        1,
+    ),
 ];
 
 fn assert_joined_runtime_observations(crates: &Path) {

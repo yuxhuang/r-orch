@@ -38,6 +38,8 @@ use super::{Authority, DaemonOperation, Subject, refusal};
 use crate::ops::OpContext;
 use crate::session::Peer;
 
+mod t19;
+
 const BOUND: Duration = Duration::from_secs(15);
 
 struct ServedProject {
