@@ -3,10 +3,10 @@
 //! is built. No field is a path: the two directory names are built again from
 //! the checked random part and time, and the member names are fixed.
 use super::{PRE_RESTORE, Result, STAGING, is_generation};
+pub(super) use crate::data_dir::RESTORE_MARKER as NAME;
 use serde::{Deserialize, Serialize};
 use std::io;
 
-pub(super) const NAME: &str = "restore-in-progress";
 pub(super) const MAX_BYTES: usize = 4096;
 const FORMAT: u32 = 1;
 /// The longest name one directory entry can have on Linux.

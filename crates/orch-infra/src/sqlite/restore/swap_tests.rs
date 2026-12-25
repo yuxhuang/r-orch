@@ -4,9 +4,12 @@ use super::super::{
     swap::{Record, Step, swap, swap_at},
 };
 use super::*;
+use crate::data_dir::{
+    DataDirError, RESTORE_MARKER as MARKER,
+    stopped::{Database, StoppedGuard, tests::snapshot},
+};
 use crate::sqlite::entity_router::{EntityRead, Family};
 
-const MARKER: &str = "restore-in-progress";
 /// A scratch name of the form the marker holds, unlike the staging tests' one.
 const STAGING: &str = "restore-staging-0123456789abcdef0123456789abcdef";
 const MEMBERS: [&str; 7] = [
@@ -750,6 +753,76 @@ async fn a_stop_at_any_step_of_a_full_swap_leaves_a_stated_layout_and_moves_noth
 #[tokio::test]
 async fn a_stop_at_any_step_of_a_database_only_swap_leaves_a_stated_layout() {
     stopped_at_every_step(true, 28, &[]).await;
+}
+
+#[tokio::test]
+async fn stopped_guard_refuses_real_marked_swaps_without_changing_the_layout() {
+    use super::super::layout::{Classification, Observed, RecoveryRead, classify};
+
+    for (database_only, stop) in [
+        (false, 5),
+        (false, 14),
+        (false, 17),
+        (false, 20),
+        (false, 35),
+        (true, 14),
+    ] {
+        let swap = Swap::new(database_only, with_sidecars).await;
+        let root = swap.root();
+        let staging = swap.staging();
+        let replaced = swap.replaced();
+        let (result, trace) = swap.traced(Some(stop));
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("synthetic stop"),
+            "stop {stop}, database only {database_only}: {error}"
+        );
+        assert_eq!(trace.len(), stop + 1);
+        let marker = swap.marker();
+        let Swap { fixture, .. } = swap;
+        let Fixture {
+            temp: _temp, data, ..
+        } = fixture;
+        // Hold the fixture directory alive while releasing its daemon lock.
+        drop(data);
+        let before = snapshot(&root);
+
+        for database in [Database::Required, Database::Optional] {
+            let guard = StoppedGuard::acquire(&root).unwrap();
+            let holder = Holder {
+                kind: LockKind::Vacuum,
+                pid: 42,
+                started_at: "2026-01-01T00:00:00Z".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            };
+            let error = guard.admit(&holder, database).unwrap_err();
+            assert!(
+                matches!(error, DataDirError::UnfinishedRestore),
+                "stop {stop}, database only {database_only}, {database:?}: {error}"
+            );
+            assert_eq!(
+                snapshot(&root),
+                before,
+                "stop {stop}, database only {database_only}, {database:?}"
+            );
+        }
+
+        let list = |path: &Path| ConfinedDir::open(path).unwrap().list().unwrap();
+        let live = list(&root);
+        let staging = list(&staging);
+        let pre_restore = list(&replaced);
+        let observed = Observed {
+            live: &live,
+            staging: Some(&staging),
+            pre_restore: Some(&pre_restore),
+        };
+        let classified = classify(&marker, RecoveryRead::Forward, observed);
+        assert!(
+            matches!(classified, Ok(Classification::Ordinary(_))),
+            "stop {stop}, database only {database_only}: {classified:?}"
+        );
+    }
 }
 
 #[tokio::test]
