@@ -19,7 +19,10 @@
 //! while keeping that evidence consistent. A failed read, a short walk and a
 //! repeated row are errors; the decision is not taken, the clock is not read
 //! and the last sample stays as it was, so a sample never describes part of a
-//! tick.
+//! tick. Each page of tasks or agents is checked as it arrives: nothing is read
+//! after a broken one, after the total is met or under a cursor given before.
+//! [`select`] reads the paused goals by the same walk, without the position
+//! check, since their order is not the stored one.
 //!
 //! These checks give completeness only against one stable view, and for retries
 //! only the consistency of what the store reported. Pages read from different
@@ -56,8 +59,10 @@ use super::metrics::{MonotonicClock, TickRecorder, TickSample};
 
 mod admission;
 mod claim;
+mod provider;
 pub use admission::{Admission, AdmissionPolicy};
 pub use claim::{ClaimAttempt, Selection, select};
+pub use provider::{Provider, Refresh};
 
 /// What a page walk needs of a snapshot: one filtered, sorted page of records.
 /// Every [`ReadSnapshot`] is one; a double that wraps a snapshot can fail or
@@ -122,7 +127,9 @@ pub enum Defect {
     NoTotal,
     #[error("a page with no rows named a next page")]
     EmptyPage,
-    #[error("{read} rows read for a total of {total}")]
+    /// The rows end short of the total or pass it, or a page that meets it
+    /// names another.
+    #[error("the pages do not end at the total: {read} rows read of {total}")]
     Count { total: u64, read: u64 },
     #[error("row {0} was read twice")]
     Repeated(String),
@@ -178,7 +185,7 @@ impl TickContext {
 }
 
 /// Every record the filter matches in one snapshot, in the sort's order, or the
-/// reason it is not all of them.
+/// reason it is not all of them. All but goals must come in rising position.
 async fn walk<P: PageSource + ?Sized>(
     source: &P,
     list: &'static str,
@@ -195,6 +202,10 @@ async fn walk<P: PageSource + ?Sized>(
     };
     let mut expected: Option<u64> = None;
     let mut rows: Vec<Record> = Vec::new();
+    // Each page is checked against every row and cursor before it, so that a
+    // broken walk is refused without another read.
+    let mut ids = BTreeSet::new();
+    let mut named = BTreeSet::new();
     loop {
         let page = source
             .list(filter, &request)
@@ -211,41 +222,44 @@ async fn walk<P: PageSource + ?Sized>(
         if page.items.is_empty() && page.next_cursor.is_some() {
             return Err(incomplete(Defect::EmptyPage));
         }
-        rows.extend(page.items);
-        // A cursor that never ends cannot run on: every page adds a row, and the
-        // rows may not pass the total.
-        if rows.len() as u64 > total {
-            return Err(incomplete(Defect::Count {
-                total,
-                read: rows.len() as u64,
-            }));
+        // Another page is named only while rows are still owed, and the last one
+        // brings them to the total.
+        let read = (rows.len() + page.items.len()) as u64;
+        let counted = match page.next_cursor {
+            Some(_) => read < total,
+            None => read == total,
+        };
+        if !counted {
+            return Err(incomplete(Defect::Count { total, read }));
+        }
+        for row in page.items {
+            let id = row.entity.id();
+            if row.entity.kind() != filter.kind() {
+                return Err(incomplete(Defect::WrongKind(id.to_owned())));
+            }
+            if !ids.insert(id.to_owned()) {
+                return Err(incomplete(Defect::Repeated(id.to_owned())));
+            }
+            // Goals are ordered by update time before position.
+            if filter.kind() != EntityKind::Goal
+                && rows
+                    .last()
+                    .is_some_and(|last| last.position >= row.position)
+            {
+                return Err(incomplete(Defect::OutOfOrder(id.to_owned())));
+            }
+            rows.push(row);
         }
         let Some(cursor) = page.next_cursor else {
-            if rows.len() as u64 != total {
-                return Err(incomplete(Defect::Count {
-                    total,
-                    read: rows.len() as u64,
-                }));
-            }
-            break;
+            return Ok(rows);
         };
+        // A cursor given before leads back over pages already read.
+        if !named.insert(cursor.as_str().to_owned()) {
+            return Err(incomplete(Defect::NotContinued));
+        }
         request.cursor = Some(cursor);
         request.with_count = false;
     }
-    let mut seen = BTreeSet::new();
-    for (n, row) in rows.iter().enumerate() {
-        let id = row.entity.id();
-        if row.entity.kind() != filter.kind() {
-            return Err(incomplete(Defect::WrongKind(id.to_owned())));
-        }
-        if !seen.insert(id) {
-            return Err(incomplete(Defect::Repeated(id.to_owned())));
-        }
-        if n > 0 && rows[n - 1].position >= row.position {
-            return Err(incomplete(Defect::OutOfOrder(id.to_owned())));
-        }
-    }
-    Ok(rows)
 }
 
 /// What a snapshot tick reads besides the snapshot.
@@ -568,7 +582,7 @@ mod tests {
     use orch_core::store::retries::Retry;
     use orch_core::store::{Cursor, Entity};
     use orch_core::test_support::{make_agent, make_task};
-    use orch_domain::{Task, TaskStatus};
+    use orch_domain::{Goal, GoalStatus, Task, TaskStatus};
 
     use super::*;
     use crate::scheduler::LegacyScheduler;
@@ -802,6 +816,144 @@ mod tests {
         assert_eq!(view.paused_goals, context.paused_goals);
         assert_eq!(view.max_local_runs, 3);
         assert!(view.tasks.iter().all(|t| t.task.status == TaskStatus::Todo));
+    }
+
+    // ── Progress evidence of the paused-goal walk ──────────────────────────
+
+    fn goal(id: &str, position: u64) -> Record {
+        Record {
+            entity: Entity::Goal(Box::new(Goal {
+                id: id.into(),
+                title: "Synthetic goal".into(),
+                description: String::new(),
+                status: GoalStatus::Paused,
+                assignee: None,
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                updated_at: None,
+            })),
+            revision: Revision::ONE,
+            position,
+        }
+    }
+
+    fn goal_page(
+        rows: Vec<Record>,
+        next: Option<&str>,
+        total: Option<u64>,
+    ) -> Result<Page<Record>, StoreError> {
+        Ok(Page {
+            items: rows,
+            next_cursor: next.map(|token| Cursor::new(token.into()).unwrap()),
+            total,
+        })
+    }
+
+    /// The paused goals a walk over `pages` returns. A walk that asks for more
+    /// than these pages panics.
+    async fn paused(
+        pages: Vec<Result<Page<Record>, StoreError>>,
+    ) -> Result<Vec<String>, StoredInputError> {
+        let found = claim::paused_goals(&Script::new(pages), 1).await?;
+        Ok(found.into_iter().collect())
+    }
+
+    async fn goals_defect(pages: Vec<Result<Page<Record>, StoreError>>) -> Defect {
+        match paused(pages).await {
+            Err(StoredInputError::Incomplete {
+                list: "goals",
+                defect,
+            }) => defect,
+            other => panic!("expected an incomplete walk of goals, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn paused_goals_come_in_the_goal_order_not_the_stored_one() {
+        // The newest update comes first, so positions may fall.
+        let found = paused(vec![
+            goal_page(vec![goal("b", 5)], Some("one"), Some(3)),
+            goal_page(vec![goal("c", 9)], Some("two"), None),
+            goal_page(vec![goal("a", 2)], None, None),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(found, ["a", "b", "c"]);
+        let none = paused(vec![goal_page(Vec::new(), None, Some(0))]).await;
+        assert!(none.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_paused_goal_page_with_no_rows_cannot_name_another() {
+        let first = vec![goal_page(Vec::new(), Some("one"), Some(1))];
+        assert_eq!(goals_defect(first).await, Defect::EmptyPage);
+        let later = vec![
+            goal_page(vec![goal("a", 1)], Some("one"), Some(2)),
+            goal_page(Vec::new(), Some("two"), None),
+        ];
+        assert_eq!(goals_defect(later).await, Defect::EmptyPage);
+    }
+
+    #[tokio::test]
+    async fn a_paused_goal_cursor_named_again_is_refused_without_following_it() {
+        let at_once = vec![
+            goal_page(vec![goal("a", 1)], Some("one"), Some(3)),
+            goal_page(vec![goal("b", 2)], Some("one"), None),
+        ];
+        assert_eq!(goals_defect(at_once).await, Defect::NotContinued);
+        let later = vec![
+            goal_page(vec![goal("a", 1)], Some("one"), Some(4)),
+            goal_page(vec![goal("b", 2)], Some("two"), None),
+            goal_page(vec![goal("c", 3)], Some("one"), None),
+        ];
+        assert_eq!(goals_defect(later).await, Defect::NotContinued);
+    }
+
+    #[tokio::test]
+    async fn a_paused_goal_page_that_meets_the_count_cannot_name_another() {
+        let first = vec![goal_page(vec![goal("a", 1)], Some("one"), Some(1))];
+        assert_eq!(
+            goals_defect(first).await,
+            Defect::Count { total: 1, read: 1 }
+        );
+        let later = vec![
+            goal_page(vec![goal("a", 1)], Some("one"), Some(2)),
+            goal_page(vec![goal("b", 2)], Some("two"), None),
+        ];
+        assert_eq!(
+            goals_defect(later).await,
+            Defect::Count { total: 2, read: 2 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_goal_read_twice_is_refused() {
+        let at_the_end = vec![
+            goal_page(vec![goal("a", 1)], Some("one"), Some(2)),
+            goal_page(vec![goal("a", 1)], None, None),
+        ];
+        assert_eq!(goals_defect(at_the_end).await, Defect::Repeated("a".into()));
+        // The page names another, which is not read.
+        let on_the_way = vec![
+            goal_page(vec![goal("a", 1)], Some("one"), Some(3)),
+            goal_page(vec![goal("a", 1)], Some("two"), None),
+        ];
+        assert_eq!(goals_defect(on_the_way).await, Defect::Repeated("a".into()));
+    }
+
+    #[tokio::test]
+    async fn a_paused_goal_walk_must_meet_the_count() {
+        let early = vec![goal_page(vec![goal("a", 1)], None, Some(2))];
+        assert_eq!(
+            goals_defect(early).await,
+            Defect::Count { total: 2, read: 1 }
+        );
+        let over = vec![goal_page(vec![goal("a", 1), goal("b", 2)], None, Some(1))];
+        assert_eq!(
+            goals_defect(over).await,
+            Defect::Count { total: 1, read: 2 }
+        );
+        let uncounted = vec![goal_page(vec![goal("a", 1)], None, None)];
+        assert_eq!(goals_defect(uncounted).await, Defect::NoTotal);
     }
 
     // ── Continuation evidence of a retry walk ───────────────────────────────
