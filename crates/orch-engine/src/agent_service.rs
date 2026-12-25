@@ -19,6 +19,9 @@ use orch_domain::{
     normalize_role_summary, validate_effort_authoring,
 };
 
+mod local_capability;
+pub use local_capability::project_local_capability;
+
 use crate::events::EventBus;
 use crate::prompt_mode::{AgentDiagnostic, DefinitionLock, agent_effort_diagnostics};
 pub use crate::scheduler::agent_eligible;

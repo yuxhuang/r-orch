@@ -56,6 +56,7 @@ use orch_core::store::{
 };
 
 use super::metrics::{MonotonicClock, TickRecorder, TickSample};
+use crate::agent_service::project_local_capability;
 
 mod admission;
 mod claim;
@@ -294,6 +295,14 @@ fn revisions_of(rows: &[Record]) -> BTreeMap<String, Revision> {
         .collect()
 }
 
+/// The agent a stored record holds, as the scheduler reads it: a local one with
+/// the host's capability. The tick and the claim both take their agents here.
+fn sched_agent(row: Record) -> Option<SchedAgent> {
+    let mut agent = SchedAgent::from_record(row)?;
+    project_local_capability(&mut agent.agent);
+    Some(agent)
+}
+
 /// All the tasks by stored position and all the agents by the agent default
 /// order, read through pages of `page_limit` rows.
 async fn walk_rows<P: PageSource + ?Sized>(
@@ -326,7 +335,7 @@ async fn walk_rows<P: PageSource + ?Sized>(
         .into_iter()
         .map(|row| {
             let id = row.entity.id().to_owned();
-            SchedAgent::from_record(row).ok_or_else(|| wrong_kind("agents", &id))
+            sched_agent(row).ok_or_else(|| wrong_kind("agents", &id))
         })
         .collect::<Result<_, _>>()?;
     Ok((tasks, agents, revisions))
