@@ -1,10 +1,10 @@
 //! The one owner, project and store that claims are admitted for (#1057).
 //!
-//! Inactive: nothing builds one yet. [`Admission::replace`] takes a caller with
-//! the facts, so whatever can call it can move the admission to another owner
-//! or project. A [`Provider`] keeps its [`Admission`] to itself and binds it
-//! once: a refresh carries new facts and a caller that is only compared.
-//! Another owner, project or store needs this provider retired and a new one.
+//! Inactive: nothing builds one yet. A [`Provider`] is the only way to build an
+//! [`Admission`] or to change its facts from outside this module's parent. It
+//! keeps its admission to itself and binds it once: a refresh carries new facts
+//! and a caller that is only compared. Another owner, project or store needs
+//! this provider retired and a new one.
 //!
 //! The dispatcher that builds it must have authenticated the owner. The daemon
 //! still attests every fact of [`AdmissionPolicy`] and calls
@@ -23,10 +23,9 @@ use super::{Admission, AdmissionPolicy, ClaimAttempt, Selection, StoredInputErro
 /// What a refresh came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refresh {
-    /// The replacement had its turn on the writer. As with
-    /// [`Admission::replace`], every earlier selection is stale, also when the
-    /// facts are equal, and a later refresh or a retirement that was asked for
-    /// first keeps these facts out.
+    /// The replacement had its turn on the writer. Every earlier selection is
+    /// stale, also when the facts are equal, and a later refresh or a
+    /// retirement that was asked for first keeps these facts out.
     Fenced,
     /// Not the bound owner and project. Nothing changed.
     Unauthorized,
@@ -54,7 +53,11 @@ where
         Some(Self { owner, admission })
     }
 
-    /// Admit new facts, for the bound owner and project only.
+    /// Admit new facts, for the bound owner and project only. A claim that
+    /// reaches the writer after this call grants no selection made before it,
+    /// and the call returns only after every claim already writing has
+    /// committed or rolled back. An error, or a call dropped before it returns,
+    /// admits nothing of the new facts.
     pub async fn refresh(
         &self,
         caller: &Caller,

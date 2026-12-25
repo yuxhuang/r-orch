@@ -1,17 +1,20 @@
 //! What the daemon admits a stored claim on (#1057).
 //!
-//! The dispatcher that authenticated the owner builds one [`Admission`] over the
-//! store it opened, with the caller it authorized and the facts only the daemon
-//! can attest ([`AdmissionPolicy`]). A selection is bound to that admission as
-//! it stands, and [`Selection::claim`] grants only while it still stands. None
-//! of it is stored: a restarted daemon or a reopened store has a new admission,
-//! so nothing selected before it can be claimed. The admission's identity is
-//! the daemon generation a selection is held to; no number is compared. A
-//! [`Provider`](super::Provider) keeps one admission to one owner and project.
+//! The dispatcher that authenticated the owner binds one
+//! [`Provider`](super::Provider) to the store it opened, with the caller it
+//! authorized and the facts only the daemon can attest ([`AdmissionPolicy`]).
+//! The provider holds the one [`Admission`] of that owner and project; nothing
+//! else outside [`stored`](super) builds one or changes its facts. A selection
+//! is bound to the admission as it stands, and [`Selection::claim`] grants only
+//! while it still stands. None of it is stored: a restarted daemon or a
+//! reopened store has a new admission, so nothing selected before it can be
+//! claimed. The admission's identity is the daemon generation a selection is
+//! held to; no number is compared.
 //!
-//! The daemon calls [`Admission::replace`] whenever a fact here changes and
-//! after anything that resets row identities under an open store. A store that
-//! is replaced gets [`Admission::retire`] and a new admission.
+//! The daemon calls [`Provider::refresh`](super::Provider::refresh) whenever a
+//! fact here changes and after anything that resets row identities under an
+//! open store. A store that is replaced gets its provider retired and a new
+//! one.
 //!
 //! Both are ordered against grants by the store's one writer: each takes a unit
 //! of its own, so it returns only after every claim already writing has
@@ -91,6 +94,40 @@ struct Slot {
 
 /// The daemon's admission of claims on one open store. `store` is any handle
 /// to it, such as an `Arc<dyn Storage>`.
+///
+/// Outside this module's parent, only a [`Provider`](super::Provider) builds
+/// one or puts new facts in it. This compiles:
+///
+/// ```
+/// use orch_core::store::{Caller, Storage};
+/// use orch_engine::scheduler::stored::{AdmissionPolicy, Provider};
+///
+/// fn bind<'a>(store: &'a dyn Storage, owner: Caller, policy: AdmissionPolicy) {
+///     let _ = Provider::bind(store, owner, policy);
+/// }
+/// ```
+///
+/// Building an admission directly does not:
+///
+/// ```compile_fail,E0624
+/// use orch_core::store::{Caller, Storage};
+/// use orch_engine::scheduler::stored::{Admission, AdmissionPolicy};
+///
+/// fn bind<'a>(store: &'a dyn Storage, owner: Caller, policy: AdmissionPolicy) {
+///     let _ = Admission::new(store, owner, policy);
+/// }
+/// ```
+///
+/// Nor does replacing the facts of one:
+///
+/// ```compile_fail,E0624
+/// use orch_core::store::{Caller, Storage};
+/// use orch_engine::scheduler::stored::{Admission, AdmissionPolicy};
+///
+/// async fn refresh(desk: &Admission<&dyn Storage>, other: Caller, policy: AdmissionPolicy) {
+///     let _ = desk.replace(other, policy).await;
+/// }
+/// ```
 #[derive(Debug)]
 pub struct Admission<H> {
     store: H,
@@ -117,7 +154,7 @@ where
     T: Storage + ?Sized,
 {
     /// Bind the authorized caller and its project to the opened store.
-    pub fn new(store: H, caller: Caller, policy: AdmissionPolicy) -> Self {
+    pub(super) fn new(store: H, caller: Caller, policy: AdmissionPolicy) -> Self {
         let slot = Slot {
             current: Some(Arc::new(Context {
                 caller: caller.clone(),
@@ -159,7 +196,11 @@ where
     /// new facts equal the old. The new facts are admitted when this returns
     /// `Ok`, unless a later replacement or a retirement was asked for first. An
     /// error, or a call dropped before it returns, admits nothing of them.
-    pub async fn replace(&self, caller: Caller, policy: AdmissionPolicy) -> Result<(), StoreError> {
+    pub(super) async fn replace(
+        &self,
+        caller: Caller,
+        policy: AdmissionPolicy,
+    ) -> Result<(), StoreError> {
         let asked = {
             let mut slot = lock(&self.slot);
             slot.current = None;
