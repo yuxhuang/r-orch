@@ -2835,4 +2835,275 @@ mod bounded_replies {
             walk.check_result(listed, &["tsk_g", "tsk_e", "tsk_c", "tsk_a", "tsk_b"]);
         }
     }
+
+    mod shortened_teams {
+        use std::num::NonZeroU64;
+
+        use super::{
+            Cursor, Entity, EntityKind, ErrorBody, ErrorCode, Execution, Harness, Lane, ListFlags,
+            MAX_FRAME_BYTES, Page, PageArgs, RequestFrame3, Sort, StorageExt, Team, TeamList,
+            TeamStatus, Versioned, WALK_PAGE_LIMIT, WalkError, list_teams, time,
+        };
+        use crate::owner;
+        use orch_cli::list_paging::team::TeamListError;
+        use orch_domain::{TeamMember, TeamMemberRole};
+        use orch_proto::frame::RequestId;
+        use orch_proto::ops::Request;
+        use orch_proto::ops::args::TeamListArgs;
+        use orch_proto::v3::page::{MAX_CURSOR_BYTES, is_invalid_cursor};
+        use orch_proto::v3::response::OkFrame3;
+        use orch_proto::v3::revision::Revision;
+
+        const TIED: &str = "2026-01-01T00:30:00+02:00";
+        const EARLY_TEXT: &str = "2026-01-01T00:00:00Z";
+        const LATE_TEXT: &str = "2026-01-02T00:00:00Z";
+
+        fn team(id: &str, name: &str, created_at: &str, description: String) -> Team {
+            Team {
+                id: id.into(),
+                name: name.into(),
+                description: Some(description),
+                status: TeamStatus::Active,
+                members: vec![TeamMember {
+                    agent_id: "agt_lead".into(),
+                    role: TeamMemberRole::Lead,
+                    joined_at: created_at.into(),
+                }],
+                task_pool: ["tsk_2", "tsk_1", "tsk_2"].map(String::from).to_vec(),
+                lead_agent_id: "agt_lead".into(),
+                created_at: created_at.into(),
+                updated_at: LATE_TEXT.into(),
+                config: Default::default(),
+            }
+        }
+
+        async fn seed(teams: &[Team]) -> Harness {
+            Harness::new(
+                teams
+                    .iter()
+                    .map(|team| Entity::Team(Box::new(team.clone())))
+                    .collect(),
+            )
+            .await
+        }
+
+        struct Fixture {
+            harness: Harness,
+            teams: [Team; 5],
+        }
+
+        impl Fixture {
+            async fn new() -> Self {
+                let description = "\n\"\\é".repeat(50_000);
+                assert_eq!(description.len(), 250_000);
+                assert_eq!(serde_json::to_vec(&description).unwrap().len(), 400_002);
+                let teams = [
+                    ("team_e", "v", TIED),
+                    ("team_c", "x", TIED),
+                    ("team_a", "z", LATE_TEXT),
+                    ("team_d", "w", EARLY_TEXT),
+                    ("team_b", "y", TIED),
+                ]
+                .map(|(id, name, created_at)| team(id, name, created_at, description.clone()));
+                let harness = seed(&teams).await;
+                let updated = Entity::Team(Box::new(teams[1].clone()));
+                harness
+                    .storage
+                    .transaction(owner(), Lane::Entities, move |unit| {
+                        let before = unit.get(EntityKind::Team, "team_c")?.unwrap();
+                        unit.update(updated, before.revision)
+                    })
+                    .await
+                    .unwrap();
+                let fixture = Self { harness, teams };
+                fixture.check_frame_sizes();
+                fixture
+            }
+
+            fn team(&self, id: &str) -> &Team {
+                self.teams.iter().find(|team| team.id == id).unwrap()
+            }
+
+            fn row(&self, id: &str) -> Versioned<Team> {
+                Versioned {
+                    entity: self.team(id).clone(),
+                    revision: Revision::new(if id == "team_c" { 2 } else { 1 }).unwrap(),
+                }
+            }
+
+            fn check_frame_sizes(&self) {
+                let mut rows: Vec<_> = self.teams.iter().map(|team| self.row(&team.id)).collect();
+                rows.sort_by_cached_key(|row| serde_json::to_vec(row).unwrap().len());
+                let reserve = Cursor::new("x".repeat(MAX_CURSOR_BYTES)).unwrap();
+                assert!(frame_bytes(&rows[3..], Some(reserve.clone())) <= MAX_FRAME_BYTES);
+                assert!(frame_bytes(&rows[..3], None) > MAX_FRAME_BYTES);
+                for row in &mut rows {
+                    // This keeps the raw text length while removing JSON expansion.
+                    row.entity.description = Some("x".repeat(250_000));
+                }
+                assert!(frame_bytes(&rows[2..], Some(reserve)) <= MAX_FRAME_BYTES);
+            }
+
+            fn check_page(&self, page: &Page<Versioned<Team>>, ids: &[&str], has_next: bool) {
+                assert_eq!(
+                    page.items
+                        .iter()
+                        .map(|row| row.entity.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ids,
+                );
+                for (row, id) in page.items.iter().zip(ids) {
+                    assert!(*row == self.row(id), "whole team and revision for {id}");
+                }
+                check_page_metadata(page, has_next);
+            }
+        }
+
+        fn frame_bytes(rows: &[Versioned<Team>], next_cursor: Option<Cursor>) -> usize {
+            let body = serde_json::value::to_raw_value(&Page {
+                items: rows.iter().collect(),
+                next_cursor,
+                total: None,
+            })
+            .unwrap();
+            serde_json::to_vec(&OkFrame3::applied(RequestId(NonZeroU64::MIN), body, 5))
+                .unwrap()
+                .len()
+        }
+
+        fn check_page_metadata(page: &Page<Versioned<Team>>, has_next: bool) {
+            assert_eq!(page.total, None);
+            assert_eq!(page.next_cursor.is_some(), has_next);
+            if let Some(cursor) = &page.next_cursor {
+                assert!(time::open(cursor).is_err(), "team.list cursor is untimed");
+            }
+        }
+
+        fn check_request(page: &PageArgs, limit: u32, sort: Sort, resume: &Option<Cursor>) {
+            assert_eq!(page.limit, limit);
+            assert_eq!(page.sort, sort);
+            assert!(!page.with_count);
+            assert_eq!(&page.cursor, resume);
+        }
+
+        async fn read(
+            harness: &Harness,
+            page: PageArgs,
+        ) -> Result<Page<Versioned<Team>>, ErrorBody> {
+            let request = RequestFrame3 {
+                id: RequestId(NonZeroU64::MIN),
+                key: None,
+                req: Request::TeamList(TeamListArgs {}),
+                expected_revision: None,
+                page: Some(page),
+            };
+            let body = harness.read(serde_json::to_value(request).unwrap()).await?;
+            assert!(body.len() < MAX_FRAME_BYTES, "one team page body");
+            Ok(serde_json::from_str(&body).unwrap())
+        }
+
+        #[tokio::test]
+        async fn shortened_team_walk_resumes_id_pages_and_restores_creation_order() {
+            let fixture = Fixture::new().await;
+            let pages: [&[&str]; 3] = [&["team_a", "team_b"], &["team_c", "team_d"], &["team_e"]];
+            let mut fetched = 0;
+            let mut resume = None;
+            let listed = list_teams(ListFlags::default(), async |page| {
+                assert!(fetched < pages.len(), "unexpected walk fetch");
+                check_request(&page, WALK_PAGE_LIMIT, Sort::Id, &resume);
+                let answer = read(&fixture.harness, page).await?;
+                fixture.check_page(&answer, pages[fetched], fetched + 1 < pages.len());
+                fetched += 1;
+                resume.clone_from(&answer.next_cursor);
+                Ok(answer)
+            })
+            .await
+            .unwrap();
+            assert_eq!(fetched, pages.len());
+            let expected = ["team_d", "team_b", "team_c", "team_e", "team_a"]
+                .map(|id| fixture.team(id).clone());
+            assert!(
+                listed == TeamList::All(expected.to_vec()),
+                "complete creation order"
+            );
+        }
+
+        #[tokio::test]
+        async fn shortened_explicit_team_pages_resume_inside_a_creation_tie() {
+            let fixture = Fixture::new().await;
+            let pages: [&[&str]; 3] = [&["team_d", "team_b"], &["team_c", "team_e"], &["team_a"]];
+            let mut resume: Option<Cursor> = None;
+            for (index, ids) in pages.iter().enumerate() {
+                let flags = ListFlags {
+                    limit: Some(3),
+                    cursor: resume.as_ref().map(|cursor| cursor.as_str().to_owned()),
+                };
+                let mut fetched = None;
+                let listed = list_teams(flags, async |page| {
+                    assert!(fetched.is_none(), "one fetch per explicit page");
+                    check_request(&page, 3, Sort::Default, &resume);
+                    let answer = read(&fixture.harness, page).await?;
+                    fixture.check_page(&answer, ids, index + 1 < pages.len());
+                    fetched = Some(answer.clone());
+                    Ok(answer)
+                })
+                .await
+                .unwrap();
+                let answer = fetched.expect("one explicit fetch");
+                resume.clone_from(&answer.next_cursor);
+                assert!(listed == TeamList::Page(answer), "explicit page and cursor");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_over_ceiling_team_ends_the_walk_by_name_and_returns_no_team() {
+            let small = team("team_a", "a", EARLY_TEXT, "small".into());
+            let harness = seed(&[
+                small.clone(),
+                team("team_b", "b", TIED, "\u{1}".repeat(16_777_217)),
+                team("team_c", "c", LATE_TEXT, "small".into()),
+            ])
+            .await;
+            let mut fetched = 0;
+            let mut resume = None;
+            let error = list_teams(ListFlags::default(), async |page| {
+                check_request(&page, WALK_PAGE_LIMIT, Sort::Id, &resume);
+                fetched += 1;
+                assert!(fetched <= 2, "unexpected fetch after refusal");
+                let answer = read(&harness, page).await;
+                if fetched == 1 {
+                    let answer = answer.as_ref().expect("page before the oversized team");
+                    assert_eq!(
+                        answer.items,
+                        [Versioned {
+                            entity: small.clone(),
+                            revision: Revision::new(1).unwrap(),
+                        }]
+                    );
+                    check_page_metadata(answer, true);
+                    resume.clone_from(&answer.next_cursor);
+                } else {
+                    assert!(answer.is_err(), "resume reaches the oversized team");
+                }
+                answer
+            })
+            .await
+            .expect_err("refusal discards the entire buffered walk");
+            assert_eq!(fetched, 2);
+            let TeamListError::List(walk @ WalkError::Daemon(daemon)) = &error else {
+                panic!("expected a daemon refusal, got {error:?}");
+            };
+            assert_eq!(walk.exit_code(), 1);
+            assert_eq!(daemon.exit_code, 1);
+            assert!(!is_invalid_cursor(daemon));
+            assert_eq!(
+                *daemon,
+                ErrorBody::new(
+                    ErrorCode::General,
+                    "team team_b: the result is more than the 100663296-byte local transport bound",
+                    Execution::NotExecuted,
+                )
+            );
+        }
+    }
 }
