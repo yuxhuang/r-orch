@@ -1,12 +1,12 @@
 use super::*;
 use serde_json::json;
-use std::{collections::BTreeSet, fs, io::Write as _};
+use std::{collections::BTreeSet, fs};
 
-const NAME: &str = "export.tar";
+pub(super) const NAME: &str = "export.tar";
 
 /// One member as a test states it: name, type flag and bytes.
 #[derive(Clone)]
-struct Item(String, u8, Vec<u8>);
+pub(super) struct Item(pub(super) String, pub(super) u8, pub(super) Vec<u8>);
 
 impl From<(String, Vec<u8>)> for Item {
     fn from((name, body): (String, Vec<u8>)) -> Self {
@@ -16,7 +16,7 @@ impl From<(String, Vec<u8>)> for Item {
 
 /// A `ustar` header, written here so that the reader is held to the format and
 /// not to an encoder of its own.
-fn header(name: &str, kind: u8, size: u64) -> [u8; 512] {
+pub(super) fn header(name: &str, kind: u8, size: u64) -> [u8; 512] {
     let mut block = [0u8; 512];
     block[..name.len()].copy_from_slice(name.as_bytes());
     block[100..108].copy_from_slice(b"0000600\0");
@@ -40,7 +40,7 @@ fn padded(bytes: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn pack(items: &[Item]) -> Vec<u8> {
+pub(super) fn pack(items: &[Item]) -> Vec<u8> {
     let mut archive = Vec::new();
     for Item(name, kind, body) in items {
         archive.extend_from_slice(&header(name, *kind, body.len() as u64));
@@ -50,7 +50,7 @@ fn pack(items: &[Item]) -> Vec<u8> {
     archive
 }
 
-fn blob(bytes: &[u8]) -> (String, Vec<u8>) {
+pub(super) fn blob(bytes: &[u8]) -> (String, Vec<u8>) {
     let hash = BlobHash::of(bytes).to_string();
     let name = format!("blobs/sha256/{}/{}/{hash}", &hash[..2], &hash[2..4]);
     (name, bytes.to_vec())
@@ -66,7 +66,7 @@ fn payloads() -> Vec<(String, Vec<u8>)> {
     ]
 }
 
-fn manifest_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn manifest_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let rows: Vec<_> = files
         .iter()
         .map(|(name, body)| {
@@ -87,7 +87,10 @@ fn directories(files: &[(String, Vec<u8>)]) -> Vec<String> {
 
 /// A whole packed backup, the manifest first.
 fn backup() -> Vec<Item> {
-    let files = payloads();
+    backup_of(payloads())
+}
+
+pub(super) fn backup_of(files: Vec<(String, Vec<u8>)>) -> Vec<Item> {
     let mut items = vec![Item("manifest.json".into(), b'0', manifest_of(&files))];
     items.extend(
         directories(&files)
@@ -98,11 +101,11 @@ fn backup() -> Vec<Item> {
     items
 }
 
-fn position(items: &[Item], name: &str) -> usize {
+pub(super) fn position(items: &[Item], name: &str) -> usize {
     items.iter().position(|item| item.0 == name).unwrap()
 }
 
-fn place(bytes: &[u8]) -> (tempfile::TempDir, ConfinedDir) {
+pub(super) fn place(bytes: &[u8]) -> (tempfile::TempDir, ConfinedDir) {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join(NAME), bytes).unwrap();
     let dir = ConfinedDir::open(temp.path()).unwrap();
