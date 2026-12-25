@@ -1,5 +1,5 @@
-//! A restart: the database is closed and opened again, and a new driver starts
-//! from the due times that were confirmed.
+//! Restart scheduling with an in-memory due-time port, and independent SQLite
+//! reopens that load confirmed deadlines through the inactive due-time adapter.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -20,7 +20,7 @@ use orch_engine::maintenance::driver::{
 use orch_engine::maintenance::handlers::DueTimes;
 use orch_engine::maintenance::timer::Job;
 use orch_infra::sqlite::test_support::{CommitControl, CommitFault};
-use orch_infra::sqlite::{DueJob, DueTimeStore};
+use orch_infra::sqlite::{ConnectionRole, DueJob, DueTimeStore, Synchronous, open_connection};
 use tokio_util::sync::CancellationToken;
 
 use super::support::*;
@@ -51,6 +51,7 @@ fn asked(wired: &Wired) -> Vec<Job> {
     jobs
 }
 
+// These first two tests restart the handlers with the in-memory due-time port.
 #[tokio::test]
 async fn after_a_restart_each_job_runs_from_its_confirmed_due_time_and_not_before() {
     let real = Real::new();
@@ -254,6 +255,122 @@ async fn reopen_holding(real: Real, job: Job, due: i64, revision: i64) -> Real {
     real
 }
 
+/// Inspect both committed rows together, including revisions the due-time port
+/// does not expose. This reader does not feed any scheduling state to the driver.
+fn due_rows(real: &Real) -> Vec<(String, String, i64)> {
+    let reader = open_connection(&real.data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+    let mut statement = reader
+        .prepare("SELECT key, value, revision FROM daemon_config WHERE key LIKE 'maintenance/%' ORDER BY key")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn one_reopened_driver_runs_both_sqlite_deadlines_and_saves_each_own_row() {
+    const KEYS: Job = Job::ExpireRequestKeys;
+    const INTENTS: Job = Job::PerformIntents;
+    const KEYS_DUE: i64 = T0 + 5_000;
+    const INTENTS_DUE: i64 = T0 + 10_000;
+    const KEYS_NEXT: i64 = KEYS_DUE + 5 * MINUTE;
+    const INTENTS_NEXT: i64 = INTENTS_DUE + 30_000;
+
+    let expected_rows = |keys_due: i64, keys_rev, intents_due: i64, intents_rev| {
+        [
+            (
+                "maintenance/intents.perform".into(),
+                intents_due.to_string(),
+                intents_rev,
+            ),
+            (
+                "maintenance/request_keys.expire".into(),
+                keys_due.to_string(),
+                keys_rev,
+            ),
+        ]
+    };
+
+    let real = Real::new();
+    {
+        let store = real.storage.due_times(owner()).unwrap();
+        store
+            .save(DueJob::ExpireRequestKeys, KEYS_DUE)
+            .await
+            .unwrap();
+        store
+            .save(DueJob::PerformIntents, INTENTS_DUE)
+            .await
+            .unwrap();
+    }
+
+    // Rebuild the handlers and scheduling clock after closing the database.
+    // Only SQLite supplies the deadlines; both defaults would run at startup.
+    let real = real.reopen().await;
+    let keys = Rows::seed(&real, KEYS, 1).await;
+    let intents = Rows::seed(&real, INTENTS, 1).await;
+    let mut driver = BatchDriver::for_jobs(&real, vec![KEYS, INTENTS], T0);
+    driver.defaults = BTreeMap::from([(KEYS, T0), (INTENTS, T0)]);
+    let stopped = driver
+        .drive(async {
+            driver.clock.at(KEYS_DUE - 1);
+            two_looks(&driver.wired).await;
+            assert_eq!(driver.wired.writes.count.load(Ordering::SeqCst), 0);
+            assert!(lock(&driver.due.saves).is_empty());
+            assert_eq!(due_rows(&real), expected_rows(KEYS_DUE, 1, INTENTS_DUE, 1));
+
+            driver.clock.at(KEYS_DUE);
+            driver.saved(1).await;
+            driver.completed(0, KEYS_DUE, KEYS_NEXT);
+            assert_eq!(*lock(&driver.due.saves), [(KEYS, KEYS_NEXT, true)]);
+            assert_eq!(due_rows(&real), expected_rows(KEYS_NEXT, 2, INTENTS_DUE, 1));
+            keys.check(&real, KEYS, 0).await;
+            intents.check(&real, INTENTS, 1).await;
+
+            driver.clock.at(INTENTS_DUE - 1);
+            two_looks(&driver.wired).await;
+            assert_eq!(driver.wired.writes.count.load(Ordering::SeqCst), 1);
+            assert_eq!(*lock(&driver.due.saves), [(KEYS, KEYS_NEXT, true)]);
+
+            driver.clock.at(INTENTS_DUE);
+            driver.saved(2).await;
+            driver.completed(1, INTENTS_DUE, INTENTS_NEXT);
+            assert_eq!(
+                *lock(&driver.due.saves),
+                [(KEYS, KEYS_NEXT, true), (INTENTS, INTENTS_NEXT, true)]
+            );
+            assert_eq!(
+                due_rows(&real),
+                expected_rows(KEYS_NEXT, 2, INTENTS_NEXT, 2)
+            );
+            assert_eq!(driver.wired.writes.count.load(Ordering::SeqCst), 2);
+            keys.check(&real, KEYS, 0).await;
+            intents.check(&real, INTENTS, 0).await;
+        })
+        .await;
+    assert_eq!(
+        stopped.due,
+        BTreeMap::from([(KEYS, KEYS_NEXT), (INTENTS, INTENTS_NEXT)])
+    );
+    drop((driver, stopped, keys, intents));
+
+    let real = real.reopen().await;
+    let store = real.storage.due_times(owner()).unwrap();
+    assert_eq!(
+        store.load().await.unwrap(),
+        BTreeMap::from([
+            (DueJob::ExpireRequestKeys, KEYS_NEXT),
+            (DueJob::PerformIntents, INTENTS_NEXT)
+        ])
+    );
+    assert_eq!(
+        due_rows(&real),
+        expected_rows(KEYS_NEXT, 2, INTENTS_NEXT, 2)
+    );
+}
+
 /// What happens to one save between the driver and the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -265,22 +382,20 @@ enum Fault {
     LostReply,
 }
 
-/// The driver's due-time port over the SQLite adapter, for one job.
+/// The driver's due-time port over the SQLite adapter.
 struct SqliteDue {
     store: DueTimeStore,
-    job: Job,
     control: CommitControl,
     /// Applies to the next save.
     fault: Mutex<Option<Fault>>,
     /// Each save the driver asked for, and whether it was told that it held.
-    saves: Mutex<Vec<(i64, bool)>>,
+    saves: Mutex<Vec<(Job, i64, bool)>>,
 }
 
 impl SqliteDue {
-    fn open(real: &Real, job: Job) -> Self {
+    fn open(real: &Real) -> Self {
         Self {
             store: real.storage.due_times(owner()).unwrap(),
-            job,
             control: real.control.clone(),
             fault: Mutex::default(),
             saves: Mutex::default(),
@@ -288,15 +403,14 @@ impl SqliteDue {
     }
 
     /// The job's stored time, from a snapshot of its own.
-    async fn load(&self) -> i64 {
-        self.store.load().await.unwrap()[&due_job(self.job)]
+    async fn load(&self, job: Job) -> i64 {
+        self.store.load().await.unwrap()[&due_job(job)]
     }
 }
 
 #[async_trait]
 impl DueTimes for SqliteDue {
     async fn save(&self, job: Job, due: i64) -> store::Result<()> {
-        assert_eq!(job, self.job);
         let fault = lock(&self.fault).take();
         match fault {
             // The next admitted write is this save.
@@ -309,7 +423,7 @@ impl DueTimes for SqliteDue {
             result.unwrap();
             result = Err(StoreError::Unrepresentable);
         }
-        lock(&self.saves).push((due, result.is_ok()));
+        lock(&self.saves).push((job, due, result.is_ok()));
         result
     }
 }
@@ -342,6 +456,7 @@ struct Attempt {
 
 struct BatchDriver {
     wired: Wired,
+    jobs: Vec<Job>,
     clock: Arc<PinnedUtc>,
     due: Arc<SqliteDue>,
     /// First-pass eligibility of a job that has no stored time.
@@ -351,13 +466,18 @@ struct BatchDriver {
 
 impl BatchDriver {
     fn new(real: &Real, job: Job, now: i64) -> Self {
+        Self::for_jobs(real, vec![job], now)
+    }
+
+    fn for_jobs(real: &Real, jobs: Vec<Job>, now: i64) -> Self {
         let mut wired = Wired::new(real, BTreeMap::new());
         let clock = Arc::new(PinnedUtc(AtomicI64::new(now)));
-        let due = Arc::new(SqliteDue::open(real, job));
+        let due = Arc::new(SqliteDue::open(real));
         wired.handlers.clock = clock.clone();
         wired.handlers.due = due.clone();
         Self {
             wired,
+            jobs,
             clock,
             due,
             defaults: BTreeMap::new(),
@@ -369,10 +489,12 @@ impl BatchDriver {
     async fn drive(&self, during: impl Future<Output = ()>) -> Stopped {
         let stop = CancellationToken::new();
         let loaded = self.due.store.load().await.unwrap();
-        let stored = loaded
-            .get(&due_job(self.due.job))
-            .map(|&due| (self.due.job, due));
-        let driver = Driver::with_defaults(stored.into_iter().collect(), self.defaults.clone());
+        let stored = self
+            .jobs
+            .iter()
+            .filter_map(|&job| loaded.get(&due_job(job)).map(|&due| (job, due)))
+            .collect();
+        let driver = Driver::with_defaults(stored, self.defaults.clone());
         let (stopped, ()) = tokio::join!(
             driver.run(
                 self,
@@ -390,14 +512,14 @@ impl BatchDriver {
     }
 
     /// Sample at S and just before the cap before allowing the first deletion.
-    async fn reach_cap(&self, cap: i64, stored: i64) {
+    async fn reach_cap(&self, job: Job, cap: i64, stored: i64) {
         until("startup look", || self.wired.log.sampled() >= 1).await;
         self.clock.at(cap - 1);
         until("look before cap", || self.wired.log.sampled() >= 2).await;
         assert_eq!(self.wired.writes.count.load(Ordering::SeqCst), 0);
         assert!(lock(&self.attempts).is_empty());
         assert!(lock(&self.due.saves).is_empty());
-        assert_eq!(self.due.load().await, stored);
+        assert_eq!(self.due.load(job).await, stored);
         self.clock.at(cap);
     }
 
@@ -475,14 +597,14 @@ async fn capped_full_batch(job: Job, period: i64) {
     let first = BatchDriver::new(&real, job, T0);
     let stopped = first
         .drive(async {
-            first.reach_cap(cap, stored).await;
+            first.reach_cap(job, cap, stored).await;
             first.saved(1).await;
         })
         .await;
     first.completed(0, cap, cap);
     assert_eq!(stopped.due[&job], cap);
     assert_eq!(first.wired.writes.count.load(Ordering::SeqCst), 1);
-    assert_eq!(*lock(&first.due.saves), [(cap, true)]);
+    assert_eq!(*lock(&first.due.saves), [(job, cap, true)]);
     rows.check(&real, job, 1).await;
     drop(first);
 
@@ -490,13 +612,13 @@ async fn capped_full_batch(job: Job, period: i64) {
     let restart = cap + 1;
     assert!(restart < stored.min(restart + period));
     let second = BatchDriver::new(&real, job, restart);
-    assert_eq!(second.due.load().await, cap);
+    assert_eq!(second.due.load(job).await, cap);
     let stopped = second.drive(second.saved(1)).await;
     second.completed(0, restart, restart + period);
     assert_eq!(lock(&second.attempts)[0].look_count, 0);
     assert_eq!(second.wired.writes.count.load(Ordering::SeqCst), 1);
     assert_eq!(stopped.due[&job], restart + period);
-    assert_eq!(*lock(&second.due.saves), [(restart + period, true)]);
+    assert_eq!(*lock(&second.due.saves), [(job, restart + period, true)]);
     rows.check(&real, job, 0).await;
     drop(second);
 
@@ -519,7 +641,7 @@ async fn capped_batch_rollback_keeps_the_deadline_and_paces_the_retry() {
             .store(true, Ordering::SeqCst);
         first
             .drive(async {
-                first.reach_cap(cap, stored).await;
+                first.reach_cap(job, cap, stored).await;
                 first.settled(1).await;
                 assert!(
                     lock(&first.attempts)[0]
@@ -532,7 +654,7 @@ async fn capped_batch_rollback_keeps_the_deadline_and_paces_the_retry() {
                 assert!(lock(&first.due.saves).is_empty());
                 // Keep the retry ineligible while counting the rolled-back rows.
                 first.clock.at(cap - 1);
-                assert_eq!(first.due.load().await, stored);
+                assert_eq!(first.due.load(job).await, stored);
                 rows.check(&real, job, BACKLOG).await;
                 first.clock.at(cap);
                 first.saved(1).await;
@@ -544,7 +666,7 @@ async fn capped_batch_rollback_keeps_the_deadline_and_paces_the_retry() {
             assert!(attempts[1].started.duration_since(attempts[0].finished) >= TICK);
         }
         first.completed(1, cap, cap);
-        assert_eq!(*lock(&first.due.saves), [(cap, true)]);
+        assert_eq!(*lock(&first.due.saves), [(job, cap, true)]);
         rows.check(&real, job, 1).await;
         drop(first);
         reopen_holding(real, job, cap, 2).await;
@@ -567,7 +689,7 @@ async fn capped_batches_with_unknown_commits_leave_the_stored_deadline() {
             real.control.arm(fault).unwrap();
             let stopped = first
                 .drive(async {
-                    first.reach_cap(cap, stored).await;
+                    first.reach_cap(job, cap, stored).await;
                     first.settled(1).await;
                 })
                 .await;
@@ -603,14 +725,14 @@ async fn a_refused_capped_due_save_restarts_with_the_original_deadline() {
             *lock(&first.due.fault) = Some(fault);
             let stopped = first
                 .drive(async {
-                    first.reach_cap(cap, stored).await;
+                    first.reach_cap(job, cap, stored).await;
                     first.saved(1).await;
                 })
                 .await;
             first.completed(0, cap, cap);
             assert_eq!(first.wired.writes.count.load(Ordering::SeqCst), 1);
             assert_eq!(stopped.due[&job], cap);
-            assert_eq!(*lock(&first.due.saves), [(cap, false)], "{fault:?}");
+            assert_eq!(*lock(&first.due.saves), [(job, cap, false)], "{fault:?}");
             assert!(!real.control.expiry_pending(), "{fault:?}");
             drop(first);
 
@@ -618,17 +740,20 @@ async fn a_refused_capped_due_save_restarts_with_the_original_deadline() {
             rows.check(&real, job, 1).await;
             let restart = cap + 1;
             let second = BatchDriver::new(&real, job, restart);
-            assert_eq!(second.due.load().await, stored);
+            assert_eq!(second.due.load(job).await, stored);
             let restart_cap = stored.min(restart + period);
             assert!(restart_cap > restart);
             second
                 .drive(async {
-                    second.reach_cap(restart_cap, stored).await;
+                    second.reach_cap(job, restart_cap, stored).await;
                     second.saved(1).await;
                 })
                 .await;
             second.completed(0, restart_cap, restart_cap + period);
-            assert_eq!(*lock(&second.due.saves), [(restart_cap + period, true)]);
+            assert_eq!(
+                *lock(&second.due.saves),
+                [(job, restart_cap + period, true)]
+            );
             rows.check(&real, job, 0).await;
             drop(second);
             reopen_holding(real, job, restart_cap + period, 2).await;
@@ -655,23 +780,26 @@ async fn a_committed_capped_due_save_restarts_with_the_completion() {
             *lock(&first.due.fault) = Some(fault);
             first
                 .drive(async {
-                    first.reach_cap(cap, stored).await;
+                    first.reach_cap(job, cap, stored).await;
                     first.saved(1).await;
                 })
                 .await;
             first.completed(0, cap, cap);
-            assert_eq!(*lock(&first.due.saves), [(cap, told)], "{fault:?}");
+            assert_eq!(*lock(&first.due.saves), [(job, cap, told)], "{fault:?}");
             rows.check(&real, job, 1).await;
             drop(first);
 
             let real = reopen_holding(real, job, cap, 2).await;
             let restart = cap + 1;
             let second = BatchDriver::new(&real, job, restart);
-            assert_eq!(second.due.load().await, cap);
+            assert_eq!(second.due.load(job).await, cap);
             second.drive(second.saved(1)).await;
             second.completed(0, restart, restart + period);
             assert_eq!(lock(&second.attempts)[0].look_count, 0);
+            assert_eq!(*lock(&second.due.saves), [(job, restart + period, true)]);
             rows.check(&real, job, 0).await;
+            drop(second);
+            reopen_holding(real, job, restart + period, 3).await;
         }
     }
 }
@@ -696,7 +824,7 @@ async fn a_due_save_that_was_not_acknowledged_is_repeated_after_a_tick() {
             *lock(&first.due.fault) = Some(fault);
             let stopped = first
                 .drive(async {
-                    first.reach_cap(cap, stored).await;
+                    first.reach_cap(job, cap, stored).await;
                     first.saved(2).await;
                 })
                 .await;
@@ -707,7 +835,10 @@ async fn a_due_save_that_was_not_acknowledged_is_repeated_after_a_tick() {
             }
             first.completed(0, cap, cap);
             first.completed(1, cap, cap);
-            assert_eq!(*lock(&first.due.saves), [(cap, false), (cap, true)]);
+            assert_eq!(
+                *lock(&first.due.saves),
+                [(job, cap, false), (job, cap, true)]
+            );
             assert_eq!(stopped.due[&job], cap);
             rows.check(&real, job, 1).await;
             drop(first);
@@ -730,7 +861,7 @@ async fn completed_batches_adopt_the_stored_deadline_without_a_duplicate_save() 
             let first = BatchDriver::new(&real, job, T0);
             let stopped = first
                 .drive(async {
-                    first.reach_cap(cap, stored).await;
+                    first.reach_cap(job, cap, stored).await;
                     first.settled(1).await;
                 })
                 .await;
@@ -757,7 +888,7 @@ async fn a_default_applies_only_where_no_time_is_stored() {
         first.defaults = BTreeMap::from([(job, T0)]);
         first.drive(first.saved(1)).await;
         first.completed(0, T0, T0 + period);
-        assert_eq!(*lock(&first.due.saves), [(T0 + period, true)]);
+        assert_eq!(*lock(&first.due.saves), [(job, T0 + period, true)]);
         rows.check(&real, job, 0).await;
         drop(first);
 
