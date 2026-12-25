@@ -1204,7 +1204,7 @@ pub(super) mod recovery_fixture {
     ) -> crate::container::assembly::Inactive {
         let image = root.join("held-image");
         crate::container::held_image::place(&image);
-        crate::container::assembly::build(
+        crate::container::assembly::build_inactive_sqlite(
             root.into(),
             data,
             caller,
