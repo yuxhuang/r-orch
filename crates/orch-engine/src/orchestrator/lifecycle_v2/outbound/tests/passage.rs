@@ -1,6 +1,7 @@
 //! Controlled outbound cuts with real SQLite and an accepting silent link.
 use super::*;
 mod caller_drop;
+mod drain;
 mod first_close;
 mod recovery;
 use crate::container::{
