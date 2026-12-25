@@ -671,6 +671,86 @@ async fn reads_controls_and_excluded_writes_are_not_keyed_or_resent() {
     }
 }
 
+fn definition_apply(op: &str, input: &str, key: Option<RequestKey>) -> RequestFrame3 {
+    let mut frame = RequestFrame3::parse(&format!(
+        r#"{{"id":1,"req":{{"op":"{op}","args":{{"id":"fixture","definition":{{"kind":"patch","input":{input}}}}}}}}}"#
+    ))
+    .unwrap();
+    frame.key = key;
+    frame
+}
+
+const DEFINITION_APPLIES: [&str; 2] = ["task.definition.apply", "agent.definition.apply"];
+const TRANSFER_INPUT: &str = r#"{"format":"json","input_transfer":"fixture-transfer"}"#;
+const INLINE_INPUT: &str = r#"{"format":"json","document":"{}"}"#;
+
+#[tokio::test]
+async fn definition_transfers_send_once_without_keys_and_report_a_lost_reply_as_unknown() {
+    let harness = Harness::new();
+    for op in DEFINITION_APPLIES {
+        for key in [None, Some(RequestKey::new("fixture-override-key").unwrap())] {
+            let frame = definition_apply(op, TRANSFER_INPUT, key);
+            let (stream, sent) = peer(Reply::Drop);
+            let error = harness
+                .invoke(frame.clone(), &mut VecDeque::from([stream]))
+                .await
+                .unwrap_err();
+            assert_unknown(error);
+            let bytes = sent.await.unwrap().unwrap();
+            assert_eq!(
+                RequestFrame3::decode(&bytes).unwrap(),
+                RequestFrame3 { key: None, ..frame }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn definition_transfers_accept_application_and_reject_unkeyed_replay() {
+    let harness = Harness::new();
+    for op in DEFINITION_APPLIES {
+        for reply in [Reply::Applied, Reply::Replay] {
+            let frame = definition_apply(op, TRANSFER_INPUT, None);
+            let replay = matches!(reply, Reply::Replay);
+            let (stream, sent) = peer(reply);
+            let result = harness.invoke(frame, &mut VecDeque::from([stream])).await;
+            if replay {
+                assert_unknown(result.unwrap_err());
+            } else {
+                assert!(!result.unwrap().replayed);
+            }
+            let bytes = sent.await.unwrap().unwrap();
+            assert!(RequestFrame3::decode(&bytes).unwrap().key.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_definitions_still_resend_the_same_keyed_frame() {
+    let harness = Harness::new();
+    for op in DEFINITION_APPLIES {
+        for key in [None, Some(RequestKey::new("fixture-override-key").unwrap())] {
+            let frame = definition_apply(op, INLINE_INPUT, key.clone());
+            let (first, sent) = peer(Reply::Drop);
+            let (second, resent) = peer(Reply::Replay);
+
+            let replay = harness
+                .invoke(frame.clone(), &mut VecDeque::from([first, second]))
+                .await
+                .unwrap();
+            assert!(replay.replayed);
+            let bytes = sent.await.unwrap().unwrap();
+            assert_eq!(bytes, resent.await.unwrap().unwrap());
+            let actual = RequestFrame3::decode(&bytes).unwrap();
+            assert!(actual.key.is_some());
+            if key.is_some() {
+                assert_eq!(actual.key, key);
+            }
+            assert_eq!(actual.req, frame.req);
+        }
+    }
+}
+
 #[tokio::test]
 async fn invalid_terminal_replies_do_not_trigger_resend() {
     let harness = Harness::new();
