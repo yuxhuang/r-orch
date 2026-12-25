@@ -2725,6 +2725,77 @@ mod sqlite {
         SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap()
     }
 
+    #[tokio::test]
+    async fn dropping_the_caller_mid_write_commits_once_and_replays_after_sqlite_reopen() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let limit = Duration::from_secs(30);
+        let root = tempfile::tempdir().unwrap();
+        let data = data(&root);
+        let storage = open(&data);
+        let me = owner("me", "p");
+        let request = keyed(KEY, &assign("tsk_1", "agt_1"));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (entered, has_entered) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let create = creating(&runs, "tsk_1");
+
+        let mut caller = Box::pin(execute_change(
+            &storage,
+            me.clone(),
+            allow,
+            &request,
+            T0,
+            move |unit| {
+                let result = create(unit)?;
+                entered
+                    .send(())
+                    .map_err(|()| category("caller left before callback entry"))?;
+                // On test failure, dropping the release sender unblocks the writer.
+                released
+                    .recv_timeout(limit)
+                    .map_err(|_| category("callback release was not received"))?;
+                Ok(result)
+            },
+        ));
+        tokio::select! {
+            result = &mut caller => panic!("write finished before caller drop: {result:?}"),
+            entry = timeout(limit, has_entered) => {
+                entry.expect("writer callback did not reach the latch in time")
+                    .expect("writer callback exited before reaching the latch");
+            }
+        }
+        drop(caller);
+        release.send(()).expect("writer callback was still held");
+        drop(release);
+        timeout(limit, storage.close())
+            .await
+            .expect("original SQLite writer did not drain")
+            .unwrap();
+        drop(storage);
+
+        let reopened = open(&data);
+        timeout(limit, async {
+            assert_eq!(task_ids(&reopened, &me).await, ["tsk_1"]);
+            let replay = execute_change(
+                &reopened,
+                me.clone(),
+                allow,
+                &request,
+                T0 + 1,
+                creating(&runs, "tsk_unexpected"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay, Executed::Replayed(Some(created("tsk_1"))));
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            reopened.close().await.unwrap();
+        })
+        .await
+        .expect("reopened SQLite replay did not finish");
+    }
+
     /// An admitted write whose callback holds the sole writer until released,
     /// and one more waiting behind it, so that a queue of one is full.
     struct FullQueue {

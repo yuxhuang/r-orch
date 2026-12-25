@@ -979,6 +979,54 @@ async fn p6_a_result_over_the_ceiling_is_refused_by_name() {
     assert_eq!(error.message.as_str(), message);
 }
 
+/// The same refusal from a value SQLite stored and read back: the counted page
+/// before it is whole, and the resumed list and the point read answer alike.
+#[tokio::test]
+async fn p6_sqlite_context_refuses_an_over_ceiling_value_by_name() {
+    let over = "\u{1}".repeat(CEILING / 6 + 1);
+    let db = db(vec![
+        row("context", "k1", "small"),
+        row("context", "k2", &over),
+    ])
+    .await;
+
+    // A limit of one keeps the oversized row out of the first page's encoding.
+    let first = answer(
+        &list_as(&db.storage, &me(), &list("context.list", 1, None))
+            .await
+            .unwrap(),
+    );
+    one_line(&first);
+    assert_eq!(ids(&first.result), ["k1"]);
+    assert_eq!(first.result["items"][0]["value"], "small");
+    assert_eq!(first.result["total"], 2);
+    let cursor = first.result["next_cursor"].as_str().unwrap();
+    assert!(!cursor.is_empty());
+
+    let next = list("context.list", 1, Some(cursor));
+    let resumed = list_as(&db.storage, &me(), &next).await.unwrap_err();
+    let get = request("context.get", json!({"key": "k2"}), 7);
+    let point = get_as(&db.storage, &me(), &get, SEQ).await.unwrap_err();
+    let refusal = (
+        ErrorCode::General,
+        1,
+        Execution::NotExecuted,
+        "context k2: the result is more than the 100663296-byte local transport bound",
+    );
+    for error in [resumed, point] {
+        assert_eq!(
+            (
+                error.code,
+                error.exit_code,
+                error.execution,
+                error.message.as_str()
+            ),
+            refusal
+        );
+    }
+    db.storage.close().await.unwrap();
+}
+
 /// The tasks of one `goal.get` are bounded together: the refusal names the goal.
 #[tokio::test]
 async fn p6_a_goal_whose_tasks_are_over_the_ceiling_is_refused_by_name() {
