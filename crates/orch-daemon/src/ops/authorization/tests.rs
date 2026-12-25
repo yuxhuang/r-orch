@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use super::session::{self, Authenticated, MetricsBinding, Served, enter};
 use super::{Authority, DaemonOperation, OpContext, Subject};
-use crate::ops::protocol3::{ReadReply, dispatch_list_reply};
+use crate::ops::protocol3::{Executed, ReadReply, dispatch_list_reply, dispatch_reference_change};
 
 pub(super) const PROJECT: &str = "project";
 
@@ -743,6 +743,8 @@ async fn the_matrix_narrows_the_composed_handlers_before_storage() {
     assert_no_lease_change(&served, &connection, Some(&record)).await;
 
     for connection in [
+        session(CallerKind::Mcp, SessionMode::Normal),
+        session(CallerKind::Mcp, SessionMode::ReadOnly),
         session(CallerKind::Mcp, SessionMode::AllowDestructive),
         session(CallerKind::Agent, SessionMode::Normal),
     ] {
@@ -912,6 +914,126 @@ async fn an_owner_session_pages_the_stored_list_and_a_refused_one_opens_no_snaps
     }
 }
 
+#[tokio::test]
+async fn a_task_session_lists_at_the_lease_deadline_but_opens_no_snapshot_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let connection = cli();
+    for storage in storages(&root) {
+        let lease = claim(storage.as_ref(), "run_1", NOW).await;
+        let mut caller = task();
+        let Principal::Task { lineage, epoch, .. } = &mut caller.principal else {
+            unreachable!("the fixture is a task principal");
+        };
+        lineage.clone_from(&lease.lineage);
+        *epoch = lease.epoch;
+        let record = authenticated(&connection, caller.clone(), Some(lease.clone()));
+        let deadline = Served {
+            now_ms: lease.expires_at,
+            ..served(Some(&lease))
+        };
+        let port = Counted::new(storage.as_ref());
+        let frame = task_page(None);
+
+        list_tasks(&deadline, &connection, Some(&record), &port, &frame)
+            .await
+            .unwrap();
+        assert_eq!(port.opens(), (vec![caller], vec![]));
+
+        let expired = Served {
+            now_ms: deadline.now_ms + 1,
+            ..deadline
+        };
+        assert_refused(list_tasks(&expired, &connection, Some(&record), &port, &frame).await);
+        assert_eq!(port.opens(), (vec![], vec![]));
+    }
+}
+
+#[tokio::test]
+async fn only_an_admitted_session_can_open_a_keyed_change_or_read_its_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let connection = cli();
+    let read_only = session(CallerKind::Cli, SessionMode::ReadOnly);
+    let lease = held_lease();
+    let served = served(Some(&lease));
+    let caller = owner(PROJECT);
+    let frame = RequestFrame3::parse(
+        &json!({"id": 7, "key": "synthetic_assign_key_1", "req": an_owner_write()}).to_string(),
+    )
+    .unwrap();
+    let record = authenticated(&connection, caller.clone(), None);
+
+    for storage in storages(&root) {
+        let port = Counted::new(storage.as_ref());
+        let send_as_owner = |replay: bool| {
+            enter(
+                &served,
+                &connection,
+                Some(&record),
+                Subject::Request(&frame.req),
+                |authority| {
+                    let port = &port;
+                    let frame = &frame;
+                    async move {
+                        dispatch_reference_change(
+                            port,
+                            &authority,
+                            frame,
+                            served.now_ms,
+                            move |unit| {
+                                assert!(!replay, "the replay ran the change again");
+                                unit.create(stored_task("tsk_1"))?;
+                                Ok(r#"{"assigned":"tsk_1"}"#.into())
+                            },
+                        )
+                        .await
+                    }
+                },
+            )
+            .unwrap()
+        };
+
+        let result = r#"{"assigned":"tsk_1"}"#.to_owned();
+        assert_eq!(
+            send_as_owner(false).await.unwrap(),
+            Executed::Applied(result.clone())
+        );
+        assert_eq!(port.opens(), (vec![], vec![caller.clone()]));
+
+        for (connection, denied) in [
+            (&connection, owner("other")),
+            (&connection, worker()),
+            (&connection, task()),
+            (&read_only, caller.clone()),
+        ] {
+            let denied = authenticated(connection, denied, Some(lease.clone()));
+            let subject = Subject::Request(&frame.req);
+            assert_never_opens(&served, connection, Some(&denied), subject, "keyed resend");
+
+            // Independently exercise the change handler's refusal at the port
+            // boundary. The replay lookup itself runs inside the admitted write.
+            let mut authority = authority(&denied.caller, connection);
+            authority.lease = Some(super::LeaseState {
+                current: &lease,
+                lineage: &lease.lineage,
+                epoch: lease.epoch,
+                held_by_caller: true,
+            });
+            assert_refused(
+                dispatch_reference_change(&Untouched, &authority, &frame, served.now_ms, |_| {
+                    panic!("a refused resend ran the change")
+                })
+                .await,
+            );
+        }
+
+        assert_eq!(
+            send_as_owner(true).await.unwrap(),
+            Executed::Replayed(Some(result))
+        );
+        assert_eq!(port.opens(), (vec![], vec![caller.clone()]));
+    }
+}
+
 /// Only the served epoch moves on: the connection, the record, the clock and the
 /// cursor stay as they were when the continuation was admitted.
 #[tokio::test]
@@ -1045,7 +1167,9 @@ fn a_refused_metrics_read_never_reads_the_recorder() {
     let replaced = served(Some(&newer));
     let expired = served(Some(&lapsed));
     let cli = cli();
-    let mcp = session(CallerKind::Mcp, SessionMode::AllowDestructive);
+    let mcp_normal = session(CallerKind::Mcp, SessionMode::Normal);
+    let mcp_read_only = session(CallerKind::Mcp, SessionMode::ReadOnly);
+    let mcp_destructive = session(CallerKind::Mcp, SessionMode::AllowDestructive);
     let agent = session(CallerKind::Agent, SessionMode::Normal);
     let bound = |connection: &OpContext, caller: Caller| {
         authenticated(connection, caller, Some(current.clone()))
@@ -1078,7 +1202,24 @@ fn a_refused_metrics_read_never_reads_the_recorder() {
             &cli,
             bound(&cli, owner(PROJECT)),
         ),
-        ("MCP", &here, &mcp, bound(&mcp, owner(PROJECT))),
+        (
+            "MCP normal",
+            &here,
+            &mcp_normal,
+            bound(&mcp_normal, owner(PROJECT)),
+        ),
+        (
+            "MCP read-only",
+            &here,
+            &mcp_read_only,
+            bound(&mcp_read_only, owner(PROJECT)),
+        ),
+        (
+            "MCP destructive",
+            &here,
+            &mcp_destructive,
+            bound(&mcp_destructive, owner(PROJECT)),
+        ),
         (
             "agent context",
             &here,
