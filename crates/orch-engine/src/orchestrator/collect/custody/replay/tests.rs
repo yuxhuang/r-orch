@@ -1028,7 +1028,6 @@ fn every_claim_field_and_the_first_pin_bind_the_proof() {
 /// The collector over the storage's own custody owner and real SQLite: the
 /// cross-crate join of T16. Only a test names the storage type.
 mod owner_handoff {
-    use std::path::{Path, PathBuf};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
@@ -1140,27 +1139,9 @@ mod owner_handoff {
         }
     }
 
-    /// The one blob file under `dir`.
-    fn the_blob(dir: &Path) -> PathBuf {
-        let mut pending = vec![dir.join("data").join("blobs").join("sha256")];
-        let mut files = Vec::new();
-        while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                } else {
-                    files.push(path);
-                }
-            }
-        }
-        assert_eq!(files.len(), 1, "{files:?}");
-        files.remove(0)
-    }
-
     /// One claimed run in a storage of its own.
     struct Claimed {
-        root: tempfile::TempDir,
+        _root: tempfile::TempDir,
         storage: SqliteStorage,
         faults: CommitControl,
         lease: Lease,
@@ -1206,7 +1187,7 @@ mod owner_handoff {
                 panic!("{claimed:?}");
             };
             Self {
-                root,
+                _root: root,
                 storage,
                 faults,
                 lease,
@@ -1416,46 +1397,65 @@ mod owner_handoff {
     }
 
     /// The commit's reply is lost and the first reread fails. The same plan is
-    /// read again: the row once, no gap, and the charge held until then.
-    #[tokio::test]
-    async fn a_failed_first_reread_is_read_again_and_stores_nothing_twice() {
-        let fx = Claimed::with(one_reader()).await;
+    /// read again and finds the row or its absence: the row once or one gap,
+    /// and the charge held until then.
+    async fn a_failed_first_reread(fault: CommitFault, rows: &[u64], gaps: &[(u64, u64)]) {
+        let fx = Claimed::new().await;
         let mut run = fx.run(0);
         // One row is one statement, which the producer's 20 ms cut cannot
         // divide: the commit that meets the fault holds the complete unit.
         let large = "x".repeat(LARGE);
         assert_eq!(run.say(&large), Offered::Retained);
-        let failures = fx.storage.failure_state();
         let budget = run.budget.clone();
-        let held = fx.view().await;
-        fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        fx.faults.arm(fault).unwrap();
+        fx.storage.fail_next_read();
         let mut drain = Box::pin(run.drain());
-        assert!(tokio::time::timeout(PAUSE, &mut drain).await.is_err());
-        // A commit met the fault: a second arm is accepted.
-        until(|| fx.faults.arm(CommitFault::CommittedUnknown).is_ok()).await;
-        let blob = the_blob(fx.root.path());
-        let aside = fx.root.path().join("aside");
-        std::fs::rename(&blob, &aside).unwrap();
-        assert_eq!(failures.pool_failure_streak(), 0);
-
-        drop(held);
-        until(|| failures.pool_failure_streak() > 0).await;
-        // Nothing is awaited between seeing the failure and putting the blob
-        // back, and this runtime has one thread. The producer tries again.
-        std::fs::rename(&aside, &blob).unwrap();
+        // The failed read is looked for first each time, so the drain is not
+        // polled again once it is seen.
+        tokio::select! {
+            biased;
+            () = until(|| !fx.storage.read_fault_pending()) => {}
+            answer = &mut drain => panic!("no reread failed: {answer:?}"),
+        }
         assert!(budget.used() > 0);
+        // A second fault meets the next COMMIT. A row that is there needs none
+        // before the follow-up; a missing one needs one for its gap, so there
+        // the fault is armed only after it.
+        let committed = matches!(fault, CommitFault::CommittedUnknown);
+        if committed {
+            fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        }
         drain.await.unwrap();
-        // No second COMMIT was attempted: the second fault still waits.
-        assert!(fx.faults.arm(CommitFault::CommittedUnknown).is_err());
+        if committed {
+            // No second COMMIT was attempted: the second fault still waits.
+            assert!(fx.faults.arm(CommitFault::CommittedUnknown).is_err());
+        } else {
+            fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        }
 
-        assert_eq!(fx.stored().await, vec![(1, json!(large))]);
-        assert_eq!(fx.coverage().await, (vec![1], vec![]));
+        // An append made again would show here as a stored row and no gap.
+        let stored: Vec<_> = rows.iter().map(|&seq| (seq, json!(large))).collect();
+        assert_eq!(fx.stored().await, stored);
+        assert_eq!(fx.coverage().await, (rows.to_vec(), gaps.to_vec()));
         assert_eq!(budget.used(), 0);
-        // The producer lives on and the claim is not degraded: the next row
-        // meets the second fault, is reread and stored.
+        // The second reread answered: the producer lives on and the claim is
+        // not degraded. The next row meets the second fault and is stored.
         assert_eq!(run.say("two"), Offered::Retained);
         run.drain().await.unwrap();
-        assert_eq!(fx.coverage().await, (vec![1, 2], vec![]));
+        fx.faults.arm(CommitFault::CommittedUnknown).unwrap();
+        let mut rows = rows.to_vec();
+        rows.push(2);
+        assert_eq!(fx.coverage().await, (rows, gaps.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_reread_is_read_again_and_stores_nothing_twice() {
+        a_failed_first_reread(CommitFault::CommittedUnknown, &[1], &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_reread_of_a_missing_row_ends_in_one_gap() {
+        a_failed_first_reread(CommitFault::RolledBackUnknown, &[], &[(0, 1)]).await;
     }
 
     /// No reread gets a reader. The claim is then settled from what is stored:

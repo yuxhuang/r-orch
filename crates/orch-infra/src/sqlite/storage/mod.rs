@@ -532,6 +532,9 @@ struct Owner {
     publication: Arc<tokio::sync::Mutex<()>>,
     /// Set while the writer has a retained event producer.
     producer: AtomicBool,
+    /// Set by `fail_next_read`; the next snapshot takes it and is refused.
+    #[cfg(any(test, feature = "test-support"))]
+    read_fault: AtomicBool,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
@@ -605,6 +608,18 @@ impl SqliteStorage {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or(SqliteError::WriterClosed)
+    }
+
+    /// Refuse the next snapshot of this storage, asked through any handle, with
+    /// a backend error. For a test of the reread after a lost commit reply.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_read(&self) {
+        self.owner.read_fault.store(true, Ordering::SeqCst);
+    }
+    /// Whether the fault of `fail_next_read` still waits for a snapshot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_fault_pending(&self) -> bool {
+        self.owner.read_fault.load(Ordering::SeqCst)
     }
 
     pub fn open(data: Arc<DataDir>, options: StorageOptions) -> Result<Self> {
@@ -893,6 +908,8 @@ impl SqliteStorage {
                     thread: Mutex::new(Some(thread)),
                     publication: Arc::default(),
                     producer: AtomicBool::new(false),
+                    #[cfg(any(test, feature = "test-support"))]
+                    read_fault: AtomicBool::new(false),
                     #[cfg(test)]
                     close_control,
                 });
@@ -1431,6 +1448,10 @@ fn read_worker(
 }
 impl SqliteStorage {
     async fn snapshot(&self, caller: Caller) -> store::Result<Snapshot> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.owner.read_fault.swap(false, Ordering::SeqCst) {
+            return Err(backend("synthetic read fault"));
+        }
         port(self.owner.shared.readable())?;
         let observed = self.owner.shared.state.fatal_observations();
         let (commands, receiver) = mpsc::sync_channel(SNAPSHOT_CALL_CAPACITY);
