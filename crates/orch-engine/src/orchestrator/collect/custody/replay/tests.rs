@@ -1474,11 +1474,14 @@ mod owner_handoff {
         // reached; the others get no reader.
         fx.storage.fail_next_read();
         let mut drain = Box::pin(run.drain());
-        tokio::select! {
-            biased;
-            () = until(|| !fx.storage.read_fault_pending()) => {}
-            answer = &mut drain => panic!("no reread failed: {answer:?}"),
-        }
+        // Submit once on the current-thread runtime, then leave the drain
+        // unpolled while the spawned task carries the fragment.
+        std::future::poll_fn(|cx| {
+            assert!(drain.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        until(|| !fx.storage.read_fault_pending()).await;
         assert!(budget.used() > 0);
         tokio::time::timeout(WAIT, drain).await.unwrap().unwrap();
         drop(held);
@@ -1493,12 +1496,12 @@ mod owner_handoff {
         assert_eq!(fx.coverage().await, (rows.to_vec(), gaps));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn committed_rows_that_cannot_be_reread_are_not_covered() {
         no_reread_succeeds(CommitFault::CommittedUnknown, &[1, 2, 3], &[]).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn missing_rows_that_cannot_be_reread_become_one_gap() {
         no_reread_succeeds(CommitFault::RolledBackUnknown, &[], &[(0, 3)]).await;
     }
