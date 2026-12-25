@@ -143,6 +143,7 @@ on_both_stores!(
     a_clock_step_back_does_not_block_a_recurrence,
     an_acknowledgement_that_wins_the_race_is_kept,
     a_resolution_that_wins_the_race_refuses_the_stale_acknowledgement,
+    an_acknowledgement_timed_before_a_committed_resolution_is_refused,
     a_stale_observation_cannot_resolve_a_replacement,
     earlier_observation_cannot_resolve_a_replacement_with_equal_time,
     earlier_observation_cannot_resolve_a_replacement_after_clock_rollback,
@@ -730,6 +731,68 @@ async fn a_resolution_that_wins_the_race_refuses_the_stale_acknowledgement(store
         assert_eq!(acked.resolution, resolved.resolution);
         assert_eq!(kind.evaluate(&evaluator, false, T + 4).await.unwrap(), None);
         assert_eq!(rows(s, kind.scope()).await, vec![acked]);
+    }
+}
+
+async fn an_acknowledgement_timed_before_a_committed_resolution_is_refused(mut store: Store) {
+    // Every reason a decision resolves with, and the kind it resolves.
+    for (kind, reason) in [
+        (Kind::Disk, ResolutionReason::DiskSpaceRecovered),
+        (Kind::Dispatch, ResolutionReason::DispatchEnabled),
+        (Kind::Dispatch, ResolutionReason::NoDispatchableWork),
+    ] {
+        let s = store.port();
+        let evaluator = store.evaluator();
+        let seen = kind.evaluate(&evaluator, true, T).await.unwrap().unwrap();
+        let resolved = match reason {
+            ResolutionReason::NoDispatchableWork => {
+                dispatch(&evaluator, PROJECT, false, None, T + 20).await
+            }
+            _ => kind.evaluate(&evaluator, false, T + 20).await,
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resolved.resolution.as_ref().map(|r| (r.reason, r.at)),
+            Some((reason, T + 20))
+        );
+        let before = rows(s, kind.scope()).await;
+        assert_eq!(before.last(), Some(&resolved), "{reason:?}");
+
+        // Both the revision and the time are behind: the revision is answered.
+        let stale = acknowledge(s, &seen, kind.scope(), T + 10).await;
+        assert!(
+            matches!(
+                stale,
+                Err(StoreError::StaleAttentionRevision { id, expected, actual })
+                    if id == seen.id && expected == seen.revision && actual == Some(resolved.revision)
+            ),
+            "{reason:?} {stale:?}"
+        );
+        assert_eq!(rows(s, kind.scope()).await, before, "{reason:?}");
+
+        let early = acknowledge(s, &resolved, kind.scope(), T + 19).await;
+        refused_backwards(early.map(Some));
+        assert_eq!(rows(s, kind.scope()).await, before, "{reason:?}");
+
+        drop(evaluator);
+        store = store.reopen().await;
+        let s = store.port();
+        assert_eq!(rows(s, kind.scope()).await, before, "{reason:?}");
+
+        // The millisecond of the resolution is not before it.
+        let acked = acknowledge(s, &resolved, kind.scope(), T + 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&acked.resolution, acked.revision.get()),
+            (&resolved.resolution, 3),
+            "{reason:?}"
+        );
+        assert_eq!(acked.acknowledgement.as_ref().map(|a| a.at), Some(T + 20));
+        let mut after = before;
+        *after.last_mut().unwrap() = acked;
+        assert_eq!(rows(s, kind.scope()).await, after, "{reason:?}");
     }
 }
 

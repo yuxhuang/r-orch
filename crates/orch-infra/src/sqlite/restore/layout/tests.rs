@@ -312,6 +312,37 @@ fn installed_members_require_all_replaced_members_out() {
 }
 
 #[test]
+fn an_installed_database_beside_any_replaced_member_still_live_is_refused() {
+    for old in [BLOBS, REPOS, 5, 6] {
+        let marker = marker(true, 1 | (1 << old));
+        let mut places = initial(&marker, 0);
+        mv(&mut places, 0, LIVE, ARCHIVED);
+        mv(&mut places, 0, STAGING, LIVE);
+        let name = MEMBERS[old].name;
+        let reason = format!(
+            "restore layout refused: orch.db is installed while replaced {name} is still live"
+        );
+
+        for read in [RecoveryRead::Forward, RecoveryRead::BackBeforeEnd] {
+            assert_eq!(
+                check(&marker, read, places).map_err(|error| error.to_string()),
+                Err(reason.clone()),
+                "{read:?}: {name} still live"
+            );
+        }
+
+        mv(&mut places, old, LIVE, ARCHIVED);
+        for read in [RecoveryRead::Forward, RecoveryRead::BackBeforeEnd] {
+            let result = check(&marker, read, places);
+            assert!(
+                matches!(result, Ok(Classification::Ordinary(_))),
+                "{read:?}: {name} moved aside: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_forward_staging_routes_to_final_validation_only_with_a_valid_marker() {
     let mut marker = marker(true, 1);
     let live = ["orch.db", "blobs", "repos", "spool", "generation"].map(OsString::from);
