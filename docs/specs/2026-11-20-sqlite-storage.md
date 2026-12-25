@@ -7142,7 +7142,7 @@ precedence still require separate decisions and evidence.
 | Terminal frame | Optional `replayed`, `result_truncated`. |
 | Entities | Every entity object gains `revision`. |
 | Changes | Optional `expected_revision` on every operation that changes one entity. |
-| Paged reads (R49) | `limit`, `cursor`, `sort`, `with_count` in; `items`, `next_cursor`, `total` out. |
+| Paged reads (R49) | Requests take `limit`, `cursor`, `sort` and `with_count`. Replies carry `items`, `next_cursor` and `total` as applicable. In inactive protocol 3, only rows of `task.list`, `goal.tasks`, `goal.list`, `agent.list`, `message.list` and `message.inbox` may carry `position`, the record's stored position as a positive unsigned 64-bit integer. After a complete walk by `id`, the client orders the observed rows by 1.0's keys and then by observed `position`. If any row lacks `position`, it keeps the received order of the whole walk. Pages may come from different states. See the [wire reference](../reference/protocol-3-list-position.md). |
 | Welcome | Optional `project` (the project id) and `generation`. The frozen fields, including `project_id {dev, ino}` of `<project>/.orchestry`, are unchanged. |
 | New operations | `db.status`, `db.verify`, `db.query`, `metrics.get`, `attention.list`, `attention.get`, `policy.get` (read); `db.backup`, `db.export`, `attention.ack`, `policy.set` (mutate); `db.prune` (destructive). |
 | Kept operations | All 111 stay. `state.get` returns the same fields as before, assembled from leases, retries and counters. |
@@ -8472,7 +8472,8 @@ The new operations are in no MCP allowlist.
   process: a 1.0 entry holds no start time, so the pid may be another program's. The owner ends such work
   with the 1.0 daemon (let the run finish or cancel its task, then stop the daemon), or states with
   `--assume-stopped <run id>` that a named run has ended; where that run's process or group still exists
-  the import shows it and asks again. Every entry that passes, claimed entries included,
+  the Linux CLI can show the finding and ask for the fixed phrase after the initial refusal has
+  released its guards. Every entry that passes, claimed entries included,
   is closed as 1.0's startup recovery closes one whose process is gone, in the database only (R105, AP14).
   A closed remote run is not attached again, and a late outcome for it changes nothing (R120).
 - Tasks that are `done` get `landing_state = 'skipped'`. 1.0's recorded proof, the `proof` key of the task document,
@@ -8692,7 +8693,8 @@ over a generic post-setup failure description.
   with no parent `prompt` row. An empty object or one containing only unknown children emits no known
   prompt row; unknown children remain in `legacy.config`. Readers must accept these alternative shapes.
 - Preapproval. A dry run previews `preapproval_requires_confirmation` without granting trust. A writing
-  run requiring that policy refuses with exit 2 before destination creation unless the owner passes `--yes`.
+  run requiring that policy refuses with exit 2 before destination creation unless the owner passes `--yes`
+  or answers the live-local R119 prompt when it is available.
   The confirmation names implicit trust of agents; successful completion commits the derived `preapproval`
   value. Unknown source config cannot enable it. A completed replay does not change the policy again
   (R93/R133). Confirmation is implemented; its existence does not waive full acceptance or authorize activation.
@@ -8782,12 +8784,28 @@ separate list of which runs the owner named, so a wholly missing statement row c
 detected by this check. For the replay refusal, see the
 [RUNBOOK](../RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
 
-Live-local confirmation (#1152): where the process or group of a named local run still
+Live-local confirmation (#1152). Where the process or group of a named local run still
 exists, `--yes` confirms it. The report then lists the run in `assumed_stopped` and keeps
-its pid and what was found in `confirmations`. Without `--yes` the import and its dry run
-exit 2. `--yes` names no run and clears no refusal; it also confirms preapproval where the
-source needs that. The typed-answer prompt is not implemented. Linux CI qualification is
-pending.
+its PID and what was found in `confirmations`. Without `--yes`, a dry run or an import
+without both stdin and stderr on a terminal exits 2.
+
+On Linux the CLI may prompt after the first offline import pass has returned a refusal
+with confirmations and zero hard refusals and released all import guards. It shows each
+confirmation's run, task, PID and finding on stderr and asks for the exact line
+`confirm import`. The prompt, including terminal display and input, has one five-minute
+deadline. An incorrect line, EOF, I/O error, timeout or cancellation while asking keeps
+the first refusal. The CLI emits only the final outcome on stdout.
+
+The answer has exactly the scope of `--yes` and keeps the original explicit
+`--assume-stopped` names. It covers every named run, including a new process or a changed
+PID or finding for that run. The CLI also always discloses that the answer enables
+preapproval if the source uses automatic approval and that preapproval grants implicit
+trust to agents (R133). On acceptance the CLI discards the first report and performs one
+fresh offline pass from the beginning, with fresh source, listener, destination and
+memory checks. New unnamed live local or remote runs, missing names and hard refusals
+still refuse without another question. Preapproval alone does not trigger the R119
+prompt. The existing E18 allowance for locked reads of a retained destination, including
+WAL/SHM housekeeping, still applies. Linux CI qualification is pending.
 
 A previous reader refuses this family during unfinished resume with the storage error
 `unsupported retained import family`. See the

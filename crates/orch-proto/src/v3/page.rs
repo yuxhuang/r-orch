@@ -8,8 +8,11 @@
 
 use crate::error::{ErrorBody, ErrorCode, Execution};
 use serde::de::{self, Deserializer};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::ser::{self, Serializer};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fmt;
+use std::num::NonZeroU64;
 
 /// Rows in a page when `limit` is absent.
 pub const DEFAULT_LIMIT: u32 = 100;
@@ -107,6 +110,78 @@ pub const PAGED_OPS: &[&str] = &[
     "context.list",
     "attention.list",
 ];
+
+/// The lists whose rows may carry `position`; no other read does. A client that
+/// has walked every page needs it to rebuild an order 1.0 took from the order of
+/// saves.
+pub const POSITIONED_OPS: &[&str] = &[
+    "task.list",
+    "goal.tasks",
+    "goal.list",
+    "agent.list",
+    "message.list",
+    "message.inbox",
+];
+
+/// A record's stored position: 1 or more. `null`, zero, a negative number, a
+/// fraction and a string are decode errors, so that damage is never read as an
+/// absent position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Position(NonZeroU64);
+
+impl Position {
+    pub fn new(value: u64) -> Option<Self> {
+        NonZeroU64::new(value).map(Self)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// An entity object with its `position`, when the sender supplied one: the
+/// entity's own fields and at most one more. A row of a positioned list is
+/// `Versioned<Positioned<T>>`. Built by hand for the reason
+/// [`Versioned`](super::revision::Versioned) is, and like it refuses an entity
+/// that already has the field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Positioned<T> {
+    pub entity: T,
+    pub position: Option<Position>,
+}
+
+impl<T: Serialize> Serialize for Positioned<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Value::Object(mut object) =
+            serde_json::to_value(&self.entity).map_err(ser::Error::custom)?
+        else {
+            return Err(ser::Error::custom("a positioned entity is a JSON object"));
+        };
+        if object.contains_key("position") {
+            return Err(ser::Error::custom(
+                "the entity already has a position field",
+            ));
+        }
+        if let Some(position) = self.position {
+            object.insert("position".into(), Value::from(position.get()));
+        }
+        object.serialize(serializer)
+    }
+}
+
+impl<'de, T: de::DeserializeOwned> Deserialize<'de> for Positioned<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut object = Map::deserialize(deserializer)?;
+        let position = object
+            .remove("position")
+            .map(Position::deserialize)
+            .transpose()
+            .map_err(de::Error::custom)?;
+        let entity = serde_json::from_value(Value::Object(object)).map_err(de::Error::custom)?;
+        Ok(Positioned { entity, position })
+    }
+}
 
 /// Lists outside the storage entity pages (R49).
 pub const UNPAGED_LISTS: &[&str] = &[
@@ -270,6 +345,102 @@ pub struct Page<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v3::revision::{Revision, Versioned};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct Row {
+        id: String,
+        n: u32,
+    }
+
+    fn row(position: Option<u64>) -> Versioned<Positioned<Row>> {
+        Versioned {
+            entity: Positioned {
+                entity: Row {
+                    id: "a".into(),
+                    n: 7,
+                },
+                position: position.map(|p| Position::new(p).unwrap()),
+            },
+            revision: Revision::new(3).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_position_round_trips_and_an_absent_one_stays_absent() {
+        let absent = row(None);
+        let json = serde_json::to_string(&absent).unwrap();
+        assert_eq!(json, r#"{"id":"a","n":7,"revision":3}"#);
+        let back: Versioned<Positioned<Row>> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, absent);
+
+        for value in [1, (1 << 53) + 1, u64::MAX] {
+            let present = row(Some(value));
+            let json = serde_json::to_string(&present).unwrap();
+            assert_eq!(
+                json,
+                format!(r#"{{"id":"a","n":7,"position":{value},"revision":3}}"#)
+            );
+            let back: Versioned<Positioned<Row>> = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, present);
+            assert_eq!(back.entity.position.map(Position::get), Some(value));
+        }
+        assert_eq!(Position::new(0), None);
+    }
+
+    #[test]
+    fn a_malformed_position_is_refused_and_not_read_as_absent() {
+        for bad in [
+            "null",
+            "0",
+            "-1",
+            "1.0",
+            "1.5",
+            "\"1\"",
+            "true",
+            "18446744073709551616",
+        ] {
+            let json = format!(r#"{{"id":"a","n":7,"position":{bad},"revision":3}}"#);
+            assert!(
+                serde_json::from_str::<Versioned<Positioned<Row>>>(&json).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_str::<Positioned<Row>>("[1]").is_err());
+    }
+
+    #[test]
+    fn an_entity_with_its_own_position_field_is_not_wrapped() {
+        #[derive(Serialize)]
+        struct Clash {
+            position: u32,
+        }
+        for position in [None, Position::new(1)] {
+            let wrapped = Positioned {
+                entity: Clash { position: 9 },
+                position,
+            };
+            assert!(serde_json::to_string(&wrapped).is_err(), "{position:?}");
+        }
+    }
+
+    #[test]
+    fn positioned_ops_are_the_six_lists_that_carry_a_position() {
+        assert_eq!(
+            POSITIONED_OPS,
+            [
+                "task.list",
+                "goal.tasks",
+                "goal.list",
+                "agent.list",
+                "message.list",
+                "message.inbox",
+            ]
+        );
+        for op in POSITIONED_OPS {
+            assert!(PAGED_OPS.contains(op), "{op}");
+        }
+    }
 
     #[test]
     fn limit_bounds_are_r9() {

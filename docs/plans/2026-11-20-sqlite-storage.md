@@ -4294,8 +4294,11 @@ Linux CI qualification is pending. Verify cancellation, source changes and disk-
 refusals before and between writes, including state-complete resume. Exercise suppressed
 inserts, the physical-write bound, association, hash and first timestamp, mixed named and
 unnamed recovery, rollback, cold reopen, replay and invalid retained statements. Live-local
-confirmation with `--yes` is implemented (#1152). Its hosted qualification and integrated T21
-acceptance remain open.
+confirmation accepts `--yes` or the Linux CLI's fixed phrase after the initial refusal
+releases its locks. Verify one fresh pass with identical explicit names, the changed named
+PID limit, new unnamed live or remote runs and missing names, R133 disclosure, terminal
+redirection, deadline and cancellation, and unfinished resume. Hosted qualification and
+integrated T21 acceptance remain open.
 
 ### T21 issue 680: E104 signed Task-identity refusal and qualification
 

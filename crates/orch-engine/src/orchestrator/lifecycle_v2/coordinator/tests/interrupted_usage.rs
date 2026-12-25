@@ -27,6 +27,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
+mod routes;
 
 const TASK: &str = "tsk_usage001";
 const AGENT: &str = "agent";

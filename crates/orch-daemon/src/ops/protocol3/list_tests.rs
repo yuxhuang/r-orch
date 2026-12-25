@@ -68,13 +68,16 @@ async fn read_reply<S: Storage>(
     )
 }
 
-fn assert_item(body: &Value, expected: &Entity, revision: u64) {
-    let page: Page<Versioned<Value>> = serde_json::from_value(body.clone()).unwrap();
+/// The one row of `body`. `position` is what it must carry: the record's on a
+/// positioned list, none on any other.
+fn assert_item(body: &Value, expected: &Entity, revision: u64, position: Option<u64>) {
+    let page: Page<Versioned<Positioned<Value>>> = serde_json::from_value(body.clone()).unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(
-        page.items[0].entity,
+        page.items[0].entity.entity,
         serde_json::to_value(expected).unwrap()["value"]
     );
+    assert_eq!(page.items[0].entity.position.map(Position::get), position);
     assert_eq!(page.items[0].revision.get(), revision);
 }
 
@@ -144,7 +147,15 @@ async fn entity_list_replies_preserve_filtered_order_versions_and_optional_count
             req.page.as_mut().unwrap().with_count = page_index == 0;
             let id = 11 + page_index as u64;
             let body = read_reply(&storage, req, id, 50 + id).await;
-            assert_item(&body, &rows[row_index], before[row_index].revision.get());
+            let position = POSITIONED_OPS
+                .contains(&op)
+                .then_some(before[row_index].position);
+            assert_item(
+                &body,
+                &rows[row_index],
+                before[row_index].revision.get(),
+                position,
+            );
             if page_index == 0 {
                 assert_eq!(body["total"], expected.len(), "{op}");
             } else {
@@ -186,7 +197,7 @@ async fn context_list_reply_preserves_live_at_across_resume_and_refuses_a_change
     let before = records(&storage, &rows).await;
 
     let first = read_reply(&storage, request("context.list", "", None), 17, 51).await;
-    assert_item(&first, &rows[3], 1);
+    assert_item(&first, &rows[3], 1, None);
     assert_eq!(first["total"], 3);
     let first: Page<Versioned<Value>> = serde_json::from_value(first).unwrap();
     let cursor = first.next_cursor.unwrap();
@@ -196,7 +207,7 @@ async fn context_list_reply_preserves_live_at_across_resume_and_refuses_a_change
     let mut resumed = request("context.list", "", Some(&cursor));
     resumed.page.as_mut().unwrap().with_count = false;
     let second = read_reply(&storage, resumed.clone(), 18, 52).await;
-    assert_item(&second, &rows[1], 1);
+    assert_item(&second, &rows[1], 1, None);
     assert!(second.get("total").is_none());
     let second: Page<Versioned<Value>> = serde_json::from_value(second).unwrap();
     let next = second.next_cursor.unwrap();
@@ -209,7 +220,7 @@ async fn context_list_reply_preserves_live_at_across_resume_and_refuses_a_change
     assert_eq!(later.items[0].entity["key"], "k2");
 
     let last = read_reply(&storage, request("context.list", "", Some(&next)), 19, 53).await;
-    assert_item(&last, &rows[0], 1);
+    assert_item(&last, &rows[0], 1, None);
     assert_eq!(last["total"], 3);
     assert!(last.get("next_cursor").is_none());
 
@@ -370,7 +381,12 @@ async fn inbox_reply_resumes<S: Storage>(storage: &S, rows: &[Entity], expires_a
     let before = records(storage, rows).await;
     let started = SystemClock.now_ms();
     let first = read_reply(storage, inbox("agt_1", Sort::Default, None), 23, 61).await;
-    assert_item(&first, &rows[1], before[1].revision.get());
+    assert_item(
+        &first,
+        &rows[1],
+        before[1].revision.get(),
+        Some(before[1].position),
+    );
     assert_eq!(first["total"], 2);
     let first: Page<Versioned<Value>> = serde_json::from_value(first).unwrap();
     let cursor = first.next_cursor.unwrap();
@@ -380,7 +396,12 @@ async fn inbox_reply_resumes<S: Storage>(storage: &S, rows: &[Entity], expires_a
     let mut resumed = inbox("agt_1", Sort::Default, Some(&cursor));
     resumed.page.as_mut().unwrap().with_count = false;
     let second = read_reply(storage, resumed.clone(), 24, 62).await;
-    assert_item(&second, &rows[2], before[2].revision.get());
+    assert_item(
+        &second,
+        &rows[2],
+        before[2].revision.get(),
+        Some(before[2].position),
+    );
     assert!(second.get("total").is_none());
     assert!(second.get("next_cursor").is_none());
     let later = list_page_at(storage, owner(), &resumed, expires_at + 1)
@@ -405,4 +426,199 @@ async fn inbox_list_reply_resumes_the_walk_and_leaves_messages_pending() {
     inbox_reply_resumes(&storage, &rows, expires_at).await;
     let (storage, _root) = file(rows.clone()).await;
     inbox_reply_resumes(&storage, &rows, expires_at).await;
+}
+
+/// Two rows of each family, the one created first having the later id, so that a
+/// position cannot be mistaken for the order of the ids.
+fn positioned_rows() -> Vec<Entity> {
+    let to = Some("agt_1");
+    vec![
+        task("tsk_b", "todo", "goal_a"),
+        task("tsk_a", "todo", "goal_a"),
+        goal("goal_b", "active"),
+        goal("goal_a", "active"),
+        agent("agt_b"),
+        agent("agt_a"),
+        mail("msg_b", to, -20_000, None),
+        mail("msg_a", to, -10_000, None),
+    ]
+}
+
+/// The six operations, each with the indices of its rows in the order of their
+/// ids.
+const POSITIONED_LISTS: [(&str, &str, [usize; 2]); 6] = [
+    ("task.list", "", [1, 0]),
+    ("goal.tasks", r#""id":"goal_a","#, [1, 0]),
+    ("goal.list", "", [3, 2]),
+    ("agent.list", "", [5, 4]),
+    ("message.list", "", [7, 6]),
+    ("message.inbox", r#""agent_id":"agt_1","#, [7, 6]),
+];
+
+/// Each of the six lists carries the stored position of each of its rows. The
+/// positions of `rows` are returned.
+async fn assert_record_positions<S: Storage>(storage: &S, rows: &[Entity]) -> Vec<u64> {
+    let records = records(storage, rows).await;
+    for (op, args, order) in POSITIONED_LISTS {
+        let mut frame = request(op, args, None);
+        frame.page.as_mut().unwrap().limit = 100;
+        let body = read_reply(storage, frame, 31, 81).await;
+        let page: Page<Versioned<Positioned<Value>>> = serde_json::from_value(body).unwrap();
+        let listed: Vec<_> = page
+            .items
+            .iter()
+            .map(|row| {
+                let id = row.entity.entity["id"].as_str().unwrap().to_owned();
+                (id, row.entity.position.map(Position::get))
+            })
+            .collect();
+        let stored: Vec<_> = order
+            .iter()
+            .map(|&i| (rows[i].id().to_owned(), Some(records[i].position)))
+            .collect();
+        assert_eq!(listed, stored, "{op}");
+    }
+    records.iter().map(|record| record.position).collect()
+}
+
+async fn lists_carry_the_stored_position<S: Storage>(storage: &S, rows: &[Entity]) {
+    let created = assert_record_positions(storage, rows).await;
+
+    for row in rows.iter().cloned() {
+        storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                let old = unit.get(row.kind(), row.id())?.unwrap();
+                unit.update(row, old.revision).map(|_| ())
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(assert_record_positions(storage, rows).await, created);
+
+    // The first row of each family moves behind the second.
+    for row in rows.iter().step_by(2) {
+        // The unit of work outlives this borrow, so it takes its own copy.
+        let row = row.clone();
+        storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                let old = unit.get(row.kind(), row.id())?.unwrap();
+                unit.move_to_end(row.kind(), row.id(), old.revision)
+                    .map(|_| ())
+            })
+            .await
+            .unwrap();
+    }
+    let moved = assert_record_positions(storage, rows).await;
+    for (index, (before, after)) in created.iter().zip(&moved).enumerate() {
+        assert_eq!(after != before, index % 2 == 0, "{}", rows[index].id());
+    }
+}
+
+#[tokio::test]
+async fn the_six_lists_carry_the_stored_position_on_both_stores() {
+    assert_eq!(POSITIONED_LISTS.map(|(op, _, _)| op), POSITIONED_OPS);
+    let rows = positioned_rows();
+    let (storage, _root) = sqlite(rows.clone()).await;
+    lists_carry_the_stored_position(&storage, &rows).await;
+    let (storage, _root) = file(rows.clone()).await;
+    lists_carry_the_stored_position(&storage, &rows).await;
+}
+
+#[test]
+fn a_zero_stored_position_is_refused() {
+    let record = Record {
+        entity: agent("agt_a"),
+        revision: store::Revision::ONE,
+        position: 0,
+    };
+    let error = versioned_with_position(&record).unwrap_err();
+    assert_eq!(
+        (error.code, error.execution),
+        (ErrorCode::General, Execution::NotExecuted)
+    );
+}
+
+#[tokio::test]
+async fn no_other_read_carries_a_position() {
+    let run = Entity::Run(Box::new(
+        serde_json::from_value(json!({
+            "id": "run_a", "task_id": "tsk_a", "agent_id": "agt_a", "attempt": 1,
+            "status": "preparing", "started_at": at(0), "workspace_path": "workspace",
+            "prompt": "synthetic",
+        }))
+        .unwrap(),
+    ));
+    let (storage, _root) = sqlite(vec![
+        task("tsk_a", "todo", "goal_a"),
+        goal("goal_a", "active"),
+        agent("agt_a"),
+        team("team_a"),
+        run,
+        context("k1", None),
+    ])
+    .await;
+
+    for op in ["team.list", "run.list", "context.list"] {
+        let body = read_reply(&storage, request(op, "", None), 41, 91).await;
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{op}");
+        assert!(items[0].get("position").is_none(), "{op}");
+    }
+    for (op, args) in [
+        ("task.get", r#""id":"tsk_a""#),
+        ("goal.get", r#""id":"goal_a""#),
+        ("agent.get", r#""id":"agt_a""#),
+        ("team.get", r#""id":"team_a""#),
+        ("run.get", r#""id":"run_a""#),
+        ("context.get", r#""key":"k1""#),
+    ] {
+        let frame = RequestFrame3::parse(&format!(
+            r#"{{"id":1,"req":{{"op":"{op}","args":{{{args}}}}}}}"#
+        ))
+        .unwrap();
+        let reply = dispatch_get_reply(&storage, &list_authority(&owner(), &cli()), &frame, 0)
+            .await
+            .unwrap();
+        let body = reply_body(reply, 1, 0);
+        if op == "goal.get" {
+            assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
+        }
+        assert!(!body.to_string().contains("\"position\""), "{op}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_shortened_by_the_byte_bound_still_carries_positions() {
+    let wide = |id: &str| {
+        let Entity::Task(mut row) = task(id, "todo", "goal_a") else {
+            unreachable!("a task row")
+        };
+        row.description = "a".repeat(600_000);
+        Entity::Task(row)
+    };
+    let rows = vec![wide("tsk_a"), wide("tsk_b")];
+    let (storage, _root) = sqlite(rows.clone()).await;
+    let stored = records(&storage, &rows).await;
+
+    let mut cursor = None;
+    for record in &stored {
+        let mut frame = request("task.list", "", cursor.as_ref());
+        frame.page.as_mut().unwrap().limit = 100;
+        let reply = dispatch_list_reply(&storage, &list_authority(&owner(), &cli()), &frame, 0)
+            .await
+            .unwrap();
+        let lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= MAX_FRAME_BYTES + 1);
+        let wire: Value = serde_json::from_slice(&lines[0]).unwrap();
+        let page: Page<Versioned<Positioned<Value>>> =
+            serde_json::from_value(wire["ok"].clone()).unwrap();
+        assert_eq!(page.items.len(), 1, "two rows do not fit one frame");
+        assert_eq!(
+            page.items[0].entity.position.map(Position::get),
+            Some(record.position)
+        );
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
 }
