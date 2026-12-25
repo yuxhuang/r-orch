@@ -372,6 +372,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        JOINED_STOP,
+        Verdict::Scoped(
+            "seven stop, event-read and export tests each call the shared open helper once on \
+             their own private temporary directory. Its one runtime builder site reaches the \
+             production boot UUID and uptime reads used for elapsed time",
+        ),
+    ),
+    (
         JOINED_SESSION,
         Verdict::Scoped(
             "the two joined owner-session tests, refusal/disconnect and bounded status, each \
@@ -975,6 +983,7 @@ const BACKUP_TESTS_OBSERVATIONS: &[&str] =
 const NATIVE_STORAGE: &str = "crates/orch-infra/src/storage/v2.rs";
 const JOINED_SAVED_OFF: &str = "crates/orch-engine/src/container/assembly/joined_dispatch_tests.rs";
 const JOINED_SESSION: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests.rs";
+const JOINED_STOP: &str = "crates/orch-engine/src/container/assembly/stop_tests.rs";
 const JOINED_T19: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests/t19.rs";
 const JOINED_T22: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs";
 
@@ -1363,6 +1372,14 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                     ("let runtime = open(", 3),
                     ("NativeRuntime::build(", 1),
                 ],
+            );
+        }
+        if path == JOINED_STOP {
+            found = joined_runtime_observations(
+                path,
+                lines,
+                &found,
+                &[("open(root.path()).await", 7), ("NativeRuntime::build(", 1)],
             );
         }
         if path == JOINED_SESSION {

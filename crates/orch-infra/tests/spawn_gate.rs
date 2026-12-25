@@ -914,6 +914,28 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
         1,
         1,
     ),
+    // The other five calls are the file's earlier stop tests.
+    (
+        "orch-engine/src/container/assembly/stop_tests.rs",
+        "#[test] fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run()",
+        "open(root.path()).await",
+        1,
+        7,
+    ),
+    (
+        "orch-engine/src/container/assembly/stop_tests.rs",
+        "#[test] fn a_live_joined_owner_exports_its_snapshot_and_leaves_the_seeded_records_unchanged()",
+        "open(root.path()).await",
+        1,
+        7,
+    ),
+    (
+        "orch-engine/src/container/assembly/stop_tests.rs",
+        "async fn open(root: &Path) -> NativeRuntime",
+        "NativeRuntime::build(",
+        1,
+        1,
+    ),
     (
         "orch-daemon/src/ops/authorization/joined_session_tests/t19.rs",
         "#[test] fn off_dispatch_warning_is_absent_before_ten_minutes_and_open_at_ten()",
