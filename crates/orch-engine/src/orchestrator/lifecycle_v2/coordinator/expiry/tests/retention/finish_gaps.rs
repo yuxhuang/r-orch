@@ -1,0 +1,349 @@
+use super::*;
+use crate::container::{diagnostic_fixture, finish_spool::port::FinishTraversal};
+use crate::orchestrator::lifecycle_v2::{
+    coordinator::{FinishGate, replay},
+    finish::{
+        disposal_test_spool as spool,
+        owner::{Disposition, Owner},
+        tests::seed_for,
+    },
+};
+
+fn collector(lines: u64) -> Collector {
+    let mut collector = Collector::default();
+    push(&mut collector, 1..=lines);
+    collector
+}
+
+fn owner(claim: &Claimed, spool: Arc<dyn FinishSpool>) -> Arc<Owner> {
+    Owner::new(
+        claim.storage.clone(),
+        spool,
+        caller(),
+        claim.record.lineage.clone(),
+    )
+}
+
+async fn finish_after_fault(backend: Backend, lines: u64, fault: Fault, closure: bool) -> Stored {
+    let claim = claimed(backend).await;
+    let mut record = claim.record.clone();
+    record.policy.remove_workspace = false;
+    if closure {
+        // A finish cannot set a run back to Running. The shared closure can
+        // still retire the exact lease and account for its collector.
+        record.outcome.status = RunStatus::Running;
+    }
+    let fixture = diagnostic_fixture::Fixture::new("memory").await;
+    let spool = spool(&fixture).await;
+    let owner = owner(&claim, spool.clone());
+    claim.storage.arm(0, fault);
+    let answer = owner.submit_collected(record, collector(lines)).await;
+    owner.shutdown().await.expect("join the finish owner");
+    drop(owner);
+    let stored = claim.reopened().await;
+    assert_eq!(
+        answer,
+        Ok(if closure {
+            Disposition::Closed
+        } else {
+            Disposition::Committed
+        }),
+        "{backend:?}"
+    );
+    assert_eq!(stored.leases, 0, "{backend:?}");
+    assert_eq!(
+        spool
+            .traverse(&FinishTraversal::default())
+            .await
+            .expect("inspect the finish spool")
+            .pending,
+        0
+    );
+    stored
+}
+
+#[tokio::test]
+async fn t16_small_unconfirmed_finish_keeps_rows_without_a_gap() {
+    for backend in STORES {
+        let stored = finish_after_fault(backend, 3, Fault::LostReply, false).await;
+        assert_lines(&stored, 1, 3);
+    }
+}
+
+#[tokio::test]
+async fn t16_full_unconfirmed_finish_keeps_only_the_stored_gap() {
+    for backend in STORES {
+        let stored = finish_after_fault(backend, 300, Fault::LostReply, false).await;
+        assert_lines(&stored, 45, 300);
+    }
+}
+
+#[tokio::test]
+async fn t16_replay_settles_the_uncut_record_and_the_record_after_it() {
+    for backend in STORES {
+        let claim = claimed(backend).await;
+        let mut record = claim.record.clone();
+        record.policy.remove_workspace = false;
+        claim.storage.arm(0, Fault::LostReply);
+        assert!(
+            collector(300)
+                .drain(claim.storage.as_ref(), caller(), &mut record)
+                .await
+        );
+        assert_eq!(record.event_gaps, [(0, 300)]);
+        let later = seed_for(
+            claim.storage.as_ref(),
+            &caller().project,
+            "r2",
+            "t2",
+            "second-agent",
+        )
+        .await;
+        let fixture = diagnostic_fixture::Fixture::new("memory").await;
+        let spool = spool(&fixture).await;
+        spool.persist(record).await.unwrap();
+        spool.persist(later).await.unwrap();
+        let owner = owner(&claim, spool.clone());
+        let report = owner.recover().await;
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let stored = claim.reopened().await;
+        report.unwrap();
+        assert_lines(&stored, 45, 300);
+        assert_eq!(stored.leases, 0, "{backend:?}");
+        assert_eq!(
+            spool
+                .traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn t16_unconfirmed_closure_keeps_rows_and_releases_the_lease() {
+    for backend in STORES {
+        let stored = finish_after_fault(backend, 300, Fault::LostReply, true).await;
+        assert_lines(&stored, 45, 300);
+
+        let claim = claimed(backend).await;
+        claim
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+                let Entity::Run(mut run) = row.entity else {
+                    panic!("expected a run");
+                };
+                run.status = RunStatus::Succeeded;
+                run.finished_at = Some("2026-01-01T00:00:00.000Z".into());
+                unit.update(Entity::Run(run), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut refused = claim.record.clone();
+        // Invalid finish evidence forces the shared closure even though the
+        // run is already terminal and still holds its exact lease.
+        refused.policy.attempt += 1;
+        let fixture = diagnostic_fixture::Fixture::new("memory").await;
+        let owner = owner(&claim, spool(&fixture).await);
+        claim.storage.arm(0, Fault::LostReply);
+        assert_eq!(
+            owner.submit_collected(refused, collector(300)).await,
+            Ok(Disposition::Closed),
+            "{backend:?}"
+        );
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let stored = claim.reopened().await;
+        assert_eq!(stored.status, RunStatus::Succeeded, "{backend:?}");
+        assert_eq!(stored.leases, 0, "{backend:?}");
+        assert_lines(&stored, 45, 300);
+    }
+}
+
+#[tokio::test]
+async fn t16_refused_flush_keeps_the_gap_for_unwritten_rows() {
+    for backend in STORES {
+        let stored = finish_after_fault(backend, 3, Fault::Stale, false).await;
+        assert_eq!(numbers(&stored), (vec![], vec![(0, 3)]), "{backend:?}");
+    }
+}
+
+#[tokio::test]
+async fn t16_inventory_failure_keeps_the_record_and_retries_before_submitting() {
+    for backend in STORES {
+        let claim = claimed(backend).await;
+        let fixture = diagnostic_fixture::Fixture::new("memory").await;
+        let spool = spool(&fixture).await;
+        let owner = owner(&claim, spool.clone());
+        let mut record = claim.record.clone();
+        record.policy.remove_workspace = false;
+        record.last_event_number = Some(3);
+        record.event_gaps = vec![(0, 3)];
+        spool.persist(record.clone()).await.unwrap();
+        let (observed, resume) = claim.storage.hold_read();
+        claim.storage.read_fault.store(true, Ordering::SeqCst);
+        let mut recovery = Box::pin(owner.recover());
+        tokio::select! {
+            observed = within("the inventory retry read", observed) => observed.unwrap(),
+            result = &mut recovery => panic!("recovery ended before retrying inventory: {result:?}"),
+        }
+        assert_eq!(
+            claim.storage.writes.load(Ordering::SeqCst),
+            0,
+            "{backend:?}"
+        );
+        assert!(spool.select_exact(record).await.unwrap().is_some());
+        resume.send(()).unwrap();
+        within("the inventory retry", recovery).await.unwrap();
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let stored = claim.reopened().await;
+        assert_eq!(numbers(&stored), (vec![], vec![(0, 3)]), "{backend:?}");
+        assert_eq!(stored.leases, 0, "{backend:?}");
+        assert_eq!(
+            spool
+                .traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn t16_gap_free_entry_refuses_gaps_and_skips_inventory() {
+    for backend in STORES {
+        let claim = claimed(backend).await;
+        let fixture = diagnostic_fixture::Fixture::new("memory").await;
+        let owner = owner(&claim, spool(&fixture).await);
+        let mut record = claim.record.clone();
+        record.policy.remove_workspace = false;
+        record.last_event_number = Some(3);
+        record.event_gaps = vec![(0, 3)];
+        assert_eq!(
+            owner.submit_gap_free(record.clone()).await,
+            Err(Failure::Invalid)
+        );
+        assert_eq!(claim.storage.writes.load(Ordering::SeqCst), 0);
+        record.event_gaps.clear();
+        assert_eq!(
+            owner.submit_gap_free(record).await,
+            Ok(Disposition::Committed)
+        );
+        assert_eq!(claim.storage.reads.load(Ordering::SeqCst), 0, "{backend:?}");
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let stored = claim.reopened().await;
+        assert_eq!(numbers(&stored), (vec![], vec![]), "{backend:?}");
+        assert_eq!(stored.leases, 0, "{backend:?}");
+    }
+}
+
+#[tokio::test]
+async fn t16_same_run_settlement_waits_for_the_collected_finish() {
+    for backend in STORES {
+        let claim = claimed(backend).await;
+        let fixture = diagnostic_fixture::Fixture::new("memory").await;
+        let owner = owner(&claim, spool(&fixture).await);
+        let serial = Arc::new(tokio::sync::Mutex::new(()));
+        let gate = Arc::new(FinishGate(serial.clone().lock_owned().await));
+        let mut record = claim.record.clone();
+        record.policy.remove_workspace = false;
+        let batch = collector(300);
+        let retained = batch.share();
+        let (observed, resume) = claim.storage.hold_read();
+        claim.storage.arm(0, Fault::LostReply);
+        let mut finish = Box::pin(owner.submit_collected_gated(record, batch, &gate));
+        tokio::select! {
+            observed = within("the collected finish inventory", observed) => observed.unwrap(),
+            result = &mut finish => panic!("finish ended before reading inventory: {result:?}"),
+        }
+        let mut second_gate = Box::pin(serial.lock());
+        assert!(futures::poll!(&mut second_gate).is_pending(), "{backend:?}");
+        assert_eq!(
+            claim.storage.writes.load(Ordering::SeqCst),
+            1,
+            "{backend:?}"
+        );
+        resume.send(()).unwrap();
+        assert_eq!(within("finish", finish).await, Ok(Disposition::Committed));
+        drop(gate);
+        let second = async {
+            let _gate = second_gate.await;
+            claim.settle(&retained).await
+        };
+        assert!(matches!(
+            within("second settlement", second).await,
+            Err(StoreError::StaleEpoch)
+        ));
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let stored = claim.reopened().await;
+        assert_lines(&stored, 45, 300);
+        assert_eq!(stored.leases, 0, "{backend:?}");
+    }
+}
+
+#[tokio::test]
+async fn t16_dropped_replay_waiter_leaves_the_gate_with_recovery() {
+    for backend in STORES {
+        let claim = claimed(backend).await;
+        let fixture = diagnostic_fixture::Fixture::new("memory").await;
+        let spool = spool(&fixture).await;
+        let owner = owner(&claim, spool.clone());
+        let serial = Arc::new(tokio::sync::Mutex::new(()));
+        let gate = FinishGate(serial.clone().lock_owned().await);
+        let mut record = claim.record.clone();
+        record.policy.remove_workspace = false;
+        let batch = collector(300);
+        let retained = batch.share();
+        claim.storage.arm(0, Fault::LostReply);
+        assert!(
+            batch
+                .drain(claim.storage.as_ref(), caller(), &mut record)
+                .await
+        );
+        spool.persist(record).await.unwrap();
+        let (observed, resume) = claim.storage.hold_read();
+        let mut replay = Box::pin(replay(&owner, gate));
+        tokio::select! {
+            observed = within("the replay inventory", observed) => observed.unwrap(),
+            result = &mut replay => panic!("replay ended before reading inventory: {result:?}"),
+        }
+        drop(replay);
+        let mut second_gate = Box::pin(serial.lock());
+        assert!(futures::poll!(&mut second_gate).is_pending(), "{backend:?}");
+        assert_eq!(
+            claim.storage.writes.load(Ordering::SeqCst),
+            1,
+            "{backend:?}"
+        );
+        resume.send(()).unwrap();
+        let second = async {
+            let _gate = second_gate.await;
+            claim.settle(&retained).await
+        };
+        assert!(matches!(
+            within("second settlement", second).await,
+            Err(StoreError::StaleEpoch)
+        ));
+        owner.shutdown().await.unwrap();
+        drop(owner);
+        let stored = claim.reopened().await;
+        assert_lines(&stored, 45, 300);
+        assert_eq!(stored.leases, 0, "{backend:?}");
+        assert_eq!(
+            spool
+                .traverse(&FinishTraversal::default())
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+    }
+}

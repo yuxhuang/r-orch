@@ -889,9 +889,21 @@ impl Control {
 /// The gate owns admission exclusion until supervision is published. On
 /// worker loss during delivery, take the hold before the gate field unlocks.
 struct StartingChild<'a> {
-    _gate: tokio::sync::MutexGuard<'a, ()>,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
     control: &'a Control,
     armed: bool,
+}
+
+/// Excludes another lifecycle settlement for as long as a finish can write.
+/// Only the coordinator can wrap its held transition gate.
+#[derive(Debug)]
+pub(super) struct FinishGate(tokio::sync::OwnedMutexGuard<()>);
+
+impl FinishGate {
+    #[cfg(test)]
+    pub(super) async fn for_test() -> Self {
+        Self(Arc::new(Mutex::new(())).lock_owned().await)
+    }
 }
 
 impl StartingChild<'_> {
@@ -1243,7 +1255,7 @@ impl Runtime {
     }
 
     async fn recover_startup_inner(&self, settle_pending_starts: bool) -> Result<Report> {
-        let _gate = self.serial.lock().await;
+        let gate = FinishGate(self.serial.clone().lock_owned().await);
         if self.continuations.disposals.pending() {
             return Err(Error::Stopped);
         }
@@ -1267,7 +1279,7 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner())
             .matched
             .clone();
-        let (finish, matched) = if settle_pending_starts {
+        let (finish, matched, _gate) = if settle_pending_starts {
             let authority = self.authority.as_deref().ok_or(Error::Stopped)?;
             let pending = recovery::PendingStarts::new(
                 authority,
@@ -1276,10 +1288,11 @@ impl Runtime {
                 self.deps.clock.as_ref(),
             )?
             .with_matches(matched);
-            let finish = pending.recover(&self.finish).await?;
-            (finish, pending.matched())
+            let (finish, gate) = pending.recover_gated(&self.finish, gate).await?;
+            (finish, pending.matched(), gate)
         } else {
-            (replay(&self.finish).await?, matched)
+            let (finish, gate) = replay(&self.finish, gate).await?;
+            (finish, matched, gate)
         };
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let leases = view.read_leases().await?;
@@ -1555,12 +1568,16 @@ impl Runtime {
             // The admission sample is the typed stop (E148), not StaleEpoch.
             sampled(authority)?;
         }
-        if (claim
+        if claim
             && self
                 .continuations
                 .withdrawn_child_pending(&self.deps)
-                .await?)
-            || !replay(&self.finish).await?.claims_allowed()
+                .await?
+        {
+            return Ok(Err(Blocked::Recovery));
+        }
+        let (report, FinishGate(gate)) = replay(&self.finish, FinishGate(gate)).await?;
+        if !report.claims_allowed()
             || self
                 .continuations
                 .earlier_leases(&self.deps, &self.finish.parked_leases().await)
@@ -1820,10 +1837,10 @@ pub(super) async fn task_blocker(
     }
     Ok(Ok(tasks))
 }
-async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
+async fn replay(finish: &Arc<Owner>, mut gate: FinishGate) -> Result<(FinishReport, FinishGate)> {
     loop {
         let recovered = finish
-            .recover_with(|owner| async move {
+            .recover_with_gate(gate, |owner| async move {
                 // A replayed finish has no independent evidence of the branch its
                 // attempt used: the task proof is mutable and nothing else binds a
                 // branch to the attempt (#834). Every acknowledged replay ticket is
@@ -1836,8 +1853,8 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
                 Handoff { refused }
             })
             .await;
-        let report = match recovered {
-            Ok(report) => report,
+        let (report, returned) = match recovered {
+            Ok(answer) => answer,
             Err(failure) => {
                 // A failed inventory keeps the count it reached: say so before the
                 // failure is returned and the pass is lost.
@@ -1848,6 +1865,7 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
                 });
             }
         };
+        gate = returned;
         note_unowned(&report);
         // No further pass moves a spent counter, so a completed one ends here.
         if report.claims_allowed()
@@ -1855,7 +1873,7 @@ async fn replay(finish: &Arc<Owner>) -> Result<FinishReport> {
             || report.failed
             || (report.counter_exhausted && report.recovered && report.active == 0)
         {
-            return Ok(report);
+            return Ok((report, gate));
         }
         tokio::task::yield_now().await;
     }
@@ -1912,12 +1930,12 @@ async fn execute(
 ) -> Result<Outcome> {
     let token = control.token.clone();
     #[cfg(not(test))]
-    let gate = serial.lock().await;
+    let gate = serial.clone().lock_owned().await;
     #[cfg(test)]
     let gate = {
         use std::future::{Future, poll_fn};
 
-        let mut lock = std::pin::pin!(serial.lock());
+        let mut lock = std::pin::pin!(serial.clone().lock_owned());
         poll_fn(|cx| {
             let outcome = lock.as_mut().poll(cx);
             if outcome.is_pending()
@@ -1935,9 +1953,11 @@ async fn execute(
     if let Some(authority) = &authority {
         sampled(authority)?;
     }
-    if continuations.withdrawn_child_pending(&deps).await?
-        || !replay(&finish).await?.claims_allowed()
-    {
+    if continuations.withdrawn_child_pending(&deps).await? {
+        return Ok(Outcome::Blocked(Blocked::Recovery));
+    }
+    let (report, FinishGate(gate)) = replay(&finish, FinishGate(gate)).await?;
+    if !report.claims_allowed() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let parked = finish.parked_leases().await;
@@ -2686,9 +2706,9 @@ async fn execute(
     }
     let ended_now = deps.clock.now_ms();
     let ended_runtime = clock.elapsed().as_millis() as u64;
-    let _completion_gate = if classify_cancel {
+    let completion_gate = if classify_cancel {
         let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
-        let guard = tokio::time::timeout(GATE_WAIT, serial.lock())
+        let guard = tokio::time::timeout(GATE_WAIT, serial.clone().lock_owned())
             .await
             .map_err(|_| supervision_expired())?;
         match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
@@ -2757,7 +2777,7 @@ async fn execute(
             break guard;
         }
     } else {
-        let guard = serial.lock().await;
+        let guard = serial.clone().lock_owned().await;
         // Nothing here confirmed the lease under this gate, which a cancel
         // also takes: none can commit from now on.
         withdrawn = match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
@@ -2962,14 +2982,15 @@ async fn execute(
         .finish_submissions
         .fetch_add(1, Ordering::Relaxed);
     control.finish_submitted.store(true, Ordering::Release);
-    let result = settle_completed(
+    let completion_gate = Arc::new(FinishGate(completion_gate));
+    let result = settle_completed_gated(
         &deps,
         &finish,
         &continuations.disposals,
         lease,
         effects,
         record,
-        collector,
+        (collector, completion_gate.clone()),
     )
     .await;
     if result.is_err() && continuations.disposals.contains_task(&lease_task) {
@@ -2983,6 +3004,7 @@ async fn execute(
     result
 }
 
+#[cfg(test)]
 async fn settle_completed(
     deps: &Dependencies,
     finish: &Arc<Owner>,
@@ -2992,10 +3014,34 @@ async fn settle_completed(
     record: FinishRecord,
     collector: Collector,
 ) -> Result<Outcome> {
+    settle_completed_gated(
+        deps,
+        finish,
+        disposals,
+        lease,
+        effects,
+        record,
+        (collector, Arc::new(FinishGate::for_test().await)),
+    )
+    .await
+}
+
+async fn settle_completed_gated(
+    deps: &Dependencies,
+    finish: &Arc<Owner>,
+    disposals: &Disposals,
+    lease: Lease,
+    effects: Result<super::completion::Effects>,
+    record: FinishRecord,
+    collected: (Collector, Arc<FinishGate>),
+) -> Result<Outcome> {
+    let (collector, gate) = collected;
     let record_removes_workspace = record.policy.remove_workspace;
     #[cfg(test)]
     let submitted = record.clone();
-    let settled = finish.submit_collected(record, collector).await;
+    let settled = finish
+        .submit_collected_gated(record, collector, &gate)
+        .await;
     #[cfg(test)]
     finish.observe_finish(|| {
         super::finish::owner::FinishEvent::CoordinatorReturn(submitted, settled)
@@ -3186,17 +3232,17 @@ impl SupervisionGrace {
     /// The serial gate for a reaped run's confirmation. Nothing is at risk
     /// while it waits, so the wait is added back to the grace (#935). `left`
     /// caps the waiting in total; at the cap the grace counts as expired.
-    async fn wait_for_gate<'a>(
+    async fn wait_for_gate(
         &mut self,
-        serial: &'a Mutex<()>,
+        serial: &Arc<Mutex<()>>,
         left: &mut Duration,
-    ) -> std::result::Result<tokio::sync::MutexGuard<'a, ()>, StoreError> {
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, StoreError> {
         // A free gate is no wait: the cutoff stays exactly where it was.
-        if let Ok(guard) = serial.try_lock() {
+        if let Ok(guard) = serial.clone().try_lock_owned() {
             return Ok(guard);
         }
         let asked = tokio::time::Instant::now();
-        let guard = tokio::time::timeout(*left, serial.lock())
+        let guard = tokio::time::timeout(*left, serial.clone().lock_owned())
             .await
             .map_err(|_| supervision_expired())?;
         let waited = asked.elapsed();
@@ -3560,7 +3606,7 @@ async fn settle_failed_start(
         .seams
         .finish_submissions
         .fetch_add(1, Ordering::Relaxed);
-    if let Err(finish_failure) = finish.submit(record).await {
+    if let Err(finish_failure) = finish.submit_gap_free(record).await {
         return Err(Error::Finish {
             failure: finish_failure,
             primary: Some(Box::new(Error::Start(Box::new(StartError::AfterClaim(
