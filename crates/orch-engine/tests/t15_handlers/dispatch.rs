@@ -15,7 +15,7 @@ use orch_infra::sqlite::test_support::CommitFault;
 use orch_infra::sqlite::{
     ConnectionRole, DueJob, SavedDispatchStore, Synchronous, open_connection,
 };
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 use super::support::*;
 
@@ -250,6 +250,85 @@ async fn a_reset_that_was_not_saved_establishes_no_state() {
             let next = ordinary_start(&real).await.unwrap();
             assert_eq!(returned(next), (false, "saved"), "{what}");
             holds(&real, &neighbours, "off", 2, &what);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_reset_lost_twice_stays_unapplied_and_the_third_start_saves_off() {
+    const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+
+    for (origin, migrated, reason) in [
+        (DataOrigin::Restore, false, "restore"),
+        (DataOrigin::Import, false, "import"),
+        (DataOrigin::Existing, true, "migration"),
+    ] {
+        for losses in [
+            [Lost::Refused, Lost::RolledBack],
+            [Lost::RolledBack, Lost::Refused],
+        ] {
+            for (reopen, retry) in [(false, "same storage"), (true, "reopened storage")] {
+                let what = format!("{reason}, {losses:?}, {retry}");
+                let (mut real, neighbours) = timeout(STEP_TIMEOUT, seeded())
+                    .await
+                    .unwrap_or_else(|_| panic!("{what}: seed timed out"));
+                timeout(STEP_TIMEOUT, SqliteDispatch::open(&real).save(true))
+                    .await
+                    .unwrap_or_else(|_| panic!("{what}: initial save timed out"))
+                    .unwrap();
+                holds(&real, &neighbours, "on", 1, &what);
+
+                for (attempt, lost) in (1..).zip(losses) {
+                    let step = format!("{what}, attempt {attempt}: {lost:?}");
+                    match lost {
+                        Lost::Refused => real.control.expire_next_after_begin(),
+                        Lost::RolledBack => {
+                            real.control.arm(CommitFault::RolledBackUnknown).unwrap();
+                        }
+                    }
+                    // The caller supplies the same reset facts on each attempt.
+                    let startup = timeout(STEP_TIMEOUT, start(&real, origin, migrated, None))
+                        .await
+                        .unwrap_or_else(|_| panic!("{step}: start timed out"));
+                    assert!(startup.is_err(), "{step}: {startup:?}");
+                    holds(&real, &neighbours, "on", 1, &step);
+
+                    match lost {
+                        Lost::Refused => assert!(!real.control.expiry_pending(), "{step}"),
+                        // Reopening drops the probe. Without a reopen, the third
+                        // start must succeed with the same fault control still live.
+                        Lost::RolledBack if reopen => real
+                            .control
+                            .arm(CommitFault::RolledBackUnknown)
+                            .unwrap_or_else(|_| panic!("{step}: rollback fault was not consumed")),
+                        Lost::RolledBack => {}
+                    }
+                    if reopen {
+                        real = timeout(STEP_TIMEOUT, real.reopen())
+                            .await
+                            .unwrap_or_else(|_| panic!("{step}: reopen timed out"));
+                        holds(&real, &neighbours, "on", 1, &format!("{step}, reopened"));
+                    }
+                }
+
+                let startup = timeout(STEP_TIMEOUT, start(&real, origin, migrated, None))
+                    .await
+                    .unwrap_or_else(|_| panic!("{what}: third start timed out"))
+                    .unwrap_or_else(|error| panic!("{what}: third start failed: {error:?}"));
+                assert_eq!(returned(startup), (false, reason), "{what}");
+                holds(&real, &neighbours, "off", 2, &what);
+
+                let real = timeout(STEP_TIMEOUT, real.reopen())
+                    .await
+                    .unwrap_or_else(|_| panic!("{what}: final reopen timed out"));
+                holds(&real, &neighbours, "off", 2, &format!("{what}, reopened"));
+                let next = timeout(STEP_TIMEOUT, ordinary_start(&real))
+                    .await
+                    .unwrap_or_else(|_| panic!("{what}: ordinary start timed out"))
+                    .unwrap_or_else(|error| panic!("{what}: ordinary start failed: {error:?}"));
+                assert_eq!(returned(next), (false, "saved"), "{what}");
+                holds(&real, &neighbours, "off", 2, &what);
+            }
         }
     }
 }
