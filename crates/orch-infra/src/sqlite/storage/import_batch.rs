@@ -6495,6 +6495,7 @@ impl SqliteStorage {
                 } else { unit.create(policy)?; }
                 unit.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",params![crate::import::completion::ImportComplete::key(&project),serde_json::to_string(&complete).map_err(|_|backend("invalid completion"))?])?;
                 if unit.tx.execute("DELETE FROM daemon_config WHERE key=?1",[key])? != 1 { return Err(backend("unfinished marker disappeared").into()); }
+                super::save_dispatch_off(unit.tx)?;
                 if unit.tx.total_changes() - before > 1000 { return Err(backend("completion exceeded physical transaction bound").into()); }
                 // Validate the completed transaction, including policy/marker
                 // writes and trigger effects, before committing any of them.

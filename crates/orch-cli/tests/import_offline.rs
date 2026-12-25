@@ -756,7 +756,46 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     let templates = root.path().join("source/.orchestry/templates");
     std::fs::rename(templates.join(".md"), templates.join("z.md")).unwrap();
     unfinished(root.path(), &[]);
+    let dispatch_completion = || {
+        sql(
+            root.path(),
+            r#"import sqlite3,sys,json
+with sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True) as c:
+    print(json.dumps(c.execute("""
+        SELECT value, revision,
+               (SELECT count(*) FROM daemon_config WHERE key GLOB 'import-complete:v1:*')
+        FROM daemon_config WHERE key='dispatch'
+    """).fetchone()))"#,
+        )
+    };
+    sql(
+        root.path(),
+        r#"import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    c.execute("INSERT INTO daemon_config VALUES('dispatch','on',7)")
+    c.execute("""CREATE TRIGGER refuse_off BEFORE UPDATE ON daemon_config
+                 WHEN NEW.key='dispatch' AND NEW.value='off'
+                 BEGIN SELECT RAISE(ABORT,'synthetic reset refusal'); END""")
+print("null")"#,
+    );
     let first = logical(root.path());
+    let output = run(root.path(), &["--resume"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["detail"],
+        "completion transaction did not confirm success; retry with --resume"
+    );
+    assert_eq!(dispatch_completion(), serde_json::json!(["on", 7, 0]));
+    assert_eq!(logical(root.path()), first);
+    assert!(!root.path().join("source/.orch-project").exists());
+    sql(
+        root.path(),
+        r#"import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+    c.execute("DROP TRIGGER refuse_off")
+print("null")"#,
+    );
     assert_eq!(
         first["templates"],
         serde_json::json!([["z", "synthetic body", 1, 1]])
@@ -806,6 +845,7 @@ fn native_command_resume_checks_all_retained_hashes_before_admitting_new_rows() 
     std::fs::write(templates.join("z.md"), "synthetic body").unwrap();
     assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(0));
     let restored = logical(root.path());
+    assert_eq!(dispatch_completion(), serde_json::json!(["off", 8, 1]));
     assert_eq!(restored["templates"].as_array().unwrap().len(), 2);
     assert_eq!(
         restored["manifest"].as_array().unwrap().len(),

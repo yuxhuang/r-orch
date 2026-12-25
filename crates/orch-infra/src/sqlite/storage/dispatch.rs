@@ -1,5 +1,5 @@
 //! The saved dispatch state (R44), the `dispatch` row of `daemon_config`, whose
-//! value is the text `on` or `off`. It is inactive: the daemon does not build it.
+//! value is the text `on` or `off`. The daemon's dispatch binding is inactive.
 //!
 //! The row is daemon-wide, and no diagnostic view shows it (R74). The policy
 //! that decides what to save is the engine's `maintenance::dispatch`.
@@ -124,6 +124,15 @@ impl Unit<'_, '_> {
         let result = replace(self.tx, enabled);
         self.observed(result)
     }
+}
+
+/// Persist the R44 reset inside the caller's completion transaction.
+pub(in crate::sqlite) fn save_dispatch_off(tx: &Transaction<'_>) -> Result<()> {
+    let change = replace(tx, false)?;
+    if change.before != Some(change.after) && read(tx)? != Some(change.after) {
+        return Err(backend("dispatch reset did not persist in the transaction").into());
+    }
+    Ok(())
 }
 
 fn replace(tx: &Transaction<'_>, enabled: bool) -> Result<Change> {
