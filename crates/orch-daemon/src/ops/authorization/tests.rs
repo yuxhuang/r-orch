@@ -23,7 +23,7 @@ use orch_proto::v3::revision::Versioned;
 use serde_json::{Value, json};
 
 use super::session::{self, Authenticated, MetricsBinding, Served, enter};
-use super::{Authority, DaemonOperation, OpContext, Subject};
+use super::{Authority, DaemonOperation, OpContext, Row, Subject};
 use crate::ops::protocol3::{Executed, ReadReply, dispatch_list_reply, dispatch_reference_change};
 
 pub(super) const PROJECT: &str = "project";
@@ -575,6 +575,291 @@ async fn assert_no_lease_change(
     assert_refused(session::release_lease(served, connection, authenticated, &Untouched).await);
 }
 
+const MODES: [SessionMode; 3] = [
+    SessionMode::Normal,
+    SessionMode::ReadOnly,
+    SessionMode::AllowDestructive,
+];
+
+/// The port operations that are for the local owner alone, with whether each only reads.
+const LOCAL_OWNER: [(DaemonOperation, bool); 7] = [
+    (DaemonOperation::ReadIntents, true),
+    (DaemonOperation::AddIntent, false),
+    (DaemonOperation::FinishIntent, false),
+    (DaemonOperation::DeleteFinishedIntents, false),
+    (DaemonOperation::RecordEventGap, false),
+    (DaemonOperation::PruneEvents, false),
+    (DaemonOperation::ReadMetrics, true),
+];
+
+/// Every session that does not speak for the local owner, in every mode.
+fn other_sessions() -> Vec<OpContext> {
+    [CallerKind::Web, CallerKind::Agent, CallerKind::Mcp]
+        .into_iter()
+        .flat_map(|kind| MODES.map(|mode| session(kind, mode)))
+        .collect()
+}
+
+#[test]
+fn an_owner_only_port_operation_admits_the_local_owner_alone() {
+    let current = held_lease();
+    let (owner, foreign) = (owner(PROJECT), owner("other"));
+    let others = other_sessions();
+    for (operation, reads) in LOCAL_OWNER {
+        let subject = Subject::Daemon(operation);
+        for kind in [CallerKind::Cli, CallerKind::Tui] {
+            for mode in MODES {
+                let connection = session(kind, mode);
+                let result = super::authorize(&authority(&owner, &connection), subject);
+                if reads || mode != SessionMode::ReadOnly {
+                    result.unwrap_or_else(|_| panic!("{operation:?}, {kind:?}, {mode:?}"));
+                } else {
+                    assert_refused(result);
+                }
+            }
+        }
+        for connection in &others {
+            // Printed for the case that fails.
+            println!("{operation:?}, {:?}", connection.session);
+            assert_refused(super::authorize(&authority(&owner, connection), subject));
+        }
+        let connection = cli();
+        for caller in [&worker(), &task(), &foreign] {
+            let bound = Authority {
+                lease: Some(super::LeaseState {
+                    current: &current,
+                    lineage: &current.lineage,
+                    epoch: current.epoch,
+                    held_by_caller: true,
+                }),
+                ..authority(caller, &connection)
+            };
+            assert_refused(super::authorize(&bound, subject));
+        }
+        // The daemon's own work has no session.
+        let own = Authority {
+            session: None,
+            ..authority(&owner, &connection)
+        };
+        super::authorize(&own, subject).unwrap_or_else(|_| panic!("the daemon, {operation:?}"));
+    }
+}
+
+#[tokio::test]
+async fn another_session_reaches_no_intent_storage_and_no_tick_recorder() {
+    let served = served(None);
+    let mut recorder = TickRecorder::new(SystemMonotonic::new());
+    record_a_tick(&mut recorder);
+    for connection in other_sessions() {
+        // Printed for the case that fails.
+        println!("{:?}", connection.session);
+        let record = authenticated(&connection, owner(PROJECT), None);
+        assert_no_intent_read(&served, &connection, Some(&record)).await;
+
+        let mut binding = MetricsBinding::new(&connection);
+        binding.bind(record).unwrap();
+        let reads = Cell::new(0);
+        assert_refused(read_metrics(
+            &served,
+            &connection,
+            &binding,
+            &recorder,
+            &reads,
+        ));
+        assert_eq!(reads.get(), 0);
+    }
+}
+
+// -- a later operation -------------------------------------------------------
+
+thread_local! {
+    static LATER: Cell<Option<Option<Row>>> = const { Cell::new(None) };
+}
+
+pub(super) fn later_entry() -> Option<Option<Row>> {
+    LATER.get()
+}
+
+/// Until it is dropped, this thread's decisions are those for an operation added
+/// after this matrix, entered as `row` or not at all. The request or port call
+/// that stands in for it keeps its own name and class.
+struct LaterOperation;
+
+impl LaterOperation {
+    fn entered(row: Option<Row>) -> Self {
+        LATER.set(Some(row));
+        Self
+    }
+}
+
+impl Drop for LaterOperation {
+    fn drop(&mut self) {
+        LATER.set(None);
+    }
+}
+
+#[tokio::test]
+async fn a_new_operation_without_an_entry_is_refused_before_anything_is_admitted() {
+    let current = held_lease();
+    let served = served(Some(&current));
+    let (read, write) = (a_read(), a_write());
+    let frame = RequestFrame3::parse(
+        &json!({"id": 7, "key": "synthetic_later_key_1", "req": write}).to_string(),
+    )
+    .unwrap();
+    let later = LaterOperation::entered(None);
+
+    let mut connections = other_sessions();
+    connections.push(cli());
+    connections.push(session(CallerKind::Tui, SessionMode::Normal));
+    for connection in &connections {
+        for (caller, lease) in [
+            (owner(PROJECT), None),
+            (owner(PROJECT), Some(current.clone())),
+            (worker(), Some(current.clone())),
+            (task(), Some(current.clone())),
+        ] {
+            let record = authenticated(connection, caller, lease);
+            for subject in [
+                Subject::Request(&read),
+                Subject::Request(&write),
+                Subject::Daemon(DaemonOperation::AddIntent),
+            ] {
+                assert_never_opens(&served, connection, Some(&record), subject, "no entry");
+            }
+        }
+    }
+
+    // The handlers admit no snapshot and no write, and run no change.
+    let (owner, connection) = (owner(PROJECT), cli());
+    let authority = authority(&owner, &connection);
+    let record = authenticated(&connection, owner.clone(), None);
+    assert_no_intent_read(&served, &connection, Some(&record)).await;
+    assert_refused(
+        dispatch_list_reply(&Untouched, &authority, &task_page(None), 41)
+            .await
+            .map(|_| ()),
+    );
+    assert_refused(
+        dispatch_reference_change(&Untouched, &authority, &frame, NOW, |_| {
+            panic!("an operation without an entry ran")
+        })
+        .await,
+    );
+    let mut recorder = TickRecorder::new(SystemMonotonic::new());
+    record_a_tick(&mut recorder);
+    let mut binding = MetricsBinding::new(&connection);
+    binding.bind(record.clone()).unwrap();
+    let reads = Cell::new(0);
+    assert_refused(read_metrics(
+        &served,
+        &connection,
+        &binding,
+        &recorder,
+        &reads,
+    ));
+    assert_eq!(reads.get(), 0);
+    // Nor is it the daemon's own work.
+    let own = Authority {
+        session: None,
+        ..authority
+    };
+    let subject = Subject::Daemon(DaemonOperation::AddIntent);
+    assert_refused(super::authorize(&own, subject));
+
+    // The same request as itself opens once.
+    drop(later);
+    let mut opened = 0;
+    let subject = Subject::Request(&write);
+    enter(&served, &connection, Some(&record), subject, |_| {
+        opened += 1
+    })
+    .unwrap();
+    assert_eq!(opened, 1);
+}
+
+/// A later owner-only operation on the wire, such as a status command.
+#[test]
+fn a_later_local_owner_request_is_refused_to_every_other_session_before_it_opens() {
+    let served = served(None);
+    let (read, write) = (a_read(), a_write());
+    let later = LaterOperation::entered(Some(Row::LocalOwner));
+
+    for connection in other_sessions() {
+        // Printed for the case that fails.
+        println!("{:?}", connection.session);
+        let record = authenticated(&connection, owner(PROJECT), None);
+        for request in [&read, &write] {
+            let subject = Subject::Request(request);
+            assert_never_opens(&served, &connection, Some(&record), subject, "later");
+        }
+    }
+    for kind in [CallerKind::Cli, CallerKind::Tui] {
+        let connection = session(kind, SessionMode::Normal);
+        let record = authenticated(&connection, owner(PROJECT), None);
+        let mut opened = 0;
+        for request in [&read, &write] {
+            let subject = Subject::Request(request);
+            enter(&served, &connection, Some(&record), subject, |_| {
+                opened += 1
+            })
+            .unwrap();
+        }
+        assert_eq!(opened, 2, "{kind:?}");
+
+        let connection = session(kind, SessionMode::ReadOnly);
+        let record = authenticated(&connection, owner(PROJECT), None);
+        let subject = Subject::Request(&write);
+        assert_never_opens(&served, &connection, Some(&record), subject, "read only");
+    }
+    let connection = cli();
+    for caller in [worker(), task(), owner("other")] {
+        let record = authenticated(&connection, caller, None);
+        let subject = Subject::Request(&read);
+        assert_never_opens(&served, &connection, Some(&record), subject, "caller");
+    }
+    let owner = owner(PROJECT);
+    let without_session = Authority {
+        session: None,
+        ..authority(&owner, &connection)
+    };
+    assert_refused(super::authorize(&without_session, Subject::Request(&read)));
+
+    // The refusal is the row's: entered with the 1.0 catalogue instead, an agent's
+    // session would be admitted.
+    drop(later);
+    let _later = LaterOperation::entered(Some(Row::CatalogueOwner));
+    let agent = session(CallerKind::Agent, SessionMode::Normal);
+    super::authorize(&authority(&owner, &agent), Subject::Request(&read)).unwrap();
+}
+
+/// The 1.0 catalogue and the lease-bound port calls admit who they did before (AP3).
+#[test]
+fn the_other_rows_keep_their_sessions() {
+    let current = held_lease();
+    let owner = owner(PROJECT);
+    let (assign, write) = (an_owner_write(), a_write());
+    for kind in [CallerKind::Web, CallerKind::Agent] {
+        let connection = session(kind, SessionMode::Normal);
+        for request in [&assign, &write] {
+            super::authorize(&authority(&owner, &connection), Subject::Request(request))
+                .unwrap_or_else(|_| panic!("{kind:?} is refused {}", request.name()));
+        }
+    }
+    // A web session keeps the lease-bound calls; an agent's never had them.
+    let connection = session(CallerKind::Web, SessionMode::Normal);
+    let bound = Authority {
+        lease: Some(super::LeaseState {
+            current: &current,
+            lineage: &current.lineage,
+            epoch: current.epoch,
+            held_by_caller: true,
+        }),
+        ..authority(&owner, &connection)
+    };
+    super::authorize(&bound, Subject::Daemon(DaemonOperation::RenewLease)).unwrap();
+}
+
 #[tokio::test]
 async fn an_owner_without_a_lease_reads_intents_through_one_snapshot_each() {
     let root = tempfile::tempdir().unwrap();
@@ -591,8 +876,12 @@ async fn an_owner_without_a_lease_reads_intents_through_one_snapshot_each() {
             .await
             .unwrap();
         let port = Counted::new(storage.as_ref());
-        for mode in [SessionMode::Normal, SessionMode::ReadOnly] {
-            let connection = session(CallerKind::Cli, mode);
+        for (kind, mode) in [
+            (CallerKind::Cli, SessionMode::Normal),
+            (CallerKind::Cli, SessionMode::ReadOnly),
+            (CallerKind::Tui, SessionMode::Normal),
+        ] {
+            let connection = session(kind, mode);
             let record = authenticated(&connection, owner(PROJECT), None);
             let served = served(None);
 
