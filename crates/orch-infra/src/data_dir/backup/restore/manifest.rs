@@ -17,7 +17,7 @@ use super::{
     },
     DATABASE, Entry, Kind, refused, verify,
 };
-use crate::blob::MAX_BLOB_BYTES;
+use crate::blob::{BlobHash, MAX_BLOB_BYTES};
 use serde::{
     Deserialize,
     de::{
@@ -89,6 +89,16 @@ struct Document<'a> {
 /// producer's exact layout, with no shard directory that no row needs, and then
 /// [`verify`]. The caller keeps the tree stable, as for [`verify`].
 pub(crate) fn read(root: &ConfinedDir, limits: Limits) -> Result<FullManifest, DataDirError> {
+    read_expecting(root, limits, None)
+}
+
+/// [`read`], and with `admitted` also hold `manifest.json` to the bytes that
+/// have that digest, before any name in them is used (R114).
+fn read_expecting(
+    root: &ConfinedDir,
+    limits: Limits,
+    admitted: Option<BlobHash>,
+) -> Result<FullManifest, DataDirError> {
     let mut bytes = Vec::new();
     root.open_file(MANIFEST, FileAccess::Untrusted)?
         .take(limits.bytes.saturating_add(1))
@@ -97,7 +107,12 @@ pub(crate) fn read(root: &ConfinedDir, limits: Limits) -> Result<FullManifest, D
     if bytes.len() as u64 > limits.bytes {
         return Err(refused("manifest.json is larger than the caller's limit"));
     }
+    if admitted.is_some_and(|digest| digest != BlobHash::of(&bytes)) {
+        return Err(refused("manifest.json is not the admitted one"));
+    }
     let manifest = parse::<String>(&bytes, limits.files)?;
+    // Up to 192 MiB, and the checks below build their own sets of the names.
+    drop(bytes);
     validate_produced_inventory(root, manifest.files.iter().map(|row| row.name.as_str()))?;
     verify(
         root,
