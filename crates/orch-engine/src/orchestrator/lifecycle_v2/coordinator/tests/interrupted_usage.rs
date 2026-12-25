@@ -2064,8 +2064,14 @@ impl Storage for Unanswered {
             .await;
         let held = self.answer.lock().unwrap().take();
         if let Some((reached, proceed)) = held {
-            reached.send(()).unwrap();
-            proceed.await.unwrap();
+            // The held answer has an owner of its own. A caller that drops this
+            // wait keeps the receiver, so the test goes on to what was stored.
+            tokio::spawn(async move {
+                reached.send(()).unwrap();
+                proceed.await.unwrap();
+            })
+            .await
+            .unwrap();
         }
         written
     }
