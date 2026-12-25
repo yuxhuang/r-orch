@@ -537,6 +537,17 @@ The copy is a database recovery point. It is **not** a restorable point of datab
   restore does not migrate the copy again, is not specified yet (T23). The restore loses every write since the
   migration. Restore the backup you took before the upgrade instead if you need the blobs.
 
+## Unconfirmed packed backup publication
+
+The T23 packed export writer is built and switched off. This guidance applies once `orch db export --to <file>`
+is enabled.
+
+Publication is unconfirmed if the archive was linked and syncing its directory failed, or if a link error
+left it unclear whether the archive was linked. **Keep the directory backup in either case.** Leave any
+entry at the destination in place. Treat even a visible, readable archive as unconfirmed and use the
+directory backup as your recovery copy. See [Packed archive container](specs/2026-11-20-sqlite-storage.md#packed-archive-container)
+for the publication rules.
+
 ## Staged SQLite goal counter damage
 
 The SQLite goal adapter is internal and inactive; the running daemon still uses file storage.

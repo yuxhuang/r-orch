@@ -29,7 +29,7 @@ pub(crate) fn admit(
     available_bytes: u64,
     filesystem_bytes: u64,
 ) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
-    let (manifest, payload, digest) = check_layout(bytes, archive_bytes)?;
+    let (manifest, payload) = check_length(bytes, archive_bytes)?;
     let space_overflow = || refused("packed archive free space requirement overflow");
     let floor = (5u64 << 30).max(filesystem_bytes.div_ceil(20));
     let rounding = (manifest.files.len() as u64)
@@ -46,7 +46,7 @@ pub(crate) fn admit(
             "insufficient free space for packed backup extraction and staging",
         ));
     }
-    Ok((manifest, payload, digest))
+    Ok((manifest, payload, digest(bytes)))
 }
 
 /// Check the container layout without an extraction space budget.
@@ -54,7 +54,12 @@ pub(super) fn check_layout(
     bytes: &[u8],
     archive_bytes: u64,
 ) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
-    let (manifest, payload, digest) = parse_layout(bytes)?;
+    let (manifest, payload) = check_length(bytes, archive_bytes)?;
+    Ok((manifest, payload, digest(bytes)))
+}
+
+fn check_length(bytes: &[u8], archive_bytes: u64) -> Result<(FullManifest, u64), DataDirError> {
+    let (manifest, payload) = read_layout(bytes)?;
     let aggregate = payload
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| refused("packed archive payload and manifest size overflow"))?;
@@ -63,11 +68,16 @@ pub(super) fn check_layout(
             "packed archive is shorter than its payload and manifest",
         ));
     }
-    Ok((manifest, payload, digest))
+    Ok((manifest, payload))
 }
 
 /// Admit the manifest layout before an archive exists.
 pub(super) fn parse_layout(bytes: &[u8]) -> Result<(FullManifest, u64, BlobHash), DataDirError> {
+    let (manifest, payload) = read_layout(bytes)?;
+    Ok((manifest, payload, digest(bytes)))
+}
+
+fn read_layout(bytes: &[u8]) -> Result<(FullManifest, u64), DataDirError> {
     if bytes.len() > MAX_ARCHIVE_MANIFEST_BYTES {
         return Err(refused(
             "manifest.json exceeds the packed archive byte limit",
@@ -92,7 +102,20 @@ pub(super) fn parse_layout(bytes: &[u8]) -> Result<(FullManifest, u64, BlobHash)
         .iter()
         .try_fold(0u64, |total, row| total.checked_add(row.size))
         .ok_or_else(aggregate_overflow)?;
-    Ok((manifest, payload, BlobHash::of(bytes)))
+    Ok((manifest, payload))
+}
+
+/// Taken after a caller's last refusal, which has no use for it.
+fn digest(bytes: &[u8]) -> BlobHash {
+    #[cfg(test)]
+    DIGESTS.set(DIGESTS.get() + 1);
+    BlobHash::of(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Digests taken on this thread. No result shows one that a refusal threw away.
+    static DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -311,6 +334,46 @@ mod tests {
         assert_eq!(digest, BlobHash::of(&bytes));
         assert_eq!(padded_digest, BlobHash::of(&padded));
         assert_ne!(digest, padded_digest);
+    }
+
+    #[test]
+    fn a_short_archive_is_refused_without_a_digest() {
+        DIGESTS.set(0);
+        // One byte of payload, so this length is one short.
+        let bytes = document(&[(DATABASE, 1)]);
+        let short = bytes.len() as u64;
+        refusal(&bytes, short, u64::MAX, 0, "shorter than");
+        let error = check_layout(&bytes, short).unwrap_err().to_string();
+        assert!(error.contains("shorter than"), "{error}");
+        let bytes = document(&[(DATABASE, u64::MAX)]);
+        refusal(&bytes, u64::MAX, u64::MAX, 0, "manifest size overflow");
+        assert_eq!(DIGESTS.get(), 0);
+    }
+
+    #[test]
+    fn short_free_space_is_refused_without_a_digest() {
+        DIGESTS.set(0);
+        let bytes = document(&[(DATABASE, 1)]);
+        let length = bytes.len() as u64 + 1;
+        let needed = MIN_FLOOR + length + 1 + 8192;
+        refusal(&bytes, length, needed - 1, 0, "insufficient free space");
+        let bytes = document(&[(DATABASE, u64::MAX / 2 + 1)]);
+        refusal(&bytes, u64::MAX, u64::MAX, 0, "requirement overflow");
+        assert_eq!(DIGESTS.get(), 0);
+    }
+
+    #[test]
+    fn each_success_digests_the_original_bytes_once() {
+        DIGESTS.set(0);
+        let mut bytes = document(&[(DATABASE, 1)]);
+        bytes.push(b'\n');
+        let expected = BlobHash::of(&bytes);
+        assert_eq!(admit(&bytes, u64::MAX, u64::MAX, 0).unwrap().2, expected);
+        assert_eq!(DIGESTS.get(), 1);
+        assert_eq!(check_layout(&bytes, u64::MAX).unwrap().2, expected);
+        assert_eq!(DIGESTS.get(), 2);
+        assert_eq!(parse_layout(&bytes).unwrap().2, expected);
+        assert_eq!(DIGESTS.get(), 3);
     }
 
     #[test]
