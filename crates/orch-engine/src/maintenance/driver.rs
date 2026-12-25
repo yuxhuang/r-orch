@@ -97,8 +97,8 @@ pub trait Jobs: Send + Sync {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stopped {
     /// The due times the driver was using. A save that the stop interrupted may
-    /// have stored a newer one. One that the start pulled in is stored only when
-    /// its job completes.
+    /// have stored a newer one. Startup caps and defaults may still differ
+    /// from what a restart will load.
     pub due: BTreeMap<Job, i64>,
     /// Jobs that were asked for and had nothing behind them.
     pub unwired: BTreeSet<Job>,
@@ -108,14 +108,43 @@ pub struct Stopped {
 
 /// The single maintenance timer.
 pub struct Driver {
-    due: BTreeMap<Job, i64>,
+    due: BTreeMap<Job, Deadline>,
+}
+
+struct Deadline {
+    effective: i64,
+    stored: Option<i64>,
+}
+
+impl Deadline {
+    fn confirmed(due: i64) -> Self {
+        Self {
+            effective: due,
+            stored: Some(due),
+        }
+    }
 }
 
 impl Driver {
-    /// `due` is what was stored, in UTC milliseconds, with the first pass of a
-    /// job that has none already decided by its owner. A job that is absent is
-    /// not run by the timer.
-    pub fn new(due: BTreeMap<Job, i64>) -> Self {
+    /// Run only jobs with a loaded deadline, in UTC milliseconds.
+    pub fn new(stored: BTreeMap<Job, i64>) -> Self {
+        Self::with_defaults(stored, BTreeMap::new())
+    }
+
+    /// Use defaults for jobs that lack a stored deadline. The defaults set
+    /// first-pass eligibility until the job or the due-time save confirms a
+    /// deadline. WAL keeps its own timer and uses only a stored deadline.
+    pub fn with_defaults(stored: BTreeMap<Job, i64>, defaults: BTreeMap<Job, i64>) -> Self {
+        let mut due: BTreeMap<_, _> = stored
+            .into_iter()
+            .map(|(job, due)| (job, Deadline::confirmed(due)))
+            .collect();
+        for (job, effective) in defaults {
+            due.entry(job).or_insert(Deadline {
+                effective,
+                stored: None,
+            });
+        }
         Self { due }
     }
 
@@ -137,11 +166,17 @@ impl Driver {
         stop: CancellationToken,
         look_grace: Duration,
     ) -> Stopped {
-        let mut wal = Wal::new(self.due.remove(&Job::CheckpointWal));
+        let mut wal = Wal::new(
+            self.due
+                .remove(&Job::CheckpointWal)
+                .and_then(|due| due.stored),
+        );
         let started = clock.now_ms();
         for (&job, due) in &mut self.due {
             if let Some(period) = period_ms(job) {
-                *due = (*due).min(started.saturating_add_unsigned(period.get()));
+                due.effective = due
+                    .effective
+                    .min(started.saturating_add_unsigned(period.get()));
             }
         }
         let mut unwired = BTreeSet::new();
@@ -155,7 +190,8 @@ impl Driver {
             let mut wake = instant + TICK;
             let mut candidate = None;
             let ordinary_running = running.iter().any(|&job| job != Job::LeaseExpiry);
-            for (&job, &due) in &self.due {
+            for (&job, deadline) in &self.due {
+                let due = deadline.effective;
                 let expiry = job == Job::LeaseExpiry;
                 if unwired.contains(&job)
                     || (expiry && running.contains(&job))
@@ -187,7 +223,7 @@ impl Driver {
                         unwired.insert(result.job);
                     }
                     if let Some(due) = result.due {
-                        self.due.insert(result.job, due);
+                        self.due.insert(result.job, Deadline::confirmed(due));
                     }
                     cooldowns.insert(result.job, (Instant::now() + TICK, clock.now_ms().saturating_add(TICK_MS)));
                 }
@@ -239,7 +275,7 @@ impl Driver {
                     }
                     if let Some((_, job)) = candidate {
                         running.insert(job);
-                        passes.push(Box::pin(run_pass(jobs, &stop, job, self.due[&job])));
+                        passes.push(Box::pin(run_pass(jobs, &stop, job, self.due[&job].stored)));
                     }
                     wal.start_save(jobs, &stop);
                 }
@@ -274,11 +310,16 @@ impl Driver {
         if wal.checkpoint.is_some() || wal.save.is_some() {
             running.insert(Job::CheckpointWal);
         }
-        if let Some(due) = wal.stored_due {
-            self.due.insert(Job::CheckpointWal, due);
+        let mut due: BTreeMap<_, _> = self
+            .due
+            .into_iter()
+            .map(|(job, deadline)| (job, deadline.effective))
+            .collect();
+        if let Some(stored) = wal.stored_due {
+            due.insert(Job::CheckpointWal, stored);
         }
         Stopped {
-            due: self.due,
+            due,
             unwired,
             interrupted: running,
         }
@@ -298,7 +339,12 @@ struct PassResult {
     unwired: bool,
 }
 
-async fn run_pass(jobs: &dyn Jobs, stop: &CancellationToken, job: Job, current: i64) -> PassResult {
+async fn run_pass(
+    jobs: &dyn Jobs,
+    stop: &CancellationToken,
+    job: Job,
+    stored_due: Option<i64>,
+) -> PassResult {
     let mut result = PassResult {
         job,
         due: None,
@@ -312,7 +358,7 @@ async fn run_pass(jobs: &dyn Jobs, stop: &CancellationToken, job: Job, current: 
             tracing::warn!(?job, "maintenance job is not wired");
             result.unwired = true;
         }
-        Ok(ran) => result.due = accept(jobs, stop, job, Some(current), ran).await,
+        Ok(ran) => result.due = accept(jobs, stop, job, stored_due, ran).await,
         Err(error) => tracing::warn!(?job, %error, "maintenance pass is incomplete"),
     }
     result
@@ -401,17 +447,18 @@ impl<'a> Wal<'a> {
 }
 
 /// The completion boundary: the due time to use from now on, or `None` to keep
-/// the old one. A replacement is used only once it is stored.
+/// the old one. Adopt a due time already confirmed in storage, or use the
+/// replacement once its save is acknowledged.
 async fn accept(
     jobs: &dyn Jobs,
     stop: &CancellationToken,
     job: Job,
-    current: Option<i64>,
+    stored_due: Option<i64>,
     ran: Ran,
 ) -> Option<i64> {
     match ran {
         Ran::Saved { next_due_at } => Some(next_due_at),
-        Ran::Completed { next_due_at } if current == Some(next_due_at) => None,
+        Ran::Completed { next_due_at } if stored_due == Some(next_due_at) => Some(next_due_at),
         // A stop queues nothing more (R139), so the pass runs again later.
         Ran::Completed { .. } if stop.is_cancelled() => None,
         Ran::Completed { next_due_at } => match jobs.save_due(job, next_due_at).await {
@@ -744,6 +791,22 @@ mod tests {
         assert_eq!(loaded, stopped.due);
         drive_for(&fake, loaded, 10_000).await;
         assert_eq!(fake.ran(), [Job::PerformIntents, Job::ExpireRequestKeys]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_default_matching_the_completion_is_saved_once() {
+        let clock = Utc::new();
+        let job = Job::PerformIntents;
+        let fake = Fake::new(&clock, [(job, does(Act::Due(0)))]);
+        let stop = CancellationToken::new();
+        let driver = Driver::with_defaults(BTreeMap::new(), BTreeMap::from([(job, 0)]));
+        let (stopped, ()) = tokio::join!(driver.run(&fake, &clock, stop.clone(), GRACE), async {
+            sleep(Duration::from_millis(1_500)).await;
+            stop.cancel();
+        });
+        assert_eq!(fake.ran(), [job, job]);
+        assert_eq!(fake.saves(), [(job, 0)]);
+        assert_eq!(stopped.due[&job], 0);
     }
 
     #[tokio::test(start_paused = true)]
