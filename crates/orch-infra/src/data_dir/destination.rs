@@ -44,11 +44,11 @@ pub(crate) enum OpenError {
     Io(#[from] io::Error),
 }
 
-/// XFS and Btrfs are positively identified by their Linux magic values.
-/// The shared ext2/3/4 value cannot establish ext4, so keep both copies there.
+/// ext4, XFS and Btrfs by their Linux magic values. ext2 and ext3 share ext4's
+/// value and are treated as it is. Any other value proves nothing.
 #[cfg(target_os = "linux")]
 fn durable_magic(magic: i64) -> bool {
-    matches!(magic, 0x58465342 | 0x9123683e)
+    matches!(magic, 0xef53 | 0x58465342 | 0x9123683e)
 }
 
 /// Whether a file synced in this directory is durable. An error where no
@@ -366,14 +366,14 @@ mod tests {
     }
 
     #[test]
-    fn unique_xfs_and_btrfs_magic_proves_durability_but_ext_is_ambiguous() {
-        for magic in [0x58465342, 0x9123683e] {
+    fn ext_xfs_and_btrfs_magic_prove_durability_and_the_rest_do_not() {
+        // ext2, ext3 and ext4 share the first value.
+        for magic in [0xef53, 0x58465342, 0x9123683e] {
             assert!(durable_magic(magic), "{magic:#x}");
         }
         // tmpfs, overlay, F2FS, NFS, CIFS, FUSE, 9p, vfat.
         for magic in [
-            0xef53, 0x01021994, 0x794c7630, 0xf2f52010, 0x6969, 0xff534d42, 0x65735546, 0x01021997,
-            0x4d44,
+            0x01021994, 0x794c7630, 0xf2f52010, 0x6969, 0xff534d42, 0x65735546, 0x01021997, 0x4d44,
         ] {
             assert!(!durable_magic(magic), "{magic:#x}");
         }

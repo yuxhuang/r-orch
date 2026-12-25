@@ -99,10 +99,10 @@ fn refused(why: ExportRefusal) -> ExportRefused {
     }
 }
 
-/// XFS and Btrfs have distinct magic values. The ext family is ambiguous here.
+/// The ext family shares one magic value; XFS and Btrfs have their own.
 fn host_proves_durability(dir: &Path) -> bool {
     let magic = nix::sys::statfs::statfs(dir).unwrap().filesystem_type().0;
-    matches!(magic, 0x58465342 | 0x9123683e)
+    matches!(magic, 0xef53 | 0x58465342 | 0x9123683e)
 }
 
 #[test]

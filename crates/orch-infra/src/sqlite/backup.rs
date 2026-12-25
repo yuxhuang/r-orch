@@ -9,7 +9,10 @@ use crate::{
     data_dir::{
         DataDir,
         backup::{match_fixed, validate_produced_inventory},
-        confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess, identity_changed},
+        confined::{
+            ConfinedDir, ConfinedError, EntryIdentity, FileAccess, OwnedDirRollback,
+            identity_changed,
+        },
     },
 };
 use jiff::Timestamp;
@@ -370,8 +373,9 @@ fn blame(source: &Connection, state: Option<&FailureState>) {
     }
 }
 
-/// A failed attempt whose own entries could not all be removed. It holds the
-/// failure itself, so that its type survives.
+/// A failed attempt whose directory may remain. It holds the failure itself, so
+/// that its type survives. A child's failed rollback does not make one: it is
+/// settled by the removal of the whole attempt.
 #[derive(Debug, thiserror::Error)]
 #[error("{operation}; cleanup of {name} failed: {cleanup}")]
 struct Uncleared {
@@ -380,16 +384,32 @@ struct Uncleared {
     cleanup: ConfinedError,
 }
 
+fn uncleared(operation: SqliteError, name: &str, cleanup: ConfinedError) -> SqliteError {
+    io::Error::other(Uncleared {
+        operation: Box::new(operation),
+        name: name.into(),
+        cleanup,
+    })
+    .into()
+}
+
+/// The attempt's own directory was not made. Where its rollback is unproven, it
+/// may remain.
+fn unmade(name: &str, error: ConfinedError) -> SqliteError {
+    let ConfinedError::Io(error) = error else {
+        return error.into();
+    };
+    match error.downcast::<OwnedDirRollback>() {
+        Ok(rollback) => uncleared(rollback.operation.into(), name, rollback.cleanup),
+        Err(error) => ConfinedError::Io(error).into(),
+    }
+}
+
 /// Remove a failed attempt's own entries, and say so if that fails too.
 fn abandon(attempt: &Attempt<'_>, operation: SqliteError) -> SqliteError {
     match attempt.discard() {
         Ok(()) => operation,
-        Err(cleanup) => io::Error::other(Uncleared {
-            operation: Box::new(operation),
-            name: attempt.name.into(),
-            cleanup,
-        })
-        .into(),
+        Err(cleanup) => uncleared(operation, attempt.name, cleanup),
     }
 }
 
@@ -453,7 +473,9 @@ struct Attempt<'a> {
 
 impl<'a> Attempt<'a> {
     fn new(parent: &'a ConfinedDir, name: &'a str) -> Result<Self> {
-        let (root, identity) = parent.create_dir_owned(name)?;
+        let (root, identity) = parent
+            .create_dir_owned(name)
+            .map_err(|error| unmade(name, error))?;
         Ok(Self {
             parent,
             name,

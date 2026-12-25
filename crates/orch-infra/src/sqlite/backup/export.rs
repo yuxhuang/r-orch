@@ -9,7 +9,7 @@ use crate::{
             admission::{OverLimit, check_export, floor},
             archive::pack::{Publication, UnsupportedLink, pack},
         },
-        confined::{ConfinedDir, ConfinedError, OwnedDirRollback},
+        confined::{ConfinedDir, ConfinedError},
         destination::{Destination, DestinationFault},
     },
     sqlite::{
@@ -223,16 +223,6 @@ fn classify(error: &SqliteError) -> (ExportRefusal, Option<String>) {
     };
     if let Some(left) = inner.and_then(|inner| inner.downcast_ref::<Uncleared>()) {
         return (classify(&left.operation).0, Some(left.name.clone()));
-    }
-    if let SqliteError::Confined(ConfinedError::Io(error)) = error
-        && let Some(left) = error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<OwnedDirRollback>())
-    {
-        return (
-            ExportRefusal::Failed,
-            Some(left.name.to_string_lossy().into_owned()),
-        );
     }
     let why = if inner.is_some_and(|inner| inner.is::<UnsupportedLink>()) {
         ExportRefusal::Destination(DestinationFault::UnsupportedLink)

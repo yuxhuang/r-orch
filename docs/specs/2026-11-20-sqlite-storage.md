@@ -9790,10 +9790,10 @@ The export caller, also switched off, adds these rules.
   copied, when it counts the backup and the archive together, again before the archive is staged and again
   before it is linked. Each filesystem is asked by itself: no two are taken to share their space.
 - **The temporary backup.** It is removed only after durable publication on a positively identified ext4,
-  XFS or Btrfs filesystem. The shared ext-family magic cannot establish ext4. Where publication is confirmed
-  and durability is unproven, both copies are kept and one line says so. Where publication is uncertain, the
-  backup is kept and the result says the archive may have been written. The backup name ends in `-export`
-  and holds the stored generation id.
+  XFS or Btrfs filesystem. ext2 and ext3 share ext4's identifier and receive the same treatment as ext4.
+  Where publication is confirmed and durability is unproven, both copies are kept and one line says so. Where
+  publication is uncertain, the backup is kept and the result says the archive may have been written. The
+  backup name ends in `-export` and holds the stored generation id.
 
 No release has written an archive in this format, so nothing binds it yet. The first export that ships does.
 

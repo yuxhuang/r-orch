@@ -4,7 +4,10 @@ use crate::{
     blob::DiskBlobStore,
     data_dir::{
         Holder, LockKind,
-        confined::{PUBLICATION_FAULT, PublicationPhase},
+        confined::{
+            OWNED_DIR_FAULT, OWNED_DIR_ROLLBACK_FAULT, OwnedDirStep, PUBLICATION_FAULT,
+            PublicationPhase,
+        },
     },
     sqlite::{
         ConnectionRole, FailureSource, SqliteError, Synchronous, migrations::migrate,
@@ -914,6 +917,56 @@ fn an_unsupported_link_names_the_backup_if_its_removal_cannot_be_proven() {
         fs::read(f.new_backup(&[]).join("foreign")).unwrap(),
         b"not ours"
     );
+}
+
+#[test]
+fn a_child_rollback_is_settled_by_the_removal_of_the_whole_attempt() {
+    // At each phase the next directory made is a child: `blobs`, then a shard.
+    for phase in [
+        super::super::Phase::Created,
+        super::super::Phase::BeforeBlobShard,
+    ] {
+        // Refusing the child's rmdir also keeps the attempt from being removed.
+        for rollback in [OwnedDirStep::RemovalSync, OwnedDirStep::Remove] {
+            let f = Fixture::new();
+            let hash = f.seed();
+            let child = match phase {
+                super::super::Phase::Created => "blobs",
+                _ => &hash[..2],
+            };
+            super::super::PROBE.set(Some(Box::new(move |at| {
+                if at == phase {
+                    OWNED_DIR_FAULT.set(Some(OwnedDirStep::ParentSync));
+                    OWNED_DIR_ROLLBACK_FAULT.set(Some(rollback));
+                }
+                Ok(())
+            })));
+            let stopped = f.export(ample).unwrap_err();
+            super::super::PROBE.take();
+            assert_eq!(OWNED_DIR_FAULT.take(), None);
+            assert_eq!(OWNED_DIR_ROLLBACK_FAULT.take(), None);
+            assert_eq!(stopped.why, ExportRefusal::Failed);
+            let detail = stopped.detail.unwrap().to_string();
+            for part in [
+                "injected directory failure at ParentSync",
+                &format!("injected directory failure at {rollback:?}"),
+                &format!("cleanup of \"{child}\""),
+            ] {
+                assert!(detail.contains(part), "{part}: {detail}");
+            }
+            if rollback == OwnedDirStep::RemovalSync {
+                assert!(stopped.backup_removed, "{detail}");
+                assert_eq!(stopped.backup_name, None);
+                assert_eq!(entries(&f.backups), [""; 0]);
+            } else {
+                assert!(!stopped.backup_removed, "{detail}");
+                let name = stopped.backup_name.expect("the attempt's name");
+                assert!(name.ends_with("-export"), "{name}");
+                assert_eq!(entries(&f.backups), [name]);
+            }
+            assert_eq!(entries(&f.destination), [""; 0]);
+        }
+    }
 }
 
 #[test]
