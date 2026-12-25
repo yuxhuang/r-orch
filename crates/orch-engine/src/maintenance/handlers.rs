@@ -1,6 +1,7 @@
 //! The maintenance driver's jobs over the steps that are built: event pruning,
 //! the removal of finished intents, request-key, attention and lease expiry,
-//! and the write-ahead-log checkpoint. Inactive: nothing in the daemon builds one.
+//! the write-ahead-log checkpoint and database optimization. Inactive: nothing
+//! in the daemon builds one.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use orch_core::store::{self, Caller, Storage, intents, request_keys as keys};
 
 use super::driver::{CheckpointTrigger, JobError, Jobs, Ran, WalSample};
 use super::jobs::wal::{Trigger, WalCheckpoint};
+use super::optimize::{self, Optimizer};
 use super::prune::{self, EventPruner, Retention};
 use super::timer::{Job, next_due_at};
 use super::{attention_expiry, finished_intents, request_keys};
@@ -129,6 +131,45 @@ impl Jobs for AttentionExpiry<'_> {
 
     async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
         self.handlers.save_due(job, due_at).await
+    }
+}
+
+/// `jobs` with the `db.optimize` step. The pass covers the whole database and
+/// has one stored due time, so a daemon adds it to exactly one set of jobs.
+/// Every other job and every due-time save stay with `jobs`, which may itself
+/// include attention expiry.
+pub struct WithOptimize<'a> {
+    pub jobs: &'a dyn Jobs,
+    pub optimizer: &'a dyn Optimizer,
+    pub clock: &'a dyn Clock,
+    /// The owner that the pass is made as.
+    pub caller: Caller,
+}
+
+#[async_trait]
+impl Jobs for WithOptimize<'_> {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        if job != Job::OptimizeDb {
+            return self.jobs.run(job).await;
+        }
+
+        let done = optimize::run(self.optimizer, self.clock, self.caller.clone()).await?;
+        tracing::debug!("db.optimize");
+        Ok(Ran::Completed {
+            next_due_at: done.next_due_at,
+        })
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        self.jobs.look().await
+    }
+
+    async fn checkpoint(&self, trigger: CheckpointTrigger) -> Result<i64, JobError> {
+        self.jobs.checkpoint(trigger).await
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.jobs.save_due(job, due_at).await
     }
 }
 

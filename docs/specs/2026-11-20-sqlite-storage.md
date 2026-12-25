@@ -2515,11 +2515,20 @@ empty outside tests.
 | 12 | Migration 007 (`007_retry_occurrences.sql`) adds `retry_blob_refs` and converts the embedded manifests of `retry_queue.error` (["Retry diagnostic format v2 (SQLite, issue 546)"](#retry-diagnostic-format-v2-sqlite-issue-546)). Built by PR #578; the daemon does not use it before T24. | The lead's decision of 2026-11-29 on issue 546: the retry mapping was the one R97 mapping that kept its chunk list inside a document, and a document bound refuses a valid diagnostic from about 2.72 TiB. One table of rows keyed by task and ordinal, as the Task and entity formats already do, removes the bound. It widens the answer to O2 by one table, which the owner's merge of this text approves. |
 
 Rows the daemon keeps without a table of their own: the generation, the restore lineage and the saved
-dispatch state in `daemon_config`; maintenance times under `maintenance/<job>` in `daemon_config` except
-`leases.expire`, whose due and evidence are in [`maintenance_jobs`](#due-time-and-evidence-od-2-and-od-3); 1.0's totals in
-`counters`; `run_cap`, `preapproval`, the retention settings and `legacy.config` in `project_config`.
+dispatch state in `daemon_config`; maintenance times under `maintenance/<job>` in `daemon_config`, with the
+attention expiry forms below; 1.0's totals in `counters`; `run_cap`, `preapproval`, the retention settings and
+`legacy.config` in `project_config`. Lease expiry keeps its due time and evidence in
+[`maintenance_jobs`](#due-time-and-evidence-od-2-and-od-3).
 The saved dispatch state (R44) is the `daemon_config` row `dispatch`: its value is the text `on` or `off`, any
 other value is refused and never read as on, and its revision starts at 1 and rises only when the value changes.
+
+The inactive SQLite due-time adapter stores one `attention.expire` deadline per queue
+([ADR 0039](../decisions/0039-attention-expiry-deadlines.md)). The empty caller project selects the
+daemon-wide queue and the `maintenance/attention.expire` key. A nonempty caller project selects
+`maintenance/attention.expire/project/<project>`, with the project ID appended verbatim. Load, save and
+commit reconciliation use the same key. Each value is canonical decimal text for a signed 64-bit UTC
+millisecond timestamp, with a positive row revision. The existing `daemon_config` schema admits both
+forms. Request-key expiry and intent maintenance keep their daemon-wide keys.
 
 ### What the stored format does not version (issue 485)
 

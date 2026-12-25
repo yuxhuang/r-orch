@@ -18,13 +18,17 @@ pub enum DueJob {
     PerformIntents,
     /// The caller's project queue, or the daemon-wide queue for an empty project.
     ExpireAttention,
+    /// `db.optimize`, which covers the whole database: one row, whatever the
+    /// caller's project.
+    OptimizeDb,
 }
 
 impl DueJob {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::ExpireRequestKeys,
         Self::PerformIntents,
         Self::ExpireAttention,
+        Self::OptimizeDb,
     ];
 
     fn key(self, project: &str) -> std::borrow::Cow<'static, str> {
@@ -35,6 +39,7 @@ impl DueJob {
             Self::ExpireAttention => {
                 format!("maintenance/attention.expire/project/{project}").into()
             }
+            Self::OptimizeDb => "maintenance/db.optimize".into(),
         }
     }
 }
@@ -460,6 +465,65 @@ mod tests {
             Err(StoreError::CounterExhausted)
         ));
         assert_eq!(fixture.row(KEYS), stored("5", i64::MAX));
+        fixture.close().await;
+    }
+
+    /// `db.optimize` covers the whole database: every binding reads and writes
+    /// one row for it, and no other job's row is that one.
+    #[tokio::test]
+    async fn optimize_has_one_daemon_wide_row_apart_from_every_other_job() {
+        let fixture = fixture();
+        let bound = |project: &str| {
+            fixture
+                .storage
+                .due_times(Caller {
+                    project: project.into(),
+                    ..owner()
+                })
+                .unwrap()
+        };
+        let (daemon, project) = (bound(""), bound("p"));
+        for (store, job, due_at) in [
+            (&project, KEYS, 1),
+            (&project, INTENTS, 2),
+            (&project, DueJob::ExpireAttention, 3),
+            (&daemon, DueJob::ExpireAttention, 4),
+            (&project, DueJob::OptimizeDb, 5),
+            (&daemon, DueJob::OptimizeDb, 6),
+            (&bound("other"), DueJob::OptimizeDb, 7),
+        ] {
+            store.save(job, due_at).await.unwrap();
+        }
+        let rows = || {
+            fixture
+                .raw()
+                .prepare("SELECT key, value, revision FROM daemon_config WHERE key LIKE 'maintenance/%' ORDER BY key")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()
+                .unwrap()
+        };
+        let row = |key: &str, value: &str, revision| (key.to_owned(), value.to_owned(), revision);
+        let mut expected = [
+            row("maintenance/attention.expire", "4", 1),
+            row("maintenance/attention.expire/project/p", "3", 1),
+            row("maintenance/db.optimize", "7", 3),
+            row("maintenance/intents.perform", "2", 1),
+            row("maintenance/request_keys.expire", "1", 1),
+        ];
+        assert_eq!(rows(), expected);
+        for (store, attention) in [(&project, 3), (&daemon, 4)] {
+            let loaded = store.load().await.unwrap();
+            assert_eq!(loaded[&DueJob::OptimizeDb], 7);
+            assert_eq!(loaded[&DueJob::ExpireAttention], attention);
+        }
+        // A save of another job leaves the optimize row.
+        project.save(KEYS, 8).await.unwrap();
+        expected[4] = row("maintenance/request_keys.expire", "8", 2);
+        assert_eq!(rows(), expected);
         fixture.close().await;
     }
 
