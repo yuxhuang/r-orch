@@ -46,7 +46,7 @@ use orch_core::usage::RunUsage;
 use orch_domain::RunEvent;
 
 use self::buffer::{ClaimBuffer, Offered, OutOfOrder};
-use self::handle::{ClaimCustody, Handover, Outstanding};
+use self::handle::{ClaimCustody, Outstanding};
 use super::{ObservedUsage, UsageSeed};
 use crate::container::finish_spool::port::FinishRecord;
 

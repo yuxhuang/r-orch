@@ -311,7 +311,7 @@ async fn simultaneous_attempts_leave_one_producer() {
         // One standalone producer and no owner, or the one owner for all who
         // asked for it and no standalone producer.
         match producers.len() {
-            1 => assert_eq!(owners, []),
+            1 => assert!(owners.is_empty()),
             0 => {
                 assert_eq!(owners.len(), 4);
                 assert!(owners.windows(2).all(|pair| pair[0] == pair[1]));
