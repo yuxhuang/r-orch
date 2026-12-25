@@ -14,8 +14,9 @@
 //! - [`get_versioned`], [`update_entity`], [`ack_attention`]: `revision` and
 //!   `expected_revision` (R48);
 //! - [`list_page`] and [`list_page_at`]: the cursor-paged lists (R49);
-//! - [`dispatch_list_reply`] and [`dispatch_get_reply`]: a read's answer as
-//!   [`ReadReply`] bounds it to the frame (issue 1091).
+//! - [`dispatch_list_reply`], [`dispatch_get_reply`] and
+//!   [`dispatch_events_reply`]: a read's answer as [`ReadReply`] bounds it to the
+//!   frame (issue 1091).
 //!
 //! A dispatcher reaches storage through [`dispatch_change`], [`dispatch_get`]
 //! and [`dispatch_list`], which ask the authorization matrix
@@ -27,6 +28,7 @@
 //! from the authenticated connection, call those entries, send a read's answer
 //! through the session's `read_reply`, and choose the clock.
 
+pub use super::event_reply::events_reply as dispatch_events_reply;
 pub use super::get_reply::get_reply as dispatch_get_reply;
 pub use super::read_reply::ReadReply;
 

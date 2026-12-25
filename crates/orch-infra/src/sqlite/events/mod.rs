@@ -33,6 +33,7 @@
 //! one exception is the producer (`producer`), which submits through the public
 //! retained-write API of `SqliteStorage` and is exported for the collector.
 
+pub(in crate::sqlite) mod array;
 pub(in crate::sqlite) mod encoded;
 
 use crate::blob::{BlobError, BlobHash, DiskBlobStore, Placement, placement};
