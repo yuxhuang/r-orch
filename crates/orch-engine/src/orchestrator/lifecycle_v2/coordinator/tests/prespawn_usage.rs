@@ -7,7 +7,7 @@
 //! one. Each case runs the worker's own `settle_failed_start` over the real
 //! finish owner, spool and storage, on both durable backends, and reads the
 //! result back through `read_run_usage` and `read_totals`. The SQLite failure
-//! case also reads it from the database opened anew.
+//! and cancellation cases also read it from the database opened anew.
 
 use super::elapsed_stop::{dependencies_for, seed_requesting, unbound_claim};
 use super::*;
@@ -260,10 +260,19 @@ async fn replaying_the_pre_spawn_finish_adds_no_second_charge() {
     }
 }
 
-/// A run that failed before its spawn, with its lease released, its usage
-/// record present and no token charged.
 fn assert_failed_uncharged(seen: &Durable, usage: &orch_core::RunUsage, at: &str) {
-    assert_eq!(seen.status, Some(RunStatus::Failed), "{at}");
+    assert_ended_uncharged(seen, RunStatus::Failed, usage, at);
+}
+
+/// A run that ended before its spawn as `status`, finished, with its lease
+/// released, its usage record present and no token charged.
+fn assert_ended_uncharged(
+    seen: &Durable,
+    status: RunStatus,
+    usage: &orch_core::RunUsage,
+    at: &str,
+) {
+    assert_eq!(seen.status, Some(status), "{at}");
     assert!(seen.finished_at.is_some(), "{at}: no finish time");
     assert_eq!(seen.leases, 0, "{at}: the claim is released");
     // Present, not merely empty: a missing record is not an unknown one.
@@ -289,6 +298,31 @@ async fn sqlite_prespawn_failure_preserves_model_and_unknown_version_after_reope
         let reopened = reopen_fixture("sqlite", f).unwrap();
         let after = read_back(reopened.storage.as_ref()).await;
         assert_failed_uncharged(&after, &usage, &format!("{model:?} after reopen"));
+        assert_eq!(after, settled, "{model:?}: reopening changed a record");
+        reopened.sqlite.as_ref().unwrap().close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sqlite_prespawn_cancellation_preserves_model_and_unknown_version_after_reopen() {
+    for (model, usage) in [
+        (None, orch_core::RunUsage::default()),
+        (Some(REQUESTED), requested_only()),
+    ] {
+        let f = Fixture::new("sqlite").await;
+        let (result, settled) = settle_on(&f, model, || StartError::Cancelled).await;
+        assert!(
+            matches!(&result, Ok(Outcome::Cancelled)),
+            "{model:?}: {result:?}"
+        );
+        let at = format!("{model:?} before close");
+        assert_ended_uncharged(&settled, RunStatus::Cancelled, &usage, &at);
+
+        f.sqlite.as_ref().unwrap().close().await.unwrap();
+        let reopened = reopen_fixture("sqlite", f).unwrap();
+        let after = read_back(reopened.storage.as_ref()).await;
+        let at = format!("{model:?} after reopen");
+        assert_ended_uncharged(&after, RunStatus::Cancelled, &usage, &at);
         assert_eq!(after, settled, "{model:?}: reopening changed a record");
         reopened.sqlite.as_ref().unwrap().close().await.unwrap();
     }
