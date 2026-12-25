@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::timer::Job;
-use super::{attention_expiry, prune, request_keys};
+use super::{attention_expiry, optimize, prune, request_keys};
 
 /// The clock and WAL sample period and the minimum delay between attempts.
 pub const TICK: Duration = Duration::from_millis(TICK_MS.unsigned_abs());
@@ -37,7 +37,8 @@ fn period_ms(job: Job) -> Option<NonZeroU64> {
         Job::ExpireRequestKeys => Some(request_keys::PERIOD_MS),
         Job::PruneEvents => Some(prune::PERIOD_MS),
         Job::ExpireAttention => Some(attention_expiry::PERIOD_MS),
-        Job::SweepBlobs | Job::OptimizeDb => Some(DAY),
+        Job::OptimizeDb => Some(optimize::PERIOD_MS),
+        Job::SweepBlobs => Some(DAY),
         Job::LeaseExpiry | Job::CheckpointWal | Job::ExpireContext | Job::ExpireMessages => None,
     }
 }
