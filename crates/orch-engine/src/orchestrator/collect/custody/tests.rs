@@ -21,7 +21,7 @@ use super::buffer::{
     Offered, Piece,
 };
 use super::diagnostics::{Diagnostics, Reason};
-use super::handle::{ClaimCustody, Handover};
+use super::handle::{ClaimCustody, Handover, Refused};
 use super::*;
 use crate::container::finish_spool::port::{FinishPolicy, FinishRecord};
 use crate::run_events::RunEventSequence;
@@ -1125,9 +1125,12 @@ impl ClaimCustody for Owner {
         Some(self.high)
     }
 
-    fn submit(&mut self, fragment: Handover) -> Result<(), StoreError> {
+    fn submit(&mut self, fragment: Handover) -> Result<(), Box<Refused>> {
         if self.refuse {
-            return Err(StoreError::InvalidEvents("refused".into()));
+            return Err(Box::new(Refused {
+                error: StoreError::InvalidEvents("refused".into()),
+                fragment,
+            }));
         }
         assert!(!self.outstanding, "a second fragment was handed over");
         self.outstanding = true;
@@ -1243,25 +1246,41 @@ async fn a_failed_settlement_keeps_the_charge_until_a_later_wait_succeeds() {
 }
 
 #[tokio::test]
-async fn a_refused_fragment_stays_charged_and_nothing_follows_it() {
-    let budget = Budget::new(SMALL);
-    let mut owner = Owner {
-        refuse: true,
-        ..Owner::default()
-    };
-    let mut collector = joined(&budget, &mut owner, 40);
-    let kept = budget.used();
+async fn a_refused_fragment_is_kept_with_its_charge_and_delivered_once() {
+    // The first fragment of rows, then the gap that follows it.
+    for accepted in [0, 1] {
+        let budget = Budget::new(SMALL);
+        let mut owner = Owner::default();
+        let mut collector = joined(&budget, &mut owner, 40);
+        let kept = budget.used();
+        if accepted == 1 {
+            // The first fragment is taken and its wait fails, so the refusal
+            // meets the fragment after it.
+            owner.fail_settle = true;
+            assert!(collector.drain(&mut owner).await.is_err());
+        }
 
-    assert!(matches!(
-        collector.drain(&mut owner).await,
-        Err(StoreError::InvalidEvents(_))
-    ));
-    // The owner never took it, so no later wait may free its charge.
-    owner.refuse = false;
-    assert!(collector.drain(&mut owner).await.is_err());
-    assert_eq!(owner.taken, []);
-    assert_eq!(owner.settles, 0);
-    assert_eq!(budget.used(), kept);
+        owner.refuse = true;
+        for _ in 0..2 {
+            assert!(matches!(
+                collector.drain(&mut owner).await,
+                Err(StoreError::InvalidEvents(_))
+            ));
+            assert_eq!(owner.taken, three_fragments()[..accepted]);
+        }
+        if accepted == 0 {
+            assert_eq!(budget.used(), kept, "a refusal released the charge");
+        } else {
+            assert_eq!(collector.buffer.pending_losses(), 1);
+        }
+
+        owner.refuse = false;
+        collector.drain(&mut owner).await.unwrap();
+        assert_eq!(owner.taken, three_fragments());
+        assert_eq!(owner.settles, 3);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(collector.buffer.pending_losses(), 0);
+    }
 }
 
 #[tokio::test]

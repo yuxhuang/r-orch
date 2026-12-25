@@ -18,7 +18,7 @@ use orch_core::store::{Caller, Result, StoreError};
 use tokio::task::JoinHandle;
 
 use super::{Claim, Custody, Envelope, MAX_STORED, Span, settlement};
-use crate::sqlite::events::{EventProducer, EventProducerOptions};
+use crate::sqlite::events::{EventProducer, EventProducerOptions, ProducerHeld};
 use crate::sqlite::{SqliteError, SqliteStorage, WriterHandle};
 
 /// The pause before a refused submission is made again.
@@ -35,6 +35,13 @@ fn port(error: SqliteError) -> StoreError {
         SqliteError::Store(error) => error,
         _ => backend("SQLite custody failed"),
     }
+}
+
+/// Rows refused before anything was taken, as they were handed over.
+#[derive(Debug)]
+pub struct RefusedRows {
+    pub error: StoreError,
+    pub rows: Vec<SequencedEvent>,
 }
 
 type Inventory = Arc<Mutex<Custody>>;
@@ -56,18 +63,19 @@ pub struct CustodyOwner {
 
 impl CustodyOwner {
     /// `writer` must be the writer of `storage`. Needs a Tokio runtime. Outside
-    /// tests only the storage's accessor calls this.
+    /// tests only the storage's accessor calls this. Refused while the writer
+    /// has another producer.
     pub(in crate::sqlite) fn new(
         storage: SqliteStorage,
         writer: WriterHandle,
         options: EventProducerOptions,
-    ) -> Self {
-        Self {
-            producer: Arc::new(EventProducer::new(storage, options.clone())),
+    ) -> std::result::Result<Self, ProducerHeld> {
+        Ok(Self {
+            producer: Arc::new(EventProducer::try_new(storage, options.clone())?),
             writer,
             options,
             claims: Mutex::default(),
-        }
+        })
     }
 
     /// Take custody of one run. The caller was approved by the dispatcher,
@@ -120,30 +128,55 @@ impl CustodyClaim {
         lock(&self.state).number().1
     }
 
-    /// Hand over the next rows in number order. An error means that nothing was
-    /// taken.
-    pub fn rows(&mut self, rows: Vec<SequencedEvent>) -> Result<()> {
-        self.hand_over(|claim, envelope| claim.collect(envelope, rows))
-    }
-
-    /// Hand over the next interval that gets no row.
-    pub fn lost(&mut self, gap: EventGap) -> Result<()> {
-        self.hand_over(|claim, _| {
-            let first = gap.after_seq.saturating_add(1);
-            claim.loss(Span::new(first, gap.after_seq.saturating_add(gap.dropped))?)
-        })
-    }
-
-    fn hand_over(
+    /// Hand over the next rows in number order. A refusal means that nothing
+    /// was taken, and gives the rows back.
+    pub fn rows(
         &mut self,
-        take: impl FnOnce(&mut Custody, &Envelope) -> crate::sqlite::Result<()>,
-    ) -> Result<()> {
+        rows: Vec<SequencedEvent>,
+    ) -> std::result::Result<(), Box<RefusedRows>> {
+        if let Err(error) = self.free() {
+            return Err(Box::new(RefusedRows { error, rows }));
+        }
+        {
+            let mut claim = lock(&self.state);
+            match claim.admits(&rows) {
+                Ok(Some(span)) => claim.take(&self.envelope, span, rows),
+                Ok(None) => {}
+                Err(error) => {
+                    let error = port(error);
+                    return Err(Box::new(RefusedRows { error, rows }));
+                }
+            }
+        }
+        self.drive();
+        Ok(())
+    }
+
+    /// Hand over the next interval that gets no row. An error means that nothing
+    /// was taken.
+    pub fn lost(&mut self, gap: EventGap) -> Result<()> {
+        self.free()?;
+        let first = gap.after_seq.saturating_add(1);
+        Span::new(first, gap.after_seq.saturating_add(gap.dropped))
+            .and_then(|span| lock(&self.state).loss(span))
+            .map_err(port)?;
+        self.drive();
+        Ok(())
+    }
+
+    fn free(&self) -> Result<()> {
         if self.driving.is_some() {
             return Err(backend("a custody fragment is still outstanding"));
         }
-        take(&mut lock(&self.state), &self.envelope).map_err(port)?;
-        self.drive();
         Ok(())
+    }
+
+    /// For a test that must know the producer has admitted a piece and not yet
+    /// answered for it, while the claim's wait is borrowed elsewhere.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn admission_witness(&self) -> Box<dyn Fn() -> bool + Send> {
+        let state = self.state.clone();
+        Box::new(move || lock(&state).admitted.is_some())
     }
 
     /// The cut (E481), for the exact claim the release's precheck selected: a

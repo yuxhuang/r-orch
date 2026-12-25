@@ -41,8 +41,8 @@ pub use retained::{RetainedWrite, WriteAttempt};
 use super::open_connection;
 use super::{
     ConnectionHandle, ConnectionRole, CustodyOwner, EventProducerOptions, FailureSource,
-    FailureState, ReadPool, Result, SqliteError, SqliteMemory, Synchronous, Writer, WriterHandle,
-    migrations, open_connection_with_memory,
+    FailureState, ProducerHeld, ReadPool, Result, SqliteError, SqliteMemory, Synchronous, Writer,
+    WriterHandle, migrations, open_connection_with_memory,
     writer::WriterEnded,
     writer::wal::{Counted, WalLog},
 };
@@ -530,6 +530,8 @@ struct Owner {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// See `SqliteStorage::stop_record_turn`.
     publication: Arc<tokio::sync::Mutex<()>>,
+    /// Set while the writer has a retained event producer.
+    producer: AtomicBool,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
@@ -566,6 +568,26 @@ struct ClientLife {
     owner: Arc<Owner>,
     /// The one custody owner, made on first use. It goes with the last client.
     custody: OnceLock<CustodyOwner>,
+    /// Held while the owner is made, so that simultaneous callers get one.
+    making: Mutex<()>,
+}
+
+/// The writer's one place for a retained event producer. Freed on drop.
+pub(in crate::sqlite) struct ProducerSlot(Arc<Owner>);
+impl Drop for ProducerSlot {
+    fn drop(&mut self) {
+        self.0.producer.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Why a storage gave no custody owner.
+#[derive(Debug, thiserror::Error)]
+pub enum CustodyRefused {
+    /// A producer built outside the storage's owner still runs.
+    #[error(transparent)]
+    ProducerHeld(#[from] ProducerHeld),
+    #[error(transparent)]
+    Storage(#[from] StoreError),
 }
 impl Drop for ClientLife {
     fn drop(&mut self) {
@@ -868,6 +890,7 @@ impl SqliteStorage {
                     stop,
                     thread: Mutex::new(Some(thread)),
                     publication: Arc::default(),
+                    producer: AtomicBool::new(false),
                     #[cfg(test)]
                     close_control,
                 });
@@ -876,6 +899,7 @@ impl SqliteStorage {
                     life: Some(Arc::new(ClientLife {
                         owner,
                         custody: OnceLock::new(),
+                        making: Mutex::new(()),
                     })),
                 })
             }
@@ -916,27 +940,46 @@ impl SqliteStorage {
     pub fn failure_state(&self) -> FailureState {
         self.owner.shared.state.clone()
     }
+    /// The writer's one producer place, shared by every handle. `None` while a
+    /// producer of this writer still runs.
+    pub(in crate::sqlite) fn producer_slot(&self) -> Option<ProducerSlot> {
+        self.owner
+            .producer
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()?;
+        Some(ProducerSlot(self.owner.clone()))
+    }
     /// The one custody owner of this storage (T16), made on the first call with
     /// the storage's own writer and the producer's default limits. Every handle
     /// answers with the same one. Disabled: nothing in production calls it.
-    /// Needs a Tokio runtime. Refused once the storage is closing.
-    pub fn custody_owner(&self) -> store::Result<&CustodyOwner> {
+    /// Needs a Tokio runtime. Refused once the storage is closing, and while
+    /// the writer has a producer that is not the owner's.
+    pub fn custody_owner(&self) -> std::result::Result<&CustodyOwner, CustodyRefused> {
         port(self.owner.shared.readable())?;
         let life = self
             .life
             .as_ref()
             .ok_or_else(|| backend("custody needs a client handle of the storage"))?;
-        Ok(life.custody.get_or_init(|| {
-            let producer_storage = Self {
-                owner: self.owner.clone(),
-                life: None,
-            };
-            CustodyOwner::new(
-                producer_storage,
-                self.owner.writer.clone(),
-                EventProducerOptions::default(),
-            )
-        }))
+        if let Some(owner) = life.custody.get() {
+            return Ok(owner);
+        }
+        let _making = life
+            .making
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(owner) = life.custody.get() {
+            return Ok(owner);
+        }
+        let producer_storage = Self {
+            owner: self.owner.clone(),
+            life: None,
+        };
+        let owner = CustodyOwner::new(
+            producer_storage,
+            self.owner.writer.clone(),
+            EventProducerOptions::default(),
+        )?;
+        Ok(life.custody.get_or_init(|| owner))
     }
     /// The writer's part of the ordered stop (R139). Admission is closed before
     /// the first wait and no blocking slot is waited for, so a busy executor

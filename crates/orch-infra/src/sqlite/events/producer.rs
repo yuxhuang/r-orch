@@ -4,7 +4,9 @@
 //! A collector hands over numbered batches of one run each. This producer owns
 //! every batch until the writer has answered for it, and it is the only thing
 //! that submits events, so the event lane never holds more than the one
-//! transaction that R26 allows:
+//! transaction that R26 allows. A writer therefore has at most one retained
+//! producer: a second one, through any handle of the storage, is refused until
+//! the first has been stopped and its task has ended.
 //!
 //! * **Coalescing.** Everything that waits, of any number of runs, goes into
 //!   the next transaction together, in arrival order. A run's events keep their
@@ -77,6 +79,7 @@ use super::{MAX_ROWS, encoded::EncodedEvent};
 #[cfg(test)]
 use crate::blob::INLINE_TEXT_MAX_BYTES;
 use crate::blob::MAX_BLOB_BYTES;
+use crate::sqlite::storage::ProducerSlot;
 use crate::sqlite::{RetainedWrite, SqliteStorage, WriteAccounting, WriteAttempt, WriteOutcome};
 #[cfg(test)]
 use orch_core::store::ReadSnapshot;
@@ -431,6 +434,11 @@ impl Shared {
     }
 }
 
+/// The writer already has a retained producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("this writer already has an event producer")]
+pub struct ProducerHeld;
+
 /// The owner of the event lane's one transaction. Must be created inside a
 /// Tokio runtime. Dropping it stops intake and lets the task answer what waits.
 pub struct EventProducer {
@@ -439,7 +447,18 @@ pub struct EventProducer {
 }
 
 impl EventProducer {
-    pub fn new(storage: SqliteStorage, options: EventProducerOptions) -> Self {
+    /// The crate's own tests build one producer for each storage.
+    #[cfg(test)]
+    pub(in crate::sqlite) fn new(storage: SqliteStorage, options: EventProducerOptions) -> Self {
+        Self::try_new(storage, options).expect("one producer for each storage")
+    }
+
+    /// Refused, with nothing started, while the storage's writer has a producer.
+    pub fn try_new(
+        storage: SqliteStorage,
+        options: EventProducerOptions,
+    ) -> Result<Self, ProducerHeld> {
+        let slot = storage.producer_slot().ok_or(ProducerHeld)?;
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             work: Notify::new(),
@@ -451,12 +470,13 @@ impl EventProducer {
         let drain = Drain {
             shared: Arc::clone(&shared),
             storage,
+            _slot: slot,
         };
         let task = tokio::spawn(drain.run());
-        Self {
+        Ok(Self {
             shared,
             task: Mutex::new(Some(task)),
-        }
+        })
     }
 
     /// Takes ownership of the batch. It is returned whole, with every
@@ -926,6 +946,8 @@ enum Flow {
 struct Drain {
     shared: Arc<Shared>,
     storage: SqliteStorage,
+    /// Freed when the task is over, after `Drop` has answered what was held.
+    _slot: ProducerSlot,
 }
 
 impl Drop for Drain {

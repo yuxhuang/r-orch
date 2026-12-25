@@ -30,7 +30,7 @@ mod owner;
 mod settlement;
 mod stop;
 
-pub use owner::{CustodyClaim, CustodyOwner};
+pub use owner::{CustodyClaim, CustodyOwner, RefusedRows};
 
 const BATCH_ROWS: usize = 256;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -287,9 +287,11 @@ impl Custody {
         Ok(())
     }
 
-    fn collect(&mut self, envelope: &Envelope, events: Vec<SequencedEvent>) -> Result<()> {
+    /// Everything that can refuse a row fragment, checked while the caller still
+    /// has it. `None`: there is nothing to take.
+    fn admits(&self, events: &[SequencedEvent]) -> Result<Option<Span>> {
         let (Some(first), Some(last)) = (events.first(), events.last()) else {
-            return Ok(());
+            return Ok(None);
         };
         let span = Span::new(first.seq, last.seq)?;
         self.handover(span)?;
@@ -302,13 +304,25 @@ impl Custody {
         {
             return Err(damaged("invalid custody batch"));
         }
+        Ok(Some(span))
+    }
+
+    #[cfg(test)]
+    fn collect(&mut self, envelope: &Envelope, events: Vec<SequencedEvent>) -> Result<()> {
+        if let Some(span) = self.admits(&events)? {
+            self.take(envelope, span, events);
+        }
+        Ok(())
+    }
+
+    /// `span` is what `admits` returned for these events, with nothing between.
+    fn take(&mut self, envelope: &Envelope, span: Span, events: Vec<SequencedEvent>) {
         if self.degraded {
             self.pending.push_back(Piece::Missing(span));
         } else {
             self.pending = envelope.partition(&self.claim, events);
         }
         self.handed = span.last;
-        Ok(())
     }
 
     fn loss(&mut self, span: Span) -> Result<()> {

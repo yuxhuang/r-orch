@@ -14,7 +14,7 @@ async fn owned(
     options: EventProducerOptions,
 ) -> (CustodyOwner, WriterHandle) {
     let writer = writer_of(storage, fx).await;
-    let owner = CustodyOwner::new(storage.clone(), writer.clone(), options);
+    let owner = CustodyOwner::new(storage.clone(), writer.clone(), options).unwrap();
     (owner, writer)
 }
 
@@ -152,9 +152,11 @@ async fn admitted_work_is_stored_after_its_waiter_left() {
     let rows = next_rows(&mut claim, 3);
     claim.rows(rows).unwrap();
     assert!(still_waiting(&mut claim).await);
-    // One fragment at a time: the next one is refused and changes nothing.
+    // One fragment at a time: the next one is refused, comes back as it was
+    // and changes nothing.
     let next = next_rows(&mut claim, 1);
-    assert!(claim.rows(next.clone()).is_err());
+    let refused = claim.rows(next.clone()).unwrap_err();
+    assert_eq!(refused.rows, next);
     assert_eq!(fx.coverage(), (vec![], vec![]));
 
     release.send(()).unwrap();
@@ -162,9 +164,33 @@ async fn admitted_work_is_stored_after_its_waiter_left() {
     // Nobody waits here: the owner's own task stores the rows.
     until(|| fx.coverage().0 == [1, 2, 3]).await;
     settled(&mut claim).await.unwrap();
-    claim.rows(next).unwrap();
+    claim.rows(refused.rows).unwrap();
     settled(&mut claim).await.unwrap();
     assert_eq!(fx.coverage(), (vec![1, 2, 3, 4], vec![]));
+    assert!(owner.close(soon()).await);
+    storage.close().await.unwrap();
+}
+
+/// A refusal that is made before anything is taken leaves the caller with the
+/// same rows, and the claim ready for them once their turn has come.
+#[tokio::test]
+async fn rows_refused_at_the_door_come_back_and_are_stored_once() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
+    let (owner, _) = owned(&fx, &storage, EventProducerOptions::default()).await;
+    let mut claim = claim_of(&owner, &fx, 0);
+    let first = next_rows(&mut claim, 1);
+    let later = next_rows(&mut claim, 2);
+
+    let refused = claim.rows(later.clone()).unwrap_err();
+    assert_eq!(refused.rows, later);
+    assert_eq!(fx.coverage(), (vec![], vec![]));
+
+    claim.rows(first).unwrap();
+    settled(&mut claim).await.unwrap();
+    claim.rows(refused.rows).unwrap();
+    settled(&mut claim).await.unwrap();
+    assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![]));
     assert!(owner.close(soon()).await);
     storage.close().await.unwrap();
 }
