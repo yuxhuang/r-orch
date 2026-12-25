@@ -78,7 +78,11 @@ pub struct Authority<'a> {
 /// project and session rules of [`authorize`].
 #[derive(Debug, Clone, Copy)]
 enum Row {
-    Owner,
+    /// The 1.0 catalogue's owner operations, which an agent's session and the web
+    /// server keep (AP3). A later owner-only operation is not one of them.
+    CatalogueOwner,
+    /// The owner's own command line or dashboard, and the daemon's own work.
+    LocalOwner,
     OwnerAndTask,
     /// Bound to a lease, for its holder.
     OwnerAndWorker,
@@ -209,8 +213,8 @@ fn row(subject: Subject<'_>) -> Row {
             | R::TransferBegin(_)
             | R::TransferChunk(_)
             | R::TransferFinish(_),
-        )
-        | Daemon(
+        ) => Row::CatalogueOwner,
+        Daemon(
             Port::ReadIntents
             | Port::AddIntent
             | Port::FinishIntent
@@ -218,11 +222,22 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::RecordEventGap
             | Port::PruneEvents
             | Port::ReadMetrics,
-        ) => Row::Owner,
+        ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
         }
     }
+}
+
+/// The row of `subject`, or `None` for an operation the matrix has no entry for.
+/// [`row`] gives every operation of this build one, so only a test, standing in
+/// for a later operation, gets `None` or a row of its own choosing.
+fn entry(subject: Subject<'_>) -> Option<Row> {
+    #[cfg(test)]
+    if let Some(later) = tests::later_entry() {
+        return later;
+    }
+    Some(row(subject))
 }
 
 fn refusal() -> ErrorBody {
@@ -236,7 +251,9 @@ fn refusal() -> ErrorBody {
 /// The one decision (R52), made before any admission or storage call. The
 /// session's mode and the MCP allowlist only narrow what the matrix admits.
 pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), ErrorBody> {
-    let row = row(subject);
+    let Some(row) = entry(subject) else {
+        return Err(refusal());
+    };
     let lease = authority.lease;
     let superseded = lease.is_some_and(|lease| {
         !lease.held_by_caller
@@ -247,7 +264,9 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
         return Err(refusal());
     }
     let admitted = match (&authority.caller.principal, row) {
-        (Principal::Owner { .. }, Row::Owner | Row::OwnerAndTask) => true,
+        (Principal::Owner { .. }, Row::CatalogueOwner | Row::LocalOwner | Row::OwnerAndTask) => {
+            true
+        }
         (Principal::Owner { .. } | Principal::Worker { .. }, Row::OwnerAndWorker) => {
             lease.is_some()
         }
@@ -267,10 +286,25 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
                 && current.lineage == *lineage
                 && current.epoch == *epoch
         }),
-        (Principal::Worker { .. }, Row::Owner | Row::OwnerAndTask)
-        | (Principal::Task { .. }, Row::Owner | Row::OwnerAndWorker) => false,
+        (Principal::Worker { .. }, Row::CatalogueOwner | Row::LocalOwner | Row::OwnerAndTask)
+        | (Principal::Task { .. }, Row::CatalogueOwner | Row::LocalOwner | Row::OwnerAndWorker) => {
+            false
+        }
     };
     if !admitted {
+        return Err(refusal());
+    }
+    // Before requests and port calls part, so that a request given this row is held
+    // to it too (R54, AP3). Only these two frontends are the owner's own; the kind
+    // is declared by the client, which attributes a call and authenticates nothing.
+    if matches!(row, Row::LocalOwner)
+        && authority.session.is_some_and(|context| {
+            !matches!(
+                context.session.caller.kind,
+                CallerKind::Cli | CallerKind::Tui
+            )
+        })
+    {
         return Err(refusal());
     }
     match (subject, authority.session) {
