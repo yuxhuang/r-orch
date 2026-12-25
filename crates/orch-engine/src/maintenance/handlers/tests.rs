@@ -25,6 +25,8 @@ use super::super::jobs::wal::SIZE_TRIGGER_BYTES;
 use super::super::prune::Pruned;
 use super::*;
 
+mod attention;
+
 const GRACE: Duration = Duration::from_secs(5);
 const SEC: Duration = Duration::from_secs(1);
 /// The UTC time at which every test starts.
@@ -74,6 +76,8 @@ struct Store {
     inner: FakeStorage,
     /// Writes the handlers asked for.
     writes: AtomicUsize,
+    /// Writes that run their work and then roll it back.
+    rollbacks: AtomicUsize,
     /// Writes that commit and then report a failure.
     lose_replies: AtomicUsize,
     /// The next write waits here before it reaches the store.
@@ -93,7 +97,20 @@ impl Storage for Store {
         if let Some(held) = held {
             held.notified().await;
         }
-        self.inner.write(caller, lane, work).await?;
+        let rollback = take(&self.rollbacks);
+        self.inner
+            .write(
+                caller,
+                lane,
+                Box::new(move |unit| {
+                    work(unit)?;
+                    if rollback {
+                        return Err(StoreError::CounterExhausted);
+                    }
+                    Ok(())
+                }),
+            )
+            .await?;
         if take(&self.lose_replies) {
             return Err(StoreError::CounterExhausted);
         }
@@ -394,6 +411,10 @@ impl Fixture {
 
 fn key(number: usize) -> String {
     format!("test-{number:011}")
+}
+
+pub(in crate::maintenance) fn fixture_handlers(stop: &CancellationToken) -> Handlers {
+    Fixture::new().handlers(stop)
 }
 
 fn digest() -> String {

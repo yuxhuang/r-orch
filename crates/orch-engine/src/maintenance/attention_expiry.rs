@@ -2,10 +2,7 @@
 //! retention are deleted, one bounded batch per call, through the shared
 //! [`Evaluator`], so that a delete never overtakes an evaluation.
 //!
-//! Inactive: no job calls it. The step holds no storage handle, so it has no
-//! other way to delete.
-
-#![allow(dead_code, reason = "inactive: no maintenance job calls this yet")]
+//! Used by the inactive maintenance handlers. The step holds no storage handle.
 
 use std::num::NonZeroU64;
 use std::time::Duration;
