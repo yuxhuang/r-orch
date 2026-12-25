@@ -8,6 +8,7 @@ pub mod finished_intents;
 pub mod handlers;
 pub mod jobs;
 pub(crate) mod message_expiry;
+pub mod optimize;
 pub mod prune;
 pub mod request_keys;
 pub mod roster;

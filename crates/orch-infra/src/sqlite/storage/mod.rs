@@ -18,6 +18,7 @@ mod import_batch;
 pub use import_batch::{ImportTaskSession, import_working_bytes};
 #[cfg(test)]
 mod memory_tests;
+mod optimize;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
@@ -1553,6 +1554,18 @@ impl Storage for SqliteStorage {
             .0
     }
     async fn write(&self, caller: Caller, lane: store::Lane, work: WriteWork) -> store::Result<()> {
+        self.write_unit(caller, lane, Box::new(move |unit| work(unit)))
+            .await
+    }
+}
+
+impl SqliteStorage {
+    async fn write_unit(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: UnitWork,
+    ) -> store::Result<()> {
         let now = Instant::now();
         let deadline = Some(
             now + match lane {
@@ -1572,7 +1585,7 @@ impl Storage for SqliteStorage {
         #[cfg(all(fixture_admission, debug_assertions, not(test)))]
         let deadline = deadline.map(|deadline| self.owner.shared.fixture_deadline(deadline));
         self.retained_write(caller, lane, deadline)
-            .attempt(work)
+            .attempt_unit(work)
             .await?
             .result
     }
