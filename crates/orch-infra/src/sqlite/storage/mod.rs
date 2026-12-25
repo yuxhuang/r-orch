@@ -530,7 +530,7 @@ struct Owner {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// See `SqliteStorage::stop_record_turn`.
     publication: Arc<tokio::sync::Mutex<()>>,
-    /// Set while the writer has a retained event producer.
+    /// Set by the first retained event producer and never cleared.
     producer: AtomicBool,
     /// Set by `fail_next_read`; the next snapshot takes it and is refused.
     #[cfg(any(test, feature = "test-support"))]
@@ -575,19 +575,10 @@ struct ClientLife {
     making: Mutex<()>,
 }
 
-/// The writer's one place for a retained event producer. Only `release` frees
-/// it: a place that is dropped stays taken for as long as the storage is open.
-pub(in crate::sqlite) struct ProducerSlot(Arc<Owner>);
-impl ProducerSlot {
-    pub(in crate::sqlite) fn release(self) {
-        self.0.producer.store(false, Ordering::SeqCst);
-    }
-}
-
 /// Why a storage gave no custody owner.
 #[derive(Debug, thiserror::Error)]
 pub enum CustodyRefused {
-    /// The writer's producer place is not free, and not by the owner: see
+    /// The writer's one producer place was taken, and not by the owner: see
     /// [`ProducerHeld`].
     #[error(transparent)]
     ProducerHeld(#[from] ProducerHeld),
@@ -959,21 +950,16 @@ impl SqliteStorage {
     pub fn failure_state(&self) -> FailureState {
         self.owner.shared.state.clone()
     }
-    /// The writer's one producer place, shared by every handle. `None` while it
-    /// is taken: by a producer that runs, or for good by one that ended without
-    /// a completed stop and drain.
-    pub(in crate::sqlite) fn producer_slot(&self) -> Option<ProducerSlot> {
-        self.owner
-            .producer
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()?;
-        Some(ProducerSlot(self.owner.clone()))
+    /// Take the writer's one producer place, shared by every handle. `true` for
+    /// the first caller only: nothing gives the place back.
+    pub(in crate::sqlite) fn take_producer_place(&self) -> bool {
+        !self.owner.producer.swap(true, Ordering::SeqCst)
     }
     /// The one custody owner of this storage (T16), made on the first call with
     /// the storage's own writer and the producer's default limits. Every handle
     /// answers with the same one. Disabled: nothing in production calls it.
-    /// Needs a Tokio runtime. Refused once the storage is closing, and while
-    /// the writer's producer place is not free for the owner (`ProducerHeld`).
+    /// Needs a Tokio runtime. Refused once the storage is closing, and when
+    /// another producer has taken the writer's one place (`ProducerHeld`).
     pub fn custody_owner(&self) -> std::result::Result<&CustodyOwner, CustodyRefused> {
         port(self.owner.shared.readable())?;
         let life = self

@@ -567,10 +567,10 @@ async fn a_forced_close_leaves_the_writer_without_a_successor() {
     storage.close().await.unwrap();
 }
 
-/// A stop that completes within its deadline has drained what was admitted,
-/// and gives the writer's place to one successor.
+/// A stop that completes within its deadline has drained what was admitted.
+/// It does not give the writer's place back.
 #[tokio::test]
-async fn a_completed_stop_and_drain_admits_a_successor() {
+async fn a_completed_stop_and_drain_admits_no_successor() {
     let fx = Fixture::new();
     let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
     let writer = writer_of(&storage, &fx).await;
@@ -585,7 +585,7 @@ async fn a_completed_stop_and_drain_admits_a_successor() {
     {
         let closing = producer.close_by(soon());
         tokio::pin!(closing);
-        // The stop has begun and waits for the unit: the place is not free.
+        // The stop has begun and waits for the unit.
         assert!(
             tokio::time::timeout(Duration::from_millis(50), closing.as_mut())
                 .await
@@ -598,17 +598,15 @@ async fn a_completed_stop_and_drain_admits_a_successor() {
     assert!(submission.await.is_ok());
     // Only the call that took the task saw the drain.
     assert!(!producer.close_by(soon()).await);
-
-    let successor =
-        EventProducer::try_new(storage.clone(), EventProducerOptions::default()).unwrap();
-    assert!(successor.submit(one_event(&fx, 2)).unwrap().await.is_ok());
-    assert_eq!(fx.coverage(), (vec![1, 2], vec![]));
-    assert!(successor.close_by(soon()).await);
+    assert_eq!(fx.coverage(), (vec![1], vec![]));
+    no_successor(&storage, &writer);
+    drop(producer);
+    no_successor(&storage, &writer);
     storage.close().await.unwrap();
 }
 
-/// A cancelled wait ends nothing: the drain goes on, holds the place until it
-/// has completed, and then gives it back.
+/// A cancelled wait ends nothing: the drain goes on and answers what was
+/// admitted. No successor follows it.
 #[tokio::test]
 async fn a_cancelled_close_leaves_the_drain_to_finish() {
     let fx = Fixture::new();
@@ -631,19 +629,10 @@ async fn a_cancelled_close_leaves_the_drain_to_finish() {
     no_successor(&storage, &writer);
 
     release.send(()).unwrap();
-    let successor = tokio::time::timeout(WATCHDOG, async {
-        loop {
-            let options = EventProducerOptions::default();
-            if let Ok(next) = EventProducer::try_new(storage.clone(), options) {
-                break next;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the drain never gave up the place");
-    assert!(submission.await.is_ok());
+    // An ended task would have answered that the outcome is unknown.
+    let answer = tokio::time::timeout(WATCHDOG, submission).await.unwrap();
+    assert!(answer.is_ok());
     assert_eq!(fx.coverage(), (vec![1], vec![]));
-    assert!(successor.close_by(soon()).await);
+    no_successor(&storage, &writer);
     storage.close().await.unwrap();
 }

@@ -1058,13 +1058,11 @@ async fn closing_answers_what_waits_and_refuses_more() {
     let waiting = producer.submit(fx.batch("p", "run", 1..=5).await).unwrap();
     producer.flush().await;
     assert_eq!(waiting.await.unwrap(), counts(5, 0));
-    let late = fx.batch("p", "late", 1..=1).await;
     producer.close().await;
     assert_eq!(fx.stored("p", "run").await.len(), 5);
-    // A new producer on the same storage owns the lane again.
-    let again = fx.producer();
-    assert_eq!(again.submit(late).unwrap().await.unwrap(), counts(1, 0));
-    again.close().await;
+    // The stopped producer keeps the place: the storage takes no other.
+    let again = EventProducer::try_new(fx.storage.clone(), EventProducerOptions::default());
+    assert_eq!(again.err(), Some(ProducerHeld));
 }
 
 #[tokio::test]
@@ -1354,7 +1352,9 @@ async fn the_byte_limit_is_exact_and_a_batch_past_it_is_returned_whole() {
     );
     assert_eq!(producer.retained(), (0, 0, 0));
     producer.close().await;
-    // One byte less can never be admitted, however little waits.
+    // One byte less can never be admitted, however little waits. A storage
+    // takes one producer, so this half has a fixture of its own.
+    let mut fx = fixture();
     let other = fx.batch("p", "other", 1..=5).await;
     let held_other = accounted_bytes(&other);
     fx.options.byte_limit = held_other - 1;

@@ -186,7 +186,7 @@ fn another(storage: &SqliteStorage) -> Result<EventProducer, ProducerHeld> {
 }
 
 /// The writer has one producer, whichever handle and whichever constructor
-/// asks, and a new one once the first has stopped.
+/// asks, and no other once that one has stopped.
 #[tokio::test]
 async fn a_second_producer_is_refused_in_either_construction_order() {
     let fx = Fixture::new();
@@ -205,25 +205,36 @@ async fn a_second_producer_is_refused_in_either_construction_order() {
 
     let Fixture {
         _root,
-        storage,
+        storage: used,
         producer,
         ..
     } = fx;
     producer.close().await;
-    // The other order: the storage's owner first.
-    let owner = storage.custody_owner().unwrap();
+    for storage in [&used, &handle] {
+        assert_eq!(another(storage).err(), Some(ProducerHeld));
+        assert!(matches!(
+            storage.custody_owner(),
+            Err(CustodyRefused::ProducerHeld(ProducerHeld))
+        ));
+    }
+
+    // The other order, on a storage of its own: the storage's owner first.
+    let (_second_root, second) = storage();
+    let handle = second.clone();
+    let owner = second.custody_owner().unwrap();
     assert!(std::ptr::eq(owner, handle.custody_owner().unwrap()));
-    assert_eq!(another(&storage).err(), Some(ProducerHeld));
+    assert_eq!(another(&second).err(), Some(ProducerHeld));
     assert_eq!(another(&handle).err(), Some(ProducerHeld));
 
     assert!(owner.close(Instant::now() + Duration::from_secs(30)).await);
-    another(&handle).unwrap().close().await;
+    assert_eq!(another(&second).err(), Some(ProducerHeld));
+    assert_eq!(another(&handle).err(), Some(ProducerHeld));
 }
 
-/// Dropping a producer stops it, and its place is free only once its task has
-/// answered what waited and ended.
+/// Dropping a producer stops it. Its task still answers what waited, and the
+/// place stays taken.
 #[tokio::test]
-async fn a_dropped_producer_keeps_its_place_until_it_has_drained() {
+async fn a_dropped_producer_drains_and_keeps_its_place() {
     let fx = Fixture::new();
     let batch = fx.batch("run", 1..=3).await;
     let Fixture {
@@ -237,18 +248,11 @@ async fn a_dropped_producer_keeps_its_place_until_it_has_drained() {
     // This runtime has one thread, so the task has not run since the drop.
     assert_eq!(another(&storage).err(), Some(ProducerHeld));
 
-    let next = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Ok(next) = another(&storage) {
-                break next;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the dropped producer never gave up its place");
-    assert_eq!(submission.await.unwrap().stored, 3);
-    next.close().await;
+    let answer = tokio::time::timeout(Duration::from_secs(30), submission)
+        .await
+        .expect("the dropped producer never answered");
+    assert_eq!(answer.unwrap().stored, 3);
+    assert_eq!(another(&storage).err(), Some(ProducerHeld));
 }
 
 /// A producer whose runtime goes away has not drained: the writer takes no

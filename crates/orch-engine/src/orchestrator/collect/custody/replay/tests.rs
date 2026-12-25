@@ -1458,7 +1458,7 @@ mod owner_handoff {
         a_failed_first_reread(CommitFault::RolledBackUnknown, &[], &[(0, 1)]).await;
     }
 
-    /// No reread gets a reader. The claim is then settled from what is stored:
+    /// No reread succeeds. The claim is then settled from what is stored:
     /// committed rows stay, missing ones are one gap, and the charge is held
     /// until one of the two is known.
     async fn no_reread_succeeds(fault: CommitFault, rows: &[u64], gaps: &[(u64, u64)]) {
@@ -1470,8 +1470,15 @@ mod owner_handoff {
         let budget = run.budget.clone();
         let held = fx.view().await;
         fx.faults.arm(fault).unwrap();
+        // The first reread is refused by this fault, which shows that it was
+        // reached; the others get no reader.
+        fx.storage.fail_next_read();
         let mut drain = Box::pin(run.drain());
-        assert!(tokio::time::timeout(PAUSE, &mut drain).await.is_err());
+        tokio::select! {
+            biased;
+            () = until(|| !fx.storage.read_fault_pending()) => {}
+            answer = &mut drain => panic!("no reread failed: {answer:?}"),
+        }
         assert!(budget.used() > 0);
         tokio::time::timeout(WAIT, drain).await.unwrap().unwrap();
         drop(held);

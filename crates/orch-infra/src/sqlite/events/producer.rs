@@ -4,14 +4,11 @@
 //! A collector hands over numbered batches of one run each. This producer owns
 //! every batch until the writer has answered for it, and it is the only thing
 //! that submits events, so the event lane never holds more than the one
-//! transaction that R26 allows. A writer therefore has at most one retained
-//! producer: a second one, through any handle of the storage, is refused while
-//! the first holds the writer's place. Only a completed stop and drain gives
-//! the place back. A producer that is ended at a deadline, that stops on a
-//! failure, or whose task panics or is dropped with its runtime keeps it:
-//! nothing then shows that the writer is finished with it (a unit it had
-//! admitted may still commit), so that writer takes no other producer, and
-//! events need the storage opened anew.
+//! transaction that R26 allows. An open storage therefore admits one event
+//! producer in its lifetime: the first takes the writer's place, through any
+//! handle of the storage, and nothing gives it back, however that producer
+//! ends. A second one is refused, and events that need another producer need
+//! the storage opened anew.
 //!
 //! * **Coalescing.** Everything that waits, of any number of runs, goes into
 //!   the next transaction together, in arrival order. A run's events keep their
@@ -84,7 +81,6 @@ use super::{MAX_ROWS, encoded::EncodedEvent};
 #[cfg(test)]
 use crate::blob::INLINE_TEXT_MAX_BYTES;
 use crate::blob::MAX_BLOB_BYTES;
-use crate::sqlite::storage::ProducerSlot;
 use crate::sqlite::{RetainedWrite, SqliteStorage, WriteAccounting, WriteAttempt, WriteOutcome};
 #[cfg(test)]
 use orch_core::store::ReadSnapshot;
@@ -381,9 +377,6 @@ struct Queue {
     /// are set, their outcome is unknown.
     in_flight: Vec<u64>,
     closed: Option<String>,
-    /// The writer's producer place, until the drain completes and releases it
-    /// or a bounded close takes it unreleased.
-    place: Option<ProducerSlot>,
 }
 
 /// Why a batch was not admitted.
@@ -442,8 +435,8 @@ impl Shared {
     }
 }
 
-/// The writer's producer place is not free: a producer holds it, or one ended
-/// without a completed stop and drain, after which the writer admits no other.
+/// The writer's producer place is not free: this open storage has had its one
+/// event producer, running or ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("this writer's event producer place is not free")]
 pub struct ProducerHeld;
@@ -452,7 +445,8 @@ pub struct ProducerHeld;
 /// Tokio runtime. Dropping it stops intake and lets the task answer what waits.
 pub struct EventProducer {
     shared: Arc<Shared>,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Yields `Drain::run`'s answer: whether the drain completed.
+    task: Mutex<Option<tokio::task::JoinHandle<bool>>>,
 }
 
 impl EventProducer {
@@ -462,18 +456,17 @@ impl EventProducer {
         Self::try_new(storage, options).expect("one producer for each storage")
     }
 
-    /// Refused, with nothing started, while the writer's producer place is not
-    /// free.
+    /// Refused, with nothing started, once this open storage has had a
+    /// producer.
     pub fn try_new(
         storage: SqliteStorage,
         options: EventProducerOptions,
     ) -> Result<Self, ProducerHeld> {
-        let place = storage.producer_slot().ok_or(ProducerHeld)?;
+        if !storage.take_producer_place() {
+            return Err(ProducerHeld);
+        }
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue {
-                place: Some(place),
-                ..Queue::default()
-            }),
+            queue: Mutex::new(Queue::default()),
             work: Notify::new(),
             idle: Notify::new(),
             next: AtomicU64::new(1),
@@ -591,12 +584,11 @@ impl EventProducer {
     /// answered by `deadline` is answered as it is ended, and whatever of it
     /// does not commit is left to the stop record.
     ///
-    /// `true` says that this call saw the stop and drain complete, which frees
-    /// the writer's producer place. `false` says that it did not: the task had
-    /// to be ended, had stopped on a failure, or had been taken by an earlier
-    /// call. Ending the task is terminal. A unit that the writer had already
-    /// admitted runs on and can still commit, and nothing here waits for it, so
-    /// this writer admits no other producer, then or later.
+    /// `true` says that this call saw the drain complete, and saw it no later
+    /// than `deadline`. `false` says that it did not: the task had to be ended,
+    /// had stopped on a failure, was seen only after `deadline`, or had been
+    /// taken by an earlier call. After `false` a unit that the writer had
+    /// already admitted may still commit, and nothing here waits for it.
     pub(in crate::sqlite) async fn close_by(&self, deadline: Instant) -> bool {
         self.stop();
         let task = self
@@ -607,14 +599,13 @@ impl EventProducer {
         let Some(mut task) = task else {
             return false;
         };
-        let _ = tokio::time::timeout_at(deadline.into(), &mut task).await;
-        // The drain releases the place under this lock when it completes. A
-        // place still here says that it did not, and taking it keeps a task
-        // that is past its deadline from ever releasing it.
-        let unreleased = self.shared.queue().place.take();
+        let waited = tokio::time::timeout_at(deadline.into(), &mut task).await;
+        // The wait polls the task before its timer, so a drain that finished
+        // late still comes back as a success: the clock is read as well.
+        let drained = matches!(waited, Ok(Ok(true))) && Instant::now() <= deadline;
         // Nothing happens to a task that is over.
         task.abort();
-        unreleased.is_none()
+        drained
     }
 
     /// Waiting batches and whether a transaction is in flight, for tests that
@@ -972,8 +963,7 @@ impl Drop for Drain {
     /// otherwise (a panic in the clock or the observer, which the retained write
     /// resumes on this task, or a runtime that is shutting down), every batch
     /// still held is answered now and intake closes, so that no `Submission`
-    /// waits for a task that no longer exists. The writer's place is not given
-    /// back here: only the completed drain in `run` does that.
+    /// waits for a task that no longer exists.
     fn drop(&mut self) {
         let doubtful = {
             let mut queue = self.shared.queue();
@@ -990,7 +980,9 @@ impl Drop for Drain {
 }
 
 impl Drain {
-    async fn run(self) {
+    /// `true`: it ended by the completed drain of a stop. `false`: it stopped
+    /// on a failure.
+    async fn run(self) -> bool {
         let mut alone = false;
         loop {
             let plan = loop {
@@ -1008,12 +1000,7 @@ impl Drain {
                     queue.busy = false;
                     self.shared.idle.notify_waiters();
                     if queue.closed.is_some() && queue.pending.is_empty() {
-                        // The completed stop and drain: the writer has
-                        // answered for everything, so a successor may come.
-                        if let Some(place) = queue.place.take() {
-                            place.release();
-                        }
-                        return;
+                        return true;
                     }
                 }
                 work.await;
@@ -1026,7 +1013,7 @@ impl Drain {
             }
             self.shared.idle.notify_waiters();
             if matches!(flow, Flow::Stop) {
-                return;
+                return false;
             }
         }
     }
@@ -1392,8 +1379,11 @@ pub(super) async fn rows_are_durable(
 
 #[cfg(test)]
 mod tests {
-    //! The planner on its own: no database, so every boundary is exact.
+    //! The planner on its own: no database, so every boundary is exact. The one
+    //! exception is the close that is asked past its deadline, which needs a
+    //! producer's own task.
     use super::*;
+    use crate::sqlite::StorageOptions;
     use orch_core::store::Principal;
     use orch_domain::RunEventType;
 
@@ -1822,6 +1812,38 @@ mod tests {
         const BLOB: usize = MAX_BLOB_BYTES as usize;
         const { assert!(QUEUE_LIMIT_BYTES >= 3 * BLOB) };
         const { assert!(QUEUE_LIMIT_BATCHES * BATCH_FIXED_BYTES < QUEUE_LIMIT_BYTES) };
+    }
+
+    /// A producer on a storage of its own, stopped, its task over: the drain
+    /// has completed before anyone asks.
+    async fn drained() -> (tempfile::TempDir, EventProducer) {
+        let (root, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+        let producer = EventProducer::new(storage, EventProducerOptions::default());
+        producer.stop();
+        let over = || {
+            let task = producer.task.lock().unwrap();
+            task.as_ref().unwrap().is_finished()
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !over() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stopped producer never drained");
+        (root, producer)
+    }
+
+    #[tokio::test]
+    async fn a_finished_drain_seen_past_the_deadline_is_not_reported() {
+        let (_root, late) = drained().await;
+        let passed = Instant::now() - Duration::from_millis(1);
+        assert!(!late.close_by(passed).await);
+        // Stopped the same way and asked in time: the deadline makes the difference.
+        let (_root, timely) = drained().await;
+        let ahead = Instant::now() + Duration::from_secs(20);
+        assert!(timely.close_by(ahead).await);
     }
 
     #[test]

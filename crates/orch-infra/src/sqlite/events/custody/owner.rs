@@ -63,8 +63,8 @@ pub struct CustodyOwner {
 
 impl CustodyOwner {
     /// `writer` must be the writer of `storage`. Needs a Tokio runtime. Outside
-    /// tests only the storage's accessor calls this. Refused while the writer
-    /// has another producer.
+    /// tests only the storage's accessor calls this. Refused once the writer
+    /// has had another producer.
     pub(in crate::sqlite) fn new(
         storage: SqliteStorage,
         writer: WriterHandle,
@@ -107,9 +107,9 @@ impl CustodyOwner {
 
     /// Stop intake and end the producer by `deadline`. What claims hand over
     /// afterwards is covered by gaps. `true`: this call saw the drain complete
-    /// and the writer's producer place is free again. `false`: the producer had
-    /// to be ended or had stopped on a failure, and the writer admits no other
-    /// one (open the storage anew); or an earlier call had taken it.
+    /// no later than `deadline`. `false`: it did not: the producer had to be
+    /// ended, had stopped on a failure, was seen too late, or an earlier call
+    /// had taken it. After either answer the writer admits no other producer.
     pub async fn close(&self, deadline: Instant) -> bool {
         self.producer.close_by(deadline).await
     }
