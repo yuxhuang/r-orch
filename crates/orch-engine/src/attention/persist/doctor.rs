@@ -53,9 +53,11 @@ pub(super) async fn read_open(
 /// failure ends the reading at once.
 ///
 /// `snapshot` gives each attempt an authorized snapshot of its own and that
-/// snapshot's project. `each` adds an item to the attempt's listing. The counts
-/// and the listing returned both come from the attempt that completed; an
-/// abandoned attempt's are dropped whole.
+/// snapshot's project. `each` can see items from an attempt that is later
+/// abandoned. Buffer items in the listing it is given. Writes outside that
+/// listing survive an abandoned attempt and may be repeated on retry.
+/// Publish only the counts and listing returned by `Ok`, which come from the
+/// completed attempt. A failed or dropped walk yields no listing.
 pub(super) async fn read_open_with<S, T>(
     mut snapshot: impl AsyncFnMut() -> Result<(String, S)>,
     mut each: impl FnMut(&mut T, u64, &AttentionFacts),
@@ -842,6 +844,61 @@ mod tests {
                     "{backend} {scope:?}"
                 );
                 assert_eq!(snapshots, 2, "{backend} {scope:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_item_reaches_an_outside_sink_but_is_listed_once() {
+        for backend in ["file", "sqlite"] {
+            let fixture = Fixture::new(backend).await;
+            let store = fixture.storage.as_ref();
+            store
+                .transaction(caller(DAEMON), Lane::Entities, |unit| {
+                    for facts in [data_directory(), workspaces("p1"), workspaces("p2")] {
+                        unit.open_attention(&facts, 0)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            for (lose_first_resume, expected_outside, expected_snapshots) in
+                [(false, &[1, 2, 3][..], 1), (true, &[1, 1, 2, 3][..], 2)]
+            {
+                let mut snapshots = 0;
+                let mut outside = Vec::new();
+                let (counts, listed) = read_open_with(
+                    async || {
+                        snapshots += 1;
+                        let snapshot = store.read(caller(DAEMON)).await?;
+                        let project = snapshot.caller().project.clone();
+                        Ok((
+                            project,
+                            Box::new(ShortPages {
+                                snapshot,
+                                lose_resume: lose_first_resume && snapshots == 1,
+                            }),
+                        ))
+                    },
+                    |listed: &mut Vec<u64>, id, _| {
+                        listed.push(id);
+                        outside.push(id);
+                    },
+                )
+                .await
+                .unwrap();
+
+                assert_eq!(counts, found(3, 3), "{backend}, loss={lose_first_resume}");
+                assert_eq!(listed, [1, 2, 3], "{backend}, loss={lose_first_resume}");
+                assert_eq!(
+                    outside, expected_outside,
+                    "{backend}, loss={lose_first_resume}"
+                );
+                assert_eq!(
+                    snapshots, expected_snapshots,
+                    "{backend}, loss={lose_first_resume}"
+                );
             }
         }
     }
