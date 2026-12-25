@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use orch_core::storage::ContextEntry;
 use orch_core::store::{
     Caller, CommitEvidence, ConfigEntry, Entity, EntityKind, Lane, ReadSnapshot,
-    Result as StoreResult, Storage, StorageExt, WriteWork,
+    Result as StoreResult, Revision, Storage, StorageExt, WriteWork,
 };
 use orch_daemon::ops::OpContext;
 use orch_daemon::ops::authorization::Authority;
@@ -25,7 +25,7 @@ use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
+use orch_proto::frame::{MAX_FRAME_BYTES, RequestId, limits};
 use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
 use orch_proto::v3::page::Cursor;
 use orch_proto::v3::request::RequestFrame3;
@@ -95,6 +95,18 @@ fn task_value(id: &str, text: &str) -> Value {
     })
 }
 
+/// A context row that takes `value` without copying it.
+fn context_row(key: &str, value: String) -> Entity {
+    Entity::Context(ContextEntry {
+        key: key.into(),
+        value,
+        created_at: AT.into(),
+        updated_at: AT.into(),
+        ttl_ms: None,
+        expires_at: None,
+    })
+}
+
 /// One row of `family` whose free text is `text`.
 fn row(family: &str, id: &str, text: &str) -> Entity {
     match family {
@@ -125,14 +137,7 @@ fn row(family: &str, id: &str, text: &str) -> Entity {
                 "status": "preparing", "started_at": AT, "workspace_path": "w", "prompt": text,
             }),
         ),
-        "context" => Entity::Context(ContextEntry {
-            key: id.into(),
-            value: text.into(),
-            created_at: AT.into(),
-            updated_at: AT.into(),
-            ttl_ms: None,
-            expires_at: None,
-        }),
+        "context" => context_row(id, text.into()),
         "message" => Entity::Message(Box::new(Message {
             id: id.into(),
             channel: MessageChannel::Direct,
@@ -979,16 +984,182 @@ async fn p6_a_result_over_the_ceiling_is_refused_by_name() {
     assert_eq!(error.message.as_str(), message);
 }
 
-/// The same refusal from a value SQLite stored and read back: the counted page
-/// before it is whole, and the resumed list and the point read answer alike.
+// The `context.get` body of row `k2`, on either side of the stored value. The
+// revision is one digit wide both before and after the update.
+const BEFORE_VALUE: &[u8] = br#"{"key":"k2","value":""#;
+const AFTER_VALUE: &[u8] = br#"","created_at":"2026-01-10T00:00:00.000Z","updated_at":"2026-01-10T00:00:00.000Z","revision":1}"#;
+/// Control characters, of six encoded bytes each, that fit below the ceiling.
+const CONTROLS: usize = (CEILING - BEFORE_VALUE.len() - AFTER_VALUE.len()) / 6;
+/// Source characters between two block numbers. A block encodes to 196,608
+/// bytes, so every part of 256 KiB holds a block number that no other has.
+const BLOCK: usize = 32_768;
+
+/// The control character at `i`: U+0001, except that each block starts with its
+/// number in three digits, written as U+0010 to U+0019.
+fn control(i: usize) -> u8 {
+    let block = i / BLOCK;
+    match i % BLOCK {
+        0 => 0x10 + (block / 100) as u8,
+        1 => 0x10 + (block / 10 % 10) as u8,
+        2 => 0x10 + (block % 10) as u8,
+        _ => 1,
+    }
+}
+
+/// The controls and then `tail`, in one allocation.
+fn edge_value(tail: &str) -> String {
+    let mut value = Vec::with_capacity(CONTROLS + tail.len());
+    value.resize(CONTROLS, 1);
+    for (block, chars) in value.chunks_mut(BLOCK).enumerate() {
+        for (i, byte) in chars.iter_mut().take(3).enumerate() {
+            *byte = control(block * BLOCK + i);
+        }
+    }
+    value.extend_from_slice(tail.as_bytes());
+    String::from_utf8(value).expect("control characters and ASCII")
+}
+
+/// The length of the whole body when row `k2` holds `value`.
+fn body_len(value: &str) -> usize {
+    let quoted = serde_json::to_string(value).unwrap();
+    BEFORE_VALUE.len() + (quoted.len() - 2) + AFTER_VALUE.len()
+}
+
+/// Fill `out` with `len` bytes, from offset `at`, of the body whose value ends
+/// in `aaaa`. They come from the fixture's recipe and not from an encoder.
+fn expected_body(at: usize, len: usize, out: &mut Vec<u8>) {
+    let controls_at = BEFORE_VALUE.len();
+    let tail_at = controls_at + 6 * CONTROLS;
+    out.clear();
+    while out.len() < len {
+        let position = at + out.len();
+        let escaped;
+        let piece: &[u8] = if position < controls_at {
+            &BEFORE_VALUE[position..]
+        } else if position < tail_at {
+            let i = position - controls_at;
+            let code = control(i / 6);
+            escaped = [b'\\', b'u', b'0', b'0', b'0' + code / 16, b'0' + code % 16];
+            &escaped[i % 6..]
+        } else if position < tail_at + 4 {
+            &b"aaaa"[position - tail_at..]
+        } else {
+            &AFTER_VALUE[position - tail_at - 4..]
+        };
+        out.extend_from_slice(&piece[..piece.len().min(len - out.len())]);
+    }
+}
+
+/// Read the reply of a body exactly at the ceiling, holding one line at a time.
+/// Each decoded part is compared at its own offset, so parts that are moved,
+/// repeated or lost fail even under a digest that matches what was sent. A
+/// failure names a part and an offset and never prints the payload.
+fn check_ceiling_reply(reply: &ReadReply) {
+    let mut lines = reply.lines();
+    let mut expected = Vec::with_capacity(limits::MAX_CHUNK_BYTES);
+    let mut digest = Sha256::new();
+    let (mut parts, mut at, mut split_escapes) = (0u64, 0usize, 0usize);
+    let controls = BEFORE_VALUE.len()..BEFORE_VALUE.len() + 6 * CONTROLS;
+    let summary = loop {
+        let line = lines.next().expect("a terminal line");
+        let (end, line) = line.split_last().expect("a line that is not empty");
+        assert!(
+            *end == b'\n' && !line.contains(&b'\n'),
+            "line {parts} does not end in its only LF"
+        );
+        assert!(line.len() <= MAX_FRAME_BYTES, "line {parts} is oversized");
+        let frame: Value = serde_json::from_slice(line).unwrap();
+        if frame.get("part").is_none() {
+            assert!(line.len() < 512, "a last line of {} bytes", line.len());
+            break frame;
+        }
+        assert_eq!(frame["id"], 7, "part {parts}");
+        assert_eq!(frame["part"]["n"], parts);
+        assert_eq!(frame["part"]["kind"], "result_chunk", "part {parts}");
+        let data = frame["part"]["data"].as_str().expect("base64 text");
+        let span = STANDARD.decode(data).expect("standard base64");
+        assert!(
+            !span.is_empty() && span.len() <= limits::MAX_CHUNK_BYTES,
+            "part {parts} carries {} bytes",
+            span.len()
+        );
+        assert!(
+            at + span.len() <= CEILING,
+            "part {parts} passes the ceiling"
+        );
+        if controls.contains(&at) && !(at - controls.start).is_multiple_of(6) {
+            split_escapes += 1;
+        }
+        expected_body(at, span.len(), &mut expected);
+        assert!(
+            span == expected,
+            "part {parts} differs at body offset {}",
+            at + span
+                .iter()
+                .zip(&expected)
+                .take_while(|(got, want)| got == want)
+                .count()
+        );
+        digest.update(&span);
+        at += span.len();
+        parts += 1;
+    };
+    assert!(lines.next().is_none(), "a line follows the last frame");
+    assert!(parts > 1, "{parts} parts");
+    assert!(split_escapes > 0, "no part starts inside an escape");
+    assert_eq!(at, CEILING);
+    let sha256: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        summary,
+        json!({
+            "id": 7,
+            "ok": {"streamed": true, "encoding": "json_utf8", "bytes": CEILING, "sha256": sha256},
+            "commit_seq": SEQ,
+        })
+    );
+}
+
+/// A value SQLite stored and read back is answered in parts when its body is
+/// exactly at the ceiling. One encoded byte more, in as many stored bytes, is
+/// refused by name: the counted page before it is whole, and the resumed list
+/// and the point read answer alike.
 #[tokio::test]
 async fn p6_sqlite_context_refuses_an_over_ceiling_value_by_name() {
-    let over = "\u{1}".repeat(CEILING / 6 + 1);
+    let exact = edge_value("aaaa");
+    // The quote is one stored byte, as `a` is, and two on the wire.
+    let over = edge_value("aaa\"");
+    assert_eq!((BEFORE_VALUE.len(), AFTER_VALUE.len()), (21, 95));
+    assert_eq!(CONTROLS, 16_777_196);
+    assert_eq!((exact.len(), over.len()), (16_777_200, 16_777_200));
+    assert_eq!(body_len(&exact), CEILING);
+    assert_eq!(body_len(&over), CEILING + 1);
+
     let db = db(vec![
         row("context", "k1", "small"),
-        row("context", "k2", &over),
+        context_row("k2", exact),
     ])
     .await;
+    let get = request("context.get", json!({"key": "k2"}), 7);
+    check_ceiling_reply(
+        &get_as(&db.storage, &me(), &get, SEQ)
+            .await
+            .expect("a body at the ceiling is answered"),
+    );
+
+    let replacement = context_row("k2", over);
+    let revision = db
+        .storage
+        .transaction(me(), Lane::Entities, move |unit| {
+            unit.update(replacement, Revision::ONE)
+                .map(|record| record.revision.get())
+        })
+        .await
+        .unwrap();
+    assert_eq!(revision, 2);
 
     // A limit of one keeps the oversized row out of the first page's encoding.
     let first = answer(
@@ -1004,9 +1175,13 @@ async fn p6_sqlite_context_refuses_an_over_ceiling_value_by_name() {
     assert!(!cursor.is_empty());
 
     let next = list("context.list", 1, Some(cursor));
-    let resumed = list_as(&db.storage, &me(), &next).await.unwrap_err();
-    let get = request("context.get", json!({"key": "k2"}), 7);
-    let point = get_as(&db.storage, &me(), &get, SEQ).await.unwrap_err();
+    // `unwrap_err` would print the whole reply that it did not expect.
+    let Err(resumed) = list_as(&db.storage, &me(), &next).await else {
+        panic!("the resumed list answered over the ceiling");
+    };
+    let Err(point) = get_as(&db.storage, &me(), &get, SEQ).await else {
+        panic!("the point read answered over the ceiling");
+    };
     let refusal = (
         ErrorCode::General,
         1,
