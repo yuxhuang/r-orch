@@ -619,6 +619,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_malformed_continuation_is_the_answer_without_a_restart() {
+        let cases = [
+            ("repeated id", page(vec![row(2, data_directory())], None)),
+            (
+                "cursor off the last item",
+                page(vec![row(3, workspaces("p1"))], next(DAEMON, 4)),
+            ),
+        ];
+        for (case, second) in cases {
+            // The last page is what a restarted attempt would read: publishing
+            // it would call a queue clean after a blocking item was delivered.
+            let source = Scripted::new([
+                page(vec![row(2, data_directory())], next(DAEMON, 2)),
+                second,
+                page(vec![], None),
+            ]);
+
+            let (result, snapshots) = restarting(&source).await;
+
+            assert!(
+                matches!(result, Err(StoreError::InvalidCursor)),
+                "{case}: {result:?}"
+            );
+            assert_eq!(snapshots, 1, "{case}");
+            assert_eq!(source.requests.lock().unwrap().len(), 2, "{case}");
+        }
+    }
+
+    #[tokio::test]
     async fn only_a_lost_continuation_is_restarted() {
         let first = || page(vec![row(2, data_directory())], next(DAEMON, 2));
         let cases = [
@@ -814,6 +843,181 @@ mod tests {
                 );
                 assert_eq!(snapshots, 2, "{backend} {scope:?}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_snapshot_that_loses_its_continuation_gives_no_reading() {
+        for backend in ["file", "sqlite"] {
+            let fixture = Fixture::new(backend).await;
+            let store = fixture.storage.as_ref();
+            store
+                .transaction(caller(DAEMON), Lane::Entities, |unit| {
+                    unit.open_attention(&data_directory(), 0)?;
+                    unit.open_attention(&workspaces("p1"), 0)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let held = ShortPages {
+                snapshot: store.read(caller(DAEMON)).await.unwrap(),
+                lose_resume: true,
+            };
+            let mut delivered = Vec::new();
+
+            let result = read_open(&held, |id, _| delivered.push(id)).await;
+
+            assert!(
+                matches!(result, Err(StoreError::InvalidCursor)),
+                "{backend}: {result:?}"
+            );
+            assert_eq!(delivered, [1], "{backend}");
+        }
+    }
+
+    // `read_open` takes a whole snapshot, so `ShortPages` hands every required
+    // read to the snapshot it wraps.
+    #[async_trait]
+    impl ReadSnapshot for ShortPages {
+        fn caller(&self) -> &Caller {
+            self.snapshot.caller()
+        }
+
+        async fn get(
+            &self,
+            kind: orch_core::store::EntityKind,
+            id: &str,
+        ) -> Result<Option<orch_core::store::Record>> {
+            self.snapshot.get(kind, id).await
+        }
+
+        async fn list(
+            &self,
+            filter: &orch_core::store::Filter,
+            page: &orch_core::store::PageRequest,
+        ) -> Result<orch_core::store::Page<orch_core::store::Record>> {
+            self.snapshot.list(filter, page).await
+        }
+    }
+
+    #[async_trait]
+    impl orch_core::store::finish::FinishRead for ShortPages {
+        async fn read_run_usage(&self, run: &str) -> Result<Option<orch_core::RunUsage>> {
+            self.snapshot.read_run_usage(run).await
+        }
+
+        async fn read_run_result(
+            &self,
+            run: &str,
+        ) -> Result<Option<orch_core::store::finish::RunResult>> {
+            self.snapshot.read_run_result(run).await
+        }
+
+        async fn read_totals(&self) -> Result<orch_core::store::finish::ProjectTotals> {
+            self.snapshot.read_totals().await
+        }
+    }
+
+    #[async_trait]
+    impl orch_core::store::retries::stream::RetryTextRead for ShortPages {
+        async fn read_retry_text(
+            &self,
+            after: Option<&orch_core::store::retries::RetryCursor>,
+            limit: usize,
+            sink: Box<dyn orch_core::store::retries::stream::RetryTextSink>,
+            cancellation: tokio_util::sync::CancellationToken,
+        ) -> std::result::Result<
+            orch_core::store::retries::stream::RetryTextPage,
+            orch_core::store::retries::stream::RetryStreamError,
+        > {
+            self.snapshot
+                .read_retry_text(after, limit, sink, cancellation)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl orch_core::store::events::EventRead for ShortPages {
+        async fn read_events(
+            &self,
+            run: &str,
+            after_seq: u64,
+            limit: usize,
+        ) -> Result<Vec<orch_core::store::events::SequencedEvent>> {
+            self.snapshot.read_events(run, after_seq, limit).await
+        }
+
+        async fn read_events_tail(
+            &self,
+            run: &str,
+            count: usize,
+        ) -> Result<Vec<orch_core::store::events::SequencedEvent>> {
+            self.snapshot.read_events_tail(run, count).await
+        }
+
+        async fn read_event_gaps(
+            &self,
+            run: &str,
+        ) -> Result<Vec<orch_core::store::events::EventGap>> {
+            self.snapshot.read_event_gaps(run).await
+        }
+    }
+
+    impl orch_core::store::expiry::ExpiryRead for ShortPages {}
+
+    #[async_trait]
+    impl orch_core::store::intents::IntentRead for ShortPages {
+        async fn read_intent(&self, id: u64) -> Result<Option<orch_core::store::intents::Intent>> {
+            self.snapshot.read_intent(id).await
+        }
+
+        async fn read_pending_intents(
+            &self,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<orch_core::store::intents::Intent>> {
+            self.snapshot.read_pending_intents(after, limit).await
+        }
+    }
+
+    #[async_trait]
+    impl orch_core::store::leases::LeaseRead for ShortPages {
+        async fn read_lease(&self, task: &str) -> Result<Option<orch_core::store::leases::Lease>> {
+            self.snapshot.read_lease(task).await
+        }
+
+        async fn read_agent_lease(
+            &self,
+            agent: &str,
+        ) -> Result<Option<orch_core::store::leases::Lease>> {
+            self.snapshot.read_agent_lease(agent).await
+        }
+
+        async fn read_leases(&self) -> Result<Vec<orch_core::store::leases::Lease>> {
+            self.snapshot.read_leases().await
+        }
+    }
+
+    #[async_trait]
+    impl orch_core::store::retries::RetryRead for ShortPages {
+        async fn read_retry(&self, task: &str) -> Result<Option<orch_core::store::retries::Retry>> {
+            self.snapshot.read_retry(task).await
+        }
+
+        async fn read_due_retries(
+            &self,
+            now_ms: i64,
+            limit: usize,
+        ) -> Result<Vec<orch_core::store::retries::Retry>> {
+            self.snapshot.read_due_retries(now_ms, limit).await
+        }
+
+        async fn read_retries(
+            &self,
+            after: Option<&orch_core::store::retries::RetryCursor>,
+            limit: usize,
+        ) -> Result<orch_core::store::retries::RetryPage> {
+            self.snapshot.read_retries(after, limit).await
         }
     }
 
