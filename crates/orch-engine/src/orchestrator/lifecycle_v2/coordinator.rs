@@ -447,6 +447,10 @@ pub(super) struct Control {
     /// lease or label can stand in for it.
     supervision: std::sync::Mutex<Option<super::assembly::Supervision>>,
     live: std::sync::Mutex<LiveEvents>,
+    /// The run's retained output and the lease it arrives under, from before
+    /// the startup gate unlocks, for R37 to settle before it releases that
+    /// lease.
+    retained: std::sync::Mutex<Option<(Lease, Collector)>>,
     #[cfg(test)]
     seams: Seams,
 }
@@ -628,12 +632,25 @@ impl Control {
             phase: std::sync::Mutex::new(ControlPhase::Open),
             supervision: std::sync::Mutex::new(None),
             live: std::sync::Mutex::new(LiveEvents::default()),
+            retained: std::sync::Mutex::new(None),
             #[cfg(test)]
             seams: Seams::default(),
         }
     }
     pub(super) fn cancellation(&self) -> &CancellationToken {
         &self.token
+    }
+
+    fn retain(&self, lease: Lease, collector: Collector) {
+        *self.retained.lock().unwrap_or_else(|e| e.into_inner()) = Some((lease, collector));
+    }
+
+    fn retained(&self) -> Option<(Lease, Collector)> {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(lease, collector)| (lease.clone(), collector.share()))
     }
 
     #[cfg(test)]
@@ -926,6 +943,10 @@ pub(super) struct ClaimGate {
 
 type Controls = Arc<std::sync::Mutex<BTreeMap<String, Arc<Control>>>>;
 
+/// Takes a run into the retained writer at the high its counter resumes at.
+pub(super) type Retainer =
+    Arc<dyn Fn(&Caller, &Lease, u64) -> orch_core::store::Result<Collector> + Send + Sync>;
+
 pub(super) struct Runtime {
     #[cfg(test)]
     bound_test: Option<Arc<tests::BoundProbe>>,
@@ -949,6 +970,9 @@ pub(super) struct Runtime {
 #[derive(Default)]
 struct Continuations {
     controls: Controls,
+    /// Makes a run's collector over the storage's retained writer (T16). Only
+    /// an inactive composition sets it; without it a collector uses the port.
+    retainer: std::sync::OnceLock<Retainer>,
     /// Workers whose failed supervision may have lost the lease before proving reap.
     reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -970,6 +994,9 @@ struct Continuations {
     /// Read-held by each mail task until its write has settled and its event
     /// is out, so `shutdown` can wait for one its worker stopped waiting for.
     mail_writes: Arc<tokio::sync::RwLock<()>>,
+    /// Read-held by each R37 release until its cut has its end, so `shutdown`
+    /// can wait for one its caller stopped waiting for.
+    releases: Arc<tokio::sync::RwLock<()>>,
 }
 /// One completion's place in `Continuations::completions_waiting`.
 struct AwaitingGate<'a>(&'a tokio::sync::watch::Sender<usize>);
@@ -1571,6 +1598,38 @@ impl Runtime {
             .get(task)?
             .supervision()
     }
+    /// Every run that starts from here on retains its output through
+    /// `retainer`. The first call decides.
+    pub(super) fn retain_through(&self, retainer: Retainer) {
+        let _ = self.continuations.retainer.set(retainer);
+    }
+    /// R37 for a task that this runtime may be running: the run's retained
+    /// output is settled before the cancel releases its lease. `gate` is the
+    /// transition gate, which the release keeps until it has its answer, also
+    /// when this caller stops waiting.
+    pub(super) async fn cancel_retained(
+        &self,
+        gate: tokio::sync::OwnedMutexGuard<()>,
+        cancellation: Arc<super::cancel::Transaction>,
+        request: super::cancel::Request,
+    ) -> orch_core::store::Result<super::cancel::Outcome> {
+        let releasing = self.continuations.releases.clone().read_owned().await;
+        // Read under that hold: `shutdown` closes before it waits for it.
+        if self.closed.load(Ordering::Acquire) {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "the coordinator is stopping".to_owned(),
+            )));
+        }
+        let retained = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&request.task)
+            .and_then(|control| control.retained());
+        cancellation
+            .apply_owned((gate, releasing), request, retained)
+            .await
+    }
     pub(super) fn live_events(
         &self,
         task: &str,
@@ -1623,6 +1682,7 @@ impl Runtime {
         report.stopping = true;
         // Every worker is joined, so no new mail task can start.
         drop(self.continuations.mail_writes.write().await);
+        drop(self.continuations.releases.write().await);
         match self.finish.shutdown().await {
             Ok(finish) => report.finish = finish,
             Err(_) => report.failed += 1,
@@ -1942,6 +2002,7 @@ async fn execute(
         .as_ref()
         .map(|authority| authority.fence(deps.storage.clone()));
     let completions_waiting = &continuations.completions_waiting;
+    let retainer = continuations.retainer.get().cloned();
     let gate = StartingChild {
         _gate: gate,
         control: &control,
@@ -1987,6 +2048,7 @@ async fn execute(
             let deps = deps.clone();
             let token = token.clone();
             let control = control.clone();
+            let retainer = retainer.clone();
             async move {
                 let (Entity::Task(task), Entity::Agent(agent)) =
                     (&prepared.task.entity, &prepared.agent.entity)
@@ -2013,8 +2075,11 @@ async fn execute(
                     0,
                 )
                 .await?;
-                *prepared_collector.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Collector::new(numbers);
+                let collector = match &retainer {
+                    Some(retainer) => retainer(&deps.caller, &prepared.lease, numbers.last())?,
+                    None => Collector::new(numbers),
+                };
+                *prepared_collector.lock().unwrap_or_else(|e| e.into_inner()) = collector;
                 let workspace = deps
                     .workspace
                     .prepare_for_task(task, agent, &deps.config)
@@ -2203,6 +2268,20 @@ async fn execute(
             session: crate::peer_facade::inbound::session_of(&task).map(str::to_owned),
         },
     );
+    let mut collector = std::mem::take(&mut *collector.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    if let Some(sequence) = control
+        .seams
+        .ordinary_collector_sequence
+        .lock()
+        .unwrap()
+        .take()
+    {
+        collector = Collector::after(sequence);
+    }
+    // Before the gate unlocks: an R37 admitted from here on finds the run's
+    // collector, also before the mail is acknowledged.
+    control.retain(lease.clone(), collector.share());
     gate.release();
     let supervision_started = tokio::time::Instant::now();
     let mail = std::mem::take(&mut *mail.lock().unwrap_or_else(|e| e.into_inner()));
@@ -2255,17 +2334,6 @@ async fn execute(
         control.hold_reap_admission();
         #[cfg(test)]
         Control::start_barrier(&control.seams.after_acknowledgement_failure).await;
-    }
-    let mut collector = std::mem::take(&mut *collector.lock().unwrap_or_else(|e| e.into_inner()));
-    #[cfg(test)]
-    if let Some(sequence) = control
-        .seams
-        .ordinary_collector_sequence
-        .lock()
-        .unwrap()
-        .take()
-    {
-        collector = Collector::after(sequence);
     }
     #[cfg(test)]
     {
@@ -2489,12 +2557,14 @@ async fn execute(
                     event_type: event.kind.to_run_event_type(),
                     data: event.data,
                 };
-                collector.push(event.clone())?;
-                control
-                    .live
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(collector.last_sequence(), &event);
+                // A line behind R37's cut has no number to show it under.
+                if let Some(seq) = collector.keep(event.clone())? {
+                    control
+                        .live
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(seq, &event);
+                }
             }
         }
     }

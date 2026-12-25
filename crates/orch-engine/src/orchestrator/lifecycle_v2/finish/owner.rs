@@ -158,6 +158,10 @@ struct State {
     workspace_intents: BTreeMap<String, WorkspaceDisposal>,
     settled: BTreeMap<String, Settled>,
     volatile: BTreeMap<String, Volatile>,
+    /// The submitters of finishes that still owe a retained claim's settlement.
+    /// Holding one keeps its record from every retry of this owner, which would
+    /// publish it and release the run without its events.
+    unsettled: Vec<Arc<()>>,
     parked: BTreeMap<BudgetKey, Parked>,
     /// E386 protected refusals by run, lineage and epoch, with the refusing
     /// write's error. This process neither submits nor retires these records
@@ -446,6 +450,14 @@ impl Owner {
             && !state.workspace_intents.contains_key(&record.run)
     }
 
+    /// Leaves no room to admit a finish until the permits are dropped.
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) async fn fill_queue(
+        &self,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        self.capacity.clone().acquire_many_owned(32).await.unwrap()
+    }
+
     /// Only an ended/reaped supervisor may submit a finish. The trusted daemon
     /// generation supplies current_lineage; it is not inferred from caller data.
     pub(in crate::orchestrator::lifecycle_v2) async fn submit(
@@ -524,6 +536,11 @@ impl Owner {
                     submitter: Arc::downgrade(&submitter),
                 });
             state.report.active += 1;
+            // Seal, confirmed settlement, then release: until the second, the
+            // record stays held, also if its worker is lost.
+            if collector.owes_settlement() {
+                state.unsettled.push(submitter.clone());
+            }
         }
         let owner = self.clone();
         let (send, receive) = oneshot::channel();
@@ -532,17 +549,29 @@ impl Owner {
             let _serial = owner.serial.lock().await;
             // Release ownership before unlocking serial, including on unwind.
             let _submitter = submitter;
-            collector
+            if !collector
                 .drain(owner.storage.as_ref(), owner.caller.clone(), &mut record)
-                .await;
-            owner
-                .state
-                .lock()
                 .await
-                .volatile
-                .get_mut(&record.run)
-                .expect("admitted record")
-                .record = record.clone();
+            {
+                // Unconfirmed: the record stays unpublished and the run owned.
+                let mut state = owner.state.lock().await;
+                state.report.active -= 1;
+                state.report.last_error = Some(Failure::Storage);
+                state.report.recovery_required = true;
+                let _ = send.send(Err(Failure::Storage));
+                return;
+            }
+            {
+                let mut state = owner.state.lock().await;
+                state
+                    .unsettled
+                    .retain(|held| !Arc::ptr_eq(held, &_submitter));
+                state
+                    .volatile
+                    .get_mut(&record.run)
+                    .expect("admitted record")
+                    .record = record.clone();
+            }
             let result = owner.live(record).await;
             let mut state = owner.state.lock().await;
             state.report.active -= 1;
@@ -563,6 +592,8 @@ impl Owner {
         collector: super::collector::Collector,
         failure: Failure,
     ) -> OwnedResult<Disposition> {
+        collector.flushed().await;
+        let owes = collector.owes_settlement();
         collector.capture_loss(&mut record);
         let mut state = self.state.lock().await;
         if let Some(old) = state.volatile.get(&record.run)
@@ -570,7 +601,7 @@ impl Owner {
         {
             return Err(Failure::Spool(SpoolError::Conflict));
         }
-        state
+        let pending = state
             .volatile
             .entry(record.run.clone())
             .or_insert(Volatile {
@@ -579,6 +610,13 @@ impl Owner {
                 published: false,
                 submitter: Weak::new(),
             });
+        // The refused finish drops its collector, and with it the lines no
+        // claim holds yet: with no confirmed settlement the run stays owned.
+        if owes && pending.submitter.strong_count() == 0 {
+            let held = Arc::new(());
+            pending.submitter = Arc::downgrade(&held);
+            state.unsettled.push(held);
+        }
         state.report.recovery_required = true;
         state.report.last_error = Some(failure);
         Err(failure)

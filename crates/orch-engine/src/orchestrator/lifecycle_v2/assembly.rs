@@ -9,23 +9,28 @@ use orch_core::{
     storage::ConfigStore,
     store::{
         Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, ReadSnapshot,
-        Record, Storage, StoreError, UnitOfWork,
+        Record, Storage, StoreError, UnitOfWork, leases::Lease,
     },
     template::{GoalContext, GoalTaskRow, RetryContext},
     workspace::TaskWorkspaceManager,
 };
 use orch_domain::{Agent, AgentConfig, OrchestratorConfig, PromptMode, RunStatus, Task};
+use orch_infra::sqlite::{CustodyClaim, RefusedRows, SqliteStorage};
 use orch_infra::template::{
     BuildPromptOptions, build_eco_prompt_context, build_prompt_context, render_prompt,
 };
 
 use super::coordinator::{self, Dependencies};
+use super::finish::collector::Collector;
 use super::{cancel, pause};
 use crate::container::{
     RetryDiagnosticScratch,
     finish_spool::port::FinishSpool,
     held_launch::Factory,
     restart_authority::{Authority, RenewError},
+};
+use crate::orchestrator::collect::custody::{
+    ClaimCustody, CustodyBudget, CustodyInventory, Handover, Refused,
 };
 
 pub(crate) struct TrustedNormalSource {
@@ -40,9 +45,73 @@ pub struct Request {
     pub explicit: bool,
 }
 
+/// The custody owner's claim as the engine's handle to it (T16).
+struct RetainedClaim {
+    claim: CustodyClaim,
+    project: String,
+    lease: Lease,
+}
+
+#[async_trait::async_trait]
+impl ClaimCustody for RetainedClaim {
+    fn number(&mut self) -> Option<u64> {
+        self.claim.number()
+    }
+
+    fn submit(&mut self, fragment: Handover) -> Result<(), Box<Refused>> {
+        match fragment {
+            Handover::Rows(rows) => self.claim.rows(rows).map_err(|refused| {
+                let RefusedRows { error, rows } = *refused;
+                Box::new(Refused {
+                    error,
+                    fragment: Handover::Rows(rows),
+                })
+            }),
+            Handover::Lost(gap) => self.claim.lost(gap).map_err(|error| {
+                Box::new(Refused {
+                    error,
+                    fragment: Handover::Lost(gap),
+                })
+            }),
+        }
+    }
+
+    fn seal(&mut self) -> orch_core::store::Result<()> {
+        self.claim.seal(&self.project, &self.lease)
+    }
+
+    async fn settled(&mut self) -> orch_core::store::Result<()> {
+        self.claim.settled().await
+    }
+}
+
+/// Each run takes its claim from the storage's one owner, under one budget.
+/// Nothing here closes that owner: the ordered stop does.
+pub(super) fn retainer(storage: SqliteStorage) -> coordinator::Retainer {
+    let budget = CustodyBudget::default();
+    Arc::new(
+        move |caller: &Caller, lease: &Lease, high: u64| -> orch_core::store::Result<Collector> {
+            let owner = storage.custody_owner().map_err(|_| {
+                StoreError::Backend(orch_core::Error::other(
+                    "the retained writer is unavailable".to_owned(),
+                ))
+            })?;
+            let claimed = RetainedClaim {
+                claim: owner.claim(caller, lease, high)?,
+                project: caller.project.clone(),
+                lease: lease.clone(),
+            };
+            Ok(Collector::retaining(
+                CustodyInventory::new(caller, lease, &budget, high, Box::new(claimed)),
+                high,
+            ))
+        },
+    )
+}
+
 pub(crate) struct Lifecycle {
     inner: coordinator::Runtime,
-    cancellation: cancel::Transaction,
+    cancellation: Arc<cancel::Transaction>,
     pause: pause::Transaction,
 }
 
@@ -56,8 +125,11 @@ impl Lifecycle {
         caller: Caller,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let cancellation =
-            cancel::Transaction::new(authority.clone(), caller.clone(), clock.clone());
+        let cancellation = Arc::new(cancel::Transaction::new(
+            authority.clone(),
+            caller.clone(),
+            clock.clone(),
+        ));
         let pause = pause::Transaction::new(authority, caller, clock);
         Self {
             inner,
@@ -509,8 +581,11 @@ impl Lifecycle {
         authority: Arc<Authority>,
         inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
     ) -> orch_core::Result<Self> {
-        let cancellation =
-            cancel::Transaction::new(authority.clone(), caller.clone(), clock.clone());
+        let cancellation = Arc::new(cancel::Transaction::new(
+            authority.clone(),
+            caller.clone(),
+            clock.clone(),
+        ));
         let pause = pause::Transaction::new(authority.clone(), caller.clone(), clock.clone());
         let deps = Dependencies {
             storage,
@@ -560,12 +635,20 @@ impl Lifecycle {
         &self,
         request: cancel::Request,
     ) -> Result<cancel::Outcome, cancel::Error> {
-        let _gate = match self.inner.admit_transition().await {
+        let gate = match self.inner.admit_transition().await {
             Ok(Ok(gate)) => gate,
             Ok(Err(_)) => return Ok(cancel::Outcome::RecoveryPending),
             Err(error) => return Err(cancel::Error::Admission(error.into())),
         };
-        Ok(self.cancellation.apply(request).await?)
+        Ok(self
+            .inner
+            .cancel_retained(gate, self.cancellation.clone(), request)
+            .await?)
+    }
+    /// Compose the storage's one retained writer into the runs that start from
+    /// here on (T16). Inactive: nothing in production calls it.
+    pub(in crate::orchestrator) fn retain_in(&self, storage: SqliteStorage) {
+        self.inner.retain_through(retainer(storage));
     }
     /// Inactive R38 entry, admitted as `cancel_unleased` is: parked finishes
     /// settle first and no dispatch is admitted until the writer replies.

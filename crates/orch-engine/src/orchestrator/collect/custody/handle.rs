@@ -9,21 +9,21 @@ use orch_core::store::{Result, StoreError};
 use super::buffer::{ClaimBuffer, Held, Loss, Piece};
 
 /// The next fragment of a claim in number order.
-pub(super) enum Handover {
+pub(in crate::orchestrator) enum Handover {
     Rows(Vec<SequencedEvent>),
     Lost(EventGap),
 }
 
 /// A refusal made before the owner took anything: the fragment comes back as it
 /// was handed over.
-pub(super) struct Refused {
-    pub(super) error: StoreError,
-    pub(super) fragment: Handover,
+pub(in crate::orchestrator) struct Refused {
+    pub(in crate::orchestrator) error: StoreError,
+    pub(in crate::orchestrator) fragment: Handover,
 }
 
 /// One claim in the custody owner.
 #[async_trait]
-pub(super) trait ClaimCustody: Send {
+pub(in crate::orchestrator) trait ClaimCustody: Send {
     /// The run's next number. `None` once no further number is given.
     fn number(&mut self) -> Option<u64>;
 

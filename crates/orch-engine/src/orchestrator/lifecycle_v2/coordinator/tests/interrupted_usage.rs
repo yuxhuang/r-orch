@@ -9,11 +9,18 @@
 //! is `read_run_usage`, `read_totals` and the leases after the coordinator's
 //! own finish, and again after the same dispatch key is replayed.
 //!
+//! The R37 scenes also keep the run's events: a line seen live before the
+//! cancel is stored once under its number on both stores (E534).
+//!
 //! A scenario failure is reported before shutdown. Cleanup independently
 //! checks the coordinator, the original child's reap proof, admission idle
 //! and (for SQLite) the storage worker join.
 
 use super::*;
+use crate::orchestrator::collect::custody::{
+    ClaimCustody, CustodyBudget, CustodyInventory, Handover, Refused,
+};
+use orch_core::store::events::EventGap;
 use std::future::Future;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -54,6 +61,9 @@ enum Interrupt {
     Stop,
     /// The R37 cancel of the task, committed while the run holds its claim.
     Cancel,
+    /// The same cancel before the released child's mail is acknowledged, with
+    /// an empty mailbox.
+    CancelEarly,
     LateCancel(WriterExit),
 }
 
@@ -119,6 +129,7 @@ const SILENT: &str =
 #[derive(Debug, PartialEq)]
 pub(super) struct Landed {
     pub(super) events: Vec<SequencedEvent>,
+    gaps: Vec<EventGap>,
     pub(super) status: RunStatus,
     pub(super) error: Option<String>,
     revision: orch_core::store::Revision,
@@ -222,6 +233,7 @@ async fn read(storage: &dyn Storage) -> Check<Landed> {
     }
     Ok(Landed {
         events,
+        gaps: stored("read run event gaps", view.read_event_gaps(RUN).await)?,
         status: run.status,
         error: run.error.clone(),
         revision,
@@ -334,7 +346,9 @@ async fn run_with_attempts(
     // Only the cancel transaction needs a restart authority. The file kind
     // then has a native store of its own, so every access goes through this.
     let held = match interrupt {
-        Interrupt::Cancel | Interrupt::LateCancel(_) => Some(steady_authority(&f, kind).await),
+        Interrupt::Cancel | Interrupt::CancelEarly | Interrupt::LateCancel(_) => {
+            Some(steady_authority(&f, kind).await)
+        }
         _ => None,
     };
     let storage = held
@@ -408,6 +422,9 @@ async fn run_with_attempts(
     let (proof_tx, mut proof_rx) = oneshot::channel();
     let (supervision_tx, mut supervision_rx) = tokio::sync::mpsc::unbounded_channel();
     let (finish_tx, mut finish_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reached_tx, reached_rx) = oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = oneshot::channel::<()>();
+    let early = (interrupt == Interrupt::CancelEarly).then_some((reached_tx, resume_rx));
     let runtime = async {
         let lineage = lineage?;
         let dependencies = Dependencies {
@@ -435,11 +452,16 @@ async fn run_with_attempts(
             None => Runtime::new(dependencies, ports.spool, lineage),
         }
         .map_err(|_| "construct coordinator failed".to_owned())?;
+        // The SQLite cancel scenes retain through the storage's one writer.
+        if let (Some(_), Some(sql)) = (&held, &f.sqlite) {
+            runtime.retain_through(super::super::super::assembly::retainer(sql.clone()));
+        }
         let probe = Arc::new(BoundProbe::default());
         probe.controls.lock().unwrap().insert(
             TASK.into(),
             Box::new(move |control| {
                 *control.seams.original_proof.lock().unwrap() = Some(proof_tx);
+                *control.seams.before_acknowledgement.lock().unwrap() = early;
                 if late.is_some() {
                     *control.seams.supervision_events.lock().unwrap() = Some(supervision_tx);
                 }
@@ -474,16 +496,31 @@ async fn run_with_attempts(
         )
         .await?
         .map_err(|_| "dispatch failed".to_owned())?;
+        let mut witnessed = None;
         if matches!(interrupt, Interrupt::Stop | Interrupt::Cancel) {
-            within("the child's report", STAGE_WAIT, async {
-                while !runtime.live_events(TASK, RUN).iter().any(is_up) {
+            let seen = within("the child's report", STAGE_WAIT, async {
+                loop {
+                    let live = runtime.live_events(TASK, RUN);
+                    if let Some(seen) = live.into_iter().find(is_up) {
+                        break seen;
+                    }
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
             .await?;
+            witnessed = Some(seen);
         }
         if interrupt == Interrupt::Stop && !runtime.cancel(TASK).await {
             return Err("the run refused its cancel".into());
+        }
+        if interrupt == Interrupt::CancelEarly {
+            within(
+                "the released child before its acknowledgement",
+                STAGE_WAIT,
+                reached_rx,
+            )
+            .await?
+            .map_err(|_| "the run never reached its acknowledgement".to_owned())?;
         }
         let mut original = None;
         let mut unchanged = None;
@@ -527,8 +564,30 @@ async fn run_with_attempts(
                 return Err("no original claim at the release boundary".into());
             }
         }
+        let mut retained = None;
         if let Some(held) = &held {
+            retained = runtime
+                .cancels
+                .lock()
+                .unwrap()
+                .get(TASK)
+                .and_then(|control| control.retained());
+            if retained.is_none() {
+                return Err("the running child has no retained output".into());
+            }
             cancel_claimed(runtime, held).await?;
+        }
+        if interrupt == Interrupt::CancelEarly {
+            // The report is in the pipe before the worker goes on to read.
+            within("the child's report is written", STAGE_WAIT, async {
+                while !bin.join("printed").is_file() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await?;
+            resume_tx
+                .send(())
+                .map_err(|_| "the run left its acknowledgement".to_owned())?;
         }
         if let Some(exit) = late {
             let before = read(storage.as_ref()).await?;
@@ -594,12 +653,14 @@ async fn run_with_attempts(
         // A cancelled task's finish only fills in the run's usage, and the
         // worker answers that its run was cancelled.
         let finished = match completion.as_ref() {
-            Ok(Outcome::Cancelled) => {
-                matches!(interrupt, Interrupt::Cancel | Interrupt::LateCancel(_))
-            }
-            Ok(Outcome::Finished(Disposition::Committed)) => {
-                !matches!(interrupt, Interrupt::Cancel | Interrupt::LateCancel(_))
-            }
+            Ok(Outcome::Cancelled) => matches!(
+                interrupt,
+                Interrupt::Cancel | Interrupt::CancelEarly | Interrupt::LateCancel(_)
+            ),
+            Ok(Outcome::Finished(Disposition::Committed)) => !matches!(
+                interrupt,
+                Interrupt::Cancel | Interrupt::CancelEarly | Interrupt::LateCancel(_)
+            ),
             _ => false,
         };
         if !finished {
@@ -608,6 +669,18 @@ async fn run_with_attempts(
         let report = owned_within(kind, "drain", STAGE_WAIT, runtime.drain(), &mut retain).await?;
         if (report.completed, report.failed) != (1, 0) {
             return Err(format!("unexpected drain report: {report:?}"));
+        }
+        if let Some((_, collector)) = &retained
+            && collector.inventory() != 0
+        {
+            return Err("the finished run's output is still held in memory".into());
+        }
+        if interrupt == Interrupt::CancelEarly
+            && retained
+                .as_ref()
+                .is_none_or(|(_, collector)| collector.last_sequence() != 0)
+        {
+            return Err("a line was numbered after the cancel".into());
         }
         let settled = owned_within(
             kind,
@@ -683,7 +756,7 @@ async fn run_with_attempts(
             &mut retain,
         )
         .await??;
-        Ok((settled, replayed))
+        Ok((settled, replayed, witnessed))
     }
     .await;
 
@@ -765,6 +838,13 @@ async fn run_with_attempts(
 
     let mut sqlite_joined = None;
     if let Some(sql) = &f.sqlite {
+        // The ordered stop's part for the retained writer, before the storage.
+        if held.is_some()
+            && let Ok(owner) = sql.custody_owner()
+            && !owner.close(std::time::Instant::now() + CLEANUP_WAIT).await
+        {
+            cleanup.push("the retained writer did not drain".into());
+        }
         let closed = owned_within(
             kind,
             "SQLite worker close",
@@ -787,7 +867,7 @@ async fn run_with_attempts(
              sqlite_joined={sqlite_joined:?}; errors={cleanup:?}"
         );
     }
-    let (settled, replayed) = primary.unwrap_or_else(|error| panic!("{kind}: {error}"));
+    let (settled, replayed, witnessed) = primary.unwrap_or_else(|error| panic!("{kind}: {error}"));
     assert!(cleanup.is_empty(), "{kind}: cleanup failed: {cleanup:?}");
     drop(runtime);
     drop(storage);
@@ -816,6 +896,22 @@ async fn run_with_attempts(
         }
     }
     .unwrap_or_else(|error| panic!("{kind}: {error}"));
+    if interrupt == Interrupt::Cancel {
+        let seen = witnessed.expect("the report was seen live before the cancel");
+        witnessed_once(&reopened.events, &reopened.gaps, &seen)
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        // Nothing was lost here, so no number has a gap and none is missing.
+        assert!(reopened.gaps.is_empty(), "{kind}: {:?}", reopened.gaps);
+        assert!(
+            reopened
+                .events
+                .iter()
+                .map(|entry| entry.seq)
+                .eq(1..=reopened.events.len() as u64),
+            "{kind}: {:?}",
+            reopened.events
+        );
+    }
     Seen {
         settled,
         replayed,
@@ -833,10 +929,41 @@ fn is_up(entry: &SequencedEvent) -> bool {
         == Some(UP)
 }
 
+/// The mailbox is empty, so the acknowledgement answers at once and the worker
+/// goes on to read a run that R37 has already released. Its collector is
+/// registered before the startup gate unlocks, so no line is numbered.
+#[tokio::test]
+async fn a_cancel_before_the_acknowledgement_numbers_no_later_line() {
+    let body = format!(
+        "{PARTIAL}\nprintf '%s\\n' '{UP}'\n: > \"${{0%/*}}/printed\"\n\
+         while [ -f \"$0\" ]; do /bin/sleep 0.02; done"
+    );
+    for kind in BACKENDS {
+        let Seen {
+            settled,
+            replayed,
+            reopened,
+            ..
+        } = run_with_attempts(kind, "pi", "pi", &body, 1, Interrupt::CancelEarly).await;
+        assert_eq!(settled.status, RunStatus::Cancelled, "{kind}");
+        assert_eq!(settled.leases, 0, "{kind}");
+        assert!(settled.events.is_empty(), "{kind}: {:?}", settled.events);
+        assert!(settled.gaps.is_empty(), "{kind}: {:?}", settled.gaps);
+        // The worker did read the child's report.
+        assert_eq!(
+            settled.usage.as_ref().and_then(|usage| usage.tokens_input),
+            Some(17),
+            "{kind}"
+        );
+        assert_eq!(replayed, settled, "{kind}: the replay changed a record");
+        assert_eq!(reopened, settled, "{kind}: the reopen changed a record");
+    }
+}
+
 /// The task's R37 cancel, under the gate the coordinator's own transitions
 /// take.
 async fn cancel_claimed(runtime: &Runtime, held: &SteadyAuthority) -> Check<()> {
-    let _gate = within("cancel gate", STAGE_WAIT, runtime.admit_transition())
+    let gate = within("cancel gate", STAGE_WAIT, runtime.admit_transition())
         .await?
         .map_err(|_| "the cancel gate was refused".to_owned())?
         .map_err(|_| "the cancel was blocked".to_owned())?;
@@ -850,19 +977,23 @@ async fn cancel_claimed(runtime: &Runtime, held: &SteadyAuthority) -> Check<()> 
         .await?
         .ok_or("the task was not stored")?;
     drop(view);
-    let transaction = super::super::super::cancel::Transaction::new(
+    let transaction = Arc::new(super::super::super::cancel::Transaction::new(
         held.authority.clone(),
         caller(),
         Arc::new(FixedClock::new()),
-    );
+    ));
     let answer = checked(
         "cancel transaction",
         STORAGE_WAIT,
-        transaction.apply(super::super::super::cancel::Request {
-            task: TASK.into(),
-            revision: task.revision,
-            key: "synthetic-interrupted-cancel".into(),
-        }),
+        runtime.cancel_retained(
+            gate,
+            transaction,
+            super::super::super::cancel::Request {
+                task: TASK.into(),
+                revision: task.revision,
+                key: "synthetic-interrupted-cancel".into(),
+            },
+        ),
     )
     .await?;
     if answer != super::super::super::cancel::Outcome::Cancelled {
@@ -1166,10 +1297,8 @@ async fn assert_interrupted(kind: &str, interrupt: Interrupt) {
             exit,
         } = run_with_attempts(kind, "pi", "pi", &body, 1, interrupt).await;
 
-        // A cancel is asked only after the report was seen live, and its run
-        // no longer holds the lease that storing events takes.
         assert!(
-            interrupt == Interrupt::Cancel || settled.events.iter().any(is_up),
+            settled.events.iter().any(is_up),
             "{label}: the run ended before its child had reported"
         );
         assert!(
@@ -1180,9 +1309,10 @@ async fn assert_interrupted(kind: &str, interrupt: Interrupt) {
             Interrupt::Never => unreachable!("the child of this scene stays up"),
             Interrupt::Stall => (RunStatus::Failed, Some("Agent stalled (no events)")),
             Interrupt::Timeout => (RunStatus::TimedOut, Some("Agent execution timed out")),
-            Interrupt::Stop | Interrupt::Cancel | Interrupt::LateCancel(_) => {
-                (RunStatus::Cancelled, None)
-            }
+            Interrupt::Stop
+            | Interrupt::Cancel
+            | Interrupt::CancelEarly
+            | Interrupt::LateCancel(_) => (RunStatus::Cancelled, None),
         };
         assert_eq!(settled.status, status, "{label}");
         assert_eq!(settled.error.as_deref(), error, "{label}");
@@ -1330,4 +1460,723 @@ fn assert_cancelled_without_report(seen: Seen) {
     assert_eq!(seen.settled.totals, Default::default());
     assert_eq!(seen.settled, seen.replayed);
     assert_eq!(seen.settled, seen.reopened);
+}
+
+/// What a cancel may leave of a line that was seen live: its own row, under the
+/// same number and with the same payload, once, and no gap over that number.
+fn witnessed_once(
+    events: &[SequencedEvent],
+    gaps: &[EventGap],
+    seen: &SequencedEvent,
+) -> Check<()> {
+    let copies = events
+        .iter()
+        .filter(|entry| entry.event.data == seen.event.data)
+        .count();
+    if copies != 1 {
+        return Err(format!("the witnessed line is stored {copies} times"));
+    }
+    if !events.contains(seen) {
+        return Err("the witnessed line is not stored under its number".into());
+    }
+    if gaps
+        .iter()
+        .any(|gap| gap.after_seq < seen.seq && seen.seq <= gap.after_seq + gap.dropped)
+    {
+        return Err("a gap covers the witnessed line".into());
+    }
+    Ok(())
+}
+
+fn marker() -> orch_domain::RunEvent {
+    orch_domain::RunEvent {
+        timestamp: "2025-01-01T00:00:00.000Z".into(),
+        event_type: orch_domain::RunEventType::AgentOutput,
+        data: serde_json::json!({ "text": UP }),
+    }
+}
+
+#[test]
+fn the_cancel_oracle_refuses_a_dropped_moved_repeated_or_covered_line() {
+    let line = |seq| SequencedEvent {
+        seq,
+        event: marker(),
+    };
+    let seen = line(2);
+    let mut before = line(1);
+    before.event.data = serde_json::json!({ "text": "synthetic-before" });
+    let blanket = [EventGap {
+        after_seq: 0,
+        dropped: 2,
+    }];
+    let elsewhere = [EventGap {
+        after_seq: 0,
+        dropped: 1,
+    }];
+
+    assert_eq!(
+        witnessed_once(&[before.clone(), seen.clone()], &[], &seen),
+        Ok(())
+    );
+    assert_eq!(
+        witnessed_once(std::slice::from_ref(&seen), &elsewhere, &seen),
+        Ok(())
+    );
+    // A gap over every number does not stand in for the dropped line.
+    assert!(witnessed_once(&[], &blanket, &seen).is_err());
+    assert!(witnessed_once(std::slice::from_ref(&before), &blanket, &seen).is_err());
+    assert!(witnessed_once(std::slice::from_ref(&seen), &blanket, &seen).is_err());
+    assert!(witnessed_once(&[seen.clone(), line(3)], &[], &seen).is_err());
+    assert!(witnessed_once(&[line(3)], &[], &seen).is_err());
+}
+
+#[test]
+fn a_cut_gives_no_number_until_it_is_released_or_given_up() {
+    let mut collector = Collector::default();
+    assert_eq!(collector.keep(marker()).unwrap(), Some(1));
+    let cut = collector.cut();
+    assert_eq!(collector.keep(marker()).unwrap(), None);
+    assert_eq!(collector.last_sequence(), 1);
+    cut.give_up();
+    // The line behind the given-up cut took number 2, which holds no row.
+    assert_eq!(collector.keep(marker()).unwrap(), Some(3));
+    collector.cut().release();
+    assert_eq!(collector.keep(marker()).unwrap(), None);
+    assert_eq!(collector.last_sequence(), 3);
+    // A cut that nobody ends stays.
+    let mut unended = Collector::default();
+    drop(unended.cut());
+    assert_eq!(unended.keep(marker()).unwrap(), None);
+}
+
+/// A claimed, running task with no child: what R37 needs, and nothing that
+/// could finish the run behind the test.
+async fn claimed(storage: &dyn Storage) -> Lease {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: AGENT.into(),
+                    run: RUN.into(),
+                },
+                0,
+            )?
+            else {
+                panic!("the claim was refused");
+            };
+            let mut task = orch_core::test_support::make_task();
+            task.id = TASK.into();
+            task.status = TaskStatus::InProgress;
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = AGENT.into();
+            agent.current_task = Some(TASK.into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = RUN.into();
+            run.task_id = TASK.into();
+            run.agent_id = AGENT.into();
+            unit.create(Entity::Run(Box::new(run)))?;
+            Ok(lease)
+        })
+        .await
+        .unwrap()
+}
+
+/// How a direct R37 cancel goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    Committed,
+    /// Stopped after the settlement and before the release.
+    Interrupted,
+    /// Without the run's collector, as the route was before E534.
+    Unretained,
+}
+
+struct Stored {
+    leases: Vec<Lease>,
+    status: RunStatus,
+    events: Vec<SequencedEvent>,
+    gaps: Vec<EventGap>,
+}
+
+/// The collector a run on this backend uses: the retained writer's on SQLite.
+fn collector_for(f: &Fixture, lease: &Lease) -> Collector {
+    match &f.sqlite {
+        Some(sql) => {
+            super::super::super::assembly::retainer(sql.clone())(&caller(), lease, 0).unwrap()
+        }
+        None => Collector::default(),
+    }
+}
+
+/// Closes the storage behind `f` and `held` and reads the run from storage
+/// opened anew. The caller has dropped its other handles.
+async fn reopen_stored(kind: &str, f: Fixture, held: SteadyAuthority) -> Stored {
+    if let Some(sql) = &f.sqlite {
+        if let Ok(owner) = sql.custody_owner() {
+            assert!(owner.close(std::time::Instant::now() + CLEANUP_WAIT).await);
+        }
+        sql.close().await.unwrap();
+    }
+    let reopened = if kind == "file" {
+        held.reopen_file()
+    } else {
+        drop(held);
+        reopen_fixture(kind, f).unwrap()
+    };
+    let view = reopened.storage.read(caller()).await.unwrap();
+    let Some(Record {
+        entity: Entity::Run(run),
+        ..
+    }) = view.get(EntityKind::Run, RUN).await.unwrap()
+    else {
+        panic!("{kind}: the run was not stored");
+    };
+    let stored = Stored {
+        leases: view.read_leases().await.unwrap(),
+        status: run.status,
+        events: view.read_events(RUN, 0, 512).await.unwrap(),
+        gaps: view.read_event_gaps(RUN).await.unwrap(),
+    };
+    drop(view);
+    if let Some(sql) = &reopened.sqlite {
+        sql.close().await.unwrap();
+    }
+    stored
+}
+
+fn direct_request() -> super::super::super::cancel::Request {
+    super::super::super::cancel::Request {
+        task: TASK.into(),
+        revision: orch_core::store::Revision::ONE,
+        key: "synthetic-direct-cancel".into(),
+    }
+}
+
+/// One R37 cancel of a run whose collector `fill` filled, read back from
+/// storage opened anew, with the lease it was claimed under. Only handles are
+/// dropped and storage closed between the route's answer and the reopen.
+async fn cancel_directly(
+    kind: &str,
+    release: Release,
+    fill: impl FnOnce(&mut Collector),
+) -> (Lease, Stored) {
+    use super::super::super::cancel;
+
+    let f = Fixture::new(kind).await;
+    let held = steady_authority(&f, kind).await;
+    let lease = claimed(held.storage.as_ref()).await;
+    let mut collector = collector_for(&f, &lease);
+    fill(&mut collector);
+    let transaction = cancel::Transaction::new(
+        held.authority.clone(),
+        caller(),
+        Arc::new(FixedClock::new()),
+    );
+    transaction
+        .interrupt
+        .store(release == Release::Interrupted, Ordering::SeqCst);
+    let retained = (release != Release::Unretained).then(|| (lease.clone(), collector.share()));
+    let answer = transaction.apply_retained(direct_request(), retained).await;
+    if release == Release::Interrupted {
+        assert!(
+            matches!(&answer, Err(StoreError::Backend(cause))
+                if cause.to_string().contains("interrupted before release")),
+            "{kind}: {answer:?}"
+        );
+    } else {
+        assert_eq!(answer.unwrap(), cancel::Outcome::Cancelled, "{kind}");
+    }
+    if release != Release::Unretained {
+        assert_eq!(collector.inventory(), 0, "{kind} {release:?}");
+    }
+    drop((collector, transaction));
+    (lease, reopen_stored(kind, f, held).await)
+}
+
+fn one_line(collector: &mut Collector) {
+    collector.push(marker()).unwrap();
+}
+
+/// E534: seal, confirmed settlement, release. Stopping between the last two
+/// leaves a run that is still owned and has its events. The route without the
+/// collector releases a run without them, which the oracle refuses.
+#[tokio::test]
+async fn a_cancel_never_releases_a_retained_run_without_its_events() {
+    let seen = SequencedEvent {
+        seq: 1,
+        event: marker(),
+    };
+    for kind in BACKENDS {
+        for (release, owned, status) in [
+            (Release::Interrupted, true, RunStatus::Preparing),
+            (Release::Committed, false, RunStatus::Cancelled),
+        ] {
+            let (lease, stored) = cancel_directly(kind, release, one_line).await;
+            let surviving = owned.then_some(lease);
+            assert_eq!(
+                stored.leases,
+                surviving.into_iter().collect::<Vec<_>>(),
+                "{kind} {release:?}"
+            );
+            assert_eq!(stored.status, status, "{kind} {release:?}");
+            assert_eq!(
+                witnessed_once(&stored.events, &stored.gaps, &seen),
+                Ok(()),
+                "{kind} {release:?}"
+            );
+            assert!(stored.gaps.is_empty(), "{kind} {release:?}");
+        }
+        let (_, stored) = cancel_directly(kind, Release::Unretained, one_line).await;
+        assert!(stored.leases.is_empty(), "{kind}");
+        assert!(
+            witnessed_once(&stored.events, &stored.gaps, &seen).is_err(),
+            "{kind}: the oracle accepted a release without the run's events"
+        );
+    }
+}
+
+/// Lines that the bounded collector had to drop are named exactly, before the
+/// release.
+#[tokio::test]
+async fn a_cancel_names_the_lines_that_overflowed_in_one_exact_gap() {
+    for kind in BACKENDS {
+        let (_, stored) = cancel_directly(kind, Release::Committed, |collector| {
+            for _ in 0..300 {
+                one_line(collector);
+            }
+        })
+        .await;
+        assert!(stored.leases.is_empty(), "{kind}");
+        assert_eq!(
+            stored.gaps,
+            [EventGap {
+                after_seq: 0,
+                dropped: 44
+            }],
+            "{kind}"
+        );
+        assert!(
+            stored.events.iter().map(|entry| entry.seq).eq(45..=300),
+            "{kind}"
+        );
+    }
+}
+
+/// Over the port, a cut that is given up leaves a hole for the line it only
+/// counted, and the next settlement names it.
+#[tokio::test]
+async fn a_given_up_cut_leaves_one_exact_gap_on_files() {
+    let (_, stored) = cancel_directly("file", Release::Committed, |collector| {
+        one_line(collector);
+        let cut = collector.cut();
+        one_line(collector);
+        cut.give_up();
+        one_line(collector);
+    })
+    .await;
+    assert_eq!(
+        stored.gaps,
+        [EventGap {
+            after_seq: 1,
+            dropped: 1
+        }]
+    );
+    assert!(stored.events.iter().map(|entry| entry.seq).eq([1, 3]));
+}
+
+/// A custody handle that takes every fragment and never confirms one. With
+/// `lost` its wait panics, which loses the worker that waits.
+struct Unconfirmed {
+    high: u64,
+    lost: bool,
+}
+
+#[async_trait::async_trait]
+impl ClaimCustody for Unconfirmed {
+    fn number(&mut self) -> Option<u64> {
+        self.high += 1;
+        Some(self.high)
+    }
+
+    fn submit(&mut self, _: Handover) -> std::result::Result<(), Box<Refused>> {
+        Ok(())
+    }
+
+    fn seal(&mut self) -> orch_core::store::Result<()> {
+        Ok(())
+    }
+
+    async fn settled(&mut self) -> orch_core::store::Result<()> {
+        assert!(!self.lost, "synthetic lost finish worker");
+        Err(StoreError::Backend(orch_core::Error::other(
+            "synthetic settlement failure".to_owned(),
+        )))
+    }
+}
+
+/// A collector over such a handle, holding one line.
+fn unconfirmed(lease: &Lease) -> Collector {
+    unsettling(lease, false)
+}
+
+fn unsettling(lease: &Lease, lost: bool) -> Collector {
+    let inventory = CustodyInventory::new(
+        &caller(),
+        lease,
+        &CustodyBudget::default(),
+        0,
+        Box::new(Unconfirmed { high: 0, lost }),
+    );
+    let mut collector = Collector::retaining(inventory, 0);
+    one_line(&mut collector);
+    collector
+}
+
+async fn held_leases(storage: &dyn Storage) -> usize {
+    let view = storage.read(caller()).await.unwrap();
+    view.read_leases().await.unwrap().len()
+}
+
+/// Without a confirmed settlement the cancel releases nothing and keeps the
+/// rows, and neither the finish nor a later replay of it releases the run.
+#[tokio::test]
+async fn an_unconfirmed_settlement_releases_nothing() {
+    use super::super::super::{
+        cancel,
+        finish::owner::{Failure, Owner},
+    };
+
+    for kind in BACKENDS {
+        let root = tempfile::tempdir().unwrap();
+        orch_core::test_support::assert_hermetic(root.path());
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+        let f = Fixture::new(kind).await;
+        let held = steady_authority(&f, kind).await;
+        let lease = claimed(held.storage.as_ref()).await;
+
+        let transaction = cancel::Transaction::new(
+            held.authority.clone(),
+            caller(),
+            Arc::new(FixedClock::new()),
+        );
+        let collector = unconfirmed(&lease);
+        let answer = transaction
+            .apply_retained(
+                cancel::Request {
+                    task: TASK.into(),
+                    revision: orch_core::store::Revision::ONE,
+                    key: "synthetic-unconfirmed-cancel".into(),
+                },
+                Some((lease.clone(), collector.share())),
+            )
+            .await;
+        assert!(answer.is_err(), "{kind}: the cancel reported success");
+        assert_eq!(collector.inventory(), 1, "{kind}: the rows were let go");
+        assert_eq!(held_leases(held.storage.as_ref()).await, 1, "{kind}");
+
+        let owner = Owner::new_runtime(
+            held.storage.clone(),
+            ports.spool,
+            caller(),
+            lease.lineage.clone(),
+        );
+        let submitted = owner
+            .submit_collected(bound_finish_record(&lease), unconfirmed(&lease))
+            .await;
+        assert_eq!(submitted, Err(Failure::Storage), "{kind}");
+        owner.recover().await.unwrap();
+        assert_eq!(
+            held_leases(held.storage.as_ref()).await,
+            1,
+            "{kind}: a replay released the run without its events"
+        );
+        owner.shutdown().await.unwrap();
+    }
+}
+
+/// A finish refused by a full queue drops its collector. A replay releases
+/// nothing over a retained claim that still owes rows. Over the port it
+/// releases the run with the loss the refusal recorded, so the check can fail.
+#[tokio::test]
+async fn a_refused_finish_releases_no_retained_run() {
+    use super::super::super::finish::owner::{Failure, Owner};
+
+    for kind in BACKENDS {
+        for retained in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            orch_core::test_support::assert_hermetic(root.path());
+            std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+            let ports =
+                crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+            let f = Fixture::new(kind).await;
+            let held = steady_authority(&f, kind).await;
+            let lease = claimed(held.storage.as_ref()).await;
+            let collector = if retained {
+                unconfirmed(&lease)
+            } else {
+                let mut collector = Collector::default();
+                one_line(&mut collector);
+                collector
+            };
+
+            let owner = Owner::new_runtime(
+                held.storage.clone(),
+                ports.spool,
+                caller(),
+                lease.lineage.clone(),
+            );
+            let full = owner.fill_queue().await;
+            let submitted = owner
+                .submit_collected(bound_finish_record(&lease), collector)
+                .await;
+            assert_eq!(submitted, Err(Failure::Full), "{kind}");
+            drop(full);
+            owner.recover().await.unwrap();
+            assert_eq!(
+                held_leases(held.storage.as_ref()).await,
+                usize::from(retained),
+                "{kind}, retained: {retained}"
+            );
+            owner.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// A finish worker lost before it confirmed anything leaves the run owned: no
+/// replay releases it.
+#[tokio::test]
+async fn a_lost_finish_worker_releases_no_retained_run() {
+    use super::super::super::finish::owner::{Failure, Owner};
+
+    for kind in BACKENDS {
+        let root = tempfile::tempdir().unwrap();
+        orch_core::test_support::assert_hermetic(root.path());
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+        let f = Fixture::new(kind).await;
+        let held = steady_authority(&f, kind).await;
+        let lease = claimed(held.storage.as_ref()).await;
+
+        let owner = Owner::new_runtime(
+            held.storage.clone(),
+            ports.spool,
+            caller(),
+            lease.lineage.clone(),
+        );
+        let submitted = owner
+            .submit_collected(bound_finish_record(&lease), unsettling(&lease, true))
+            .await;
+        assert_eq!(submitted, Err(Failure::Stopped), "{kind}");
+        owner.recover().await.unwrap();
+        assert_eq!(
+            held_leases(held.storage.as_ref()).await,
+            1,
+            "{kind}: a replay released the run without its events"
+        );
+        assert!(
+            owner.shutdown().await.is_err(),
+            "{kind}: the lost worker went unreported"
+        );
+    }
+}
+
+/// A flush that has only a gap to write is fenced as one with rows is.
+#[tokio::test]
+async fn a_stale_flush_writes_no_gap() {
+    for kind in BACKENDS {
+        let f = Fixture::new(kind).await;
+        let held = steady_authority(&f, kind).await;
+        let lease = claimed(held.storage.as_ref()).await;
+        let owner = caller();
+        let mut collector = Collector::default();
+        one_line(&mut collector);
+        collector
+            .settle(held.storage.clone(), &owner, &lease)
+            .await
+            .unwrap();
+        // A given-up cut leaves a number with no row: the next flush has only
+        // its gap.
+        let cut = collector.cut();
+        one_line(&mut collector);
+        cut.give_up();
+        let ended = lease.clone();
+        held.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.release_lease(&ended.task, &ended.lineage, ended.epoch)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let answer = collector.settle(held.storage.clone(), &owner, &lease).await;
+        assert!(
+            matches!(answer, Err(StoreError::StaleEpoch)),
+            "{kind}: {answer:?}"
+        );
+        drop(collector);
+        let stored = reopen_stored(kind, f, held).await;
+        assert!(stored.gaps.is_empty(), "{kind}: {:?}", stored.gaps);
+        assert!(
+            stored.events.iter().map(|entry| entry.seq).eq([1]),
+            "{kind}"
+        );
+    }
+}
+
+/// Told that the write has settled, and waited for before it answers.
+type Answer = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// Storage whose next daemon write settles and gives no answer until told.
+struct Unanswered {
+    inner: Arc<dyn Storage>,
+    answer: std::sync::Mutex<Option<Answer>>,
+}
+
+#[async_trait::async_trait]
+impl Storage for Unanswered {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        self.inner.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        let written = self
+            .inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await;
+        let held = self.answer.lock().unwrap().take();
+        if let Some((reached, proceed)) = held {
+            reached.send(()).unwrap();
+            proceed.await.unwrap();
+        }
+        written
+    }
+}
+
+/// A flush whose wait is dropped after admission still moves the confirmed
+/// position. A row it stored, and that later output pushes out of the bounded
+/// collector, is not named as lost.
+#[tokio::test]
+async fn a_dropped_flush_is_not_named_as_a_loss() {
+    for kind in BACKENDS {
+        let f = Fixture::new(kind).await;
+        let held = steady_authority(&f, kind).await;
+        let lease = claimed(held.storage.as_ref()).await;
+        let owner = caller();
+        let (reached, admitted) = oneshot::channel();
+        let (proceed, waiting) = oneshot::channel();
+        let storage = Arc::new(Unanswered {
+            inner: held.storage.clone(),
+            answer: std::sync::Mutex::new(Some((reached, waiting))),
+        });
+        let mut collector = Collector::default();
+        one_line(&mut collector);
+        tokio::select! {
+            answer = collector.settle(storage.clone(), &owner, &lease) => {
+                panic!("{kind}: answered early: {answer:?}")
+            }
+            reached = admitted => reached.unwrap(),
+        }
+        for _ in 0..300 {
+            one_line(&mut collector);
+        }
+        proceed.send(()).unwrap();
+        collector.settle(storage, &owner, &lease).await.unwrap();
+        drop(collector);
+        let stored = reopen_stored(kind, f, held).await;
+        assert_eq!(
+            stored.gaps,
+            [EventGap {
+                after_seq: 1,
+                dropped: 44
+            }],
+            "{kind}"
+        );
+        assert!(
+            stored
+                .events
+                .iter()
+                .map(|entry| entry.seq)
+                .eq(std::iter::once(1).chain(46..=301)),
+            "{kind}"
+        );
+    }
+}
+
+/// The release outlives its caller. The wait is dropped with the release
+/// admitted, and the cut holds until the release has its answer.
+#[tokio::test]
+async fn a_dropped_cancel_wait_opens_no_intake() {
+    use super::super::super::cancel;
+
+    for kind in BACKENDS {
+        let f = Fixture::new(kind).await;
+        let held = steady_authority(&f, kind).await;
+        let lease = claimed(held.storage.as_ref()).await;
+        let mut collector = collector_for(&f, &lease);
+        one_line(&mut collector);
+        let transaction = Arc::new(cancel::Transaction::new(
+            held.authority.clone(),
+            caller(),
+            Arc::new(FixedClock::new()),
+        ));
+        let (reached, admitted) = oneshot::channel();
+        let (proceed, waiting) = std::sync::mpsc::channel();
+        *transaction.admitted.lock().unwrap() = Some((reached, waiting));
+        // Dropped with the task, so its receiver tells when the task has ended.
+        let (hold, ended) = oneshot::channel::<()>();
+        let retained = Some((lease.clone(), collector.share()));
+        tokio::select! {
+            answer = transaction.clone().apply_owned(hold, direct_request(), retained) => {
+                panic!("{kind}: answered before the release ran: {answer:?}")
+            }
+            reached = admitted => reached.unwrap(),
+        }
+        assert_eq!(collector.keep(marker()).unwrap(), None, "{kind}");
+        proceed.send(()).unwrap();
+        assert!(ended.await.is_err(), "{kind}");
+        assert_eq!(collector.keep(marker()).unwrap(), None, "{kind}");
+        assert_eq!(collector.last_sequence(), 1, "{kind}");
+
+        let mut record = bound_finish_record(&lease);
+        assert!(
+            collector
+                .drain(held.storage.as_ref(), caller(), &mut record)
+                .await,
+            "{kind}"
+        );
+        assert_eq!(record.last_event_number, Some(1), "{kind}");
+        assert!(record.event_gaps.is_empty(), "{kind}");
+        drop(transaction);
+        let stored = reopen_stored(kind, f, held).await;
+        assert!(stored.leases.is_empty(), "{kind}");
+        assert_eq!(stored.status, RunStatus::Cancelled, "{kind}");
+        assert!(stored.gaps.is_empty(), "{kind}: {:?}", stored.gaps);
+        assert_eq!(
+            stored.events,
+            [SequencedEvent {
+                seq: 1,
+                event: marker(),
+            }],
+            "{kind}"
+        );
+    }
 }
