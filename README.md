@@ -694,6 +694,22 @@ verification. It records no new statements.
 See the [rollback procedure](docs/RUNBOOK.md#an-older-importer-refuses-an-unfinished-r119-import)
 and [replay refusal](docs/RUNBOOK.md#completed-r119-replay-fails-its-integrity-check).
 
+#### Reconciling retry counts after a 1.0 directory import
+
+Use `orch --json import` for the dry run, import, or resume of an unfinished import. Require exit code 0 and a
+populated `preflight` report. Start with the source total in `preflight.counts.retry_entries` and subtract the
+exact duplicates in `preflight.counts.retry_duplicate_entries` and the distinct retries omitted during recovery.
+
+```text
+Expected SQLite retry rows = retry_entries − retry_duplicate_entries − recovery omissions
+```
+
+To get the recovery omissions, find the `state_retry_recovery_skip` rule for `.orchestry/state.json` in
+`preflight.notes.listed` and read its `observed` value as a decimal integer. This count includes a retry omitted
+for an already terminal task matched to a running entry during recovery. The task keeps its terminal status.
+Treat an absent note as zero only in a successful, populated preflight. A completed import replay returns
+`"preflight": null`, so use the earlier successful report to reconcile counts.
+
 ### Upgrading from v0.13.0
 
 **Upgrading to 1.0.0 is a behaviour change: no orch command that reads or changes a project works without a running daemon.**
