@@ -229,7 +229,12 @@ impl Fixture {
             write(&storage, project, work).await;
         }
         storage.close().await.unwrap();
-        let copy = backup::copy(&data, &DeletionExclusion::default(), 5).unwrap();
+        let copy = backup::copy(
+            &data,
+            &DeletionExclusion::default(),
+            "synthetic-generation1",
+        )
+        .unwrap();
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
         seed(&storage, "after", TaskStatus::InProgress).await;
         storage.close().await.unwrap();

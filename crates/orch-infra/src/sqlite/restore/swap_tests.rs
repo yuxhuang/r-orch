@@ -875,7 +875,12 @@ async fn a_full_restore_stages_and_marks_both_directories_even_when_empty() {
     let data = Arc::new(acquire(&fixture.temp.path().join("without-blobs")));
     let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
     storage.close().await.unwrap();
-    let copy = backup::copy(&data, &DeletionExclusion::default(), 5).unwrap();
+    let copy = backup::copy(
+        &data,
+        &DeletionExclusion::default(),
+        "synthetic-generation1",
+    )
+    .unwrap();
     fixture.backup = data
         .database_path()
         .with_file_name("backups")
@@ -929,7 +934,12 @@ async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_ob
     // Both pass while the objects are there, so a failure below is the removal's.
     let read = read_run(&data);
     assert!(matches!(read, Ok(Some(_))), "{read:?}");
-    backup::copy(&data, &DeletionExclusion::default(), 6).unwrap();
+    backup::copy(
+        &data,
+        &DeletionExclusion::default(),
+        "synthetic-generation2",
+    )
+    .unwrap();
     drop(data);
     for member in KEPT {
         fs::remove_dir_all(root.join(member)).unwrap();
@@ -954,7 +964,11 @@ async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_ob
         ),
         "{read:?}"
     );
-    let copied = backup::copy(&data, &DeletionExclusion::default(), 7);
+    let copied = backup::copy(
+        &data,
+        &DeletionExclusion::default(),
+        "synthetic-generation3",
+    );
     assert!(
         matches!(
             &copied,

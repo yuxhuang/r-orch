@@ -22,6 +22,11 @@ use std::{
     path::Path,
 };
 
+/// A synthetic stored id.
+const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+/// Another, which ends as an export's label does.
+const ENDS_IN_EXPORT: &str = "Ab_cD-eF012345-export";
+
 struct Fixture {
     data: DataDir,
     _temp: tempfile::TempDir,
@@ -78,7 +83,7 @@ impl Fixture {
     }
 
     fn copy(&self) -> Result<BackupCopy> {
-        copy(&self.data, &self.exclusion, 7)
+        copy(&self.data, &self.exclusion, GENERATION)
     }
 
     fn backups(&self) -> &Path {
@@ -167,29 +172,35 @@ fn backup_is_consistent_under_concurrent_writes() {
         "wal"
     );
 
-    let copy = copy_at(&f.data, &f.exclusion, 7, Timestamp::UNIX_EPOCH, |step| {
-        assert!(matches!(step, StepResult::More));
-        // Another thread commits after SQLite has already copied some pages.
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let mut writer = f.writer();
-                    let tx = writer.transaction().unwrap();
-                    tx.execute("DELETE FROM blobs", []).unwrap();
-                    register(&tx, "p", &after, b"later commit".len());
-                    tx.execute("UPDATE task_attachments SET sha256=?1", [&after])
+    let copy = copy_at(
+        &f.data,
+        &f.exclusion,
+        GENERATION,
+        Timestamp::UNIX_EPOCH,
+        |step| {
+            assert!(matches!(step, StepResult::More));
+            // Another thread commits after SQLite has already copied some pages.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let mut writer = f.writer();
+                        let tx = writer.transaction().unwrap();
+                        tx.execute("DELETE FROM blobs", []).unwrap();
+                        register(&tx, "p", &after, b"later commit".len());
+                        tx.execute("UPDATE task_attachments SET sha256=?1", [&after])
+                            .unwrap();
+                        tx.execute(
+                            "UPDATE synthetic_snapshot SET sample='after', padding=zeroblob(4)",
+                            [],
+                        )
                         .unwrap();
-                    tx.execute(
-                        "UPDATE synthetic_snapshot SET sample='after', padding=zeroblob(4)",
-                        [],
-                    )
+                        tx.commit().unwrap();
+                    })
+                    .join()
                     .unwrap();
-                    tx.commit().unwrap();
-                })
-                .join()
-                .unwrap();
-        });
-    })
+            });
+        },
+    )
     .unwrap();
 
     let root = f.backups().join(&copy.directory);
@@ -239,7 +250,7 @@ fn a_backup_is_private_and_has_empty_repositories() {
     register(&writer, "p", &hash, b"synthetic attachment".len());
     attachment(&writer, &hash);
     let copy = f.copy().unwrap();
-    assert!(copy.directory.ends_with("Z-g7"));
+    assert!(copy.directory.ends_with(&format!("Z-g{GENERATION}")));
     let root = f.backups().join(&copy.directory);
     for dir in [
         "",
@@ -265,11 +276,142 @@ fn a_snapshot_without_objects_keeps_empty_layout() {
     manifest_matches(&f.backups().join(&copy.directory), &copy);
 }
 
+/// The name is the time, `-g` and the persisted text, whatever that text ends
+/// with. Reading it from the row here says nothing about who owns it.
+#[test]
+fn the_backup_is_named_by_the_stored_generation_text() {
+    for id in [GENERATION, ENDS_IN_EXPORT] {
+        let f = Fixture::new();
+        let writer = f.writer();
+        writer
+            .execute("INSERT INTO daemon_config VALUES('generation',?1,0)", [id])
+            .unwrap();
+        let stored: String = writer
+            .query_row(
+                "SELECT value FROM daemon_config WHERE key='generation'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hash = f.create_blob(b"synthetic attachment");
+        register(&writer, "p", &hash, b"synthetic attachment".len());
+        attachment(&writer, &hash);
+        let copy = copy_at(
+            &f.data,
+            &f.exclusion,
+            &stored,
+            Timestamp::UNIX_EPOCH,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(copy.directory, format!("19700101T000000.000000000Z-g{id}"));
+        assert_eq!(entries(f.backups()), [copy.directory.as_str()]);
+        manifest_matches(&f.backups().join(&copy.directory), &copy);
+    }
+}
+
+#[test]
+fn a_backup_generation_that_is_not_a_stored_id_is_refused_before_any_effect() {
+    // There is no database, so a check made after opening it would fail otherwise.
+    let temp = tempfile::tempdir().unwrap();
+    let data = acquire(temp.path());
+    let backups = data.database_path().with_file_name("backups");
+    let exclusion = DeletionExclusion::default();
+    for generation in [
+        "",
+        "7",
+        "18446744073709551615",
+        &"a".repeat(20),
+        &"a".repeat(22),
+        "Ab_-0Ab_-0/b_-0Ab_-0z",
+        "Ab_-0Ab_-0\nb_-0Ab_-0z",
+        "Ab_-0Ab_-0Ab_-0Ab_-0z\n",
+        "Ab_-0Ab_-0\0b_-0Ab_-0z",
+        // Twenty-one bytes, two of them one letter outside ASCII.
+        "Ab_-0Ab_-0Ab_-0Ab_-\u{e9}",
+    ] {
+        let error = copy(&data, &exclusion, generation).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            refused("backup refused: the generation is not a stored id").to_string(),
+            "{generation:?}"
+        );
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 0, "{generation:?}");
+        assert!(!data.database_path().exists(), "{generation:?}");
+    }
+}
+
+/// Both routes' names, made by the copy they share. An export packs in the step
+/// after the copy, so reaching that step would be an archive beside an incumbent.
 #[test]
 fn an_existing_name_or_a_link_refuses_the_backup() {
     let f = Fixture::new();
     let at = Timestamp::UNIX_EPOCH;
-    let run = || copy_at(&f.data, &f.exclusion, 7, at, |_| {});
+    let run = || copy_at(&f.data, &f.exclusion, GENERATION, at, |_| {});
+    let export_label = format!("{GENERATION}-export");
+    let run_export = || {
+        copy_then(
+            &f.data,
+            &f.exclusion,
+            &export_label,
+            at,
+            |_| {},
+            Watch {
+                admit: &mut |_| Ok(()),
+                state: None,
+                backups: None,
+            },
+            |_, _| -> Result<()> { panic!("went on past an incumbent") },
+        )
+    };
+    let outside = f._temp.path().join("outside-incumbent");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("orch.db"), b"synthetic canary").unwrap();
+    for label in [GENERATION, &export_label] {
+        let name = format!("19700101T000000.000000000Z-g{label}");
+        let incumbent = f.backups().join(&name);
+        for kind in ["directory", "file", "link"] {
+            let bytes = match kind {
+                "directory" => {
+                    fs::create_dir(&incumbent).unwrap();
+                    fs::set_permissions(&incumbent, fs::Permissions::from_mode(0o750)).unwrap();
+                    incumbent.join("orch.db")
+                }
+                "file" => incumbent.clone(),
+                _ => {
+                    symlink(&outside, &incumbent).unwrap();
+                    incumbent.join("orch.db")
+                }
+            };
+            if kind != "link" {
+                fs::write(&bytes, b"synthetic canary").unwrap();
+            }
+            let observe = || {
+                let md = fs::symlink_metadata(&incumbent).unwrap();
+                (
+                    file_identity(&incumbent).unwrap(),
+                    md.uid(),
+                    (md.mtime(), md.mtime_nsec()),
+                    fs::read(&bytes).unwrap(),
+                )
+            };
+            let before = observe();
+            let refusal = if label == GENERATION {
+                run().map(drop)
+            } else {
+                run_export()
+            };
+            let error = refusal.unwrap_err().to_string();
+            assert!(error.contains("File exists"), "{label} {kind}: {error}");
+            assert_eq!(observe(), before, "{label} {kind}");
+            assert_eq!(entries(f.backups()), [name.as_str()], "{label} {kind}");
+            if kind == "directory" {
+                fs::remove_dir_all(&incumbent).unwrap();
+            } else {
+                fs::remove_file(&incumbent).unwrap();
+            }
+        }
+    }
     let copy = run().unwrap();
     let dir = f.backups().join(copy.directory);
     let database_before = fs::read(dir.join("orch.db")).unwrap();
@@ -749,7 +891,7 @@ fn an_unproven_rollback_of_the_attempt_root_reports_both_errors_and_the_name() {
         "injected directory failure at ParentSync",
         "injected directory failure at RemovalSync",
         "cleanup of ",
-        "-g7",
+        &format!("-g{GENERATION}"),
     ] {
         assert!(error.contains(part), "{part}: {error}");
     }
@@ -1004,6 +1146,10 @@ fn umask_child() {
     std::process::exit(73);
 }
 
+/// The ids of the attempt that is interrupted and of the copy made after it.
+const INTERRUPTED: &str = "synthetic-interrupted";
+const LATER: &str = "synthetic-later-copy_";
+
 #[test]
 fn a_reopened_data_dir_leaves_interrupted_attempts_untouched() {
     assert_ne!(
@@ -1028,18 +1174,15 @@ fn a_reopened_data_dir_leaves_interrupted_attempts_untouched() {
         let backups = data.database_path().with_file_name("backups");
         let before = entries(&backups);
         assert_eq!(before.len(), 2, "{phase}");
-        let interrupted = backups.join(
-            before
+        let named = |id: &str| {
+            let suffix = format!("-g{id}");
+            let found = before
                 .iter()
-                .find(|name| name.to_str().unwrap().ends_with("-g8"))
-                .unwrap(),
-        );
-        let prior = backups.join(
-            before
-                .iter()
-                .find(|name| name.to_str().unwrap().ends_with("-g7"))
-                .unwrap(),
-        );
+                .find(|name| name.to_str().unwrap().ends_with(&suffix));
+            backups.join(found.unwrap())
+        };
+        let interrupted = named(INTERRUPTED);
+        let prior = named(GENERATION);
         let prior_manifest = fs::read(prior.join(MANIFEST)).unwrap();
         let prior_db = fs::read(prior.join("orch.db")).unwrap();
         let info = fs::symlink_metadata(&interrupted).unwrap();
@@ -1052,7 +1195,7 @@ fn a_reopened_data_dir_leaves_interrupted_attempts_untouched() {
         } else {
             assert_eq!(interrupted.join(MANIFEST).is_file(), phase == "published");
         }
-        let copy = copy(&data, &DeletionExclusion::default(), 9).unwrap();
+        let copy = copy(&data, &DeletionExclusion::default(), LATER).unwrap();
         manifest_matches(&backups.join(copy.directory.clone()), &copy);
         let after = entries(&backups);
         assert_eq!(after.len(), 3, "{phase}");
@@ -1085,7 +1228,7 @@ fn interrupted_child() {
     let mut writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&data, &mut writer).unwrap();
     let exclusion = DeletionExclusion::default();
-    copy(&data, &exclusion, 7).unwrap();
+    copy(&data, &exclusion, GENERATION).unwrap();
     if phase == "after_mkdir" {
         nix::sys::stat::umask(Mode::from_bits_truncate(0o777));
         OWNED_DIR_EXIT_AFTER_MKDIR.set(true);
@@ -1103,7 +1246,7 @@ fn interrupted_child() {
             Ok(())
         });
     }
-    copy(&data, &exclusion, 8).unwrap();
+    copy(&data, &exclusion, INTERRUPTED).unwrap();
 }
 
 #[test]
@@ -1111,21 +1254,28 @@ fn a_later_copy_preserves_lookalikes_and_damaged_prior_backups() {
     let f = Fixture::new();
     let (_, healthy) = with_prior_backup(&f);
     let backups = f.backups();
-    let missing = backups.join("19700101T000000.000000000Z-g1");
-    let invalid = backups.join("19700101T000000.000000001Z-g1");
-    for root in [&missing, &invalid] {
+    let name =
+        |nanos: u8, label: &str| backups.join(format!("19700101T000000.00000000{nanos}Z-g{label}"));
+    let missing = name(0, GENERATION);
+    let invalid = name(1, GENERATION);
+    let mismatched = name(3, GENERATION);
+    for root in [&missing, &invalid, &mismatched] {
         copy_tree(&backups.join(&healthy.directory), root).unwrap();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     }
     fs::remove_file(missing.join(MANIFEST)).unwrap();
     fs::write(invalid.join(MANIFEST), b"incomplete").unwrap();
-    let lookalike = backups.join("19700101T000000.000000002Z-g1");
+    let other = fs::read_to_string(mismatched.join(MANIFEST))
+        .unwrap()
+        .replace("full", "fuls");
+    fs::write(mismatched.join(MANIFEST), &other).unwrap();
+    let lookalike = name(2, &format!("{GENERATION}-export"));
     copy_tree(&missing, &lookalike).unwrap();
     fs::set_permissions(&lookalike, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let later = copy(&f.data, &f.exclusion, 9).unwrap();
-    assert_eq!(entries(backups).len(), 5);
-    for root in [&missing, &invalid, &lookalike] {
+    let later = copy(&f.data, &f.exclusion, LATER).unwrap();
+    assert_eq!(entries(backups).len(), 6);
+    for root in [&missing, &invalid, &mismatched, &lookalike] {
         assert_eq!(
             fs::read(root.join("orch.db")).unwrap(),
             fs::read(backups.join(&healthy.directory).join("orch.db")).unwrap()
@@ -1134,6 +1284,10 @@ fn a_later_copy_preserves_lookalikes_and_damaged_prior_backups() {
     assert!(!missing.join(MANIFEST).exists());
     assert!(!lookalike.join(MANIFEST).exists());
     assert_eq!(fs::read(invalid.join(MANIFEST)).unwrap(), b"incomplete");
+    assert_eq!(
+        fs::read_to_string(mismatched.join(MANIFEST)).unwrap(),
+        other
+    );
     manifest_matches(&backups.join(&healthy.directory), &healthy);
     manifest_matches(&backups.join(&later.directory), &later);
 }
