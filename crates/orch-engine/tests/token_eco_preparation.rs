@@ -529,6 +529,12 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
         }
         let text = std::fs::read_to_string(file).unwrap();
         let prod = production_part(&text);
+        if rel == "orch-engine/src/orchestrator/collect.rs" {
+            assert!(
+                prod.contains("async fn collect_items_observing("),
+                "the test-module cut must leave the inactive collector in the scan"
+            );
+        }
         let mut offset = 0;
         for (n, line) in prod.split_inclusive('\n').enumerate() {
             let remaining = &prod[offset..];

@@ -955,7 +955,9 @@ mod item_tests {
     /// Run one script through both methods and require the same PID, events
     /// (byte for byte) and stream errors. Returns the items.
     async fn items_matching_execute(lines: &[String], code: i32) -> Vec<Item> {
-        let before = adapter(lines, code).execute(params()).unwrap();
+        let before = adapter(lines, code)
+            .execute_observing(params(), UsageFeed::new("opencode"))
+            .unwrap();
         let feed = UsageFeed::new("opencode");
         let (pid, items) = adapter(lines, code)
             .execute_observing_items(params(), feed.clone())
@@ -1092,7 +1094,26 @@ mod item_tests {
             for vector in vectors() {
                 let context = format!("{reason}: {}", vector.name);
                 let record = step(reason, vector.part.as_ref(), vector.wrapper.as_ref());
-                let items = items_matching_execute(&[record.to_string()], 0).await;
+                let line = record.to_string();
+                let wire_items = items_matching_execute(std::slice::from_ref(&line), 0).await;
+                let wire_limit = crate::process::line_reader::MAX_LINE_LEN;
+                let items = if line.encode_utf16().count() > wire_limit {
+                    // The existing reader truncates these frames before JSON parsing.
+                    // Check wire equivalence and exercise the metadata limit on the
+                    // complete record directly, without changing stdout framing.
+                    assert_eq!(wire_items.len(), 1, "{context}");
+                    let (output, beside) = wire_items[0].as_ref().unwrap();
+                    assert_eq!(output.kind, AgentEventKind::Output, "{context}");
+                    assert_eq!(*beside, None, "{context}");
+                    let event = parse_event(&line, &FixedClock::new(), &mut None).unwrap();
+                    vec![Ok((event, wrapper_model(&line)))]
+                } else {
+                    assert_eq!(
+                        wire_items.len(),
+                        1 + usize::from(kind == AgentEventKind::Error)
+                    );
+                    wire_items
+                };
                 let (event, beside) = items[0].as_ref().unwrap();
                 assert_eq!(event.kind, kind, "{context}");
                 assert_eq!(event.data.to_string(), record["part"].to_string());
@@ -1126,16 +1147,37 @@ mod item_tests {
 
     #[tokio::test]
     async fn counters_legacy_tokens_and_exits_are_the_same_with_the_observation() {
-        let tokens = [
-            None,
-            Some(json!({"input": 0, "output": 0, "reasoning": 0,
-                "cache": {"read": 0, "write": 0}})),
-            Some(json!({"output": 5})),
-            Some(json!({"input": -1, "output": "x", "reasoning": 1.5,
-                "cache": {"read": null, "write": 7}})),
+        use orch_domain::AdapterErrorKind::{AuthFailed, ProcessCrash, Unknown};
+
+        let cases = [
+            (None, [None; 5], None),
+            (
+                Some(json!({"input": 0, "output": 0, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}})),
+                [Some(0); 5],
+                Some(TokenUsage::default()),
+            ),
+            (
+                Some(json!({"output": 5})),
+                [None, Some(5), None, None, None],
+                None,
+            ),
+            (
+                Some(json!({"input": -1, "output": "x", "reasoning": 1.5,
+                    "cache": {"read": null, "write": 7}})),
+                [None, None, None, None, Some(7)],
+                Some(TokenUsage {
+                    reasoning: 1,
+                    total: 1,
+                    ..TokenUsage::default()
+                }),
+            ),
         ];
-        for reason in ["stop", "error"] {
-            for tokens in &tokens {
+        for (reason, kind) in [
+            ("stop", AgentEventKind::Done),
+            ("error", AgentEventKind::Error),
+        ] {
+            for (tokens, nullable, legacy) in &cases {
                 for error in [None, Some("HTTP 401 unauthorized")] {
                     for code in [0, 1] {
                         let mut record = step(reason, None, Some(&json!("synthetic/wrapper")));
@@ -1150,6 +1192,9 @@ mod item_tests {
                         }
                         let items = items_matching_execute(&[record.to_string()], code).await;
                         let (event, beside) = items[0].as_ref().unwrap();
+                        assert_eq!(event.kind, kind);
+                        assert_eq!(event.data.to_string(), record["part"].to_string());
+                        assert_eq!(&event.tokens, legacy);
                         assert_eq!(beside.as_deref(), Some("synthetic/wrapper"));
                         assert_eq!(
                             items.len(),
@@ -1159,6 +1204,31 @@ mod item_tests {
                         let mut before = RunUsage::default();
                         before.observe_event("opencode", event);
                         let after = fold(None, &items);
+                        assert_eq!(
+                            [
+                                after.tokens_input,
+                                after.tokens_output,
+                                after.tokens_reasoning,
+                                after.tokens_cache_read,
+                                after.tokens_cache_write,
+                            ],
+                            *nullable
+                        );
+                        if reason == "error" {
+                            let failure = items[1].as_ref().unwrap_err();
+                            let diagnostic_kind =
+                                if error.is_some() { AuthFailed } else { Unknown };
+                            assert_eq!(event.error_kind, Some(diagnostic_kind));
+                            assert_eq!(failure.exit_code, Some(code));
+                            assert_eq!(
+                                failure.kind,
+                                if code == 0 {
+                                    diagnostic_kind
+                                } else {
+                                    ProcessCrash
+                                }
+                            );
+                        }
                         assert_eq!(
                             RunUsage {
                                 model: None,
@@ -1176,23 +1246,43 @@ mod item_tests {
     #[tokio::test]
     async fn a_recovered_error_keeps_each_observation_with_its_own_event() {
         let wrapper = |name: &str| Some(json!(name));
-        let lines = [
-            step("error", None, wrapper("synthetic/first").as_ref()).to_string(),
-            step("stop", None, None).to_string(),
-            step("stop", None, wrapper("synthetic/last").as_ref()).to_string(),
-        ];
-        for code in [0, 1] {
-            let items = items_matching_execute(&lines, code).await;
-            let beside = items
-                .iter()
-                .flatten()
-                .map(|(_, model)| model.as_deref())
-                .collect::<Vec<_>>();
-            assert_eq!(
-                beside,
-                [Some("synthetic/first"), None, Some("synthetic/last")],
-                "exit {code}"
-            );
+        for error in [None, Some("HTTP 401 unauthorized")] {
+            let mut failed = step("error", None, wrapper("synthetic/first").as_ref());
+            if let Some(error) = error {
+                failed["part"]["error"] = json!(error);
+            }
+            let lines = [
+                failed.to_string(),
+                step("stop", None, None).to_string(),
+                step("stop", None, wrapper("synthetic/last").as_ref()).to_string(),
+            ];
+            for code in [0, 1] {
+                let items = items_matching_execute(&lines, code).await;
+                let events: Vec<_> = items
+                    .iter()
+                    .map(|item| {
+                        let (event, model) = item.as_ref().unwrap();
+                        (event.kind, model.as_deref())
+                    })
+                    .collect();
+                assert_eq!(
+                    events,
+                    [
+                        (AgentEventKind::Error, Some("synthetic/first")),
+                        (AgentEventKind::Done, None),
+                        (AgentEventKind::Done, Some("synthetic/last")),
+                    ],
+                    "exit {code}: {error:?}"
+                );
+                let (event, _) = items[0].as_ref().unwrap();
+                assert_eq!(event.data.to_string(), failed["part"].to_string());
+                if error.is_some() {
+                    assert_eq!(
+                        event.error_kind,
+                        Some(orch_domain::AdapterErrorKind::AuthFailed)
+                    );
+                }
+            }
         }
     }
 
@@ -1222,8 +1312,7 @@ mod item_tests {
         refused.config.effort = Some(ReasoningEffort::Xhigh);
         let before = adapter(&[], 0)
             .execute(refused.clone())
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         let items = adapter(&[], 0)
             .execute_observing_items(refused, UsageFeed::new("opencode"))
             .err()

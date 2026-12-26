@@ -1,7 +1,7 @@
 //! The collector over items that pair a model observation with an event
 //! (TRAITS-FROZEN Amendment 7, ADR 0040).
 //!
-//! Every fixture is synthetic and in memory: no child, no adapter. Each script
+//! Every fixture is synthetic and in memory. Each script
 //! also runs through the event entry point, the baseline whose stored records
 //! the item entry point must equal byte for byte.
 
@@ -10,10 +10,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use orch_core::UsageFeed;
 use orch_core::adapter::{AdapterError, AgentEvent, AgentEventKind};
 use orch_core::test_support::{make_agent, make_run, make_task};
 use orch_core::usage::{RunUsage, RunUsageObserver};
+use orch_domain::{AdapterErrorKind, RunStatus};
 use serde_json::{Value, json};
 
 use super::{MODELS_BESIDE_APPLIED, UsageSeed};
@@ -22,6 +24,8 @@ use crate::orchestrator::tests::harness::{Harness, NOW_ISO, iso_before, state_ru
 const PRIOR: &str = "synthetic/prior";
 const BESIDE: &str = "synthetic/wrapper";
 const KINDS: [AgentEventKind; 2] = [AgentEventKind::Done, AgentEventKind::Error];
+
+type Items = BoxStream<'static, Result<(AgentEvent, Option<String>), AdapterError>>;
 
 /// What the adapter does between two polls of its stream.
 #[derive(Clone)]
@@ -33,7 +37,7 @@ enum Step {
     /// An event, with what was observed beside it.
     Item(AgentEvent, Option<&'static str>),
     /// The stream throws.
-    Fail(&'static str),
+    Fail(AdapterError),
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +65,7 @@ struct Ran {
     /// The stored run events, run and task, as serialized.
     records: [String; 3],
     stored: usize,
+    status: RunStatus,
 }
 
 fn terminal(kind: AgentEventKind, part_model: Option<&str>) -> AgentEvent {
@@ -81,7 +86,7 @@ fn suppressed(model: &str) -> Step {
     }))
 }
 
-async fn run(entry: Entry, prior: Option<&str>, steps: &[Step], fail_store: bool) -> Ran {
+async fn run(entry: Entry, prior: Option<&str>, steps: Vec<Step>, fail_store: bool) -> Ran {
     let temp = tempfile::tempdir().unwrap();
     let h = Harness::builder()
         .project_root(temp.path().to_owned())
@@ -102,6 +107,13 @@ async fn run(entry: Entry, prior: Option<&str>, steps: &[Step], fail_store: bool
             &iso_before(60_000),
         ))
         .build();
+    // Settlement of this test's synthetic run must not schedule legacy work.
+    h.orchestrator
+        .inner
+        .single_task_runs
+        .lock()
+        .await
+        .insert("tsk_stream".into());
     h.load_state().await.unwrap();
     h.runs.seed(orch_domain::Run {
         id: "run_stream".into(),
@@ -110,33 +122,7 @@ async fn run(entry: Entry, prior: Option<&str>, steps: &[Step], fail_store: bool
     let published = Arc::new(Published::default());
     h.orchestrator.set_run_usage_observer(published.clone());
     let feed = UsageFeed::new("opencode");
-    let stream = futures::stream::unfold(
-        (
-            steps.to_vec().into_iter(),
-            feed.clone(),
-            h.orchestrator.clone(),
-        ),
-        |(mut steps, feed, orchestrator)| async move {
-            loop {
-                let item = match steps.next()? {
-                    Step::Dropped(record) => {
-                        feed.observe_dropped(&record);
-                        continue;
-                    }
-                    Step::Shutdown => {
-                        orchestrator
-                            .inner
-                            .shutting_down
-                            .store(true, Ordering::SeqCst);
-                        continue;
-                    }
-                    Step::Item(event, beside) => Ok((event, beside.map(str::to_owned))),
-                    Step::Fail(text) => Err(AdapterError::new(text, None)),
-                };
-                return Some((item, (steps, feed, orchestrator)));
-            }
-        },
-    );
+    let stream = scripted(&h, &feed, steps);
     if fail_store {
         h.runs.faults.fail_once("record failure");
     }
@@ -149,7 +135,7 @@ async fn run(entry: Entry, prior: Option<&str>, steps: &[Step], fail_store: bool
     let result = match entry {
         Entry::Items => {
             h.orchestrator
-                .collect_items_observing(stream.boxed(), "run_stream", "tsk_stream", "agent", seed)
+                .collect_items_observing(stream, "run_stream", "tsk_stream", "agent", seed)
                 .await
         }
         Entry::Events => {
@@ -167,24 +153,53 @@ async fn run(entry: Entry, prior: Option<&str>, steps: &[Step], fail_store: bool
     let published = published.0.lock().unwrap().clone();
     assert_eq!(published.len(), 1, "exactly one publication");
     let events = h.runs.peek_events("run_stream");
+    let run = h.runs.peek("run_stream").unwrap();
     Ran {
         usage: published[0].clone(),
         applied: MODELS_BESIDE_APPLIED.with(Cell::get) - applied_before,
         error: result.err().map(|error| error.to_string()),
         records: [
             serde_json::to_string(&events).unwrap(),
-            serde_json::to_string(&h.runs.peek("run_stream")).unwrap(),
+            serde_json::to_string(&run).unwrap(),
             serde_json::to_string(&h.task("tsk_stream")).unwrap(),
         ],
         stored: events.len(),
+        status: run.status,
     }
+}
+
+fn scripted(h: &Harness, feed: &UsageFeed, steps: Vec<Step>) -> Items {
+    futures::stream::unfold(
+        (steps.into_iter(), feed.clone(), h.orchestrator.clone()),
+        |(mut steps, feed, orchestrator)| async move {
+            loop {
+                let item = match steps.next()? {
+                    Step::Dropped(record) => {
+                        feed.observe_dropped(&record);
+                        continue;
+                    }
+                    Step::Shutdown => {
+                        orchestrator
+                            .inner
+                            .shutting_down
+                            .store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    Step::Item(event, beside) => Ok((event, beside.map(str::to_owned))),
+                    Step::Fail(error) => Err(error),
+                };
+                return Some((item, (steps, feed, orchestrator)));
+            }
+        },
+    )
+    .boxed()
 }
 
 /// Run both entry points and require what neither observation may change:
 /// stored bytes, event count, the outcome and every counter.
 async fn both(prior: Option<&str>, steps: &[Step], fail_store: bool) -> (Ran, Ran) {
-    let before = run(Entry::Events, prior, steps, fail_store).await;
-    let after = run(Entry::Items, prior, steps, fail_store).await;
+    let before = run(Entry::Events, prior, steps.to_vec(), fail_store).await;
+    let after = run(Entry::Items, prior, steps.to_vec(), fail_store).await;
     assert_eq!(before.applied, 0);
     assert_eq!(after.records, before.records);
     assert_eq!(after.stored, before.stored);
@@ -206,7 +221,10 @@ async fn a_consumed_item_applies_its_observation_once() {
             for fail in [false, true] {
                 let mut steps = vec![Step::Item(terminal(kind, None), Some(BESIDE))];
                 if fail {
-                    steps.push(Step::Fail("OpenCode reported a failed step"));
+                    steps.push(Step::Fail(AdapterError::new(
+                        "OpenCode reported a failed step",
+                        None,
+                    )));
                 }
                 let (before, after) = both(prior, &steps, false).await;
                 assert_eq!(after.applied, 1, "{kind:?} {prior:?} {fail}");
@@ -304,5 +322,64 @@ async fn an_event_that_fails_to_store_has_already_consumed_its_observation() {
         assert!(after.error.as_deref().unwrap().contains("record failure"));
         assert_eq!(after.applied, 1);
         assert_eq!(after.usage.model.as_deref(), Some(BESIDE));
+    }
+}
+
+#[tokio::test]
+async fn terminal_outcomes_and_diagnostics_survive_consumption_and_discard() {
+    for kind in KINDS {
+        for code in [0, 1] {
+            for diagnostic in [None, Some("HTTP 401 unauthorized")] {
+                let mut event = terminal(kind, None);
+                if let Some(text) = diagnostic {
+                    event.data["error"] = json!(text);
+                }
+                let diagnostic_kind = if diagnostic.is_some() {
+                    AdapterErrorKind::AuthFailed
+                } else {
+                    AdapterErrorKind::Unknown
+                };
+                if kind == AgentEventKind::Error {
+                    event.error_kind = Some(diagnostic_kind);
+                }
+                for cutoff in [false, true] {
+                    let mut steps = vec![suppressed("synthetic/earlier")];
+                    if cutoff {
+                        steps.push(Step::Shutdown);
+                    }
+                    steps.push(Step::Item(event.clone(), Some(BESIDE)));
+                    if kind == AgentEventKind::Error {
+                        steps.push(Step::Fail(if code == 0 {
+                            AdapterError::with_kind(
+                                "OpenCode reported a failed step",
+                                diagnostic_kind,
+                                Some(code),
+                            )
+                        } else {
+                            AdapterError::new("OpenCode process exited with code 1", Some(code))
+                        }));
+                    }
+                    let (before, after) = both(Some(PRIOR), &steps, false).await;
+                    assert_eq!(before.usage.model.as_deref(), Some("synthetic/earlier"));
+                    assert_eq!(after.usage.tokens_reasoning, Some(2));
+                    assert_eq!(after.applied, usize::from(!cutoff));
+                    assert_eq!(after.stored, usize::from(!cutoff));
+                    if cutoff {
+                        assert_eq!(after.usage.model, before.usage.model);
+                        assert_eq!(after.usage.tokens_input, Some(8));
+                    } else {
+                        assert_eq!(after.usage.model.as_deref(), Some(BESIDE));
+                        assert_eq!(after.usage.tokens_input, Some(3));
+                        assert_eq!(after.usage.tokens_output, Some(0));
+                        let status = if kind == AgentEventKind::Done {
+                            RunStatus::Succeeded
+                        } else {
+                            RunStatus::Failed
+                        };
+                        assert_eq!(after.status, status);
+                    }
+                }
+            }
+        }
     }
 }

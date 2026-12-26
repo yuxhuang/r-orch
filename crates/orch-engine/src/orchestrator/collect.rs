@@ -32,11 +32,7 @@ use crate::orchestrator::tick::epoch_ms_from_iso;
 use crate::review_runner::{ReviewRunner, ReviewRunnerOptions, all_passed, format_report};
 
 pub(in crate::orchestrator) mod custody;
-#[cfg(test)]
-mod items_tests;
 mod tap_bound;
-#[cfg(test)]
-mod tap_bound_tests;
 
 /// Whether a string is a timestamp `Date.prototype.toISOString` would produce.
 ///
@@ -244,8 +240,7 @@ impl Orchestrator {
             .await
     }
 
-    /// [`Self::collect_events`], also observing the run's usage from the
-    /// events the adapter supplies. With no seed nothing is observed.
+    /// Drain the events the adapter supplies and observe usage when seeded.
     pub(super) async fn collect_events_observing(
         &self,
         events: BoxStream<'static, std::result::Result<AgentEvent, AdapterError>>,
@@ -1268,6 +1263,11 @@ fn write_tool_file_path(data: &serde_json::Value) -> Option<String> {
         .contains(&name.to_lowercase().as_str())
         .then(|| file_path.to_owned())
 }
+
+#[cfg(test)]
+mod items_tests;
+#[cfg(test)]
+mod tap_bound_tests;
 
 #[cfg(test)]
 mod tests {
