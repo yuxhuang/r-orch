@@ -9,11 +9,12 @@
 use std::time::Instant;
 
 use orch_infra::sqlite::{
-    QUERY_MAX_RUN, QueryCell, QueryError, QuerySink, SqliteStorage, StatementRefusal,
+    QUERY_MAX_ROWS, QUERY_MAX_RUN, QueryCell, QueryError, QuerySink, SqliteStorage,
+    StatementRefusal,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::RequestId;
-use orch_proto::v3::db_query::{QueryRefusal, QueryResultEncoder, QueryValue};
+use orch_proto::v3::db_query::{MAX_ROWS, QueryRefusal, QueryResultEncoder, QueryValue};
 use orch_proto::v3::response::OkFrame3;
 use serde_json::value::RawValue;
 
@@ -23,6 +24,10 @@ use crate::ops::protocol3::read_error;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
+
+// Storage and the codec each hold R130's row ceiling. Were they to differ, the
+// codec's limit would hide storage's.
+const _: () = assert!(QUERY_MAX_ROWS as usize == MAX_ROWS);
 
 /// One statement as the connection asks it.
 pub(crate) struct DbQuery {

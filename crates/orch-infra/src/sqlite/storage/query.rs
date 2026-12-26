@@ -102,13 +102,9 @@ fn on_own_connection<S: QuerySink>(
             .map_err(RunError::Sqlite)
             .and_then(|denial| query::run(connection, &denial, statement, limit, stop, &mut sink))
     };
-    // Whatever the statement said of itself, a connection that was found
-    // damaged gives no result (R140).
-    port(shared.refuse_fresh_fatal(fatal))?;
-    if cancel.is_cancelled() {
-        port(Err(SqliteError::WriterClosed))?;
-    }
-    match ran {
+    // An error of SQLite is judged before anything chooses the reply: a run
+    // that was cancelled still fails the writer for what it found (R140).
+    let answer = match ran {
         Ok(()) => Ok(sink),
         Err(RunError::Refused(refusal)) => Err(refusal.into()),
         Err(RunError::Sink(error)) => Err(QueryError::Sink(error)),
@@ -116,5 +112,12 @@ fn on_own_connection<S: QuerySink>(
             Some(refusal) => Err(refusal.into()),
             None => failed(error.into()),
         },
+    };
+    // Whatever the statement said of itself, a connection that was found
+    // damaged gives no result (R140).
+    port(shared.refuse_fresh_fatal(fatal))?;
+    if cancel.is_cancelled() {
+        port(Err(SqliteError::WriterClosed))?;
     }
+    answer
 }

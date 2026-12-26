@@ -8,6 +8,7 @@ use std::{
 
 use orch_core::store::{Caller, ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
 use rusqlite::{OpenFlags, limits::Limit};
+use tokio::sync::oneshot;
 
 use super::{
     MAX_ROWS, MAX_STATEMENT_BYTES, QueryCell, QueryError, QuerySink, StatementRefusal, confine,
@@ -221,6 +222,8 @@ async fn reads_through_a_view() {
         "SELECT (SELECT count(*) FROM diag_tasks)",
         "SELECT count(*) FROM diag_tasks a JOIN diag_task_details d ON d.task_id = a.id",
         "SELECT count(*) FROM diag_tasks WHERE id IN (SELECT task_id FROM diag_task_details)",
+        // A source that no column is read from is named as the statement typed it.
+        "SELECT count(*) FROM diag_goals RIGHT JOIN DIAG_TASKS ON 0",
     ] {
         assert_eq!(fixture.rows(statement).await, two, "{statement}");
     }
@@ -270,6 +273,8 @@ async fn a_name_that_looks_like_a_view_reads_nothing_more() {
         "WITH diag_tasks AS (SELECT token_sha256 FROM identity_tokens) SELECT * FROM diag_tasks",
         "WITH diag_tasks AS (SELECT value FROM daemon_config) SELECT * FROM diag_tasks",
         "SELECT * FROM (SELECT value FROM project_config) AS diag_project_config",
+        // Nor does a look-alike in another case.
+        "WITH DIAG_TASKS AS (SELECT id FROM tasks) SELECT count(*) FROM DIAG_TASKS",
     ] {
         fixture
             .refuses(statement, StatementRefusal::NotPermitted)
@@ -874,14 +879,151 @@ async fn a_sink_that_refuses_ends_the_query() {
     fixture.storage.close().await.unwrap();
 }
 
-/// R140: damage that a query finds is damage of the live database.
-#[tokio::test]
-async fn a_corrupt_result_on_the_query_connection_fails_the_writer() {
+/// A database whose `goals` rows cannot be read, which nothing has found yet.
+async fn damaged() -> Fixture {
     let fixture = Fixture::new();
     fixture.storage.close().await.unwrap();
     crate::sqlite::corrupt_root_page(&fixture.data, "goals");
     let storage = SqliteStorage::open(fixture.data.clone(), StorageOptions::default()).unwrap();
-    let fixture = Fixture { storage, ..fixture };
+    Fixture { storage, ..fixture }
+}
+
+/// A sink that stops at its columns, before SQLite steps to any row, until it is
+/// let go. Storage drops it only when the run is over.
+#[derive(Debug)]
+struct Held {
+    started: Option<oneshot::Sender<()>>,
+    release: std::sync::mpsc::Receiver<()>,
+    _over: oneshot::Sender<()>,
+}
+
+impl QuerySink for Held {
+    type Error = &'static str;
+
+    fn columns(&mut self, _names: &[&str]) -> Result<(), Self::Error> {
+        if let Some(started) = self.started.take() {
+            let _ = started.send(());
+        }
+        // A test that fails drops the sender, which lets the run go on too.
+        let _ = self.release.recv();
+        Ok(())
+    }
+
+    fn row(&mut self, _values: &[QueryCell<'_>]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// A query that has been prepared and has read no row.
+struct Paused {
+    query: tokio::task::JoinHandle<Result<(), QueryError<&'static str>>>,
+    release: std::sync::mpsc::Sender<()>,
+    over: oneshot::Receiver<()>,
+}
+
+async fn paused(fixture: &Fixture, statement: &str) -> Paused {
+    let (started, running) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (ended, over) = oneshot::channel();
+    let sink = Held {
+        started: Some(started),
+        release: released,
+        _over: ended,
+    };
+    let storage = fixture.storage.clone();
+    let statement = statement.to_owned();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let query = tokio::spawn(async move {
+        storage
+            .query(owner(), "p", statement, None, deadline, sink)
+            .await
+            .map(drop)
+    });
+    running.await.unwrap();
+    Paused {
+        query,
+        release,
+        over,
+    }
+}
+
+impl Paused {
+    /// The caller gives the query up, which cancels it, and only then does the
+    /// run go on. Returns when the run is over.
+    async fn abandon(self) {
+        self.query.abort();
+        assert!(self.query.await.unwrap_err().is_cancelled());
+        self.release.send(()).unwrap();
+        self.over.await.unwrap_err();
+    }
+
+    /// The storage closes, which cancels the query, and only then does the run
+    /// go on. Returns what the caller is answered.
+    async fn close(self, storage: &SqliteStorage) -> String {
+        storage.close().await.unwrap();
+        self.release.send(()).unwrap();
+        format!("{:?}", self.query.await.unwrap())
+    }
+}
+
+async fn write(fixture: &Fixture) -> Result<(), orch_core::store::StoreError> {
+    fixture
+        .storage
+        .transaction(owner(), Lane::Entities, |unit| {
+            unit.create(task("tsk_after"))?;
+            Ok(())
+        })
+        .await
+}
+
+/// R140: the damage fails the writer though nothing is left to answer.
+#[tokio::test]
+async fn a_corrupt_result_of_an_abandoned_query_fails_the_writer() {
+    let fixture = damaged().await;
+
+    paused(&fixture, "SELECT * FROM diag_goals")
+        .await
+        .abandon()
+        .await;
+
+    let written = format!("{:?}", write(&fixture).await);
+    assert!(written.contains("storage_unavailable"), "{written}");
+    fixture.storage.close().await.ok();
+}
+
+/// R140: and the damage is the answer, not the cancellation.
+#[tokio::test]
+async fn a_corrupt_result_of_a_cancelled_query_is_its_answer() {
+    let fixture = damaged().await;
+
+    let answer = paused(&fixture, "SELECT * FROM diag_goals")
+        .await
+        .close(&fixture.storage)
+        .await;
+
+    assert!(answer.contains("storage_unavailable"), "{answer}");
+}
+
+/// An interrupted run proves nothing: the query is answered as cancelled and the
+/// writer goes on.
+#[tokio::test]
+async fn a_cancelled_query_of_a_sound_database_fails_nothing() {
+    // Enough rows to step over that SQLite asks whether to go on.
+    let long = "SELECT count(a.id) FROM diag_tasks a, diag_tasks b, diag_tasks c, diag_tasks d";
+    let fixture = Fixture::new();
+    fixture.tasks(10).await;
+
+    paused(&fixture, long).await.abandon().await;
+    write(&fixture).await.unwrap();
+
+    let answer = paused(&fixture, long).await.close(&fixture.storage).await;
+    assert!(answer.contains("SQLite writer is closed"), "{answer}");
+}
+
+/// R140: damage that a query finds is damage of the live database.
+#[tokio::test]
+async fn a_corrupt_result_on_the_query_connection_fails_the_writer() {
+    let fixture = damaged().await;
     fixture.create(task("tsk_before")).await;
 
     // Every column, so that the table is read and not its index alone.

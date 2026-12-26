@@ -260,8 +260,10 @@ fn permits(shown: &[(&View, String)], context: &AuthContext<'_>) -> bool {
             // An empty name is a use of the source that takes no column.
             let listed = column_name.is_empty() || view.columns.contains(&column_name);
             let temporary = context.database_name != Some("main");
+            // A use that takes no column names the source as the statement
+            // typed it, and SQLite matches a name whatever its case.
             listed
-                && ((table_name == view.name && temporary)
+                && ((table_name.eq_ignore_ascii_case(view.name) && temporary)
                     || (table_name == inner && temporary)
                     || (table_name == view.table
                         && context.database_name == Some("main")

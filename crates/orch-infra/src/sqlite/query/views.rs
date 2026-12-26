@@ -1,6 +1,7 @@
 //! The diagnostic views of `orch db query` (R74): one `diag_<table>` for each table
 //! of "Schema for 1.1" that R74 does not withhold, with its columns by name. A table
-//! or a column that a migration adds is in no view until it is listed here.
+//! or a column that a migration adds is in no view until it is listed here. The
+//! list is kept by hand.
 
 /// Rows of a view whose named columns read as null.
 pub(super) struct Redaction {
