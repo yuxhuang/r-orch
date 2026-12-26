@@ -3,6 +3,8 @@ use crate::data_dir::backup::admission::{self, Refusal};
 use crate::sqlite::backup::standalone::{Standalone, run_with};
 use std::cell::Cell;
 
+mod settlement;
+
 const FLOOR: u64 = 5 << 30;
 
 fn room(bytes: u64) -> io::Result<DiskSpace> {

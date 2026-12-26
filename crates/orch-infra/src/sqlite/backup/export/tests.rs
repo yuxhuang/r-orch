@@ -23,7 +23,10 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
+    sync::Arc,
 };
+
+mod pruned_usage;
 
 const NAME: &str = "export.tar";
 const FIVE_GIB: u64 = 5 << 30;
@@ -45,7 +48,7 @@ const LINE: &str = "note: the export holds private project data, including histo
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
 struct Fixture {
-    data: DataDir,
+    data: Arc<DataDir>,
     _temp: tempfile::TempDir,
     backups: Box<Path>,
     destination: Box<Path>,
@@ -100,7 +103,7 @@ impl Fixture {
                 .into_boxed_path(),
             parent: ConfinedDir::open(&destination).unwrap(),
             destination,
-            data,
+            data: Arc::new(data),
             workspaces: ConfinedDir::open(&temp.path().join("workspaces")).unwrap(),
             _temp: temp,
             exclusion: DeletionExclusion::default(),
