@@ -48,6 +48,25 @@ pub(crate) enum Publication {
     Unconfirmed(ConfinedError),
 }
 
+/// Where a publication is, given to the caller as it gets there. An error from
+/// any step before [`Step::Linked`] ends the attempt with nothing at the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The unnamed archive is about to be staged.
+    Stage,
+    /// The next member is about to be written.
+    Member,
+    /// The staged archive is about to be synced.
+    Sync,
+    /// The synced archive is about to be read back.
+    ReadBack,
+    /// The exclusive link is the next call: `Ok` admits it.
+    Link,
+    /// The archive is linked and its syncs are next. The answer is not used,
+    /// for no error takes the name back.
+    Linked,
+}
+
 /// An error means this attempt put nothing at `name`.
 pub(crate) fn pack(
     backup: &ConfinedDir,
@@ -55,6 +74,7 @@ pub(crate) fn pack(
     parent: &ConfinedDir,
     name: &OsStr,
     space: &mut dyn FnMut(u64) -> Result<(), DataDirError>,
+    step: &mut dyn FnMut(Step) -> Result<(), DataDirError>,
 ) -> Result<Packed, DataDirError> {
     pack_inner(
         backup,
@@ -62,6 +82,7 @@ pub(crate) fn pack(
         parent,
         name,
         space,
+        step,
         #[cfg(test)]
         &mut |_, _| Ok(()),
     )
@@ -73,6 +94,7 @@ fn pack_inner(
     parent: &ConfinedDir,
     name: &OsStr,
     space: &mut dyn FnMut(u64) -> Result<(), DataDirError>,
+    step: &mut dyn FnMut(Step) -> Result<(), DataDirError>,
     #[cfg(test)] probe: &mut dyn FnMut(Phase, &File) -> io::Result<()>,
 ) -> Result<Packed, DataDirError> {
     let component = name.as_bytes();
@@ -100,6 +122,7 @@ fn pack_inner(
     )?;
     space(archive_bytes)?;
 
+    step(Step::Stage)?;
     let staged = parent.stage_publication(&[], Mode::from_bits_truncate(0o600))?;
     check_staged(&staged)?;
     let mut builder = Builder::new(BufWriter::with_capacity(COPY, &staged));
@@ -109,6 +132,7 @@ fn pack_inner(
     })?;
     drop(bytes);
     for (name, row) in members {
+        step(Step::Member)?;
         append_member(
             &mut builder,
             name,
@@ -144,9 +168,11 @@ fn pack_inner(
     if staged.metadata()?.len() != archive_bytes {
         return Err(io::Error::other("the staged archive has an unexpected length").into());
     }
+    step(Step::Sync)?;
     #[cfg(test)]
     probe(Phase::FileSync, &staged)?;
     staged.sync_all()?;
+    step(Step::ReadBack)?;
     #[cfg(test)]
     probe(Phase::Readback, &staged)?;
     read_staged(&staged, manifest_digest)?;
@@ -154,6 +180,8 @@ fn pack_inner(
     #[cfg(test)]
     probe(Phase::BeforeLink, &staged)?;
 
+    // Nothing may come between this admission and the link.
+    step(Step::Link)?;
     #[cfg(not(test))]
     let linked = parent.link_publication(&staged, name);
     #[cfg(test)]
@@ -166,6 +194,7 @@ fn pack_inner(
         linked.and_then(|()| probe(Phase::AfterLink, &staged).map_err(ConfinedError::from));
     let publication = match linked {
         Ok(()) => {
+            let _ = step(Step::Linked);
             // The link changed the file's link count, which a directory sync
             // need not write (ext without a journal does not) and `sync_data`
             // may skip: `sync_all` the file again, before the directory.

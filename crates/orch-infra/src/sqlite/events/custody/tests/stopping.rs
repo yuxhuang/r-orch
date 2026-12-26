@@ -536,6 +536,97 @@ fn a_stop_does_not_wait_for_a_blocking_slot() {
     });
 }
 
+/// R139's admission closes ahead of the producer's drain: while a held COMMIT
+/// keeps the drain open, no export is admitted and a running one goes no further.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_is_sealed_before_the_producer_drains() {
+    use crate::data_dir::confined::ConfinedDir;
+    use crate::sqlite::backup::{PROBE, Phase};
+    use crate::sqlite::{DeletionExclusion, ExportRefusal};
+
+    const STEP: &str = "opening the destination";
+    let export = |storage: &SqliteStorage, outside: &std::path::Path| {
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        let workspaces = ConfinedDir::open(outside).unwrap();
+        storage
+            .export_to(
+                caller,
+                &DeletionExclusion::default(),
+                "Ab_-0Ab_-0Ab_-0Ab_-0z",
+                &workspaces,
+                // Its parent is absent, so an admitted export fails otherwise.
+                &outside.join("absent/export.tar"),
+                |_| Ok(()),
+            )
+            .map(drop)
+            .map_err(|refused| refused.why)
+    };
+
+    let fx = Fixture::new();
+    let outside = tempfile::tempdir().unwrap();
+    let (options, held) = held_commit();
+    let (storage, producer) = open(&fx, options);
+    let mut claims = [fx.custody()];
+
+    let (running, reached) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let exporting = std::thread::spawn({
+        let storage = storage.clone();
+        let outside = outside.path().to_path_buf();
+        move || {
+            let mut hold = Some((running, resumed));
+            PROBE.set(Some(Box::new(move |at| {
+                if at == Phase::Step(STEP)
+                    && let Some((running, resumed)) = hold.take()
+                {
+                    running.send(()).unwrap();
+                    resumed
+                        .recv_timeout(WATCHDOG)
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(())
+            })));
+            let result = export(&storage, &outside);
+            PROBE.take();
+            result
+        }
+    });
+    reached.recv_timeout(WATCHDOG).unwrap();
+
+    held.arm.store(true, Ordering::SeqCst);
+    push(&mut claims[0], 3, &EventProducerOptions::default());
+    claims[0].drive(&producer);
+    held.entered.recv_timeout(WATCHDOG).unwrap();
+    let mut halting = std::pin::pin!(halt(&fx, &storage, &producer, &mut claims, AMPLE, AMPLE));
+    // One poll takes the stop to its wait for the drain, which the COMMIT holds.
+    assert!(futures::poll!(&mut halting).is_pending());
+
+    resume.send(()).unwrap();
+    assert_eq!(
+        exporting.join().unwrap(),
+        Err(ExportRefusal::Unavailable),
+        "the running export"
+    );
+    assert_eq!(
+        export(&storage, outside.path()),
+        Err(ExportRefusal::Unavailable),
+        "a new export"
+    );
+    // Both answers came while the drain was still held.
+    assert!(futures::poll!(&mut halting).is_pending());
+
+    held.release.send(()).unwrap();
+    let report = halting.await;
+    assert!(report.unrecorded.is_empty(), "{:?}", report.cause);
+    assert!(report.closed);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publication_that_outlives_its_stop_is_not_overwritten_by_a_repeated_stop() {
     let fx = Fixture::new();

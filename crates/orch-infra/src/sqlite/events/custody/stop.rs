@@ -88,10 +88,10 @@ impl Custody {
     }
 }
 
-/// The ordered stop: numbering stops, the producer drains until `drain`, the
-/// writer ends, the proven-missing ranges are published, and only then are the
-/// readers and the directory lock given up. Returns by `bound`; a repeated stop
-/// publishes what an earlier one could not.
+/// The ordered stop: exports are sealed, numbering stops, the producer drains
+/// until `drain`, the writer ends, the proven-missing ranges are published, and
+/// only then are the readers and the directory lock given up. Returns by
+/// `bound`; a repeated stop publishes what an earlier one could not.
 pub(super) async fn stop(
     storage: &SqliteStorage,
     producer: &EventProducer,
@@ -116,6 +116,7 @@ pub(super) async fn stop_with(
     bound: Instant,
     before: BeforeStep,
 ) -> StopReport {
+    storage.seal_exports();
     let given: Vec<Given> = claims
         .iter_mut()
         .filter_map(Custody::stop_numbering)
