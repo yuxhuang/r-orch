@@ -24,7 +24,7 @@ use orch_core::store::{
 };
 use orch_core::test_support::assert_hermetic;
 use orch_domain::{Run, RunEvent, RunEventType, RunStatus};
-use orch_engine::maintenance::driver::{Driver, JobError, Stopped};
+use orch_engine::maintenance::driver::{Driver, JobError, Jobs, Stopped};
 use orch_engine::maintenance::handlers::{DueTimes, Handlers, LeaseExpiry};
 use orch_engine::maintenance::jobs::wal::{SIZE_TRIGGER_BYTES, WalCheckpoint};
 use orch_engine::maintenance::prune::{EventPruner, Pruned, Retention};
@@ -514,8 +514,10 @@ pub struct Due {
     pub asked: Mutex<Vec<(i64, Job, i64)>>,
     /// Saves of these jobs store nothing and report a failure.
     pub refused: Mutex<Vec<Job>>,
+    refusals: Mutex<Vec<Job>>,
     /// The next save waits here before it stores.
     pub hold: Mutex<Option<Arc<Notify>>>,
+    saved: Notify,
 }
 
 impl Due {
@@ -530,20 +532,58 @@ impl Due {
     pub fn stored(&self, job: Job) -> Option<i64> {
         lock(&self.stored).get(&job).copied()
     }
-}
 
-#[async_trait]
-impl DueTimes for Due {
-    async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+    pub fn refusals(&self, job: Job) -> usize {
+        lock(&self.refusals)
+            .iter()
+            .filter(|&&seen| seen == job)
+            .count()
+    }
+
+    /// Wait for a new acknowledged time. A test has only one save waiter.
+    pub async fn wait_for_save(&self, job: Job, previous: Option<i64>) -> i64 {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Some(due) = self.stored(job).filter(|&due| Some(due) != previous) {
+                    return due;
+                }
+                self.saved.notified().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{job:?}: no acknowledged save after {previous:?}; attempts: {:?}; fixture refusals: {}",
+                self.of(job),
+                self.refusals(job)
+            )
+        })
+    }
+
+    pub async fn attempt(&self, job: Job, due_at: i64) -> store::Result<()> {
         lock(&self.asked).push((self.clock.now_ms(), job, due_at));
         let hold = lock(&self.hold).take();
         if let Some(hold) = hold {
             hold.notified().await;
         }
         if lock(&self.refused).contains(&job) {
+            lock(&self.refusals).push(job);
             return Err(StoreError::CounterExhausted);
         }
+        Ok(())
+    }
+
+    pub fn confirm(&self, job: Job, due_at: i64) {
         lock(&self.stored).insert(job, due_at);
+        self.saved.notify_one();
+    }
+}
+
+#[async_trait]
+impl DueTimes for Due {
+    async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.attempt(job, due_at).await?;
+        self.confirm(job, due_at);
         Ok(())
     }
 }
@@ -732,7 +772,9 @@ impl Wired {
             stored: Mutex::new(stored),
             asked: Mutex::default(),
             refused: Mutex::default(),
+            refusals: Mutex::default(),
             hold: Mutex::default(),
+            saved: Notify::new(),
         });
         let writes = Arc::new(Writes {
             real: real.storage.clone(),
@@ -771,14 +813,24 @@ impl Wired {
         due: impl IntoIterator<Item = (Job, i64)>,
         meanwhile: impl Future<Output = ()>,
     ) -> Stopped {
-        let driver = Driver::new(due.into_iter().collect());
+        self.run(Driver::new(due.into_iter().collect()), meanwhile)
+            .await
+    }
+
+    /// Run `driver` while `meanwhile` runs, then ask for a stop.
+    pub async fn run(&self, driver: Driver, meanwhile: impl Future<Output = ()>) -> Stopped {
+        self.run_over(&self.handlers, driver, meanwhile).await
+    }
+
+    /// The same over `jobs`, which a test composes around the handlers.
+    pub async fn run_over(
+        &self,
+        jobs: &dyn Jobs,
+        driver: Driver,
+        meanwhile: impl Future<Output = ()>,
+    ) -> Stopped {
         let (stopped, ()) = tokio::join!(
-            driver.run(
-                &self.handlers,
-                self.clock.as_ref(),
-                self.stop.clone(),
-                GRACE
-            ),
+            driver.run(jobs, self.clock.as_ref(), self.stop.clone(), GRACE),
             async {
                 meanwhile.await;
                 self.stop.cancel();
