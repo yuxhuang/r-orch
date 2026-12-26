@@ -10,17 +10,20 @@
 //! session and does not pass here: it renews the runs it supervises whatever
 //! their deadline (R42).
 //!
-//! The intent reads, lease changes and metrics read below are those handlers
-//! behind the entry. Each names its own operation and takes its authority, and
-//! the time of a renewal, from the same facts the entry decided on.
+//! The intent reads, lease changes, metrics read and metrics reply below are
+//! those handlers behind the entry. Each names its own operation and takes its
+//! authority, and the time of a renewal, from the same facts the entry decided
+//! on.
 
 use orch_core::store::intents::Intent;
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Storage};
 use orch_engine::scheduler::metrics::TickSample;
 use orch_proto::error::ErrorBody;
+use orch_proto::v3::metrics_get::MetricsGetFrame;
 
 use super::{Authority, DaemonOperation, LeaseState, Subject, authorize, intents, leases, refusal};
+use crate::ops::read_reply::ReadReply;
 use crate::ops::{OpContext, metrics};
 
 /// What the daemon recorded when it authenticated one connection.
@@ -204,4 +207,31 @@ impl MetricsBinding {
             |authority| metrics::read_last_tick(&authority, last),
         )?
     }
+
+    /// The reply to `request`, which supplies its id and nothing else.
+    /// `observed_commit_seq` reads the daemon's own commit ordinal and `last`
+    /// the tick recorder; each runs once, in that order, and only for an
+    /// admitted call. No stored snapshot is opened.
+    pub(super) fn reply_last_tick<'a>(
+        &self,
+        served: &Served<'_>,
+        connection: &OpContext,
+        request: &MetricsGetFrame,
+        observed_commit_seq: impl FnOnce() -> u64,
+        last: impl FnOnce() -> Option<&'a TickSample>,
+    ) -> Result<ReadReply, ErrorBody> {
+        enter(
+            served,
+            connection,
+            self.authenticated.as_ref(),
+            Subject::Daemon(DaemonOperation::ReadMetrics),
+            |authority| {
+                let observed = observed_commit_seq();
+                metrics::reply_last_tick(&authority, request, observed, last)
+            },
+        )?
+    }
 }
+
+#[cfg(test)]
+mod metrics_tests;
