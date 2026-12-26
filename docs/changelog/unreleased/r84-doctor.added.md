@@ -1,0 +1,1 @@
+An inactive `orch doctor` section counts open items across the project and daemon queues and lists up to 20 retry deletion reports and 1,000 other items per queue. It withholds both lists on an unreadable result. Command output and exit status remain unchanged.
