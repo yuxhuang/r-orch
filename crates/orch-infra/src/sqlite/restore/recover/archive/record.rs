@@ -1,7 +1,5 @@
 //! The recovery record of an archive import: what preflight and confirmation
-//! fixed and the marker has no room for. Nothing writes it. The publication that
-//! will owes its syncs and those of the retained input before the first marker,
-//! and the sync of each update before the action that the update authorizes.
+//! fixed and the marker has no room for. [`super::writer`] writes it.
 use crate::{
     data_dir::confined::{ConfinedDir, ConfinedError, FileAccess},
     sqlite::{
@@ -17,13 +15,13 @@ use std::{
 };
 
 /// The one private scratch directory of an import, outside the seven members.
-const SCRATCH: &str = "archive-recovery";
-const NAME: &str = "record.json";
+pub(super) const SCRATCH: &str = "archive-recovery";
+pub(super) const NAME: &str = "record.json";
 /// The extracted and verified backup, beside the record.
 pub(super) const INPUT: &str = "input";
-const FORMAT: u32 = 1;
+pub(super) const FORMAT: u32 = 1;
 /// Room for the ids of more than two million tasks.
-const MAX_BYTES: u64 = 64 << 20;
+pub(super) const MAX_BYTES: u64 = 64 << 20;
 
 /// The kernel boot that supplied the confirmation's device numbers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,17 +122,25 @@ pub(in crate::sqlite::restore) struct Record {
     pub(in crate::sqlite::restore) adoptions: BTreeMap<String, Identity>,
 }
 
-/// The scratch directory and the record in it, read without following a link or
-/// crossing a mount. Its absence refuses: a marker stands only beside one.
-pub(super) fn read(root: &ConfinedDir) -> Result<(ConfinedDir, Record)> {
-    let missing = || refused("the recovery record is missing");
-    let dir = scratch(root, SCRATCH)?.ok_or_else(missing)?;
+/// The scratch directory, if one stands. It must be this user's and private.
+pub(super) fn private_scratch(root: &ConfinedDir) -> Result<Option<ConfinedDir>> {
+    let Some(dir) = scratch(root, SCRATCH)? else {
+        return Ok(None);
+    };
     let stat = fstat(&dir).map_err(io::Error::from)?;
     if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
         return Err(refused(format_args!(
             "{SCRATCH} is not this user's private directory"
         )));
     }
+    Ok(Some(dir))
+}
+
+/// The scratch directory and the record in it, read without following a link or
+/// crossing a mount. Its absence refuses: a marker stands only beside one.
+pub(super) fn read(root: &ConfinedDir) -> Result<(ConfinedDir, Record)> {
+    let missing = || refused("the recovery record is missing");
+    let dir = private_scratch(root)?.ok_or_else(missing)?;
     let file = match dir.open_file_no_mount(NAME, FileAccess::Untrusted) {
         Ok(file) => file,
         Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(missing()),

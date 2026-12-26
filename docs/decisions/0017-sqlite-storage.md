@@ -700,10 +700,41 @@ database carries SQL history, which grants no old-lineage authority.
 
 Use a separate numbered document and writer for archive recovery. No released binary through
 1.0.0 reads or writes the restore marker. Read the format number first and keep the 4 KiB cap.
-The archive marker carries the project id, the SHA-256 of the admitted archive and the
-discovery transition in addition to the regular restore fields. The digest matches the separate
-durable recovery record and verified input. Recovery information stays in that record.
-Publish and sync the transition before writing discovery.
+The format 2 archive marker carries the project ID, the SHA-256 of the admitted archive and the
+discovery transition in addition to the regular restore fields. The marker's project ID and
+archive digest must match the separate recovery record. The marker's manifest digest binds the
+retained input. Recovery parses the exact bounded manifest bytes that match that digest and
+verifies the retained tree through confined, mount-refusing opens. It checks database files as
+bytes and opens no SQLite connection.
+
+The first writer shall store record format 1 as one JSON object of at most 64 MiB in
+`archive-recovery/record.json`, a 0600 file beside the verified extracted `input/` in private
+0700 scratch. At confirmation it records the exact `task_ids` from the verified snapshot, the
+Linux kernel `boot_id`, the selected destination, the discovery expectations and the confirmed
+workspace adoptions. The held data-directory lock, private scratch and marker binding protect
+the task IDs along with the other record fields. Recovery uses those IDs for adoption checks.
+Recheck the destination and required absences after consent before creating an absent record
+parent through the checked data-home handle. Bind the created directory's identity. After
+valid consent, a subsequent failure can leave that empty private parent. Require the canonical
+UTF-8 mapping plus one newline and R107 syntax and byte limits even for a prospective record.
+Sync the retained input through mount-refusing opens and durably publish the record before
+the marker. Every rewrite records the current boot ID and identities that passed recovery
+verification under the lock. Before publishing, check the same destination with exact live
+identities. Sync the update before the action it authorizes. The writer replaces the record whole, through a synced temporary file in the
+same scratch directory. A rewrite on a later boot records a staged discovery identity whose file
+is not at its name as absent, so that publication binds a new file.
+
+Recovery refuses a missing, unreadable or malformed recorded or current boot ID. On the same
+boot, compare both device and inode with the recorded identity. Across boots, omit only the
+comparison with the recorded device number. Canonical paths, inodes, applicable type and owner
+checks and bound contents still apply. The current named and locked data-directory identities
+must match exactly, and current mount and link checks still apply. After reboot, recovery
+accepts an owner-selected replacement volume at the same path if its inodes and bound contents
+match and the other checks pass. Those observations cannot distinguish it from the original.
+
+Publish and sync the discovery transition before writing either discovery entry. Publish or
+verify the project record and successfully sync its parent before publishing the pointer. Keep
+the final syncs of both files and both parents, including a second sync of a shared parent.
 
 Both recovery commands use existing destination and project selection and refuse drift.
 Before the transition, abandonment alone may proceed when drift is confined to the two
@@ -717,6 +748,7 @@ An unknown number reports that a newer orch wrote the marker. It gives no manual
 referral. T26 gives recognized archive recovery its own section and requires both discovery
 entries to be finished and verified before manual marker removal. Qualify plain recovery first.
 Archive import publishes only when its own recovery is complete and qualified. See the
+[archive recovery reference](../reference/archive-recovery.md),
 [format and recovery order](../specs/2026-11-20-sqlite-storage.md#archive-import-destination-and-recovery)
 and [pending archive proofs](../plans/2026-11-20-sqlite-storage.md#archive-import-proof-plan).
 
