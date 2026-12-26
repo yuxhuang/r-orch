@@ -1,12 +1,14 @@
-//! The reads of an archive import's recovery (R115 at the R138 boundary), which
-//! nothing calls. They write nothing and admit nothing. [`read_layout`] reads the
-//! marker and where the members lie; [`binding::verify`] adds the checks of the
-//! destination, the recovery record, the retained input and the discovery
-//! entries. A caller that acts on them still owes, under the data directory
-//! lock, the holder record before them and the syncs that come before any change.
+//! An archive import's recovery (R115 at the R138 boundary), which nothing
+//! calls. [`read_layout`] reads the marker and where the members lie;
+//! [`binding::verify`] adds the checks of the destination, the recovery record,
+//! the retained input and the discovery entries. These reads write nothing and
+//! admit nothing. A caller that acts on them still owes, under the data
+//! directory lock, the holder record before them and the syncs that come before
+//! any change. [`writer`] writes the recovery record and nothing else.
 pub(in crate::sqlite::restore) mod binding;
 pub(in crate::sqlite::restore) mod record;
 mod retained;
+pub(in crate::sqlite::restore) mod writer;
 
 use super::{Command, Route, observe, refused, standing};
 use crate::{

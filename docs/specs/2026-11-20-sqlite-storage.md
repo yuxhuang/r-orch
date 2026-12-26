@@ -9902,12 +9902,20 @@ and qualified, including the [archive import proof plan](../plans/2026-11-20-sql
    backup (R107). Under the lock, apply step 6 before checking for an existing database. Apply the
    stopped-daemon and directory checks before installation. Preflight the
    project record and `.orch-project` through checked directory handles without following links.
-   Each name must be absent or an R107-valid file with exactly the expected mapping: the record
-   names the selected absolute data directory and the pointer names the backup's project id.
-   Refuse malformed, linked, unsafe or conflicting entries, including a record that maps the id to
-   another data directory. Leave existing entries untouched. If the record parent is absent, check
-   its ancestry at preflight. Create and sync it safely after confirmation, before binding the
-   directory identity. Repeat the destination and discovery checks before the swap.
+   Each name must be absent or an R107-valid file with exactly the expected mapping. For the
+   record, require the canonical absolute data-directory path in UTF-8 followed by exactly one
+   newline. Apply the ordinary R107 syntax and 4,096-byte limit, including rejection of carriage
+   returns and embedded newlines, even to a prospective mapping for an absent record. Apply both
+   the syntax and exact byte checks at preflight and recovery. The pointer contains the backup's
+   project id followed by one newline. Refuse malformed, linked, unsafe or conflicting entries,
+   including a record that maps the id to another data directory. Leave existing entries untouched.
+   If the record parent is absent, check its ancestry at preflight. After consent and before any
+   write, revalidate the whole observed destination and the parent's absence. Create and sync the
+   parent through the verified data-home handle, retain the created directory's identity, and
+   verify the exact resulting state against that identity and the rest of the confirmed observation.
+   A failure after valid consent and creation may leave an empty private record parent. Repeat
+   the destination and discovery checks before the swap. Qualify acceptance of pre-existing exact
+   mappings through recovery. Keep a separate F4 check that auxiliary reads preserve access times.
 2. **Bind and confirm.** The backed-up `daemon_config` project path stays in the verified snapshot
    for G4. It supplies no destination, discovery or filesystem authority. Run AP14/R117 against the
    selected project directory, list each exact-name adoption and refuse aliases there. Obtain R78
@@ -9920,9 +9928,24 @@ and qualified, including the [archive import proof plan](../plans/2026-11-20-sql
    scratch, outside the seven members and their cleanup. Bind the record to the marker by project id
    and archive digest. The record holds the archive-specific recovery details, including confirmed
    destination paths and directory identities, workspace adoption identities and the expected
-   discovery entries (absent or matching, with their identities). Sync the record and retained
-   input, the scratch and its parent before publishing the first marker, along with the ordinary
-   R138 prerequisites. Sync each record update before the action it authorizes.
+   discovery entries (absent or matching, with their identities). Save the exact `task_ids` from
+   the verified confirmation snapshot after the caller's R106 and R117 checks, including
+   uniqueness, and the validated Linux kernel `boot_id`. Record format 1 is one JSON object of at
+   most 64 MiB at `archive-recovery/record.json`, a 0600 file in private 0700 scratch beside the
+   verified extracted `input/`. The held data-directory lock and the format 2 marker's project id
+   and archive digest bind the record, including its stored task IDs.
+   Before publishing the first marker, sync the verified retained input through mount-refusing
+   file and directory opens, sync the locked data directory, then publish the whole synced record
+   atomically and sync the scratch and its parent. Keep the ordinary R138 prerequisites. On every
+   rewrite repeat full recovery verification under the lock and record the current boot ID with
+   only the freshly checked identities, including any discovery entries the rewrite binds.
+   Check any second live observation for exact equality with the verified one before using it.
+   Preserve the confirmed task IDs and adoptions. Bind a staged discovery file only after checking
+   its parent, mapping bytes, mode, link count and successful sync under step 4. After a boot change,
+   clear the staged binding if the discovery name is still absent. A later publication must stage
+   and bind afresh. Require the locked data-directory sync before rewriting and sync each update
+   before the action it authorizes. Apply step 6's known-name checks to any record temporary left
+   by a failure.
 4. **Publish discovery.** After the seven-member final check, recheck the binding and discovery
    entries and publish and sync the `discovery` marker before the first discovery write.
    For an absent name, stage a complete file exclusively in its checked parent, sync it
@@ -9953,9 +9976,19 @@ and qualified, including the [archive import proof plan](../plans/2026-11-20-sql
    stand at a discovery name.
    A preflighted matching entry must still be present. An initially absent entry may still be absent
    only at a step that can leave it absent. Recheck the destination alias checks and the exact
-   workspace adoptions and identities that were confirmed. Drift, unexpected entries or unverifiable
-   binding make both commands refuse with the marker retained. The sole drift exception is
-   `--abandon` before the discovery transition, when drift is confined to the two discovery entries.
+   workspace adoptions and identities that were confirmed, using the stored confirmation task IDs.
+   Read the bounded retained manifest through a mount-refusing descriptor and parse the same bytes
+   that match the marker's manifest digest. Verify the exact retained tree through confined,
+   mount-refusing opens. Check the database files as bytes without a SQLite connection.
+   Refuse if either the recorded or current Linux boot ID is missing, unreadable or malformed.
+   Within the same boot, compare the persisted device and inode exactly. Across boots, omit only
+   the persisted device comparison. Keep canonical path, inode, type, owner and bound content
+   checks. Compare current identities exactly under the lock, including the named and held root
+   and lock identities, and keep the mount and link checks. After reboot, recovery accepts an
+   owner-selected replacement volume at the same path when the inodes and bound contents match.
+   Drift, unexpected entries or unverifiable binding make both commands refuse with the marker
+   retained. The sole drift exception is `--abandon` before the discovery transition, when drift
+   is confined to the two discovery entries.
    This import has yet to write either entry. Abandonment leaves both exactly as found. Drift of
    a checked parent or any other binding still refuses. A visible `discovery` marker already bars
    abandonment, including before its directory sync. Only `--abandon` may proceed under `back`.

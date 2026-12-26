@@ -11,6 +11,7 @@ use crate::{
     data_dir::{
         DataDir,
         confined::{ConfinedDir, ConfinedError, FileAccess},
+        paths::parse_record_path,
     },
     sqlite::{
         Result,
@@ -36,6 +37,26 @@ use std::{
     path::Path,
 };
 
+/// The name of the pointer in the project directory.
+pub(super) const POINTER: &str = ".orch-project";
+
+/// The name of the project's record below `<data home>/projects`.
+pub(super) fn record_name(project_id: &str) -> String {
+    format!("{:x}", Sha256::digest(project_id.as_bytes()))
+}
+
+/// What the project record holds: the canonical data directory and a newline.
+pub(super) fn record_mapping(data_dir: &str) -> Result<String> {
+    let mapping = format!("{data_dir}\n");
+    parse_record_path(mapping.as_bytes()).map_err(refused)?;
+    Ok(mapping)
+}
+
+/// What the pointer holds: the project id and a newline.
+pub(super) fn pointer_mapping(project_id: &str) -> String {
+    format!("{project_id}\n")
+}
+
 /// What the owner's own input selects, under the data directory lock. Nothing is
 /// opened at a path that the marker or the record holds.
 pub(in crate::sqlite::restore) struct Selection<'a> {
@@ -44,10 +65,25 @@ pub(in crate::sqlite::restore) struct Selection<'a> {
     pub(in crate::sqlite::restore) project_dir: &'a Path,
 }
 
+/// Current facts about the destination, compared exactly within one run.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Observed {
+    pub(super) data_dir: Place,
+    pub(super) project_dir: Place,
+    pub(super) data_home: Place,
+    /// None during confirmation if the parent does not exist yet.
+    pub(super) projects: Option<Identity>,
+    pub(super) project_record: Found,
+    pub(super) pointer: Found,
+    pub(super) adoptions: BTreeMap<String, Identity>,
+}
+
 #[derive(Debug)]
 pub(in crate::sqlite::restore) struct Verified {
     pub(in crate::sqlite::restore) layout: LayoutRead,
     pub(in crate::sqlite::restore) record: Record,
+    pub(super) observed: Observed,
+    pub(super) scratch: ConfinedDir,
     /// The discovery entries that drifted. Only `--abandon` before the discovery
     /// transition passes with any, and it leaves them as they are.
     pub(in crate::sqlite::restore) drift: Vec<&'static str>,
@@ -80,7 +116,9 @@ pub(super) fn verify_with_boot(
         return Err(refused("the recovery record names another archive"));
     }
     let same_boot = boot()? == record.boot_id;
-    let (project, projects) = destination(selection, &record, same_boot)?;
+    // Validate even a prospective mapping, independently of RD-4.
+    let mapping = record_mapping(&record.data_dir.path)?;
+    let (project, home, projects) = destination(selection, &record, same_boot)?;
     retained::verify_input(&scratch, marker)?;
     installed(root, marker, &layout.route)?;
     let actual = adoptions(&project, &record.task_ids)?;
@@ -96,7 +134,17 @@ pub(super) fn verify_with_boot(
             "the workspace adoptions are not the confirmed ones",
         ));
     }
-    let drift = discovery(root, &project, &projects, &record, marker, same_boot)?;
+    let project_record = found(
+        &projects,
+        &record_name(&record.project_id),
+        mapping.as_bytes(),
+    )?;
+    let pointer = found(
+        &project,
+        POINTER,
+        pointer_mapping(&record.project_id).as_bytes(),
+    )?;
+    let drift = discovery(root, &record, marker, same_boot, &project_record, &pointer)?;
     // Under `discovery` the layout read has already refused `--abandon`.
     if !drift.is_empty() && command != Command::Abandon {
         return Err(refused(format_args!(
@@ -104,20 +152,38 @@ pub(super) fn verify_with_boot(
             drift.join(", ")
         )));
     }
+    // The paths were compared when opening the descriptors. Refresh only the
+    // identities of the held directories and the entries checked above.
+    let current = |recorded: &Place, dir: &ConfinedDir| -> Result<Place> {
+        Ok(Place {
+            path: recorded.path.clone(),
+            identity: identity(dir)?,
+        })
+    };
+    let observed = Observed {
+        data_dir: current(&record.data_dir, root)?,
+        project_dir: current(&record.project_dir, &project)?,
+        data_home: current(&record.data_home, &home)?,
+        projects: Some(identity(&projects)?),
+        project_record,
+        pointer,
+        adoptions: actual,
+    };
     Ok(Some(Verified {
         layout,
+        observed,
+        scratch,
         record,
         drift,
     }))
 }
 
-/// Hold what is selected to what was confirmed, and give the two parents of the
-/// discovery entries: the project directory and the record's.
+/// Hold the selected directories to what was confirmed.
 fn destination(
     selection: &Selection<'_>,
     record: &Record,
     same_boot: bool,
-) -> Result<(ConfinedDir, ConfinedDir)> {
+) -> Result<(ConfinedDir, ConfinedDir, ConfinedDir)> {
     const DATA: &str = "data directory";
     // The locked directory, and what its path now names.
     let database = selection.data.database_path();
@@ -144,7 +210,7 @@ fn destination(
         return Err(not_recorded("record parent"));
     }
     private(&projects, "record parent")?;
-    Ok((project, projects))
+    Ok((project, home, projects))
 }
 
 fn recorded(selected: &Path, place: &Place, what: &str, same_boot: bool) -> Result<ConfinedDir> {
@@ -162,11 +228,11 @@ fn not_recorded(what: &str) -> crate::sqlite::SqliteError {
     refused(format_args!("the {what} is not the recorded one"))
 }
 
-fn identity(dir: &ConfinedDir) -> Result<Identity> {
+pub(super) fn identity(dir: &ConfinedDir) -> Result<Identity> {
     Ok(Identity::of(&fstat(dir).map_err(io::Error::from)?))
 }
 
-fn private(dir: &ConfinedDir, what: &str) -> Result<()> {
+pub(super) fn private(dir: &ConfinedDir, what: &str) -> Result<()> {
     let stat = fstat(dir).map_err(io::Error::from)?;
     if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
         return Err(refused(format_args!("the {what} is not private")));
@@ -196,7 +262,10 @@ fn installed(root: &ConfinedDir, marker: &ArchiveMarker, route: &Route) -> Resul
 /// R117's rule as the confirmation applied it, written again because
 /// `data_dir::backup` keeps its walk to itself. Names are listed and looked at,
 /// never entered.
-fn adoptions(project: &ConfinedDir, task_ids: &[String]) -> Result<BTreeMap<String, Identity>> {
+pub(super) fn adoptions(
+    project: &ConfinedDir,
+    task_ids: &[String],
+) -> Result<BTreeMap<String, Identity>> {
     let mut tasks = BTreeMap::new();
     for id in task_ids {
         if tasks.insert(id.to_ascii_lowercase(), id).is_some() {
@@ -228,7 +297,9 @@ fn adoptions(project: &ConfinedDir, task_ids: &[String]) -> Result<BTreeMap<Stri
     Ok(adopted)
 }
 
-fn existing(dir: std::result::Result<ConfinedDir, ConfinedError>) -> Result<Option<ConfinedDir>> {
+pub(super) fn existing(
+    dir: std::result::Result<ConfinedDir, ConfinedError>,
+) -> Result<Option<ConfinedDir>> {
     match dir {
         Ok(dir) => Ok(Some(dir)),
         Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -237,7 +308,8 @@ fn existing(dir: std::result::Result<ConfinedDir, ConfinedError>) -> Result<Opti
 }
 
 /// What stands at one discovery name.
-enum Found {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Found {
     Absent,
     /// One regular file with one link and exactly the expected mapping.
     Mapping {
@@ -247,7 +319,16 @@ enum Found {
     Other,
 }
 
-fn found(parent: &ConfinedDir, name: &str, mapping: &[u8]) -> Result<Found> {
+impl Found {
+    pub(super) fn mapping_identity(&self) -> Option<Identity> {
+        match self {
+            Self::Mapping { identity, .. } => Some(*identity),
+            Self::Absent | Self::Other => None,
+        }
+    }
+}
+
+pub(super) fn found(parent: &ConfinedDir, name: &str, mapping: &[u8]) -> Result<Found> {
     let stat = match fstatat(parent, OsStr::new(name), AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(Errno::ENOENT) => return Ok(Found::Absent),
@@ -274,11 +355,11 @@ fn found(parent: &ConfinedDir, name: &str, mapping: &[u8]) -> Result<Found> {
 /// Which of the two discovery names holds what this import may not find there.
 fn discovery(
     root: &ConfinedDir,
-    project: &ConfinedDir,
-    projects: &ConfinedDir,
     record: &Record,
     marker: &ArchiveMarker,
     same_boot: bool,
+    project_record: &Found,
+    pointer: &Found,
 ) -> Result<Vec<&'static str>> {
     let publishing = marker.direction() == ArchiveDirection::Discovery;
     // Staging is removed only once both entries stand and are synced.
@@ -297,21 +378,15 @@ fn discovery(
             _ => false,
         };
 
-    let record_name = format!("{:x}", Sha256::digest(record.project_id.as_bytes()));
-    let mapping = format!("{}\n", record.data_dir.path);
-    let project_record = found(projects, &record_name, mapping.as_bytes())?;
-    let mapping = format!("{}\n", record.project_id);
-    let pointer = found(project, ".orch-project", mapping.as_bytes())?;
-
     let mut drift = Vec::new();
-    if !permitted(record.project_record, &project_record, 0o600) {
+    if !permitted(record.project_record, project_record, 0o600) {
         drift.push("project record");
     }
     // The record is published and its parent synced before the pointer.
     let pointer_first = matches!(record.pointer, Expected::Staged(_))
         && matches!(project_record, Found::Absent)
         && !matches!(pointer, Found::Absent);
-    if pointer_first || !permitted(record.pointer, &pointer, 0o644) {
+    if pointer_first || !permitted(record.pointer, pointer, 0o644) {
         drift.push("project pointer");
     }
     Ok(drift)

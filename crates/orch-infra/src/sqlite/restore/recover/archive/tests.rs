@@ -23,33 +23,33 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PROJECT: &str = "prj_test1";
-const BOOT: &str = "01234567-89ab-4cde-8fab-0123456789ab";
-const PRIOR_BOOT: &str = "fedcba98-7654-4321-8fed-cba987654321";
+pub(super) const PROJECT: &str = "prj_test1";
+pub(super) const BOOT: &str = "01234567-89ab-4cde-8fab-0123456789ab";
+pub(super) const PRIOR_BOOT: &str = "fedcba98-7654-4321-8fed-cba987654321";
 const DATABASE: &[u8] = b"synthetic installed database";
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
-const STAGING: &str = "restore-staging-0123456789abcdef0123456789abcdef";
+pub(super) const STAGING: &str = "restore-staging-0123456789abcdef0123456789abcdef";
 const REPLACED: &str = "backups/pre-restore-20260101T000000.000000000Z";
-const ALL: &[&str] = &["project record", "project pointer"];
+pub(super) const ALL: &[&str] = &["project record", "project pointer"];
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     BlobHash::of(bytes).to_string()
 }
 
-fn file(path: &Path, bytes: &[u8], mode: u32) {
+pub(super) fn file(path: &Path, bytes: &[u8], mode: u32) {
     fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-fn directory(path: &Path) {
+pub(super) fn directory(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
 }
 
-fn identity(path: &Path) -> Identity {
+pub(super) fn identity(path: &Path) -> Identity {
     Identity::of(&nix::sys::stat::lstat(path).unwrap())
 }
 
-fn place(path: &Path) -> Place {
+pub(super) fn place(path: &Path) -> Place {
     Place {
         path: path.to_str().unwrap().to_owned(),
         identity: identity(path),
@@ -58,18 +58,23 @@ fn place(path: &Path) -> Place {
 
 /// An archive import that stopped with every member installed and nothing
 /// published, on a destination that had neither discovery entry.
-struct Import {
+pub(super) struct Import {
     _temp: tempfile::TempDir,
-    base: PathBuf,
-    data: DataDir,
-    data_home: PathBuf,
-    project: PathBuf,
-    marker: ArchiveMarker,
-    record: Record,
+    pub(super) base: PathBuf,
+    pub(super) data: DataDir,
+    root: PathBuf,
+    pub(super) data_home: PathBuf,
+    pub(super) project: PathBuf,
+    pub(super) marker: ArchiveMarker,
+    pub(super) record: Record,
 }
 
 impl Import {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        Self::with_data_name("data")
+    }
+
+    pub(super) fn with_data_name(name: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let holder = Holder {
@@ -79,7 +84,7 @@ impl Import {
             binary_version: "test".into(),
             executable: "synthetic".into(),
         };
-        let root = base.join("data");
+        let root = base.join(name);
         let data = DataDir::acquire(&root, &holder).unwrap();
         file(&root.join("orch.db"), DATABASE, 0o600);
         file(&root.join("generation"), GENERATION.as_bytes(), 0o600);
@@ -163,6 +168,7 @@ impl Import {
             _temp: temp,
             base,
             data,
+            root,
             data_home,
             project,
             marker,
@@ -173,29 +179,29 @@ impl Import {
         import
     }
 
-    fn root(&self) -> PathBuf {
-        self.base.join("data")
+    pub(super) fn root(&self) -> PathBuf {
+        self.root.clone()
     }
 
-    fn scratch(&self) -> PathBuf {
+    pub(super) fn scratch(&self) -> PathBuf {
         self.root().join("archive-recovery")
     }
 
-    fn workspaces(&self) -> PathBuf {
+    pub(super) fn workspaces(&self) -> PathBuf {
         self.project.join(".orchestry/workspaces")
     }
 
-    fn record_entry(&self) -> PathBuf {
+    pub(super) fn record_entry(&self) -> PathBuf {
         let name = format!("{:x}", Sha256::digest(PROJECT.as_bytes()));
         self.data_home.join("projects").join(name)
     }
 
-    fn pointer_entry(&self) -> PathBuf {
+    pub(super) fn pointer_entry(&self) -> PathBuf {
         self.project.join(".orch-project")
     }
 
     /// Both discovery files as publication writes them.
-    fn publish(&self) {
+    pub(super) fn publish(&self) {
         let mapping = format!("{}\n", self.root().to_str().unwrap());
         file(&self.record_entry(), mapping.as_bytes(), 0o600);
         file(
@@ -205,7 +211,7 @@ impl Import {
         );
     }
 
-    fn stand(&self, marker: &ArchiveMarker) {
+    pub(super) fn stand(&self, marker: &ArchiveMarker) {
         file(&self.root().join(NAME), &marker.encode().unwrap(), 0o600);
     }
 
@@ -217,14 +223,14 @@ impl Import {
         self.stand(&ArchiveMarker::decode(&serde_json::to_vec(&marker).unwrap()).unwrap());
     }
 
-    fn save(&self) {
+    pub(super) fn save(&self) {
         let bytes = serde_json::to_vec(&self.record).unwrap();
         file(&self.scratch().join("record.json"), &bytes, 0o600);
     }
 
     /// What verification gives, having changed nothing below the fixture.
     #[track_caller]
-    fn run(&self, command: Command) -> std::result::Result<Verified, String> {
+    pub(super) fn run(&self, command: Command) -> std::result::Result<Verified, String> {
         self.run_with_boot(command, Ok(BOOT.to_owned()))
     }
 
@@ -248,7 +254,7 @@ impl Import {
     }
 
     #[track_caller]
-    fn passes(&self, command: Command) -> Verified {
+    pub(super) fn passes(&self, command: Command) -> Verified {
         self.run(command).unwrap()
     }
 
@@ -302,7 +308,7 @@ fn task_ids_roundtrip_verbatim_and_drive_adoption_without_a_sqlite_connection() 
     import.refuses_both("aliases a task id");
 }
 
-fn renumbered(path: &Path) -> Identity {
+pub(super) fn renumbered(path: &Path) -> Identity {
     let mut stat = nix::sys::stat::lstat(path).unwrap();
     stat.st_dev ^= 1;
     Identity::of(&stat)

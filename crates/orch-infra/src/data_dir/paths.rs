@@ -48,7 +48,8 @@ fn record_name(id: &str) -> Result<String, DataDirError> {
     Ok(format!("{:x}", Sha256::digest(id.as_bytes())))
 }
 
-fn parse_record(bytes: &[u8]) -> Result<PathBuf, DataDirError> {
+/// Parse R107's record bytes without opening the named directory.
+pub(crate) fn parse_record_path(bytes: &[u8]) -> Result<PathBuf, DataDirError> {
     if bytes.len() > 4096 {
         return Err(invalid("project record exceeds 4096 bytes"));
     }
@@ -61,6 +62,11 @@ fn parse_record(bytes: &[u8]) -> Result<PathBuf, DataDirError> {
     if !path.is_absolute() {
         return Err(invalid("project record must name an absolute path"));
     }
+    Ok(path)
+}
+
+fn parse_record(bytes: &[u8]) -> Result<PathBuf, DataDirError> {
+    let path = parse_record_path(bytes)?;
     private_dir(&ConfinedDir::open(&path)?)?;
     Ok(path)
 }

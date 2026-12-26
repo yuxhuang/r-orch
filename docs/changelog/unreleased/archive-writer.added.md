@@ -1,0 +1,1 @@
+Add an inactive writer for the archive-import recovery record, which records the confirmed task IDs, destination and discovery expectations privately and durably before any future recovery may use them.
