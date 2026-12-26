@@ -54,17 +54,19 @@ pub(super) const MEMBERS: [Member; 7] = [
 
 /// R78's confirmation as it was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub(crate) enum Confirmation {
+    #[serde(rename = "typed")]
     Typed,
+    #[serde(rename = "yes")]
     Yes,
 }
 
 /// `back` is published by `--abandon`, which is not built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub(crate) enum Direction {
+    #[serde(rename = "forward")]
     Forward,
+    #[serde(rename = "back")]
     Back,
 }
 
@@ -72,43 +74,55 @@ pub(crate) enum Direction {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Marker {
     /// Read first by every later step: another number fails closed.
+    #[serde(rename = "format")]
     pub format: u32,
     /// Names the staging directory, which the end checks empty and removes and
     /// where `--continue` and `--abandon` look for each member.
+    #[serde(rename = "staging")]
     pub staging: String,
     /// Names `backups/pre-restore-<time>/`, where the same three look and which
     /// the restore reports.
+    #[serde(rename = "replaced_at")]
     pub replaced_at: String,
     /// The completion report and D-1's recomputation: which backup.
+    #[serde(rename = "backup")]
     pub backup: String,
     /// D-1.3: a recomputation equals the first only from the same manifest.
+    #[serde(rename = "manifest_sha256")]
     pub manifest_sha256: String,
     /// The completion report.
+    #[serde(rename = "lineage")]
     pub lineage: String,
     /// The end holds the `generation` file to it; the report names it.
+    #[serde(rename = "generation")]
     pub generation: String,
     /// D-1.2: `--continue` uses it and does not ask again.
+    #[serde(rename = "confirmation")]
     pub confirmation: Confirmation,
     /// Which of `--continue` and `--abandon` may run.
+    #[serde(rename = "direction")]
     pub direction: Direction,
     /// The end holds the bytes of `orch.db` at its live name to it.
+    #[serde(rename = "database_sha256")]
     pub database_sha256: String,
     /// Where `--continue` and `--abandon` may find each member, and what the
     /// end expects where, in the order of [`MEMBERS`]. The staged bits of
     /// `blobs` and `repos` also say which restore this is, so no field does: a
     /// full restore stages both, empty ones too, and a database-only restore
     /// stages neither and keeps both.
+    #[serde(rename = "replaced")]
     pub replaced: [bool; 7],
+    #[serde(rename = "staged")]
     pub staged: [bool; 7],
 }
 
 impl Marker {
     pub(super) fn staging_directory(&self) -> String {
-        format!("{STAGING}{}", self.staging)
+        self.common().staging_directory()
     }
 
     pub(super) fn pre_restore_directory(&self) -> String {
-        format!("{PRE_RESTORE}{}", self.replaced_at)
+        self.common().pre_restore_directory()
     }
 
     pub(super) fn encode(&self) -> Result<Vec<u8>> {
@@ -119,7 +133,7 @@ impl Marker {
     /// One whole marker of at most [`MAX_BYTES`] with every field in bounds.
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
         if number(bytes)? != FORMAT {
-            return Err(refused("it marks an archive import"));
+            return Err(refused("its format number is an archive import's"));
         }
         let marker: Self =
             serde_json::from_slice(bytes).map_err(|_| refused("it is not one marker"))?;
@@ -128,22 +142,69 @@ impl Marker {
     }
 
     pub(super) fn check(&self) -> Result<()> {
+        if self.format != FORMAT {
+            return Err(outside_bounds("format"));
+        }
+        self.common().check()
+    }
+
+    pub(super) fn common(&self) -> CommonFields<'_> {
+        CommonFields {
+            staging: &self.staging,
+            replaced_at: &self.replaced_at,
+            backup: &self.backup,
+            manifest_sha256: &self.manifest_sha256,
+            lineage: &self.lineage,
+            generation: &self.generation,
+            confirmation: self.confirmation,
+            database_sha256: &self.database_sha256,
+            replaced: self.replaced,
+            staged: self.staged,
+        }
+    }
+}
+
+/// The R138 fields that a marker of either kind holds, lent for reading. It is
+/// not a marker: it has no format number, direction or writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommonFields<'a> {
+    pub(super) staging: &'a str,
+    pub(super) replaced_at: &'a str,
+    pub(super) backup: &'a str,
+    pub(super) manifest_sha256: &'a str,
+    pub(super) lineage: &'a str,
+    pub(super) generation: &'a str,
+    pub(super) confirmation: Confirmation,
+    pub(super) database_sha256: &'a str,
+    pub(super) replaced: [bool; 7],
+    pub(super) staged: [bool; 7],
+}
+
+impl CommonFields<'_> {
+    pub(super) fn staging_directory(&self) -> String {
+        format!("{STAGING}{}", self.staging)
+    }
+
+    pub(super) fn pre_restore_directory(&self) -> String {
+        format!("{PRE_RESTORE}{}", self.replaced_at)
+    }
+
+    /// The bounds, which are one for both kinds.
+    fn check(&self) -> Result<()> {
         let [database, wal, shm, blobs, repos, spool, generation] = self.staged;
-        let bad = if self.format != FORMAT {
-            "format"
-        } else if !is_hex(&self.staging, 32) {
+        let bad = if !is_hex(self.staging, 32) {
             "staging"
-        } else if !is_time(&self.replaced_at) {
+        } else if !is_time(self.replaced_at) {
             "replaced_at"
-        } else if !is_name(&self.backup) {
+        } else if !is_name(self.backup) {
             "backup"
-        } else if !is_hex(&self.manifest_sha256, 64) {
+        } else if !is_hex(self.manifest_sha256, 64) {
             "manifest_sha256"
-        } else if !is_hex(&self.lineage, 32) {
+        } else if !is_hex(self.lineage, 32) {
             "lineage"
-        } else if !is_generation(&self.generation) {
+        } else if !is_generation(self.generation) {
             "generation"
-        } else if !is_hex(&self.database_sha256, 64) {
+        } else if !is_hex(self.database_sha256, 64) {
             "database_sha256"
         } else if !database || wal || shm || !spool || !generation || blobs != repos {
             "staged"
@@ -153,7 +214,7 @@ impl Marker {
         } else {
             return Ok(());
         };
-        Err(refused(format!("its {bad} is outside its bounds")))
+        Err(outside_bounds(bad))
     }
 }
 
@@ -178,6 +239,7 @@ impl Standing {
 fn number(bytes: &[u8]) -> Result<u32> {
     #[derive(Deserialize)]
     struct Number {
+        #[serde(rename = "format")]
         format: Option<u64>,
     }
     if bytes.len() > MAX_BYTES {
@@ -220,6 +282,10 @@ fn refused(reason: impl std::fmt::Display) -> crate::sqlite::SqliteError {
     io::Error::other(format!("restore marker refused: {reason}")).into()
 }
 
+fn outside_bounds(field: &str) -> crate::sqlite::SqliteError {
+    refused(format_args!("its {field} is outside its bounds"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +324,63 @@ mod tests {
             marker.pre_restore_directory(),
             "pre-restore-20260101T000000.000000000Z"
         );
+    }
+
+    #[test]
+    fn a_plain_marker_is_written_with_its_exact_wire_names() {
+        let written: Value = serde_json::from_slice(&marker().encode().unwrap()).unwrap();
+        assert_eq!(
+            written,
+            json!({
+                "format": 1,
+                "staging": "0123456789abcdef0123456789abcdef",
+                "replaced_at": "20260101T000000.000000000Z",
+                "backup": "20251231T000000.000000000Z-g5",
+                "manifest_sha256": "ab".repeat(32),
+                "lineage": "cd".repeat(16),
+                "generation": "Ab_-0Ab_-0Ab_-0Ab_-0z",
+                "confirmation": "yes",
+                "direction": "forward",
+                "database_sha256": "ef".repeat(32),
+                "replaced": [true, true, true, true, true, true, true],
+                "staged": [true, false, false, true, true, true, true],
+            })
+        );
+    }
+
+    #[test]
+    fn a_plain_marker_written_as_a_positional_array_is_refused() {
+        let object = serde_json::to_value(marker()).unwrap();
+        let array: Value = [
+            "format",
+            "staging",
+            "replaced_at",
+            "backup",
+            "manifest_sha256",
+            "lineage",
+            "generation",
+            "confirmation",
+            "direction",
+            "database_sha256",
+            "replaced",
+            "staged",
+        ]
+        .iter()
+        .map(|name| object[*name].clone())
+        .collect();
+        // Serde's derived reader takes it for the whole marker.
+        assert_eq!(
+            serde_json::from_value::<Marker>(array.clone()).unwrap(),
+            marker()
+        );
+        let bytes = serde_json::to_vec(&array).unwrap();
+        for error in [
+            Marker::decode(&bytes).unwrap_err(),
+            Standing::decode(&bytes).unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(error.contains("it is not one marker"), "{error}");
+        }
     }
 
     #[test]

@@ -9905,20 +9905,32 @@ and qualified, including the [archive import proof plan](../plans/2026-11-20-sql
    R138 prerequisites. Sync each record update before the action it authorizes.
 4. **Publish discovery.** After the seven-member final check, recheck the binding and discovery
    entries and publish and sync the `discovery` marker before the first discovery write.
-   Publish the project record first, then
-   the pointer. For an absent name, stage a complete file exclusively in its checked parent, sync it
+   For an absent name, stage a complete file exclusively in its checked parent, sync it
    and publish it atomically without replacement or link traversal. Bind the staged file's identity
    before publication so recovery can recognize its own write. Reuse a pre-existing matching file
-   only after checking its identity and contents. Sync both files and their parent directories,
-   verify both mappings and the final seven-member layout. Remove staging and sync its removal
-   before unlinking the marker. Sync the data directory after the unlink before retiring the
-   private recovery scratch.
+   only after checking its identity and contents. Publish or verify the project record first.
+   Successfully sync the record's parent before publishing the pointer, including when the two
+   parents are the same directory. If that sync fails, stop with the marker retained and without
+   publishing the pointer. After both entries are in place, sync both files and both parent
+   directories. If they share a parent, sync that directory again at this final step. Verify both
+   mappings and the final seven-member layout. Remove staging and sync its removal before
+   unlinking the marker. Sync the data directory after the unlink before retiring the private
+   recovery scratch.
+
+   The discovery publication implementation owes a dedicated regression test that independently
+   asserts record publication, successful record-parent sync and pointer publication in that
+   order, followed by the final sync of both parents. Inject failure of the record-parent sync
+   and check that no pointer is published, including with a shared parent. Record the test name,
+   its result and independent review before counting it as evidence.
 5. **Recover the same import.** Both R138 recovery commands use the existing data directory and
-   project selection, under the data directory lock. Supply the destination through those same
-   inputs if discovery is incomplete. Check the binding against that independent selection and
-   check the identities above and the legal R138 member layout. An installed database must
-   match the staged hash and the generation file, if installed, must match the marker. Only a
-   preflighted matching entry or an entry published by this import may stand at a discovery name.
+   project selection, under the data directory lock. Immediately after acquiring the lock and
+   confirming the named root and lock identities, publish the holder record on the existing lock
+   inode before checking the marker or layout. Keep the lock through recovery. Supply the
+   destination through those same inputs if discovery is incomplete. Check the binding against that
+   independent selection and check the identities above and the legal R138 member layout. An
+   installed database must match the staged hash and the generation file, if installed, must
+   match the marker. Only a preflighted matching entry or an entry published by this import may
+   stand at a discovery name.
    A preflighted matching entry must still be present. An initially absent entry may still be absent
    only at a step that can leave it absent. Recheck the destination alias checks and the exact
    workspace adoptions and identities that were confirmed. Drift, unexpected entries or unverifiable
@@ -9927,8 +9939,14 @@ and qualified, including the [archive import proof plan](../plans/2026-11-20-sql
    This import has yet to write either entry. Abandonment leaves both exactly as found. Drift of
    a checked parent or any other binding still refuses. A visible `discovery` marker already bars
    abandonment, including before its directory sync. Only `--abandon` may proceed under `back`.
-   An admitted recovery process syncs the data directory before its first state change.
-   Before its first undo or removal, abandonment from `forward` publishes and syncs `back`.
+   When only the final check remains for `--continue`, it must pass read-only before any cleanup.
+   Once admitted, this recovery process must successfully sync the data directory before
+   removing any eligible temporary marker file or making any other change to restore state.
+   If that sync fails, stop before cleanup or mutation. Recheck the eligible
+   temporary files at removal, remove them unread, then sync the data directory again, even if
+   there were no eligible files. A failed cleanup or post-cleanup sync stops recovery before any
+   further change. Before its first member undo or staging removal, abandonment from `forward`
+   publishes and syncs `back`.
    `--continue` finishes pending writes and repeats the checks and syncs, including if swap staging
    is already gone, without opening the live database with SQLite or asking again.
 6. **Retire private recovery scratch.** Exclusively create one `archive-recovery/` directory
