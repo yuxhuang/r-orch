@@ -31,6 +31,10 @@ mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
 mod read_catalog_reply;
+#[allow(dead_code, reason = "goal.list session entry is inactive until T24")]
+mod read_goal_list;
+#[allow(dead_code, reason = "goal.tasks session entry is inactive until T24")]
+mod read_goal_tasks;
 #[allow(dead_code, reason = "the dispatcher entry is inactive until T24")]
 mod session;
 
