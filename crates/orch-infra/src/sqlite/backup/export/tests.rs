@@ -1165,7 +1165,7 @@ fn space_that_cannot_be_known_refuses() {
 #[test]
 fn the_destinations_own_filesystem_is_measured() {
     let f = Fixture::new();
-    let space = destination_space(&f.parent).unwrap();
+    let space = measure_space(&f.parent).unwrap();
     let named = nix::sys::statvfs::statvfs(f.destination.as_ref()).unwrap();
     assert_eq!(space.total, named.blocks() * named.fragment_size());
     assert!(space.total > 0 && space.available <= space.total);
@@ -1756,6 +1756,7 @@ fn the_held_backups_directory_owns_attempt_creation_and_cleanup() {
             keeper: None,
             proceed: &|_| Ok(()),
             backups: Some(&held),
+            standalone_space: None,
         },
         |_, _| panic!("must refuse a changed backup hierarchy"),
     );

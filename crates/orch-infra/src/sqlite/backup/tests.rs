@@ -23,6 +23,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(target_os = "linux")]
+mod standalone_cases;
+
 /// A synthetic stored id.
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
 /// Another, which ends as an export's label does.
@@ -198,6 +201,7 @@ fn live_copy_attributes_only_damage_in_the_pinned_source() {
                 keeper: Some((&keeper, &state)),
                 proceed: &|_| Ok(()),
                 backups: None,
+                standalone_space: None,
             },
             |_, copied| Ok(copied),
         );
@@ -267,6 +271,7 @@ fn ambiguous_backup_result_rechecks_the_pinned_source() {
                 keeper: Some((&keeper, &state)),
                 proceed: &|_| Ok(()),
                 backups: None,
+                standalone_space: None,
             },
             |_, _| panic!("injected backup failure must prevent publication"),
         );
@@ -645,6 +650,7 @@ fn an_existing_name_or_a_link_refuses_the_backup() {
                 keeper: None,
                 proceed: &|_| Ok(()),
                 backups: None,
+                standalone_space: None,
             },
             |_, _| -> Result<()> { panic!("went on past an incumbent") },
         )
