@@ -193,6 +193,47 @@ fn late_damage_and_excluded_row_budget_refusal_release_every_permit() {
 }
 
 #[test]
+fn malformed_inline_root_extent_beats_reply_budget_exhaustion() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = super::super::DiskBlobStore::open(data.root()).unwrap();
+    let mut conn = super::super::tests::native_conn();
+    let tx = conn.transaction().unwrap();
+    let mut sql = NativeSql::new(&tx, &disk, "p", 0);
+    sql.create(Entity::Run(Box::new(run(
+        "a",
+        "valid",
+        RunStatus::Succeeded,
+    ))))
+    .unwrap();
+
+    let capacity = REPLY_WORKSPACE as usize + 16_384;
+    let budget = Arc::new(Semaphore::new(capacity));
+    let result = finished(&sql, &budget, || Ok(())).unwrap();
+    assert_eq!(result.runs()[0].id, "a");
+    drop(result);
+    assert_eq!(budget.available_permits(), capacity);
+
+    tx.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    tx.execute(
+        "UPDATE entity_details SET detail_bytes=65536
+         WHERE project_id='p' AND family='run' AND entity_key='a'",
+        [],
+    )
+    .unwrap();
+    tx.pragma_update(None, "ignore_check_constraints", false)
+        .unwrap();
+    assert!(matches!(
+        finished(&sql, &budget, || Ok(())),
+        Err(NativeError::Corrupt {
+            check: "detail extent",
+            ..
+        })
+    ));
+    assert_eq!(budget.available_permits(), capacity);
+}
+
+#[test]
 fn physical_scan_uses_the_project_prefix_and_no_sorter() {
     let conn = super::super::tests::native_conn();
     conn.execute(

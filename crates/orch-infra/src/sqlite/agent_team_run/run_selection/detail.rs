@@ -47,28 +47,32 @@ impl<F: FnMut() -> NativeResult<()>> Scan<'_, '_, '_, F> {
         };
         let hash = parse_hash(hash).ok_or_else(|| damaged(form, "detail hash", ""))?;
         let extent = u64::try_from(extent).map_err(|_| damaged(form, "detail extent", ""))?;
-        self.work.merge(reserve(self.budget, extent)?);
-        // Match Team's byte factor for overlapping decoder buffers. Here
-        // Serde only owns scratch, one decoded slot or tag, and diagnostics
-        // on failure. The other fields stay borrowed or are skipped.
-        let _root_scratch = reserve(self.budget, extent.checked_mul(16).ok_or_else(overloaded)?)?;
-        let root = match row.get_ref(3)? {
+        let inline = match row.get_ref(3)? {
             ValueRef::Text(bytes)
                 if extent == bytes.len() as u64 && bytes.len() <= INLINE_TEXT_MAX_BYTES =>
             {
                 if self.has_ref(form, id.stored, "")? {
                     return Err(damaged(form, "unexpected inline reference", ""));
                 }
-                Cow::Borrowed(bytes)
+                Some(bytes)
             }
-            ValueRef::Null if extent > INLINE_TEXT_MAX_BYTES as u64 => {
-                Cow::Owned(self.read_slot(form, id.stored, "", extent, hash)?)
-            }
+            ValueRef::Null if extent > INLINE_TEXT_MAX_BYTES as u64 => None,
             _ => return Err(damaged(form, "detail extent", "")),
         };
-        if matches!(root, Cow::Borrowed(_)) && BlobHash::of(&root) != hash {
-            return Err(damaged(form, "detail hash", ""));
-        }
+        self.work.merge(reserve(self.budget, extent)?);
+        // Match Team's byte factor for overlapping decoder buffers. Here
+        // Serde only owns scratch, one decoded slot or tag, and diagnostics
+        // on failure. The other fields stay borrowed or are skipped.
+        let _root_scratch = reserve(self.budget, extent.checked_mul(16).ok_or_else(overloaded)?)?;
+        let root = match inline {
+            Some(bytes) => {
+                if BlobHash::of(bytes) != hash {
+                    return Err(damaged(form, "detail hash", ""));
+                }
+                Cow::Borrowed(bytes)
+            }
+            None => Cow::Owned(self.read_slot(form, id.stored, "", extent, hash)?),
+        };
         let root = std::str::from_utf8(&root).map_err(|_| damaged(form, "detail UTF-8", ""))?;
         let slots: Slots<'_> = serde_json::from_str(root)
             .map_err(|_| damaged(form, "projected detail encoding", ""))?;
