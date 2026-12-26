@@ -46,7 +46,7 @@ async fn exercise_status_facts() {
     let served = ServedProject::from_root(root);
     let data = root.join("data");
 
-    let other = seed(&data, "synthetic-status-other").await;
+    let (other, _) = seed(&data, "synthetic-status-other").await;
     assert_ne!(other.project, served.key);
     let served_caller = Caller {
         project: served.key.clone(),
@@ -71,6 +71,10 @@ async fn exercise_status_facts() {
     // start seeds one more task in the served project. The wire count must be
     // two, with three tasks in the database and one sharing an ID across scopes.
     let runtime = start(root, &data, &served).await;
+    let served_position = served
+        .seeded_task_position
+        .get()
+        .expect("start seeded the served task");
     let mut hello = Hello::session(
         WirePath::new(root).expect("the fixture root is a valid wire path"),
         served.directory,
@@ -146,6 +150,7 @@ async fn exercise_status_facts() {
     let served_task = task_record(&reopened, &served_caller, FIXTURE_TASK).await;
     assert_eq!(served_task.entity, foreign_task.entity);
     assert_eq!(served_task.revision, foreign_task.revision);
+    assert_eq!(served_task.position, served_position);
     assert!(served_task.position > additional_task.position);
     reopened.close().await.expect("the reopened storage closes");
 }
