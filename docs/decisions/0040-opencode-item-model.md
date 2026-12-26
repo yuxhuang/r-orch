@@ -62,7 +62,8 @@ The installed file-backed path continues to call `execute_observing` and
 produces byte-identical persisted records. The new method is for inactive
 collection. This amendment keeps the existing handles, event shapes,
 record formats, protocol and counters. Any further frozen change requires
-separate owner approval. Activation is reserved and release 1.1 has no
+separate owner approval. Activation requires both the switch from file
+storage to SQLite and separate owner approval. Release 1.1 has no
 dependency on this work. #123 stays open.
 
 Before implementation, verify the frozen docs commit. Qualify the combined
@@ -85,5 +86,6 @@ controls for terminal `Done` and terminal `Error`:
 
 Require independent code and defensive security reviews and hosted Linux
 qualification of the combined change. To roll back, discard the private
-series or revert the implementation and this amendment together after
-landing. The earlier observation behavior returns without a migration.
+series or, after landing, revert the implementation, this ADR, Amendment 7
+and the accompanying architecture text together. The earlier observation
+behavior returns without a migration.
