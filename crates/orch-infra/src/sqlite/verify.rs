@@ -6,6 +6,7 @@
 )]
 
 mod findings;
+mod positions;
 #[cfg(test)]
 mod tests;
 

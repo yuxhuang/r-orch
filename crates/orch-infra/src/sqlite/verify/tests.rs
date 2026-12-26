@@ -14,6 +14,8 @@ use rusqlite::{
 use super::super::retry_message::Retries;
 use super::*;
 
+mod positions;
+
 fn database() -> (tempfile::TempDir, DataDir) {
     let (temp, data) = super::super::test_data();
     let mut writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
