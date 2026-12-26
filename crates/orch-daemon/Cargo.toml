@@ -34,6 +34,7 @@ tempfile = { workspace = true, optional = true }
 nix = { workspace = true, features = ["dir", "fs", "process", "user"] }
 
 [dev-dependencies]
+orch-infra = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 tempfile.workspace = true
 
