@@ -1,8 +1,8 @@
 # Archive import recovery
 
-The archive recovery reader and the recovery record writer are built and inactive: nothing calls
-them. This reference specifies the record, the checks that read it and what is still owed before
-archive recovery is wired. See
+The archive recovery reader, the recovery record writer and the restart preflight of
+`--continue` are built and inactive: nothing calls them. This reference specifies the record, the
+checks that read it and what is still owed before archive recovery is wired. See
 [ADR 0017](../decisions/0017-sqlite-storage.md#archive-recovery-marker-2026-12-25) and the
 [storage contract](../specs/2026-11-20-sqlite-storage.md#archive-import-destination-and-recovery).
 
@@ -106,7 +106,25 @@ it writes, and the caller acts on the update only after the rewrite succeeded.
 
 ## Publication and restart
 
-Marker publication, discovery publication and recovery actions are not built.
+Marker publication, discovery publication and recovery actions are not built. The restart of
+`--continue` is built up to its first restore action. In this order it:
+
+1. locks the existing `orch.lock` without creating anything and publishes the holder record in it;
+2. returns with nothing else written when no marker stands, leaving archive scratch and temporary
+   marker files as found;
+3. makes every recovery check of `--continue`, which includes the read-only final check where only
+   that is left;
+4. confirms that the data directory and `orch.lock` still have the locked identities;
+5. syncs the data directory, removes the eligible temporary marker files and syncs it again, also
+   when there were none;
+6. repeats the recovery checks and refuses unless the marker, the layout, the record and the
+   destination are exactly what step 3 admitted;
+7. rewrites the record as described above, confirming the lock identities once more before it
+   publishes, and hands on the marker, the layout and the new record with the lock still held.
+
+A refusal or a failed sync ends the restart, and nothing that follows it happens. The handoff
+authorizes no change by itself: each later action owes its own checks and syncs. `--abandon` has no
+restart preflight yet, and no command chooses between this one and plain restore recovery.
 
 On restart use the existing project and data-directory selection. After the lock is acquired
 and the named root and lock identities checked, publish the holder on the existing lock inode
@@ -139,6 +157,7 @@ recovery the manual procedure must require both discovery mappings to be finishe
 verified before manual marker removal.
 
 Sources are [record writing](../../crates/orch-infra/src/sqlite/restore/recover/archive/writer.rs),
+[restart preflight](../../crates/orch-infra/src/sqlite/restore/recover/archive/resume.rs),
 [record decoding](../../crates/orch-infra/src/sqlite/restore/recover/archive/record.rs),
 [layout admission](../../crates/orch-infra/src/sqlite/restore/recover/archive.rs),
 [binding checks](../../crates/orch-infra/src/sqlite/restore/recover/archive/binding.rs) and

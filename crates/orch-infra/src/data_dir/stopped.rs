@@ -87,7 +87,7 @@ impl StoppedGuard {
     /// Publish only after fast refusals, using the same locked description.
     /// I/O errors during publication can leave an incomplete holder record.
     pub(crate) fn admit(
-        mut self,
+        self,
         holder: &Holder,
         database: Database,
     ) -> Result<DataDir, DataDirError> {
@@ -97,27 +97,58 @@ impl StoppedGuard {
         if matches!(database, Database::Required) && !has_database {
             return Err(DataDirError::InvalidLocation("orch.db is missing".into()));
         }
-        let record = serde_json::to_vec(holder).map_err(io::Error::other)?;
-        if record.len() > 4096 {
-            return Err(DataDirError::InvalidLocation(
-                "holder record exceeds 4096 bytes".into(),
-            ));
-        }
+        let record = holder_record(holder)?;
+        let path = self.canonical_path()?;
+        self.publish(path, &record)
+    }
+
+    /// R138's admission for the recovery commands. The holder is published on
+    /// the locked inode before the marker or the layout is read, and nothing of
+    /// the restore state is judged or changed here.
+    pub(crate) fn recover(self, holder: &Holder) -> Result<DataDir, DataDirError> {
+        let record = holder_record(holder)?;
+        let path = self.canonical_path()?;
+        self.publish(path, &record)
+    }
+
+    fn canonical_path(&self) -> Result<PathBuf, DataDirError> {
         let path = self.path.canonicalize()?;
         if path != self.path {
             same_inode(&self.root, &ConfinedDir::open(&path)?)?;
         }
+        Ok(path)
+    }
+
+    fn publish(mut self, path: PathBuf, record: &[u8]) -> Result<DataDir, DataDirError> {
         check_lock_identity(&self.path, &self.root, &self.lock)?;
 
         self.lock.set_len(0)?;
         self.lock.rewind()?;
-        self.lock.write_all(&record)?;
+        self.lock.write_all(record)?;
         self.lock.sync_all()?;
         Ok(DataDir {
             path,
             root: self.root,
             _lock: self.lock,
         })
+    }
+}
+
+fn holder_record(holder: &Holder) -> Result<Vec<u8>, DataDirError> {
+    let record = serde_json::to_vec(holder).map_err(io::Error::other)?;
+    if record.len() > 4096 {
+        return Err(DataDirError::InvalidLocation(
+            "holder record exceeds 4096 bytes".into(),
+        ));
+    }
+    Ok(record)
+}
+
+impl DataDir {
+    /// The data directory's path must still name the held directory, and
+    /// `orch.lock` in it the locked file.
+    pub(crate) fn check_lock_names(&self) -> Result<(), DataDirError> {
+        check_lock_identity(&self.path, &self.root, &self._lock)
     }
 }
 
