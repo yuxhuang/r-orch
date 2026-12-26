@@ -1,8 +1,14 @@
 //! Switched-off T23 backup copy. `manifest.json` is published last, after every
 //! payload is synced. A directory without a valid manifest is unfinished.
 use super::{
-    ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause, Result,
-    SqliteError, Synchronous, classify, open_connection, restore::is_generation,
+    ConnectionHandle, ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause,
+    Result, SqliteError, Synchronous, classify,
+    connection::{
+        LiveIntegritySource, open_live_integrity_source,
+        verify::{IntegrityFailure, IntegrityMode, check_integrity},
+    },
+    open_connection,
+    restore::is_generation,
     retry_message::RetryReader,
 };
 use crate::{
@@ -66,7 +72,7 @@ struct Manifest<'a> {
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
+pub(in crate::sqlite) enum Phase {
     /// The attempt directory exists and is held.
     Created,
     SourcePinned,
@@ -78,8 +84,18 @@ enum Phase {
     Synced,
     /// The manifest is published and not yet read back.
     Published,
+    /// An export's archive is staged and checked, and not yet linked.
+    BeforeLink,
+    /// The stop can no longer refuse the link, which is the next call.
+    LinkAdmitted,
+    /// An export's archive is linked at the name; its syncs have not run.
+    Linked,
     CleanupManifestSync,
     CleanupParentSync,
+    /// An export is about to ask for this step.
+    Step(&'static str),
+    /// The live source is about to be checked.
+    LiveCheck,
 }
 
 #[cfg(test)]
@@ -87,20 +103,22 @@ type Probe = Box<dyn FnMut(Phase) -> io::Result<()>>;
 
 #[cfg(test)]
 thread_local! {
-    static PROBE: std::cell::RefCell<Option<Probe>> = const { std::cell::RefCell::new(None) };
+    pub(in crate::sqlite) static PROBE: std::cell::RefCell<Option<Probe>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-type CopiedProbe = Box<dyn FnOnce(&Connection)>;
+pub(in crate::sqlite) type CopiedProbe = Box<dyn FnOnce(&Connection)>;
 
 #[cfg(test)]
 thread_local! {
     /// Runs once on the finished copy, before it is checked.
-    static COPIED: std::cell::Cell<Option<CopiedProbe>> = const { std::cell::Cell::new(None) };
+    pub(in crate::sqlite) static COPIED: std::cell::Cell<Option<CopiedProbe>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
-fn probe(phase: Phase) -> io::Result<()> {
+pub(in crate::sqlite) fn probe(phase: Phase) -> io::Result<()> {
     PROBE.with_borrow_mut(|probe| probe.as_mut().map_or(Ok(()), |probe| probe(phase)))
 }
 
@@ -156,7 +174,8 @@ fn copy_at(
         Watch {
             project,
             admit: &mut |_| Ok(()),
-            state: None,
+            keeper: None,
+            proceed: &|_| Ok(()),
             backups: None,
         },
         |_, copy| Ok(copy),
@@ -169,10 +188,34 @@ struct Watch<'a> {
     project: &'a str,
     /// Runs inside the copy's snapshot, before the first page is copied.
     admit: &'a mut dyn FnMut(&Connection) -> Result<()>,
-    /// Told of the damage that the live source itself shows (R140).
-    state: Option<&'a FailureState>,
+    /// The owner connection and its shared failure state, supplied together.
+    /// With them the source is CHECK-capable and is told of the damage that the
+    /// live source itself shows (R140). The caller must retain its stop permit
+    /// until the attempt settles.
+    keeper: Option<(&'a ConnectionHandle<'a>, &'a FailureState)>,
+    /// Given each step before it starts. An error ends the attempt there: the
+    /// owner's stop has begun (R139).
+    proceed: &'a dyn Fn(&'static str) -> io::Result<()>,
     /// Export already holds the directory whose space it measures.
     backups: Option<&'a ConfinedDir>,
+}
+
+enum Source<'a> {
+    Legacy(ConnectionHandle<'a>),
+    Live(LiveIntegritySource<'a>),
+}
+
+impl Source<'_> {
+    fn pin(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        match self {
+            Self::Live(source) => source.pin(),
+            Self::Legacy(source) => {
+                let snapshot = source.transaction()?;
+                snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+                Ok(snapshot)
+            }
+        }
+    }
 }
 
 /// Make the copy and hand it to `then` while its directory is still held, so
@@ -191,19 +234,27 @@ fn copy_then<T>(
     let Watch {
         project,
         admit,
-        state,
+        keeper,
+        proceed,
         backups,
     } = watch;
     // Only the source's own errors are reported: the latch is about live data.
     let live = |error: SqliteError| {
-        if let Some(state) = state {
+        if let Some((_, state)) = keeper {
             state.observe(FailureSource::Tool, &error);
         }
         error
     };
+    proceed("waiting for blob deletion")?;
     let hold = exclusion.hold();
-    let mut source =
-        open_connection(data, ConnectionRole::Reader, Synchronous::Normal).map_err(live)?;
+    proceed("opening the source")?;
+    let mut source = match keeper {
+        Some((keeper, _)) => Source::Live(open_live_integrity_source(data, keeper).map_err(live)?),
+        None => Source::Legacy(
+            open_connection(data, ConnectionRole::Reader, Synchronous::Normal).map_err(live)?,
+        ),
+    };
+    proceed("creating the backup")?;
     match_fixed(&data.root().open_dir("repos")?, &[])
         .map_err(|error| refused(format!("expected empty 1.1 repositories: {error}")))?;
 
@@ -237,12 +288,8 @@ fn copy_then<T>(
         )?;
         {
             let sql = |error: rusqlite::Error| live(error.into());
-            let snapshot = source.transaction().map_err(sql)?;
-            // BEGIN is deferred. Read before stepping the backup so later WAL
-            // commits do not restart the copy or change the point it captures.
-            snapshot
-                .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
-                .map_err(sql)?;
+            proceed("pinning the source")?;
+            let snapshot = source.pin().map_err(live)?;
             #[cfg(test)]
             probe(Phase::SourcePinned)?;
             // A whole-file copy requires a single project. Check the expected
@@ -258,19 +305,28 @@ fn copy_then<T>(
             if !bound {
                 return Err(SqliteError::BackupProject);
             }
+            if let Some((_, shared)) = keeper {
+                proceed("checking the source")?;
+                verify_live(&snapshot, shared)?;
+            }
+            proceed("checking the stored retries")?;
             RetryReader::check_copy_complete(&snapshot, project).map_err(live)?;
             #[cfg(test)]
             probe(Phase::RetriesChecked)?;
+            proceed("measuring the space")?;
             admit(&snapshot).map_err(live)?;
             // Either participant can account for a backup API error. Only an
             // independent read of the live snapshot can justify a latch here.
             let api_error = |error: rusqlite::Error| {
                 let error = SqliteError::from(error);
-                if state.is_some() && classify(&error).is_fatal() {
-                    blame(&snapshot, state);
+                if let Some((_, shared)) = keeper
+                    && classify(&error).is_fatal()
+                {
+                    let _ = verify_live(&snapshot, shared);
                 }
                 error
             };
+            proceed("copying the database")?;
             #[cfg(test)]
             backup_api_test_fault(BackupApiPhase::Init).map_err(api_error)?;
             let backup = Backup::new(&snapshot, &mut dest).map_err(api_error)?;
@@ -292,9 +348,11 @@ fn copy_then<T>(
                     }
                     _ => return Err(refused("unknown online copy result")),
                 }
+                proceed("copying the database")?;
                 step = backup.step(128).map_err(api_error)?;
             }
         }
+        proceed("finishing the copy")?;
         let journal: String = dest.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
         if journal != "delete" {
             return Err(refused("copy requires a standalone database"));
@@ -307,14 +365,13 @@ fn copy_then<T>(
         if let Some(damage) = COPIED.take() {
             damage(&dest);
         }
-        let checked = quick_check(&dest);
-        if !matches!(checked, Ok(true)) {
-            blame(&source, state);
-            checked?;
+        proceed("checking the copy")?;
+        if !quick_check(&dest)? {
             return Err(refused("SQLite copy failed quick_check"));
         }
 
-        let mut files = copy_blobs(&dest, data.root(), &mut attempt)?;
+        let mut files = copy_blobs(&dest, data.root(), &mut attempt, proceed)?;
+        proceed("hashing the database")?;
         dest.close().map_err(|(_, error)| error)?;
         attempt.create_dir(0, "repos")?;
 
@@ -333,10 +390,12 @@ fn copy_then<T>(
             size,
             sha256: hash.to_string(),
         });
+        proceed("syncing the backup")?;
         dir.sync()?;
         backups.sync()?;
         #[cfg(test)]
         probe(Phase::Synced)?;
+        proceed("publishing the backup")?;
         let manifest = serde_json::to_vec(&Manifest {
             kind: "full",
             schema_version,
@@ -346,6 +405,7 @@ fn copy_then<T>(
         attempt.publish_manifest(&manifest)?;
         #[cfg(test)]
         probe(Phase::Published)?;
+        proceed("reading the backup back")?;
         verify_published(&attempt, &manifest, &files)?;
         Ok(BackupCopy {
             directory: name.clone(),
@@ -396,16 +456,29 @@ fn quick_check(db: &Connection) -> rusqlite::Result<bool> {
     Ok(ok && rows.next()?.is_none())
 }
 
-/// The copy failed its check. Latch only where the live source fails it too:
-/// the copy's own damage says nothing about the live data.
-fn blame(source: &Connection, state: Option<&FailureState>) {
-    let Some(state) = state else { return };
-    match quick_check(source) {
-        Ok(true) => (),
-        Ok(false) => state.latch(FailureSource::Tool, FatalCause::SqliteCorrupt),
-        Err(error) => {
-            state.observe(FailureSource::Tool, &error.into());
+fn verify_live(source: &Connection, state: &FailureState) -> Result<()> {
+    #[cfg(test)]
+    probe(Phase::LiveCheck)?;
+    check_integrity(source, IntegrityMode::Quick)
+        .map_err(|failure| live_integrity_error(state, failure))
+}
+
+fn live_integrity_error(state: &FailureState, failure: IntegrityFailure) -> SqliteError {
+    match failure {
+        IntegrityFailure::Unhealthy => {
+            state.latch(FailureSource::Tool, FatalCause::SqliteCorrupt);
+            refused("live SQLite source failed quick_check")
         }
+        IntegrityFailure::Incomplete(Some(code)) => {
+            let error = SqliteError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ));
+            state.observe(FailureSource::Tool, &error);
+            error
+        }
+        IntegrityFailure::Incomplete(None) => refused("live SQLite quick_check did not complete"),
+        IntegrityFailure::ReadOnly => refused("live SQLite quick_check requires CHECK support"),
     }
 }
 
@@ -735,7 +808,9 @@ fn copy_blobs(
     db: &Connection,
     source: &ConfinedDir,
     dest: &mut Attempt<'_>,
+    proceed: &dyn Fn(&'static str) -> io::Result<()>,
 ) -> Result<Vec<BackupFile>> {
+    proceed("checking the blob references")?;
     check_blob_references(db)?;
     let source = source.open_dir("blobs")?.open_dir("sha256")?;
     let blobs = dest.create_dir(0, "blobs")?;
@@ -749,6 +824,7 @@ fn copy_blobs(
     let mut rows = statement.query([])?;
     let mut files = Vec::new();
     while let Some(row) = rows.next()? {
+        proceed("copying a blob")?;
         let hash: BlobHash = row
             .get::<_, String>(0)?
             .parse()

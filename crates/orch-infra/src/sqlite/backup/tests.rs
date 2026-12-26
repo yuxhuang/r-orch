@@ -10,7 +10,8 @@ use crate::{
         },
     },
     sqlite::{
-        ConnectionHandle,
+        ConnectionHandle, SqliteMemory,
+        connection::open_live_keeper,
         migrations::{SCHEMA_VERSION, migrate},
     },
 };
@@ -32,6 +33,277 @@ struct Fixture {
     _temp: tempfile::TempDir,
     backups: Box<Path>,
     exclusion: DeletionExclusion,
+}
+
+fn seed_check_canary(writer: &Connection) {
+    writer
+        .execute(
+            "INSERT INTO context_entries
+                (project_id,key,value,set_by_kind,set_by_identity,ttl_ms,position,revision)
+             VALUES ('p','check_canary','synthetic','owner','synthetic-owner',5,0,1)",
+            [],
+        )
+        .unwrap();
+}
+
+fn set_check_canary(db: &Connection, value: i64) {
+    db.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE context_entries SET ttl_ms=?1 WHERE project_id='p' AND key='check_canary'",
+            [value],
+        )
+        .unwrap(),
+        1
+    );
+    db.pragma_update(None, "ignore_check_constraints", false)
+        .unwrap();
+}
+
+fn check_canary(db: &Connection) -> i64 {
+    db.query_row(
+        "SELECT ttl_ms FROM context_entries WHERE project_id='p' AND key='check_canary'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn live_integrity_source_checks_constraints_and_refuses_sql_writes() {
+    let f = Fixture::new();
+    let keeper = f.writer();
+    seed_check_canary(&keeper);
+    let main = f.data.database_path();
+    let wal = main.with_file_name("orch.db-wal");
+    let original = (fs::read(&main).unwrap(), fs::read(&wal).unwrap());
+    let state = FailureState::new();
+    {
+        let mut source = open_live_integrity_source(&f.data, &keeper).unwrap();
+        let snapshot = source.pin().unwrap();
+        verify_live(&snapshot, &state).unwrap();
+        assert_eq!(check_canary(&snapshot), 5);
+        let error = snapshot
+            .execute(
+                "UPDATE context_entries SET ttl_ms=6 WHERE key='check_canary'",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ReadOnly)
+        );
+    }
+    assert_eq!(check_canary(&keeper), 5);
+    assert_eq!(original, (fs::read(main).unwrap(), fs::read(wal).unwrap()));
+    assert!(state.failure().is_none());
+}
+
+#[test]
+fn the_live_keeper_requires_a_wal_and_never_checkpoints_when_it_closes() {
+    let f = Fixture::new();
+    let main = f.data.database_path();
+    let wal = main.with_file_name("orch.db-wal");
+    let memory = SqliteMemory::compatibility().unwrap();
+    // The fixture's last connection closed cleanly, so there is no WAL to keep.
+    assert!(!wal.exists());
+    let closed = fs::read(&main).unwrap();
+    let go = |_| Ok(());
+    assert!(open_live_keeper(&f.data, &memory, &go).is_err());
+    assert!(!wal.exists() && !main.with_file_name("orch.db-shm").exists());
+    assert_eq!(fs::read(&main).unwrap(), closed);
+    let writer = f.writer();
+    seed_check_canary(&writer);
+    let database = fs::read(&main).unwrap();
+    let keeper = open_live_keeper(&f.data, &memory, &go).unwrap();
+    drop(writer);
+    drop(keeper);
+    // It closed last and moved nothing into the database.
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    assert_eq!(fs::read(&main).unwrap(), database);
+}
+
+#[test]
+fn a_keeper_setup_that_loses_its_writer_or_is_refused_changes_nothing() {
+    for refused_at in ["opening the keeper", "attaching the keeper to the log"] {
+        let f = Fixture::new();
+        let main = f.data.database_path();
+        let wal = main.with_file_name("orch.db-wal");
+        let memory = SqliteMemory::compatibility().unwrap();
+        let writer = f.writer();
+        seed_check_canary(&writer);
+        let before = (fs::read(&main).unwrap(), fs::read(&wal).unwrap());
+        assert!(!before.1.is_empty());
+        let writer = std::cell::Cell::new(Some(writer));
+        let steps = std::cell::RefCell::new(Vec::new());
+        let result = open_live_keeper(&f.data, &memory, &|step| {
+            steps.borrow_mut().push(step);
+            if step == refused_at {
+                // The writer goes while the setup is under way.
+                drop(writer.take());
+                return Err(io::Error::other("synthetic stop"));
+            }
+            Ok(())
+        });
+        assert!(result.is_err(), "{refused_at}");
+        assert_eq!(steps.borrow().last(), Some(&refused_at));
+        assert!(
+            writer.take().is_none(),
+            "the writer closed during the setup"
+        );
+        assert_eq!(
+            (fs::read(&main).unwrap(), fs::read(&wal).unwrap()),
+            before,
+            "{refused_at}"
+        );
+    }
+}
+
+#[test]
+fn live_copy_attributes_only_damage_in_the_pinned_source() {
+    for (before, after, damage_copy) in [
+        (5, 6, false),
+        (5, -1, false),
+        (5, -1, true),
+        (-1, -1, false),
+        (-1, 5, false),
+    ] {
+        let f = Fixture::new();
+        let keeper = f.writer();
+        seed_check_canary(&keeper);
+        set_check_canary(&keeper, before);
+        let path = f.data.database_path();
+        PROBE.set(Some(Box::new(move |phase| {
+            if phase == Phase::SourcePinned {
+                let later = Connection::open(&path).unwrap();
+                set_check_canary(&later, after);
+            }
+            Ok(())
+        })));
+        if damage_copy {
+            COPIED.set(Some(Box::new(|copy| set_check_canary(copy, -1))));
+        }
+        let state = FailureState::new();
+        let stepped = std::cell::Cell::new(false);
+        let copied = copy_then(
+            &f.data,
+            &f.exclusion,
+            GENERATION,
+            Timestamp::UNIX_EPOCH,
+            |_| stepped.set(true),
+            Watch {
+                project: "p",
+                admit: &mut |_| Ok(()),
+                keeper: Some((&keeper, &state)),
+                proceed: &|_| Ok(()),
+                backups: None,
+            },
+            |_, copied| Ok(copied),
+        );
+        PROBE.take();
+        assert!(COPIED.take().is_none());
+        assert_eq!(stepped.get(), before >= 0);
+        assert_eq!(check_canary(&keeper), after);
+        if before < 0 || damage_copy {
+            assert!(copied.is_err());
+            assert_eq!(fs::read_dir(f.backups()).unwrap().count(), 0);
+        } else {
+            let copy = copied.unwrap();
+            let archived = Connection::open_with_flags(
+                f.backups().join(copy.directory).join("orch.db"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            assert_eq!(check_canary(&archived), before);
+        }
+        if before < 0 {
+            let failure = state.failure().expect("live CHECK damage");
+            assert_eq!(failure.source, FailureSource::Tool);
+            assert_eq!(
+                failure.causes,
+                [(super::super::Role::Operation, FatalCause::SqliteCorrupt)]
+            );
+            assert!(state.ensure_available().is_err());
+        } else {
+            assert!(state.failure().is_none());
+            state.ensure_available().unwrap();
+            set_check_canary(&keeper, 7);
+            assert_eq!(check_canary(&keeper), 7);
+        }
+    }
+}
+
+#[test]
+fn ambiguous_backup_result_rechecks_the_pinned_source() {
+    for phase in [BackupApiPhase::Init, BackupApiPhase::Step] {
+        let f = Fixture::new();
+        let keeper = f.writer();
+        seed_check_canary(&keeper);
+        let path = f.data.database_path();
+        let live_checks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = live_checks.clone();
+        PROBE.set(Some(Box::new(move |phase| {
+            if phase == Phase::RetriesChecked {
+                let later = Connection::open(&path).unwrap();
+                set_check_canary(&later, -1);
+            }
+            if phase == Phase::LiveCheck {
+                counted.set(counted.get() + 1);
+            }
+            Ok(())
+        })));
+        BACKUP_API_FAULT.set(Some(phase));
+        let state = FailureState::new();
+        let result: Result<()> = copy_then(
+            &f.data,
+            &f.exclusion,
+            GENERATION,
+            Timestamp::UNIX_EPOCH,
+            |_| panic!("injected backup failure must precede a successful step"),
+            Watch {
+                project: "p",
+                admit: &mut |_| Ok(()),
+                keeper: Some((&keeper, &state)),
+                proceed: &|_| Ok(()),
+                backups: None,
+            },
+            |_, _| panic!("injected backup failure must prevent publication"),
+        );
+        PROBE.take();
+        assert!(BACKUP_API_FAULT.take().is_none());
+        // The check before the copy, and the one the ambiguous error asks for.
+        assert_eq!(live_checks.get(), 2);
+        let SqliteError::Sql(error) = result.unwrap_err() else {
+            panic!("expected original backup API error");
+        };
+        assert_eq!(
+            error.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CORRUPT
+        );
+        assert_eq!(check_canary(&keeper), -1);
+        assert!(state.failure().is_none());
+        assert_eq!(fs::read_dir(f.backups()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn incomplete_live_check_preserves_the_native_extended_code() {
+    for (code, fatal) in [
+        (rusqlite::ffi::SQLITE_BUSY_SNAPSHOT, false),
+        (rusqlite::ffi::SQLITE_CORRUPT_INDEX, true),
+    ] {
+        let state = FailureState::new();
+        let error = live_integrity_error(&state, IntegrityFailure::Incomplete(Some(code)));
+        let SqliteError::Sql(error) = error else {
+            panic!("expected native SQLite error");
+        };
+        assert_eq!(error.sqlite_error().unwrap().extended_code, code);
+        assert_eq!(
+            state.failure().map(|failure| failure.source),
+            fatal.then_some(FailureSource::Tool)
+        );
+    }
 }
 
 fn acquire(root: &Path) -> DataDir {
@@ -370,7 +642,8 @@ fn an_existing_name_or_a_link_refuses_the_backup() {
             Watch {
                 project: "p",
                 admit: &mut |_| Ok(()),
-                state: None,
+                keeper: None,
+                proceed: &|_| Ok(()),
                 backups: None,
             },
             |_, _| -> Result<()> { panic!("went on past an incumbent") },

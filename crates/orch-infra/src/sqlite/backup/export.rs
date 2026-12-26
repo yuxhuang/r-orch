@@ -7,13 +7,14 @@ use crate::{
         DataDir, DataDirError,
         backup::restore::manifest::{
             admission::{OverLimit, check_export, floor},
-            archive::pack::{Publication, UnsupportedLink, pack},
+            archive::pack::{Publication, Step, UnsupportedLink, pack},
         },
         confined::{ConfinedDir, ConfinedError},
         destination::{Destination, DestinationFault},
     },
     sqlite::{
-        DeletionExclusion, FailureState, SqliteError, migrations::DiskSpace, restore::is_generation,
+        ConnectionHandle, DeletionExclusion, FailureState, SqliteError, migrations::DiskSpace,
+        restore::is_generation,
     },
 };
 use jiff::Timestamp;
@@ -185,6 +186,14 @@ pub(in crate::sqlite) struct Export<'a> {
     pub generation: &'a str,
     pub workspaces: &'a ConfinedDir,
     pub destination: &'a Destination,
+    /// Holds the WAL from before the live source opens until settlement.
+    pub keeper: &'a ConnectionHandle<'a>,
+    /// Given each step before it starts, and refuses it once the owner's stop
+    /// has begun (R139). The last one before publication is the link's: once it
+    /// is admitted, the stop no longer keeps the archive from the name.
+    pub proceed: &'a dyn Fn(&'static str) -> io::Result<()>,
+    /// Told each step after the link, which no stop refuses.
+    pub settling: &'a dyn Fn(&'static str),
 }
 
 /// Give `notify` the notice, then write the project's archive. An error means
@@ -259,7 +268,9 @@ fn attempt(
     notify: impl FnOnce(&str) -> io::Result<()>,
     space: impl FnMut(ExportSubject, &ConfinedDir) -> io::Result<DiskSpace>,
 ) -> super::Result<Exported> {
+    (job.proceed)("giving the notice")?;
     notify(NOTICE)?;
+    (job.proceed)("measuring the filesystems")?;
     let destination = job.destination;
     let backups = job.data.root().open_dir("backups")?;
     // Every filesystem involved must hold both copies above its floor (R85).
@@ -301,7 +312,8 @@ fn attempt(
                     peak(database, blobs, blob_bytes, unit).unwrap_or(u64::MAX),
                 )?)
             },
-            state: Some(job.state),
+            keeper: Some((job.keeper, job.state)),
+            proceed: job.proceed,
             backups: Some(&backups),
         },
         |attempt, copy| {
@@ -312,6 +324,7 @@ fn attempt(
             } = copy;
             let count = files.len();
             drop(files);
+            (job.proceed)("writing the archive").map_err(|error| abandon(attempt, error.into()))?;
             let packed = pack(
                 &attempt.root,
                 count,
@@ -320,14 +333,18 @@ fn attempt(
                 // Asked for the whole archive before it is staged, and for
                 // nothing but the floors before it is linked.
                 &mut |bytes| {
-                    let needed = match bytes {
-                        0 => 0,
-                        bytes => charge(1, bytes, unit).unwrap_or(u64::MAX),
-                    };
-                    Ok(require(needed)?)
+                    if bytes != 0 {
+                        (job.proceed)("measuring room for the archive")?;
+                        return Ok(require(charge(1, bytes, unit).unwrap_or(u64::MAX))?);
+                    }
+                    (job.proceed)("checking the floors")?;
+                    Ok(require(0)?)
                 },
+                &mut |step| publication_step(job, step),
             )
             .map_err(|error| abandon(attempt, writer_error(error)))?;
+            // The archive is published, or may be. A stop no longer ends the
+            // attempt.
             let settlement = match packed.publication {
                 Publication::Unconfirmed(publication) => Settlement::Unconfirmed {
                     directory,
@@ -336,10 +353,13 @@ fn attempt(
                 Publication::Durable if !destination.durable() => {
                     Settlement::Unproven { directory }
                 }
-                Publication::Durable => match attempt.discard() {
-                    Ok(()) => Settlement::Complete,
-                    Err(cleanup) => Settlement::BackupLeft { directory, cleanup },
-                },
+                Publication::Durable => {
+                    (job.settling)("removing the temporary backup");
+                    match attempt.discard() {
+                        Ok(()) => Settlement::Complete,
+                        Err(cleanup) => Settlement::BackupLeft { directory, cleanup },
+                    }
+                }
             };
             Ok(Exported {
                 bytes: packed.bytes,
@@ -348,6 +368,31 @@ fn attempt(
             })
         },
     )
+}
+
+/// What the archive writer's steps mean to the stop.
+fn publication_step(job: &Export<'_>, step: Step) -> Result<(), DataDirError> {
+    let name = match step {
+        Step::Stage => "staging the archive",
+        Step::Member => "writing an archive member",
+        Step::Sync => "syncing the archive",
+        Step::ReadBack => "reading the archive back",
+        Step::Link => {
+            #[cfg(test)]
+            super::probe(super::Phase::BeforeLink)?;
+            (job.proceed)("linking the archive")?;
+            #[cfg(test)]
+            super::probe(super::Phase::LinkAdmitted)?;
+            return Ok(());
+        }
+        Step::Linked => {
+            (job.settling)("syncing the published archive");
+            #[cfg(test)]
+            super::probe(super::Phase::Linked)?;
+            return Ok(());
+        }
+    };
+    Ok((job.proceed)(name)?)
 }
 
 /// Refuse unless the filesystem keeps R85's floor free beyond the `bytes` still

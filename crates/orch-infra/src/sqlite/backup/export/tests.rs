@@ -61,6 +61,12 @@ impl Fixture {
         Connection::open(self.data.database_path()).unwrap()
     }
 
+    /// Stands for the open storage's writable connection: it keeps the WAL
+    /// that the live source requires.
+    fn keeper(&self) -> ConnectionHandle<'_> {
+        open_connection(&self.data, ConnectionRole::Writer, Synchronous::Normal).unwrap()
+    }
+
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let data = DataDir::acquire(
@@ -134,6 +140,7 @@ impl Fixture {
     ) -> std::result::Result<Exported, Stopped> {
         let destination =
             Destination::admitted(ConfinedDir::open(&self.destination).unwrap(), name, durable);
+        let keeper = self.keeper();
         export_with(
             &Export {
                 data: &self.data,
@@ -143,6 +150,9 @@ impl Fixture {
                 generation: GENERATION,
                 workspaces: &self.workspaces,
                 destination: &destination,
+                keeper: &keeper,
+                proceed: &|_| Ok(()),
+                settling: &|_| {},
             },
             notify,
             space,
@@ -1616,6 +1626,7 @@ fn an_id_that_ends_in_export_still_gets_the_exports_suffix() {
     f.seed();
     let destination =
         Destination::admitted(ConfinedDir::open(&f.destination).unwrap(), NAME, false);
+    let keeper = f.keeper();
     let exported = export_with(
         &Export {
             data: &f.data,
@@ -1625,6 +1636,9 @@ fn an_id_that_ends_in_export_still_gets_the_exports_suffix() {
             generation: ID,
             workspaces: &f.workspaces,
             destination: &destination,
+            keeper: &keeper,
+            proceed: &|_| Ok(()),
+            settling: &|_| {},
         },
         |_| Ok(()),
         |_, dir| ample(dir),
@@ -1645,6 +1659,7 @@ fn a_generation_that_is_not_a_stored_id_starts_no_work() {
     for generation in ["", "7", &"a".repeat(20), &"a".repeat(22), &"/".repeat(21)] {
         let destination =
             Destination::admitted(ConfinedDir::open(&f.destination).unwrap(), NAME, true);
+        let keeper = f.keeper();
         let stopped = export_with(
             &Export {
                 data: &f.data,
@@ -1654,6 +1669,9 @@ fn a_generation_that_is_not_a_stored_id_starts_no_work() {
                 generation,
                 workspaces: &f.workspaces,
                 destination: &destination,
+                keeper: &keeper,
+                proceed: &|_| panic!("went to a step with a bad id"),
+                settling: &|_| panic!("settled with a bad id"),
             },
             |_| panic!("noticed with a bad id"),
             |_, _| panic!("measured with a bad id"),
@@ -1671,6 +1689,8 @@ const BREAK: &str = "PRAGMA writable_schema=ON;
     WHERE name='context_entries';
     PRAGMA writable_schema=RESET;";
 
+/// Damage that the snapshot already holds refuses at its own check, before the
+/// backup API. An error of that API over a healthy snapshot latches nothing.
 #[test]
 fn ambiguous_backup_api_errors_latch_only_when_the_live_snapshot_confirms_damage() {
     for phase in [BackupApiPhase::Init, BackupApiPhase::Step] {
@@ -1684,11 +1704,17 @@ fn ambiguous_backup_api_errors_latch_only_when_the_live_snapshot_confirms_damage
             }
             BACKUP_API_FAULT.set(Some(phase));
             let stopped = f.export(ample).unwrap_err();
-            assert!(BACKUP_API_FAULT.take().is_none(), "reached the backup API");
-            assert!(matches!(
-                stopped.detail.as_deref(),
-                Some(SqliteError::Sql(_))
-            ));
+            assert_eq!(
+                BACKUP_API_FAULT.take().is_some(),
+                live_damaged,
+                "only a healthy snapshot reaches the backup API"
+            );
+            if !live_damaged {
+                assert!(matches!(
+                    stopped.detail.as_deref(),
+                    Some(SqliteError::Sql(_))
+                ));
+            }
             assert!(stopped.backup_removed);
             assert_eq!(
                 f.state.failure().map(|failure| failure.source),
@@ -1727,7 +1753,8 @@ fn the_held_backups_directory_owns_attempt_creation_and_cleanup() {
         Watch {
             project: "p",
             admit: &mut |_| panic!("refuse the changed SQLite pathname before copying"),
-            state: Some(&f.state),
+            keeper: None,
+            proceed: &|_| Ok(()),
             backups: Some(&held),
         },
         |_, _| panic!("must refuse a changed backup hierarchy"),
