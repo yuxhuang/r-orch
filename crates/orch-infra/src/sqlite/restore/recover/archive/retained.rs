@@ -16,7 +16,9 @@ use crate::{
         Result, SqliteError,
         migrations::SCHEMA_VERSION,
         restore::{
-            marker::archive::ArchiveMarker,
+            GENERATION, hash_database_file,
+            marker::{MEMBERS, archive::ArchiveMarker},
+            read_generation_file,
             recover::{refused, scratch},
         },
     },
@@ -40,7 +42,7 @@ const HEADER: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(super) struct Manifest {
     kind: String,
     schema_version: u32,
     #[serde(deserialize_with = "bounded_rows")]
@@ -104,7 +106,7 @@ fn bounded_rows<'de, D: Deserializer<'de>>(
     deserializer.deserialize_seq(Rows)
 }
 
-pub(super) fn verify_input(scratch_dir: &ConfinedDir, marker: &ArchiveMarker) -> Result<()> {
+pub(super) fn verify_input(scratch_dir: &ConfinedDir, marker: &ArchiveMarker) -> Result<Manifest> {
     let input = scratch(scratch_dir, record::INPUT)?
         .ok_or_else(|| refused("the retained input is missing"))?;
     let manifest = read_manifest(
@@ -112,7 +114,8 @@ pub(super) fn verify_input(scratch_dir: &ConfinedDir, marker: &ArchiveMarker) ->
         marker.common().manifest_sha256,
         MAX_ARCHIVE_MANIFEST_BYTES,
     )?;
-    verify_payload(&input, &manifest)
+    verify_payload(&input, &manifest)?;
+    Ok(manifest)
 }
 
 fn read_manifest(file: File, expected: &str, limit: usize) -> Result<Manifest> {
@@ -142,12 +145,62 @@ fn invalid_input() -> SqliteError {
 
 fn verify_payload(input: &ConfinedDir, manifest: &Manifest) -> Result<()> {
     let mut database_row = None;
+    for row in &manifest.files {
+        if row.name == DATABASE && database_row.replace(row).is_some() {
+            return Err(invalid_input());
+        }
+    }
+    let database_row = database_row.ok_or_else(invalid_input)?;
+    match_fixed(input, &[MANIFEST, DATABASE, "blobs", "repos"]).map_err(|_| invalid_input())?;
+    match_fixed(&input.open_dir_no_mount("repos")?, &[]).map_err(|_| invalid_input())?;
+    verify_blobs(input, manifest)?;
+
+    let database = input.open_file_no_mount(DATABASE, FileAccess::Untrusted)?;
+    let mut header = [0; HEADER];
+    verify_file(database, database_row, &mut header)?;
+    if !header.starts_with(b"SQLite format 3\0")
+        || header[60..] != manifest.schema_version.to_be_bytes()
+    {
+        return Err(invalid_input());
+    }
+    Ok(())
+}
+
+pub(super) fn hash_member_database(parent: &ConfinedDir) -> Result<String> {
+    hash_database_file(parent.open_file_no_mount(DATABASE, FileAccess::Untrusted)?)
+}
+
+pub(super) fn read_member_generation(parent: &ConfinedDir) -> Result<String> {
+    read_generation_file(parent.open_file_no_mount(GENERATION, FileAccess::Untrusted)?)
+}
+
+/// Check the installed or staged directory payloads against the retained manifest.
+pub(super) fn verify_swap_directories<'a>(
+    parent: impl Fn(usize) -> Result<&'a ConfinedDir>,
+    marker: &ArchiveMarker,
+    manifest: &Manifest,
+) -> Result<()> {
+    if !marker.common().staged[3] {
+        return Err(refused("an archive swap requires the full backup layout"));
+    }
+    verify_blobs(parent(3)?, manifest)?;
+    for index in [4, 5] {
+        let name = MEMBERS[index].name;
+        match_fixed(&parent(index)?.open_dir_no_mount(name)?, &[]).map_err(|error| {
+            refused(format_args!(
+                "archive transfer {name} emptiness check failed: {error}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Verify the whole blob tree under the member's current parent against the
+/// retained manifest. The staged database may differ from the retained one.
+fn verify_blobs(parent: &ConfinedDir, manifest: &Manifest) -> Result<()> {
     let mut shards = BTreeMap::<_, BTreeMap<_, BTreeMap<_, _>>>::new();
     for row in &manifest.files {
         if row.name == DATABASE {
-            if database_row.replace(row).is_some() {
-                return Err(invalid_input());
-            }
             continue;
         }
         let hash: BlobHash = row.sha256.parse().map_err(|_| invalid_input())?;
@@ -169,10 +222,7 @@ fn verify_payload(input: &ConfinedDir, manifest: &Manifest) -> Result<()> {
             return Err(invalid_input());
         }
     }
-    let database_row = database_row.ok_or_else(invalid_input)?;
-    match_fixed(input, &[MANIFEST, DATABASE, "blobs", "repos"]).map_err(|_| invalid_input())?;
-    match_fixed(&input.open_dir_no_mount("repos")?, &[]).map_err(|_| invalid_input())?;
-    let blobs = input.open_dir_no_mount("blobs")?;
+    let blobs = parent.open_dir_no_mount("blobs")?;
     match_fixed(&blobs, &["sha256"]).map_err(|_| invalid_input())?;
     let hashes = blobs.open_dir_no_mount("sha256")?;
     match_fixed(&hashes, &shards.keys().copied().collect::<Vec<_>>())
@@ -192,14 +242,6 @@ fn verify_payload(input: &ConfinedDir, manifest: &Manifest) -> Result<()> {
         }
     }
 
-    let database = input.open_file_no_mount(DATABASE, FileAccess::Untrusted)?;
-    let mut header = [0; HEADER];
-    verify_file(database, database_row, &mut header)?;
-    if !header.starts_with(b"SQLite format 3\0")
-        || header[60..] != manifest.schema_version.to_be_bytes()
-    {
-        return Err(invalid_input());
-    }
     Ok(())
 }
 

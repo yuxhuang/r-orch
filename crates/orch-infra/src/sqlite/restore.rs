@@ -330,10 +330,12 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
 /// The generation the file in `dir` holds: one id as `nanoid` makes it by
 /// default, with nothing before or after.
 fn read_generation(dir: &ConfinedDir) -> Result<String> {
+    read_generation_file(dir.open_file(GENERATION, FileAccess::Untrusted)?)
+}
+
+fn read_generation_file(file: impl Read) -> Result<String> {
     let mut bytes = Vec::new();
-    dir.open_file(GENERATION, FileAccess::Untrusted)?
-        .take(GENERATION_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(GENERATION_BYTES + 1).read_to_end(&mut bytes)?;
     String::from_utf8(bytes)
         .ok()
         .filter(|id| is_generation(id))
@@ -427,7 +429,10 @@ fn read_back(database: &Path, lineage: &str, generation: &str) -> Result<()> {
 }
 
 fn hash_database(staging: &ConfinedDir) -> Result<String> {
-    let mut file = staging.open_file("orch.db", FileAccess::Untrusted)?;
+    hash_database_file(staging.open_file("orch.db", FileAccess::Untrusted)?)
+}
+
+fn hash_database_file(mut file: impl Read) -> Result<String> {
     let mut digest = Sha256::new();
     io::copy(&mut file, &mut digest)?;
     Ok(BlobHash::from_digest(digest.finalize().into()).to_string())
