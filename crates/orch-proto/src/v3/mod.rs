@@ -25,6 +25,7 @@
 //! The live decoder accepts none of the planned operations in
 //! [`FUTURE_OPERATIONS`]. Some have standalone message formats for later use.
 
+pub mod attention;
 pub mod db_export;
 pub mod db_status;
 pub mod db_verify;
