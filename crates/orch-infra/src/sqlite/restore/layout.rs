@@ -1,9 +1,10 @@
 //! R138's ordinary layout table, over observations made by the caller under
 //! the restore lock. The caller checks entry types and confinement before
-//! counting a member as present.
+//! counting a member as present. A layout the table accepts allows no change
+//! by itself.
 use super::{
     Result,
-    marker::{MEMBERS, Marker},
+    marker::{CommonFields, MEMBERS, Marker, archive::ArchiveMarker},
 };
 use std::{ffi::OsString, io};
 
@@ -45,6 +46,24 @@ pub(super) fn classify(
     observed: Observed<'_>,
 ) -> Result<Classification> {
     marker.check()?;
+    table(marker.common(), read, observed)
+}
+
+/// The same table for an archive marker, which is checked when it is made.
+pub(super) fn classify_archive(
+    marker: &ArchiveMarker,
+    read: RecoveryRead,
+    observed: Observed<'_>,
+) -> Result<Classification> {
+    table(marker.common(), read, observed)
+}
+
+/// Private, so that only the fields of a checked marker reach it.
+fn table(
+    fields: CommonFields<'_>,
+    read: RecoveryRead,
+    observed: Observed<'_>,
+) -> Result<Classification> {
     let staging = match (read, observed.staging) {
         (RecoveryRead::Forward, None) => return Ok(Classification::ForwardStagingMissing),
         (RecoveryRead::BackBeforeEnd, None) => {
@@ -56,14 +75,14 @@ pub(super) fn classify(
         .pre_restore
         .ok_or_else(|| refused("the pre-restore directory is absent"))?;
     let archived = scratch_members(pre_restore, "pre-restore")?;
-    let full = marker.staged[3];
+    let full = fields.staged[3];
     let mut states = [MemberState::Absent; MEMBERS.len()];
 
     for (index, member) in MEMBERS.iter().enumerate() {
         let kept = !full && matches!(member.name, "blobs" | "repos");
         let live = observed.live.iter().any(|name| name == member.name);
         let places = (live, staging[index], archived[index]);
-        states[index] = member_state(marker.replaced[index], marker.staged[index], kept, places)
+        states[index] = member_state(fields.replaced[index], fields.staged[index], kept, places)
             .ok_or_else(|| {
                 let (live, staging, archived) = places;
                 refused(format_args!(

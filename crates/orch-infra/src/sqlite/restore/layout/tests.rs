@@ -368,6 +368,86 @@ fn missing_forward_staging_routes_to_final_validation_only_with_a_valid_marker()
     );
 }
 
+fn archived(marker: &Marker) -> ArchiveMarker {
+    ArchiveMarker::new(marker.clone(), "prj_test1", &"f".repeat(64)).unwrap()
+}
+
+#[test]
+fn an_archive_marker_has_the_plain_table() {
+    let markers = (0..128).flat_map(|replaced| {
+        let database_only = replaced & ((1 << BLOBS) | (1 << REPOS)) == 0;
+        std::iter::once(marker(true, replaced))
+            .chain(database_only.then(|| marker(false, replaced)))
+    });
+    for plain in markers {
+        let archive = archived(&plain);
+        let moved = std::array::from_fn(|index| {
+            (u8::from(plain.staged[index]) * LIVE) | (u8::from(plain.replaced[index]) * ARCHIVED)
+        });
+        // Every place of each member in turn, the others as the restore found
+        // them and as it leaves them.
+        for base in [initial(&plain, 0), moved] {
+            for member in 0..MEMBERS.len() {
+                for mask in 0..8 {
+                    let mut places: Placements = base;
+                    places[member] = mask;
+                    for read in [RecoveryRead::Forward, RecoveryRead::BackBeforeEnd] {
+                        let observed = Observed {
+                            live: &names(places, LIVE),
+                            staging: Some(&names(places, STAGING)),
+                            pre_restore: Some(&names(places, ARCHIVED)),
+                        };
+                        assert_eq!(
+                            classify_archive(&archive, read, observed)
+                                .map_err(|error| error.to_string()),
+                            check(&plain, read, places).map_err(|error| error.to_string()),
+                            "{read:?} {places:?} {plain:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_archive_marker_leaves_missing_directories_outside_the_table_too() {
+    let plain = marker(false, 1);
+    let archive = archived(&plain);
+    let places = initial(&plain, 0);
+    let live = names(places, LIVE);
+    let staging = names(places, STAGING);
+    let missing_staging = || Observed {
+        live: &live,
+        staging: None,
+        pre_restore: Some(&[]),
+    };
+    assert_eq!(
+        classify_archive(&archive, RecoveryRead::Forward, missing_staging()).unwrap(),
+        Classification::ForwardStagingMissing
+    );
+    let error = classify_archive(&archive, RecoveryRead::BackBeforeEnd, missing_staging())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.ends_with("staging is absent before abandonment has ended"),
+        "{error}"
+    );
+
+    let observed = Observed {
+        live: &live,
+        staging: Some(&staging),
+        pre_restore: None,
+    };
+    let error = classify_archive(&archive, RecoveryRead::Forward, observed)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.ends_with("the pre-restore directory is absent"),
+        "{error}"
+    );
+}
+
 #[test]
 fn missing_directories_are_decided_outside_the_table() {
     let marker = marker(false, 1);
