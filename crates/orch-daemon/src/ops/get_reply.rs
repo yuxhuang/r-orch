@@ -1,7 +1,9 @@
 //! Inactive protocol 3 replies for reads of one stored result. `goal.get` and
-//! `agent.get` keep the shape protocol 2 gives them, and so do `goal.progress`
-//! and `team.for_agent`. Each is read from one snapshot.
+//! `agent.get` keep the shape protocol 2 gives them, and so do `goal.progress`,
+//! `team.for_agent`, `task.definition.get` and `agent.definition.get`. Each is
+//! read from one snapshot.
 
+use super::authored::{agent_authored, definition_document, task_authored};
 use super::authorization::Authority;
 use super::protocol3::{dispatch_get, display_entity_id, permit, read_error, versioned};
 use super::read_reply::{ReadReply, too_large};
@@ -14,7 +16,7 @@ use orch_domain::{PromptMode, PromptModeSource, TeamStatus, default_config};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
-use orch_proto::ops::results::EffectiveConfig;
+use orch_proto::ops::results::{DefinitionDocument, EffectiveConfig};
 use orch_proto::v3::page::MAX_LIMIT;
 use orch_proto::v3::revision::Versioned;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
@@ -64,6 +66,24 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .await
                 .map_err(|e| read_error(&e))?;
             let view = agent_view(snapshot.as_ref(), &args.id, args.effective).await?;
+            (encode(&view)?, "agent", &args.id)
+        }
+        Request::TaskDefinitionGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = definition(snapshot.as_ref(), EntityKind::Task, &args.id).await?;
+            (encode(&view)?, "task", &args.id)
+        }
+        Request::AgentDefinitionGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = definition(snapshot.as_ref(), EntityKind::Agent, &args.id).await?;
             (encode(&view)?, "agent", &args.id)
         }
         Request::GoalProgress(args) => {
@@ -278,6 +298,28 @@ async fn agent_view(
         agent: versioned(&record)?,
         effective_config,
     })
+}
+
+/// The authored fields of a stored task or agent, projected and digested as
+/// protocol 2 does, so that the digest is the `base_digest` which
+/// `definition.apply` compares. No runtime field is among them, an agent's host
+/// capability included, and the document carries no revision.
+async fn definition(
+    snapshot: &dyn ReadSnapshot,
+    kind: EntityKind,
+    id: &str,
+) -> Result<DefinitionDocument, ErrorBody> {
+    let record = snapshot
+        .get(kind, id)
+        .await
+        .map_err(|e| read_error(&e))?
+        .ok_or_else(not_found)?;
+    let authored = match &record.entity {
+        Entity::Task(task) => task_authored(task),
+        Entity::Agent(agent) => agent_authored(agent),
+        _ => return Err(not_found()),
+    };
+    definition_document(&authored)
 }
 
 /// The project's prompt mode: its config row, or the default when it has none.

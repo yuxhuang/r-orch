@@ -1,7 +1,7 @@
 //! Bounded protocol 3 read replies at the dispatcher (issue 1091; spec R9, R10,
-//! R49, R97), inactive: every get and list over SQLite, `goal.progress` and
-//! `team.for_agent`, at and around the frame bound, through parts, and up to the
-//! streamed ceiling.
+//! R49, R97), inactive: every get and list over SQLite, `goal.progress`,
+//! `team.for_agent`, `task.definition.get` and `agent.definition.get`, at and
+//! around the frame bound, through parts, and up to the streamed ceiling.
 //!
 //! The bound is on the encoded frame without its LF. Cases named `P…` follow the
 //! check matrix of the issue.
@@ -950,6 +950,8 @@ async fn p12_a_refused_principal_learns_nothing_of_a_row() {
     for (op, args) in [
         ("goal.progress", json!({"id": "r1"})),
         ("team.for_agent", json!({"agent_id": "r1"})),
+        ("task.definition.get", json!({"id": "r1"})),
+        ("agent.definition.get", json!({"id": "r1"})),
     ] {
         let request = request(op, args, 7);
         refused(get_as(&Unread, &outsider, &request, SEQ).await.unwrap_err());
@@ -1695,4 +1697,316 @@ async fn team_for_agent_over_the_ceiling_is_refused_by_the_team_name() {
         )
     );
     db.storage.close().await.unwrap();
+}
+
+// -- task.definition.get and agent.definition.get ---------------------------
+
+/// Each definition get, its row family and the free-text field of the row.
+const DEFINITIONS: [(&str, &str, &str); 2] = [
+    ("task.definition.get", "task", "description"),
+    ("agent.definition.get", "agent", "role"),
+];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The authored fields a definition result carries. It has no member but the
+/// document and the digest of the document's bytes.
+fn authored(result: &Value) -> Value {
+    let members: Vec<_> = result.as_object().unwrap().keys().collect();
+    assert_eq!(members, ["document", "digest"]);
+    let document = result["document"].as_str().unwrap();
+    assert!(
+        result["digest"] == sha256_hex(document.as_bytes()),
+        "the digest is not that of the document"
+    );
+    serde_json::from_str(document).unwrap()
+}
+
+/// The document is the authored projection of protocol 2 and nothing else: no
+/// revision, no runtime field and no host capability. A change of runtime fields
+/// moves the revision and leaves the digest, on SQLite and on the file
+/// reference.
+#[tokio::test]
+async fn definition_gets_return_the_authored_fields_and_the_apply_digest() {
+    let task = entity(
+        "task",
+        json!({
+            "id": "tsk_1", "title": "T \"q\"", "description": "line\nnext", "status": "todo",
+            "priority": 3, "labels": ["b", "a", "b"], "created_at": AT, "updated_at": AT,
+            "attempts": 2, "max_attempts": 3, "feedback": "again", "goalId": "goal_0",
+        }),
+    );
+    // The names of `env` are not in sorted order.
+    let agent = entity(
+        "agent",
+        json!({
+            "id": "agt_1", "name": "worker", "adapter": "shell", "role": "reviews",
+            "config": {
+                "model": "m-1", "env": {"ZED": "1", "ALPHA": "2"}, "system_prompt": "s",
+                "skills": ["b", "a"],
+            },
+            "status": "running", "autonomous": true, "capabilities": ["stored-capability"],
+            "stats": {"tasks_completed":1, "tasks_failed":2, "total_runs":3, "total_runtime_ms":4},
+        }),
+    );
+    // No role, so the document has no `role` member.
+    let plain = entity(
+        "agent",
+        json!({
+            "id": "agt_2", "name": "plain", "adapter": "shell", "config": {}, "status": "idle",
+            "stats": {"tasks_completed":0, "tasks_failed":0, "total_runs":0, "total_runtime_ms":0},
+        }),
+    );
+    let cases = [
+        (
+            "task.definition.get",
+            "tsk_1",
+            r#"{"title":"T \"q\"","description":"line\nnext","priority":3,"labels":["b","a","b"]}"#,
+        ),
+        (
+            "agent.definition.get",
+            "agt_1",
+            r#"{"name":"worker","adapter":"shell","config":{"model":"m-1","env":{"ZED":"1","ALPHA":"2"},"system_prompt":"s","skills":["b","a"]},"role":"reviews"}"#,
+        ),
+        (
+            "agent.definition.get",
+            "agt_2",
+            r#"{"name":"plain","adapter":"shell","config":{}}"#,
+        ),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let file = FileStorage::new(root.path());
+    let db = db(Vec::new()).await;
+    for storage in [&db.storage as &dyn Storage, &file] {
+        create(storage, vec![task.clone(), agent.clone(), plain.clone()]).await;
+        let read = async |op: &str, id: &str| {
+            let request = request(op, json!({"id": id}), 7);
+            answer(&get_as(storage, &me(), &request, SEQ).await.unwrap()).result
+        };
+        for (op, id, document) in cases {
+            let expected = json!({"document": document, "digest": sha256_hex(document.as_bytes())});
+            assert_eq!(read(op, id).await, expected, "{op} {id}");
+        }
+
+        let revisions = storage
+            .transaction(me(), Lane::Entities, |unit| {
+                let mut row = unit.get(EntityKind::Task, "tsk_1")?.unwrap();
+                let Entity::Task(task) = &mut row.entity else {
+                    unreachable!("a task row")
+                };
+                task.attempts += 1;
+                let task = unit.update(row.entity, row.revision)?.revision.get();
+                let mut row = unit.get(EntityKind::Agent, "agt_1")?.unwrap();
+                let Entity::Agent(agent) = &mut row.entity else {
+                    unreachable!("an agent row")
+                };
+                agent.stats.total_runs += 1;
+                Ok([task, unit.update(row.entity, row.revision)?.revision.get()])
+            })
+            .await
+            .unwrap();
+        assert_eq!(revisions, [2, 2]);
+        for (op, id, document) in cases {
+            assert_eq!(read(op, id).await["document"], document, "{op} {id}");
+        }
+
+        storage
+            .transaction(me(), Lane::Entities, |unit| {
+                let mut row = unit.get(EntityKind::Task, "tsk_1")?.unwrap();
+                let Entity::Task(task) = &mut row.entity else {
+                    unreachable!("a task row")
+                };
+                task.title = "renamed".into();
+                unit.update(row.entity, row.revision)?;
+                let mut row = unit.get(EntityKind::Agent, "agt_1")?.unwrap();
+                let Entity::Agent(agent) = &mut row.entity else {
+                    unreachable!("an agent row")
+                };
+                agent.role = Some("audits".into());
+                unit.update(row.entity, row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for ((op, id, before), (field, value)) in cases
+            .into_iter()
+            .zip([("title", "renamed"), ("role", "audits")])
+        {
+            // `authored` checks that the digest follows the new document.
+            let result = read(op, id).await;
+            assert!(result["document"] != before, "{op} {id}");
+            assert_eq!(authored(&result)[field], value, "{op} {id}");
+        }
+    }
+    db.storage.close().await.unwrap();
+}
+
+/// A row that is not stored, one of the other family among them, is not found.
+/// Each answer comes from one snapshot.
+#[tokio::test]
+async fn definition_gets_read_one_snapshot_and_find_no_missing_row() {
+    let storage = Counting::new();
+    create(
+        &*storage,
+        vec![row("task", "tsk_1", "d"), row("agent", "agt_1", "r")],
+    )
+    .await;
+    let cases = [
+        ("task.definition.get", "tsk_1", true),
+        ("task.definition.get", "agt_1", false),
+        ("agent.definition.get", "agt_1", true),
+        ("agent.definition.get", "tsk_1", false),
+    ];
+    for (n, (op, id, stored)) in cases.into_iter().enumerate() {
+        let request = request(op, json!({"id": id}), 7);
+        let reply = get_as(&*storage, &me(), &request, SEQ).await;
+        assert_eq!(
+            storage.reads.load(std::sync::atomic::Ordering::SeqCst),
+            n + 1,
+            "{op} {id}"
+        );
+        if stored {
+            authored(&answer(&reply.unwrap()).result);
+            continue;
+        }
+        let error = reply.unwrap_err();
+        assert_eq!(
+            (error.code, error.execution, error.message.as_str()),
+            (
+                ErrorCode::NotFound,
+                Execution::NotExecuted,
+                "entity not found"
+            ),
+            "{op} {id}"
+        );
+    }
+}
+
+/// The frame bound is on the encoded definition. The document is JSON text, so
+/// what it escapes is escaped a second time on the wire.
+#[tokio::test]
+async fn definition_gets_are_one_frame_up_to_the_bound_on_encoded_bytes() {
+    const PROBE: usize = 70_000;
+    for (op, family, field) in DEFINITIONS {
+        // Each character and the bytes it takes in the frame.
+        for (special, width) in [
+            ("a", 1),
+            ("\"", 4),
+            ("\\", 4),
+            ("\n", 3),
+            ("\u{1}", 7),
+            ("é", 2),
+            ("𝄞", 4),
+        ] {
+            let db = db(vec![row(family, "r0", &"a".repeat(PROBE))]).await;
+            let read = async |id: &str, request_id: u64, commit_seq: u64| {
+                let request = request(op, json!({"id": id}), request_id);
+                answer(
+                    &get_as(&db.storage, &me(), &request, commit_seq)
+                        .await
+                        .unwrap(),
+                )
+            };
+            let room = PROBE + MAX_FRAME_BYTES - one_line(&read("r0", 7, SEQ).await);
+            for (id, encoded) in [("r1", room - 1), ("r2", room), ("r3", room + 1)] {
+                let text = special.repeat(encoded / width) + &"a".repeat(encoded % width);
+                create(&db.storage, vec![row(family, id, &text)]).await;
+                let got = read(id, 7, SEQ).await;
+                assert_eq!(got.parts.is_some(), encoded > room, "{op} {special:?} {id}");
+                if encoded <= room {
+                    let short = room - encoded;
+                    assert_eq!(one_line(&got), MAX_FRAME_BYTES - short, "{op} {special:?}");
+                }
+                assert!(
+                    authored(&got.result)[field] == text,
+                    "{op} {special:?} {id}: not whole"
+                );
+            }
+            // The digits of `commit_seq` and of the request id count.
+            assert!(
+                read("r2", 7, 10).await.parts.is_some(),
+                "{op} commit_seq 10"
+            );
+            assert!(
+                read("r2", 10, SEQ).await.parts.is_some(),
+                "{op} request id 10"
+            );
+            db.storage.close().await.unwrap();
+        }
+    }
+}
+
+/// A definition whose body is at the ceiling, or one byte under it, is answered
+/// whole. One encoded byte more, in fewer stored bytes, is refused by the row's
+/// name.
+async fn check_definition_ceiling(op: &str, family: &str, field: &str) {
+    let db = db(vec![row(family, "r0", "a")]).await;
+    let read = async |id: &str| {
+        let request = request(op, json!({"id": id}), 7);
+        get_as(&db.storage, &me(), &request, SEQ).await
+    };
+    // The bytes of the body around the text, for any id of two characters.
+    let probe = answer(&read("r0").await.unwrap());
+    let room = CEILING - (serde_json::to_string(&probe.result).unwrap().len() - 1);
+    // A control character is seven bytes of the body; ASCII takes the remainder.
+    let (controls, rest) = (room / 7 - 1, room % 7 + 7);
+    let value = |tail: String| "\u{1}".repeat(controls) + &tail;
+    let under = value("a".repeat(rest - 1));
+    let exact = value("a".repeat(rest));
+    // A quote is four bytes of the body, so this is one byte more than `exact`.
+    let over = value("a".repeat(rest - 3) + "\"");
+    assert!(over.len() < exact.len());
+    create(
+        &db.storage,
+        vec![
+            row(family, "r1", &under),
+            row(family, "r2", &exact),
+            row(family, "r3", &over),
+        ],
+    )
+    .await;
+    for (id, text) in [("r1", &under), ("r2", &exact)] {
+        let got = answer(&read(id).await.unwrap());
+        assert!(got.parts.is_some(), "{op} {id}");
+        // `assert_eq!` would print the text.
+        assert!(
+            authored(&got.result)[field].as_str() == Some(text.as_str()),
+            "{op} {id}: not whole"
+        );
+    }
+    let Err(error) = read("r3").await else {
+        panic!("{op} was answered over the ceiling");
+    };
+    let message =
+        format!("{family} r3: the result is more than the 100663296-byte local transport bound");
+    assert_eq!(
+        (
+            error.code,
+            error.exit_code,
+            error.execution,
+            error.message.as_str()
+        ),
+        (
+            ErrorCode::General,
+            1,
+            Execution::NotExecuted,
+            message.as_str()
+        )
+    );
+    db.storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn task_definition_over_the_ceiling_is_refused_by_the_task_name() {
+    check_definition_ceiling("task.definition.get", "task", "description").await;
+}
+
+#[tokio::test]
+async fn agent_definition_over_the_ceiling_is_refused_by_the_agent_name() {
+    check_definition_ceiling("agent.definition.get", "agent", "role").await;
 }
