@@ -845,7 +845,7 @@ holds them.
 | R67 | When an import from a 1.0 directory was stopped part-way, `orch import --resume` shall continue from the manifest, shall refuse when a source file it already imported has changed, and the daemon shall refuse to start on an unfinished import. Archive import refuses `--resume` with exit 2. If interrupted after its restore marker is written, use R138 recovery (R115). | N; security review S1 | must | `import::resume_completes_an_interrupted_import` (stops injected at every batch boundary), `::resume_refuses_a_changed_source`, `daemon_data_dir::unfinished_import_is_refused`, `crates/orch-cli/tests/db_export_import.rs::resume_is_refused_for_an_export_file`; both |
 | R68 | `orch import` shall refuse, changing nothing, when a 1.0 or 1.1 daemon holds the project or the data directory, when the data directory already holds a finished project, or when free space is under the disk floor plus the estimate. (O3) | N, O3 | must | `import::refuses_while_a_daemon_runs`, `::refuses_a_second_project`, `::refuses_without_space`; both |
 | R69 | An imported project shall keep its ids, its order (`position` from each `_index.json`), its retry queue, its totals and its runs; state that was in flight shall be closed as 1.0's reconcile would close it when its process is gone (R105), once R119 has let the import proceed; every task's next epoch shall be above every epoch given to its imported runs. | N | must | `import::order_and_rotation_survive_import` (the order scenarios run on the imported database), `::in_flight_state_is_closed`, `::epochs_continue_after_import`; both |
-| R70 | A known `config.yml` key shall be imported to its setting; unknown keys shall be stored in the `legacy.config` object, at most 64 KiB, which the daemon never reads; an explicit valid `scheduling.max_concurrent_agents` shall be copied exactly to the project's `run_cap`; a project with an agent whose policy is `auto` shall be imported with `preapproval` on. (O7) A project with no `config.yml` shall be imported as one whose `config.yml` is the empty mapping, and no problem shall be listed for the absence. A `config.yml` whose stream holds no document shall be refused under `documents` (R109), and one whose one document is not a mapping (null, a scalar, a sequence) shall stop the import as a document that does not fit its type; each refusal shall name the file and say that 1.0 read it as its defaults (F18). The two refusals are drafted from the unanswered defaults of T21-C1 and T21-C2. If the source sets no `scheduling.max_concurrent_agents`, the import shall emit no `run_cap` row. One effective-limit resolver shall use a valid stored cap when present and six when absent, for both imported and new 1.1 projects. Every 1.1 start path shall enforce that limit at authoritative admission, without a second ceiling or implicit clamp. The limit is on runs on this machine, as in 1.0: a run on a peer machine takes no place under it and is never refused by it, on any start path. The decision applies only to the agent limit (T21-O1, record J). | N, O7, B14; [issue 146](https://github.com/yuxhuang/r-orch/issues/146); F18 | must | `import::unknown_config_keys_go_to_the_legacy_object`, `::max_concurrent_agents_becomes_run_cap`, `::auto_policy_turns_preapproval_on`, and the vectors C-V1 to C-V14 of "Vectors for `config.yml` and for an index", each with its test, and the T21-O1 admission and persistence checks in the plan; Linux |
+| R70 | A known `config.yml` key shall be imported to its setting; unknown keys shall be stored in the `legacy.config` object, at most 64 KiB, which the daemon never reads; an explicit valid `scheduling.max_concurrent_agents` shall be copied exactly to the project's `run_cap`; a project with an agent whose policy is `auto` shall be imported with `preapproval` on. (O7) A project with no `config.yml` shall be imported as one whose `config.yml` is the empty mapping, and no problem shall be listed for the absence. A `config.yml` whose stream holds no document shall be refused under `documents` (R109), and one whose one document is not a mapping (null, a scalar, a sequence) shall stop the import as a document that does not fit its type; each refusal shall name the file and say that 1.0 read it as its defaults (F18). The two refusals are drafted from the unanswered defaults of T21-C1 and T21-C2. If the source sets no `scheduling.max_concurrent_agents`, the import shall emit no `run_cap` row. One effective-limit resolver shall use a valid stored cap when present and six when absent, for both imported and new 1.1 projects. Every 1.1 start path shall enforce that limit at authoritative admission, without a second ceiling or implicit clamp. The limit is on runs on this machine, as in 1.0: a run on a peer machine takes no place under it and is never refused by it, on any start path. The decision applies only to the agent limit (T21-O1, record J). Project config reads and writes follow [Project config reads and edits](#project-config-reads-and-edits). | N, O7, B14; [issue 146](https://github.com/yuxhuang/r-orch/issues/146); F18 | must | `import::unknown_config_keys_go_to_the_legacy_object`, `::max_concurrent_agents_becomes_run_cap`, `::auto_policy_turns_preapproval_on`, and the vectors C-V1 to C-V14 of "Vectors for `config.yml` and for an index", each with its test, and the T21-O1 admission and persistence checks in the plan; Linux |
 | R71 | The importer shall be verified on a copy of the owner's live project, outside the repository: a dry run, an import stopped and resumed, `orch db verify`, and counts equal to the dry run's; the record shall hold counts, sizes, durations and hashes only. | G2, DL | must | `cargo xtask import-verify --source <copy> --record <dir>`; the owner's machine, with the owner's permission |
 | R72 | `orch db status` shall report the path, sizes, schema version, generation, journal and sync modes, free space and floor, row counts, the last run of each maintenance job and the import record. | O | must | `crates/orch-cli/tests/db_commands.rs::status_reports_the_listed_fields`; both |
 | R73 | `orch db verify` shall run SQLite's integrity and foreign-key checks and the invariants in "`orch db` commands", check every blob's size and hash with `--blobs`, and exit 1 naming each failure. | O | must | `db_commands::verify_passes_on_a_healthy_database`, `::verify_names_each_planted_fault`; both |
@@ -935,6 +935,41 @@ registration counts and remaining consumers. A successful command with zero
 selected tests is no evidence. These checks do not complete SQLite, runtime
 finish or import acceptance. Linux is the release gate through 2.0 by the owner's
 2026-11-23 direction; macOS compatibility belongs to After 2.0.
+
+## Project config reads and edits
+
+The 2026-12-26 E576 answers Q1–Q5 apply to the 1.1 project settings under R70 and O7.
+The 1.0 file stays in place for rollback (R136).
+
+- **Q1. Known paths.** `config.get` reads the typed public settings from one authorized project
+  snapshot. A missing leaf uses its applicable default. An unset optional leaf, including an optional
+  leaf with a stored null, gives no value. A known parent returns a nested object of its known leaves
+  that have a value. A parent with no such leaves gives no value, including an empty imported prompt.
+  A native parent row does not supply that object. A malformed value for a known leaf is refused
+  by the public setting name.
+- **Q2. Unknown paths.** `config.get` refuses an unknown key with `invalid_arguments` and the
+  bounded, escaped name of the requested key. This includes paths into `legacy.config`,
+  native-only names such as `run_cap`, and descendants of known leaves. Imported unknown
+  keys remain in the inert `legacy.config` object. The 1.0 file reader retains its own behavior.
+- **Q3. Edits.** `config.set` and `config.definition.apply` accept known leaves only, including
+  known leaves nested in a definition. They refuse unknown write paths and direct assignments
+  to a parent by name. They preserve `legacy.config` and the original 1.0 file. The first 1.1
+  writers must enforce these rules before use.
+- **Q4. Effective cap.** The public leaf `scheduling.max_concurrent_agents` and
+  `ui.bootstrap.max_concurrent` use the same resolver as admission (T21-O1). An absent `run_cap`
+  gives six, and a valid stored cap gives its exact value, including an explicit six. A stored
+  null cap is explicitly uncapped and appears as a present null in the known-settings view.
+  The limit counts only runs on this machine. Clients mark the default where their representation
+  supports it. The read document represents the effective limit, so its digest alone cannot
+  distinguish an absent cap from an explicit six. Before apply can be enabled, preserve that
+  distinction with provenance, explicit write intent and compare-and-set semantics.
+- **Q5. Definition bytes.** `config.definition.get` returns one canonical compact JSON document
+  of the known settings from one authorized project snapshot. Compute its SHA-256 digest over
+  the exact UTF-8 bytes of the decoded `document` string, before escaping it into the response.
+  The document omits the 1.0 file's comments, authored order and unknown keys.
+
+The [T17 config companion](../plans/2026-11-20-sqlite-storage.md#t17-project-config-reads-e576)
+lists the inactive reader evidence and the work required before first use.
 
 ## Storage port v2
 
@@ -10366,14 +10401,14 @@ is drafted from ("Open questions"); a row with none holds under every answer.
 | C-V4 | `"# synthetic config\n"` | As C-V2 | T21-C1 | The test of C-V2 |
 | C-V5 | Whitespace with a tab at the start of a line, which 1.0's scanner rejects as well (the sample of issue 146's evidence) | Stops, `parse`; says nothing about 1.0. A file that does not scan is never counted as a stream of no document | | `a_config_that_does_not_scan_stops_before_its_documents_are_counted` |
 | C-V6 | `"null\n"`; `"~\n"`; `"---\n"` | Each stops and says that 1.0 read the file as its defaults. `"null\n"` and `"~\n"` stop as `type`. `"---\n"` stops as `type` if the pass counts it as one document and as `documents` if it counts none; which it does is unverified, and the test records it | T21-C2 | `a_null_config_stops_and_says_1_0_read_it` |
-| C-V7 | `"{}\n"` | Imported as the baseline with no `run_cap` row. The report has `run_cap` 6 and `run_cap_default` true, and lists no problem for the file | | `an_empty_mapping_config_is_the_baseline` (T21-O1 proof due) |
+| C-V7 | `"{}\n"` | Imported as the baseline with no `run_cap` row. The report has `run_cap` 6 and `run_cap_default` true, and lists no problem for the file | | `an_empty_mapping_config_is_the_baseline` and `c_v1_v7_v8_v14_defaults_and_explicit_caps_are_persisted` |
 | C-V8 | `"scheduling: {max_concurrent_agents: 2}\n"` | `run_cap` 2 with no default note for the limit. Other imported settings match C-V7 | | `a_partial_config_imports_its_keys_over_the_baseline` |
 | C-V9 | `"{}\n---\n{}\n"` | Refused, `documents`, limit 1, observed 2; says nothing about 1.0, which refused it too | | `a_config_of_two_documents_is_refused` |
 | C-V10 | 1,048,577 bytes of comment | Refused, `bytes`: the byte bound comes before the count of documents | | `a_config_over_the_byte_bound_is_refused_for_its_bytes` |
 | C-V11 | A zero-byte task, agent, goal and team file | Each refused, `documents`, observed 0; says nothing about 1.0, whose reader refuses each (the test runs that reader on a disposable copy) | | `an_entity_file_with_no_document_is_refused_as_1_0_refuses_it` |
 | C-V12 | `"42\n"`; `"[1]\n"`; `"\"x\"\n"` | Each stops, `type`, naming the escaped relative path and saying that 1.0 read the file as its defaults | | `a_config_that_is_not_a_mapping_stops_and_says_1_0_read_it` |
 | C-V13 | The refusals of C-V2 to C-V4 and of C-V11 | The text of each holds `expected one document, found 0` | | `source_budget::a_stream_of_no_document_is_refused` |
-| C-V14 | No file; `"{}\n"`; `"project: {name: p}\n"`; `"scheduling: {poll_interval_ms: 1234}\n"`. Controls set `scheduling.max_concurrent_agents` explicitly to 2, 6 and 12 | The omitted-key cases have no `run_cap` row. The report has `run_cap_default` true with `run_cap` 6, and no problem is listed. Controls store the supplied cap and report `run_cap_default` false | | [T21-O1 import and admission checks](../plans/2026-11-20-sqlite-storage.md#t21-o1-effective-agent-limit) (Linux proof due) |
+| C-V14 | No file; `"{}\n"`; `"project: {name: p}\n"`; `"scheduling: {poll_interval_ms: 1234}\n"`. Controls set `scheduling.max_concurrent_agents` explicitly to 2, 6 and 12 | The omitted-key cases have no `run_cap` row. The report has `run_cap_default` true with `run_cap` 6, and no problem is listed. Controls store the supplied cap and report `run_cap_default` false | | [T21-O1 import and admission checks](../plans/2026-11-20-sqlite-storage.md#t21-o1-effective-agent-limit) |
 
 For an index: a directory with the entity files `a`, `b` and `c`. The same rules hold with the identity
 `key` under `context/`, and the tests run both.
@@ -11489,7 +11524,8 @@ lifetime of a reader's snapshot that answers no id and changes none of the answe
   in 1.1, whether imported or new. The limit is on runs on this machine; remote runs are not counted,
   as in 1.0. Import copies explicit valid limits exactly, including 12, and
   leaves `run_cap` absent when the source sets none. This answer supplies the contract for R65 and R70.
-  Implementation, review and Linux verification remain due.
+  PR 1373 implemented the importer and shared resolver. The [plan](../plans/2026-11-20-sqlite-storage.md#t21-o1-effective-agent-limit)
+  records Linux evidence and the remaining first-use proofs.
 - **K.** The owner's ruling of 2026-11-23 on platforms, given directly to the session that supervises this
   work for the owner. Its first form covered release 1.1: develop, test and qualify it on Linux only, and
   defer every macOS-only failure, check and compatibility gap. The owner then widened it, in the words as the
@@ -11730,7 +11766,7 @@ remaining proofs, reviews, deliveries and owner decisions.
 | T21-C2 | Not answered | J | None. Drafted from the default B: a `config.yml` whose one document is null stops on its type, and the refusal says the same | The answer. The spec owner recommends A: import it as `{}` |
 | T21-X1 | Not answered | J | None. Drafted from the default B: an index array with an entry that has no string identity stops, as `index_entry` | The answer. The spec owner recommends A: `index_unreadable`, and the import goes on |
 | T21-X2 | Not answered | J | None. Drafted from the default A: an index array with one identity twice stops, as `index_duplicate` | The answer. The default and the spec owner's recommendation are the same here. The row of T21-X2 says what 1.0 did with such an array, in its two cases, and what answering T21-X1 and T21-X2 both A leaves; that is for the owner to read before answering either |
-| T21-O1 | 2026-12-26 | J | Import stores only an explicit valid agent limit. Without a stored cap, new and imported 1.1 projects use six at admission. Dry run explains absence and the runtime default. | Import, admission and Linux proof are due. T17 rows 27, 28 and 33 depend on the shared resolver and retain their own read proofs and first-use gates. |
+| T21-O1 | 2026-12-26 | J | Import stores only an explicit valid agent limit. Without a stored cap, new and imported 1.1 projects use six at admission. Dry run explains absence and the runtime default. | PR 1373 implemented the importer and shared resolver. Issue 1377 retains peer proof before first use. T17 rows 27, 28 and 33 retain their own read proofs and first-use gates. |
 
 ## Gate lines
 
