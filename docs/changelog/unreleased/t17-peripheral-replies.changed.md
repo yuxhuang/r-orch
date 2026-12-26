@@ -1,0 +1,1 @@
+Prepare an inactive protocol 3 reply for `run.history` that reads the runs and their events from one snapshot, keeps the protocol 2 batches, order and shape, and refuses a result over 96 MiB by name. Protocol 2 is unchanged.

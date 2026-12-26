@@ -1,0 +1,1 @@
+The inactive protocol 3 reply code also answers `metrics.get` with the last recorded scheduler tick, or `null` before the first, for the local owner only. `metrics.get` is not registered, the running daemon records no tick and protocol 2 is unchanged.
