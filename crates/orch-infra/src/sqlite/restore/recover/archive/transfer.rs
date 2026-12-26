@@ -1,7 +1,7 @@
 //! Resume the archive's seven-member swap under the existing lock. The
 //! caller gets the lock back only after the final layout and payload checks.
 use super::{
-    Command, binding, member_present, read_layout,
+    Command, binding, list_scratch, member_present, read_layout,
     resume::Resumed,
     retained::{self, Manifest},
 };
@@ -160,7 +160,7 @@ fn verify_payload<'a>(
 fn checked_scratch_members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
     let mut members = observed_members(dir, member_present)?;
     members.sort();
-    if members != dir.list()? {
+    if members != list_scratch(dir)? {
         return Err(refused(
             "the archive transfer scratch inventory has unexpected or changed entries",
         ));
