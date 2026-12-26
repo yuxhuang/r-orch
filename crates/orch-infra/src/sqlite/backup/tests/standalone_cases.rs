@@ -3,6 +3,7 @@ use crate::data_dir::backup::admission::{self, Refusal};
 use crate::sqlite::backup::standalone::{Standalone, run_with};
 use std::cell::Cell;
 
+mod round_trip;
 mod settlement;
 
 const FLOOR: u64 = 5 << 30;
