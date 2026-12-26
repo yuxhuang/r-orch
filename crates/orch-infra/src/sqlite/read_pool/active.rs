@@ -36,7 +36,9 @@ pub(in crate::sqlite) struct ActiveReads {
 }
 
 impl ActiveReads {
-    pub(super) fn register(
+    /// Track `tx` until the registration ends, so that a checkpoint over both
+    /// R127 limits can expire it. A pinned read outside the pool registers too.
+    pub(in crate::sqlite) fn register(
         &self,
         tx: &Transaction<'_>,
         expired: Arc<AtomicBool>,
@@ -201,12 +203,13 @@ impl ActiveReads {
     }
 }
 
-pub(super) struct Registration<'a> {
+pub(in crate::sqlite) struct Registration<'a> {
     reads: &'a ActiveReads,
     active: Arc<Active>,
 }
 impl Registration<'_> {
-    pub(super) fn finish(self) -> bool {
+    /// Ends the registration and answers whether a checkpoint expired it.
+    pub(in crate::sqlite) fn finish(self) -> bool {
         let mut reads = self
             .reads
             .reads
