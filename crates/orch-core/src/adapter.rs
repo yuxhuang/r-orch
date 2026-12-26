@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use indexmap::IndexMap;
 use orch_domain::{AdapterErrorKind, AgentConfig, DomainError, RunEventType, TokenUsage};
@@ -309,6 +310,33 @@ pub trait Adapter: Send + Sync {
         self.execute(params)
     }
 
+    /// [`Self::execute_observing`], with a model observation beside each event
+    /// for a record whose model the emitted event does not carry
+    /// (TRAITS-FROZEN Amendment 7, ADR 0040). The observation reaches usage
+    /// only, once, when the collector consumes that event, and is discarded
+    /// with it. The default delegates once and supplies none: PID, events,
+    /// their order, launch errors and stream errors are unchanged. Nothing in
+    /// production calls it yet.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the return type Amendment 7 gives, without a further public name"
+    )]
+    fn execute_observing_items(
+        &self,
+        params: ExecuteParams,
+        usage: UsageFeed,
+    ) -> std::result::Result<
+        (
+            u32,
+            BoxStream<'static, std::result::Result<(AgentEvent, Option<String>), AdapterError>>,
+        ),
+        AdapterError,
+    > {
+        let ExecuteHandle { pid, events } = self.execute_observing(params, usage)?;
+        let items = events.map(|item| item.map(|event| (event, None)));
+        Ok((pid, items.boxed()))
+    }
+
     async fn stop(&self, pid: u32) -> crate::error::Result<()>;
 }
 
@@ -553,5 +581,143 @@ mod tests {
         let failed = AdapterTestResult::failed("nope", AdapterErrorKind::AdapterNotFound);
         assert!(!failed.ok);
         assert_eq!(failed.error_kind, Some(AdapterErrorKind::AdapterNotFound));
+    }
+
+    type Launch =
+        std::result::Result<Vec<std::result::Result<AgentEvent, AdapterError>>, AdapterError>;
+
+    /// Overrides only the Amendment 6 method, so the default item method is
+    /// seen to go through it and not through `execute`.
+    struct Observing {
+        launch: std::sync::Mutex<Option<Launch>>,
+        pulled: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Observing {
+        fn new(launch: Launch) -> Self {
+            Observing {
+                launch: std::sync::Mutex::new(Some(launch)),
+                pulled: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Adapter for Observing {
+        fn kind(&self) -> &'static str {
+            "codex"
+        }
+
+        async fn test(&self) -> AdapterTestResult {
+            AdapterTestResult::ok("1.0.0")
+        }
+
+        fn execute(
+            &self,
+            _params: ExecuteParams,
+        ) -> std::result::Result<ExecuteHandle, AdapterError> {
+            Err(AdapterError::new(
+                "the default skipped execute_observing",
+                None,
+            ))
+        }
+
+        fn execute_observing(
+            &self,
+            _params: ExecuteParams,
+            usage: UsageFeed,
+        ) -> std::result::Result<ExecuteHandle, AdapterError> {
+            usage.observe_dropped(&serde_json::json!({
+                "type": "turn.started", "usage": { "input_tokens": 8 }
+            }));
+            let launch = self.launch.lock().unwrap().take().expect("one launch");
+            let pulled = Arc::clone(&self.pulled);
+            let events = futures::stream::iter(launch?)
+                .inspect(move |_| {
+                    pulled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+                .boxed();
+            Ok(ExecuteHandle { pid: 4242, events })
+        }
+
+        async fn stop(&self, _pid: u32) -> crate::error::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn launch_params() -> ExecuteParams {
+        ExecuteParams {
+            prompt: "synthetic".into(),
+            system_prompt: None,
+            workspace: "/synthetic/workspace".into(),
+            env: Default::default(),
+            inherit_env: crate::process::EnvInheritance::WithoutSecrets,
+            config: AgentConfig::default(),
+            cancel: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn default_item_observation_delegates_once_and_adds_no_model() {
+        let event = |kind, text: &str| {
+            AgentEvent::new(
+                kind,
+                "synthetic",
+                serde_json::json!({ "text": text, "model": "inner" }),
+            )
+        };
+        let script = vec![
+            Ok(event(AgentEventKind::Output, "a")),
+            Ok(event(AgentEventKind::Done, "b")),
+            Err(AdapterError::with_kind(
+                "synthetic stream failure",
+                AdapterErrorKind::RateLimit,
+                Some(7),
+            )),
+        ];
+        let adapter = Observing::new(Ok(script.clone()));
+        let feed = UsageFeed::new("codex");
+
+        let (pid, items) = adapter
+            .execute_observing_items(launch_params(), feed.clone())
+            .unwrap();
+        assert_eq!(pid, 4242);
+        assert_eq!(
+            adapter.pulled.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing is read ahead of the consumer"
+        );
+        // The adapter was handed this run's feed, not another.
+        let mut usage = crate::usage::RunUsage::default();
+        feed.drain_into(&mut usage);
+        assert_eq!(usage.tokens_input, Some(8));
+
+        let items = items.collect::<Vec<_>>().await;
+        assert_eq!(items.len(), script.len());
+        for (item, scripted) in items.into_iter().zip(script) {
+            match (item, scripted) {
+                (Ok((event, model)), Ok(expected)) => {
+                    assert_eq!(event, expected);
+                    assert_eq!(model, None);
+                }
+                (Err(error), Err(expected)) => assert_eq!(error, expected),
+                other => panic!("item and event diverged: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn default_item_observation_returns_the_launch_error_unchanged() {
+        let failure = AdapterError::with_kind(
+            "synthetic launch failure",
+            AdapterErrorKind::SpawnFailed,
+            None,
+        );
+        let adapter = Observing::new(Err(failure.clone()));
+        let error = adapter
+            .execute_observing_items(launch_params(), UsageFeed::new("codex"))
+            .err()
+            .expect("launch error");
+        assert_eq!(error, failure);
     }
 }

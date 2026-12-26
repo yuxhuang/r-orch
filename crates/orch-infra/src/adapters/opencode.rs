@@ -3,15 +3,18 @@
 //! Spawns `opencode run --format json`. There is **no workspace flag**: the
 //! workspace reaches the child only through the spawn cwd.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use orch_core::adapter::{
     Adapter, AdapterError, AdapterTestResult, AgentEvent, AgentEventKind, ExecuteHandle,
     ExecuteParams,
 };
 use orch_core::clock::Clock;
 use orch_core::process::{DEFAULT_KILL_GRACE, ProcessManager, SpawnOptions, StdioMode};
+use orch_core::usage::{RunUsage, UsageFeed};
 use orch_domain::{
     EffortDispatch, TokenUsage, TokenUsageOpts, create_token_usage, plan_after_wire_check_failure,
     plan_effort_dispatch,
@@ -54,6 +57,52 @@ impl OpenCodeAdapter {
         self.clock = clock;
         self
     }
+
+    /// Spawn one run and stream what `parse` makes of its stdout.
+    fn launch<P>(&self, params: ExecuteParams, parse: P) -> Result<ExecuteHandle, AdapterError>
+    where
+        P: FnMut(&str, &mut Option<AdapterError>) -> Option<AgentEvent> + Send + 'static,
+    {
+        let args = build_args(&params)?;
+        let io = spawn_child(
+            &self.process_manager,
+            "opencode",
+            &args,
+            SpawnOptions {
+                cwd: params.workspace,
+                env: params.env,
+                stdin: StdioMode::Ignore,
+                inherit_env: params.inherit_env,
+            },
+            StderrPolicy::Tail,
+            &params.cancel,
+        )?;
+
+        let pid = io.pid;
+        let events = streaming_events_with_terminal_reports(io, parse, "OpenCode", params.cancel);
+        Ok(ExecuteHandle { pid, events })
+    }
+}
+
+/// The record's outer model, when it is a terminal step whose part names no
+/// usable one (TRAITS-FROZEN Amendment 7, ADR 0040). The run-usage metadata
+/// rule decides what is usable, for the part and for the wrapper.
+fn wrapper_model(line: &str) -> Option<String> {
+    let record: Value = serde_json::from_str(line).ok()?;
+    if record.get("type")?.as_str()? != "step_finish" {
+        return None;
+    }
+    let part = record.get("part");
+    if part.and_then(|part| part.get("reason")?.as_str()) == Some("tool-calls") {
+        return None;
+    }
+    let usable = |carrier: &Value| -> Option<String> {
+        RunUsage::new(carrier.get("model")?.as_str(), None).model
+    };
+    if part.and_then(usable).is_some() {
+        return None;
+    }
+    usable(&record)
 }
 
 const PROBE_LIMIT: usize = 64 * 1024;
@@ -321,7 +370,7 @@ fn parse_event(
                     ))
                 }
                 // Terminal events keep the original part for diagnostics.
-                // The outer model needs a separate observation path.
+                // The outer model travels beside them, see `wrapper_model`.
                 _ => {
                     if matches!(reason, Some("stop" | "length")) {
                         *report = None;
@@ -403,30 +452,46 @@ impl Adapter for OpenCodeAdapter {
     }
 
     fn execute(&self, params: ExecuteParams) -> Result<ExecuteHandle, AdapterError> {
-        let args = build_args(&params)?;
-        let io = spawn_child(
-            &self.process_manager,
-            "opencode",
-            &args,
-            SpawnOptions {
-                cwd: params.workspace,
-                env: params.env,
-                stdin: StdioMode::Ignore,
-                inherit_env: params.inherit_env,
-            },
-            StderrPolicy::Tail,
-            &params.cancel,
-        )?;
-
-        let pid = io.pid;
         let clock = Arc::clone(&self.clock);
-        let events = streaming_events_with_terminal_reports(
-            io,
-            move |line, report| parse_event(line, clock.as_ref(), report),
-            "OpenCode",
-            params.cancel,
-        );
-        Ok(ExecuteHandle { pid, events })
+        self.launch(params, move |line, report| {
+            parse_event(line, clock.as_ref(), report)
+        })
+    }
+
+    /// The same launch and events, with a terminal step's outer model beside
+    /// its event. That record becomes an event, so its observation travels
+    /// with it and never through the feed, which is for suppressed records.
+    fn execute_observing_items(
+        &self,
+        params: ExecuteParams,
+        _usage: UsageFeed,
+    ) -> Result<
+        (
+            u32,
+            BoxStream<'static, Result<(AgentEvent, Option<String>), AdapterError>>,
+        ),
+        AdapterError,
+    > {
+        let clock = Arc::clone(&self.clock);
+        // The stream yields each event before it parses another line, so this
+        // holds the observation of the event in hand and no other.
+        let held = Arc::new(Mutex::new(None));
+        let parsed = Arc::clone(&held);
+        let ExecuteHandle { pid, events } = self.launch(params, move |line, report| {
+            let event = parse_event(line, clock.as_ref(), report)?;
+            let model = matches!(event.kind, AgentEventKind::Done | AgentEventKind::Error)
+                .then(|| wrapper_model(line))
+                .flatten();
+            *parsed.lock().unwrap_or_else(|e| e.into_inner()) = model;
+            Some(event)
+        })?;
+        let items = events.map(move |item| {
+            item.map(|event| {
+                let model = held.lock().unwrap_or_else(|e| e.into_inner()).take();
+                (event, model)
+            })
+        });
+        Ok((pid, items.boxed()))
     }
 
     async fn stop(&self, pid: u32) -> orch_core::Result<()> {
@@ -845,6 +910,325 @@ mod effort_tests {
                 .iter()
                 .all(|(_, exit)| exit.try_get().is_some())
         );
+    }
+}
+
+/// The item stream (Amendment 7) against `execute`, over scripted children
+/// that never fork.
+#[cfg(test)]
+mod item_tests {
+    use super::*;
+    use orch_core::process::{EnvInheritance, ExitOutcome};
+    use orch_core::test_support::{FakeProcessManager, FixedClock};
+    use orch_domain::{AgentConfig, ReasoningEffort};
+    use serde_json::json;
+
+    /// The inline-text ceiling of the run-usage metadata rule.
+    const LIMIT: usize = 64 * 1024;
+    const PRIOR: &str = "synthetic/prior";
+
+    type Item = Result<(AgentEvent, Option<String>), AdapterError>;
+
+    fn params() -> ExecuteParams {
+        ExecuteParams {
+            prompt: "synthetic".into(),
+            system_prompt: None,
+            workspace: "/synthetic/workspace".into(),
+            env: Default::default(),
+            inherit_env: EnvInheritance::WithoutSecrets,
+            config: AgentConfig::default(),
+            cancel: Default::default(),
+        }
+    }
+
+    fn adapter(lines: &[String], code: i32) -> OpenCodeAdapter {
+        let processes = FakeProcessManager::new()
+            .with_pid(4242)
+            .with_stdout_lines(lines)
+            .with_exit(ExitOutcome {
+                code: Some(code),
+                signal: None,
+            });
+        OpenCodeAdapter::new(Arc::new(processes)).with_clock(Arc::new(FixedClock::new()))
+    }
+
+    /// Run one script through both methods and require the same PID, events
+    /// (byte for byte) and stream errors. Returns the items.
+    async fn items_matching_execute(lines: &[String], code: i32) -> Vec<Item> {
+        let before = adapter(lines, code).execute(params()).unwrap();
+        let feed = UsageFeed::new("opencode");
+        let (pid, items) = adapter(lines, code)
+            .execute_observing_items(params(), feed.clone())
+            .unwrap();
+        assert_eq!(pid, before.pid);
+        let before = before.events.collect::<Vec<_>>().await;
+        let items = items.collect::<Vec<_>>().await;
+        assert_eq!(items.len(), before.len(), "{lines:?} exit {code}");
+        for (item, event) in items.iter().zip(&before) {
+            match (item, event) {
+                (Ok((item, _)), Ok(event)) => {
+                    assert_eq!(item, event);
+                    assert_eq!(
+                        serde_json::to_string(item).unwrap(),
+                        serde_json::to_string(event).unwrap()
+                    );
+                }
+                (Err(item), Err(event)) => assert_eq!(item, event),
+                other => panic!("item and event diverged: {other:?}"),
+            }
+        }
+        let mut fed = RunUsage::default();
+        feed.drain_into(&mut fed);
+        assert_eq!(fed, RunUsage::default(), "nothing goes through the feed");
+        items
+    }
+
+    fn step(reason: &str, part_model: Option<&Value>, wrapper: Option<&Value>) -> Value {
+        let mut record = json!({
+            "type": "step_finish",
+            "part": {
+                "reason": reason,
+                "tokens": {"input": 3, "output": 0, "reasoning": 0, "cache": {"read": 0}},
+            },
+        });
+        if let Some(model) = part_model {
+            record["part"]["model"] = model.clone();
+        }
+        if let Some(model) = wrapper {
+            record["model"] = model.clone();
+        }
+        record
+    }
+
+    struct Vector {
+        name: &'static str,
+        part: Option<Value>,
+        wrapper: Option<Value>,
+        /// The observation expected beside the event.
+        beside: Option<String>,
+        /// The model the record itself settles, by part then wrapper. `None`
+        /// leaves the prior model, or unknown.
+        settled: Option<String>,
+    }
+
+    fn vectors() -> Vec<Vector> {
+        let wrapper = || Some(json!("synthetic/wrapper"));
+        let from_wrapper = |name, part: Option<Value>| Vector {
+            name,
+            part,
+            wrapper: wrapper(),
+            beside: Some("synthetic/wrapper".into()),
+            settled: Some("synthetic/wrapper".into()),
+        };
+        let from_part = |name, part: String, wrapper: Option<Value>| Vector {
+            name,
+            part: Some(json!(part)),
+            wrapper,
+            beside: None,
+            settled: Some(part),
+        };
+        let neither = |name, part: Option<Value>, wrapper: Option<Value>| Vector {
+            name,
+            part,
+            wrapper,
+            beside: None,
+            settled: None,
+        };
+        let exact = "x".repeat(LIMIT);
+        let multibyte = "é".repeat(LIMIT / 2);
+        let over = "x".repeat(LIMIT + 1);
+        let mut vectors = vec![
+            from_wrapper("wrapper only", None),
+            from_wrapper("null part model", Some(Value::Null)),
+            from_wrapper("empty part model", Some(json!(""))),
+            from_wrapper("blank part model", Some(json!(" \n"))),
+            from_wrapper("numeric part model", Some(json!(3))),
+            from_wrapper("object part model", Some(json!({"id": "x"}))),
+            from_wrapper("oversized part model", Some(json!(over))),
+            from_part("competing valid", "synthetic/part".into(), wrapper()),
+            from_part("part only", "synthetic/part".into(), None),
+            from_part("part at the limit", exact.clone(), wrapper()),
+            neither("both absent", None, None),
+            neither("both blank", Some(json!(" ")), Some(json!(" "))),
+            neither("wrapper numeric", None, Some(json!(3))),
+            neither("wrapper over the limit", None, Some(json!(over))),
+            neither(
+                "wrapper one byte over",
+                None,
+                Some(json!(format!("{multibyte}x"))),
+            ),
+        ];
+        for (name, model) in [("wrapper at the limit", exact), ("multibyte", multibyte)] {
+            vectors.push(Vector {
+                name,
+                part: None,
+                wrapper: Some(json!(model)),
+                beside: Some(model.clone()),
+                settled: Some(model),
+            });
+        }
+        vectors
+    }
+
+    /// The model an item fold holds: the event, then what travelled with it.
+    fn fold(prior: Option<&str>, items: &[Item]) -> RunUsage {
+        let mut usage = RunUsage::new(prior, None);
+        for (event, beside) in items.iter().flatten() {
+            usage.observe_event("opencode", event);
+            if let Some(model) = beside {
+                usage.model = Some(model.clone());
+            }
+        }
+        usage
+    }
+
+    #[tokio::test]
+    async fn every_terminal_vector_keeps_the_event_and_adds_only_the_wrapper_model() {
+        for (reason, kind) in [
+            ("stop", AgentEventKind::Done),
+            ("length", AgentEventKind::Done),
+            ("error", AgentEventKind::Error),
+        ] {
+            for vector in vectors() {
+                let context = format!("{reason}: {}", vector.name);
+                let record = step(reason, vector.part.as_ref(), vector.wrapper.as_ref());
+                let items = items_matching_execute(&[record.to_string()], 0).await;
+                let (event, beside) = items[0].as_ref().unwrap();
+                assert_eq!(event.kind, kind, "{context}");
+                assert_eq!(event.data.to_string(), record["part"].to_string());
+                assert_eq!(beside, &vector.beside, "{context}");
+                for prior in [Some(PRIOR), None] {
+                    let mut before = RunUsage::new(prior, None);
+                    before.observe_event("opencode", event);
+                    let after = fold(prior, &items);
+                    // The record read whole, as the raw entry point reads it.
+                    let mut whole = RunUsage::new(prior, None);
+                    whole.observe_output("opencode", &record);
+                    assert_eq!(after, whole, "{context}");
+                    assert_eq!(
+                        after.model.as_deref(),
+                        vector.settled.as_deref().or(prior),
+                        "{context}"
+                    );
+                    // Only the model differs from the fold without it.
+                    assert_eq!(
+                        RunUsage {
+                            model: before.model.clone(),
+                            ..after
+                        },
+                        before,
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn counters_legacy_tokens_and_exits_are_the_same_with_the_observation() {
+        let tokens = [
+            None,
+            Some(json!({"input": 0, "output": 0, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}})),
+            Some(json!({"output": 5})),
+            Some(json!({"input": -1, "output": "x", "reasoning": 1.5,
+                "cache": {"read": null, "write": 7}})),
+        ];
+        for reason in ["stop", "error"] {
+            for tokens in &tokens {
+                for error in [None, Some("HTTP 401 unauthorized")] {
+                    for code in [0, 1] {
+                        let mut record = step(reason, None, Some(&json!("synthetic/wrapper")));
+                        match tokens {
+                            Some(tokens) => record["part"]["tokens"] = tokens.clone(),
+                            None => {
+                                record["part"].as_object_mut().unwrap().remove("tokens");
+                            }
+                        }
+                        if let Some(error) = error {
+                            record["part"]["error"] = json!(error);
+                        }
+                        let items = items_matching_execute(&[record.to_string()], code).await;
+                        let (event, beside) = items[0].as_ref().unwrap();
+                        assert_eq!(beside.as_deref(), Some("synthetic/wrapper"));
+                        assert_eq!(
+                            items.len(),
+                            1 + usize::from(reason == "error"),
+                            "{record} exit {code}"
+                        );
+                        let mut before = RunUsage::default();
+                        before.observe_event("opencode", event);
+                        let after = fold(None, &items);
+                        assert_eq!(
+                            RunUsage {
+                                model: None,
+                                ..after
+                            },
+                            before,
+                            "{record}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovered_error_keeps_each_observation_with_its_own_event() {
+        let wrapper = |name: &str| Some(json!(name));
+        let lines = [
+            step("error", None, wrapper("synthetic/first").as_ref()).to_string(),
+            step("stop", None, None).to_string(),
+            step("stop", None, wrapper("synthetic/last").as_ref()).to_string(),
+        ];
+        for code in [0, 1] {
+            let items = items_matching_execute(&lines, code).await;
+            let beside = items
+                .iter()
+                .flatten()
+                .map(|(_, model)| model.as_deref())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                beside,
+                [Some("synthetic/first"), None, Some("synthetic/last")],
+                "exit {code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn records_that_are_not_terminal_steps_carry_nothing() {
+        let lines = [
+            json!({"type": "step_start", "model": "synthetic/start", "part": {}}).to_string(),
+            json!({"type": "text", "model": "synthetic/text", "part": {"text": "hi"}}).to_string(),
+            // An error event that is not a step.
+            json!({"type": "tool_use", "model": "synthetic/tool",
+                "part": {"tool": "x", "state": {"status": "error", "error": "failed"}}})
+            .to_string(),
+            step("tool-calls", None, Some(&json!("synthetic/calls"))).to_string(),
+            json!({"type": "unknown", "model": "synthetic/unknown"}).to_string(),
+            "not json".to_owned(),
+        ];
+        let items = items_matching_execute(&lines, 0).await;
+        assert_eq!(items.len(), 5);
+        for item in &items {
+            assert_eq!(item.as_ref().unwrap().1, None, "{item:?}");
+        }
+    }
+
+    #[test]
+    fn a_launch_error_is_the_one_execute_returns() {
+        let mut refused = params();
+        refused.config.effort = Some(ReasoningEffort::Xhigh);
+        let before = adapter(&[], 0)
+            .execute(refused.clone())
+            .err()
+            .expect("refused");
+        let items = adapter(&[], 0)
+            .execute_observing_items(refused, UsageFeed::new("opencode"))
+            .err()
+            .expect("refused");
+        assert_eq!(items, before);
     }
 }
 
