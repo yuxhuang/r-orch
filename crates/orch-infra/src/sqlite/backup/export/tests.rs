@@ -49,7 +49,7 @@ type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
 struct Fixture {
     data: Arc<DataDir>,
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     backups: Box<Path>,
     destination: Box<Path>,
     parent: ConfinedDir,
@@ -105,7 +105,7 @@ impl Fixture {
             destination,
             data: Arc::new(data),
             workspaces: ConfinedDir::open(&temp.path().join("workspaces")).unwrap(),
-            _temp: temp,
+            temp,
             exclusion: DeletionExclusion::default(),
             state: FailureState::new(),
         }
@@ -207,7 +207,7 @@ fn copied_database(f: &Fixture, export_route: bool, expected_members: &[String])
         for member in expected_members {
             assert!(members.contains_key(member), "{member}");
         }
-        let db = f._temp.path().join("archive.db");
+        let db = f.temp.path().join("archive.db");
         fs::write(&db, members["orch.db"].as_ref().unwrap()).unwrap();
         fs::remove_file(f.output()).unwrap();
         Connection::open(db).unwrap()
@@ -709,7 +709,18 @@ fn a_durable_export_removes_only_its_own_temporary_backup() {
 }
 
 /// Each cell as its storage class and raw bytes.
-type Rows = BTreeMap<String, Vec<Vec<(u8, Vec<u8>)>>>;
+type CellBytes = (u8, Vec<u8>);
+type Rows = BTreeMap<String, Vec<Vec<CellBytes>>>;
+
+fn cell_bytes(value: ValueRef<'_>) -> CellBytes {
+    match value {
+        ValueRef::Null => (0, Vec::new()),
+        ValueRef::Integer(value) => (1, value.to_le_bytes().to_vec()),
+        ValueRef::Real(value) => (2, value.to_bits().to_le_bytes().to_vec()),
+        ValueRef::Text(value) => (3, value.to_vec()),
+        ValueRef::Blob(value) => (4, value.to_vec()),
+    }
+}
 
 fn immutable(database: &Path) -> Connection {
     Connection::open_with_flags(
@@ -737,13 +748,7 @@ fn rows(db: &Connection) -> Rows {
         let mut table = Vec::new();
         while let Some(row) = query.next().unwrap() {
             let cells: Vec<_> = (0..width)
-                .map(|column| match row.get_ref(column).unwrap() {
-                    ValueRef::Null => (0, Vec::new()),
-                    ValueRef::Integer(value) => (1, value.to_le_bytes().to_vec()),
-                    ValueRef::Real(value) => (2, value.to_bits().to_le_bytes().to_vec()),
-                    ValueRef::Text(value) => (3, value.to_vec()),
-                    ValueRef::Blob(value) => (4, value.to_vec()),
-                })
+                .map(|column| cell_bytes(row.get_ref(column).unwrap()))
                 .collect();
             table.push(cells);
         }
@@ -774,8 +779,11 @@ fn same_database(left: &Connection, right: &Connection) -> std::result::Result<(
     if schema(left) != schema(right) {
         return Err("schema".into());
     }
-    let (left, right) = (rows(left), rows(right));
-    for (table, rows) in &left {
+    same_rows(&rows(left), &rows(right))
+}
+
+fn same_rows(left: &Rows, right: &Rows) -> std::result::Result<(), String> {
+    for (table, rows) in left {
         if right.get(table) != Some(rows) {
             return Err(format!("rows of {table}"));
         }
@@ -784,6 +792,69 @@ fn same_database(left: &Connection, right: &Connection) -> std::result::Result<(
         return Err("tables".into());
     }
     Ok(())
+}
+
+/// Exercise the same comparator with altered views of the verified staged rows.
+fn assert_staged_row_sensitivity(db: &Connection, expected: &Rows, staged: &Rows) {
+    let tasks = db.prepare("SELECT * FROM tasks").unwrap();
+    let id = tasks.column_index("id").unwrap();
+    let position = tasks.column_index("position").unwrap();
+    let revision = tasks.column_index("revision").unwrap();
+    let task_rows = &staged["tasks"];
+    assert_eq!(task_rows.len(), 2);
+    let task = task_rows
+        .iter()
+        .position(|row| row[id] == cell_bytes(ValueRef::Text(b"task")))
+        .unwrap();
+    let other = 1 - task;
+    assert_eq!(task_rows[task][position], cell_bytes(ValueRef::Integer(0)));
+    assert_eq!(task_rows[other][position], cell_bytes(ValueRef::Integer(1)));
+    assert_eq!(task_rows[task][revision], cell_bytes(ValueRef::Integer(1)));
+
+    let mut swapped = staged.clone();
+    let swapped_tasks = swapped.get_mut("tasks").unwrap();
+    swapped_tasks[task][position] = task_rows[other][position].clone();
+    swapped_tasks[other][position] = task_rows[task][position].clone();
+    assert_eq!(same_rows(expected, &swapped), Err("rows of tasks".into()));
+
+    let mut changed_revision = staged.clone();
+    let changed = &mut changed_revision.get_mut("tasks").unwrap()[task][revision];
+    *changed = cell_bytes(ValueRef::Integer(2));
+    assert_eq!(
+        same_rows(expected, &changed_revision),
+        Err("rows of tasks".into())
+    );
+
+    let mut changed_class = staged.clone();
+    changed_class.get_mut("tasks").unwrap()[task][revision] =
+        cell_bytes(ValueRef::Blob(&1_i64.to_le_bytes()));
+    assert_eq!(
+        same_rows(expected, &changed_class),
+        Err("rows of tasks".into())
+    );
+
+    let mut omitted_table = staged.clone();
+    assert_eq!(omitted_table.remove("agents"), Some(Vec::new()));
+    assert_eq!(
+        same_rows(expected, &omitted_table),
+        Err("rows of agents".into())
+    );
+
+    let config = db.prepare("SELECT * FROM daemon_config").unwrap();
+    let key = config.column_index("key").unwrap();
+    let value = config.column_index("value").unwrap();
+    let mut omitted_row = staged.clone();
+    let config_rows = omitted_row.get_mut("daemon_config").unwrap();
+    let marker = config_rows
+        .iter()
+        .position(|row| row[key] == cell_bytes(ValueRef::Text(b"archive-proof")))
+        .unwrap();
+    let removed = config_rows.remove(marker);
+    assert_eq!(removed[value], cell_bytes(ValueRef::Text(b"retained")));
+    assert_eq!(
+        same_rows(expected, &omitted_row),
+        Err("rows of daemon_config".into())
+    );
 }
 
 /// The registrations in the database against the blob files of the tree, both ways.
@@ -925,6 +996,118 @@ fn seed_every_kind(f: &Fixture) -> Seeded {
         unreferenced,
         unregistered,
     }
+}
+
+#[tokio::test]
+async fn storage_export_reproduces_snapshot_in_confined_unpack_under_import_lock() {
+    use super::super::{PROBE, Phase, measure_space};
+    use crate::{
+        data_dir::backup::restore::manifest::archive::unpack::unpack,
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    use orch_core::store::{Caller, Principal};
+    use std::{ffi::OsStr, rc::Rc};
+
+    let f = Fixture::new();
+    let seeded = seed_every_kind(&f);
+    f.writer()
+        .execute(
+            "INSERT INTO daemon_config(key,value,revision) VALUES ('archive-proof','retained',7)",
+            [],
+        )
+        .unwrap();
+    let storage = SqliteStorage::open(f.data.clone(), StorageOptions::default()).unwrap();
+    let live = open_connection(&f.data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+    let before_export = rows(&live);
+    let snapshot = Rc::new(Cell::new(None));
+    let backups = f.backups.clone();
+    let captured = snapshot.clone();
+    PROBE.set(Some(Box::new(move |phase| {
+        // Capture the finished backup before the exporter packs it.
+        if phase == Phase::Published {
+            let names = entries(&backups);
+            assert_eq!(names.len(), 1);
+            assert!(
+                captured
+                    .replace(Some(tree(&backups.join(&names[0]))))
+                    .is_none()
+            );
+        }
+        Ok(())
+    })));
+    let report = storage.export_to(
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        },
+        &f.exclusion,
+        GENERATION,
+        &f.workspaces,
+        &f.output(),
+        |_| Ok(()),
+    );
+    PROBE.take();
+    let report = report.unwrap();
+    let snapshot = snapshot.take().expect("the export made a backup");
+
+    let destination_path = f.temp.path().join("import-target");
+    let holder = Holder {
+        kind: LockKind::Import,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "test".into(),
+    };
+    let destination = DataDir::acquire(&destination_path, &holder).unwrap();
+    let destination_before = tree(&destination_path);
+    let space = measure_space(destination.root()).unwrap();
+    let scratch = "archive-input";
+    let unpacked = unpack(
+        &f.parent,
+        OsStr::new(NAME),
+        destination.root(),
+        scratch,
+        space.available,
+        space.total,
+    )
+    .unwrap();
+
+    let staged_path = destination_path.join(scratch);
+    let staged = tree(&staged_path);
+    let snapshot_db = f.temp.path().join("snapshot.db");
+    fs::write(&snapshot_db, snapshot["orch.db"].as_ref().unwrap()).unwrap();
+    {
+        let db = immutable(&staged_path.join("orch.db"));
+        same_database(&immutable(&snapshot_db), &db).unwrap();
+        let staged_rows = rows(&db);
+        same_rows(&before_export, &staged_rows).unwrap();
+        assert_staged_row_sensitivity(&db, &before_export, &staged_rows);
+        blobs_match_rows(&db, &staged).unwrap();
+    }
+    assert_eq!(staged[MANIFEST], snapshot[MANIFEST]);
+    assert_eq!(
+        unpacked.manifest_digest,
+        BlobHash::of(snapshot[MANIFEST].as_ref().unwrap())
+    );
+    assert_eq!(unpacked.manifest_digest, report.manifest_sha256);
+    assert_eq!(
+        staged.keys().collect::<Vec<_>>(),
+        snapshot.keys().collect::<Vec<_>>()
+    );
+    assert!(staged.contains_key(&member(&seeded.unreferenced)));
+    assert!(!staged.contains_key(&member(&seeded.unregistered)));
+    assert!(!destination.database_path().exists());
+    assert!(matches!(
+        DataDir::acquire(&destination_path, &holder),
+        Err(DataDirError::Held(_))
+    ));
+    unpacked.scratch.discard().unwrap();
+    assert_eq!(tree(&destination_path), destination_before);
+    assert_eq!(rows(&live), before_export);
+    drop(live);
+    storage.close().await.unwrap();
 }
 
 /// Stage 1 of the round trip: the finished backup against the unpacked archive,
