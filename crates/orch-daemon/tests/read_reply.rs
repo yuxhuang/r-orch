@@ -1516,12 +1516,27 @@ async fn goal_progress_is_one_frame_up_to_the_bound_on_encoded_bytes() {
                 assert_eq!(one_line(&got), MAX_FRAME_BYTES, "{special:?}");
             }
         }
+        // The note of `goal_2` is at the bound, so one more digit of
+        // `commit_seq` or of the request id sends it in parts.
+        for (request_id, commit_seq) in [(7, 10), (10, SEQ)] {
+            let request = request("goal.progress", json!({"id": "goal_2"}), request_id);
+            let got = answer(
+                &get_as(&db.storage, &me(), &request, commit_seq)
+                    .await
+                    .unwrap(),
+            );
+            assert!(
+                got.parts.is_some(),
+                "{special:?}: request {request_id}, commit_seq {commit_seq}"
+            );
+        }
         db.storage.close().await.unwrap();
     }
 }
 
-/// A note whose body is at the ceiling is answered whole. One encoded byte
-/// more, in as many stored bytes, is refused by the goal's name.
+/// A note whose body is at the ceiling, or one byte under it, is answered whole.
+/// One encoded byte more, in as many stored bytes, is refused by the goal's
+/// name.
 #[tokio::test]
 async fn goal_progress_over_the_ceiling_is_refused_by_name() {
     // Two quotes around the control characters and four bytes of text.
@@ -1532,6 +1547,16 @@ async fn goal_progress_over_the_ceiling_is_refused_by_name() {
     assert_eq!(serde_json::to_string(&over).unwrap().len(), CEILING + 1);
 
     let db = db(vec![note("goal_1", &exact), note("goal_2", &over)]).await;
+    let under = value("aaa");
+    assert_eq!(serde_json::to_string(&under).unwrap().len(), CEILING - 1);
+    create(&db.storage, vec![note("goal_0", &under)]).await;
+    let got = answer(&progress(&db.storage, "goal_0").await.unwrap());
+    assert!(got.parts.is_some());
+    assert!(
+        got.result.as_str() == Some(under.as_str()),
+        "the note under the ceiling is not whole"
+    );
+
     let got = answer(&progress(&db.storage, "goal_1").await.unwrap());
     assert!(got.parts.is_some());
     // `assert_eq!` would print the note.
@@ -1607,6 +1632,9 @@ async fn team_for_agent_takes_the_first_active_team_in_list_order() {
     let file = FileStorage::new(root.path());
     let db = db(Vec::new()).await;
     for storage in [&db.storage as &dyn Storage, &file] {
+        // With no team stored, the one page is empty and has no cursor.
+        let got = answer(&team_for(storage, "agt_1").await.unwrap());
+        assert_eq!(got.result, Value::Null, "no teams");
         create(storage, rows.clone()).await;
         storage
             .transaction(me(), Lane::Entities, |unit| {
@@ -1653,6 +1681,56 @@ async fn team_for_agent_walks_every_page_of_one_snapshot() {
     assert_eq!(storage.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// The frame bound is on the encoded team, and over it the team goes in parts.
+#[tokio::test]
+async fn team_for_agent_is_one_frame_up_to_the_bound_on_encoded_bytes() {
+    const PROBE: usize = 70_000;
+    // Each team has an agent of its own; every id has the same width.
+    let team_of_agent = |n: usize, description: &str| {
+        let (id, agent) = (format!("tm_{n}"), format!("agt_{n}"));
+        let value = team_value(&id, AT, "active", &[agent.as_str()], description);
+        entity("team", value)
+    };
+    for (special, width) in [("a", 1), ("\"", 2), ("\u{1}", 6), ("é", 2), ("𝄞", 4)] {
+        let db = db(vec![team_of_agent(0, &"a".repeat(PROBE))]).await;
+        let read = async |n: usize, request_id: u64, commit_seq: u64| {
+            let args = json!({"agent_id": format!("agt_{n}")});
+            let request = request("team.for_agent", args, request_id);
+            answer(
+                &get_as(&db.storage, &me(), &request, commit_seq)
+                    .await
+                    .unwrap(),
+            )
+        };
+        let room = PROBE + MAX_FRAME_BYTES - one_line(&read(0, 7, SEQ).await);
+        for (n, encoded) in [(1, room - 1), (2, room), (3, room + 1)] {
+            let text = special.repeat(encoded / width) + &"a".repeat(encoded % width);
+            create(&db.storage, vec![team_of_agent(n, &text)]).await;
+            let got = read(n, 7, SEQ).await;
+            assert_eq!(got.parts.is_some(), encoded > room, "{special:?} tm_{n}");
+            if encoded <= room {
+                let short = room - encoded;
+                assert_eq!(one_line(&got), MAX_FRAME_BYTES - short, "{special:?}");
+            }
+            assert_eq!(got.result["id"], format!("tm_{n}"), "{special:?}");
+            assert!(
+                got.result["description"].as_str() == Some(text.as_str()),
+                "{special:?} tm_{n}: not whole"
+            );
+        }
+        // The digits of `commit_seq` and of the request id count.
+        assert!(
+            read(2, 7, 10).await.parts.is_some(),
+            "{special:?} commit_seq 10"
+        );
+        assert!(
+            read(2, 10, SEQ).await.parts.is_some(),
+            "{special:?} request id 10"
+        );
+        db.storage.close().await.unwrap();
+    }
+}
+
 /// The team found has the same ceiling, and its refusal names that team, not
 /// the agent asked about.
 #[tokio::test]
@@ -1671,6 +1749,23 @@ async fn team_for_agent_over_the_ceiling_is_refused_by_the_team_name() {
         entity("team", team_value("tm_2", AT, "active", &["agt_2"], &over)),
     ])
     .await;
+    // One byte under the ceiling, in a scope of its own to free it early.
+    {
+        let under = "\u{1}".repeat(controls) + &"a".repeat(rest - 1);
+        let row = team_value("tm_3", AT, "active", &["agt_3"], &under);
+        create(&db.storage, vec![entity("team", row)]).await;
+        let got = answer(&team_for(&db.storage, "agt_3").await.unwrap());
+        assert!(got.parts.is_some());
+        assert_eq!(got.result["id"], "tm_3");
+        assert_eq!(
+            serde_json::to_string(&got.result).unwrap().len(),
+            CEILING - 1
+        );
+        assert!(
+            got.result["description"].as_str() == Some(under.as_str()),
+            "the team under the ceiling is not whole"
+        );
+    }
     let got = answer(&team_for(&db.storage, "agt_1").await.unwrap());
     assert!(got.parts.is_some());
     assert_eq!(got.result["id"], "tm_1");
