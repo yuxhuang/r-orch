@@ -18,6 +18,8 @@ use orch_proto::ops::Request;
 pub(crate) mod db_export;
 #[allow(dead_code, reason = "db.status is inactive until it is registered")]
 pub(crate) mod db_status;
+#[allow(dead_code, reason = "db.verify is inactive until it is registered")]
+pub(crate) mod db_verify;
 #[allow(dead_code, reason = "intent reads are inactive until T24")]
 mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
@@ -49,6 +51,8 @@ pub enum DaemonOperation {
     ReadMetrics,
     /// The owner's read of the database status (R72).
     ReadDbStatus,
+    /// The owner's verification of the database (R73).
+    ReadDbVerify,
     /// The owner's export of the database to a file (R80).
     ExportDatabase,
 }
@@ -234,6 +238,7 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::PruneEvents
             | Port::ReadMetrics
             | Port::ReadDbStatus
+            | Port::ReadDbVerify
             | Port::ExportDatabase,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
@@ -330,6 +335,7 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
                 DaemonOperation::ReadIntents
                     | DaemonOperation::ReadMetrics
                     | DaemonOperation::ReadDbStatus
+                    | DaemonOperation::ReadDbVerify
             );
             if matches!(session.caller.kind, CallerKind::Mcp | CallerKind::Agent)
                 || (session.mode == SessionMode::ReadOnly && !reads)
