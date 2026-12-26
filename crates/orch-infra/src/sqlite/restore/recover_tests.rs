@@ -1,7 +1,10 @@
 use super::*;
 use crate::sqlite::restore::{
     layout::{Classification, Observed, RecoveryRead, classify},
-    recover::{Admitted, Command, Route, Step as RecoveryStep, admit, clear_at},
+    marker::archive::ArchiveMarker,
+    recover::{
+        Admitted, Command, Route, Step as RecoveryStep, admit, archive::read_layout, clear_at,
+    },
     sweep::sweep,
 };
 
@@ -491,4 +494,299 @@ async fn cleanup_refuses_another_root_and_a_changed_layout() {
         .is_err()
     );
     assert_eq!(snapshot(&swap.root()), before);
+}
+
+/// The first version of an archive marker over the restore that `plain` names.
+fn archived(plain: &Marker) -> ArchiveMarker {
+    ArchiveMarker::new(plain.clone(), "prj_test1", &"9a".repeat(32)).unwrap()
+}
+
+fn stand(swap: &Swap, bytes: &[u8]) {
+    private(&swap.root().join(MARKER), bytes);
+}
+
+/// What the archive read gives with `marker` standing, having changed nothing.
+#[track_caller]
+fn read_archive(
+    swap: &Swap,
+    marker: &ArchiveMarker,
+    command: Command,
+) -> std::result::Result<Route, String> {
+    stand(swap, &marker.encode().unwrap());
+    let before = snapshot(&swap.root());
+    let read = read_layout(swap.fixture.data.root(), command);
+    assert_eq!(snapshot(&swap.root()), before, "{command:?}");
+    read.map(|read| {
+        let read = read.unwrap();
+        assert_eq!(&read.marker, marker);
+        read.route
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[track_caller]
+fn refused_read(swap: &Swap, marker: &ArchiveMarker, command: Command) -> String {
+    read_archive(swap, marker, command).unwrap_err()
+}
+
+/// Holds the archive read of the layout that stands to what plain recovery
+/// admits for it, `forward` and `back`, under both commands.
+#[track_caller]
+fn assert_parity(swap: &Swap, plain: &Marker) {
+    let forward = archived(plain);
+    for (direction, version) in [
+        (Direction::Forward, forward.clone()),
+        (Direction::Back, forward.back().unwrap()),
+    ] {
+        let mut marker = plain.clone();
+        marker.direction = direction;
+        for command in [Command::Continue, Command::Abandon] {
+            stand(swap, &marker.encode().unwrap());
+            let admitted = admit(swap.fixture.data.root(), command)
+                .map(|admitted| admitted.unwrap().route)
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                read_archive(swap, &version, command),
+                admitted,
+                "{direction:?} {command:?}"
+            );
+        }
+    }
+}
+
+/// At every stop of a swap up to `end`, its last step, and in every layout that
+/// undoing the moves passes through. From `moved_at` on, no member is left to move.
+async fn check_archive_cuts(database_only: bool, moved_at: usize, end: usize) {
+    let swap = Swap::new(database_only, with_sidecars).await;
+    for stop in 3..=end {
+        let (result, trace) = swap.traced(Some(stop));
+        if stop == end {
+            result.unwrap();
+            assert_eq!(trace.len(), end);
+        } else {
+            assert_eq!(trace.len(), stop + 1, "cut {stop}");
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("synthetic stop"), "cut {stop}: {error}");
+        }
+        let plain = swap.marker();
+        assert_parity(&swap, &plain);
+
+        let forward = archived(&plain);
+        let discovery = forward.discovery().unwrap();
+        let moved = stop >= moved_at;
+        let onward = read_archive(&swap, &forward, Command::Continue).unwrap();
+        assert_eq!(onward == Route::FinalCheck, moved, "cut {stop}");
+        // The same layout permits abandonment before the transition only.
+        assert!(matches!(
+            read_archive(&swap, &forward, Command::Abandon),
+            Ok(Route::TurnBack(_))
+        ));
+        assert!(
+            refused_read(&swap, &discovery, Command::Abandon)
+                .ends_with("discovery publication has begun; use --continue")
+        );
+        let onward = read_archive(&swap, &discovery, Command::Continue);
+        if moved {
+            assert_eq!(onward, Ok(Route::FinalCheck), "cut {stop}");
+        } else {
+            let error = onward.unwrap_err();
+            assert!(
+                error.ends_with("but members are still to be moved"),
+                "cut {stop}: {error}"
+            );
+        }
+
+        swap.undo(&trace[..stop], || assert_parity(&swap, &plain));
+    }
+}
+
+#[tokio::test]
+async fn archive_reads_match_plain_admission_and_turn_at_discovery_at_full_cuts() {
+    check_archive_cuts(false, 38, 40).await;
+}
+
+#[tokio::test]
+async fn archive_reads_match_plain_admission_and_turn_at_discovery_at_database_only_cuts() {
+    check_archive_cuts(true, 26, 28).await;
+}
+
+#[tokio::test]
+async fn archive_reads_with_staging_gone_check_placements_and_refuse_abandonment() {
+    let swap = Swap::new(false, with_sidecars).await;
+    swap.traced(None).0.unwrap();
+    let plain = swap.marker();
+    fs::remove_dir(swap.staging()).unwrap();
+    assert_parity(&swap, &plain);
+
+    let forward = archived(&plain);
+    let discovery = forward.discovery().unwrap();
+    for version in [&forward, &discovery] {
+        assert_eq!(
+            read_archive(&swap, version, Command::Continue),
+            Ok(Route::FinalCheck)
+        );
+    }
+    assert!(
+        refused_read(&swap, &forward, Command::Abandon)
+            .ends_with("staging is gone; use --continue")
+    );
+    assert!(
+        refused_read(&swap, &discovery, Command::Abandon)
+            .ends_with("discovery publication has begun; use --continue")
+    );
+    assert!(
+        refused_read(&swap, &forward.back().unwrap(), Command::Abandon)
+            .ends_with("staging is absent before abandonment has ended")
+    );
+
+    // The missing directory does not excuse the placements.
+    private(&swap.root().join("orch.db-wal"), b"synthetic");
+    for version in [&forward, &discovery] {
+        let error = refused_read(&swap, version, Command::Continue);
+        assert!(
+            error.contains("unexpected placement for orch.db-wal"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn archive_reads_under_back_accept_an_ended_abandonment_only_as_plain_does() {
+    let swap = Swap::new(true, with_sidecars).await;
+    swap.traced(Some(3)).0.unwrap_err();
+    let plain = swap.marker();
+    let back = archived(&plain).back().unwrap();
+    let ended = |swap: &Swap| {
+        assert_eq!(
+            read_archive(swap, &back, Command::Abandon),
+            Ok(Route::CleanUpBack)
+        );
+        assert!(
+            refused_read(swap, &back, Command::Continue)
+                .ends_with("abandonment has begun; use --abandon")
+        );
+        assert_parity(swap, &plain);
+    };
+    ended(&swap);
+    for name in KEPT {
+        let kept = swap.staging().join(name);
+        fs::create_dir(&kept).unwrap();
+        refused_read(&swap, &back, Command::Abandon);
+        assert_parity(&swap, &plain);
+        fs::remove_dir(&kept).unwrap();
+    }
+    // What is left of the scratch directory is not read.
+    fs::remove_file(swap.staging().join("orch.db")).unwrap();
+    symlink("missing", swap.staging().join("unknown")).unwrap();
+    ended(&swap);
+    fs::remove_dir(swap.replaced()).unwrap();
+    ended(&swap);
+    fs::remove_dir_all(swap.staging()).unwrap();
+    ended(&swap);
+    fs::remove_file(swap.root().join("orch.db")).unwrap();
+    refused_read(&swap, &back, Command::Abandon);
+    assert_parity(&swap, &plain);
+}
+
+#[tokio::test]
+async fn archive_reads_refuse_the_layouts_plain_recovery_refuses() {
+    for case in [
+        "three places",
+        "no place",
+        "unknown staging",
+        "unknown replaced",
+        "wrong type",
+        "no pre-restore",
+    ] {
+        let swap = Swap::new(false, with_sidecars).await;
+        swap.traced(Some(26)).0.unwrap_err();
+        let plain = swap.marker();
+        match case {
+            "three places" => private(&swap.root().join("generation"), b"synthetic"),
+            "no place" => {
+                absent(&swap.staging(), &["generation"]);
+                absent(&swap.replaced(), &["generation"]);
+            }
+            "unknown staging" => private(&swap.staging().join("unknown"), b""),
+            "unknown replaced" => private(&swap.replaced().join("unknown"), b""),
+            "wrong type" => {
+                fs::remove_dir_all(swap.staging().join("spool")).unwrap();
+                private(&swap.staging().join("spool"), b"");
+            }
+            _ => fs::rename(swap.replaced(), swap.root().join("aside")).unwrap(),
+        }
+        assert_parity(&swap, &plain);
+        let forward = archived(&plain);
+        for version in [
+            forward.clone(),
+            forward.discovery().unwrap(),
+            forward.back().unwrap(),
+        ] {
+            for command in [Command::Continue, Command::Abandon] {
+                let read = read_archive(&swap, &version, command);
+                assert!(read.is_err(), "{case} {command:?}: {read:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn archive_and_plain_recovery_each_read_only_their_own_marker() {
+    let swap = Swap::new(false, with_sidecars).await;
+    swap.traced(Some(3)).0.unwrap_err();
+    let plain = swap.marker();
+    let forward = archived(&plain);
+    let root = swap.fixture.data.root();
+    let marker = swap.root().join(MARKER);
+    let temporary = temporary(&swap, &"a".repeat(32));
+    private(&temporary, &forward.encode().unwrap());
+
+    for command in [Command::Continue, Command::Abandon] {
+        stand(&swap, &plain.encode().unwrap());
+        assert!(
+            read_layout(root, command)
+                .unwrap_err()
+                .to_string()
+                .ends_with("its format number is not an archive import's")
+        );
+        stand(&swap, &forward.encode().unwrap());
+        assert!(
+            admit(root, command)
+                .unwrap_err()
+                .to_string()
+                .ends_with("its format number is an archive import's")
+        );
+    }
+
+    let whole: serde_json::Value = serde_json::from_slice(&forward.encode().unwrap()).unwrap();
+    let mut newer = whole.clone();
+    newer["format"] = 3.into();
+    let mut unbound = whole;
+    unbound.as_object_mut().unwrap().remove("archive_sha256");
+    for (value, reason) in [
+        (newer, "a newer orch wrote it, in format 3"),
+        (unbound, "it is not one archive marker"),
+    ] {
+        stand(&swap, &serde_json::to_vec(&value).unwrap());
+        let before = snapshot(&swap.root());
+        for command in [Command::Continue, Command::Abandon] {
+            let error = read_layout(root, command).unwrap_err().to_string();
+            assert!(error.ends_with(reason), "{error}");
+        }
+        assert_eq!(snapshot(&swap.root()), before);
+    }
+
+    // A temporary marker is never read for the standing one.
+    fs::remove_file(&marker).unwrap();
+    let before = snapshot(&swap.root());
+    for command in [Command::Continue, Command::Abandon] {
+        assert!(read_layout(root, command).unwrap().is_none());
+    }
+    assert_eq!(snapshot(&swap.root()), before);
+
+    symlink(&temporary, &marker).unwrap();
+    assert!(read_layout(root, Command::Continue).is_err());
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(read_layout(root, Command::Continue).is_err());
 }
