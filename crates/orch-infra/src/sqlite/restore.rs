@@ -7,7 +7,8 @@
 //! unread, which [`sweep`] does. [`swap`] publishes the marker and moves the
 //! members, and [`finish`] checks what it left and removes the marker;
 //! [`recover`] admits recovery of a marked restore and clears eligible
-//! temporary marker files. `--continue` and `--abandon` are not built.
+//! temporary marker files. [`continue_restore`] finishes a stopped restore and
+//! [`abandon_restore`] undoes one. No command reaches either.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -35,7 +36,9 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod abandon_restore;
 mod close;
+pub(crate) mod continue_restore;
 pub(crate) mod finish;
 mod layout;
 mod marker;

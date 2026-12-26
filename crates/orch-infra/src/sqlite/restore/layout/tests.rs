@@ -143,7 +143,12 @@ fn mv(placements: &mut Placements, index: usize, from: u8, to: u8) {
     placements[index] ^= from | to;
 }
 
-fn assert_prefixes(marker: &Marker, kept_live: u8) {
+type Rename = (usize, u8, u8, MemberState);
+type Stop = (Placements, [MemberState; MEMBERS.len()]);
+
+/// The renames of a forward restore in their order, and where each stop before,
+/// between and after them leaves the members.
+fn forward_stops(marker: &Marker, kept_live: u8) -> (Vec<Rename>, Vec<Stop>) {
     let mut places = initial(marker, kept_live);
     let mut states = std::array::from_fn(|index| {
         if !marker.staged[BLOBS] && matches!(index, BLOBS | REPOS) {
@@ -177,6 +182,11 @@ fn assert_prefixes(marker: &Marker, kept_live: u8) {
         states[index] = state;
         prefixes.push((places, states));
     }
+    (renames, prefixes)
+}
+
+fn assert_prefixes(marker: &Marker, kept_live: u8) {
+    let (renames, prefixes) = forward_stops(marker, kept_live);
 
     // From every forward stop, undo the installed names and then the archived
     // names. A sync stop has the same membership as the adjacent rename prefix.
@@ -216,6 +226,56 @@ fn every_database_only_prefix_keeps_both_directories_where_they_were() {
             for kept_live in 0..4 {
                 assert_prefixes(&marker(false, replaced), kept_live);
             }
+        }
+    }
+}
+
+#[test]
+fn a_forward_read_accepts_only_the_stops_of_the_fixed_order() {
+    let full = (0..128).map(|replaced| marker(true, replaced));
+    let database_only = (0..128)
+        .filter(|replaced| replaced & ((1 << BLOBS) | (1 << REPOS)) == 0)
+        .map(|replaced| marker(false, replaced));
+    for marker in full.chain(database_only) {
+        let stops: Vec<_> = forward_stops(&marker, 0)
+            .1
+            .into_iter()
+            .map(|(places, _)| places)
+            .collect();
+        // Each member in every place that some stop has it, so every mix of
+        // members moved and not, in the order or out of it.
+        let mut layouts = vec![[0; MEMBERS.len()]];
+        for member in 0..MEMBERS.len() {
+            let mut own: Vec<u8> = stops.iter().map(|places| places[member]).collect();
+            own.dedup();
+            layouts = layouts
+                .iter()
+                .flat_map(|&layout| {
+                    own.iter().map(move |&mask| {
+                        let mut layout = layout;
+                        layout[member] = mask;
+                        layout
+                    })
+                })
+                .collect();
+        }
+        for places in layouts {
+            assert_eq!(
+                check(&marker, RecoveryRead::Forward, places).is_ok(),
+                stops.contains(&places),
+                "{places:?} {marker:?}"
+            );
+            // `--abandon` moves back in the reverse order, and its read keeps
+            // the one rule across members: not installed beside replaced live.
+            let installed = (0..MEMBERS.len())
+                .any(|index| marker.staged[index] && places[index] & (LIVE | STAGING) == LIVE);
+            let waiting = (0..MEMBERS.len())
+                .any(|index| marker.replaced[index] && places[index] & ARCHIVED == 0);
+            assert_eq!(
+                check(&marker, RecoveryRead::BackBeforeEnd, places).is_ok(),
+                !(installed && waiting),
+                "{places:?} {marker:?}"
+            );
         }
     }
 }

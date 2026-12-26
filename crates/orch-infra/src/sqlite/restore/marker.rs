@@ -61,7 +61,7 @@ pub(crate) enum Confirmation {
     Yes,
 }
 
-/// `back` is published by `--abandon`, which is not built.
+/// `back` is published by [`super::abandon_restore`] alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Direction {
     #[serde(rename = "forward")]
