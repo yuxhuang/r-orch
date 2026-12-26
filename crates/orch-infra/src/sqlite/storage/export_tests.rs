@@ -30,6 +30,16 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let (temp, data) = crate::sqlite::test_data();
+        let mut writer =
+            open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        super::super::migrations::migrate(&data, &mut writer).unwrap();
+        writer
+            .execute(
+                "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+                [],
+            )
+            .unwrap();
+        drop(writer);
         fs::create_dir(temp.path().join("out")).unwrap();
         fs::create_dir(temp.path().join("workspaces")).unwrap();
         Self {
@@ -245,4 +255,89 @@ fn damage_that_the_export_finds_in_a_live_page_latches_the_writer_as_a_tool() {
     assert_eq!(failure.source, FailureSource::Tool);
     assert!(!f.output().exists());
     assert_eq!(f.backups(), [""; 0]);
+}
+
+#[tokio::test]
+async fn m11_owner_refusal_is_repairable_and_native_latch_takes_precedence() {
+    use crate::sqlite::retry_message::COPY_READ_FAULT;
+    use orch_core::store::{Lane, retries::Retry};
+
+    let f = Fixture::new();
+    let storage = f.open();
+    let caller = Caller {
+        project: "p".into(),
+        principal: owner(),
+    };
+    let writer = open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    writer
+        .execute(
+            "INSERT INTO retry_queue VALUES ('p','tsk_synthetic',1,0,'private-marker')",
+            [],
+        )
+        .unwrap();
+    drop(writer);
+    let output = f.output();
+    let wrong = storage
+        .export_to(
+            Caller {
+                project: "q".into(),
+                principal: owner(),
+            },
+            &f.exclusion,
+            GENERATION,
+            &f.workspaces,
+            &output,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(wrong, refused(ExportRefusal::Project));
+    assert_eq!(
+        f.export(&storage, owner(), &output).0.unwrap_err(),
+        refused(ExportRefusal::Naming {
+            task: Some("tsk_synthetic".into()),
+            check: "document syntax",
+        })
+    );
+    assert!(!output.exists());
+    assert!(f.backups().is_empty());
+    assert!(storage.failure_state().failure().is_none());
+    let save = |task: &'static str| {
+        Box::new(move |unit: &mut dyn store::UnitOfWork| {
+            unit.put_retry(&Retry {
+                task: task.into(),
+                attempt: 1,
+                due_at: 0,
+                error: "repaired".into(),
+            })
+        }) as WriteWork
+    };
+    storage
+        .write(caller.clone(), Lane::Maintenance, save("tsk_other"))
+        .await
+        .unwrap();
+    storage
+        .write(caller.clone(), Lane::Maintenance, save("tsk_synthetic"))
+        .await
+        .unwrap();
+    assert!(f.export(&storage, owner(), &output).0.is_ok());
+    fs::remove_file(&output).unwrap();
+
+    COPY_READ_FAULT.set(Some((false, rusqlite::ffi::SQLITE_CORRUPT_INDEX)));
+    assert_eq!(
+        f.export(&storage, owner(), &output).0.unwrap_err(),
+        refused(ExportRefusal::Unavailable)
+    );
+    assert_eq!(COPY_READ_FAULT.take(), None);
+    assert_eq!(
+        storage.failure_state().failure().unwrap().source,
+        FailureSource::Tool
+    );
+    assert!(
+        storage
+            .write(caller, Lane::Maintenance, save("tsk_denied"))
+            .await
+            .is_err()
+    );
+    assert!(!output.exists());
+    storage.close().await.unwrap();
 }

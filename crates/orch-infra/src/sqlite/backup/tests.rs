@@ -58,6 +58,7 @@ impl Fixture {
         let mut writer =
             open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
         migrate(&data, &mut writer).unwrap();
+        seed_project(&writer);
         drop(writer);
         Self {
             backups: data
@@ -83,7 +84,7 @@ impl Fixture {
     }
 
     fn copy(&self) -> Result<BackupCopy> {
-        copy(&self.data, &self.exclusion, GENERATION)
+        copy(&self.data, &self.exclusion, "p", GENERATION)
     }
 
     fn backups(&self) -> &Path {
@@ -100,6 +101,14 @@ impl Fixture {
 
 fn blob_name(hash: &str) -> String {
     format!("blobs/sha256/{}/{}/{hash}", &hash[..2], &hash[2..4])
+}
+
+fn seed_project(conn: &Connection) {
+    conn.execute(
+        "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+        [],
+    )
+    .unwrap();
 }
 
 fn register(conn: &Connection, project: &str, hash: &str, size: usize) {
@@ -175,6 +184,7 @@ fn backup_is_consistent_under_concurrent_writes() {
     let copy = copy_at(
         &f.data,
         &f.exclusion,
+        "p",
         GENERATION,
         Timestamp::UNIX_EPOCH,
         |step| {
@@ -299,6 +309,7 @@ fn the_backup_is_named_by_the_stored_generation_text() {
         let copy = copy_at(
             &f.data,
             &f.exclusion,
+            "p",
             &stored,
             Timestamp::UNIX_EPOCH,
             |_| {},
@@ -330,7 +341,7 @@ fn a_backup_generation_that_is_not_a_stored_id_is_refused_before_any_effect() {
         // Twenty-one bytes, two of them one letter outside ASCII.
         "Ab_-0Ab_-0Ab_-0Ab_-\u{e9}",
     ] {
-        let error = copy(&data, &exclusion, generation).unwrap_err();
+        let error = copy(&data, &exclusion, "p", generation).unwrap_err();
         assert_eq!(
             error.to_string(),
             refused("backup refused: the generation is not a stored id").to_string(),
@@ -347,7 +358,7 @@ fn a_backup_generation_that_is_not_a_stored_id_is_refused_before_any_effect() {
 fn an_existing_name_or_a_link_refuses_the_backup() {
     let f = Fixture::new();
     let at = Timestamp::UNIX_EPOCH;
-    let run = || copy_at(&f.data, &f.exclusion, GENERATION, at, |_| {});
+    let run = || copy_at(&f.data, &f.exclusion, "p", GENERATION, at, |_| {});
     let export_label = format!("{GENERATION}-export");
     let run_export = || {
         copy_then(
@@ -357,6 +368,7 @@ fn an_existing_name_or_a_link_refuses_the_backup() {
             at,
             |_| {},
             Watch {
+                project: "p",
                 admit: &mut |_| Ok(()),
                 state: None,
                 backups: None,
@@ -1195,7 +1207,7 @@ fn a_reopened_data_dir_leaves_interrupted_attempts_untouched() {
         } else {
             assert_eq!(interrupted.join(MANIFEST).is_file(), phase == "published");
         }
-        let copy = copy(&data, &DeletionExclusion::default(), LATER).unwrap();
+        let copy = copy(&data, &DeletionExclusion::default(), "p", LATER).unwrap();
         manifest_matches(&backups.join(copy.directory.clone()), &copy);
         let after = entries(&backups);
         assert_eq!(after.len(), 3, "{phase}");
@@ -1227,8 +1239,9 @@ fn interrupted_child() {
     let data = acquire(Path::new(&root));
     let mut writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&data, &mut writer).unwrap();
+    seed_project(&writer);
     let exclusion = DeletionExclusion::default();
-    copy(&data, &exclusion, GENERATION).unwrap();
+    copy(&data, &exclusion, "p", GENERATION).unwrap();
     if phase == "after_mkdir" {
         nix::sys::stat::umask(Mode::from_bits_truncate(0o777));
         OWNED_DIR_EXIT_AFTER_MKDIR.set(true);
@@ -1246,7 +1259,7 @@ fn interrupted_child() {
             Ok(())
         });
     }
-    copy(&data, &exclusion, INTERRUPTED).unwrap();
+    copy(&data, &exclusion, "p", INTERRUPTED).unwrap();
 }
 
 #[test]
@@ -1273,7 +1286,7 @@ fn a_later_copy_preserves_lookalikes_and_damaged_prior_backups() {
     copy_tree(&missing, &lookalike).unwrap();
     fs::set_permissions(&lookalike, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let later = copy(&f.data, &f.exclusion, LATER).unwrap();
+    let later = copy(&f.data, &f.exclusion, "p", LATER).unwrap();
     assert_eq!(entries(backups).len(), 6);
     for root in [&missing, &invalid, &mismatched, &lookalike] {
         assert_eq!(

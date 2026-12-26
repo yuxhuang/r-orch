@@ -1,1 +1,1 @@
-Name the inactive SQLite backup copy by the stored generation id, and refuse any other text before it touches the data directory. Backup remains unavailable.
+Require the shape of a stored generation ID in inactive SQLite backup names. The name alone does not establish which generation was copied.

@@ -102,6 +102,13 @@ pub enum SqliteError {
     LeaseCorrupt(String),
     #[error("stored retry data is damaged: {0}")]
     RetryMessageCorrupt(&'static str),
+    #[error("backup refused: retry completeness failed ({check}) for {}", .task.as_deref().unwrap_or("task unidentifiable"))]
+    BackupRetryNaming {
+        task: Option<String>,
+        check: &'static str,
+    },
+    #[error("backup refused: the source does not belong to a single bound project")]
+    BackupProject,
     /// R140: names the family, the stored key form, the check and the locator,
     /// never a text, a key or a path (R101).
     #[error("stored message form {form} failed {check} at {locator}")]

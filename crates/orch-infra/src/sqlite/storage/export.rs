@@ -20,6 +20,8 @@ impl SqliteStorage {
     /// Write the project's archive to `to`. This blocks until the archive is
     /// settled, so an async caller runs it on a blocking thread.
     ///
+    /// The caller's project is supplied by the owner boundary and must match
+    /// the pinned source catalogue before a stored retry key can be disclosed.
     /// `generation` is the stored id of the data directory, and `workspaces` the
     /// project's opened workspaces directory. `started` is given R80's notice
     /// before any copy is made, and its failure stops the export. A backup still
@@ -60,6 +62,7 @@ impl SqliteStorage {
         })?;
         let job = Export {
             data: &data,
+            project: &caller.project,
             state: &shared.state,
             exclusion,
             generation,

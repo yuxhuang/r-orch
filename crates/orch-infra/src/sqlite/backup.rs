@@ -3,6 +3,7 @@
 use super::{
     ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause, Result,
     SqliteError, Synchronous, classify, open_connection, restore::is_generation,
+    retry_message::RetryReader,
 };
 use crate::{
     blob::{BlobHash, MAX_BLOB_BYTES},
@@ -68,6 +69,8 @@ struct Manifest<'a> {
 enum Phase {
     /// The attempt directory exists and is held.
     Created,
+    SourcePinned,
+    RetriesChecked,
     BeforeShards,
     BeforeBlobShard,
     BeforeBlobFile,
@@ -76,6 +79,7 @@ enum Phase {
     /// The manifest is published and not yet read back.
     Published,
     CleanupManifestSync,
+    CleanupParentSync,
 }
 
 #[cfg(test)]
@@ -103,6 +107,7 @@ fn probe(phase: Phase) -> io::Result<()> {
 /// Call with the daemon's shared deletion exclusion and the generation of its
 /// locked data directory. `generation` is the stored id: other text is refused
 /// before anything is touched, and only its shape is checked here.
+/// `project` comes from the authorized single-project owner.
 /// Publishers must sync immutable objects before their
 /// rows commit. Every unlink must respect the exclusion from before the read
 /// snapshot until the copy finishes, including deferred deletion intents.
@@ -115,11 +120,13 @@ fn probe(phase: Phase) -> io::Result<()> {
 pub(super) fn copy(
     data: &DataDir,
     exclusion: &DeletionExclusion,
+    project: &str,
     generation: &str,
 ) -> Result<BackupCopy> {
     copy_at(
         data,
         exclusion,
+        project,
         generation,
         Timestamp::now(),
         #[cfg(test)]
@@ -130,6 +137,7 @@ pub(super) fn copy(
 fn copy_at(
     data: &DataDir,
     exclusion: &DeletionExclusion,
+    project: &str,
     generation: &str,
     at: Timestamp,
     #[cfg(test)] after_first_step: impl FnOnce(&StepResult),
@@ -146,6 +154,7 @@ fn copy_at(
         #[cfg(test)]
         after_first_step,
         Watch {
+            project,
             admit: &mut |_| Ok(()),
             state: None,
             backups: None,
@@ -156,6 +165,8 @@ fn copy_at(
 
 /// What a caller of [`copy_then`] adds to the copy.
 struct Watch<'a> {
+    /// The owner-bound project expected in the source catalogue.
+    project: &'a str,
     /// Runs inside the copy's snapshot, before the first page is copied.
     admit: &'a mut dyn FnMut(&Connection) -> Result<()>,
     /// Told of the damage that the live source itself shows (R140).
@@ -178,6 +189,7 @@ fn copy_then<T>(
     then: impl FnOnce(&Attempt<'_>, BackupCopy) -> Result<T>,
 ) -> Result<T> {
     let Watch {
+        project,
         admit,
         state,
         backups,
@@ -231,6 +243,24 @@ fn copy_then<T>(
             snapshot
                 .query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
                 .map_err(sql)?;
+            #[cfg(test)]
+            probe(Phase::SourcePinned)?;
+            // A whole-file copy requires a single project. Check the expected
+            // catalogue entry before reading or disclosing any retry key.
+            let bound = snapshot
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=?1 AND id=?1)
+                       AND NOT EXISTS(SELECT 1 FROM projects WHERE project_id<>?1 OR id<>?1)",
+                    [project],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql)?;
+            if !bound {
+                return Err(SqliteError::BackupProject);
+            }
+            RetryReader::check_copy_complete(&snapshot, project).map_err(live)?;
+            #[cfg(test)]
+            probe(Phase::RetriesChecked)?;
             admit(&snapshot).map_err(live)?;
             // Either participant can account for a backup API error. Only an
             // independent read of the live snapshot can justify a latch here.
@@ -333,7 +363,7 @@ fn copy_then<T>(
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackupApiPhase {
     Init,
     Step,
@@ -629,11 +659,14 @@ impl<'a> Attempt<'a> {
             }
         }
         let final_sync = match self.parent.remove_held_dir(self.name.as_ref(), &self.root) {
-            Ok(()) => self
-                .parent
-                .sync()
-                .err()
-                .map(|error| ("sync backups directory", error)),
+            Ok(()) => {
+                let sync = || -> std::result::Result<(), ConfinedError> {
+                    #[cfg(test)]
+                    probe(Phase::CleanupParentSync)?;
+                    self.parent.sync()
+                };
+                sync().err().map(|error| ("sync backups directory", error))
+            }
             Err(error) => {
                 failure.get_or_insert(error);
                 self.root
