@@ -811,6 +811,35 @@ async fn refusals_before_the_scratch_name_write_nothing() {
 }
 
 #[tokio::test]
+async fn a_backup_inventory_mismatch_is_refused_before_staging_or_replacement() {
+    for missing_from in ["backup", "manifest"] {
+        let mut fixture = Fixture::new().await;
+        if missing_from == "backup" {
+            fs::remove_file(fixture.blob()).unwrap();
+        } else {
+            fixture.files.retain(|(name, _, _)| name == "orch.db");
+            fixture.write_manifest("full");
+        }
+
+        let root = fixture.root();
+        let before = tree(&root);
+        let error = fixture
+            .probed(|point, _| panic!("blob missing from {missing_from}: reached {point:?}"))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("backup inventory does not match the 1.1 layout or manifest"),
+            "blob missing from {missing_from}: {error}"
+        );
+        assert!(
+            tree(&root) == before,
+            "blob missing from {missing_from}: the data directory changed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_source_that_changes_during_the_copy_leaves_only_a_partial_scratch() {
     let changes: [(&str, Change); 4] = [
         // Still a sound database, so only the comparison of the copy refuses it.

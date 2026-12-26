@@ -1,0 +1,170 @@
+//! Switched-off T23 restore: R138 step 5 of a forward restore. Nothing calls
+//! this.
+//!
+//! It takes what a completed [`super::swap`] leaves. The checks list the
+//! directories and read the marker, `orch.db` and the `generation` file, and
+//! SQLite opens nothing, so a check that fails leaves everything as it stood,
+//! the marker included. The empty staging directory goes next and the marker
+//! last.
+//!
+//! `--continue` and `--abandon` are not built: the staging directory must still
+//! stand, empty. An archive import's marker is refused, since none of R115's
+//! discovery checks is made here.
+use super::{
+    GENERATION, Result, SqliteError, hash_database_file,
+    layout::{Observed, RecoveryRead, classify},
+    marker::{self, Direction, MAX_BYTES, MEMBERS, Marker},
+    read_generation_file,
+    swap::present,
+};
+use crate::data_dir::{
+    DataDir,
+    confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess},
+};
+use std::{
+    ffi::{OsStr, OsString},
+    io::{self, Read},
+    os::fd::{AsFd, BorrowedFd},
+};
+
+/// Each effect on the disk passes this before it happens, as in the swap.
+#[derive(Debug)]
+pub(super) enum Step<'a> {
+    RemoveStaging,
+    RemoveMarker,
+    Sync(BorrowedFd<'a>),
+}
+
+type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
+
+/// The caller holds `data` under the restore lock from step 1 on, and nothing
+/// has a database of it open.
+pub(crate) fn finish(data: &DataDir) -> Result<()> {
+    finish_at(data, &mut |_| Ok(()))
+}
+
+pub(super) fn finish_at(data: &DataDir, gate: Gate<'_>) -> Result<()> {
+    let root = data.root();
+    let (marker, identity) = standing(root)?;
+    if marker.direction != Direction::Forward {
+        return Err(refused("the marker's direction is back"));
+    }
+    let staging_name = marker.staging_directory();
+    let staging = directory(root, &staging_name)?;
+    let replaced = directory(
+        &directory(root, "backups")?,
+        &marker.pre_restore_directory(),
+    )?;
+    check_layout(root, &staging, &replaced, &marker)?;
+    check_state(root, &marker)?;
+
+    // The marker is all that tells of an unfinished restore, so the moves are
+    // synced once more before anything goes.
+    sync(&replaced, gate)?;
+    sync(root, gate)?;
+    gate(Step::RemoveStaging)?;
+    root.remove_empty_child(&staging_name, &staging)?;
+    sync(root, gate)?;
+    gate(Step::RemoveMarker)?;
+    // Only the file that was read: another one by this name stays.
+    if !root.remove_recorded_file(OsStr::new(marker::NAME), identity)? {
+        return Err(refused("the marker changed after it was read"));
+    }
+    // Nothing is refused by now: the restore is in place.
+    sync(root, gate).map_err(|error| {
+        io::Error::other(format!(
+            "restore finish: the marker is removed, but its removal may not be durable: {error}"
+        ))
+        .into()
+    })
+}
+
+/// The standing marker of a plain restore, and which file it was read from.
+fn standing(root: &ConfinedDir) -> Result<(Marker, EntryIdentity)> {
+    let file = match root.open_file_no_mount(marker::NAME, FileAccess::Untrusted) {
+        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(refused("no marker of an unfinished restore stands"));
+        }
+        file => file?,
+    };
+    let identity = EntryIdentity::of(&file)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((Marker::decode(&bytes)?, identity))
+}
+
+/// R138's final layout: every staged member at its live name and none left in
+/// staging, every replaced member aside, no `-wal` or `-shm` at a live name,
+/// and each kept member where it was or nowhere.
+fn check_layout(
+    root: &ConfinedDir,
+    staging: &ConfinedDir,
+    replaced: &ConfinedDir,
+    marker: &Marker,
+) -> Result<()> {
+    if let Some(name) = staging.list()?.first() {
+        return Err(refused(format_args!(
+            "{name:?} is left in the staging directory"
+        )));
+    }
+    let live = members(root)?;
+    // A link or another type under a member's name is not the member.
+    members(replaced)?;
+    let replaced = replaced.list()?;
+    let observed = Observed {
+        live: &live,
+        staging: Some(&[]),
+        pre_restore: Some(&replaced),
+    };
+    // Every marker stages `orch.db`, so with staging empty the table reads it as
+    // installed, and its rule across members then leaves nothing replaced at a
+    // live name: what it accepts here is the final layout.
+    classify(marker, RecoveryRead::Forward, observed)?;
+    Ok(())
+}
+
+/// The members that stand in `dir`.
+fn members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for member in &MEMBERS {
+        if present(dir, member)? {
+            names.push(member.name.into());
+        }
+    }
+    Ok(names)
+}
+
+/// The database and the generation at their live names are the ones the
+/// marker records. Both are read as files (R102).
+fn check_state(root: &ConfinedDir, marker: &Marker) -> Result<()> {
+    let database = root.open_file_no_mount("orch.db", FileAccess::Untrusted)?;
+    if hash_database_file(database)? != marker.database_sha256 {
+        return Err(refused("orch.db does not hash to what the marker holds"));
+    }
+    let generation =
+        read_generation_file(root.open_file_no_mount(GENERATION, FileAccess::Untrusted)?)?;
+    if generation != marker.generation {
+        return Err(refused(
+            "the generation file does not hold the marker's generation",
+        ));
+    }
+    Ok(())
+}
+
+fn directory(parent: &ConfinedDir, name: &str) -> Result<ConfinedDir> {
+    parent
+        .open_dir_no_mount(name)
+        .map_err(|error| refused(format_args!("{name}: {error}")))
+}
+
+fn sync(dir: &ConfinedDir, gate: Gate<'_>) -> Result<()> {
+    gate(Step::Sync(dir.as_fd()))?;
+    Ok(dir.sync()?)
+}
+
+fn refused(reason: impl std::fmt::Display) -> SqliteError {
+    io::Error::other(format!("restore finish refused: {reason}")).into()
+}
+
+#[cfg(test)]
+mod tests;
