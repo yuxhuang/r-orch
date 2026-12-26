@@ -102,6 +102,31 @@ pub enum PositionTable {
     Templates,
 }
 
+/// The retry invariant that failed. Native diagnostics are never serialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryCheck {
+    ColumnValue,
+    TaskKeySize,
+    TaskId,
+    Attempt,
+    Deadline,
+    DocumentSize,
+    MissingDiagnostic,
+    FormatVersion,
+    InlineSize,
+    DocumentMembers,
+    DocumentSyntax,
+    WholeHashSyntax,
+    IndirectSize,
+    ChunkCount,
+    ChunkOrder,
+    ChunkSize,
+    ChunkHashSyntax,
+    BlobRegistration,
+    Other,
+}
+
 /// R73 faults retain their check and a safe locator where one is available.
 /// No member carries native SQLite text, a path or stored diagnostic prose.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,10 +142,10 @@ pub enum Finding {
         lease: Name,
     },
     FinishedRun {
-        run: Name,
+        lease: Name,
     },
     UnreadableRunStatus {
-        run: Name,
+        lease: Name,
     },
     CounterBelowOne {
         task: Name,
@@ -200,6 +225,8 @@ pub enum Finding {
     },
     InvalidRetryRow {
         task: Name,
+        check: RetryCheck,
+        key_bytes: Option<u64>,
     },
     HeaderlessRetryChunk {
         task: Name,
@@ -225,6 +252,7 @@ pub enum Finding {
     BlobHashMismatch {
         hash: super::db_export::Sha256Hex,
     },
+    StrayBlobName {},
 }
 
 impl Finding {
@@ -235,6 +263,7 @@ impl Finding {
                 | Self::UnreadableBlob { .. }
                 | Self::BlobSizeMismatch { .. }
                 | Self::BlobHashMismatch { .. }
+                | Self::StrayBlobName {}
         )
     }
 }
@@ -268,6 +297,7 @@ pub enum Stop {
     ReadFailed,
     RowLimit,
     IndirectCounterLimit,
+    RetryKeyLimit,
     FindingLimit,
 }
 
