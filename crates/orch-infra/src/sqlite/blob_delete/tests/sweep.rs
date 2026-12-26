@@ -1,4 +1,4 @@
-use super::super::sweep::select_and_age;
+use super::super::sweep::{Retirement, select_and_age, submit_retirement};
 use super::*;
 
 fn insert_registration(tx: &Transaction<'_>, hash: &str, since: Option<i64>) {
@@ -217,4 +217,174 @@ fn resumes_after_the_last_selected_hash_even_when_the_page_has_no_candidates() {
         )
         .unwrap();
     assert_eq!(times, (129, Some(NOW), Some(NOW + 1)));
+}
+
+fn retire(
+    f: &Fixture,
+    writer: &WriterHandle,
+    exclusion: &DeletionExclusion,
+    project: &str,
+    now: i64,
+) -> Result<Retirement> {
+    submit_retirement(
+        writer,
+        f.disk.clone(),
+        exclusion.clone(),
+        caller(project),
+        None,
+        now,
+    )?
+    .wait()
+}
+
+fn page(intents: &[u64]) -> Retirement {
+    Retirement::Page {
+        intents: intents.to_vec(),
+        next: None,
+    }
+}
+
+fn run_sql(writer: &WriterHandle, sql: &'static str) {
+    writer
+        .submit(Lane::Maintenance, None, move |tx| {
+            tx.execute_batch(sql)?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[test]
+fn retirement_issues_one_delete_and_leaves_the_file_and_rowless_objects() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        let free = DeletionExclusion::default();
+        // Published without a row, as a stop between the put and the commit leaves it.
+        let rowless = f.disk.put(b"rowless").unwrap();
+        f.register(&writer, OLD, true).wait().unwrap();
+        run_sql(&writer, "DELETE FROM task_attachments");
+
+        assert_eq!(retire(&f, &writer, &free, OLD, NOW).unwrap(), page(&[]));
+        let early = NOW + GRACE_MS - 1;
+        assert_eq!(retire(&f, &writer, &free, OLD, early).unwrap(), page(&[]));
+        assert_eq!(f.registrations(), [(OLD.into(), Some(NOW))]);
+
+        let due = NOW + GRACE_MS;
+        assert_eq!(retire(&f, &writer, &free, OLD, due).unwrap(), page(&[1]));
+        assert!(f.registrations().is_empty());
+        assert_eq!(f.done_at(1), None);
+        f.assert_file_whole();
+
+        assert_eq!(retire(&f, &writer, &free, OLD, due + 1).unwrap(), page(&[]));
+        assert_eq!(f.intent_count(), 1);
+
+        assert_eq!(f.delete(&writer, 1), BlobDeleteOutcome::Deleted);
+        f.assert_file_gone();
+        assert_eq!(f.disk.get(&rowless).unwrap(), b"rowless");
+    });
+}
+
+#[test]
+fn a_hold_or_a_new_name_at_the_cutoff_retires_nothing() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        let exclusion = DeletionExclusion::default();
+        f.register(&writer, OLD, true).wait().unwrap();
+        run_sql(&writer, "DELETE FROM task_attachments");
+        assert_eq!(retire(&f, &writer, &exclusion, OLD, NOW).unwrap(), page(&[]));
+        let due = NOW + GRACE_MS;
+
+        let hold = exclusion.hold();
+        assert_eq!(
+            retire(&f, &writer, &exclusion, OLD, due).unwrap(),
+            Retirement::Deferred
+        );
+        assert_eq!(f.registrations(), [(OLD.into(), Some(NOW))]);
+        assert_eq!(f.intent_count(), 0);
+        drop(hold);
+
+        // A name alone, written after the object was marked and without a new registration.
+        let hash = f.hash.to_string();
+        writer
+            .submit(Lane::Maintenance, None, move |tx| {
+                tx.execute(
+                    "INSERT INTO task_attachments(project_id,task_id,name,sha256) VALUES(?1,'task','again',?2)",
+                    params![NEW, hash],
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(retire(&f, &writer, &exclusion, OLD, due).unwrap(), page(&[]));
+        assert_eq!(f.registrations(), [(OLD.into(), None)]);
+        assert_eq!(f.intent_count(), 0);
+    });
+}
+
+#[test]
+fn a_refused_intent_restores_every_registration_of_the_page() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        let free = DeletionExclusion::default();
+        writer
+            .submit(Lane::Maintenance, None, |tx| {
+                for n in 0..2 {
+                    insert_registration(tx, &format!("{n:064x}"), Some(NOW - GRACE_MS));
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        // The first registration and its intent are written before the second is refused.
+        run_sql(
+            &writer,
+            "CREATE TRIGGER refuse_second BEFORE INSERT ON intents WHEN NEW.id=2
+             BEGIN SELECT RAISE(ABORT,'refused'); END",
+        );
+        assert!(retire(&f, &writer, &free, OLD, NOW).is_err());
+        let registrations = || {
+            open_connection(&f.data, ConnectionRole::Reader, Synchronous::Normal)
+                .unwrap()
+                .query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!((registrations(), f.intent_count()), (2, 0));
+
+        run_sql(&writer, "DROP TRIGGER refuse_second");
+        assert_eq!(retire(&f, &writer, &free, OLD, NOW).unwrap(), page(&[1, 2]));
+        assert_eq!((registrations(), f.intent_count()), (0, 2));
+    });
+}
+
+#[test]
+fn each_project_retires_its_own_row_and_the_last_delete_unlinks() {
+    let f = Fixture::new();
+    f.with_writer(|writer| {
+        let free = DeletionExclusion::default();
+        f.register(&writer, OLD, true).wait().unwrap();
+        f.register(&writer, NEW, true).wait().unwrap();
+        run_sql(&writer, "DELETE FROM task_attachments");
+        assert_eq!(retire(&f, &writer, &free, OLD, NOW).unwrap(), page(&[]));
+        assert_eq!(retire(&f, &writer, &free, NEW, NOW).unwrap(), page(&[]));
+        let due = NOW + GRACE_MS;
+
+        assert_eq!(retire(&f, &writer, &free, OLD, due).unwrap(), page(&[1]));
+        assert_eq!(f.registrations(), [(NEW.into(), Some(NOW))]);
+        assert_eq!(f.delete(&writer, 1), BlobDeleteOutcome::Retained);
+        f.assert_file_whole();
+
+        // Re-published between its retirement and the delete: the pending delete keeps the file.
+        assert_eq!(retire(&f, &writer, &free, NEW, due).unwrap(), page(&[1]));
+        f.register(&writer, OLD, true).wait().unwrap();
+        let perform = || {
+            f.submit_delete(&writer, f.disk.clone(), &free, NEW, 1)
+                .wait()
+                .unwrap()
+        };
+        assert_eq!(perform(), BlobDeleteOutcome::Retained);
+        f.assert_readable(OLD);
+    });
 }

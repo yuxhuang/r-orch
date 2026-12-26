@@ -10,11 +10,12 @@
 //! the file: the intent stays pending and its replay finds the file absent. Any row keeps the file,
 //! whatever its `unreferenced_since`, so the seven days of R60 are for the sweep to apply before it
 //! removes the last one. The check reads rows, not the columns that name a hash: the sweep owns
-//! reachability.
+//! reachability. Its retirement step in [`sweep`] is what removes a registration and adds the
+//! intent.
 
 #[allow(
     dead_code,
-    reason = "T15 selection stays inactive until retirement and intent wiring"
+    reason = "T15 retirement stays inactive until the maintenance job is wired"
 )]
 pub(super) mod sweep;
 
@@ -54,8 +55,8 @@ pub struct DeletionExclusion(Arc<Mutex<usize>>);
 pub struct DeletionHold(DeletionExclusion);
 
 impl DeletionExclusion {
-    /// Waits for an unlink in progress. A backup takes this before it reads the database and
-    /// keeps it until it has copied the last object.
+    /// Waits for an unlink or a retirement step in progress. A backup takes this before it reads
+    /// the database and keeps it until it has copied the last object.
     pub fn hold(&self) -> DeletionHold {
         *self.count() += 1;
         DeletionHold(self.clone())
