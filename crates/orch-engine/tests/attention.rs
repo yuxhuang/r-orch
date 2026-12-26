@@ -113,6 +113,12 @@ on_both_stores!(
     a_measurement_that_does_not_return_releases_the_queue,
     retirement_joins_a_probe_that_has_lost_its_waiter,
     the_next_probe_waits_until_rollback_settles,
+    a_low_answer_after_the_limit_gives_way_to_a_fresh_healthy_one,
+    a_low_answer_ready_when_the_late_waiter_wakes_is_discarded,
+    retiring_the_input_releases_its_active_waiter_and_drains_the_probe,
+    retirement_with_an_active_waiter_drains_before_the_replacement_measures,
+    retirement_waits_for_a_write_in_flight_before_the_replacement_measures,
+    retirement_does_not_wait_for_a_sample_nobody_polls,
 );
 
 fn principal() -> Principal {
@@ -129,11 +135,14 @@ fn caller(project: &str) -> Caller {
 }
 
 /// Filesystems by path, which can hold a measurement until the test lets go.
+/// A measurement answers with what the path held when it started, so a late
+/// answer can differ from a fresh one.
 struct Probe {
     spaces: Mutex<HashMap<PathBuf, (u64, u64)>>,
     calls: AtomicUsize,
     hold: Mutex<Option<oneshot::Receiver<()>>>,
     entered: Semaphore,
+    returned: Semaphore,
 }
 
 impl Probe {
@@ -143,6 +152,7 @@ impl Probe {
             calls: AtomicUsize::new(0),
             hold: Mutex::default(),
             entered: Semaphore::new(0),
+            returned: Semaphore::new(0),
         }
     }
 
@@ -157,8 +167,9 @@ impl Probe {
     fn hold_next(&self) -> oneshot::Sender<()> {
         let (release, held) = oneshot::channel();
         *self.hold.lock().unwrap() = Some(held);
-        // Only the held measurement may answer the next `entered`.
+        // Only the held measurement may answer the next `entered` or `returned`.
         self.entered.forget_permits(usize::MAX);
+        self.returned.forget_permits(usize::MAX);
         release
     }
 
@@ -166,6 +177,16 @@ impl Probe {
         tokio::time::timeout(PATIENCE, self.entered.acquire())
             .await
             .expect("a measurement starts")
+            .unwrap()
+            .forget();
+    }
+
+    /// Wait for a measurement to answer. The test runtime has one thread, so
+    /// its task has finished by the time this returns.
+    async fn returned(&self) {
+        tokio::time::timeout(PATIENCE, self.returned.acquire())
+            .await
+            .expect("a measurement answers")
             .unwrap()
             .forget();
     }
@@ -179,17 +200,16 @@ impl Probe {
 impl DiskProbe for Probe {
     async fn space(&self, path: &Path) -> io::Result<FilesystemSpace> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let answer = self.spaces.lock().unwrap().get(path).copied();
         let held = self.hold.lock().unwrap().take();
         self.entered.add_permits(1);
         if let Some(held) = held {
             // Either way the test has let go.
             let _ = held.await;
         }
-        self.spaces
-            .lock()
-            .unwrap()
-            .get(path)
-            .map(|&(available_bytes, total_bytes)| FilesystemSpace {
+        self.returned.add_permits(1);
+        answer
+            .map(|(available_bytes, total_bytes)| FilesystemSpace {
                 available_bytes,
                 total_bytes,
             })
@@ -588,6 +608,351 @@ async fn the_next_probe_waits_until_rollback_settles(store: Store) {
     assert!(second.await.unwrap().is_some());
     assert_eq!(disk.probe.calls(), 2);
     assert_eq!(rows(store.port.as_ref(), "").await.len(), 1);
+}
+
+/// Drive `evaluation` until its measurement is in flight.
+async fn until_measuring<T: std::fmt::Debug>(
+    probe: &Probe,
+    evaluation: &mut (impl Future<Output = T> + Unpin),
+) {
+    tokio::select! {
+        () = probe.entered() => {},
+        result = evaluation => panic!("did not measure: {result:?}"),
+    }
+}
+
+/// Move the runtime's clock past the deadline of the measurement in flight.
+async fn pass_the_sample_limit() {
+    tokio::time::pause();
+    tokio::time::advance(SAMPLE_LIMIT + std::time::Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
+#[derive(Clone, Copy)]
+enum LateAnswer {
+    /// The waiter gives up at the limit, then the measurement answers.
+    AfterTheWaiterGaveUp,
+    /// The measurement answers after the limit, before the waiter has run.
+    BeforeTheWaiterWoke,
+}
+
+async fn a_late_low_answer(store: Store, when: LateAnswer) {
+    let evaluator = store.evaluator();
+    let disk = Disk::new(DATA);
+    let port = store.port.as_ref();
+    disk.probe.set(DATA, GIB, 40 * GIB);
+    let release = disk.probe.hold_next();
+    let mut waiter = Box::pin(disk.evaluate(&evaluator, DiskSubject::DataDirectory));
+    until_measuring(&disk.probe, &mut waiter).await;
+    pass_the_sample_limit().await;
+
+    let late = match when {
+        LateAnswer::AfterTheWaiterGaveUp => {
+            let late = waiter.await;
+            release.send(()).unwrap();
+            disk.probe.returned().await;
+            late
+        }
+        LateAnswer::BeforeTheWaiterWoke => {
+            release.send(()).unwrap();
+            disk.probe.returned().await;
+            waiter.await
+        }
+    };
+    assert!(
+        matches!(&late, Err(error) if error.to_string().contains("timed out")),
+        "{late:?}"
+    );
+    assert!(rows(port, "").await.is_empty(), "the late answer is unused");
+
+    disk.probe.set(DATA, 40 * GIB, 40 * GIB);
+    disk.clock.advance_ms(1);
+    let healthy = disk.evaluate(&evaluator, DiskSubject::DataDirectory).await;
+    assert_eq!(healthy.unwrap(), None);
+    assert_eq!(
+        disk.probe.calls(),
+        2,
+        "the healthy answer is measured afresh"
+    );
+    assert!(rows(port, "").await.is_empty());
+
+    // The queue does take a low answer that is fresh, with its numbers alone.
+    let opened = disk
+        .data(&evaluator, 2 * GIB, 40 * GIB)
+        .await
+        .unwrap()
+        .expect("a fresh low answer opens");
+    assert_eq!(disk_facts(&opened), (2 * GIB, 5 * GIB));
+    assert_eq!(opened.opened_at, disk.clock_now());
+    assert_eq!(rows(port, "").await, vec![opened]);
+}
+
+async fn a_low_answer_after_the_limit_gives_way_to_a_fresh_healthy_one(store: Store) {
+    a_late_low_answer(store, LateAnswer::AfterTheWaiterGaveUp).await;
+}
+
+async fn a_low_answer_ready_when_the_late_waiter_wakes_is_discarded(store: Store) {
+    a_late_low_answer(store, LateAnswer::BeforeTheWaiterWoke).await;
+}
+
+async fn retiring_the_input_releases_its_active_waiter_and_drains_the_probe(store: Store) {
+    let evaluator = store.evaluator();
+    let disk = Disk::new(DATA);
+    disk.probe.set(DATA, 0, 40 * GIB);
+    let release = disk.probe.hold_next();
+    let mut waiter = Box::pin(disk.evaluate(&evaluator, DiskSubject::DataDirectory));
+    until_measuring(&disk.probe, &mut waiter).await;
+
+    // A paused clock jumps to the next timer once everything is waiting. It
+    // stays put only if retirement ends this without the sample limit.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let retirement = async {
+        disk.input.retire().await;
+        release.is_closed()
+    };
+    let (refused, drained) =
+        tokio::time::timeout(PATIENCE, async { tokio::join!(waiter, retirement) })
+            .await
+            .expect("retirement ends with the hold still in place");
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    tokio::time::resume();
+
+    assert!(drained, "the probe was dropped before retirement returned");
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("disk input retired")),
+        "{refused:?}"
+    );
+    let after = disk.input.sample(&disk.clock).await;
+    assert!(
+        matches!(&after, Err(error) if error.to_string().contains("disk input retired")),
+        "{after:?}"
+    );
+    assert_eq!(disk.probe.calls(), 1);
+    assert!(rows(store.port.as_ref(), "").await.is_empty());
+}
+
+async fn retirement_with_an_active_waiter_drains_before_the_replacement_measures(store: Store) {
+    let evaluator = store.evaluator();
+    let disk = Disk::new(DATA);
+    disk.probe.set(DATA, GIB, 40 * GIB);
+    let release = disk.probe.hold_next();
+    let mut waiter = Box::pin(disk.evaluate(&evaluator, DiskSubject::DataDirectory));
+    until_measuring(&disk.probe, &mut waiter).await;
+
+    // As above, an unmoved clock shows that no sample limit was waited out.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let retirement = async {
+        evaluator.retire().await;
+        disk.input.retire().await;
+        release.is_closed()
+    };
+    let (refused, drained) =
+        tokio::time::timeout(PATIENCE, async { tokio::join!(waiter, retirement) })
+            .await
+            .expect("retirement ends with the hold still in place");
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    tokio::time::resume();
+
+    assert!(drained, "the probe was dropped before retirement returned");
+    assert!(
+        matches!(&refused, Err(error) if error.to_string().contains("evaluator retired")),
+        "{refused:?}"
+    );
+    assert!(rows(store.port.as_ref(), "").await.is_empty());
+
+    let replacement = store.evaluator();
+    let fresh = Disk::new(DATA);
+    let opened = fresh
+        .data(&replacement, 3 * GIB, 40 * GIB)
+        .await
+        .unwrap()
+        .expect("the replacement opens");
+    assert_eq!(disk_facts(&opened), (3 * GIB, 5 * GIB));
+    assert_eq!(rows(store.port.as_ref(), "").await, vec![opened]);
+    assert_eq!(disk.probe.calls(), 1);
+}
+
+async fn retirement_waits_for_a_write_in_flight_before_the_replacement_measures(store: Store) {
+    let held = Arc::new(HoldRollback {
+        inner: store.port.clone(),
+        first: AtomicBool::new(true),
+        rolled_back: Semaphore::new(0),
+        release: Semaphore::new(0),
+    });
+    let evaluator = persist::Evaluator::new(held.clone(), principal());
+    let disk = Disk::new(DATA);
+    disk.probe.set(DATA, GIB, 40 * GIB);
+    let mut waiter = Box::pin(disk.evaluate(&evaluator, DiskSubject::DataDirectory));
+    tokio::select! {
+        result = tokio::time::timeout(PATIENCE, held.rolled_back.acquire()) => {
+            result.expect("the first write settles").unwrap().forget();
+        }
+        result = &mut waiter => panic!("the write returned before its receipt: {result:?}"),
+    }
+
+    let mut retirement = Box::pin(evaluator.retire());
+    assert!(
+        futures::poll!(&mut retirement).is_pending(),
+        "the write has no receipt yet"
+    );
+    held.release.add_permits(1);
+    let (failed, ()) = tokio::time::timeout(PATIENCE, async { tokio::join!(waiter, retirement) })
+        .await
+        .expect("retirement ends once the write settles");
+    assert!(
+        matches!(&failed, Err(error) if error.to_string().contains("invented rollback")),
+        "{failed:?}"
+    );
+    disk.input.retire().await;
+
+    let replacement = store.evaluator();
+    let fresh = Disk::new(DATA);
+    let opened = fresh
+        .data(&replacement, 3 * GIB, 40 * GIB)
+        .await
+        .unwrap()
+        .expect("the replacement opens");
+    assert_eq!(disk_facts(&opened), (3 * GIB, 5 * GIB));
+    assert_eq!(rows(store.port.as_ref(), "").await, vec![opened]);
+}
+
+async fn retirement_does_not_wait_for_a_sample_nobody_polls(store: Store) {
+    let evaluator = store.evaluator();
+    let disk = Disk::new(DATA);
+    disk.probe.set(DATA, GIB, 40 * GIB);
+    let release = disk.probe.hold_next();
+    let mut waiter = Box::pin(disk.evaluate(&evaluator, DiskSubject::DataDirectory));
+    until_measuring(&disk.probe, &mut waiter).await;
+
+    // From here the waiter is kept and not polled. Its flight stays the only one.
+    let second = disk.input.sample(&disk.clock).await;
+    assert!(
+        matches!(&second, Err(error) if error.to_string().contains("has not returned")),
+        "{second:?}"
+    );
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(PATIENCE, async {
+        evaluator.retire().await;
+        disk.input.retire().await;
+    })
+    .await
+    .expect("retirement needs nothing from the waiter");
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    tokio::time::resume();
+    assert!(
+        release.is_closed(),
+        "the probe future was dropped before retirement returned"
+    );
+
+    let replacement = store.evaluator();
+    let fresh = Disk::new(DATA);
+    let opened = fresh
+        .data(&replacement, 3 * GIB, 40 * GIB)
+        .await
+        .unwrap()
+        .expect("the replacement opens");
+
+    // Resumed only now, the old waiter adds nothing to the replacement's queue.
+    let resumed = waiter.await;
+    assert!(
+        matches!(&resumed, Err(error) if error.to_string().contains("evaluator retired")),
+        "{resumed:?}"
+    );
+    assert_eq!(rows(store.port.as_ref(), "").await, vec![opened]);
+    assert_eq!(disk.probe.calls(), 1);
+}
+
+/// What the probe of a sample that is not being polled has done so far.
+#[derive(Clone, Copy)]
+enum Unpolled {
+    StillMeasuring,
+    Answered,
+}
+
+async fn retire_around_an_unpolled_sample(probe: Unpolled) {
+    let disk = Disk::new(DATA);
+    disk.probe.set(DATA, GIB, 40 * GIB);
+    let release = disk.probe.hold_next();
+    let mut waiter = Box::pin(disk.input.sample(&disk.clock));
+    until_measuring(&disk.probe, &mut waiter).await;
+    let held = match probe {
+        Unpolled::StillMeasuring => Some(release),
+        Unpolled::Answered => {
+            release.send(()).unwrap();
+            disk.probe.returned().await;
+            None
+        }
+    };
+
+    tokio::time::pause();
+    tokio::time::timeout(PATIENCE, disk.input.retire())
+        .await
+        .expect("retirement needs nothing from the waiter");
+    tokio::time::resume();
+    assert!(held.is_none_or(|release| release.is_closed()));
+
+    let resumed = waiter.await;
+    assert!(
+        matches!(&resumed, Err(error) if error.to_string().contains("disk input retired")),
+        "{resumed:?}"
+    );
+    assert_eq!(disk.probe.calls(), 1);
+}
+
+#[tokio::test]
+async fn an_unpolled_sample_resumed_after_retirement_is_refused() {
+    retire_around_an_unpolled_sample(Unpolled::StillMeasuring).await;
+}
+
+#[tokio::test]
+async fn an_answer_nobody_collected_before_retirement_is_discarded() {
+    retire_around_an_unpolled_sample(Unpolled::Answered).await;
+}
+
+#[tokio::test]
+async fn an_answer_nobody_collected_does_not_hold_up_the_next_measurement() {
+    let disk = Disk::new(DATA);
+    disk.probe.set(DATA, GIB, 40 * GIB);
+    let release = disk.probe.hold_next();
+    let mut waiter = Box::pin(disk.input.sample(&disk.clock));
+    until_measuring(&disk.probe, &mut waiter).await;
+    release.send(()).unwrap();
+    disk.probe.returned().await;
+
+    disk.probe.set(DATA, 40 * GIB, 40 * GIB);
+    let (fresh, _) = disk.input.sample(&disk.clock).await.unwrap();
+    assert_eq!(fresh.available_bytes, 40 * GIB);
+    let (first, _) = waiter.await.unwrap();
+    assert_eq!(first.available_bytes, GIB, "each waiter has its own answer");
+    assert_eq!(disk.probe.calls(), 2);
+}
+
+struct PanickingProbe;
+
+#[async_trait]
+impl DiskProbe for PanickingProbe {
+    async fn space(&self, _path: &Path) -> io::Result<FilesystemSpace> {
+        panic!("invented probe panic");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_probe_leaves_admission_open() {
+    let input = DiskInput::new(Arc::new(PanickingProbe), DATA);
+    let clock = FixedClock::at(T0);
+    for _ in 0..2 {
+        let failed = input.sample(&clock).await;
+        assert!(
+            matches!(&failed, Err(error) if error.to_string().contains(
+                "disk measurement of /synthetic/data failed: the probe stopped without an answer"
+            )),
+            "{failed:?}"
+        );
+    }
 }
 
 #[tokio::test]
