@@ -19,7 +19,7 @@ use crate::sqlite::{Result, SqliteError};
 
 // Use the existing stored-document byte ceiling for temporary key storage as
 // well. The CASE arms limit what the retry walk decodes or binds back.
-const QUEUE: &str = "SELECT
+pub(super) const QUEUE: &str = "SELECT
     CASE WHEN octet_length(task_id)<=?2 THEN task_id END,
     attempt,due_at,octet_length(error),
     CASE WHEN octet_length(task_id)<=?2 AND octet_length(error)<=?2 THEN error END,
@@ -72,7 +72,7 @@ pub(in crate::sqlite) enum RetryFinding {
 
 /// The label of a failure that belongs to the row's stored values. Any other
 /// failure is a read that did not happen and proves nothing about the row.
-fn damage(error: SqliteError) -> Result<&'static str> {
+pub(super) fn damage(error: SqliteError) -> Result<&'static str> {
     use rusqlite::Error::{
         FromSqlConversionFailure, IntegralValueOutOfRange, InvalidColumnType, Utf8Error,
     };

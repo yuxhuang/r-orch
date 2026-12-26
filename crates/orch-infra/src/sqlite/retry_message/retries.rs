@@ -11,13 +11,35 @@ use crate::blob::{BlobReferences, DiskBlobStore};
 use crate::sqlite::{Result, SqliteError};
 
 mod verify;
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::sqlite) static COPY_READ_FAULT: std::cell::Cell<Option<(bool, i32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn copy_read_fault(chunk: bool) -> rusqlite::Result<()> {
+    if let Some((at_chunk, code)) = COPY_READ_FAULT.get()
+        && at_chunk == chunk
+    {
+        COPY_READ_FAULT.set(None);
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ));
+    }
+    Ok(())
+}
 #[allow(
     unused_imports,
     reason = "internal retry verification awaits the db verify consumer"
 )]
 pub(in crate::sqlite) use verify::{RetryFinding, RetryVerifyStop, TaskName};
 
-const CHUNKS: &str = "SELECT r.ordinal,r.sha256,r.size,b.size,b.storage_location
+const CHUNKS: &str = "SELECT r.ordinal,
+    CASE WHEN octet_length(r.sha256)>64 THEN '' ELSE r.sha256 END,
+    r.size,b.size,CASE WHEN octet_length(b.storage_location)>4 THEN '' ELSE b.storage_location END
     FROM retry_blob_refs r LEFT JOIN blobs b ON b.project_id=r.project_id AND b.sha256=r.sha256
     WHERE r.project_id=?1 AND r.task_id=?2 ORDER BY r.ordinal LIMIT ?3";
 
@@ -294,15 +316,60 @@ impl<'a> RetryReader<'a> {
         }
     }
 
+    /// Fail at the first damaged row in the already-bound project's snapshot.
+    /// Cursor failures escape before a row can supply a task diagnostic.
+    pub(in crate::sqlite) fn check_copy_complete(conn: &Connection, project: &str) -> Result<()> {
+        use orch_core::store::attention::check_id;
+        use rusqlite::types::ValueRef;
+
+        let ceiling = text::MAX_STORED_BYTES as i64;
+        #[cfg(test)]
+        copy_read_fault(false)?;
+        let mut statement = conn.prepare_cached(verify::QUEUE)?;
+        let mut rows = statement.query(params![project, ceiling])?;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?;
+            let task = match key {
+                ValueRef::Text(bytes) if bytes.len() <= 128 => std::str::from_utf8(bytes)
+                    .ok()
+                    .filter(|id| check_id(id).is_ok()),
+                _ => None,
+            };
+            let outcome = if row
+                .get::<_, Option<i64>>(5)?
+                .is_some_and(|bytes| bytes > ceiling)
+            {
+                Err(corrupt("task key size"))
+            } else {
+                raw(row).map_err(SqliteError::from).and_then(|row| {
+                    Self::check_row_on(conn, project, crate::blob::MAX_BLOB_BYTES, &row)
+                })
+            };
+            if let Err(error) = outcome {
+                return Err(SqliteError::BackupRetryNaming {
+                    task: task.map(str::to_owned),
+                    check: verify::damage(error)?,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The read check of one row without opening an object: its native columns,
     /// its document and, behind a header, its chunk rows. Returns whether the
     /// validated row contains a header.
     fn check_row(&self, row: &Raw) -> Result<bool> {
-        let (_, stored) = self.parse_document(row)?;
+        Self::check_row_on(self.conn, self.project, self.split, row)
+    }
+
+    fn check_row_on(conn: &Connection, project: &str, split: u64, row: &Raw) -> Result<bool> {
+        let (_, stored) = Self::parse_document(row)?;
         let Stored::Blob(blob) = stored else {
             return Ok(false);
         };
-        self.walk_chunks(&row.task, blob.bytes, |_| Ok(()))?;
+        #[cfg(test)]
+        copy_read_fault(true)?;
+        Self::walk_chunks(conn, project, split, &row.task, blob.bytes, |_| Ok(()))?;
         Ok(true)
     }
 
@@ -355,22 +422,18 @@ impl<'a> RetryReader<'a> {
     }
 
     fn walk_chunks(
-        &self,
+        conn: &Connection,
+        project: &str,
+        split: u64,
         task: &str,
         bytes: u64,
         mut visit: impl FnMut(text::Chunk) -> Result<()>,
     ) -> Result<()> {
-        let mut statement = self.conn.prepare_cached(CHUNKS)?;
-        let mut rows = statement.query(params![
-            self.project,
-            task,
-            bytes.div_ceil(self.split) as i64 + 1
-        ])?;
+        let mut statement = conn.prepare_cached(CHUNKS)?;
+        let mut rows = statement.query(params![project, task, bytes.div_ceil(split) as i64 + 1])?;
         let mut ordinal = 0;
         let mut deferred = None;
-        while let Some(chunk) =
-            next_chunk(&mut rows, &mut ordinal, bytes, self.split, &mut deferred)?
-        {
+        while let Some(chunk) = next_chunk(&mut rows, &mut ordinal, bytes, split, &mut deferred)? {
             visit(chunk)?;
         }
         Ok(())
@@ -407,7 +470,7 @@ impl<'a> RetryReader<'a> {
     }
 
     /// The structural checks of one row: its native columns and its document.
-    fn parse_document(&self, row: &Raw) -> Result<(u32, Stored)> {
+    fn parse_document(row: &Raw) -> Result<(u32, Stored)> {
         if row.task.is_empty() {
             return Err(corrupt("task id"));
         }
@@ -430,12 +493,19 @@ impl<'a> RetryReader<'a> {
     }
 
     fn parse(&self, row: &Raw) -> Result<(u32, Stored)> {
-        let (attempt, mut stored) = self.parse_document(row)?;
+        let (attempt, mut stored) = Self::parse_document(row)?;
         if let Stored::Blob(blob) = &mut stored {
-            self.walk_chunks(&row.task, blob.bytes, |chunk| {
-                blob.chunks.push(chunk);
-                Ok(())
-            })?;
+            Self::walk_chunks(
+                self.conn,
+                self.project,
+                self.split,
+                &row.task,
+                blob.bytes,
+                |chunk| {
+                    blob.chunks.push(chunk);
+                    Ok(())
+                },
+            )?;
         }
         Ok((attempt, stored))
     }

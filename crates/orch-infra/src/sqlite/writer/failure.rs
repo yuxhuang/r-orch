@@ -187,6 +187,8 @@ fn walk(error: &SqliteError, out: &mut Observation) {
         | IntentCorrupt(_)
         | LeaseCorrupt(_)
         | RetryMessageCorrupt(_)
+        | BackupRetryNaming { .. }
+        | BackupProject
         | MessageCorrupt { .. } => Class::Ordinary,
         CounterMissing { .. }
         | CounterNegative { .. }

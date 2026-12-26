@@ -52,7 +52,7 @@ impl fmt::Display for ExportSubject {
 
 /// Why this attempt put nothing at the name. No variant carries a path or a raw
 /// error; those go to the daemon's log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExportRefusal {
     #[error("export refused: only the owner may export")]
     NotOwner,
@@ -60,6 +60,13 @@ pub enum ExportRefusal {
     Unavailable,
     #[error("export refused: the generation is not a stored id")]
     Generation,
+    #[error("export refused: the source does not belong to a single bound project")]
+    Project,
+    #[error("export refused: retry completeness failed ({check}) for {}", .task.as_deref().unwrap_or("task unidentifiable"))]
+    Naming {
+        task: Option<String>,
+        check: &'static str,
+    },
     #[error(transparent)]
     Destination(#[from] DestinationFault),
     #[error(
@@ -172,6 +179,7 @@ impl fmt::Display for Stopped {
 /// owns the owner's authority. `generation` is the stored id.
 pub(in crate::sqlite) struct Export<'a> {
     pub data: &'a DataDir,
+    pub project: &'a str,
     pub state: &'a FailureState,
     pub exclusion: &'a DeletionExclusion,
     pub generation: &'a str,
@@ -218,6 +226,16 @@ fn export_with(
 /// The refusal that an error carries, and whether the backup is gone.
 fn classify(error: &SqliteError) -> (ExportRefusal, Option<String>) {
     let inner = match error {
+        SqliteError::BackupRetryNaming { task, check } => {
+            return (
+                ExportRefusal::Naming {
+                    task: task.clone(),
+                    check,
+                },
+                None,
+            );
+        }
+        SqliteError::BackupProject => return (ExportRefusal::Project, None),
         SqliteError::Io(error) => error.get_ref(),
         _ => None,
     };
@@ -226,8 +244,8 @@ fn classify(error: &SqliteError) -> (ExportRefusal, Option<String>) {
     }
     let why = if inner.is_some_and(|inner| inner.is::<UnsupportedLink>()) {
         ExportRefusal::Destination(DestinationFault::UnsupportedLink)
-    } else if let Some(&why) = inner.and_then(|inner| inner.downcast_ref()) {
-        why
+    } else if let Some(why) = inner.and_then(|inner| inner.downcast_ref::<ExportRefusal>()) {
+        why.clone()
     } else if let Some(&over) = inner.and_then(|inner| inner.downcast_ref()) {
         ExportRefusal::TooLarge(over)
     } else {
@@ -272,6 +290,7 @@ fn attempt(
         #[cfg(test)]
         |_| {},
         Watch {
+            project: job.project,
             admit: &mut |snapshot| {
                 let (database, blobs, blob_bytes) = survey(snapshot)?;
                 // The database is one more file; no manifest exists yet.

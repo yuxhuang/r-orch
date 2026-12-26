@@ -878,9 +878,17 @@ async fn a_full_restore_stages_and_marks_both_directories_even_when_empty() {
     let data = Arc::new(acquire(&fixture.temp.path().join("without-blobs")));
     let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
     storage.close().await.unwrap();
+    open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .unwrap()
+        .execute(
+            "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+            [],
+        )
+        .unwrap();
     let copy = backup::copy(
         &data,
         &DeletionExclusion::default(),
+        "p",
         "synthetic-generation1",
     )
     .unwrap();
@@ -940,6 +948,7 @@ async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_ob
     backup::copy(
         &data,
         &DeletionExclusion::default(),
+        "p",
         "synthetic-generation2",
     )
     .unwrap();
@@ -970,6 +979,7 @@ async fn a_removed_directory_is_made_again_empty_and_noticed_by_what_needs_an_ob
     let copied = backup::copy(
         &data,
         &DeletionExclusion::default(),
+        "p",
         "synthetic-generation3",
     );
     assert!(
