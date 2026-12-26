@@ -30,6 +30,8 @@ pub(crate) mod db_verify;
 mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
+#[allow(dead_code, reason = "agent.list session entry is inactive until T24")]
+mod read_agent_list;
 mod read_catalog_reply;
 #[allow(dead_code, reason = "goal.list session entry is inactive until T24")]
 mod read_goal_list;
