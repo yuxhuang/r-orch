@@ -21,14 +21,17 @@ pub enum DueJob {
     /// `db.optimize`, which covers the whole database: one row, whatever the
     /// caller's project.
     OptimizeDb,
+    /// `wal.checkpoint`, one row for the database.
+    CheckpointWal,
 }
 
 impl DueJob {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::ExpireRequestKeys,
         Self::PerformIntents,
         Self::ExpireAttention,
         Self::OptimizeDb,
+        Self::CheckpointWal,
     ];
 
     fn key(self, project: &str) -> std::borrow::Cow<'static, str> {
@@ -40,6 +43,7 @@ impl DueJob {
                 format!("maintenance/attention.expire/project/{project}").into()
             }
             Self::OptimizeDb => "maintenance/db.optimize".into(),
+            Self::CheckpointWal => "maintenance/wal.checkpoint".into(),
         }
     }
 }
@@ -226,6 +230,7 @@ mod tests {
 
     const KEYS: DueJob = DueJob::ExpireRequestKeys;
     const INTENTS: DueJob = DueJob::PerformIntents;
+    const WAL: DueJob = DueJob::CheckpointWal;
 
     fn owner() -> Caller {
         Caller {
@@ -389,7 +394,7 @@ mod tests {
             ("5", 0),
             ("5", -1),
         ];
-        for (job, other) in [(KEYS, INTENTS), (INTENTS, KEYS)] {
+        for (job, other) in [(KEYS, INTENTS), (INTENTS, KEYS), (WAL, KEYS)] {
             fixture.put(other, "7", 3);
             for (value, revision) in damaged {
                 fixture.put(job, value, revision);
@@ -468,10 +473,9 @@ mod tests {
         fixture.close().await;
     }
 
-    /// `db.optimize` covers the whole database: every binding reads and writes
-    /// one row for it, and no other job's row is that one.
+    /// Every binding reads and writes the same row for each database-wide job.
     #[tokio::test]
-    async fn optimize_has_one_daemon_wide_row_apart_from_every_other_job() {
+    async fn checkpoint_and_optimize_each_have_one_daemon_wide_row() {
         let fixture = fixture();
         let bound = |project: &str| {
             fixture
@@ -491,6 +495,9 @@ mod tests {
             (&project, DueJob::OptimizeDb, 5),
             (&daemon, DueJob::OptimizeDb, 6),
             (&bound("other"), DueJob::OptimizeDb, 7),
+            (&project, WAL, i64::MIN),
+            (&daemon, WAL, -1),
+            (&bound("other"), WAL, -1),
         ] {
             store.save(job, due_at).await.unwrap();
         }
@@ -513,11 +520,13 @@ mod tests {
             row("maintenance/db.optimize", "7", 3),
             row("maintenance/intents.perform", "2", 1),
             row("maintenance/request_keys.expire", "1", 1),
+            row("maintenance/wal.checkpoint", "-1", 2),
         ];
         assert_eq!(rows(), expected);
         for (store, attention) in [(&project, 3), (&daemon, 4)] {
             let loaded = store.load().await.unwrap();
             assert_eq!(loaded[&DueJob::OptimizeDb], 7);
+            assert_eq!(loaded[&WAL], -1);
             assert_eq!(loaded[&DueJob::ExpireAttention], attention);
         }
         // A save of another job leaves the optimize row.
