@@ -883,13 +883,13 @@ async fn a_versioned_record_is_the_row_and_its_revision() {
     let storage = Counting::new();
     let me = owner("me", "p");
     create_task(&*storage, &me, "tsk_1").await;
-    let snapshot = storage.read(me).await.unwrap();
+    let snapshot = storage.read(me.clone()).await.unwrap();
     let record = snapshot
         .get(EntityKind::Task, "tsk_1")
         .await
         .unwrap()
         .unwrap();
-    let v = versioned(&record).unwrap();
+    let v = versioned(&record, &me.principal).unwrap();
     assert_eq!(v.revision.get(), record.revision.get());
     assert_eq!(v.entity["id"], "tsk_1");
 }

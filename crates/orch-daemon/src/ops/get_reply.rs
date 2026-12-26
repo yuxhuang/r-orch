@@ -11,12 +11,14 @@ mod config;
 
 use super::authored::{agent_authored, definition_document, global_value, task_authored};
 use super::authorization::Authority;
-use super::protocol3::{dispatch_get, display_entity_id, permit, read_error, versioned};
+use super::protocol3::{
+    dispatch_get, display_entity_id, permit, read_error, readable_agent, versioned,
+};
 use super::read_reply::{ReadReply, too_large};
 use crate::session::MAX_STREAMED_RESULT_BYTES;
 use orch_core::clock::Clock;
 use orch_core::store::{
-    Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Sort, Storage,
+    Entity, EntityKind, Filter, Page, PageRequest, Principal, ReadSnapshot, Record, Sort, Storage,
 };
 use orch_domain::{GlobalConfig, PromptMode, PromptModeSource, TeamStatus, default_config};
 use orch_infra::clock::SystemClock;
@@ -62,7 +64,7 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = goal_view(snapshot.as_ref(), &args.id).await?;
+            let view = goal_view(snapshot.as_ref(), &args.id, &authority.caller.principal).await?;
             (encode(&view)?, "goal", &args.id)
         }
         Request::AgentGet(args) => {
@@ -71,7 +73,8 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = agent_view(snapshot.as_ref(), &args.id, args.effective).await?;
+            let reader = &authority.caller.principal;
+            let view = agent_view(snapshot.as_ref(), &args.id, args.effective, reader).await?;
             (encode(&view)?, "agent", &args.id)
         }
         Request::TaskDefinitionGet(args) => {
@@ -80,7 +83,8 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = definition(snapshot.as_ref(), EntityKind::Task, &args.id).await?;
+            let reader = &authority.caller.principal;
+            let view = definition(snapshot.as_ref(), EntityKind::Task, &args.id, reader).await?;
             (encode(&view)?, "task", &args.id)
         }
         Request::AgentDefinitionGet(args) => {
@@ -89,7 +93,8 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = definition(snapshot.as_ref(), EntityKind::Agent, &args.id).await?;
+            let reader = &authority.caller.principal;
+            let view = definition(snapshot.as_ref(), EntityKind::Agent, &args.id, reader).await?;
             (encode(&view)?, "agent", &args.id)
         }
         Request::GoalProgress(args) => {
@@ -99,7 +104,8 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .await
                 .map_err(|e| read_error(&e))?;
             // As in protocol 2, the goal itself is not looked up.
-            let note = progress_note(snapshot.as_ref(), &args.id).await?;
+            let reader = &authority.caller.principal;
+            let note = progress_note(snapshot.as_ref(), &args.id, reader).await?;
             (encode(&note)?, "goal", &args.id)
         }
         Request::ConfigGet(args) => {
@@ -144,7 +150,8 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .await
                 .map_err(|e| read_error(&e))?;
             let view = snapshot.as_ref();
-            let team = team_of(&args.agent_id, |page| async move {
+            let reader = &authority.caller.principal;
+            let team = team_of(&args.agent_id, reader, |page| async move {
                 view.list(&Filter::Teams, &page).await
             })
             .await?;
@@ -232,8 +239,12 @@ pub(super) fn global_config_reply(
     )
 }
 
-async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, ErrorBody> {
-    let goal = stored(snapshot, EntityKind::Goal, id)
+async fn goal_view(
+    snapshot: &dyn ReadSnapshot,
+    id: &str,
+    reader: &Principal,
+) -> Result<GoalView, ErrorBody> {
+    let goal = stored(snapshot, EntityKind::Goal, id, reader)
         .await?
         .ok_or_else(not_found)?;
     // Every linked task, in the order the list of protocol 2 gives them.
@@ -241,12 +252,12 @@ async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, Er
         status: None,
         goal: Some(id.to_owned()),
     };
-    let tasks = linked_tasks(id, |page| {
+    let tasks = linked_tasks(id, reader, |page| {
         let filter = &filter;
         async move { snapshot.list(filter, &page).await }
     })
     .await?;
-    let progress = progress_note(snapshot, id).await?;
+    let progress = progress_note(snapshot, id, reader).await?;
     Ok(GoalView {
         goal,
         tasks,
@@ -255,13 +266,16 @@ async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, Er
 }
 
 /// The goal's live progress note, which is the context row `<id>-progress`.
-async fn progress_note(snapshot: &dyn ReadSnapshot, id: &str) -> Result<Option<String>, ErrorBody> {
-    Ok(
-        stored(snapshot, EntityKind::Context, &format!("{id}-progress"))
-            .await?
-            .filter(|row| !expired(&row.entity))
-            .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned)),
-    )
+async fn progress_note(
+    snapshot: &dyn ReadSnapshot,
+    id: &str,
+    reader: &Principal,
+) -> Result<Option<String>, ErrorBody> {
+    let key = format!("{id}-progress");
+    Ok(stored(snapshot, EntityKind::Context, &key, reader)
+        .await?
+        .filter(|row| !expired(&row.entity))
+        .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned)))
 }
 
 /// The first active team that has `agent`, in the default order of the team
@@ -270,6 +284,7 @@ async fn progress_note(snapshot: &dyn ReadSnapshot, id: &str) -> Result<Option<S
 /// `list` reads one page from the reply's snapshot.
 async fn team_of<F>(
     agent: &str,
+    reader: &Principal,
     mut list: impl FnMut(PageRequest) -> F,
 ) -> Result<Option<Versioned<Value>>, ErrorBody>
 where
@@ -297,7 +312,7 @@ where
                     && team.members.iter().any(|m| m.agent_id == agent))
         });
         if let Some(record) = member {
-            return versioned(record).map(Some);
+            return versioned(record, reader).map(Some);
         }
         match found.next_cursor {
             Some(next) => page.cursor = Some(next),
@@ -309,6 +324,7 @@ where
 /// All pages of a goal's tasks. `list` reads one page from the reply's snapshot.
 async fn linked_tasks<F>(
     id: &str,
+    reader: &Principal,
     mut list: impl FnMut(PageRequest) -> F,
 ) -> Result<Vec<Versioned<Value>>, ErrorBody>
 where
@@ -333,7 +349,7 @@ where
             ));
         }
         for record in &found.items {
-            let task = versioned(record)?;
+            let task = versioned(record, reader)?;
             bytes += encode(&task)?.get().len();
             // Stop before holding more than any reply could carry.
             if bytes > MAX_STREAMED_RESULT_BYTES {
@@ -353,6 +369,7 @@ async fn agent_view(
     snapshot: &dyn ReadSnapshot,
     id: &str,
     effective: bool,
+    reader: &Principal,
 ) -> Result<AgentView, ErrorBody> {
     let record = snapshot
         .get(EntityKind::Agent, id)
@@ -373,7 +390,7 @@ async fn agent_view(
         _ => None,
     };
     Ok(AgentView {
-        agent: versioned(&record)?,
+        agent: versioned(&record, reader)?,
         effective_config,
     })
 }
@@ -386,6 +403,7 @@ async fn definition(
     snapshot: &dyn ReadSnapshot,
     kind: EntityKind,
     id: &str,
+    reader: &Principal,
 ) -> Result<DefinitionDocument, ErrorBody> {
     let record = snapshot
         .get(kind, id)
@@ -394,7 +412,7 @@ async fn definition(
         .ok_or_else(not_found)?;
     let authored = match &record.entity {
         Entity::Task(task) => task_authored(task),
-        Entity::Agent(agent) => agent_authored(agent),
+        Entity::Agent(agent) => agent_authored(&readable_agent(agent, reader)),
         _ => return Err(not_found()),
     };
     definition_document(&authored)
@@ -426,9 +444,13 @@ async fn stored(
     snapshot: &dyn ReadSnapshot,
     kind: EntityKind,
     id: &str,
+    reader: &Principal,
 ) -> Result<Option<Versioned<Value>>, ErrorBody> {
     let record = snapshot.get(kind, id).await.map_err(|e| read_error(&e))?;
-    record.as_ref().map(versioned).transpose()
+    record
+        .as_ref()
+        .map(|record| versioned(record, reader))
+        .transpose()
 }
 
 fn expired(context: &Value) -> bool {
@@ -802,7 +824,7 @@ mod tests {
     async fn walk(script: Vec<Page<Record>>) -> (Walk, Vec<Option<Cursor>>) {
         let mut script = VecDeque::from(script);
         let mut asked = Vec::new();
-        let result = linked_tasks(ID, |request| {
+        let result = linked_tasks(ID, &owner().principal, |request| {
             asked.push(request.cursor);
             std::future::ready(Ok(script.pop_front().expect("a read past the last page")))
         })
@@ -874,7 +896,7 @@ mod tests {
     async fn walk_teams(script: Vec<Page<Record>>) -> Result<Option<Versioned<Value>>, ErrorBody> {
         let mut script = VecDeque::from(script);
         let mut expected_cursor = None;
-        let result = team_of("test-agent", |request| {
+        let result = team_of("test-agent", &owner().principal, |request| {
             assert_eq!(request.cursor, expected_cursor);
             let found = script.pop_front().expect("an unexpected team page fetch");
             expected_cursor = found.next_cursor.clone();

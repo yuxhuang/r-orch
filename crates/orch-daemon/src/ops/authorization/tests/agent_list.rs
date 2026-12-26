@@ -194,8 +194,8 @@ async fn agent_list_walk_by_id_returns_each_lasting_row_once() {
     }
 }
 
-/// The row is 1.0's agent (R49), its config and that config's `env` included,
-/// with the host's capability (R142). The reply adds nothing of the connection,
+/// The owner's row is 1.0's agent (R49), its config and that config's `env`
+/// included, with the host's capability (R142). The reply adds nothing of the connection,
 /// the project or the store.
 #[tokio::test]
 async fn agent_list_row_is_the_agent_its_position_and_revision_only() {
@@ -354,6 +354,97 @@ async fn agent_list_refuses_a_cursor_of_another_sort_list_project_or_store() {
         let found = page(reply, 42);
         assert_eq!(ids(&found), [("agt_b", 1)]);
         assert!(found.next_cursor.is_none());
+    }
+}
+
+/// The cursor is a position alone (E591): what a row holds is decided by who
+/// reads that page, so the task gets no `env` from the owner's walk.
+#[tokio::test]
+async fn a_task_that_continues_an_owners_cursor_gets_no_env() {
+    let root = tempfile::tempdir().unwrap();
+    let current = held_lease();
+    let served = served(Some(&current));
+    let connection = cli();
+    let caller = owner(PROJECT);
+    let record = authenticated(&connection, caller.clone(), None);
+    let leased_task = authenticated(&connection, task(), Some(current.clone()));
+    let stored = ["agt_a", "agt_b", "agt_c"].map(|id| {
+        let mut stored = agent(id, "invented prompt");
+        stored.config.env = Some(
+            [("SYNTHETIC_NAME".to_owned(), "invented-value".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+        stored
+    });
+
+    for storage in storages(&root) {
+        let rows = stored.clone();
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                for row in rows {
+                    unit.create(entity(row))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let port = Counted::new(storage.as_ref());
+        let config = |agent: &Agent| serde_json::to_value(&agent.config).unwrap();
+        let without_env = |agent: &Agent| {
+            let mut config = config(agent);
+            config.as_object_mut().unwrap().remove("env").unwrap();
+            config
+        };
+
+        let first = list(None, 1, "id", false);
+        let reply = read_agent_list(&served, &connection, Some(&record), &port, &first, 60)
+            .await
+            .unwrap();
+        let found = page(reply, 60);
+        assert_eq!(found.items[0].entity.entity["config"], config(&stored[0]));
+        let owners_cursor = found.next_cursor.unwrap();
+
+        let next = list(Some(&owners_cursor), 1, "id", false);
+        let reply = read_agent_list(&served, &connection, Some(&leased_task), &port, &next, 61)
+            .await
+            .unwrap();
+        let found = page(reply, 61);
+        assert_eq!(ids(&found), [("agt_b", 1)]);
+        assert_eq!(
+            found.items[0].entity.entity["config"],
+            without_env(&stored[1])
+        );
+        let tasks_cursor = found.next_cursor.unwrap();
+
+        // Every later page of the task's walk, and its own first page.
+        for (cursor, row) in [(Some(&tasks_cursor), 2), (None, 0)] {
+            let request = list(cursor, 1, "id", false);
+            let reply = read_agent_list(
+                &served,
+                &connection,
+                Some(&leased_task),
+                &port,
+                &request,
+                62,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                page(reply, 62).items[0].entity.entity["config"],
+                without_env(&stored[row])
+            );
+        }
+
+        // The owner reading on from the task's cursor has the field again.
+        let request = list(Some(&tasks_cursor), 1, "id", false);
+        let reply = read_agent_list(&served, &connection, Some(&record), &port, &request, 63)
+            .await
+            .unwrap();
+        assert_eq!(
+            page(reply, 63).items[0].entity.entity["config"],
+            config(&stored[2])
+        );
     }
 }
 

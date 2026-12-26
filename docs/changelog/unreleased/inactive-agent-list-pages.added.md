@@ -1,1 +1,1 @@
-Add an inactive authenticated protocol 3 reader for paged agent lists.
+Add an inactive authenticated protocol 3 reader for paged agent lists. In protocol 3, which nothing serves yet, a session authenticated as a running task no longer sees the `env` settings of agents through `agent.list`, `agent.get` or `agent.definition.get`; the owner sees them as before.

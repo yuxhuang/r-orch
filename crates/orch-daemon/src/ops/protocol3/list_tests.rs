@@ -537,7 +537,7 @@ fn a_zero_stored_position_is_refused() {
         revision: store::Revision::ONE,
         position: 0,
     };
-    let error = versioned_with_position(&record).unwrap_err();
+    let error = versioned_with_position(&record, &owner().principal).unwrap_err();
     assert_eq!(
         (error.code, error.execution),
         (ErrorCode::General, Execution::NotExecuted)
