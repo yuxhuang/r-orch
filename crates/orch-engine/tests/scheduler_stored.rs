@@ -24,7 +24,8 @@ use orch_core::scheduler::{
     Decision, Held, HoldReason, LeasePhase, LeaseView, Request, RetryWait, Scheduler, SchedulerView,
 };
 use orch_core::store::attention::{
-    Attention, AttentionCursor, AttentionFilter, AttentionPage, AttentionRead,
+    Attention, AttentionCursor, AttentionFacts, AttentionFilter, AttentionPage, AttentionRead,
+    DeadlineGate, DiagnosticClass, RetryDeletionRoute, RetryOperation,
 };
 use orch_core::store::events::{EventGap, EventRead, SequencedEvent};
 use orch_core::store::expiry::ExpiryRead;
@@ -3698,6 +3699,108 @@ async fn an_explicit_override_skips_the_deadline_alone(storage: &dyn Storage) {
     assert!(claimable_state(storage).await.2.is_empty());
 }
 
+/// #876: a claim that deletes an unproved diagnostic reports it in its own unit,
+/// a unit that fails writes neither, and a diagnostic lost after the selection
+/// does not hold the task. The wait each claim applied is its report's gate.
+async fn a_claim_reports_the_unproved_retry_it_deletes(storage: &dyn Storage, root: &Path) {
+    seed(
+        storage,
+        vec![
+            retrying("tsk_due"),
+            retrying("tsk_waits"),
+            task("tsk_todo", Todo),
+        ],
+        vec![agent("agt_1"), agent("agt_2"), agent("agt_3")],
+    )
+    .await;
+    let lost = diagnostic(1, INLINE_MAX + 1);
+    put_retries(
+        storage,
+        vec![
+            retry_row("tsk_due", DUE, lost.clone()),
+            retry_row("tsk_waits", 2 * DUE, diagnostic(2, INLINE_MAX + 1)),
+            retry_row("tsk_todo", 2 * DUE, diagnostic(3, INLINE_MAX + 1)),
+        ],
+    )
+    .await;
+    let launch = |task: &str, override_retry_wait| Request::Launch {
+        task_id: task.into(),
+        override_retry_wait,
+    };
+    let reports = async || {
+        let snapshot = storage.read(caller()).await.unwrap();
+        snapshot
+            .read_attention_page(AttentionFilter::All, None, 10)
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|row| (row.opened_at, row.facts))
+            .collect::<Vec<_>>()
+    };
+
+    let before = claimable_state(storage).await;
+    let failing = WriterProbe::new(storage, |work| {
+        Box::new(move |unit| {
+            work(unit)?;
+            Err(orch_core::Error::other(LATE_FAILURE).into())
+        })
+    });
+    let desk = admit(&failing);
+    let selection = choose(&desk, launch("tsk_due", false), DUE)
+        .await
+        .expect("a due retry");
+    let clock = Arc::new(FixedClock::at(DUE));
+    let error = desk
+        .provider
+        .claim(selection, caller(), "run_failed".into(), clock)
+        .await
+        .expect_err("the unit failed");
+    assert!(error.to_string().contains(LATE_FAILURE), "{error}");
+    assert_eq!(claimable_state(storage).await, before);
+    assert_eq!(reports().await, []);
+
+    let desk = admit(storage);
+    let mut expected = Vec::new();
+    for (task_id, override_retry_wait, gate) in [
+        ("tsk_due", false, DeadlineGate::Elapsed),
+        ("tsk_waits", true, DeadlineGate::Bypassed),
+        ("tsk_todo", false, DeadlineGate::Bypassed),
+    ] {
+        let selection = choose(&desk, launch(task_id, override_retry_wait), DUE)
+            .await
+            .expect("a pair");
+        if task_id == "tsk_due" {
+            // Lost between the selection, which reads it, and the claim.
+            damage(
+                &object_of(root, lost.as_bytes()),
+                Damage::Missing,
+                lost.as_bytes(),
+            );
+        }
+        let run_id = format!("run_{task_id}");
+        let ClaimAttempt::Claimed { lease, .. } = attempt(&desk, selection, &run_id).await else {
+            panic!("{task_id} was not claimed");
+        };
+        expected.push((
+            DUE,
+            AttentionFacts::RetryDiagnosticDeleted {
+                task: task_id.into(),
+                route: RetryDeletionRoute::LocalClaim,
+                due_at: if task_id == "tsk_due" { DUE } else { 2 * DUE },
+                gate,
+                class: DiagnosticClass::UnverifiedExternal,
+                operation: RetryOperation::Claim {
+                    run: run_id,
+                    attempt: if task_id == "tsk_todo" { 1 } else { 2 },
+                    epoch: lease.epoch,
+                },
+            },
+        ));
+        assert_eq!(reports().await, expected, "{task_id}");
+    }
+}
+
 /// Wrap the callback without replacing the real store or its transaction.
 struct WriterProbe<'a, F> {
     inner: &'a dyn Storage,
@@ -5493,7 +5596,10 @@ macro_rules! on_both_stores_with_root {
     )+};
 }
 
-on_both_stores_with_root!(an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample);
+on_both_stores_with_root!(
+    an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample,
+    a_claim_reports_the_unproved_retry_it_deletes,
+);
 
 #[path = "scheduler_stored/capability_change.rs"]
 mod capability_change;

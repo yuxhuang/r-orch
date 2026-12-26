@@ -52,6 +52,11 @@ impl AttentionState {
                 && r.facts.kind() == facts.kind()
                 && r.facts.subject_id() == facts.subject_id()
         }) {
+            if facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+                return Err(StoreError::InvalidAttention(
+                    "an open retry deletion already has this subject".into(),
+                ));
+            }
             return Ok(row.clone());
         }
         let id = self
@@ -101,6 +106,12 @@ impl AttentionState {
                 identity: identity.into(),
                 at,
             });
+            if row.facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+                row.resolution = Some(Resolution {
+                    reason: ResolutionReason::Acknowledged,
+                    at,
+                });
+            }
             self.rows.insert(id, row.clone());
         }
         Ok(row)

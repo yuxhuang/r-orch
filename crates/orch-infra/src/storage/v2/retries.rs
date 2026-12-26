@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use super::text::{RetryText, StoredText};
 
 use orch_core::store::StoreError;
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage, check_limit};
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +62,18 @@ impl Retries {
         std::sync::Arc::make_mut(&mut self.rows)
             .remove(task)
             .is_some()
+    }
+
+    pub(super) fn point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        let Some(row) = self.rows.get(task) else {
+            return Ok(None);
+        };
+        if row.attempt == 0 || row.due_at < 0 {
+            return Err(StoreError::InvalidRetry(format!(
+                "retry task {task}: invalid attempt or deadline"
+            )));
+        }
+        Ok(Some((row.due_at, row.error.unproved())))
     }
 
     pub(super) fn get(&self, text: &RetryText, task: &str) -> Result<Option<Retry>> {
@@ -351,6 +364,57 @@ mod stream_preflight_tests {
                 assert_eq!(reads.load(Ordering::SeqCst), 1);
                 assert_eq!(begins.load(Ordering::SeqCst), 1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod point_tests {
+    use super::Retries;
+    use orch_core::store::attention::DiagnosticClass;
+    use serde_json::{Value, json};
+
+    fn rows(error: Value, attempt: u32, due_at: i64) -> Retries {
+        serde_json::from_value(json!({
+            "rows": {"t": {"attempt": attempt, "due_at": due_at, "error": error}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_row_classifies_from_its_stored_form_alone() {
+        use DiagnosticClass::{Damaged, UnverifiedBudget, UnverifiedExternal};
+        let hash = "a".repeat(64);
+        for (name, error, unproved) in [
+            ("plain", json!("a".repeat(65_536)), None),
+            // The same text SQLite proves from its widest document.
+            ("widest", json!("\0".repeat(65_536)), None),
+            ("over", json!("a".repeat(65_537)), Some(UnverifiedBudget)),
+            ("blob", json!({"sha256": hash}), Some(UnverifiedExternal)),
+            (
+                "chunked",
+                json!({"sha256": hash, "chunks": [hash]}),
+                Some(UnverifiedExternal),
+            ),
+            (
+                "no chunks",
+                json!({"sha256": hash, "chunks": []}),
+                Some(Damaged),
+            ),
+            ("bad hash", json!({"sha256": "XYZ"}), Some(Damaged)),
+        ] {
+            let retries = rows(error, 1, 10);
+            assert_eq!(retries.point("t").unwrap(), Some((10, unproved)), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_absent_row_and_invalid_scheduling_values_are_told_apart() {
+        let retries = rows(json!("x"), 1, 10);
+        assert_eq!(retries.point("u").unwrap(), None);
+        for (attempt, due_at) in [(0, 10), (1, -1)] {
+            let retries = rows(json!("x"), attempt, due_at);
+            assert!(retries.point("t").is_err(), "{attempt} {due_at}");
         }
     }
 }

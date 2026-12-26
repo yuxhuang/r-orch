@@ -5,6 +5,7 @@ use orch_core::{
     store::{
         Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, Page, PageRequest, ReadSnapshot,
         Record, Result, Revision, Storage, StoreError, UnitOfWork, WriteWork,
+        attention::DiagnosticClass,
         attention::{
             Attention, AttentionCursor, AttentionFacts, AttentionFilter, AttentionPage,
             AttentionWrite, ResolutionReason,
@@ -283,6 +284,9 @@ impl RetryWrite for FaultUnit<'_> {
     }
     fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
         self.unit.get_retry(task)
+    }
+    fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.unit.retry_point(task)
     }
     fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>> {
         self.unit.due_retries(now_ms, limit)

@@ -622,6 +622,126 @@ pub async fn stranded_lease_facts_at_maximum_lengths_round_trip(f: Fixture) {
     assert_eq!(get(s.as_ref(), "p1", row.id).await, Some(row));
 }
 
+/// An exhaustion report: `position` and `count` are outside its subject.
+fn retry_deletion(position: u32, count: u32) -> AttentionFacts {
+    AttentionFacts::RetryDiagnosticDeleted {
+        task: "tsk_1".into(),
+        route: RetryDeletionRoute::ExhaustionCascade,
+        due_at: 10,
+        gate: DeadlineGate::NotApplicable,
+        class: DiagnosticClass::UnverifiedExternal,
+        operation: RetryOperation::Exhaustion {
+            root: "tsk_0".into(),
+            root_revision: 3,
+            position,
+            count,
+        },
+    }
+}
+
+pub async fn an_acknowledgement_resolves_a_retry_deletion(f: Fixture) {
+    let s = f.storage.clone();
+    let row = open(s.as_ref(), "p1", retry_deletion(1, 1), 20).await;
+    assert_eq!(open_items(s.as_ref(), "p1").await, vec![row.clone()]);
+    let copy = row.clone();
+    let done = s
+        .transaction(caller("p1"), Lane::Maintenance, move |u| {
+            for reason in [
+                ResolutionReason::Acknowledged,
+                ResolutionReason::DispatchEnabled,
+            ] {
+                assert!(
+                    u.resolve_attention(copy.id, copy.revision, reason, 30)
+                        .is_err()
+                );
+            }
+            assert_eq!(u.get_attention(copy.id)?, Some(copy.clone()));
+            let done = u.ack_attention(copy.id, copy.revision, 30)?;
+            assert!(u.ack_attention(copy.id, copy.revision, 40).is_err());
+            assert_eq!(u.ack_attention(done.id, done.revision, 40)?, done);
+            Ok(done)
+        })
+        .await
+        .unwrap();
+    assert_eq!(done.revision.get(), 2);
+    assert_eq!(done.acknowledgement.as_ref().unwrap().identity, "owner_1");
+    assert_eq!(done.acknowledgement.as_ref().unwrap().at, 30);
+    assert_eq!(
+        done.resolution,
+        Some(Resolution {
+            reason: ResolutionReason::Acknowledged,
+            at: 30,
+        })
+    );
+    assert_eq!(done.facts, row.facts);
+    assert_eq!(open_items(s.as_ref(), "p1").await, vec![]);
+    assert_eq!(get(s.as_ref(), "p1", row.id).await, Some(done.clone()));
+    assert_eq!(get(s.as_ref(), "p2", row.id).await, None);
+    let resolved = s
+        .read(caller("p1"))
+        .await
+        .unwrap()
+        .read_attention_page(AttentionFilter::Resolved, None, 1000)
+        .await
+        .unwrap();
+    assert_eq!(resolved.items, vec![done]);
+}
+
+pub async fn an_open_equal_subject_retry_deletion_fails_the_whole_unit(f: Fixture) {
+    let s = f.storage;
+    let first = open(s.as_ref(), "p1", retry_deletion(1, 1), 20).await;
+    for later in [retry_deletion(1, 1), retry_deletion(2, 9)] {
+        let result = s
+            .transaction(caller("p1"), Lane::Maintenance, move |u| {
+                u.create(Entity::Config(ConfigEntry {
+                    key: "synthetic".into(),
+                    value: "value".into(),
+                }))?;
+                u.open_attention(&later, 30)
+            })
+            .await;
+        assert!(matches!(result, Err(StoreError::InvalidAttention(_))));
+        let snapshot = s.read(caller("p1")).await.unwrap();
+        assert_eq!(
+            snapshot.get(EntityKind::Config, "synthetic").await.unwrap(),
+            None
+        );
+        assert_eq!(open_items(s.as_ref(), "p1").await, vec![first.clone()]);
+    }
+    // A resolved equal subject permits a distinct event.
+    let copy = first.clone();
+    s.transaction(caller("p1"), Lane::Maintenance, move |u| {
+        u.ack_attention(copy.id, copy.revision, 40)
+    })
+    .await
+    .unwrap();
+    let second = open(s.as_ref(), "p1", retry_deletion(1, 1), 50).await;
+    assert!(second.id > first.id);
+}
+
+pub async fn a_retry_deletion_survives_restore_and_expires_after_the_cutoff(f: Fixture) {
+    let s = f.storage.clone();
+    let row = open(s.as_ref(), "p1", retry_deletion(1, 2), 20).await;
+    let done = s
+        .transaction(caller("p1"), Lane::Maintenance, move |u| {
+            assert_eq!(u.expire_attention(i64::MAX, 1000)?, 0);
+            u.ack_attention(row.id, row.revision, 30)
+        })
+        .await
+        .unwrap();
+    f.restore.restore_to_lineage("restored").await;
+    assert_eq!(get(s.as_ref(), "p1", done.id).await, Some(done.clone()));
+    let id = done.id;
+    s.transaction(caller("p1"), Lane::Maintenance, move |u| {
+        assert_eq!(u.expire_attention(30, 1000)?, 0);
+        assert_eq!(u.expire_attention(31, 1000)?, 1);
+        assert_eq!(u.get_attention(id)?, None);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
 macro_rules! attention_suite {
     ($module:ident, $factory:path) => {
         mod $module {
@@ -650,6 +770,9 @@ macro_rules! attention_suite {
             case!(stranded_lease_ack_consumes_and_nothing_resolves_or_expires_it);
             case!(stranded_lease_dedupe_keeps_the_first_attribution);
             case!(stranded_lease_facts_at_maximum_lengths_round_trip);
+            case!(an_acknowledgement_resolves_a_retry_deletion);
+            case!(an_open_equal_subject_retry_deletion_fails_the_whole_unit);
+            case!(a_retry_deletion_survives_restore_and_expires_after_the_cutoff);
         }
     };
 }

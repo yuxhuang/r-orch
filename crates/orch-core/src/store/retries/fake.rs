@@ -200,6 +200,20 @@ impl RetryState {
         Arc::make_mut(&mut self.rows).remove(task).is_some()
     }
 
+    /// Backed text is not resolved: it is unproved, not read.
+    pub(crate) fn point(&self, task: &str) -> Option<(i64, Option<DiagnosticClass>)> {
+        self.rows.get(task).map(|row| {
+            let unproved = if row.backing.is_some() {
+                Some(DiagnosticClass::UnverifiedExternal)
+            } else if row.retry.error.len() > MAX_RETRY_ERROR_BYTES {
+                Some(DiagnosticClass::UnverifiedBudget)
+            } else {
+                None
+            };
+            (row.retry.due_at, unproved)
+        })
+    }
+
     pub fn get(&self, task: &str) -> Result<Option<Retry>> {
         self.rows.get(task).map(|r| self.resolve(r)).transpose()
     }

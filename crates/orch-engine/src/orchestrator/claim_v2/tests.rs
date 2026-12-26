@@ -1,4 +1,5 @@
 use super::*;
+use orch_core::store::attention::{Attention, AttentionFacts, AttentionFilter, DiagnosticClass};
 use orch_core::store::fake::FakeStorage;
 use orch_core::store::leases::{ClaimOutcome, NewLease};
 use orch_core::store::retries::Retry;
@@ -1882,4 +1883,232 @@ async fn reservations_preserve_caller_and_isolate_projects_in_memory() {
 async fn reservations_preserve_caller_and_isolate_projects_on_files() {
     let root = tempfile::tempdir().unwrap();
     project_and_caller(&FileStorage::new(root.path())).await;
+}
+
+async fn attention(storage: &dyn Storage) -> Vec<Attention> {
+    storage
+        .read(caller())
+        .await
+        .expect("snapshot")
+        .read_attention_page(AttentionFilter::All, None, 1000)
+        .await
+        .expect("attention")
+        .items
+}
+
+/// Make the selected task's diagnostic too long for any adapter to prove it
+/// readable from its row.
+async fn lengthen_retry(storage: &dyn Storage) {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let mut retry = unit.get_retry("task-selected")?.expect("row");
+            retry.error = "x".repeat(65_537);
+            unit.put_retry(&retry)
+        })
+        .await
+        .expect("long diagnostic");
+}
+
+/// A claim that deletes an unproved diagnostic reports it in the same unit; a
+/// unit that fails writes neither, and a repeat finds nothing left to report.
+async fn unproved_retry_claim(storage: &dyn Storage, mode: Mode, class: DiagnosticClass) {
+    let revision = seed_retrying(storage, 2, DUE).await;
+    lengthen_retry(storage).await;
+    let before = retry_state(storage).await;
+    let failed: Result<()> = storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            let claimed = reserve(unit, rerun_request(revision), mode)?;
+            assert!(matches!(claimed, ClaimResult::Reserved { .. }));
+            Err(StoreError::CounterExhausted)
+        })
+        .await;
+    assert!(failed.is_err());
+    assert_eq!(retry_state(storage).await, before);
+    assert_eq!(attention(storage).await, vec![]);
+
+    let attempt_claim = || {
+        storage.transaction(caller(), Lane::Claims, move |unit| {
+            reserve(unit, rerun_request(revision), mode)
+        })
+    };
+    let ClaimResult::Reserved { task, lease, .. } = attempt_claim().await.expect("claim") else {
+        panic!("reservation refused");
+    };
+    let Entity::Task(task) = task.entity else {
+        panic!("task")
+    };
+    let (route, gate) = match mode {
+        Mode::DueRetry => (RetryDeletionRoute::StandaloneDue, DeadlineGate::Elapsed),
+        Mode::Automatic => (RetryDeletionRoute::LocalClaim, DeadlineGate::Elapsed),
+        _ => (RetryDeletionRoute::LocalClaim, DeadlineGate::Bypassed),
+    };
+    let rows = attention(storage).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].opened_at, DUE);
+    assert_eq!(
+        rows[0].facts,
+        AttentionFacts::RetryDiagnosticDeleted {
+            task: "task-selected".into(),
+            route,
+            due_at: DUE,
+            gate,
+            class,
+            operation: RetryOperation::Claim {
+                run: "run-selected".into(),
+                attempt: task.attempts,
+                epoch: lease.epoch,
+            },
+        }
+    );
+    assert!(!matches!(
+        attempt_claim().await,
+        Ok(ClaimResult::Reserved { .. })
+    ));
+    assert_eq!(attention(storage).await, rows);
+}
+
+async fn unproved_retry_remote_claim(storage: &dyn Storage, class: DiagnosticClass) {
+    let revision = seed_retrying(storage, 2, DUE).await;
+    lengthen_retry(storage).await;
+    let projection: orch_domain::Agent = serde_json::from_value(serde_json::json!({
+        "id": "agent-remote@peer", "name": "remote", "adapter": "shell", "status": "idle",
+        "config": {}, "stats": {"tasks_completed": 0, "tasks_failed": 0,
+            "total_runs": 0, "total_runtime_ms": 0}
+    }))
+    .expect("synthetic projection");
+    let request = RemoteClaimRequest {
+        task_id: "task-selected".into(),
+        task_revision: revision,
+        agent_id: projection.id.clone(),
+        run_id: "run-selected".into(),
+        now_ms: DUE,
+        prompt: String::new(),
+        workspace_path: String::new(),
+    };
+    let claimed = storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            reserve_remote(unit, request, &projection, false)
+        })
+        .await
+        .expect("remote claim");
+    let ClaimResult::Reserved { lease, .. } = claimed else {
+        panic!("reservation refused: {claimed:?}");
+    };
+    let rows = attention(storage).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].facts,
+        AttentionFacts::RetryDiagnosticDeleted {
+            task: "task-selected".into(),
+            route: RetryDeletionRoute::OutboundClaim,
+            due_at: DUE,
+            gate: DeadlineGate::Elapsed,
+            class,
+            operation: RetryOperation::Claim {
+                run: "run-selected".into(),
+                attempt: 3,
+                epoch: lease.epoch,
+            },
+        }
+    );
+}
+
+async fn readable_retry_claim(storage: &dyn Storage) {
+    let revision = seed_retrying(storage, 2, DUE).await;
+    let claimed = claim_due_retry(storage, caller(), rerun_request(revision))
+        .await
+        .expect("claim");
+    assert!(matches!(claimed, ClaimResult::Reserved { .. }));
+    assert_eq!(
+        storage
+            .read(caller())
+            .await
+            .expect("snapshot")
+            .read_retry("task-selected")
+            .await
+            .expect("retry"),
+        None
+    );
+    assert_eq!(attention(storage).await, vec![]);
+}
+
+/// Removes every file under `root` named `name`, as an object file is named by
+/// its content hash, and returns how many it removed.
+fn remove_object(root: &std::path::Path, name: &str) -> usize {
+    let mut removed = 0;
+    for entry in std::fs::read_dir(root).expect("directory") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        if entry.file_type().expect("type").is_dir() {
+            removed += remove_object(&path, name);
+        } else if entry.file_name() == name {
+            std::fs::remove_file(path).expect("remove object");
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// The claim needs only the row, so a diagnostic whose object is gone neither
+/// holds the task nor is claimed to be damaged.
+async fn missing_object_does_not_hold_the_claim(storage: &dyn Storage, root: &std::path::Path) {
+    let revision = seed_retrying(storage, 2, DUE).await;
+    lengthen_retry(storage).await;
+    let diagnostic = orch_infra::blob::BlobHash::of("x".repeat(65_537).as_bytes()).to_string();
+    assert_eq!(remove_object(root, &diagnostic), 1);
+    let view = storage.read(caller()).await.expect("snapshot");
+    assert!(view.read_retry("task-selected").await.is_err());
+    drop(view);
+    let claimed = claim_due_retry(storage, caller(), rerun_request(revision))
+        .await
+        .expect("claim");
+    assert!(matches!(claimed, ClaimResult::Reserved { .. }));
+    let rows = attention(storage).await;
+    assert!(matches!(
+        rows.as_slice(),
+        [Attention {
+            facts: AttentionFacts::RetryDiagnosticDeleted {
+                class: DiagnosticClass::UnverifiedExternal,
+                ..
+            },
+            ..
+        }]
+    ));
+}
+
+#[tokio::test]
+async fn an_unproved_retry_is_reported_with_its_claim_in_memory() {
+    for mode in [Mode::DueRetry, Mode::Automatic, Mode::Explicit] {
+        // The plain fake keeps every text inline, so length alone decides.
+        unproved_retry_claim(
+            &FakeStorage::default(),
+            mode,
+            DiagnosticClass::UnverifiedBudget,
+        )
+        .await;
+    }
+    unproved_retry_remote_claim(&FakeStorage::default(), DiagnosticClass::UnverifiedBudget).await;
+    readable_retry_claim(&FakeStorage::default()).await;
+}
+
+#[tokio::test]
+async fn an_unproved_retry_is_reported_with_its_claim_on_files() {
+    for mode in [Mode::DueRetry, Mode::Automatic, Mode::Explicit] {
+        let root = tempfile::tempdir().unwrap();
+        let storage = FileStorage::new(root.path());
+        unproved_retry_claim(&storage, mode, DiagnosticClass::UnverifiedExternal).await;
+        let reported = attention(&storage).await;
+        drop(storage);
+        assert_eq!(attention(&FileStorage::new(root.path())).await, reported);
+    }
+    let root = tempfile::tempdir().unwrap();
+    unproved_retry_remote_claim(
+        &FileStorage::new(root.path()),
+        DiagnosticClass::UnverifiedExternal,
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    readable_retry_claim(&FileStorage::new(root.path())).await;
+    let root = tempfile::tempdir().unwrap();
+    missing_object_does_not_hold_the_claim(&FileStorage::new(root.path()), root.path()).await;
 }

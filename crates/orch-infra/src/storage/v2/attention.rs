@@ -28,6 +28,17 @@ impl AttentionRows {
                 ));
             }
             row.facts.validate(project, row.opened_at)?;
+            // A retry deletion is acknowledged and resolved together, at one
+            // time, or neither.
+            let retry_deletion = row.facts.kind() == AttentionKind::RetryDiagnosticDeleted;
+            if retry_deletion
+                && row.acknowledgement.as_ref().map(|ack| ack.at)
+                    != row.resolution.as_ref().map(|resolution| resolution.at)
+            {
+                return Err(StoreError::InvalidAttention(
+                    "retry deletion acknowledgement and resolution differ".into(),
+                ));
+            }
             if let Some(ack) = &row.acknowledgement {
                 check_id(&ack.identity)?;
                 if ack.at < row.opened_at {
@@ -35,7 +46,9 @@ impl AttentionRows {
                 }
             }
             if let Some(resolved) = &row.resolution {
-                resolved.reason.validate(row.facts.kind())?;
+                if !(retry_deletion && resolved.reason == ResolutionReason::Acknowledged) {
+                    resolved.reason.validate(row.facts.kind())?;
+                }
                 if resolved.at < row.opened_at {
                     return Err(StoreError::InvalidAttention(
                         "resolution before open".into(),
@@ -106,6 +119,11 @@ impl AttentionRows {
                 && row.facts.kind() == facts.kind()
                 && row.facts.subject_id() == facts.subject_id()
             {
+                if facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+                    return Err(StoreError::InvalidAttention(
+                        "an open retry deletion already has this subject".into(),
+                    ));
+                }
                 return Ok((row.clone(), false));
             }
         }
@@ -158,6 +176,12 @@ impl AttentionRows {
             identity: identity.to_owned(),
             at,
         });
+        if changed.facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+            changed.resolution = Some(Resolution {
+                reason: ResolutionReason::Acknowledged,
+                at,
+            });
+        }
         self.rows.insert(id, changed.clone());
         Ok((changed, true))
     }
@@ -478,6 +502,47 @@ mod tests {
             at: 30,
         });
         assert!(table.validate("p1").is_err());
+    }
+
+    #[test]
+    fn a_persisted_retry_deletion_stored_half_settled_is_refused() {
+        let facts = AttentionFacts::RetryDiagnosticDeleted {
+            task: "tsk_1".into(),
+            route: RetryDeletionRoute::LiveFinish,
+            due_at: 10,
+            gate: DeadlineGate::NotApplicable,
+            class: DiagnosticClass::Damaged,
+            operation: RetryOperation::Finish {
+                run: "run_1".into(),
+                epoch: Some(1),
+            },
+        };
+        let ack = |at| Acknowledgement {
+            identity: "owner_1".into(),
+            at,
+        };
+        let done = |reason, at| Resolution { reason, at };
+        use ResolutionReason::{Acknowledged, DispatchEnabled};
+        for (acknowledgement, resolution, accepted) in [
+            (None, None, true),
+            (Some(ack(30)), Some(done(Acknowledged, 30)), true),
+            (Some(ack(30)), None, false),
+            (None, Some(done(Acknowledged, 30)), false),
+            (Some(ack(30)), Some(done(Acknowledged, 31)), false),
+            (Some(ack(30)), Some(done(DispatchEnabled, 30)), false),
+        ] {
+            let mut table = AttentionRows::default();
+            let (row, _) = table.open("p1", &facts, 20).unwrap();
+            let stored = table.rows.get_mut(&row.id).unwrap();
+            stored.acknowledgement = acknowledgement;
+            stored.resolution = resolution;
+            assert_eq!(
+                table.validate("p1").is_ok(),
+                accepted,
+                "{:?}",
+                table.get(row.id)
+            );
+        }
     }
 
     #[test]

@@ -1,10 +1,15 @@
 use super::*;
 use crate::container::diagnostic_fixture::Fixture;
+use orch_core::store::attention::{
+    Attention, AttentionFacts, AttentionFilter, DeadlineGate, DiagnosticClass, RetryDeletionRoute,
+    RetryOperation,
+};
 use orch_core::store::{
     Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot,
     Record, Storage, StorageExt, StoreError, WriteWork,
 };
 use orch_domain::{OrchestratorEvent, TaskStatus};
+use sha2::Digest;
 fn caller() -> Caller {
     Caller {
         project: "p".into(),
@@ -891,6 +896,262 @@ async fn a_last_attempt_finish_refused_late_publishes_nothing_and_its_retry_appl
             "{case}: a replayed finish publishes nothing more"
         );
         owner.shutdown().await.unwrap();
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+// ── Retry deletion reports ──
+
+async fn attention(storage: &dyn Storage) -> Vec<Attention> {
+    storage
+        .read(caller())
+        .await
+        .unwrap()
+        .read_attention_page(AttentionFilter::All, None, 1000)
+        .await
+        .unwrap()
+        .items
+}
+
+#[tokio::test]
+async fn an_exhaustion_reports_each_unproved_retry_it_deletes_on_every_store() {
+    for (kind, class) in [
+        // The plain fake keeps every text inline, so length alone decides.
+        ("memory", DiagnosticClass::UnverifiedBudget),
+        ("file", DiagnosticClass::UnverifiedExternal),
+        ("sqlite", DiagnosticClass::UnverifiedExternal),
+    ] {
+        let f = Fixture::new(kind).await;
+        let root = f
+            .storage
+            .transaction(caller(), Lane::Entities, |u| {
+                let mut root = orch_core::test_support::make_task();
+                root.id = "root".into();
+                root.status = TaskStatus::Retrying;
+                root.assignee = None;
+                root.attempts = 3;
+                root.max_attempts = 3;
+                let row = u.create(Entity::Task(Box::new(root.clone())))?;
+                for id in ["long", "short", "none"] {
+                    let mut task = root.clone();
+                    task.id = id.into();
+                    task.status = TaskStatus::Todo;
+                    task.attempts = 0;
+                    task.depends_on = vec!["root".into()];
+                    u.create(Entity::Task(Box::new(task)))?;
+                }
+                let long = "x".repeat(65_537);
+                for (task, error) in [("root", &long), ("long", &long), ("short", &"ok".into())] {
+                    u.put_retry(&orch_core::store::retries::Retry {
+                        task: task.into(),
+                        attempt: 4,
+                        due_at: 1000,
+                        error: error.clone(),
+                    })?;
+                }
+                Ok(row)
+            })
+            .await
+            .unwrap();
+        assert!(
+            super::permanent_failure::exhausted(
+                &LateFailure(f.storage.clone()),
+                caller(),
+                root.clone(),
+                "budget exhausted".into(),
+                2000
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(attention(f.storage.as_ref()).await, vec![], "{kind}");
+
+        super::permanent_failure::exhausted(
+            f.storage.as_ref(),
+            caller(),
+            root.clone(),
+            "budget exhausted".into(),
+            2000,
+        )
+        .await
+        .unwrap();
+        let report = |task: &str, route, position| AttentionFacts::RetryDiagnosticDeleted {
+            task: task.into(),
+            route,
+            due_at: 1000,
+            gate: DeadlineGate::NotApplicable,
+            class,
+            operation: RetryOperation::Exhaustion {
+                root: "root".into(),
+                root_revision: root.revision.get(),
+                position,
+                count: 2,
+            },
+        };
+        let rows = attention(f.storage.as_ref()).await;
+        assert_eq!(
+            rows.iter().map(|r| r.facts.clone()).collect::<Vec<_>>(),
+            [
+                report("root", RetryDeletionRoute::ExhaustionRoot, 1),
+                report("long", RetryDeletionRoute::ExhaustionCascade, 2),
+            ],
+            "{kind}"
+        );
+        assert!(rows.iter().all(|r| r.opened_at == 2000), "{kind}");
+        let view = f.storage.read(caller()).await.unwrap();
+        for id in ["root", "long", "short"] {
+            assert_eq!(view.read_retry(id).await.unwrap(), None, "{kind}: {id}");
+        }
+        drop(view);
+        assert!(
+            super::permanent_failure::exhausted(
+                f.storage.as_ref(),
+                caller(),
+                root,
+                "budget exhausted".into(),
+                2000
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(attention(f.storage.as_ref()).await, rows, "{kind}");
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+/// Asks the unit's own commit evidence over a fresh snapshot, as a writer does
+/// after an unknown commit. `refuse` fails the unit after its last write.
+struct AskEvidence {
+    inner: Arc<dyn Storage>,
+    refuse: bool,
+    answers: std::sync::Mutex<Vec<orch_core::store::Result<bool>>>,
+}
+#[async_trait::async_trait]
+impl Storage for AskEvidence {
+    async fn read(&self, c: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(c).await
+    }
+    async fn write(&self, c: Caller, l: Lane, w: WriteWork) -> orch_core::store::Result<()> {
+        self.inner.write(c, l, w).await
+    }
+    async fn write_daemon_owned(
+        &self,
+        c: Caller,
+        l: Lane,
+        w: WriteWork,
+        e: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        let refuse = self.refuse;
+        let result = self
+            .inner
+            .write_daemon_owned(
+                c.clone(),
+                l,
+                Box::new(move |u| {
+                    w(u)?;
+                    if refuse {
+                        return Err(StoreError::Backend(orch_core::Error::other(
+                            "injected after the last write",
+                        )));
+                    }
+                    Ok(())
+                }),
+                e.clone(),
+            )
+            .await;
+        let view = self.inner.read(c).await?;
+        let answer = e.committed(view.as_ref()).await;
+        self.answers.lock().unwrap().push(answer);
+        result
+    }
+}
+
+/// The settlement answers for a rollback and for a commit although the
+/// diagnostic cannot be read: it never opens one.
+#[tokio::test]
+async fn an_exhaustion_settles_without_opening_a_damaged_diagnostic_on_every_store() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let text = "x".repeat(65_537);
+        let error = text.clone();
+        let root = f
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let mut root = orch_core::test_support::make_task();
+                root.id = "root".into();
+                root.status = TaskStatus::Retrying;
+                root.assignee = None;
+                root.attempts = 3;
+                root.max_attempts = 3;
+                let row = u.create(Entity::Task(Box::new(root)))?;
+                u.put_retry(&orch_core::store::retries::Retry {
+                    task: "root".into(),
+                    attempt: 4,
+                    due_at: 1000,
+                    error,
+                })?;
+                Ok(row)
+            })
+            .await
+            .unwrap();
+        // The plain fake holds the text inline: it has no object to lose.
+        if kind != "memory" {
+            let name = format!("{:x}", sha2::Sha256::digest(text.as_bytes()));
+            let mut dirs = vec![f.root.path().to_path_buf()];
+            let mut removed = 0;
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        dirs.push(entry.path());
+                    } else if entry.file_name() == name.as_str() {
+                        std::fs::remove_file(entry.path()).unwrap();
+                        removed += 1;
+                    }
+                }
+            }
+            assert_eq!(removed, 1, "{kind}");
+            let view = f.storage.read(caller()).await.unwrap();
+            assert!(view.read_retry("root").await.is_err(), "{kind}");
+        }
+        for refuse in [true, false] {
+            let storage = AskEvidence {
+                inner: f.storage.clone(),
+                refuse,
+                answers: Default::default(),
+            };
+            let result = super::permanent_failure::exhausted(
+                &storage,
+                caller(),
+                root.clone(),
+                "budget exhausted".into(),
+                2000,
+            )
+            .await;
+            assert_eq!(result.is_err(), refuse, "{kind}");
+            let answers = storage.answers.into_inner().unwrap();
+            assert!(
+                matches!(answers.as_slice(), [Ok(committed)] if *committed != refuse),
+                "{kind} {refuse}: {answers:?}"
+            );
+            let held = f
+                .storage
+                .transaction(caller(), Lane::Entities, |u| {
+                    Ok(u.retry_point("root")?.is_some())
+                })
+                .await
+                .unwrap();
+            assert_eq!(held, refuse, "{kind}");
+            assert_eq!(
+                attention(f.storage.as_ref()).await.len(),
+                usize::from(!refuse),
+                "{kind} {refuse}"
+            );
+        }
         if let Some(sql) = &f.sqlite {
             sql.close().await.unwrap();
         }

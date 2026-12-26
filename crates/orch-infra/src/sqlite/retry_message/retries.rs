@@ -2,6 +2,7 @@
 //! task id as bytes. Rows are project-local: another project's row is absent.
 
 use orch_core::store::Caller;
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage, check_limit};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -98,6 +99,49 @@ fn next_chunk(
     }))
 }
 
+/// The most stored bytes a point read gives the inline decoder. The largest
+/// inline document the writer makes is 393,235 bytes (65,536 NUL bytes, six
+/// each once escaped, and the wrapper).
+const INLINE_PROOF_BYTES: i64 = 393_280;
+
+/// The version a document names, whatever else it holds.
+#[derive(serde::Deserialize)]
+struct Version {
+    v: u64,
+}
+
+/// A document naming a version this binary does not read may have any shape, so
+/// failing to decode it demonstrates no defect.
+fn names_an_unread_version(document: &str) -> bool {
+    document.trim_start().starts_with('{')
+        && serde_json::from_str::<Version>(document).is_ok_and(|found| !matches!(found.v, 1 | 2))
+}
+
+/// What the stored document alone proves. No object is opened.
+fn unproved(stored: Option<Vec<u8>>, length: Option<i64>) -> Option<DiagnosticClass> {
+    let Some(bytes) = stored else {
+        // No value at all is a defect. A long one was not fetched.
+        return Some(match length {
+            Some(_) => DiagnosticClass::UnverifiedBudget,
+            None => DiagnosticClass::Damaged,
+        });
+    };
+    let Ok(document) = std::str::from_utf8(&bytes) else {
+        return Some(DiagnosticClass::Damaged);
+    };
+    match text::parse(document) {
+        Ok(Stored::Inline(_)) => None,
+        Ok(Stored::Blob(_)) => Some(DiagnosticClass::UnverifiedExternal),
+        Err(text::TextError::Corrupt("format version")) => {
+            Some(DiagnosticClass::UnverifiedRepresentation)
+        }
+        Err(_) if names_an_unread_version(document) => {
+            Some(DiagnosticClass::UnverifiedRepresentation)
+        }
+        Err(_) => Some(DiagnosticClass::Damaged),
+    }
+}
+
 const COLUMNS: &str = "task_id,attempt,due_at,length(CAST(error AS BLOB)),
     CASE WHEN length(CAST(error AS BLOB)) <= ?2 THEN error END";
 
@@ -180,6 +224,42 @@ impl<'a> RetryReader<'a> {
             )
             .optional()?;
         Ok(self.hydrate(found.into_iter().collect())?.pop())
+    }
+
+    /// One row's deadline and what is proved about its diagnostic. The value is
+    /// fetched only within [`INLINE_PROOF_BYTES`]; no object is opened and no
+    /// chunk row is read.
+    pub(in crate::sqlite) fn retry_point(
+        &self,
+        task: &str,
+    ) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT attempt,due_at,octet_length(error),
+                    CASE WHEN octet_length(error) <= ?2 THEN CAST(error AS BLOB) END
+                 FROM retry_queue WHERE project_id=?1 AND task_id=?3",
+                params![self.project, INLINE_PROOF_BYTES, task],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((attempt, due_at, length, stored)) = found else {
+            return Ok(None);
+        };
+        if u32::try_from(attempt).map_or(true, |attempt| attempt == 0) {
+            return Err(corrupt("retry attempt"));
+        }
+        if due_at < 0 {
+            return Err(corrupt("retry deadline"));
+        }
+        Ok(Some((due_at, unproved(stored, length))))
     }
 
     /// Rows with `due_at <= now_ms`, earliest first, ties by task id.
@@ -720,6 +800,14 @@ impl<'a, 'conn> Retries<'a, 'conn> {
     pub(in crate::sqlite) fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
         self.active()?;
         self.reader().read_retry(task)
+    }
+
+    pub(in crate::sqlite) fn retry_point(
+        &self,
+        task: &str,
+    ) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.active()?;
+        self.reader().retry_point(task)
     }
 
     pub(in crate::sqlite) fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>> {

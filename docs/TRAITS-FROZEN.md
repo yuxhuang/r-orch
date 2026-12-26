@@ -1641,6 +1641,42 @@ fn execute_observing_items(
   release dependency. [#123](https://github.com/yuxhuang/r-orch/issues/123)
   remains open.
 
+### Amendment 8 — retry deletion reporting (issue 876)
+
+The [spec](specs/2026-11-20-sqlite-storage.md#paged-retry-dispatch-and-deletion-reporting)
+owns the behaviour. The owner approved the single added frozen method, `RetryWrite::retry_point`, on
+2026-12-26. The declarations below also specify the inactive retry-deletion attention facts.
+
+```rust
+// store::retries::RetryWrite. Required; no adapter defaults it.
+// `None` is no row. The pair is the deadline and, for a diagnostic not proved
+// readable, its class. It opens no diagnostic object.
+fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>>;
+
+// store::attention
+pub enum RetryDeletionRoute { StandaloneDue, LocalClaim, OutboundClaim, ExhaustionRoot,
+                              ExhaustionCascade, LiveFinish, RecoveredFinish }
+pub enum DeadlineGate { Elapsed, Bypassed, NotApplicable }
+pub enum DiagnosticClass { Damaged, UnverifiedExternal, UnverifiedBudget, UnverifiedRepresentation }
+pub enum RetryOperation {                     // tagged by "kind"
+    Claim { run: String, attempt: u32, epoch: u64 },
+    Exhaustion { root: String, root_revision: u64, position: u32, count: u32 },
+    Finish { run: String, epoch: Option<u64> },
+}
+// New members: AttentionKind::RetryDiagnosticDeleted;
+// AttentionFacts::RetryDiagnosticDeleted { task: String, route: RetryDeletionRoute, due_at: i64,
+//     gate: DeadlineGate, class: DiagnosticClass, operation: RetryOperation };
+// ResolutionReason::Acknowledged.
+```
+
+- `task` and the `run` or `root` of an operation are a checked id of at most 64 bytes, or `sha256:` and
+  the 64 lowercase hex digits of its SHA-256. `AttentionFacts::validate` refuses any other form.
+- `open_attention` returns `InvalidAttention` when an item of this kind is already open with an equal
+  subject. Other kinds keep returning the open item.
+- `ack_attention` on this kind also resolves it, with reason `Acknowledged` and the same time, in one
+  revision step. `ResolutionReason::validate`, and so `resolve_attention`, refuses `Acknowledged` for
+  every kind. An adapter refuses a stored item of this kind that has one half without the other.
+
 ---
 
 ## Deviations from ARCHITECTURE §5, and why

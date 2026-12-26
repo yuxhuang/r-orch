@@ -5,8 +5,8 @@
 //! kind, is daemon-wide, so a project's reading never holds it: an answer about
 //! the daemon reads the empty project too, in a session of its own.
 //!
-//! Retry deletion reports are not covered. The port has no such kind yet (#876),
-//! so a reading says nothing about their count or their listing.
+//! Retry deletion reports count as open items like any other. A reading has no
+//! count or listing of their own for them yet (#876).
 
 use std::ops::Deref;
 
@@ -17,8 +17,8 @@ use orch_core::store::{ReadSnapshot, Result, StoreError};
 
 use super::progress::MAX_RESTARTS;
 
-/// What a completed walk of one scope's open items found. It holds nothing about
-/// retry deletion reports (#876).
+/// What a completed walk of one scope's open items found. It does not count
+/// retry deletion reports apart (#876).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OpenItems {
     pub(super) open: u64,
