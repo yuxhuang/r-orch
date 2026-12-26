@@ -8,6 +8,8 @@ use orch_proto::frame::{MAX_FRAME_BYTES, PartFrame, limits};
 use orch_proto::ndjson;
 use orch_proto::v3::response::OkFrame3;
 use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::OwnedSemaphorePermit;
 
 /// A read's result, ready to send. It holds no frame that cannot be sent.
 #[derive(Debug)]
@@ -16,6 +18,7 @@ pub struct ReadReply {
     frame: OkFrame3,
     /// That frame is over the line bound, so the result goes in parts.
     streamed: bool,
+    charge: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 /// Whether `frame` is one line of at most [`MAX_FRAME_BYTES`].
@@ -43,7 +46,20 @@ impl ReadReply {
         if streamed && frame.ok.get().len() > MAX_STREAMED_RESULT_BYTES {
             return Err(too_large(&entity()));
         }
-        Ok(Self { frame, streamed })
+        Ok(Self {
+            frame,
+            streamed,
+            charge: None,
+        })
+    }
+
+    pub(crate) fn with_charge(mut self, charge: Option<OwnedSemaphorePermit>) -> Self {
+        self.charge = charge.map(Arc::new);
+        self
+    }
+
+    pub(crate) fn charge(&self) -> Option<Arc<OwnedSemaphorePermit>> {
+        self.charge.clone()
     }
 
     /// The lines to write, each with its LF: any parts, then one terminal
