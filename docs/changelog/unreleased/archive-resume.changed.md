@@ -1,0 +1,1 @@
+Add an inactive restart preflight for continuing an archive-import recovery: under the data directory lock it verifies the unfinished import, removes leftover temporary marker files between two syncs and rewrites the recovery record before anything further may act.

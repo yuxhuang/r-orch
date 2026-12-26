@@ -10,8 +10,8 @@
 //! record already stands. What a failure before the marker leaves is unmarked
 //! scratch, whose reclamation (R115) is not built.
 use super::{
-    Command,
-    binding::{self, Found, Observed, Selection},
+    Command, LayoutRead,
+    binding::{self, Found, Observed, Selection, Verified},
     record::{self, BootId, Expected, Identity, Place, Record},
 };
 use crate::{
@@ -181,6 +181,18 @@ pub(super) fn rebind_at(
     // Every check of recovery, under the boot rule and with no drift passed over.
     let verified = binding::verify_with_boot(selection, Command::Continue, || Ok(boot_id.clone()))?
         .ok_or_else(|| refused("no import is unfinished"))?;
+    rewrite(selection, verified, boot_id, staged, gate).map(|(_, record)| record)
+}
+
+/// Rewrite the record from a verification made under the same lock and boot.
+/// The layout that was verified comes back with it.
+pub(super) fn rewrite(
+    selection: &Selection<'_>,
+    verified: Verified,
+    boot_id: BootId,
+    staged: &Staged<'_>,
+    gate: Gate<'_>,
+) -> Result<(LayoutRead, Record)> {
     let publishing = verified.layout.marker.direction() == ArchiveDirection::Discovery;
     if !publishing && (staged.project_record.is_some() || staged.pointer.is_some()) {
         return Err(refused("nothing is staged before the discovery transition"));
@@ -217,9 +229,10 @@ pub(super) fn rebind_at(
         if now != checked {
             return Err(changed());
         }
+        selection.data.check_lock_names().map_err(refused)?;
         check_scratch_name(root, &verified.scratch)
     })?;
-    Ok(record)
+    Ok((verified.layout, record))
 }
 
 /// What one discovery name is recorded to hold after a rewrite. `recorded` and
