@@ -6523,8 +6523,8 @@ stated here and none is ruled out:
 
 | What the next start finds | What follows |
 |---|---|
-| A restore's marker that fails its check, because its name survived and its bytes did not | It fails closed: nothing starts, both commands refuse, and the owner recovers by hand as the RUNBOOK is to say (T26). That publishing a marker "cannot leave such a file" is true of a stop of the process only |
-| A temporary marker file, a staging directory or an empty `pre-restore` directory, and no marker | Scratch: removed unread, as after a stop in step 2 or step 3 of a restore |
+| A restore's marker that fails its check, because its name survived and its bytes did not | It fails closed. Nothing starts and both commands refuse. See the [archive marker](#archive-marker) for unknown-number guidance and T26's separate archive procedure. Whole-marker publication describes process stops only |
+| A temporary marker file, a staging directory or an empty `pre-restore` directory, and no marker | Ordinary restore scratch is removed unread. The archive importer alone reclaims [private archive scratch](#archive-import-destination-and-recovery) |
 | Members that a restore had moved, and no marker, because the marker's own rename did not survive and later renames did | Not recognised. No check of a start tells this state from an ordinary one, and this spec adds none: a start is not refused. It is excluded only as far as the platform keeps on the medium what its syncs reported, in the order in which they reported it. The way back is by hand, from the `pre-restore` directory or from the backup |
 | A stop's record that is absent, or that is the earlier version | The ranges of that stop are lost with no record, as for a daemon that was killed |
 | A stop's record that fails its check | Removed and counted (R139). Its ranges are lost, and the count is all that is left of them |
@@ -9854,18 +9854,24 @@ to the admitted digest. Before the marker, restore staging
 checks the database with `quick_check` and the foreign-key check and matches the extracted blobs
 against its registrations. The R29, R34, R78, R107 and R117 checks keep their places.
 
-Under the lock, a later import may retire at most one proven unmarked scratch candidate. Confirm
+Under the lock, a later import must retire proven unmarked scratch at the one reserved location. Confirm
 identity and ownership and check the names and entry count before removing any name, without
 reading payload contents. Bound the work by the layout and at most 1,114,382 entries, allowing the
-archive entries, two scratch roots and up to eight fixed recovery records. Leave everything in
-place and report a refusal if the bound is exceeded, there is a second candidate, a marker exists
-or an entry is unknown or unverifiable. See [Archive import destination and recovery](#archive-import-destination-and-recovery).
+archive entries, two scratch roots in the cleanup accounting and up to eight fixed recovery
+records. Refuse and preserve scratch if the bound is exceeded, the marker lookup does not establish
+absence, or an entry is unknown or unverifiable. See [Archive import destination and recovery](#archive-import-destination-and-recovery).
 
 #### Archive import destination and recovery
 
+This contract applies R115's archive rules at the R138 recovery boundary. It supplies the archive
+exceptions to the ordinary R138 marker, abandonment and scratch rules. Plain restore recovery
+comes first. Archive import may publish its first marker only once archive recovery is complete
+and qualified, including the [archive import proof plan](../plans/2026-11-20-sqlite-storage.md#archive-import-proof-plan).
+
 1. **Admit the destination.** Resolve and authorize the destination project, data home and data
    directory from local owner input and discovery (R33, R34), and the project id from the verified
-   backup (R107). Apply the stopped-daemon and directory checks before installation. Preflight the
+   backup (R107). Under the lock, apply step 6 before checking for an existing database. Apply the
+   stopped-daemon and directory checks before installation. Preflight the
    project record and `.orch-project` through checked directory handles without following links.
    Each name must be absent or an R107-valid file with exactly the expected mapping: the record
    names the selected absolute data directory and the pointer names the backup's project id.
@@ -9880,52 +9886,87 @@ or an entry is unknown or unverifiable. See [Archive import destination and reco
    destination in the staged R138 transaction, before any live rename. Verify the binding on staged
    readback and include those bytes in the staged database hash. R34's copy refusal still applies
    when starting from a project directory other than the one the installed database records.
-3. **Protect completion.** Keep the seven R138 swap members and their order. Before moving any
-   member, bind the archive import to the durable restore marker: verified backup manifest and
-   project id, new lineage and generation and staged database hash, confirmed destination paths
-   and directory identities, workspace adoption identities, and the expected discovery entries
-   (absent or matching, with their identities). Keep the recovery information and verified input
-   outside the seven swap members and their scratch cleanup, under private protection until marker
-   removal is synced. Each update to the recovery information is durable before the action it
-   authorizes. Recovery obtains the destination from local inputs, independently checks the recorded
-   binding and uses only the fixed discovery names.
+3. **Protect completion.** Keep the seven R138 swap members and their order. Use the archive marker
+   below. Keep a complete recovery record and the verified retained input in private archive
+   scratch, outside the seven members and their cleanup. Bind the record to the marker by project id
+   and archive digest. The record holds the archive-specific recovery details, including confirmed
+   destination paths and directory identities, workspace adoption identities and the expected
+   discovery entries (absent or matching, with their identities). Sync the record and retained
+   input, the scratch and its parent before publishing the first marker, along with the ordinary
+   R138 prerequisites. Sync each record update before the action it authorizes.
 4. **Publish discovery.** After the seven-member final check, recheck the binding and discovery
-   entries and durably record that discovery publication has begun. Publish the record first, then
+   entries and publish and sync the `discovery` marker before the first discovery write.
+   Publish the project record first, then
    the pointer. For an absent name, stage a complete file exclusively in its checked parent, sync it
    and publish it atomically without replacement or link traversal. Bind the staged file's identity
    before publication so recovery can recognize its own write. Reuse a pre-existing matching file
    only after checking its identity and contents. Sync both files and their parent directories,
-   verify both mappings and the final seven-member layout, then finish R138 cleanup and remove
-   the marker. Sync the data directory after marker removal before retiring the private recovery
-   scratch.
-5. **Recover the same import.** A fresh `orch import --from` always refuses an existing database.
-   The sole exception to empty-database admission is R138 recovery for this archive import under
-   the matching durable marker, with the data directory lock held. Resolve the same project, data
-   home and data directory locally, supplying the destination explicitly if discovery is incomplete.
-   Check the identities recorded above and the legal R138 member layout. An installed database must
+   verify both mappings and the final seven-member layout. Remove staging and sync its removal
+   before unlinking the marker. Sync the data directory after the unlink before retiring the
+   private recovery scratch.
+5. **Recover the same import.** Both R138 recovery commands use the existing data directory and
+   project selection, under the data directory lock. Supply the destination through those same
+   inputs if discovery is incomplete. Check the binding against that independent selection and
+   check the identities above and the legal R138 member layout. An installed database must
    match the staged hash and the generation file, if installed, must match the marker. Only a
    preflighted matching entry or an entry published by this import may stand at a discovery name.
    A preflighted matching entry must still be present. An initially absent entry may still be absent
    only at a step that can leave it absent. Recheck the destination alias checks and the exact
-   workspace adoptions and identities that were confirmed. On drift, an unexpected entry or any
-   unverifiable binding, refuse with the marker retained, before further publication or replacement.
-   `--continue` finishes pending writes and repeats the checks and syncs, including if only the marker
-   remains, without opening the live database with SQLite or asking again. Abandonment follows R138
-   until the durable transition into discovery publication. From that transition, recovery is
-   forward-only. An abandonment before it leaves the original discovery entries as they were.
-6. **Retire private recovery scratch.** On completion or permitted abandonment, remove the
-   operation's own retained input and recovery information after the sync that makes marker
-   removal durable. Keep the data directory lock through retirement and sync the containing
-   directory after cleanup. A later archive import, under the same lock and before admitting new
-   extraction, reclaims scratch left by an interrupted retirement or by a stop before marker
-   publication. Confirm the marker is absent and sync the data directory before reclaiming
-   anything. Any marker, including one that fails its check, preserves the recovery scratch.
-   Use only the private
-   archive recovery location for this data directory. Bound the candidate count and cleanup work
-   by the archive recovery layout and admission limits. Check the scratch identity and ownership
-   by the archive attempt, including after a partial cleanup, through confined directory handles.
-   Leave unknown, changed or unverifiable entries untouched and report a refusal. Never follow links
-   or remove the source archive, a live or replaced-state member, or a discovery entry.
+   workspace adoptions and identities that were confirmed. Drift, unexpected entries or unverifiable
+   binding make both commands refuse with the marker retained. The sole drift exception is
+   `--abandon` before the discovery transition, when drift is confined to the two discovery entries.
+   This import has yet to write either entry. Abandonment leaves both exactly as found. Drift of
+   a checked parent or any other binding still refuses. A visible `discovery` marker already bars
+   abandonment, including before its directory sync. Only `--abandon` may proceed under `back`.
+   An admitted recovery process syncs the data directory before its first state change.
+   Before its first undo or removal, abandonment from `forward` publishes and syncs `back`.
+   `--continue` finishes pending writes and repeats the checks and syncs, including if swap staging
+   is already gone, without opening the live database with SQLite or asking again.
+6. **Retire private recovery scratch.** Exclusively create one `archive-recovery/` directory
+   of mode 0700 under the data directory. Ordinary restore and startup sweeps exclude this name.
+   A later archive import holds the lock through retirement. It establishes that the marker name
+   is absent, performs the required mount check and successfully syncs the data directory itself
+   before deleting any scratch. Any object at the marker name or any lookup error other than
+   absence blocks reclamation. The completing or abandoning process likewise syncs the data
+   directory after marker unlink before any archive scratch deletion.
+   Verify identity, ownership, known entries and bounds through confined directory handles.
+   Before a record exists, proof is the exact reserved name, directory type, owner and mode
+   under the lock. Apply the same proof to the empty directory left after record removal.
+   Unknown or unverifiable scratch or entries stay untouched and are named in the refusal.
+   With proof and marker absence, reclaim scratch left before publication or during retirement.
+   Remove the other contents first. Successfully sync the scratch in this process before deleting
+   the record, even if an earlier process removed the other contents. Remove the scratch directory
+   and sync its parent before reporting retirement. A failed sync stops the action it guards.
+   After reclamation a fresh import still refuses an existing database, before any new extraction.
+   Reclamation leaves the database, both discovery files and the source archive unchanged. It
+   never follows links or removes live or replaced-state members. With no marker, the two
+   recovery commands report no unfinished restore and leave this scratch to the archive importer.
+
+##### Archive marker
+
+Read the required format number first, within the 4 KiB cap. Plain recovery uses format 1. Archive
+recovery uses format 2, with its own document type and writer. Every publication uses R138's
+whole-file sequence. Format 2 keeps the bounded R138 fields and adds required `project_id`
+(R107's id without the newline) and `archive_sha256` (64 lowercase hex digits). Hash the exact
+admitted archive bytes through the admitted descriptor. The manifest hash still binds the
+manifest. Recovery compares the archive digest
+to the recovery record and verifies the retained input. A digest supplies no recovery data.
+In format 2 the direction is `forward`, `discovery` or `back`. The archive writer retains the
+format and binding across initial publication, the discovery transition and abandonment.
+
+For compact JSON, the common fields including `forward` are at most 1,027 bytes. This allowance
+includes 510 bytes for a 255-byte report name with double-length JSON escapes and counts all
+14 member flags at the longer Boolean spelling. The two new fields and the longer
+`discovery` value add at most 165 bytes. The 1,192-byte upper bound leaves 2,904 bytes within
+4,096. Paths and archive-specific recovery details stay in the recovery record.
+
+The reader refuses a missing format number, an unknown number or a missing archive binding.
+An unknown number reports that a newer orch wrote the marker and gives no manual recovery
+referral. Preserve the marker and its protected state. T26 gives a separate recovery manual
+section for a recognized archive restore. The operator finishes and verifies both discovery
+mappings before any manual removal of its marker. The ordering rules govern process recovery
+and the stated sync model. A successful later sync alone provides no proof about what an
+earlier failed sync left on the medium.
 
 ### Signed importer decisions through 4 December 2026
 
@@ -10371,7 +10412,10 @@ was moved in.
    `restore-in-progress`; and the data directory is synced. So the marker is absent or is one whole
    version, and a stop leaves no part of one. A command that reads it checks every field and opens no
    path taken from it: the two directory names are built again from the checked random part and time,
-   and the members are the seven fixed names (R101, R102).
+   and the members are the seven fixed names (R101, R102). For an unknown number, use the
+   [archive marker](#archive-marker) diagnostic in place of the manual referral below. For
+   archive import also apply the [archive recovery](#archive-import-destination-and-recovery)
+   rules for the transition, abandonment and scratch.
 4. *Swap,* in two phases, of which the second never begins before the first has ended. *Out:* each
    replaced member, in the order above, is renamed from its live name into the `pre-restore` directory;
    after that no member but a kept one stands at a live name. *In:* each staged member, in the order above, is renamed
