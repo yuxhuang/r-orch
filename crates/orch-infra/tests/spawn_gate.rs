@@ -238,6 +238,10 @@ const BORROWERS: &[(&str, &str, &[&str])] = &[
 
 const WRITER_STOP: &str = "orch-infra/src/sqlite/writer/tests/stop.rs";
 const R119_CONSENT: &str = "orch-cli/tests/import_typed_consent.rs";
+const OFFLINE_RECOVERY: (&str, &str) = (
+    "orch-cli/tests/import_offline.rs",
+    "written_agent_limit_recovery_finishes_after_an_early_and_a_late_stop",
+);
 const R119_CHILD: &str = "Project::launch starts the real import CLI only, in its own process \
      group with a cleared environment and private root, PTY and output. Waits are bounded and \
      the child is killed and reaped on failure.";
@@ -1227,6 +1231,61 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
 #[test]
 fn a_test_that_borrows_a_counted_constructor_is_named() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // The integration test runs the offline CLI and uses the SQLite trigger
+    // helper to stop each import. Pin the call sites through the shared helpers.
+    let (file, test) = OFFLINE_RECOVERY;
+    let recovery = tokens(&std::fs::read_to_string(crates.join(file)).unwrap());
+    for (header, sites) in [
+        (
+            format!("#[test] fn {test}()"),
+            &[
+                ("unfinished(", 1),
+                ("stopped_at(", 1),
+                ("run(", 2),
+                ("command_at_home(", 2),
+                (".output(", 2),
+            ][..],
+        ),
+        (
+            "fn unfinished".into(),
+            &[("unfinished_at(", 1), ("run(", 1)],
+        ),
+        ("fn unfinished_at".into(), &[("stopped_at(", 1)]),
+        ("fn run".into(), &[("run_at_home(", 1)]),
+        (
+            "fn run_at_home".into(),
+            &[("command_at_home(", 1), (".output(", 1)],
+        ),
+        (
+            "fn command_at_home".into(),
+            &[("Command::new(env!())", 1), (".env_clear()", 1)],
+        ),
+        (
+            "fn stopped_at".into(),
+            &[
+                ("Command::new(\"/usr/bin/python3\").env_clear()", 1),
+                (".arg(&database).arg(statement).output()", 1),
+                ("sql(", 2),
+                ("import()", 1),
+            ],
+        ),
+    ] {
+        let signature = tokens(&header);
+        let start = recovery
+            .windows(signature.len())
+            .position(|w| w == signature)
+            .unwrap_or_else(|| panic!("{file}: missing {header:?}"));
+        let open = start + recovery[start..].iter().position(|t| t == "{").unwrap();
+        let body = &recovery[open + 1..closing(&recovery, open)];
+        for (site, count) in sites {
+            let needle = tokens(site);
+            assert_eq!(
+                body.windows(needle.len()).filter(|w| *w == needle).count(),
+                *count,
+                "{file}: changed recovery launch path at {header:?}: {site}"
+            );
+        }
+    }
     // R39 borrows the native process gate for both Git and the offline CLI.
     // The observer owns the child's exit and confines the environment.
     let imported_r39 = tokens(&std::fs::read_to_string(crates.join(

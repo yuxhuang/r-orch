@@ -620,6 +620,11 @@ const PROTECTED_CUTS_SCENARIO: &str = "Scoped: each generation re-executes this 
      a watchdog, is waited for, and observes no other process";
 const WRITER_STOP: &str = "crates/orch-infra/src/sqlite/writer/tests/stop.rs";
 const R119_CONSENT: &str = "crates/orch-cli/tests/import_typed_consent.rs";
+const OFFLINE_RECOVERY: (&str, &str, &str) = (
+    "crates/orch-cli/tests/import_offline.rs",
+    "written_agent_limit_recovery_finishes_after_an_early_and_a_late_stop",
+    "Scoped: the offline CLI and SQLite trigger helper clear the environment, use the test's +     temporary paths, and are waited for with Command::output.",
+);
 const R119_CHILD: &str = "Scoped: Project::launch starts only the fixture-owned import CLI \
      with a cleared environment, private temporary paths, a PTY and process group. Each wait \
      is bounded and the fixture kills and reaps its own child on failure.";
@@ -1576,6 +1581,40 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
 #[test]
 fn a_spawning_test_that_matches_no_pattern_is_named() {
     let files = sources(&workspace());
+    let (path, test, reason) = OFFLINE_RECOVERY;
+    let (_, lines) = files.iter().find(|(file, _)| file == path).unwrap();
+    let source = lines.join("\n");
+    let body_after = |header: &str| {
+        source
+            .split_once(header)
+            .and_then(|(_, tail)| tail.split_once("\n}").map(|(body, _)| body))
+            .unwrap_or_else(|| panic!("{path}: missing {header}"))
+    };
+    let recovery = body_after(&format!("#[test]\nfn {test}() {{"));
+    for call in ["unfinished(", "stopped_at(", "run(", "command_at_home("] {
+        assert!(recovery.contains(call), "{path}: {test} lost {call}");
+    }
+    let cli = body_after("\nfn command_at_home(");
+    for site in [
+        r#"Command::new(env!("CARGO_BIN_EXE_orch"))"#,
+        ".env_clear()",
+        r#".env("HOME", root.join("home"))"#,
+        r#".env("TMPDIR", root)"#,
+        r#".env("ORCH_SOCKET", root.join("socket"))"#,
+        r#".args(["--json", "import", "--from"])"#,
+        ".current_dir(root)",
+    ] {
+        assert!(cli.contains(site), "{path}: {reason} Missing {site}");
+    }
+    let sqlite = body_after("\nfn stopped_at(");
+    for site in [
+        r#"Command::new("/usr/bin/python3").env_clear()"#,
+        r#".env("HOME", root.join("home")).env("TMPDIR", root)"#,
+        ".arg(&database).arg(statement).output()",
+    ] {
+        assert!(sqlite.contains(site), "{path}: {reason} Missing {site}");
+    }
+    assert!(!CONFIG.contains(test), "{path}: {test} is Scoped");
     for (path, test, _) in UNMATCHED_SPAWNERS {
         assert!(
             UNMATCHED_SPAWNING_FILES

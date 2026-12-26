@@ -66,7 +66,9 @@ rules. See R65, R70 and record J in the spec.
 An unfinished import that holds a `run_cap` setting while the source sets no limit is refused on
 resume and in a dry run before any write: one an earlier development build wrote, which stored six
 for an omitted key, or one whose limit was removed from the source after it stopped. Start the
-import again into a new destination.
+import again into a new destination; the
+[RUNBOOK](../RUNBOOK.md#resume-refuses-a-stored-agent-limit-that-the-source-does-not-set) has the
+steps.
 
 **Unknown keys.** A key that is not in the frozen defaults is unknown, at any depth: an unknown key inside
 a known section is unknown too, and `prompt` has the known children `template`,

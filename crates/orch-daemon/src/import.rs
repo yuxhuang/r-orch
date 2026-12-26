@@ -121,6 +121,25 @@ fn reimport_guidance(dest: &Path, record: &Path, source: &Path) -> String {
     )
 }
 
+/// The refusal text for an unfinished import that stored an agent limit the source
+/// does not set (T21-O1). A stop late enough to have published the project record
+/// leaves it naming this destination, and a new destination under the same data
+/// home is then refused, so the advice covers both.
+fn stored_limit_guidance(dest: &Path, record: &Path) -> String {
+    let home = if std::fs::symlink_metadata(record).is_ok() {
+        format!(
+            ", and ORCH_DATA_HOME to a new private directory, because the project record {record:?} names this destination"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "the unfinished import in {dest:?} stored an agent limit that the source does not set; \
+         resume refused before writing, nothing changed; start the import again into a new destination, \
+         without --resume: set ORCH_DATA_DIR to a directory that does not exist yet{home}"
+    )
+}
+
 fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
     ImportOutcome {
         exit_code,
@@ -1293,10 +1312,9 @@ async fn execute(
             // no limit (T21-O1). Such an import cannot be finished; refuse it here,
             // before any write and alike in a dry run.
             Ok(true) if prepared.report.run_cap_default => {
+                let record = request.data_home.join("projects").join(&record_name);
                 result.unfinished = true;
-                result.detail = format!(
-                    "the unfinished import in {dest:?} stored an agent limit that the source does not set; resume refused before writing, nothing changed; start the import again into a new destination (--data-dir)"
-                );
+                result.detail = stored_limit_guidance(&dest, &record);
                 return result;
             }
             Ok(_) => (),
