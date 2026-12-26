@@ -692,6 +692,19 @@ fn a_live_joined_owner_exports_its_snapshot_and_leaves_the_seeded_records_unchan
         create_task(&storage, LONG, "x".repeat(65_537)).await;
         let seeded = records(&storage).await;
 
+        // The catalogue row that names the caller's project. The export refuses
+        // a source that does not belong to it.
+        let directory = runtime.inner.directory.upgrade().expect("a live owner");
+        open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal)
+            .unwrap()
+            .execute(
+                "INSERT INTO projects VALUES ('synthetic-stop','synthetic-stop','synthetic','active',0,1)",
+                [],
+            )
+            .unwrap();
+        // Released here, or the stop would find the directory still held.
+        drop(directory);
+
         let out = root.path().join("out");
         std::fs::create_dir(&out).unwrap();
         let to = out.join("export.tar");
