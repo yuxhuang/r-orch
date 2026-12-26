@@ -3,6 +3,8 @@ mod agent_list;
 mod context_list;
 mod goal_list;
 mod goal_tasks;
+#[cfg(target_os = "linux")]
+mod prune_served;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};

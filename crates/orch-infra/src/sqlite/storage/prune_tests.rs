@@ -943,6 +943,31 @@ async fn a_utc_correction_after_selection_changes_the_stamp_and_not_eligibility(
 }
 
 #[tokio::test]
+async fn an_applied_prune_answers_its_counts_and_explanations_from_one_cutoff() {
+    let seed = Seed::new();
+    seed.run("p", "ok", "succeeded", FINISHED, 2);
+    seed.run("p", "bad", "failed", FINISHED, 2);
+    let clock = Arc::new(Corrected {
+        reads: AtomicUsize::new(0),
+        first: AtomicI64::new(FINISH + 180 * DAY + 1),
+        later: AtomicI64::new(FINISH + 180 * DAY),
+    });
+    let given = clock.clone();
+    let storage = seed.open_with(FINISH, |o| o.clock = given);
+    clock.reads.store(0, Ordering::SeqCst);
+    let call = storage.apply_run_event_prune(owner("p"), Some(90), Some(365), Some(180));
+    let got = await_test_result(&storage, "the prune", call)
+        .await
+        .unwrap();
+    let kept = "failed runs: kept for 365 days by configuration; --older-than 180 has no effect. \
+                To prune sooner, change retention.events.failed_days.";
+    assert_eq!(got, (1, 2, vec![kept.to_owned()]));
+    assert_eq!(seed.left("p", "ok"), 0);
+    assert_eq!(seed.left("p", "bad"), 2);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn the_scan_only_moves_forward_and_a_later_call_takes_what_appeared_behind_it() {
     let seed = Seed::new();
     seed.run("p", "a", "succeeded", FINISHED, 0);

@@ -107,12 +107,39 @@ impl SqliteStorage {
         failed_days: Option<u32>,
         older_than: Option<u32>,
     ) -> store::Result<(u64, u64, Vec<String>)> {
+        self.reported_prune(caller, success_days, failed_days, older_than, true)
+            .await
+    }
+
+    /// The prune that `preview_run_event_prune` predicts. Its counts and its
+    /// explanations are of one invocation and so of one cutoff: no other read
+    /// can fail the answer after events are gone. The caller supplies an
+    /// authorized project and its policy.
+    pub async fn apply_run_event_prune(
+        &self,
+        caller: Caller,
+        success_days: Option<u32>,
+        failed_days: Option<u32>,
+        older_than: Option<u32>,
+    ) -> store::Result<(u64, u64, Vec<String>)> {
+        self.reported_prune(caller, success_days, failed_days, older_than, false)
+            .await
+    }
+
+    async fn reported_prune(
+        &self,
+        caller: Caller,
+        success_days: Option<u32>,
+        failed_days: Option<u32>,
+        older_than: Option<u32>,
+        dry_run: bool,
+    ) -> store::Result<(u64, u64, Vec<String>)> {
         let configured = EventRetention {
             success_days,
             failed_days,
         };
         let report = self
-            .prune_run_events(caller, configured, older_than, true)
+            .prune_run_events(caller, configured, older_than, dry_run)
             .await?;
         Ok((
             report.pruned.runs,
