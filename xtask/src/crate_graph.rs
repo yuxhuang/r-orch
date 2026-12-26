@@ -165,6 +165,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          inactive composition",
     ),
     (
+        "container/assembly/stop_tests.rs",
+        "cfg(test) joined export fixture uses a SQLite connection to inject CHECK damage and \
+         verify export refusal and the fatal latch",
+    ),
+    (
         "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
         "cfg(test) native lifecycle regressions observe child exit and assemble FileConfigStore \
          with Paths for launched-mail fault fixtures",
