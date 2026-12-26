@@ -1806,6 +1806,52 @@ Reconcile #876's acceptance with the atomic attention fact before its implementa
 activation gates and peer compatibility also apply. A docs rollback reverts this contract. A later implementation
 rollback must consider the migration and retained facts, and cannot recover diagnostics already deleted.
 
+### R83 waiting sample
+
+**Inactive.** `attention::waiting::WaitingInput` gives `Evaluator::dispatch_off` its sample under the spec's "R83
+waiting time". One instance serves one project for one daemon generation. It keeps each waiting task's first
+sighting on a monotonic clock in memory, so it adds no stored field, schema or port method.
+
+A matching agent is one the scheduler's `agent_eligible` accepts once a running agent counts as idle. A disabled
+or errored agent, an offline one and an offline peer do not match. A leased, approval-held, paused, blocked,
+not yet due, attempt-exhausted or other-controller task is not ready. Scope overlap, like agents and slots, is
+not looked at.
+
+**Reads.** One snapshot gives every fact that is kept. The agents are read once from it, in pages of 1,000, and
+indexed by id, by name and by capability.
+Open tasks follow by status in pages of 100, in id order, which the primary key serves in both stores' page
+contract without sorting a group of equal timestamps. A task needs, in this order, an agent that could take it,
+a goal that is not paused, the scheduler's approval, controller and attempt rules, no unfinished dependency and no
+lease (a point read). Only a retrying task that passes all of these reads its retry row. No run, run limit, lease
+roster or peer reservation is read.
+
+**Agent lookup.** No agent is ranked. The index offers one agent: for an assigned task the first agent in scheduling
+order whose id or name is the assignee, and otherwise any agent that `agent_eligible` accepts. `LegacyScheduler`
+then decides over that agent alone, so the eligibility rules stay the scheduler's. A dependency is read once and
+judged by `is_blocked`'s rule, one at a time.
+
+**Bounds.** The sample counts its agents, capability candidates, tasks, dependencies and timers. After every 64 of
+them, and after every page, it gives the runtime a turn and stops if five seconds have passed. It builds the next
+timers beside the current ones and checks the time once more immediately before it replaces them, so a failed or
+late sample changes no timer.
+
+**Unreadable retries.** An error of the one retry read fails the sample like the error of any other read, as the
+spec's "R83 unreadable retries" says. Nothing is read again, no error is told from another and no error text is
+parsed. So a fatal observation that the read reports cannot be passed over by a later snapshot. The evaluator, the
+`dispatch_off_step` rule and the port are unchanged. Reading a retry's deadline alone, so that one damaged row
+holds back only its own task, is left to issue 1414.
+
+**Limits that remain.** A store call under way cannot be stopped, and a SQLite read goes on after the sample has
+given up on it. The SQLite adapter reads every agent for each page of agents, and a task page passes over the
+project's other tasks to fill itself. The file reference reads its whole document for a snapshot and sorts it for
+each page. Work on one task's own labels is not divided. A retrying task that is otherwise ready still reads its
+whole retry row, diagnostic included. While a damaged one still has to be read, every sample fails: the warning
+opens for no task, and an open one stays until dispatch turns on (issue 1414).
+
+Before wiring: hand the instance and its evaluator the same project, store and generation; prove a setting or
+store change during a sample; and drop the instance with its evaluator. The monotonic clock does not count time
+a Linux host is suspended, so a suspend delays a new warning. No check here is first-use evidence.
+
 ### Ordinary R39 finish and recovery
 
 The [spec's ordinary permanent failure](../specs/2026-11-20-sqlite-storage.md#ordinary-permanent-failure)

@@ -1,29 +1,55 @@
-//! Disk-floor evaluation with invented probes on the file reference and SQLite.
+//! Attention evaluation on the file reference and SQLite, with invented rows:
+//! the disk floor over invented probes (R82), and the dispatch-off warning fed
+//! by the stored work, with clocks that the test moves (R83).
 
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use orch_core::RunUsage;
+use orch_core::clock::iso_from_epoch_ms;
+use orch_core::scheduler::{Request, SchedAgent, SchedTask, Scheduler, SchedulerView};
 use orch_core::store::attention::{
-    Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE, ResolutionReason,
+    Attention, AttentionCursor, AttentionFacts, AttentionFilter, AttentionPage, AttentionRead,
+    DiskSubject, MAX_ATTENTION_PAGE, ResolutionReason,
 };
+use orch_core::store::events::{EventGap, EventRead, SequencedEvent};
+use orch_core::store::expiry::ExpiryRead;
+use orch_core::store::finish::{FinishRead, ProjectTotals, RunResult};
+use orch_core::store::intents::{Intent, IntentRead};
+use orch_core::store::leases::{ClaimOutcome, Lease, LeaseRead, NewLease};
+use orch_core::store::retries::stream::{
+    RetryStreamError, RetryTextPage, RetryTextRead, RetryTextSink,
+};
+use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage, RetryRead};
 use orch_core::store::{
-    self, Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Storage, StorageExt, StoreError,
-    WriteWork,
+    self, Caller, CommitEvidence, ConfigEntry, Entity, EntityKind, Filter, Lane, Page, PageRequest,
+    Principal, ReadSnapshot, Record, Sort, Storage, StorageExt, StoreError, WriteWork,
 };
-use orch_core::test_support::{FixedClock, assert_hermetic};
+use orch_core::test_support::{FixedClock, assert_hermetic, make_agent, make_task};
+use orch_domain::{Agent, AgentStatus, Goal, GoalStatus, RemoteRef, Task, TaskStatus};
+use orch_engine::agent_service::project_local_capability;
 use orch_engine::attention::inputs::{DiskInput, DiskProbe, SAMPLE_LIMIT};
 use orch_engine::attention::persist;
+use orch_engine::attention::waiting::{SAMPLE_LIMIT as WAITING_SAMPLE_LIMIT, WaitingInput};
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::maintenance::dispatch::SavedDispatch;
+use orch_engine::run_cap;
+use orch_engine::scheduler::LegacyScheduler;
+use orch_engine::scheduler::metrics::MonotonicClock;
+use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::v2::FileStorage;
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, oneshot};
+use tokio_util::sync::CancellationToken;
 
 const GIB: u64 = 1 << 30;
 const MINUTE: i64 = 60_000;
@@ -967,4 +993,1764 @@ async fn a_rolled_back_opening_leaves_nothing_and_the_next_sample_opens() {
 
     assert!(disk.data(&evaluator, 0, 40 * GIB).await.unwrap().is_some());
     assert_eq!(rows(store.port.as_ref(), "").await.len(), 1);
+}
+
+// The dispatch-off sample (R83).
+
+/// A monotonic clock that the test moves, and that can jump past the sample
+/// limit at a chosen read of it.
+#[derive(Default)]
+struct Mono {
+    ms: AtomicU64,
+    reads: AtomicU64,
+    /// The read at which the clock jumps; zero is never.
+    jump_at: AtomicU64,
+}
+
+impl Mono {
+    fn set_ms(&self, ms: u64) {
+        self.ms.store(ms, Ordering::SeqCst);
+    }
+
+    fn advance(&self, by: Duration) {
+        self.ms.fetch_add(by.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Count reads from here, and jump at the `read`th of them.
+    fn jump_on(&self, read: u64) {
+        self.reads.store(0, Ordering::SeqCst);
+        self.jump_at.store(read, Ordering::SeqCst);
+    }
+
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+impl MonotonicClock for Mono {
+    fn now(&self) -> Duration {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+        if read == self.jump_at.load(Ordering::SeqCst) {
+            self.advance(WAITING_SAMPLE_LIMIT * 2);
+        }
+        Duration::from_millis(self.ms.load(Ordering::SeqCst))
+    }
+}
+
+/// The saved dispatch setting, which can fail, be slow or never answer.
+struct Saved {
+    mono: Arc<Mono>,
+    enabled: Mutex<Option<bool>>,
+    fail: AtomicBool,
+    silent: AtomicBool,
+    /// How long the next answers appear to take.
+    delay: Mutex<Duration>,
+}
+
+impl Saved {
+    fn set(&self, enabled: bool) {
+        *self.enabled.lock().unwrap() = Some(enabled);
+    }
+}
+
+#[async_trait]
+impl SavedDispatch for Saved {
+    async fn load(&self) -> store::Result<Option<bool>> {
+        self.mono.advance(*self.delay.lock().unwrap());
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(orch_core::Error::other("synthetic setting failure").into());
+        }
+        Ok(*self.enabled.lock().unwrap())
+    }
+
+    async fn save(&self, _: bool) -> store::Result<()> {
+        unreachable!("an input saves nothing")
+    }
+}
+
+/// The reads of the input, which the test can fail or make slow.
+struct Gate {
+    inner: Arc<dyn Storage>,
+    mono: Arc<Mono>,
+    fail: AtomicBool,
+    /// How long the next reads appear to take.
+    delay: Mutex<Duration>,
+    /// The snapshots opened since [`Gate::count_from_here`].
+    opened: AtomicU64,
+    /// The tasks whose retry row was asked of them.
+    retries: Arc<Mutex<Vec<String>>>,
+    /// What the next retry read answers instead of its row; later ones read.
+    retry_fault: Arc<Mutex<Option<StoreError>>>,
+}
+
+impl Gate {
+    fn count_from_here(&self) {
+        self.opened.store(0, Ordering::SeqCst);
+        self.retries.lock().unwrap().clear();
+        *self.retry_fault.lock().unwrap() = None;
+    }
+
+    fn fail_next_retry_read(&self, error: StoreError) {
+        self.count_from_here();
+        *self.retry_fault.lock().unwrap() = Some(error);
+    }
+
+    fn opened(&self) -> u64 {
+        self.opened.load(Ordering::SeqCst)
+    }
+
+    fn retries_read(&self) -> Vec<String> {
+        self.retries.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Storage for Gate {
+    async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(orch_core::Error::other("synthetic read failure").into());
+        }
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.mono.advance(*self.delay.lock().unwrap());
+        Ok(Box::new(Watched {
+            inner: self.inner.read(caller).await?,
+            retries: self.retries.clone(),
+            retry_fault: self.retry_fault.clone(),
+        }))
+    }
+
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> store::Result<()> {
+        unreachable!("an input writes nothing")
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> store::Result<()> {
+        unreachable!("an input writes nothing")
+    }
+}
+
+/// One snapshot of the input. It serves the reads a sample makes, and no other.
+struct Watched {
+    inner: Box<dyn ReadSnapshot>,
+    retries: Arc<Mutex<Vec<String>>>,
+    retry_fault: Arc<Mutex<Option<StoreError>>>,
+}
+
+#[async_trait]
+impl ReadSnapshot for Watched {
+    fn caller(&self) -> &Caller {
+        self.inner.caller()
+    }
+
+    async fn get(&self, kind: EntityKind, id: &str) -> store::Result<Option<Record>> {
+        self.inner.get(kind, id).await
+    }
+
+    async fn list(&self, filter: &Filter, page: &PageRequest) -> store::Result<Page<Record>> {
+        self.inner.list(filter, page).await
+    }
+}
+
+#[async_trait]
+impl LeaseRead for Watched {
+    async fn read_lease(&self, task: &str) -> store::Result<Option<Lease>> {
+        self.inner.read_lease(task).await
+    }
+
+    async fn read_agent_lease(&self, _: &str) -> store::Result<Option<Lease>> {
+        unreachable!("a sample reads no agent lease")
+    }
+
+    async fn read_leases(&self) -> store::Result<Vec<Lease>> {
+        unreachable!("a sample reads no lease roster")
+    }
+}
+
+#[async_trait]
+impl RetryRead for Watched {
+    async fn read_retry(&self, task: &str) -> store::Result<Option<Retry>> {
+        self.retries.lock().unwrap().push(task.into());
+        let fault = self.retry_fault.lock().unwrap().take();
+        match fault {
+            Some(error) => Err(error),
+            None => self.inner.read_retry(task).await,
+        }
+    }
+
+    async fn read_due_retries(&self, _: i64, _: usize) -> store::Result<Vec<Retry>> {
+        unreachable!("a sample reads one retry at a time")
+    }
+
+    async fn read_retries(&self, _: Option<&RetryCursor>, _: usize) -> store::Result<RetryPage> {
+        unreachable!("a sample reads one retry at a time")
+    }
+}
+
+#[async_trait]
+impl RetryTextRead for Watched {
+    async fn read_retry_text(
+        &self,
+        _: Option<&RetryCursor>,
+        _: usize,
+        _: Box<dyn RetryTextSink>,
+        _: CancellationToken,
+    ) -> Result<RetryTextPage, RetryStreamError> {
+        unreachable!("a sample reads no retry text")
+    }
+}
+
+#[async_trait]
+impl FinishRead for Watched {
+    async fn read_run_usage(&self, _: &str) -> store::Result<Option<RunUsage>> {
+        unreachable!("a sample reads no run")
+    }
+
+    async fn read_run_result(&self, _: &str) -> store::Result<Option<RunResult>> {
+        unreachable!("a sample reads no run")
+    }
+
+    async fn read_totals(&self) -> store::Result<ProjectTotals> {
+        unreachable!("a sample reads no totals")
+    }
+}
+
+#[async_trait]
+impl AttentionRead for Watched {
+    async fn read_attention(&self, _: u64) -> store::Result<Option<Attention>> {
+        unreachable!("a sample reads no attention item")
+    }
+
+    async fn read_attention_page(
+        &self,
+        _: AttentionFilter,
+        _: Option<&AttentionCursor>,
+        _: usize,
+    ) -> store::Result<AttentionPage> {
+        unreachable!("a sample reads no attention item")
+    }
+}
+
+#[async_trait]
+impl EventRead for Watched {
+    async fn read_events(&self, _: &str, _: u64, _: usize) -> store::Result<Vec<SequencedEvent>> {
+        unreachable!("a sample reads no event")
+    }
+
+    async fn read_events_tail(&self, _: &str, _: usize) -> store::Result<Vec<SequencedEvent>> {
+        unreachable!("a sample reads no event")
+    }
+
+    async fn read_event_gaps(&self, _: &str) -> store::Result<Vec<EventGap>> {
+        unreachable!("a sample reads no event")
+    }
+}
+
+#[async_trait]
+impl IntentRead for Watched {
+    async fn read_intent(&self, _: u64) -> store::Result<Option<Intent>> {
+        unreachable!("a sample reads no intent")
+    }
+
+    async fn read_pending_intents(&self, _: u64, _: usize) -> store::Result<Vec<Intent>> {
+        unreachable!("a sample reads no intent")
+    }
+}
+
+impl ExpiryRead for Watched {}
+
+/// One project's daemon as far as this warning goes. `restart` replaces what a
+/// restarted daemon would lose.
+struct Rig {
+    root: TempDir,
+    port: Arc<dyn Storage>,
+    gate: Arc<Gate>,
+    saved: Arc<Saved>,
+    wall: Arc<FixedClock>,
+    mono: Arc<Mono>,
+    evaluator: persist::Evaluator,
+    input: WaitingInput,
+}
+
+/// What one sample said: whether dispatch is on, and the waiting tasks with the
+/// minute since which the oldest has waited.
+type Sample = (bool, Option<(u64, i64)>);
+
+impl Rig {
+    fn new(sqlite: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        assert_hermetic(root.path());
+        let port: Arc<dyn Storage> = match sqlite {
+            true => Arc::new(
+                SqliteStorage::open(data_dir(root.path()), StorageOptions::default()).unwrap(),
+            ),
+            false => Arc::new(FileStorage::new(root.path())),
+        };
+        let mono = Arc::new(Mono::default());
+        let gate = Arc::new(Gate {
+            inner: port.clone(),
+            mono: mono.clone(),
+            fail: AtomicBool::new(false),
+            delay: Mutex::default(),
+            opened: AtomicU64::new(0),
+            retries: Arc::default(),
+            retry_fault: Arc::default(),
+        });
+        let saved = Arc::new(Saved {
+            mono: mono.clone(),
+            enabled: Mutex::default(),
+            fail: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
+            delay: Mutex::default(),
+        });
+        let wall = Arc::new(FixedClock::at(T0));
+        let evaluator = persist::Evaluator::new(port.clone(), principal());
+        let input = input(&gate, &saved, &wall, &mono);
+        Self {
+            root,
+            port,
+            gate,
+            saved,
+            wall,
+            mono,
+            evaluator,
+            input,
+        }
+    }
+
+    fn restart(&mut self) {
+        self.evaluator = persist::Evaluator::new(self.port.clone(), principal());
+        self.input = input(&self.gate, &self.saved, &self.wall, &self.mono);
+    }
+
+    /// Move both clocks to `ms` after the start.
+    fn at_ms(&self, ms: i64) {
+        self.wall.set_ms(T0 + ms);
+        self.mono.set_ms(ms as u64);
+    }
+
+    /// One sample at `ms`, without the queue.
+    async fn sample_ms(&mut self, ms: i64) -> Sample {
+        self.at_ms(ms);
+        let (enabled, work, at) = self.input.sample().await.unwrap();
+        assert_eq!(at, self.wall_now());
+        let work = work.map(|work| {
+            let since = work.oldest_waiting_at - T0;
+            (work.tasks.get(), since / MINUTE)
+        });
+        (enabled, work)
+    }
+
+    async fn sample(&mut self, minute: i64) -> Sample {
+        self.sample_ms(minute * MINUTE).await
+    }
+
+    /// How many tasks wait at `minute`.
+    async fn waiting(&mut self, minute: i64) -> u64 {
+        self.sample(minute).await.1.map_or(0, |(tasks, _)| tasks)
+    }
+
+    /// One evaluation at the current clocks.
+    async fn evaluate_now(&mut self) -> store::Result<Option<Attention>> {
+        let input = &mut self.input;
+        self.evaluator
+            .dispatch_off(PROJECT, async || input.sample().await)
+            .await
+    }
+
+    async fn evaluate_ms(&mut self, ms: i64) -> Option<Attention> {
+        self.at_ms(ms);
+        self.evaluate_now().await.unwrap()
+    }
+
+    async fn evaluate(&mut self, minute: i64) -> Option<Attention> {
+        self.evaluate_ms(minute * MINUTE).await
+    }
+
+    fn wall_now(&self) -> i64 {
+        use orch_core::clock::Clock;
+        self.wall.now_ms()
+    }
+
+    async fn items(&self) -> Vec<Attention> {
+        let snapshot = self.port.read(caller(PROJECT)).await.unwrap();
+        let page = snapshot
+            .read_attention_page(AttentionFilter::All, None, MAX_ATTENTION_PAGE)
+            .await
+            .unwrap();
+        assert!(page.next.is_none());
+        page.items
+    }
+
+    async fn create_in(&self, project: &str, rows: Vec<Entity>) {
+        self.port
+            .transaction(caller(project), Lane::Entities, move |unit| {
+                for row in rows {
+                    unit.create(row)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn create(&self, rows: Vec<Entity>) {
+        self.create_in(PROJECT, rows).await;
+    }
+
+    /// Replace a stored row by what `change` makes of it.
+    async fn update(
+        &self,
+        kind: EntityKind,
+        id: &'static str,
+        change: impl FnOnce(&mut Entity) + Send + 'static,
+    ) {
+        self.port
+            .transaction(caller(PROJECT), Lane::Entities, move |unit| {
+                let row = unit.get(kind, id)?.expect("the seeded row");
+                let mut entity = row.entity;
+                change(&mut entity);
+                unit.update(entity, row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn set_task(&self, id: &'static str, change: impl FnOnce(&mut Task) + Send + 'static) {
+        self.update(EntityKind::Task, id, |entity| match entity {
+            Entity::Task(task) => change(task),
+            other => panic!("not a task: {other:?}"),
+        })
+        .await;
+    }
+
+    async fn set_status(&self, id: &'static str, status: TaskStatus) {
+        self.set_task(id, move |task| task.status = status).await;
+    }
+
+    async fn set_goal(&self, id: &'static str, change: impl FnOnce(&mut Goal) + Send + 'static) {
+        self.update(EntityKind::Goal, id, |entity| match entity {
+            Entity::Goal(goal) => change(goal),
+            other => panic!("not a goal: {other:?}"),
+        })
+        .await;
+    }
+
+    async fn delete(&self, kind: EntityKind, id: &'static str) {
+        self.port
+            .transaction(caller(PROJECT), Lane::Entities, move |unit| {
+                let row = unit.get(kind, id)?.expect("the seeded row");
+                unit.delete(kind, id, row.revision)
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn retry(&self, task: &'static str, due_at: i64) {
+        self.port
+            .transaction(caller(PROJECT), Lane::Entities, move |unit| {
+                unit.put_retry(&Retry {
+                    task: task.into(),
+                    attempt: 1,
+                    due_at,
+                    error: "synthetic".into(),
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Store the lease row a claim would, without any dispatch.
+    async fn lease(&self, task: &'static str, agent: &'static str) -> Lease {
+        let new = NewLease {
+            task: task.into(),
+            agent: agent.into(),
+            run: format!("run_{task}"),
+        };
+        let outcome = self
+            .port
+            .transaction(caller(PROJECT), Lane::Claims, move |unit| {
+                unit.claim_lease(&new, 0)
+            })
+            .await
+            .unwrap();
+        match outcome {
+            ClaimOutcome::Granted(lease) => lease,
+            held => panic!("the claim was refused: {held:?}"),
+        }
+    }
+
+    async fn release(&self, lease: Lease) {
+        self.port
+            .transaction(caller(PROJECT), Lane::Claims, move |unit| {
+                unit.release_lease(&lease.task, &lease.lineage, lease.epoch)
+            })
+            .await
+            .unwrap();
+    }
+}
+
+fn input(
+    gate: &Arc<Gate>,
+    saved: &Arc<Saved>,
+    wall: &Arc<FixedClock>,
+    mono: &Arc<Mono>,
+) -> WaitingInput {
+    WaitingInput::new(
+        gate.clone(),
+        saved.clone(),
+        caller(PROJECT),
+        None,
+        wall.clone(),
+        mono.clone(),
+    )
+}
+
+/// A task whose stored times are far in the past.
+fn task(id: &str) -> Task {
+    Task {
+        id: id.into(),
+        created_at: iso_from_epoch_ms(T0 - 60 * MINUTE),
+        updated_at: iso_from_epoch_ms(T0 - 60 * MINUTE),
+        ..make_task()
+    }
+}
+
+fn row(task: Task) -> Entity {
+    Entity::Task(Box::new(task))
+}
+
+fn agent(id: &str) -> Agent {
+    Agent {
+        id: id.into(),
+        name: format!("name_{id}"),
+        ..make_agent()
+    }
+}
+
+fn agent_row(agent: Agent) -> Entity {
+    Entity::Agent(Box::new(agent))
+}
+
+/// The one agent most cases need.
+fn worker() -> Entity {
+    agent_row(agent("agt_one"))
+}
+
+fn goal(id: &str, status: GoalStatus) -> Entity {
+    Entity::Goal(Box::new(Goal {
+        id: id.into(),
+        title: "Synthetic goal".into(),
+        description: String::new(),
+        status,
+        assignee: None,
+        created_at: iso_from_epoch_ms(T0 - 60 * MINUTE),
+        updated_at: Some(iso_from_epoch_ms(T0 - 60 * MINUTE)),
+    }))
+}
+
+fn facts(row: Option<Attention>) -> (u64, i64) {
+    match row.expect("an item").facts {
+        AttentionFacts::DispatchOffWithWork {
+            waiting_tasks,
+            oldest_waiting_at,
+        } => (waiting_tasks, (oldest_waiting_at - T0) / MINUTE),
+        other => panic!("not a dispatch item: {other:?}"),
+    }
+}
+
+macro_rules! on_both_rigs {
+    ($($scenario:ident),+ $(,)?) => {$(
+        mod $scenario {
+            #[tokio::test]
+            async fn on_files() {
+                super::$scenario(super::Rig::new(false)).await;
+            }
+
+            #[tokio::test]
+            async fn on_sqlite() {
+                super::$scenario(super::Rig::new(true)).await;
+            }
+        }
+    )+};
+}
+
+on_both_rigs!(
+    dispatch_off_with_work_opens_and_resolves,
+    title_edit_at_minute_nine_preserves_wait,
+    dependency_deletion_starts_wait_at_first_observation,
+    a_task_seen_ineligible_or_gone_starts_again,
+    a_paused_goal_starts_the_wait_again_on_resume,
+    a_retry_waits_from_its_deadline,
+    a_leased_task_is_not_waiting,
+    only_a_viable_assignment_waits,
+    busy_agents_and_full_slots_do_not_stop_a_wait,
+    another_projects_rows_do_not_count,
+    rows_the_warning_does_not_need_do_not_fail_the_sample,
+    a_failed_sample_changes_nothing,
+    a_late_sample_is_discarded,
+    missed_samples_keep_the_first_observation,
+    a_restart_starts_a_pending_wait_again,
+    an_open_warning_survives_a_restart,
+    the_wall_clock_does_not_move_the_wait,
+    a_large_sample_yields_and_can_be_cut_off,
+    irrelevant_damaged_retry_does_not_change_warning,
+    damaged_waiting_retry_preserves_timer_and_open_warning,
+    fatal_retry_read_changes_no_timer_or_warning,
+    the_index_answers_as_the_scheduler_does,
+    many_agents_are_looked_up_from_one_index,
+    many_leases_are_read_one_task_at_a_time,
+    dependencies_are_reduced_between_yields,
+    tied_timestamps_are_each_counted_once,
+    a_deadline_that_passes_anywhere_keeps_the_timers,
+);
+
+async fn dispatch_off_with_work_opens_and_resolves(mut rig: Rig) {
+    // A setting never saved is off. No work, so nothing to say.
+    assert_eq!(rig.sample(0).await, (false, None));
+    assert_eq!(rig.evaluate(10).await, None);
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    // The row is an hour old; the wait starts when it is first seen.
+    assert_eq!(rig.evaluate(20).await, None);
+    assert_eq!(rig.evaluate_ms(30 * MINUTE - 1).await, None);
+    assert!(rig.items().await.is_empty());
+    let opened = rig.evaluate(30).await;
+    assert_eq!(facts(opened), (1, 20));
+
+    rig.saved.set(true);
+    assert_eq!(
+        resolved_for(rig.evaluate(31).await),
+        ResolutionReason::DispatchEnabled
+    );
+    // Turning dispatch on forgot the timer.
+    rig.saved.set(false);
+    assert_eq!(rig.evaluate(32).await, None);
+    assert_eq!(rig.evaluate_ms(42 * MINUTE - 1).await, None);
+    assert_eq!(facts(rig.evaluate(42).await), (1, 32), "it recurs");
+
+    // A successful sample that finds nothing resolves it.
+    rig.set_status("tsk_one", TaskStatus::Cancelled).await;
+    assert_eq!(
+        resolved_for(rig.evaluate(43).await),
+        ResolutionReason::NoDispatchableWork
+    );
+    assert_eq!(rig.items().await.len(), 2);
+}
+
+async fn title_edit_at_minute_nine_preserves_wait(mut rig: Rig) {
+    rig.create(vec![worker(), goal("gol_one", GoalStatus::Active)])
+        .await;
+    let linked = Task {
+        goal_id: Some("gol_one".into()),
+        ..task("tsk_one")
+    };
+    rig.create(vec![row(linked)]).await;
+    assert_eq!(rig.evaluate(0).await, None);
+    rig.set_goal("gol_one", |goal| {
+        goal.title = "A new title".into();
+        goal.updated_at = Some(iso_from_epoch_ms(T0 + 9 * MINUTE));
+    })
+    .await;
+    rig.set_task("tsk_one", |task| {
+        task.title = "A new title".into();
+        task.updated_at = iso_from_epoch_ms(T0 + 9 * MINUTE);
+    })
+    .await;
+    assert_eq!(rig.evaluate(9).await, None);
+    assert_eq!(facts(rig.evaluate(10).await), (1, 0));
+}
+
+async fn dependency_deletion_starts_wait_at_first_observation(mut rig: Rig) {
+    let blocked = Task {
+        depends_on: vec!["tsk_dependency".into()],
+        ..task("tsk_blocked")
+    };
+    let dependency = Task {
+        status: TaskStatus::InProgress,
+        ..task("tsk_dependency")
+    };
+    rig.create(vec![worker(), row(dependency), row(blocked)])
+        .await;
+    // Blocked for an hour: no timer runs.
+    assert_eq!(rig.sample(0).await, (false, None));
+    assert_eq!(rig.evaluate(60).await, None);
+    rig.delete(EntityKind::Task, "tsk_dependency").await;
+    assert_eq!(rig.evaluate(60).await, None, "not at once");
+    assert_eq!(rig.evaluate_ms(70 * MINUTE - 1).await, None);
+    assert!(rig.items().await.is_empty());
+    assert_eq!(facts(rig.evaluate(70).await), (1, 60));
+}
+
+async fn a_task_seen_ineligible_or_gone_starts_again(mut rig: Rig) {
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.waiting(0).await, 1);
+    // Seen as not dispatchable.
+    rig.set_status("tsk_one", TaskStatus::Cancelled).await;
+    assert_eq!(rig.sample(2).await, (false, None));
+    rig.set_status("tsk_one", TaskStatus::Todo).await;
+    assert_eq!(rig.sample(3).await, (false, Some((1, 3))));
+    // Seen as gone; a later row of the same id is new.
+    rig.delete(EntityKind::Task, "tsk_one").await;
+    assert_eq!(rig.sample(4).await, (false, None));
+    rig.create(vec![row(task("tsk_one"))]).await;
+    assert_eq!(rig.sample(5).await, (false, Some((1, 5))));
+    // The approval hold and another controller's task are not ours to start.
+    rig.set_task("tsk_one", |task| {
+        task.labels = vec!["awaiting-approval".into()];
+    })
+    .await;
+    assert_eq!(rig.waiting(6).await, 0);
+    rig.set_task("tsk_one", |task| {
+        task.labels = vec!["remote-ctl:other".into()];
+    })
+    .await;
+    assert_eq!(rig.waiting(7).await, 0);
+    rig.input = WaitingInput::new(
+        rig.gate.clone(),
+        rig.saved.clone(),
+        caller(PROJECT),
+        Some("other".into()),
+        rig.wall.clone(),
+        rig.mono.clone(),
+    );
+    assert_eq!(rig.waiting(8).await, 1, "the controller that owns it");
+
+    // The oldest of several is reported, each by its own first sighting.
+    rig.create(vec![row(task("tsk_two"))]).await;
+    assert_eq!(rig.sample(9).await, (false, Some((2, 8))));
+}
+
+async fn a_paused_goal_starts_the_wait_again_on_resume(mut rig: Rig) {
+    rig.create(vec![worker(), goal("gol_one", GoalStatus::Active)])
+        .await;
+    let linked = Task {
+        goal_id: Some("gol_one".into()),
+        ..task("tsk_one")
+    };
+    rig.create(vec![row(linked)]).await;
+    assert_eq!(rig.waiting(0).await, 1);
+    rig.set_goal("gol_one", |goal| goal.status = GoalStatus::Paused)
+        .await;
+    assert_eq!(rig.waiting(5).await, 0);
+    rig.set_goal("gol_one", |goal| goal.status = GoalStatus::Active)
+        .await;
+    assert_eq!(rig.sample(6).await, (false, Some((1, 6))));
+    // A goal that is gone pauses nothing, and its loss leaves the timer.
+    rig.delete(EntityKind::Goal, "gol_one").await;
+    assert_eq!(rig.sample(7).await, (false, Some((1, 6))));
+}
+
+async fn a_retry_waits_from_its_deadline(mut rig: Rig) {
+    let retrying = |id: &str, attempts| Task {
+        status: TaskStatus::Retrying,
+        attempts,
+        ..task(id)
+    };
+    rig.create(vec![worker(), row(retrying("tsk_retry", 1))])
+        .await;
+    rig.retry("tsk_retry", T0 + 5 * MINUTE).await;
+    assert_eq!(rig.sample(0).await, (false, None));
+    assert_eq!(rig.sample_ms(5 * MINUTE - 1).await, (false, None));
+    assert_eq!(rig.sample(5).await, (false, Some((1, 5))));
+    assert_eq!(rig.evaluate_ms(15 * MINUTE - 1).await, None);
+    assert_eq!(facts(rig.evaluate(15).await), (1, 5));
+    // A later deadline takes it out again.
+    rig.retry("tsk_retry", T0 + 30 * MINUTE).await;
+    assert_eq!(rig.waiting(16).await, 0);
+
+    // No row holds nothing back, and no attempt left is never dispatched.
+    rig.create(vec![
+        row(retrying("tsk_unqueued", 1)),
+        row(retrying("tsk_exhausted", 3)),
+    ])
+    .await;
+    assert_eq!(rig.waiting(17).await, 1);
+}
+
+async fn a_leased_task_is_not_waiting(mut rig: Rig) {
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.waiting(0).await, 1);
+    let lease = rig.lease("tsk_one", "agt_one").await;
+    assert_eq!(rig.sample(5).await, (false, None));
+    assert_eq!(rig.evaluate(10).await, None);
+    rig.release(lease).await;
+    assert_eq!(rig.sample(12).await, (false, Some((1, 12))));
+    assert_eq!(rig.evaluate_ms(22 * MINUTE - 1).await, None);
+    assert_eq!(facts(rig.evaluate(22).await), (1, 12));
+}
+
+async fn only_a_viable_assignment_waits(mut rig: Rig) {
+    let assigned = |id: &str, assignee: &str| Task {
+        assignee: Some(assignee.into()),
+        ..task(id)
+    };
+    let needs = |id: &str, capability: &str| Task {
+        labels: vec![format!("cap:{capability}")],
+        ..task(id)
+    };
+    // No agent at all.
+    rig.create(vec![row(task("tsk_free"))]).await;
+    assert_eq!(rig.waiting(0).await, 0);
+
+    // Agents that could not be given work even if dispatch were on.
+    let in_status = |id: &str, status| Agent {
+        status,
+        ..agent(id)
+    };
+    let remote = |id: &str, online, capability: &str| Agent {
+        remote: Some(RemoteRef {
+            alias: "peer".into(),
+            online,
+        }),
+        capabilities: vec![capability.into()],
+        ..agent(id)
+    };
+    rig.create(vec![
+        agent_row(in_status("agt_disabled", AgentStatus::Disabled)),
+        agent_row(in_status("agt_error", AgentStatus::Error)),
+        agent_row(in_status("agt_offline", AgentStatus::Offline)),
+        agent_row(remote("agt_away", false, "gpu")),
+    ])
+    .await;
+    assert_eq!(rig.waiting(1).await, 0);
+
+    rig.create(vec![worker()]).await;
+    assert_eq!(rig.waiting(2).await, 1);
+    rig.create(vec![
+        row(assigned("tsk_nobody", "agt_nobody")),
+        row(assigned("tsk_disabled", "agt_disabled")),
+        row(needs("tsk_gpu", "gpu")),
+        row(Task {
+            labels: vec!["cap:gpu".into()],
+            ..assigned("tsk_wrong", "agt_one")
+        }),
+    ])
+    .await;
+    assert_eq!(rig.waiting(3).await, 1, "capability and assignee");
+
+    rig.create(vec![
+        row(assigned("tsk_by_id", "agt_one")),
+        row(assigned("tsk_by_name", "name_agt_one")),
+        // A local agent is read with the host's capability.
+        row(needs("tsk_host", std::env::consts::OS)),
+    ])
+    .await;
+    assert_eq!(rig.waiting(4).await, 4);
+
+    // A peer's agent that is online offers what it advertised.
+    rig.create(vec![agent_row(remote("agt_peer", true, "gpu"))])
+        .await;
+    assert_eq!(rig.waiting(5).await, 5);
+}
+
+async fn busy_agents_and_full_slots_do_not_stop_a_wait(mut rig: Rig) {
+    let busy = Agent {
+        status: AgentStatus::Running,
+        current_task: Some("tsk_running".into()),
+        ..agent("agt_one")
+    };
+    let scoped = |id: &str, status| Task {
+        status,
+        scope: Some(vec!["src/**".into()]),
+        ..task(id)
+    };
+    rig.create(vec![
+        agent_row(busy),
+        row(scoped("tsk_running", TaskStatus::InProgress)),
+        row(scoped("tsk_behind_scope", TaskStatus::Todo)),
+        row(Task {
+            assignee: Some("agt_one".into()),
+            ..task("tsk_assigned")
+        }),
+        Entity::Config(ConfigEntry {
+            key: run_cap::KEY.into(),
+            value: "1".into(),
+        }),
+    ])
+    .await;
+    rig.lease("tsk_running", "agt_one").await;
+    assert_eq!(rig.waiting(0).await, 2);
+    assert_eq!(facts(rig.evaluate(10).await), (2, 0));
+}
+
+async fn another_projects_rows_do_not_count(mut rig: Rig) {
+    // The only agent of this id belongs to the other project.
+    rig.create_in("p2", vec![worker(), row(task("tsk_theirs"))])
+        .await;
+    assert_eq!(rig.sample(0).await, (false, None));
+    rig.create(vec![row(task("tsk_ours"))]).await;
+    assert_eq!(rig.waiting(1).await, 0);
+    rig.create(vec![agent_row(agent("agt_ours"))]).await;
+    assert_eq!(rig.sample(2).await, (false, Some((1, 2))));
+}
+
+async fn rows_the_warning_does_not_need_do_not_fail_the_sample(mut rig: Rig) {
+    // A tick refuses both of these: a limit it cannot read and a lease whose
+    // agent is in no list.
+    rig.create(vec![
+        worker(),
+        row(task("tsk_one")),
+        row(Task {
+            status: TaskStatus::InProgress,
+            ..task("tsk_ghost")
+        }),
+        Entity::Config(ConfigEntry {
+            key: run_cap::KEY.into(),
+            value: "not a number".into(),
+        }),
+    ])
+    .await;
+    rig.lease("tsk_ghost", "agt_gone").await;
+    assert_eq!(rig.sample(0).await, (false, Some((1, 0))));
+}
+
+async fn a_failed_sample_changes_nothing(mut rig: Rig) {
+    async fn fails(rig: &mut Rig, minute: i64, why: &str) {
+        rig.at_ms(minute * MINUTE);
+        let failed = rig.evaluate_now().await;
+        assert!(
+            matches!(&failed, Err(error) if error.to_string().contains(why)),
+            "{failed:?}"
+        );
+    }
+
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.evaluate(0).await, None);
+    // Neither a failed read nor a failed setting resets the timer.
+    rig.gate.fail.store(true, Ordering::SeqCst);
+    fails(&mut rig, 4, "read failure").await;
+    rig.create(vec![row(task("tsk_later"))]).await;
+    fails(&mut rig, 5, "read failure").await;
+    rig.gate.fail.store(false, Ordering::SeqCst);
+    rig.saved.fail.store(true, Ordering::SeqCst);
+    fails(&mut rig, 6, "setting failure").await;
+    rig.saved.fail.store(false, Ordering::SeqCst);
+    // Nor did it start one for the task added meanwhile.
+    assert_eq!(rig.sample(8).await, (false, Some((2, 0))));
+    let opened = rig.evaluate(10).await;
+    assert_eq!(facts(opened), (2, 0));
+    let stored = rig.items().await;
+
+    // Nor does it resolve the open warning.
+    rig.set_status("tsk_one", TaskStatus::Cancelled).await;
+    rig.set_status("tsk_later", TaskStatus::Cancelled).await;
+    rig.gate.fail.store(true, Ordering::SeqCst);
+    fails(&mut rig, 11, "read failure").await;
+    rig.gate.fail.store(false, Ordering::SeqCst);
+    rig.saved.set(true);
+    rig.saved.fail.store(true, Ordering::SeqCst);
+    fails(&mut rig, 12, "setting failure").await;
+    assert_eq!(rig.items().await, stored);
+}
+
+async fn a_late_sample_is_discarded(mut rig: Rig) {
+    async fn late(rig: &mut Rig, minute: i64) {
+        rig.at_ms(minute * MINUTE);
+        let late = rig.input.sample().await;
+        assert!(
+            matches!(&late, Err(error) if error.to_string().contains("late")),
+            "{late:?}"
+        );
+    }
+    let slow = WAITING_SAMPLE_LIMIT + Duration::from_millis(1);
+
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.waiting(0).await, 1);
+
+    // A late positive starts nothing: tsk_two is first seen at minute 3.
+    rig.create(vec![row(task("tsk_two"))]).await;
+    *rig.gate.delay.lock().unwrap() = slow;
+    late(&mut rig, 2).await;
+    *rig.gate.delay.lock().unwrap() = Duration::ZERO;
+    rig.set_status("tsk_one", TaskStatus::Cancelled).await;
+    assert_eq!(rig.sample(3).await, (false, Some((1, 3))));
+
+    // A late negative forgets nothing.
+    rig.set_status("tsk_two", TaskStatus::Cancelled).await;
+    *rig.gate.delay.lock().unwrap() = slow;
+    late(&mut rig, 4).await;
+    *rig.gate.delay.lock().unwrap() = Duration::ZERO;
+    rig.set_status("tsk_two", TaskStatus::Todo).await;
+    assert_eq!(rig.sample(5).await, (false, Some((1, 3))));
+
+    // Nor does a late answer that dispatch is on.
+    rig.saved.set(true);
+    *rig.saved.delay.lock().unwrap() = slow;
+    late(&mut rig, 5).await;
+    *rig.saved.delay.lock().unwrap() = Duration::ZERO;
+    rig.saved.set(false);
+    assert_eq!(rig.sample(5).await, (false, Some((1, 3))));
+
+    // A sample that takes exactly the limit counts.
+    *rig.gate.delay.lock().unwrap() = WAITING_SAMPLE_LIMIT;
+    rig.at_ms(6 * MINUTE);
+    assert!(rig.input.sample().await.unwrap().1.is_some());
+}
+
+async fn missed_samples_keep_the_first_observation(mut rig: Rig) {
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.evaluate(0).await, None);
+    // Nothing sampled for 25 minutes, and a change and its reverse unseen.
+    rig.set_status("tsk_one", TaskStatus::Cancelled).await;
+    rig.set_status("tsk_one", TaskStatus::Todo).await;
+    assert_eq!(facts(rig.evaluate(25).await), (1, 0));
+}
+
+async fn a_restart_starts_a_pending_wait_again(mut rig: Rig) {
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.evaluate(0).await, None);
+    rig.restart();
+    assert_eq!(rig.evaluate(8).await, None);
+    assert_eq!(rig.evaluate(10).await, None);
+    assert_eq!(rig.evaluate_ms(18 * MINUTE - 1).await, None);
+    assert!(rig.items().await.is_empty());
+    assert_eq!(facts(rig.evaluate(18).await), (1, 8));
+}
+
+async fn an_open_warning_survives_a_restart(mut rig: Rig) {
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    rig.evaluate(0).await;
+    assert!(rig.evaluate(10).await.is_some());
+    let stored = rig.items().await;
+
+    rig.restart();
+    rig.gate.fail.store(true, Ordering::SeqCst);
+    rig.at_ms(11 * MINUTE);
+    assert!(rig.evaluate_now().await.is_err());
+    rig.gate.fail.store(false, Ordering::SeqCst);
+    assert_eq!(rig.evaluate(12).await, None, "it stays open unchanged");
+    assert_eq!(rig.items().await, stored);
+
+    rig.set_status("tsk_one", TaskStatus::Cancelled).await;
+    assert_eq!(
+        resolved_for(rig.evaluate(13).await),
+        ResolutionReason::NoDispatchableWork
+    );
+}
+
+async fn the_wall_clock_does_not_move_the_wait(mut rig: Rig) {
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.evaluate(0).await, None);
+    // The wall clock steps an hour ahead after one minute.
+    rig.wall.set_ms(T0 + 61 * MINUTE);
+    rig.mono.set_ms(MINUTE as u64);
+    assert_eq!(rig.evaluate_now().await.unwrap(), None);
+    // It steps back behind the start while ten minutes pass.
+    rig.wall.set_ms(T0 - 30 * MINUTE);
+    rig.mono.set_ms(10 * MINUTE as u64);
+    let opened = rig.evaluate_now().await.unwrap();
+    assert_eq!(facts(opened), (1, -40));
+}
+
+async fn a_large_sample_yields_and_can_be_cut_off(mut rig: Rig) {
+    let mut rows = vec![worker()];
+    rows.extend((0..1_050).map(|n| row(task(&format!("tsk_{n:04}")))));
+    rows.extend((0..50).map(|n| {
+        row(Task {
+            labels: vec!["cap:gpu".into()],
+            ..task(&format!("tsk_gpu_{n:02}"))
+        })
+    }));
+    rig.create(rows).await;
+
+    let mut pauses = 0;
+    let (_, work, _) = {
+        let mut sample = Box::pin(rig.input.sample());
+        loop {
+            match futures::poll!(&mut sample) {
+                Poll::Ready(result) => break result.unwrap(),
+                Poll::Pending => {
+                    pauses += 1;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    };
+    assert_eq!(work.expect("work waits").tasks.get(), 1_050);
+    // 1,100 rows in pages of 100 leave room for other tasks between them.
+    assert!(pauses >= 11, "{pauses} pauses");
+
+    // Time that passes between two pages counts against the sample.
+    let mut sample = Box::pin(rig.input.sample());
+    assert!(futures::poll!(&mut sample).is_pending());
+    rig.mono.advance(WAITING_SAMPLE_LIMIT * 2);
+    let late = sample.await;
+    assert!(
+        matches!(&late, Err(error) if error.to_string().contains("late")),
+        "{late:?}"
+    );
+}
+
+/// The one object under `root` named for `bytes`.
+fn object_of(root: &std::path::Path, bytes: &[u8]) -> std::path::PathBuf {
+    let name = BlobHash::of(bytes).to_string();
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            } else if entry.file_name() == name.as_str() {
+                found.push(entry.path());
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "one object named {name}: {found:?}");
+    found.remove(0)
+}
+
+/// A retry row due long ago whose diagnostic cannot be read: it is too large to
+/// be stored inline, and the object that holds it is put aside. Returns the
+/// object's place and where it went; renaming it back mends the row.
+async fn unreadable_retry(rig: &Rig, task: &'static str) -> (PathBuf, PathBuf) {
+    let error = format!("{task}:{}", "x".repeat(MAX_RETRY_ERROR_BYTES));
+    let stored = error.clone();
+    rig.port
+        .transaction(caller(PROJECT), Lane::Entities, move |unit| {
+            unit.put_retry(&Retry {
+                task: task.into(),
+                attempt: 1,
+                due_at: 0,
+                error: stored,
+            })
+        })
+        .await
+        .unwrap();
+    let object = object_of(rig.root.path(), error.as_bytes());
+    let aside = rig.root.path().join(format!("aside-{task}"));
+    std::fs::rename(&object, &aside).unwrap();
+    assert!(!reads(rig, task).await, "{task} reads");
+    (object, aside)
+}
+
+async fn reads(rig: &Rig, task: &str) -> bool {
+    let snapshot = rig.port.read(caller(PROJECT)).await.unwrap();
+    snapshot.read_retry(task).await.is_ok()
+}
+
+fn retrying(id: &str) -> Task {
+    Task {
+        status: TaskStatus::Retrying,
+        attempts: 1,
+        ..task(id)
+    }
+}
+
+fn labelled(id: &str, labels: &[&str]) -> Task {
+    Task {
+        labels: labels.iter().map(|label| (*label).into()).collect(),
+        ..task(id)
+    }
+}
+
+/// A peer's online agent, which is read with what it advertised. A local one is
+/// read with the host's capability alone.
+fn offering(id: &str, capabilities: &[&str]) -> Agent {
+    Agent {
+        capabilities: capabilities.iter().map(|cap| (*cap).into()).collect(),
+        remote: Some(RemoteRef {
+            alias: "peer".into(),
+            online: true,
+        }),
+        ..agent(id)
+    }
+}
+
+/// The waiting tasks of one sample, and how often it read the clock: at its
+/// start, once or more on the way, at every pause and before it replaced the
+/// timers. A store's own waiting does not enter the count.
+async fn sample_counting_reads(rig: &mut Rig, minute: i64) -> (u64, u64) {
+    rig.mono.jump_on(0);
+    let waiting = rig.waiting(minute).await;
+    (rig.mono.reads(), waiting)
+}
+
+async fn irrelevant_damaged_retry_does_not_change_warning(mut rig: Rig) {
+    let ruled_out = [
+        Task {
+            goal_id: Some("gol_paused".into()),
+            ..retrying("tsk_paused")
+        },
+        Task {
+            depends_on: vec!["tsk_dependency".into()],
+            ..retrying("tsk_blocked")
+        },
+        Task {
+            assignee: Some("agt_nobody".into()),
+            ..retrying("tsk_nobody")
+        },
+        Task {
+            labels: vec!["cap:gpu".into()],
+            ..retrying("tsk_no_capability")
+        },
+        Task {
+            labels: vec!["awaiting-approval".into()],
+            ..retrying("tsk_held")
+        },
+        Task {
+            labels: vec!["remote-ctl:other".into()],
+            ..retrying("tsk_elsewhere")
+        },
+        Task {
+            attempts: 3,
+            ..retrying("tsk_exhausted")
+        },
+        retrying("tsk_leased"),
+    ];
+    let ids = [
+        "tsk_paused",
+        "tsk_blocked",
+        "tsk_nobody",
+        "tsk_no_capability",
+        "tsk_held",
+        "tsk_elsewhere",
+        "tsk_exhausted",
+        "tsk_leased",
+    ];
+    let mut rows = vec![
+        worker(),
+        goal("gol_paused", GoalStatus::Paused),
+        row(Task {
+            status: TaskStatus::InProgress,
+            ..task("tsk_dependency")
+        }),
+        row(task("tsk_healthy")),
+    ];
+    rows.extend(ruled_out.into_iter().map(row));
+    rig.create(rows).await;
+    rig.lease("tsk_leased", "agt_one").await;
+    for id in ids {
+        unreadable_retry(&rig, id).await;
+    }
+    rig.gate.count_from_here();
+
+    // They neither hide the warning that the healthy task is owed,
+    assert_eq!(rig.evaluate(0).await, None);
+    assert_eq!(facts(rig.evaluate(10).await), (1, 0));
+    // without one of those rows being asked for,
+    assert_eq!(rig.gate.retries_read(), Vec::<String>::new());
+    assert_eq!(rig.gate.opened(), 2);
+    // nor keep it open once that task is gone.
+    rig.set_status("tsk_healthy", TaskStatus::Cancelled).await;
+    assert_eq!(
+        resolved_for(rig.evaluate(11).await),
+        ResolutionReason::NoDispatchableWork
+    );
+}
+
+/// A damaged retry that has to be read voids every sample, until dispatch
+/// turns on or the row reads again.
+async fn damaged_waiting_retry_preserves_timer_and_open_warning(mut rig: Rig) {
+    fn mend((object, aside): &(PathBuf, PathBuf)) {
+        std::fs::rename(aside, object).unwrap();
+    }
+    fn damage((object, aside): &(PathBuf, PathBuf)) {
+        std::fs::rename(object, aside).unwrap();
+    }
+    async fn voided(rig: &mut Rig, minute: i64) {
+        rig.at_ms(minute * MINUTE);
+        rig.gate.count_from_here();
+        let failed = rig.evaluate_now().await;
+        assert!(
+            matches!(
+                failed,
+                Err(StoreError::Backend(_)
+                    | StoreError::InvalidRetry(_)
+                    | StoreError::Unrepresentable)
+            ),
+            "minute {minute}: {failed:?}"
+        );
+        // One snapshot: nothing is read again.
+        assert_eq!(rig.gate.opened(), 1, "minute {minute}");
+    }
+
+    rig.create(vec![
+        worker(),
+        row(task("tsk_healthy")),
+        row(retrying("tsk_viable")),
+    ])
+    .await;
+    rig.retry("tsk_viable", 0).await;
+    assert_eq!(rig.sample(0).await, (false, Some((2, 0))));
+    let damaged = unreadable_retry(&rig, "tsk_viable").await;
+
+    // The healthy task has waited long enough and gets no warning. A task that
+    // goes keeps its timer, and one that comes is given none.
+    rig.create(vec![row(task("tsk_later"))]).await;
+    voided(&mut rig, 10).await;
+    rig.set_status("tsk_healthy", TaskStatus::Cancelled).await;
+    voided(&mut rig, 60).await;
+    rig.set_status("tsk_healthy", TaskStatus::Todo).await;
+    assert!(rig.items().await.is_empty());
+    mend(&damaged);
+    assert_eq!(rig.sample(61).await, (false, Some((3, 0))));
+    rig.set_status("tsk_viable", TaskStatus::Cancelled).await;
+    assert_eq!(rig.sample(62).await, (false, Some((2, 0))));
+    rig.set_status("tsk_healthy", TaskStatus::Cancelled).await;
+    assert_eq!(rig.sample(63).await, (false, Some((1, 61))));
+
+    // An open warning stays, though the damaged task is the only one left.
+    assert_eq!(facts(rig.evaluate(71).await), (1, 61));
+    let open = rig.items().await;
+    rig.set_status("tsk_viable", TaskStatus::Retrying).await;
+    rig.set_status("tsk_later", TaskStatus::Cancelled).await;
+    damage(&damaged);
+    voided(&mut rig, 72).await;
+    assert_eq!(rig.items().await, open);
+
+    // Dispatch on reads no retry, and resolves it all the same.
+    rig.saved.set(true);
+    assert_eq!(
+        resolved_for(rig.evaluate(73).await),
+        ResolutionReason::DispatchEnabled
+    );
+}
+
+/// A fatal observation reaches the input as `storage_unavailable` from the read
+/// that meets it, and a later snapshot reads. No later one is asked for.
+async fn fatal_retry_read_changes_no_timer_or_warning(mut rig: Rig) {
+    async fn voided(rig: &mut Rig, minute: i64) {
+        rig.at_ms(minute * MINUTE);
+        rig.gate
+            .fail_next_retry_read(StoreError::Backend(orch_core::Error::other(
+                "storage_unavailable",
+            )));
+        let failed = rig.evaluate_now().await;
+        assert!(
+            matches!(&failed, Err(StoreError::Backend(error))
+                if error.to_string().contains("storage_unavailable")),
+            "minute {minute}: {failed:?}"
+        );
+        assert_eq!(rig.gate.opened(), 1, "minute {minute}");
+        assert_eq!(rig.gate.retries_read(), ["tsk_viable"], "minute {minute}");
+    }
+
+    rig.create(vec![
+        worker(),
+        row(task("tsk_healthy")),
+        row(retrying("tsk_viable")),
+    ])
+    .await;
+    rig.retry("tsk_viable", 0).await;
+    assert_eq!(rig.evaluate(0).await, None);
+
+    // No warning opens, and no timer starts or goes.
+    rig.create(vec![row(task("tsk_later"))]).await;
+    rig.set_status("tsk_healthy", TaskStatus::Cancelled).await;
+    voided(&mut rig, 10).await;
+    assert!(rig.items().await.is_empty());
+    rig.set_status("tsk_healthy", TaskStatus::Todo).await;
+    assert_eq!(rig.sample(11).await, (false, Some((3, 0))));
+    rig.set_status("tsk_viable", TaskStatus::Cancelled).await;
+    assert_eq!(rig.sample(11).await, (false, Some((2, 0))));
+    rig.set_status("tsk_healthy", TaskStatus::Cancelled).await;
+    assert_eq!(rig.sample(12).await, (false, Some((1, 11))));
+
+    // Nor does an open warning clear, though a sample that got through would
+    // find nothing left: the retry is no longer due.
+    assert_eq!(facts(rig.evaluate(21).await), (1, 11));
+    let open = rig.items().await;
+    rig.set_status("tsk_later", TaskStatus::Cancelled).await;
+    rig.set_status("tsk_viable", TaskStatus::Retrying).await;
+    rig.retry("tsk_viable", T0 + 60 * MINUTE).await;
+    voided(&mut rig, 22).await;
+    assert_eq!(rig.items().await, open);
+    assert_eq!(
+        resolved_for(rig.evaluate(23).await),
+        ResolutionReason::NoDispatchableWork
+    );
+}
+
+/// What the scheduler, given the whole roster, does with one task: the answer
+/// that the sample's one indexed agent must give too. `agents` and `tasks` are
+/// in the order they were stored.
+fn scheduler_assigns(agents: &[Agent], tasks: &[Task], paused: &str, id: &str) -> bool {
+    let view = SchedulerView {
+        request: Request::Launch {
+            task_id: id.into(),
+            override_retry_wait: false,
+        },
+        now_ms: T0,
+        tasks: tasks
+            .iter()
+            .zip(0..)
+            .map(|(task, ordinal)| SchedTask {
+                ordinal,
+                task: task.clone(),
+            })
+            .collect(),
+        agents: agents
+            .iter()
+            .zip(0..)
+            .map(|(agent, ordinal)| {
+                let mut agent = agent.clone();
+                project_local_capability(&mut agent);
+                if agent.status == AgentStatus::Running {
+                    agent.status = AgentStatus::Idle;
+                }
+                SchedAgent { ordinal, agent }
+            })
+            .collect(),
+        leases: Vec::new(),
+        retries: Vec::new(),
+        paused_goals: [paused.into()].into(),
+        controller: None,
+        max_local_runs: usize::MAX,
+    };
+    !LegacyScheduler.decide(&view).assignments.is_empty()
+}
+
+async fn the_index_answers_as_the_scheduler_does(mut rig: Rig) {
+    let in_status = |id: &str, status| Agent {
+        status,
+        ..agent(id)
+    };
+    let away = Agent {
+        remote: Some(RemoteRef {
+            alias: "peer".into(),
+            online: false,
+        }),
+        ..offering("agt_away", &["gone"])
+    };
+    let named = |id: &str, name: &str, status| Agent {
+        name: name.into(),
+        ..in_status(id, status)
+    };
+    let agents = vec![
+        in_status("agt_off", AgentStatus::Disabled),
+        // The first in order whose id or name is the assignee takes it: this one
+        // hides the idle `agt_hidden` behind it,
+        named("agt_shadow", "agt_hidden", AgentStatus::Disabled),
+        agent("agt_hidden"),
+        // and this one stands before the disabled `agt_back`.
+        named("agt_front", "agt_back", AgentStatus::Idle),
+        in_status("agt_back", AgentStatus::Disabled),
+        in_status("agt_busy", AgentStatus::Running),
+        offering("agt_gpu", &["gpu"]),
+        offering("agt_db", &["db"]),
+        offering("agt_both", &["gpu", "db", "gpu"]),
+        offering("agt_near", &["far"]),
+        away,
+        Agent {
+            status: AgentStatus::Offline,
+            ..offering("agt_lost", &["lost"])
+        },
+    ];
+    let dependency = |id: &str, status| Task { status, ..task(id) };
+    let mut tasks = vec![
+        dependency("tsk_dep_done", TaskStatus::Done),
+        dependency("tsk_dep_failed", TaskStatus::Failed),
+        dependency("tsk_dep_cancelled", TaskStatus::Cancelled),
+        dependency("tsk_dep_running", TaskStatus::InProgress),
+        dependency("tsk_dep_review", TaskStatus::Review),
+    ];
+    let mut rows: Vec<Entity> = agents.iter().cloned().map(agent_row).collect();
+    rows.push(goal("gol_active", GoalStatus::Active));
+    rows.push(goal("gol_paused", GoalStatus::Paused));
+    rows.extend(tasks.iter().cloned().map(row));
+    rig.create(rows).await;
+
+    let assignees = [
+        None,
+        Some(""),
+        Some("agt_gpu"),
+        Some("name_agt_gpu"),
+        Some("agt_nobody"),
+        Some("agt_off"),
+        Some("agt_hidden"),
+        Some("agt_back"),
+        Some("agt_busy"),
+        Some("agt_away"),
+    ];
+    let host = format!("cap:{}", std::env::consts::OS);
+    let label_sets: [&[&str]; 11] = [
+        &[],
+        &["cap:gpu"],
+        &["cap:gpu", "cap:db"],
+        &["cap:gpu", "cap:far"],
+        &["cap:far"],
+        &["cap:gone"],
+        &["cap:lost"],
+        &["cap:nothing"],
+        &["awaiting-approval"],
+        &["remote-ctl:other"],
+        &[&host],
+    ];
+    let mut candidates = Vec::new();
+    for assignee in assignees {
+        for labels in label_sets {
+            candidates.push(Task {
+                assignee: assignee.map(str::to_owned),
+                ..labelled(&format!("tsk_{:03}", candidates.len()), labels)
+            });
+        }
+    }
+    for goal in ["gol_active", "gol_paused", "gol_gone"] {
+        candidates.push(Task {
+            goal_id: Some(goal.into()),
+            ..task(&format!("tsk_{goal}"))
+        });
+    }
+    let dependencies: [&[&str]; 9] = [
+        &["tsk_dep_done"],
+        &["tsk_dep_failed"],
+        &["tsk_dep_cancelled"],
+        &["tsk_dep_running"],
+        &["tsk_dep_review"],
+        &["tsk_missing"],
+        &["tsk_dep_done", "tsk_dep_running"],
+        &["tsk_dep_done", "tsk_missing"],
+        &["tsk_self"],
+    ];
+    for (n, ids) in dependencies.into_iter().enumerate() {
+        let id = match ids {
+            ["tsk_self"] => "tsk_self".to_owned(),
+            _ => format!("tsk_after_{n}"),
+        };
+        candidates.push(Task {
+            depends_on: ids.iter().map(|id| (*id).into()).collect(),
+            ..task(&id)
+        });
+    }
+    candidates.push(retrying("tsk_retry"));
+    candidates.push(Task {
+        attempts: 3,
+        ..retrying("tsk_spent")
+    });
+
+    let total = candidates.len() as u64;
+    let mut expected = 0;
+    for candidate in candidates {
+        let id = candidate.id.clone();
+        tasks.push(candidate.clone());
+        rig.create(vec![row(candidate.clone())]).await;
+        expected += u64::from(scheduler_assigns(&agents, &tasks, "gol_paused", &id));
+        assert_eq!(rig.waiting(0).await, expected, "{candidate:?}");
+    }
+    assert!(0 < expected && expected < total, "{expected} of {total}");
+}
+
+async fn many_agents_are_looked_up_from_one_index(mut rig: Rig) {
+    // Two halves that share no capability, more than one page of agents.
+    let mut rows: Vec<Entity> = (0..1_040)
+        .map(|n| {
+            let half = if n % 2 == 0 { "left" } else { "right" };
+            agent_row(offering(&format!("agt_{n:04}"), &[half]))
+        })
+        .collect();
+    rows.extend((0..30).map(|n| {
+        row(labelled(
+            &format!("tsk_pair_{n:02}"),
+            &["cap:left", "cap:right"],
+        ))
+    }));
+    rows.extend((0..30).map(|n| {
+        row(labelled(
+            &format!("tsk_none_{n:02}"),
+            &["cap:right", "cap:nowhere"],
+        ))
+    }));
+    rows.push(row(Task {
+        assignee: Some("name_agt_last".into()),
+        ..task("tsk_named")
+    }));
+    rig.create(rows).await;
+    assert_eq!(rig.waiting(0).await, 0);
+
+    // The only agent that can take them is on the second page.
+    rig.create(vec![agent_row(offering("agt_last", &["left", "right"]))])
+        .await;
+    let (reads, waiting) = sample_counting_reads(&mut rig, 1).await;
+    assert_eq!(waiting, 31);
+    assert!(reads >= 1_040 / 64, "{reads} reads of the clock");
+}
+
+async fn many_leases_are_read_one_task_at_a_time(mut rig: Rig) {
+    let mut rows = Vec::new();
+    for n in 0..150 {
+        rows.push(agent_row(agent(&format!("agt_{n:03}"))));
+        rows.push(row(task(&format!("tsk_{n:03}"))));
+    }
+    rows.extend((0..3).map(|n| row(task(&format!("tsk_free_{n}")))));
+    rig.create(rows).await;
+    rig.port
+        .transaction(caller(PROJECT), Lane::Claims, |unit| {
+            for n in 0..150 {
+                let new = NewLease {
+                    task: format!("tsk_{n:03}"),
+                    agent: format!("agt_{n:03}"),
+                    run: format!("run_{n:03}"),
+                };
+                assert!(matches!(
+                    unit.claim_lease(&new, 0)?,
+                    ClaimOutcome::Granted(_)
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(rig.sample(0).await, (false, Some((3, 0))));
+}
+
+async fn dependencies_are_reduced_between_yields(mut rig: Rig) {
+    let done: Vec<String> = (0..200).map(|n| format!("tsk_done_{n:03}")).collect();
+    let mut rows = vec![worker()];
+    rows.extend(done.iter().map(|id| {
+        row(Task {
+            status: TaskStatus::Done,
+            ..task(id)
+        })
+    }));
+    rows.extend((0..20).map(|n| {
+        row(Task {
+            depends_on: done.clone(),
+            ..task(&format!("tsk_after_{n:02}"))
+        })
+    }));
+    rig.create(rows).await;
+    let (reads, waiting) = sample_counting_reads(&mut rig, 0).await;
+    assert_eq!(waiting, 20);
+    // 4,000 dependencies, though only 200 of them are read from the store.
+    assert!(reads >= 20 * 200 / 64, "{reads} reads of the clock");
+}
+
+async fn tied_timestamps_are_each_counted_once(mut rig: Rig) {
+    // One creation and update time for all, written highest id first, so that
+    // the order of the positions is not the order of the ids.
+    let mut rows = vec![worker()];
+    rows.extend((0..450).rev().map(|n| {
+        let id = format!("tsk_{n:03}");
+        row(match n % 3 {
+            0 => task(&id),
+            1 => retrying(&id),
+            _ => Task {
+                status: TaskStatus::Done,
+                ..task(&id)
+            },
+        })
+    }));
+    rig.create(rows).await;
+    assert_eq!(rig.sample(0).await, (false, Some((300, 0))));
+
+    // The order the sample walks: by id, each open task once.
+    let snapshot = rig.port.read(caller(PROJECT)).await.unwrap();
+    for status in [TaskStatus::Todo, TaskStatus::Retrying] {
+        let filter = Filter::Tasks {
+            status: Some(status),
+            goal: None,
+        };
+        let mut request = PageRequest {
+            sort: Sort::Id,
+            ..PageRequest::default()
+        };
+        let mut ids = Vec::new();
+        loop {
+            let page = snapshot.list(&filter, &request).await.unwrap();
+            ids.extend(page.items.iter().map(|row| row.entity.id().to_owned()));
+            request.cursor = page.next_cursor;
+            if request.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 150);
+        assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+    }
+}
+
+async fn a_deadline_that_passes_anywhere_keeps_the_timers(mut rig: Rig) {
+    async fn late(rig: &mut Rig, read: u64) {
+        rig.at_ms(5 * MINUTE);
+        rig.mono.jump_on(read);
+        let late = rig.input.sample().await;
+        rig.mono.jump_on(0);
+        assert!(
+            matches!(&late, Err(error) if error.to_string().contains("late")),
+            "read {read}: {late:?}"
+        );
+    }
+    /// How often a whole sample of the stored work reads the clock.
+    async fn reads(rig: &mut Rig) -> u64 {
+        let mut spare = input(&rig.gate, &rig.saved, &rig.wall, &rig.mono);
+        rig.at_ms(5 * MINUTE);
+        rig.mono.jump_on(0);
+        spare.sample().await.unwrap();
+        rig.mono.reads()
+    }
+
+    rig.create(vec![worker(), row(task("tsk_a_first"))]).await;
+    assert_eq!(rig.sample(0).await, (false, Some((1, 0))));
+    // Too little work for a pause between its items: the start, the moment the
+    // rows are seen, one page of agents, one of each status, and the last check
+    // before the timers are replaced.
+    assert_eq!(reads(&mut rig).await, 6);
+    rig.set_status("tsk_a_first", TaskStatus::Cancelled).await;
+    rig.create(vec![row(task("tsk_b_first"))]).await;
+    for read in 2..=6 {
+        late(&mut rig, read).await;
+    }
+    rig.set_status("tsk_b_first", TaskStatus::Cancelled).await;
+    rig.set_status("tsk_a_first", TaskStatus::Todo).await;
+    assert_eq!(rig.sample(6).await, (false, Some((1, 0))));
+
+    // Two halves of much work, one goal each, so that pausing one goal and
+    // resuming the other swaps which half waits.
+    let mut rows = vec![
+        goal("gol_a", GoalStatus::Active),
+        goal("gol_b", GoalStatus::Paused),
+    ];
+    for (half, of) in [("a", "gol_a"), ("b", "gol_b")] {
+        rows.extend((0..320).map(|n| {
+            row(Task {
+                goal_id: Some(of.into()),
+                ..task(&format!("tsk_{half}_{n:03}"))
+            })
+        }));
+    }
+    rig.create(rows).await;
+    assert_eq!(rig.sample(7).await, (false, Some((321, 0))));
+    rig.set_status("tsk_a_first", TaskStatus::Cancelled).await;
+    rig.set_goal("gol_a", |goal| goal.status = GoalStatus::Paused)
+        .await;
+    rig.set_goal("gol_b", |goal| goal.status = GoalStatus::Active)
+        .await;
+
+    let all = reads(&mut rig).await;
+    // 640 tasks and 320 new timers, a read of the clock after every 64 items.
+    assert!(all >= (640 + 320) / 64, "{all} reads");
+    // Whichever read finds the sample late, those of the building of the new
+    // timers and the last one included, none of the old timers is lost.
+    for read in 2..=all {
+        late(&mut rig, read).await;
+    }
+    rig.set_goal("gol_b", |goal| goal.status = GoalStatus::Paused)
+        .await;
+    rig.set_goal("gol_a", |goal| goal.status = GoalStatus::Active)
+        .await;
+    // Waiting since the one successful sample that saw them, at minute 7.
+    assert_eq!(rig.sample(8).await, (false, Some((320, 7))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sample_that_does_not_return_times_out() {
+    let mut rig = Rig::new(false);
+    rig.create(vec![worker(), row(task("tsk_one"))]).await;
+    assert_eq!(rig.waiting(0).await, 1);
+    rig.saved.silent.store(true, Ordering::SeqCst);
+    let hung = rig.input.sample().await;
+    assert!(
+        matches!(&hung, Err(StoreError::Backend(error)) if error.to_string().contains("timed out")),
+        "{hung:?}"
+    );
+    rig.saved.silent.store(false, Ordering::SeqCst);
+    assert_eq!(rig.sample(1).await, (false, Some((1, 0))));
 }
