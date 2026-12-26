@@ -1,15 +1,22 @@
 //! The owner's read of the last scheduler tick (R57), **inactive**: `metrics.get`
 //! is not registered, no connection reaches this and nothing in the daemon runs a
-//! recorded tick yet. The inactive session entry composes it.
+//! recorded tick yet. The inactive session entry composes the read of the sample;
+//! nothing composes the protocol 3 reply.
 //!
 //! It adds no rule of its own. [`authorize`] decides under
 //! [`DaemonOperation::ReadMetrics`] (R52 to R54), and only an admitted call reads
 //! the recorder.
 
+use orch_domain::TaskStatus;
 use orch_engine::scheduler::metrics::TickSample;
 use orch_proto::error::ErrorBody;
+use orch_proto::v3::metrics_get::{
+    self, MetricsGetFrame, MetricsGetResult, OpenTasks, TickSeconds,
+};
+use orch_proto::v3::response::OkFrame3;
 
 use super::authorization::{Authority, DaemonOperation, Subject, authorize};
+use super::read_reply::ReadReply;
 
 /// The sample of the last recorded tick, or `None` before the first. `last`
 /// reads the recorder; a refused caller's `last` is never called.
@@ -25,23 +32,62 @@ pub(super) fn read_last_tick<'a>(
     Ok(last())
 }
 
+/// The protocol 3 reply to `metrics.get`: the sample [`read_last_tick`] admits,
+/// in the wire's units and members, or `null` before the first tick. One number
+/// and four counts, so it is always one frame.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inactive until metrics.get is registered")
+)]
+pub(super) fn reply_last_tick<'a>(
+    authority: &Authority<'_>,
+    request: &MetricsGetFrame,
+    observed_commit_seq: u64,
+    last: impl FnOnce() -> Option<&'a TickSample>,
+) -> Result<ReadReply, ErrorBody> {
+    let last_tick = read_last_tick(authority, last)?.map(|sample| {
+        let count = |status| sample.open_tasks.get(status);
+        metrics_get::TickSample {
+            scheduler_tick_seconds: TickSeconds::try_from(sample.duration.as_secs_f64())
+                .expect("a duration is finite and not negative"),
+            scheduler_open_tasks: OpenTasks {
+                todo: count(TaskStatus::Todo),
+                in_progress: count(TaskStatus::InProgress),
+                retrying: count(TaskStatus::Retrying),
+                review: count(TaskStatus::Review),
+            },
+        }
+    });
+    let body = serde_json::value::to_raw_value(&MetricsGetResult { last_tick })
+        .expect("a metrics result is JSON");
+    ReadReply::new(
+        OkFrame3::applied(request.id, body, observed_commit_seq),
+        || "metrics".to_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::num::NonZeroU64;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
+    use orch_core::scheduler::SchedTask;
     use orch_core::store::leases::Lease;
     use orch_core::store::{Caller, Entity, Lane, Principal, Storage, StorageExt};
     use orch_domain::{Task, TaskStatus};
     use orch_engine::scheduler::LegacyScheduler;
-    use orch_engine::scheduler::metrics::{MonotonicClock, TickRecorder};
+    use orch_engine::scheduler::metrics::{
+        MonotonicClock, OpenTasks as EngineOpenTasks, TickRecorder,
+    };
     use orch_engine::scheduler::stored::{MeasuredTick, TickSettings};
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
     use orch_infra::storage::v2::FileStorage;
     use orch_proto::error::{ErrorCode, Execution};
+    use orch_proto::frame::RequestId;
     use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
 
     use super::super::OpContext;
@@ -116,6 +162,18 @@ mod tests {
         .unwrap()
     }
 
+    fn request(id: u64) -> MetricsGetFrame {
+        let line = format!(r#"{{"id":{id},"req":{{"op":"metrics.get","args":{{}}}}}}"#);
+        MetricsGetFrame::decode(line.as_bytes()).unwrap()
+    }
+
+    /// The reply's line: this result never needs parts.
+    fn only_line(reply: ReadReply) -> String {
+        let mut lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 1, "one frame");
+        String::from_utf8(lines.remove(0)).unwrap()
+    }
+
     async fn owner_reads_absence_then_the_sample(storage: &dyn Storage) {
         use TaskStatus::{Done, InProgress, Retrying, Review, Todo};
 
@@ -142,6 +200,11 @@ mod tests {
         let mut measured = MeasuredTick::new(LegacyScheduler, Stepping::default());
 
         assert_eq!(read_last_tick(&ask, || measured.last()).unwrap(), None);
+        let absent = reply_last_tick(&ask, &request(7), 42, || measured.last()).unwrap();
+        assert_eq!(
+            only_line(absent),
+            concat!(r#"{"id":7,"ok":{"last_tick":null},"commit_seq":42}"#, "\n")
+        );
 
         let snapshot = storage.read(me.clone()).await.unwrap();
         measured
@@ -157,6 +220,86 @@ mod tests {
             sample.open_tasks.iter().collect::<Vec<_>>(),
             [(Todo, 3), (InProgress, 1), (Retrying, 0), (Review, 2)]
         );
+        let populated = reply_last_tick(&ask, &request(7), 43, || measured.last()).unwrap();
+        assert_eq!(
+            only_line(populated),
+            concat!(
+                r#"{"id":7,"ok":{"last_tick":{"scheduler_tick_seconds":0.025,"#,
+                r#""scheduler_open_tasks":{"todo":3,"in_progress":1,"retrying":0,"review":2}}},"#,
+                r#""commit_seq":43}"#,
+                "\n"
+            )
+        );
+    }
+
+    /// The longest request id and commit ordinal around the shortest, the
+    /// finest and the longest duration, with a task of every status.
+    #[test]
+    fn a_reply_is_one_exact_frame_at_the_extreme_widths() {
+        let me = owner("p");
+        let cli = session(CallerKind::Cli, SessionMode::Normal);
+        let every: Vec<SchedTask> = TaskStatus::ALL
+            .into_iter()
+            .zip(0..)
+            .map(|(status, ordinal)| SchedTask {
+                ordinal,
+                task: task(status.as_str(), status),
+            })
+            .collect();
+        // An open status the wire has no member for would be dropped.
+        assert_eq!(EngineOpenTasks::count(&every).total(), 4);
+
+        for (duration, seconds) in [
+            (Duration::ZERO, "0.0"),
+            (Duration::from_nanos(1), "1e-9"),
+            (Duration::MAX, "1.8446744073709552e+19"),
+        ] {
+            let sample = TickSample {
+                duration,
+                open_tasks: EngineOpenTasks::count(&every),
+            };
+            let reply = reply_last_tick(
+                &authority(&me, &cli, None),
+                &request(u64::MAX),
+                u64::MAX,
+                || Some(&sample),
+            )
+            .unwrap();
+            let expected = format!(
+                concat!(
+                    r#"{{"id":{max},"ok":{{"last_tick":{{"scheduler_tick_seconds":{seconds},"#,
+                    r#""scheduler_open_tasks":{{"todo":1,"in_progress":1,"retrying":1,"review":1}}}}}},"#,
+                    r#""commit_seq":{max}}}"#,
+                    "\n"
+                ),
+                max = u64::MAX,
+                seconds = seconds,
+            );
+            assert_eq!(only_line(reply), expected);
+        }
+    }
+
+    /// The largest line this reply can be is 282 bytes with its LF: counts the
+    /// engine cannot be made to hold here, and the longest number the codec
+    /// admits.
+    #[test]
+    fn the_widest_result_the_codec_admits_is_one_frame() {
+        let widest = MetricsGetResult {
+            last_tick: Some(metrics_get::TickSample {
+                scheduler_tick_seconds: TickSeconds::try_from(f64::MIN_POSITIVE).unwrap(),
+                scheduler_open_tasks: OpenTasks {
+                    todo: u64::MAX,
+                    in_progress: u64::MAX,
+                    retrying: u64::MAX,
+                    review: u64::MAX,
+                },
+            }),
+        };
+        let body = serde_json::value::to_raw_value(&widest).unwrap();
+        assert_eq!(body.get().len(), 214);
+        let frame = OkFrame3::applied(RequestId(NonZeroU64::MAX), body, u64::MAX);
+        let reply = ReadReply::new(frame, || "metrics".to_owned()).unwrap();
+        assert_eq!(only_line(reply).len(), 282);
     }
 
     #[tokio::test]
@@ -256,6 +399,18 @@ mod tests {
                 "{what}"
             );
             assert_eq!(reads.get(), 0, "{what}");
+
+            let error = reply_last_tick(&authority(caller, session, lease), &request(7), 0, || {
+                reads.set(reads.get() + 1);
+                recorder.last()
+            })
+            .expect_err(what);
+            assert_eq!(
+                (error.code, error.execution),
+                (ErrorCode::NotPermitted, Execution::NotExecuted),
+                "{what}"
+            );
+            assert_eq!(reads.get(), 0, "{what}");
         }
 
         // The same witness counts the read of an admitted caller, here a
@@ -268,5 +423,11 @@ mod tests {
         .unwrap();
         assert!(sample.is_some());
         assert_eq!(reads.get(), 1);
+        reply_last_tick(&authority(&mine, &read_only, None), &request(7), 0, || {
+            reads.set(reads.get() + 1);
+            recorder.last()
+        })
+        .unwrap();
+        assert_eq!(reads.get(), 2);
     }
 }
