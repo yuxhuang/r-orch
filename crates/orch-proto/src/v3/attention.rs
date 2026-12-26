@@ -1,7 +1,8 @@
 //! Inactive T19 reads for the three kinds in the attention store.
-//! Before serving either read, admit retry-deletion facts and the list's
-//! restart header. The caller must authorize the session and use its storage
-//! scope. The empty scope selects daemon-wide disk findings.
+//! Before serving either read, admit retry-deletion facts. The caller must
+//! authorize the session and use its storage scope, and evaluate restart debt
+//! for the header of every list reply. The empty scope selects daemon-wide
+//! disk findings.
 
 use super::page::{Cursor, MAX_LIMIT, PageArgs, Sort};
 use super::request::RequestError;
@@ -455,6 +456,56 @@ impl AttentionItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum AdmissionReason {
+    RestartRecovery,
+}
+
+impl TryFrom<String> for AdmissionReason {
+    type Error = &'static str;
+
+    // A derived unit variant would also read `{"restart_recovery":null}`.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if text == "restart_recovery" {
+            Ok(Self::RestartRecovery)
+        } else {
+            Err("invalid attention admission reason")
+        }
+    }
+}
+
+/// The list reply's header while restart debt is open. It is not a row: items,
+/// count, order, filter and cursor do not depend on it.
+///
+/// ```compile_fail,E0277
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::Admission>();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Admission {
+    pub reason: AdmissionReason,
+    /// The daemon's total of unresolved restart obligations, from 1 to
+    /// `i64::MAX`.
+    pub unresolved: u64,
+}
+
+/// An [`Admission`] as read, before any check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionWire {
+    reason: AdmissionReason,
+    unresolved: u64,
+}
+
+// Only an omitted header means none, so a present one must be an object.
+fn present_admission<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Admission>, D::Error> {
+    deserialize_object(deserializer)
+        .map(|AdmissionWire { reason, unresolved }| Some(Admission { reason, unresolved }))
+}
+
 /// One page of rows. [`AttentionListResult::decode`] is the only way to read
 /// one, as for [`AttentionItem`].
 ///
@@ -469,6 +520,11 @@ pub struct AttentionListResult {
     pub next_cursor: Option<Cursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// Send `None` only after reading the debt and finding it settled. A
+    /// caller that cannot read it fails the request instead. On decode, `None`
+    /// proves no settlement: a reply from before the header omits it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Admission>,
 }
 
 /// An [`AttentionListResult`] as read, before any check.
@@ -481,6 +537,8 @@ struct ListWire {
     next_cursor: Option<Cursor>,
     #[serde(default)]
     total: Option<u64>,
+    #[serde(default, deserialize_with = "present_admission")]
+    admission: Option<Admission>,
 }
 
 fn deserialize_items<'de, D: Deserializer<'de>>(
@@ -506,6 +564,7 @@ impl AttentionListResult {
             items: wire.items,
             next_cursor: wire.next_cursor,
             total: wire.total,
+            admission: wire.admission,
         };
         page.check(project, args)?;
         Ok(page)
@@ -525,6 +584,9 @@ impl AttentionListResult {
         let start = args.resume_after(project)?;
         let len = self.items.len();
         if len > requested.limit as usize
+            || self
+                .admission
+                .is_some_and(|debt| !(1..=i64::MAX as u64).contains(&debt.unresolved))
             || requested.with_count != self.total.is_some()
             || self.total.is_some_and(|total| {
                 total > i64::MAX as u64

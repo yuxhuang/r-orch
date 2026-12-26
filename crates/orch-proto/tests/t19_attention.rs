@@ -2,9 +2,9 @@ use orch_proto::bounded::BoundedVec;
 use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES, RequestFrame};
 use orch_proto::ops::{CATALOGUE, OpClass};
 use orch_proto::v3::attention::{
-    AttentionError, AttentionFrame, AttentionGetArgs, AttentionId, AttentionItem,
-    AttentionListArgs, AttentionListResult, AttentionRequest, Filter, GET_OP, LIST_OP,
-    continuation,
+    Admission, AdmissionReason, AttentionError, AttentionFrame, AttentionGetArgs, AttentionId,
+    AttentionItem, AttentionListArgs, AttentionListResult, AttentionRequest, Filter, GET_OP,
+    LIST_OP, continuation,
 };
 use orch_proto::v3::page::{Cursor, Sort};
 use orch_proto::v3::request::{RequestError, RequestFrame3};
@@ -511,12 +511,201 @@ fn attention_pages_reject_wrong_filters_counts_order_and_unknown_fields() {
             items: BoundedVec::new(vec![item]).unwrap(),
             next_cursor: None,
             total: bad_total,
+            admission: None,
         };
         let args = AttentionListArgs {
             with_count: true,
             ..list()
         };
         assert!(page.encode(PROJECT, &args).is_err());
+    }
+}
+
+fn with_debt(mut body: Value, unresolved: u64) -> Value {
+    body["admission"] = json!({"reason":"restart_recovery","unresolved":unresolved});
+    body
+}
+
+#[test]
+fn attention_list_header_rides_every_page_apart_from_its_items() {
+    let all = AttentionListArgs {
+        filter: Filter::All,
+        limit: Some(2),
+        with_count: true,
+        ..list()
+    };
+    let cursor = continuation(PROJECT, Filter::All, id(10)).unwrap();
+    let later = AttentionListArgs {
+        cursor: Some(cursor.clone()),
+        ..all.clone()
+    };
+    let resolved = AttentionListArgs {
+        filter: Filter::Resolved,
+        ..list()
+    };
+    for (scope, args, body) in [
+        // Empty pages, with and without a count, in both kinds of scope.
+        (PROJECT, list(), json!({"items":[]})),
+        ("", list(), json!({"items":[]})),
+        (PROJECT, all.clone(), json!({"items":[],"total":0})),
+        // Filtered pages.
+        (PROJECT, resolved, json!({"items":[row(WAITING, 1)]})),
+        ("", list(), json!({"items":[row(DISK, 1)]})),
+        // A page of mixed kinds and states, then the page its cursor resumes.
+        (
+            PROJECT,
+            all,
+            json!({"items":[row(WAITING, 2), row(STRANDED, 10)],"next_cursor":cursor,"total":3}),
+        ),
+        (
+            PROJECT,
+            later.clone(),
+            json!({"items":[row(STRANDED, 11)],"total":3}),
+        ),
+        (PROJECT, later, json!({"items":[],"total":3})),
+    ] {
+        // A settled reply omits the member, as does one that predates it.
+        let settled =
+            AttentionListResult::decode(body.to_string().as_bytes(), scope, &args).unwrap();
+        assert_eq!(settled.admission, None, "{body}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&settled.encode(scope, &args).unwrap()).unwrap(),
+            body
+        );
+
+        let open = with_debt(body, 1);
+        let page = AttentionListResult::decode(open.to_string().as_bytes(), scope, &args).unwrap();
+        assert_eq!(
+            page.admission,
+            Some(Admission {
+                reason: AdmissionReason::RestartRecovery,
+                unresolved: 1,
+            }),
+            "{open}"
+        );
+        // Items, cursor and count are what they were without the header.
+        assert_eq!(
+            AttentionListResult {
+                admission: None,
+                ..page.clone()
+            },
+            settled
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&page.encode(scope, &args).unwrap()).unwrap(),
+            open
+        );
+    }
+}
+
+#[test]
+fn attention_list_header_leaves_page_checks_and_scope_in_force() {
+    let paged = AttentionListArgs {
+        limit: Some(1),
+        with_count: true,
+        ..list()
+    };
+    let other = continuation(OTHER, Filter::Open, id(1)).unwrap();
+    for (scope, args, body) in [
+        (PROJECT, list(), json!({"items":[row(DISK, 1)]})),
+        ("", list(), json!({"items":[row(STRANDED, 1)]})),
+        (PROJECT, list(), json!({"items":[row(WAITING, 1)]})),
+        (
+            PROJECT,
+            list(),
+            json!({"items":[row(STRANDED, 2), row(STRANDED, 1)]}),
+        ),
+        (PROJECT, paged.clone(), json!({"items":[]})),
+        (
+            PROJECT,
+            paged.clone(),
+            json!({"items":[row(STRANDED, 1)],"total":0}),
+        ),
+        (
+            PROJECT,
+            paged,
+            json!({"items":[row(STRANDED, 1)],"next_cursor":other,"total":2}),
+        ),
+        (
+            PROJECT,
+            AttentionListArgs {
+                cursor: Some(other.clone()),
+                ..list()
+            },
+            json!({"items":[]}),
+        ),
+    ] {
+        let body = with_debt(body, 1);
+        assert!(
+            AttentionListResult::decode(body.to_string().as_bytes(), scope, &args).is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn attention_list_header_refuses_malformed_values_in_both_directions() {
+    let max = i64::MAX as u64;
+    for unresolved in [1, max] {
+        let body = with_debt(json!({"items":[]}), unresolved).to_string();
+        let page = AttentionListResult::decode(body.as_bytes(), PROJECT, &list()).unwrap();
+        assert_eq!(page.admission.unwrap().unresolved, unresolved);
+    }
+    for header in [
+        "null",
+        "{}",
+        "true",
+        r#""restart_recovery""#,
+        r#"["restart_recovery",1]"#,
+        r#"{"reason":"restart_recovery"}"#,
+        r#"{"unresolved":1}"#,
+        r#"{"reason":null,"unresolved":1}"#,
+        r#"{"reason":0,"unresolved":1}"#,
+        r#"{"reason":{"restart_recovery":null},"unresolved":1}"#,
+        r#"{"reason":"RestartRecovery","unresolved":1}"#,
+        r#"{"reason":"writer_latched","unresolved":1}"#,
+        r#"{"reason":"restart_recovery","unresolved":null}"#,
+        r#"{"reason":"restart_recovery","unresolved":0}"#,
+        r#"{"reason":"restart_recovery","unresolved":-1}"#,
+        r#"{"reason":"restart_recovery","unresolved":1.0}"#,
+        r#"{"reason":"restart_recovery","unresolved":"1"}"#,
+        r#"{"reason":"restart_recovery","unresolved":9223372036854775808}"#,
+        r#"{"reason":"restart_recovery","unresolved":18446744073709551616}"#,
+        r#"{"reason":"restart_recovery","unresolved":1,"since":0}"#,
+        r#"{"reason":"restart_recovery","reason":"restart_recovery","unresolved":1}"#,
+        r#"{"reason":"restart_recovery","unresolved":1,"unresolved":1}"#,
+    ] {
+        let body = format!(r#"{{"items":[],"admission":{header}}}"#);
+        assert_eq!(
+            AttentionListResult::decode(body.as_bytes(), PROJECT, &list()),
+            Err(AttentionError::Result),
+            "{body}"
+        );
+    }
+    let header = r#""admission":{"reason":"restart_recovery","unresolved":1}"#;
+    let twice = format!(r#"{{"items":[],{header},{header}}}"#);
+    assert!(AttentionListResult::decode(twice.as_bytes(), PROJECT, &list()).is_err());
+    // The header belongs to the list reply, never to a row or the get reply.
+    let item = with_debt(row(STRANDED, 1), 1);
+    assert!(AttentionItem::decode(item.to_string().as_bytes(), PROJECT, get(1)).is_err());
+    let listed = json!({"items":[item]}).to_string();
+    assert!(AttentionListResult::decode(listed.as_bytes(), PROJECT, &list()).is_err());
+
+    for unresolved in [0, max + 1] {
+        let page = AttentionListResult {
+            items: BoundedVec::new(Vec::new()).unwrap(),
+            next_cursor: None,
+            total: None,
+            admission: Some(Admission {
+                reason: AdmissionReason::RestartRecovery,
+                unresolved,
+            }),
+        };
+        assert_eq!(
+            page.encode(PROJECT, &list()),
+            Err(AttentionError::Result),
+            "{unresolved}"
+        );
     }
 }
 
