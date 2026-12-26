@@ -1,7 +1,8 @@
 //! Inactive T19 reads for the three kinds in the attention store.
-//! Before serving either read, admit retry-deletion facts and the list's
-//! restart header. The caller must authorize the session and use its storage
-//! scope. The empty scope selects daemon-wide disk findings.
+//! Before serving either read, admit retry-deletion facts. The caller must
+//! authorize the session and use its storage scope, and evaluate restart debt
+//! for the header of every list reply. The empty scope selects daemon-wide
+//! disk findings.
 
 use super::page::{Cursor, MAX_LIMIT, PageArgs, Sort};
 use super::request::RequestError;
@@ -322,20 +323,55 @@ fn nullable_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::<Object<T>>::deserialize(deserializer).map(|object| object.map(|Object(value)| value))
 }
 
-/// A stored row projected into the inactive read format. Use the checked get
-/// or list codec to bind it to the original query and session scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A stored row projected into the inactive read format. Read one through the
+/// checked get or list decoder, which binds it to the original query and the
+/// session scope. A plain serde read would skip those checks, so there is none.
+///
+/// ```
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::AttentionFacts>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::AttentionItem>();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttentionItem {
     pub id: AttentionId,
-    #[serde(deserialize_with = "deserialize_object")]
     pub facts: AttentionFacts,
     pub opened_at: i64,
-    #[serde(deserialize_with = "nullable_object")]
     pub acknowledgement: Option<Acknowledgement>,
-    #[serde(deserialize_with = "nullable_object")]
     pub resolution: Option<Resolution>,
     pub revision: Revision,
+}
+
+/// An [`AttentionItem`] as read, before any check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemWire {
+    id: AttentionId,
+    #[serde(deserialize_with = "deserialize_object")]
+    facts: AttentionFacts,
+    opened_at: i64,
+    #[serde(deserialize_with = "nullable_object")]
+    acknowledgement: Option<Acknowledgement>,
+    #[serde(deserialize_with = "nullable_object")]
+    resolution: Option<Resolution>,
+    revision: Revision,
+}
+
+impl From<ItemWire> for AttentionItem {
+    fn from(wire: ItemWire) -> Self {
+        Self {
+            id: wire.id,
+            facts: wire.facts,
+            opened_at: wire.opened_at,
+            acknowledgement: wire.acknowledgement,
+            resolution: wire.resolution,
+            revision: wire.revision,
+        }
+    }
 }
 
 impl AttentionItem {
@@ -399,7 +435,7 @@ impl AttentionItem {
         project: &str,
         args: AttentionGetArgs,
     ) -> Result<Self, AttentionError> {
-        let item: Self = decode_result(line)?;
+        let item = Self::from(decode_result::<ItemWire>(line)?);
         item.check_get(project, args)?;
         Ok(item)
     }
@@ -420,26 +456,99 @@ impl AttentionItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum AdmissionReason {
+    RestartRecovery,
+}
+
+impl TryFrom<String> for AdmissionReason {
+    type Error = &'static str;
+
+    // A derived unit variant would also read `{"restart_recovery":null}`.
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if text == "restart_recovery" {
+            Ok(Self::RestartRecovery)
+        } else {
+            Err("invalid attention admission reason")
+        }
+    }
+}
+
+/// The list reply's header while restart debt is open. It is not a row: items,
+/// count, order, filter and cursor do not depend on it.
+///
+/// ```compile_fail,E0277
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::Admission>();
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Admission {
+    pub reason: AdmissionReason,
+    /// The daemon's total of unresolved restart obligations, from 1 to
+    /// `i64::MAX`.
+    pub unresolved: u64,
+}
+
+/// An [`Admission`] as read, before any check.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct AdmissionWire {
+    reason: AdmissionReason,
+    unresolved: u64,
+}
+
+// Only an omitted header means none, so a present one must be an object.
+fn present_admission<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Admission>, D::Error> {
+    deserialize_object(deserializer)
+        .map(|AdmissionWire { reason, unresolved }| Some(Admission { reason, unresolved }))
+}
+
+/// One page of rows. [`AttentionListResult::decode`] is the only way to read
+/// one, as for [`AttentionItem`].
+///
+/// ```compile_fail,E0277
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::AttentionListResult>();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttentionListResult {
-    #[serde(deserialize_with = "deserialize_items")]
     pub items: BoundedVec<AttentionItem, { MAX_LIMIT as usize }>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<Cursor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    /// Send `None` only after reading the debt and finding it settled. A
+    /// caller that cannot read it fails the request instead. On decode, `None`
+    /// proves no settlement: a reply from before the header omits it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission: Option<Admission>,
+}
+
+/// An [`AttentionListResult`] as read, before any check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListWire {
+    #[serde(deserialize_with = "deserialize_items")]
+    items: BoundedVec<AttentionItem, { MAX_LIMIT as usize }>,
+    #[serde(default)]
+    next_cursor: Option<Cursor>,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default, deserialize_with = "present_admission")]
+    admission: Option<Admission>,
 }
 
 fn deserialize_items<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BoundedVec<AttentionItem, { MAX_LIMIT as usize }>, D::Error> {
-    let items =
-        BoundedVec::<Object<AttentionItem>, { MAX_LIMIT as usize }>::deserialize(deserializer)?;
+    let items = BoundedVec::<Object<ItemWire>, { MAX_LIMIT as usize }>::deserialize(deserializer)?;
     let items = items
         .into_inner()
         .into_iter()
-        .map(|Object(item)| item)
+        .map(|Object(item)| AttentionItem::from(item))
         .collect();
     BoundedVec::new(items).map_err(de::Error::custom)
 }
@@ -450,7 +559,13 @@ impl AttentionListResult {
         project: &str,
         args: &AttentionListArgs,
     ) -> Result<Self, AttentionError> {
-        let page: Self = decode_result(line)?;
+        let wire: ListWire = decode_result(line)?;
+        let page = Self {
+            items: wire.items,
+            next_cursor: wire.next_cursor,
+            total: wire.total,
+            admission: wire.admission,
+        };
         page.check(project, args)?;
         Ok(page)
     }
@@ -469,6 +584,9 @@ impl AttentionListResult {
         let start = args.resume_after(project)?;
         let len = self.items.len();
         if len > requested.limit as usize
+            || self
+                .admission
+                .is_some_and(|debt| !(1..=i64::MAX as u64).contains(&debt.unresolved))
             || requested.with_count != self.total.is_some()
             || self.total.is_some_and(|total| {
                 total > i64::MAX as u64
