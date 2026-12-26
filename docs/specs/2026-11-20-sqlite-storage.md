@@ -10646,7 +10646,12 @@ they were. Once `back` is published `--continue` is refused, so a direction neve
 during the change of direction leaves `forward` or `back` whole; while it is still `forward` no member
 has been moved back, so either command may still be run.
 
-A marker that fails its check (an unknown format number, a field outside its bounds, more than 4 KiB, a
+A marker of an unknown format number fails closed with guidance of its own: nothing starts, and both
+commands refuse, exit 1, leave restore state unchanged and report only that a newer orch wrote the
+marker, with no manual recovery referral ([archive marker](#archive-marker)). No command removes or
+repairs it.
+
+A marker that fails its check (a field outside its bounds, more than 4 KiB, a
 list of members that no restore can have, a name that matches no directory) fails closed. It is still a
 marker: nothing starts, and both commands refuse, exit 1, preserve restore state and name the manual recovery.
 Publishing a marker as step 3 does cannot leave such a file after a stop of the process. After a loss of

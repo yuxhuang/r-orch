@@ -309,7 +309,7 @@ async fn av12_av13_each_clearing_route_restarts_after_each_interruption() {
         if back {
             back_marker(&swap);
         }
-        for fail_at in [None, Some(0), Some(1), Some(2), Some(3)] {
+        for fail_at in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
             let paths = plant_temporaries(&swap);
             let mut expected = snapshot(&swap.root());
             expected.remove(Path::new("")); // Root times change at each unlink.
@@ -328,8 +328,9 @@ async fn av12_av13_each_clearing_route_restarts_after_each_interruption() {
             let mut steps = 0;
             let root_inode = fs::metadata(swap.root()).unwrap().ino();
             let outcome = clear_at(&swap.fixture.data, admitted, &mut |step| {
-                if steps < names.len() {
-                    assert!(matches!(step, RecoveryStep::Remove(name) if name == names[steps]));
+                // A sync of the root, each removal in name order and a sync again.
+                if (1..=names.len()).contains(&steps) {
+                    assert!(matches!(step, RecoveryStep::Remove(name) if name == names[steps - 1]));
                 } else {
                     assert!(
                         matches!(step, RecoveryStep::Sync(fd) if nix::sys::stat::fstat(fd)?.st_ino == root_inode)
@@ -344,8 +345,9 @@ async fn av12_av13_each_clearing_route_restarts_after_each_interruption() {
             if let Some(failed) = fail_at {
                 assert!(outcome.unwrap_err().to_string().contains("synthetic stop"));
                 assert_eq!(steps, failed + 1);
+                let removed = failed.saturating_sub(1);
                 for (index, path) in paths.iter().enumerate() {
-                    assert_eq!(path.exists(), index >= failed);
+                    assert_eq!(path.exists(), index >= removed);
                 }
                 let mut syncs = 0;
                 assert_eq!(
@@ -354,12 +356,12 @@ async fn av12_av13_each_clearing_route_restarts_after_each_interruption() {
                         Ok(())
                     })
                     .unwrap(),
-                    3 - failed
+                    3 - removed
                 );
-                assert_eq!(syncs, 1);
+                assert_eq!(syncs, 2);
             } else {
                 assert_eq!(outcome.unwrap(), 3);
-                assert_eq!(steps, 4);
+                assert_eq!(steps, 5);
             }
             let mut actual = snapshot(&swap.root());
             actual.remove(Path::new(""));
@@ -401,9 +403,70 @@ async fn av14_av15_sync_on_empty_cleanup_and_preserve_near_misses() {
             .unwrap(),
             0
         );
-        assert_eq!(syncs, 1);
+        assert_eq!(syncs, 2);
         assert_eq!(snapshot(&swap.root()), before);
     }
+}
+
+#[tokio::test]
+async fn a_failed_sync_before_cleanup_keeps_every_marker_and_the_retry_syncs_first() {
+    let swap = Swap::new(false, with_sidecars).await;
+    swap.traced(Some(3)).0.unwrap_err();
+    let paths = plant_temporaries(&swap);
+    let root_inode = fs::metadata(swap.root()).unwrap().ino();
+    let label = |step: &RecoveryStep<'_>| {
+        // What stands on the disk as the step is about to happen.
+        let left = paths.iter().filter(|path| path.exists()).count();
+        match step {
+            RecoveryStep::Remove(name) => format!("remove {name:?}, {left} left"),
+            RecoveryStep::Sync(fd) => {
+                assert_eq!(nix::sys::stat::fstat(fd).unwrap().st_ino, root_inode);
+                format!("sync root, {left} left")
+            }
+        }
+    };
+    let before = snapshot(&swap.root());
+
+    let mut trace = Vec::new();
+    let error = clear_at(
+        &swap.fixture.data,
+        accepted(&swap, Command::Continue),
+        &mut |step| {
+            trace.push(label(&step));
+            Err(io::Error::other("synthetic sync failure"))
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("synthetic sync failure"));
+    assert_eq!(trace, ["sync root, 3 left"]);
+    assert_eq!(snapshot(&swap.root()), before);
+
+    trace.clear();
+    let removed = clear_at(
+        &swap.fixture.data,
+        accepted(&swap, Command::Continue),
+        &mut |step| {
+            trace.push(label(&step));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(removed, 3);
+    let [first, second, third] = paths
+        .each_ref()
+        .map(|path| path.file_name().unwrap().to_owned());
+    assert_eq!(
+        trace,
+        [
+            "sync root, 3 left".to_owned(),
+            format!("remove {first:?}, 3 left"),
+            format!("remove {second:?}, 2 left"),
+            format!("remove {third:?}, 1 left"),
+            "sync root, 0 left".to_owned(),
+        ]
+    );
+    // The standing marker is not this cleanup's to remove.
+    assert_eq!(swap.marker().direction, Direction::Forward);
 }
 
 #[tokio::test]
