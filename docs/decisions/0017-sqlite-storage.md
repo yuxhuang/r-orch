@@ -272,6 +272,14 @@ across a crash, lists that do not load everything, and a retried request that ru
     the database at its live name are compared with that hash, and a layout that the steps cannot have
     left keeps the marker and is refused. Nothing opens the live database with SQLite while the marker
     exists, so the last check leaves no file and a stop inside it is recovered by running it again.
+    Recovery use depends on P1. After acquiring the existing lock without creating any entries and
+    verifying the lock and directory identities, publish the holder immediately on the same inode,
+    before further checks or hashing. R30 governs contention. Recovery checks the standing marker
+    before secondary entry permissions, then validates direction, layout and all candidate temporaries
+    before removing any. If only the last check remains, it must pass first. The inactive helper only
+    classifies that case. Admission refusal preserves the marker, temporaries, scratch, pre-restore entries
+    and members. The holder record inside `orch.lock` is separate. After admission remove eligible
+    temporaries unread and sync the root, even with none to remove. Repeat admission after an interruption.
     While the marker exists nothing starts; `orch db restore --continue`
     finishes the restore and `--abandon` puts the replaced state back, byte for byte. An abandonment
     that was stopped during its cleanup, with the replaced state whole at the live names, is finished
@@ -428,11 +436,17 @@ across a crash, lists that do not load everything, and a retried request that ru
     daemon is stopped before the file or the commit succeeds; the stop names it. Three rules were added
     after the resilience review and the method challenge, and their times and counts are proposals. Every
     checkpoint call is recorded with what started it and with its outcome, and any call that succeeded
-    moves the timer, so a call that the size rule started delays the next timer call (R137). A stop is
-    ordered and bounded: admission, the transaction in progress, the queued work until a deadline, then
-    reads and the checkpoint, the lock last; events handed over and not committed are recorded in the
-    spool and become a gap row at the next start (R139). Events are numbered at handover, and a start
-    continues above everything committed and everything recorded (R61). No committed or recorded
+    moves the timer, so a call that the size rule started delays the next timer call (R137). A stop
+    closes admission, finishes the transaction in progress and takes queued work until a deadline.
+    It then interrupts remaining reads and waits for the running checkpoint, with the lock released
+    last. Events handed over and not committed are recorded in the
+    spool and become a gap row at the next start (R139). Check cancellation between backup and export
+    steps. If a filesystem call is still blocked at the deadline, the daemon logs the pending operation
+    and step and initiates process exit at that deadline without extending it. The kernel retains the lock
+    until actual process exit, when a new owner can acquire it immediately. A joined in-process stop
+    returns incomplete at the deadline and retains custody of unsettled work and the lock through
+    settlement. Events are numbered at handover, and a start continues above everything committed
+    and everything recorded (R61). No committed or recorded
     number is given again; a number that was given and lost, for example with a killed daemon or with the
     power under `synchronous = NORMAL`, can be, and no gap row says so. The ranges of a stop are taken after the
     writer's last transaction, and a start writes no gap row over a committed event. The record is published whole
@@ -446,8 +460,15 @@ across a crash, lists that do not load everything, and a retried request that ru
     command has its own read-only connection, an authorizer that denies by default, and run-time limits; it
     reads views that show no identity, token, stored request result or daemon setting (R74, R130). These are
     the `hooks` and `limits` features that decision 19 already names. `orch db backup` writes only into a
-    directory it creates below `backups/`, mode 0700 with files 0600 (R75). Before a migration the daemon
-    makes its own copy (decision 7).
+    directory it creates below `backups/`, mode 0700 with files 0600 (R75). The active parent shares
+    the data directory's mount so that restore can rename replaced state into it. Refuse a crossing,
+    including a bind mount, before storage or output changes. The refusal names `backups/`, tells the
+    owner to correct the layout while stopped and idle, and gives export to another disk as the way to
+    keep an external copy after the correction.
+    Standalone backup measures the common filesystem before any backup bytes and before the manifest.
+    It requires the floor plus remaining backup bytes. A separate workspaces filesystem is outside
+    that budget. Export retains its existing checks. Before a migration the daemon makes its own
+    copy (decision 7).
 
 25. **Trust is turned on by named paths only, and an attention item holds no outside text.** `preapproval`
     is turned on by `policy.set`, `orch init`, the import of a 1.0 project whose agents use `auto`, and an
@@ -1005,10 +1026,11 @@ defines the row and its limits.
   needs free space of the backup's size, and a restore that was stopped keeps the daemon from starting
   until it is continued or abandoned; the RUNBOOK must say so, and must give the manual recovery for a
   marker that fails its check.
-- A stop can take up to its bound (20 s is proposed) and can leave a gap in a run's events; a daemon that
-  is killed records none, and the numbers of the events it held can be given again (R61). A service manager that runs the daemon must allow a stopping process longer
-  than that bound before it kills it; the RUNBOOK must say so, and no default of any service manager is
-  relied on here. A checkpoint that keeps failing, a backlog that stays, and corruption seen by
+- A stop can leave a gap in a run's events. A daemon that is killed records none, and the numbers of
+  the events it held can be given again (R61). The RUNBOOK must explain that the daemon initiates
+  process exit at the stop deadline (20 s proposed), and that a service manager can still see the
+  process while a filesystem call blocks its exit. The kernel retains the lock until actual exit. A
+  checkpoint that keeps failing, a backlog that stays, and corruption seen by
   any connection are shown by `orch status` and `orch doctor` and are not attention items.
 - `orch-peer` is touched at the places decision 18 names, which the owner approved, and at one more place, which is not
   production code: the test module of `crates/orch-peer/src/worker.rs` builds a domain `Run` with every field named

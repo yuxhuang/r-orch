@@ -10,6 +10,8 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+#[allow(dead_code, reason = "no backup calls this until T23 connects one")]
+pub(crate) mod admission;
 #[allow(dead_code, reason = "no restore calls this until T23 connects one")]
 pub(crate) mod restore;
 #[allow(dead_code, reason = "no restore calls this until T23 connects one")]
