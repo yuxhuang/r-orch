@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use orch_core::clock::Clock;
 use orch_core::store::{Result, StoreError};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -35,7 +35,10 @@ pub trait DiskProbe: Send + Sync {
 pub struct DiskInput {
     probe: Arc<dyn DiskProbe>,
     path: PathBuf,
-    flight: Mutex<JoinSet<io::Result<FilesystemSpace>>>,
+    /// Held by a probe task for as long as its probe runs.
+    measuring: Arc<Mutex<()>>,
+    /// Probe tasks not yet joined. A sample never holds this while it waits.
+    flight: Mutex<JoinSet<()>>,
     retired: CancellationToken,
 }
 
@@ -44,6 +47,7 @@ impl DiskInput {
         Self {
             probe,
             path: path.into(),
+            measuring: Arc::default(),
             flight: Mutex::new(JoinSet::new()),
             retired: CancellationToken::new(),
         }
@@ -51,6 +55,7 @@ impl DiskInput {
 
     /// Permanently stop sampling and join the last probe, if any. If this
     /// waiter is cancelled, another retirement can still join the probe.
+    /// A sample still waiting for its answer need not be polled first.
     pub async fn retire(&self) {
         self.retired.cancel();
         self.flight.lock().await.shutdown().await;
@@ -58,37 +63,52 @@ impl DiskInput {
 
     /// The sample of [`Evaluator::disk_floor`](super::persist::Evaluator::disk_floor).
     /// A timed-out or cancelled waiter leaves the task here. Its answer is
-    /// discarded and a fresh call cannot start until it has finished.
+    /// discarded and a fresh call cannot start until the probe has finished.
     pub async fn sample(&self, clock: &dyn Clock) -> Result<(FilesystemSpace, i64)> {
-        let mut flight = self.flight.try_lock().map_err(|_| outstanding())?;
-        if self.retired.is_cancelled() {
-            return Err(retired());
-        }
-        // Reap a previous flight if it finished after its waiter left.
-        let _ = flight.try_join_next();
-        if !flight.is_empty() {
-            return Err(outstanding());
-        }
+        let (answered, deadline) = {
+            let mut flight = self.flight.try_lock().map_err(|_| outstanding())?;
+            if self.retired.is_cancelled() {
+                return Err(retired());
+            }
+            // Reap the tasks of earlier flights.
+            while flight.try_join_next().is_some() {}
+            let measuring = self
+                .measuring
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| outstanding())?;
 
-        let deadline = Instant::now() + SAMPLE_LIMIT;
-        let probe = self.probe.clone();
-        let path = self.path.clone();
-        flight.spawn(async move { probe.space(&path).await });
+            let deadline = Instant::now() + SAMPLE_LIMIT;
+            let probe = self.probe.clone();
+            let path = self.path.clone();
+            let (answer, answered) = oneshot::channel();
+            flight.spawn(async move {
+                // The flight ends before it is answered, so a caller that has
+                // the answer can measure again at once.
+                let measured = {
+                    let _measuring = measuring;
+                    probe.space(&path).await
+                };
+                // The waiter may be gone. Its answer is then dropped.
+                let _ = answer.send(measured);
+            });
+            (answered, deadline)
+        };
+        // This future may now be left unpolled for good, so from here on it
+        // holds nothing that retirement needs.
         let measured = tokio::select! {
             biased;
             _ = self.retired.cancelled() => return Err(retired()),
-            result = timeout_at(deadline, flight.join_next()) => result,
+            result = timeout_at(deadline, answered) => result,
         };
-        let measured = measured
-            .map_err(|_| timed_out())?
-            .expect("one probe was spawned");
+        let measured = measured.map_err(|_| timed_out())?;
         if Instant::now() >= deadline {
             // The timer may observe a ready probe and deadline in the same poll.
             return Err(timed_out());
         }
 
         let space = measured
-            .map_err(io::Error::other)
+            .map_err(|_| io::Error::other("the probe stopped without an answer"))
             .and_then(|result| result)
             .map_err(|error| {
                 unsampled(format!(
