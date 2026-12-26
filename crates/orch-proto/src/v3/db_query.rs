@@ -1,13 +1,81 @@
-//! Inactive `db.query` result encoding (R130, E576 Q11–Q12).
+//! Inactive `db.query` request and result encoding (R74, R130, E576 Q11–Q12).
 //!
-//! The query runner owns authorization, SQLite limits, and interruption. It
-//! supplies the same absolute deadline used to run the statement, and calls
-//! `finish` only after the source has ended successfully.
+//! Only [`DbQueryFrame::decode`] reads the request. The query runner owns
+//! authorization, SQLite limits, and interruption. It supplies the same absolute
+//! deadline used to run the statement, and calls `finish` only after the source
+//! has ended successfully.
 
-use serde::{Serialize, Serializer};
+use super::{decode_standalone, request::RequestError};
+use crate::bounded::BoundedString;
+use crate::frame::RequestId;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::io::{self, Write};
 use std::time::Instant;
+
+pub const OP: &str = "db.query";
+/// R130: the bytes of one statement.
+pub const MAX_STATEMENT_BYTES: usize = 16 * 1024;
+
+/// The statement, held to its bytes. The codec does not read the text: what it
+/// may do is for the runner's authorizer to decide (R74).
+pub type Statement = BoundedString<MAX_STATEMENT_BYTES>;
+
+/// `--limit`: 1 to [`MAX_ROWS`] rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32")]
+pub struct RowLimit(u32);
+
+impl TryFrom<u32> for RowLimit {
+    type Error = &'static str;
+
+    fn try_from(rows: u32) -> Result<Self, Self::Error> {
+        if (1..=MAX_ROWS).contains(&(rows as usize)) {
+            Ok(Self(rows))
+        } else {
+            Err("invalid query row limit")
+        }
+    }
+}
+
+impl RowLimit {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// The project is the session's, so the statement is all a request must say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbQueryArgs {
+    pub statement: Statement,
+    /// `null` or absent leaves the runner its default of 1,000 rows.
+    pub limit: Option<RowLimit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "op", content = "args")]
+pub enum DbQueryRequest {
+    #[serde(rename = "db.query")]
+    Query(DbQueryArgs),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DbQueryFrame {
+    pub id: RequestId,
+    pub req: DbQueryRequest,
+}
+
+impl DbQueryFrame {
+    /// Decode one line without its LF. Errors describe the rule, not the input.
+    pub fn decode(line: &[u8]) -> Result<Self, RequestError> {
+        let (id, args) = decode_standalone(line, OP)?;
+        Ok(Self {
+            id,
+            req: DbQueryRequest::Query(args),
+        })
+    }
+}
 
 pub const MAX_ROWS: usize = 100_000;
 pub const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
@@ -213,7 +281,99 @@ impl Write for BoundedJson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::RequestFrame;
+    use crate::ops::{CATALOGUE, OpClass};
+    use crate::v3::class_of;
+    use crate::v3::key::{KeyRule, key_rule};
+    use crate::v3::request::RequestFrame3;
     use std::time::Duration;
+
+    const FRAME: &str = r#"{"id":7,"req":{"op":"db.query","args":{"statement":"SELECT id FROM diag_tasks","limit":5}}}"#;
+
+    fn decode_args(args: &str) -> Result<DbQueryFrame, RequestError> {
+        let line = format!(r#"{{"id":7,"req":{{"op":"db.query","args":{args}}}}}"#);
+        DbQueryFrame::decode(line.as_bytes())
+    }
+
+    #[test]
+    fn request_round_trips_and_stays_dormant() {
+        let frame = DbQueryFrame::decode(FRAME.as_bytes()).unwrap();
+        let DbQueryRequest::Query(args) = &frame.req;
+        assert_eq!(args.statement.as_str(), "SELECT id FROM diag_tasks");
+        assert_eq!(args.limit.map(RowLimit::get), Some(5));
+        assert_eq!(serde_json::to_string(&frame).unwrap(), FRAME);
+
+        // An omitted limit and a null one are the same request.
+        let omitted = decode_args(r#"{"statement":"SELECT 1"}"#).unwrap();
+        let DbQueryRequest::Query(args) = &omitted.req;
+        assert_eq!(args.limit, None);
+        let line = serde_json::to_string(&omitted).unwrap();
+        assert_eq!(DbQueryFrame::decode(line.as_bytes()), Ok(omitted));
+
+        assert_eq!(crate::LOCAL_PROTOCOL, 2);
+        assert_eq!(class_of(OP), Some(OpClass::Read));
+        assert_eq!(key_rule(OP, OpClass::Read), KeyRule::Ignored);
+        assert!(!CATALOGUE.iter().any(|(op, _)| *op == OP));
+        assert!(serde_json::from_str::<RequestFrame>(FRAME).is_err());
+        assert!(RequestFrame3::decode(FRAME.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn request_holds_the_statement_to_its_bytes_and_the_limit_to_its_rows() {
+        // Bytes, not characters: each é is two.
+        let exact = "é".repeat(8 * 1024);
+        assert!(decode_args(&format!(r#"{{"statement":"{exact}"}}"#)).is_ok());
+        assert_eq!(
+            decode_args(&format!(r#"{{"statement":"{exact}a"}}"#)),
+            Err(RequestError::Arguments)
+        );
+        for limit in [1, 100_000] {
+            assert!(decode_args(&format!(r#"{{"statement":"x","limit":{limit}}}"#)).is_ok());
+        }
+        for limit in ["0", "100001", "4294967296", "-1", "1.5", r#""5""#] {
+            assert_eq!(
+                decode_args(&format!(r#"{{"statement":"x","limit":{limit}}}"#)),
+                Err(RequestError::Arguments),
+                "{limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_binds_its_operation_and_refuses_every_other_shape() {
+        for args in [
+            "{}",
+            "null",
+            r#"["SELECT 1",5]"#,
+            r#"{"limit":5}"#,
+            r#"{"statement":null}"#,
+            r#"{"statement":1}"#,
+            r#"{"statement":"x","statement":"x"}"#,
+            r#"{"statement":"x","limit":1,"limit":1}"#,
+            r#"{"statement":"x","project":"other"}"#,
+        ] {
+            assert_eq!(decode_args(args), Err(RequestError::Arguments), "{args}");
+        }
+        for op in ["db.prune", "db.verify", "DB.QUERY", ""] {
+            let line = FRAME.replace("db.query", op);
+            assert_eq!(
+                DbQueryFrame::decode(line.as_bytes()),
+                Err(RequestError::Arguments),
+                "{op}"
+            );
+        }
+        for line in [
+            r#"[7,{"op":"db.query","args":{"statement":"x"}}]"#,
+            r#"{"id":7,"key":"0123456789abcdef","req":{"op":"db.query","args":{"statement":"x"}}}"#,
+            r#"{"id":7,"req":{"op":"db.query","args":{"statement":"x"}}}{}"#,
+        ] {
+            assert_eq!(
+                DbQueryFrame::decode(line.as_bytes()),
+                Err(RequestError::Shape),
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn timeout_refuses_at_start_during_rows_and_at_finish() {
