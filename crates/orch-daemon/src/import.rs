@@ -121,6 +121,25 @@ fn reimport_guidance(dest: &Path, record: &Path, source: &Path) -> String {
     )
 }
 
+/// The refusal text for an unfinished import that stored an agent limit the source
+/// does not set (T21-O1). A stop late enough to have published the project record
+/// leaves it naming this destination, and a new destination under the same data
+/// home is then refused, so the advice covers both.
+fn stored_limit_guidance(dest: &Path, record: &Path) -> String {
+    let home = if std::fs::symlink_metadata(record).is_ok() {
+        format!(
+            ", and ORCH_DATA_HOME to a new private directory, because the project record {record:?} names this destination"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "the unfinished import in {dest:?} stored an agent limit that the source does not set; \
+         resume refused before writing, nothing changed; start the import again into a new destination, \
+         without --resume: set ORCH_DATA_DIR to a directory that does not exist yet{home}"
+    )
+}
+
 fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
     ImportOutcome {
         exit_code,
@@ -428,10 +447,11 @@ impl serde::Serialize for RenderedReport<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let r = self.0;
-        let mut value = serializer.serialize_struct("Report", 9)?;
+        let mut value = serializer.serialize_struct("Report", 10)?;
         value.serialize_field("counts", &r.counts)?;
         value.serialize_field("order", &r.order)?;
         value.serialize_field("run_cap", &r.run_cap)?;
+        value.serialize_field("run_cap_default", &r.run_cap_default)?;
         value.serialize_field("legacy_config_bytes", &r.legacy_config_bytes)?;
         value.serialize_field(
             "preapproval_requires_confirmation",
@@ -1288,7 +1308,16 @@ async fn execute(
             &prepared.legacy_pins(),
             &memory,
         ) {
-            Ok(()) => (),
+            // Only a development build stored a `run_cap` for a source that sets
+            // no limit (T21-O1). Such an import cannot be finished; refuse it here,
+            // before any write and alike in a dry run.
+            Ok(true) if prepared.report.run_cap_default => {
+                let record = request.data_home.join("projects").join(&record_name);
+                result.unfinished = true;
+                result.detail = stored_limit_guidance(&dest, &record);
+                return result;
+            }
+            Ok(_) => (),
             Err(SqliteError::Memory(failure)) => {
                 result.unfinished = existing.is_some();
                 return refuse_memory(result, failure, Phase::PreWrite);
@@ -4054,7 +4083,7 @@ mod native_tests {
             assert!(!has_refusal(&done), "dry {dry_run}");
             assert_eq!(
                 done.imported,
-                if dry_run { 0 } else { 21 },
+                if dry_run { 0 } else { 20 },
                 "dry {dry_run}: {}",
                 done.detail
             );
@@ -4070,11 +4099,11 @@ mod native_tests {
     async fn the_config_bearing_catalogue_imports_at_the_default_limit() {
         let _serial = SERIAL.lock().await;
         for (parts, imported) in [
-            (vec!["task1m", "state", "config"], 20),
-            (vec!["tasks3k", "config"], 3019),
-            (vec!["run0", "state", "config"], 20),
-            (vec!["run200", "state", "config"], 219),
-            (vec!["task1m", "run0", "state", "config"], 21),
+            (vec!["task1m", "state", "config"], 19),
+            (vec!["tasks3k", "config"], 3018),
+            (vec!["run0", "state", "config"], 19),
+            (vec!["run200", "state", "config"], 218),
+            (vec!["task1m", "run0", "state", "config"], 20),
         ] {
             for dry_run in [true, false] {
                 let root = tempfile::tempdir().unwrap();
@@ -4183,7 +4212,7 @@ mod native_tests {
         ))
         .await;
         assert_eq!(full.exit_code, 0, "{}", full.detail);
-        assert_eq!(full.imported, 21, "{}", full.detail);
+        assert_eq!(full.imported, 20, "{}", full.detail);
     }
 
     /// What one SQLite context takes from a ledger: its fixed record, the write-ahead-log
@@ -5619,6 +5648,133 @@ mod native_tests {
         assert_eq!(result.imported, 21, "{}", result.detail);
     }
 
+    /// All entity, manifest and progress columns, including revisions.
+    fn import_tables(data: &DataDir) -> [Vec<Vec<String>>; 4] {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+        let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        [
+            "tasks",
+            "project_config",
+            "import_manifest",
+            "daemon_config",
+        ]
+        .map(|table| {
+            let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = statement.column_count();
+            let mut rows: Vec<Vec<String>> = statement
+                .query_map([], |row| {
+                    Ok((0..columns)
+                        .map(|index| format!("{:?}", row.get_ref(index).unwrap()))
+                        .collect())
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows.sort();
+            rows
+        })
+    }
+
+    /// A development build stored a `run_cap` of six for a source that sets no
+    /// limit. Its unfinished import is refused before any write, in a dry run as
+    /// in a resume (T21-O1); without that row the same partial import finishes.
+    #[tokio::test]
+    async fn unfinished_import_with_a_stored_default_limit_is_refused_before_writing() {
+        let _serial = SERIAL.lock().await;
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let tasks = source.join(".orchestry/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(tasks.join("alpha.yml"), "id: alpha\ntitle: synthetic\ndescription: source file\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n").unwrap();
+        std::fs::create_dir(root.path().join("tmp")).unwrap();
+        let dest = root.path().join("destination");
+        let request = |dry_run, resume| ImportRequest {
+            source: source.clone(),
+            data_home: root.path().join("unused"),
+            data_dir: Some(dest.clone()),
+            tmp_dir: root.path().join("tmp"),
+            socket: None,
+            dry_run,
+            resume,
+            confirm_preapproval: false,
+            memory_limit: None,
+            assume_stopped: vec![],
+        };
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        {
+            let data = Arc::new(DataDir::acquire(&dest, &holder).unwrap());
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            storage.close().await.unwrap();
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            conn.execute_batch("CREATE TRIGGER hold_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END").unwrap();
+        }
+        let first = import_offline(request(false, true), Arc::new(AtomicBool::new(false))).await;
+        assert!(first.unfinished && first.imported > 0, "{}", first.detail);
+        // The row and manifest entry the development build wrote besides.
+        let before = {
+            let data = Arc::new(DataDir::acquire(&dest, &holder).unwrap());
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            conn.execute_batch("DROP TRIGGER hold_completion").unwrap();
+            conn.execute(
+                "INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at) SELECT project_id,'config','run_cap',source_sha256,imported_at FROM import_manifest WHERE entity='config' LIMIT 1",
+                [],
+            )
+            .unwrap();
+            // Written plainly, so the deletes below restore the destination.
+            conn.execute(
+                "INSERT INTO project_config(project_id,key,value,position,revision) SELECT project_id,'run_cap','6',999,1 FROM import_manifest WHERE entity='config' AND entity_id='run_cap'",
+                [],
+            )
+            .unwrap();
+            drop(conn);
+            import_tables(&data)
+        };
+        let mut details = Vec::new();
+        for (dry_run, resume) in [(true, false), (true, true), (false, false), (false, true)] {
+            let refused =
+                import_offline(request(dry_run, resume), Arc::new(AtomicBool::new(false))).await;
+            assert_eq!(
+                (refused.exit_code, refused.unfinished, refused.imported),
+                (2, true, 0),
+                "{}",
+                refused.detail
+            );
+            details.push(refused.detail);
+            let data = DataDir::acquire(&dest, &holder).unwrap();
+            assert_eq!(import_tables(&data), before, "{dry_run} {resume}");
+        }
+        details.dedup();
+        assert_eq!(details.len(), 1, "{details:?}");
+        assert!(
+            details[0].contains("resume refused before writing")
+                && details[0].contains("start the import again into a new destination"),
+            "{details:?}"
+        );
+        // Without that row and its entry, the same partial import finishes.
+        {
+            let data = Arc::new(DataDir::acquire(&dest, &holder).unwrap());
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            conn.execute(
+                "DELETE FROM import_manifest WHERE entity='config' AND entity_id='run_cap'",
+                [],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM project_config WHERE key='run_cap'", [])
+                .unwrap();
+        }
+        let done = import_offline(request(false, true), Arc::new(AtomicBool::new(false))).await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        assert!(!done.unfinished);
+    }
+
     #[tokio::test]
     async fn retained_config_drift_refuses_resume_before_new_tasks() {
         let _serial = SERIAL.lock().await;
@@ -5670,31 +5826,6 @@ mod native_tests {
         assert_eq!(first.exit_code, 1, "{}", first.detail);
         assert!(first.unfinished);
         assert_eq!(first.imported, 20, "{}", first.detail);
-        // Snapshot all entity, manifest and progress columns, including revisions.
-        let snapshot = |data: &DataDir| {
-            let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
-            [
-                "tasks",
-                "project_config",
-                "import_manifest",
-                "daemon_config",
-            ]
-            .map(|table| {
-                let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
-                let columns = statement.column_count();
-                let mut rows: Vec<Vec<String>> = statement
-                    .query_map([], |row| {
-                        Ok((0..columns)
-                            .map(|index| format!("{:?}", row.get_ref(index).unwrap()))
-                            .collect())
-                    })
-                    .unwrap()
-                    .map(Result::unwrap)
-                    .collect();
-                rows.sort();
-                rows
-            })
-        };
         let before = {
             let data = Arc::new(DataDir::acquire(&dest, &holder).unwrap());
             let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
@@ -5724,7 +5855,7 @@ mod native_tests {
                 .unwrap();
             storage.close().await.unwrap();
             drop(storage);
-            snapshot(&data)
+            import_tables(&data)
         };
         // Tasks load before config: without the all-retained pass this new task
         // would commit before the later run_cap drift is noticed.
@@ -5738,7 +5869,7 @@ mod native_tests {
             "native payload check refused resume; import unfinished"
         );
         let data = DataDir::acquire(&dest, &holder).unwrap();
-        assert_eq!(snapshot(&data), before);
+        assert_eq!(import_tables(&data), before);
         let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
         let new_tasks: i64 = conn
             .query_row(
@@ -6294,7 +6425,7 @@ mod native_tests {
             ]
         );
         // Every native row (config, Tasks, Agents, Runs) precedes the refused boundary.
-        assert_eq!(first.imported, 25, "{}", first.detail);
+        assert_eq!(first.imported, 24, "{}", first.detail);
         assert_eq!(
             recovered_runs(root.path()),
             0,

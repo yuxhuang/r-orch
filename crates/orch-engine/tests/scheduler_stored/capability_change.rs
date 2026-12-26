@@ -156,7 +156,7 @@ async fn losing_local_host_capability_refuses_the_pair_until_it_is_local_again(
         },
     )
     .await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     let selected = due_pair(&desk).await;
     assert_eq!(chosen(&selected), PAIR);
 
@@ -184,7 +184,7 @@ async fn withdrawing_a_peer_capability_refuses_the_pair_until_it_is_advertised_a
     storage: &dyn Storage,
 ) {
     seed_due(storage, PEER_CAP, capable(AGENT, AGENT, &[PEER_CAP])).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     let decision = measured_pick(storage, PEER_CAP, &[PAIR]).await;
     let selected = due_pair(&desk).await;
     assert_eq!(chosen(&selected), PAIR);

@@ -31,7 +31,6 @@ fn request() -> StartRequest {
             now_ms: 1000,
         },
         explicit: false,
-        run_cap: Some(2),
         key: "synthetic-start-1".into(),
         request_sha256: "a".repeat(64),
     }
@@ -61,6 +60,25 @@ async fn seed(storage: &dyn Storage, status: TaskStatus, attempts: u32, retry: b
                     error: "x".repeat(65537),
                 })?;
             }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Store the project's limit row.
+async fn set_run_cap(storage: &dyn Storage, value: &str) {
+    let value = value.to_owned();
+    storage
+        .transaction(caller(), Lane::Entities, move |u| {
+            let entry = Entity::Config(orch_core::store::ConfigEntry {
+                key: run_cap::KEY.into(),
+                value,
+            });
+            match u.get(EntityKind::Config, run_cap::KEY)? {
+                Some(row) => u.update(entry, row.revision)?,
+                None => u.create(entry)?,
+            };
             Ok(())
         })
         .await
@@ -411,6 +429,213 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
     }
 }
 
+/// No stored `run_cap` is six at once; a stored one, below or above six, is the
+/// limit exactly (T21-O1). Another project's limit never counts.
+#[tokio::test]
+async fn start_holds_six_when_no_limit_is_stored_and_the_stored_limit_otherwise() {
+    for kind in ["memory", "file", "sqlite"] {
+        for (stored, limit) in [(None, 6), (Some("6"), 6), (Some("2"), 2), (Some("12"), 12)] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, TaskStatus::Todo, 0, false).await;
+            let mut other = caller();
+            other.project = "other".into();
+            storage
+                .transaction(other, Lane::Entities, |u| {
+                    u.create(Entity::Config(orch_core::store::ConfigEntry {
+                        key: run_cap::KEY.into(),
+                        value: "1".into(),
+                    }))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            if let Some(value) = stored {
+                set_run_cap(storage, value).await;
+            }
+            let last = storage
+                .transaction(caller(), Lane::Claims, move |u| {
+                    let mut last = None;
+                    for n in 0..limit {
+                        let new = orch_core::store::leases::NewLease {
+                            task: format!("held-{n}"),
+                            agent: format!("held-agent-{n}"),
+                            run: format!("held-run-{n}"),
+                        };
+                        let orch_core::store::leases::ClaimOutcome::Granted(lease) =
+                            u.claim_lease(&new, 1000)?
+                        else {
+                            panic!("synthetic lease refused")
+                        };
+                        last = Some(lease);
+                    }
+                    Ok(last.expect("a lease"))
+                })
+                .await
+                .unwrap();
+            let before = state(storage).await;
+            assert!(
+                matches!(
+                    prepare(storage, request()).await,
+                    PrepareOutcome::AtCapacity
+                ),
+                "{kind} {stored:?}: full at {limit}"
+            );
+            assert_eq!(state(storage).await, before);
+            storage
+                .transaction(caller(), Lane::Entities, move |u| {
+                    u.release_lease(&last.task, &last.lineage, last.epoch)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let before = state(storage).await;
+            assert!(
+                matches!(
+                    prepare(storage, request()).await,
+                    PrepareOutcome::Prepared(_)
+                ),
+                "{kind} {stored:?}: room for the last of {limit}"
+            );
+            // The same comparison sees a grant.
+            assert_ne!(state(storage).await, before);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+/// A peer's run takes no local place (T21-O1), with nothing stored and with a
+/// stored six: beside it six local runs are still the limit. Its stored agent
+/// names a remote here; the outbound claim's own association is covered beside
+/// the recovery claims.
+#[tokio::test]
+async fn a_start_does_not_count_a_peers_run() {
+    for kind in ["memory", "file", "sqlite"] {
+        for stored in [None, Some("6")] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, TaskStatus::Todo, 0, false).await;
+            if let Some(value) = stored {
+                set_run_cap(storage, value).await;
+            }
+            let local = storage
+                .transaction(caller(), Lane::Claims, |u| {
+                    let peer = serde_json::from_value(serde_json::json!({
+                        "id":"peer-agent", "name":"peer", "adapter":"remote", "status":"idle",
+                        "config":{}, "remote":{"alias":"peer","online":true},
+                        "stats":{"tasks_completed":0,"tasks_failed":0,"total_runs":0,"total_runtime_ms":0}
+                    }))
+                    .unwrap();
+                    u.create(Entity::Agent(Box::new(peer)))?;
+                    let held = |name: &str, agent: String| orch_core::store::leases::NewLease {
+                        task: format!("{name}-task"),
+                        agent,
+                        run: format!("{name}-run"),
+                    };
+                    u.claim_lease(&held("peer", "peer-agent".into()), 1000)?;
+                    let mut last = None;
+                    for n in 0..6 {
+                        let name = format!("held-{n}");
+                        let new = held(&name, format!("{name}-agent"));
+                        let orch_core::store::leases::ClaimOutcome::Granted(lease) =
+                            u.claim_lease(&new, 1000)?
+                        else {
+                            panic!("synthetic lease refused")
+                        };
+                        last = Some(lease);
+                    }
+                    Ok(last.expect("a lease"))
+                })
+                .await
+                .unwrap();
+            let before = state(storage).await;
+            assert!(
+                matches!(
+                    prepare(storage, request()).await,
+                    PrepareOutcome::AtCapacity
+                ),
+                "{kind} {stored:?}: a seventh local run"
+            );
+            assert_eq!(state(storage).await, before);
+            storage
+                .transaction(caller(), Lane::Entities, move |u| {
+                    u.release_lease(&local.task, &local.lineage, local.epoch)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    prepare(storage, request()).await,
+                    PrepareOutcome::Prepared(_)
+                ),
+                "{kind} {stored:?}: five local runs and a peer's"
+            );
+            assert_eq!(state(storage).await.1.len(), 7);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+/// Beside six runs, a todo task, a retry started early and an explicit rerun
+/// are each refused with no stored limit and admitted with a stored twelve
+/// (T21-O1).
+#[tokio::test]
+async fn every_start_takes_a_seventh_run_only_with_a_higher_stored_limit() {
+    for kind in ["memory", "file", "sqlite"] {
+        for (status, attempts, retry, explicit) in [
+            (TaskStatus::Todo, 0, false, false),
+            (TaskStatus::Retrying, 1, true, true),
+            (TaskStatus::Failed, 1, false, true),
+        ] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, status, attempts, retry).await;
+            storage
+                .transaction(caller(), Lane::Claims, |u| {
+                    for n in 0..6 {
+                        u.claim_lease(
+                            &orch_core::store::leases::NewLease {
+                                task: format!("held-{n}"),
+                                agent: format!("held-agent-{n}"),
+                                run: format!("held-run-{n}"),
+                            },
+                            1000,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let start = || {
+                let mut req = request();
+                req.explicit = explicit;
+                req
+            };
+            let before = state(storage).await;
+            assert_eq!(before.1.len(), 6);
+            assert!(
+                matches!(prepare(storage, start()).await, PrepareOutcome::AtCapacity),
+                "{kind} {status:?}"
+            );
+            assert_eq!(state(storage).await, before);
+            set_run_cap(storage, "12").await;
+            assert!(
+                matches!(prepare(storage, start()).await, PrepareOutcome::Prepared(_)),
+                "{kind} {status:?}"
+            );
+            assert_eq!(state(storage).await.1.len(), 7);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn waiting_retry_approval_cap_and_task_authority_refuse_without_writes() {
     for kind in ["memory", "file", "sqlite"] {
@@ -422,14 +647,16 @@ async fn waiting_retry_approval_cap_and_task_authority_refuse_without_writes() {
             PrepareOutcome::Refused(Refusal::RetryNotDue { due_at: 10000 })
         ));
         assert_eq!(state(fixture.storage.as_ref()).await, before);
+        set_run_cap(fixture.storage.as_ref(), "0").await;
         let mut req = request();
         req.explicit = true;
-        req.run_cap = Some(0);
         assert!(matches!(
             prepare(fixture.storage.as_ref(), req).await,
             PrepareOutcome::AtCapacity
         ));
         assert_eq!(state(fixture.storage.as_ref()).await, before);
+        // The refusals below are not the limit's.
+        set_run_cap(fixture.storage.as_ref(), "6").await;
         let mut task_caller = caller();
         task_caller.principal = Principal::Task {
             identity: "task".into(),

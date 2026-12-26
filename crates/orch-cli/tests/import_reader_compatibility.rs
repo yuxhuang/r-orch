@@ -9,9 +9,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-// Frozen config defaults contribute 18 settings plus inert legacy.config.
+// Frozen config defaults contribute 17 settings plus inert legacy.config; a source
+// that sets an agent limit adds run_cap (T21-O1). `fixture` has no config.yml.
 // The base fixture also contains one template.
-const DEFAULT_CONFIG_ROWS: usize = 19;
+const DEFAULT_CONFIG_ROWS: usize = 18;
 const FIXTURE_ROWS: usize = DEFAULT_CONFIG_ROWS + 1;
 
 const STORES: [&str; 5] = ["tasks", "agents", "goals", "messages", "context"];
@@ -629,8 +630,10 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes() {
         (None, 6, true),
         (Some("{}\n"), 6, true),
         (Some("project: {name: p}\n"), 6, true),
+        (Some("scheduling: {poll_interval_ms: 1234}\n"), 6, true),
         (Some("scheduling: {max_concurrent_agents: 2}\n"), 2, false),
         (Some("scheduling: {max_concurrent_agents: 6}\n"), 6, false),
+        (Some("scheduling: {max_concurrent_agents: 12}\n"), 12, false),
     ] {
         let root = fixture();
         if let Some(input) = input {
@@ -642,13 +645,27 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes() {
         let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["run_cap"], cap);
-        assert_eq!(
-            notes(&dry["preflight"], "config_default").count(),
-            usize::from(inherited)
-        );
+        assert_eq!(dry["preflight"]["run_cap_default"], inherited);
         assert_eq!(dry["preflight"]["refusals"]["listed"], json!([]));
-        assert_eq!(write["imported"], FIXTURE_ROWS);
+        // Only a limit the source sets is stored, as one row more (T21-O1).
+        assert_eq!(
+            write["imported"],
+            FIXTURE_ROWS + usize::from(!inherited),
+            "{input:?}"
+        );
         assert_eq!(write["unfinished"], false);
+        assert_eq!(
+            native_query(
+                root.path(),
+                "SELECT value FROM project_config WHERE key='run_cap'"
+            ),
+            if inherited {
+                json!([])
+            } else {
+                json!([[cap.to_string()]])
+            },
+            "{input:?}"
+        );
         assert_completed_source(snapshot(&root.path().join("source")), &before);
     }
 }

@@ -19,6 +19,7 @@ use crate::container::{
     held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
     restart_authority::{Authority, RenewError, observe_not_started},
 };
+use crate::run_cap;
 use crate::run_events::RunEventSequence;
 mod disposal;
 mod expiry;
@@ -1162,10 +1163,13 @@ impl Runtime {
     ) -> Result<Self> {
         Self::assemble(deps, spool, lineage)
     }
+    /// The launch permits this runtime's factory has free.
+    #[cfg(test)]
+    pub(super) fn launch_permits(&self) -> usize {
+        self.deps.factory.worker_permits_available()
+    }
     fn assemble(deps: Dependencies, spool: Arc<dyn FinishSpool>, lineage: String) -> Result<Self> {
-        if !matches!(deps.caller.principal, Principal::Owner { .. })
-            || deps.config.scheduling.max_concurrent_agents == 0
-        {
+        if !matches!(deps.caller.principal, Principal::Owner { .. }) {
             return Err(Error::Stopped);
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);
@@ -1362,12 +1366,24 @@ impl Runtime {
             .await?
             .matched
             .len();
-        let slots = self
-            .deps
-            .config
-            .scheduling
-            .max_concurrent_agents
-            .saturating_sub(survivors);
+        // The worker bound is the project's limit (T21-O1), the one the claiming
+        // writer enforces, never a 1.0 setting. Only workers in flight can fill
+        // it; with none, the writer answers a full or zero limit itself.
+        let in_flight = !self
+            .workers
+            .try_lock()
+            .map_err(|_| Error::Stopped)?
+            .tasks
+            .is_empty();
+        let slots = if in_flight {
+            let view = self.deps.storage.read(self.deps.caller.clone()).await?;
+            let row = view.get(EntityKind::Config, run_cap::KEY).await?;
+            run_cap::resolve(row.as_ref())?
+                .limit()
+                .map(|cap| cap.saturating_sub(survivors))
+        } else {
+            None
+        };
         let mut workers = self.workers.try_lock().map_err(|_| Error::Stopped)?;
         while let Some(result) = workers.tasks.try_join_next() {
             self.joined(&mut workers, result);
@@ -1377,7 +1393,7 @@ impl Runtime {
             || self.admission_failed()
             || self.continuations.claims_held()
             || cancels.contains_key(&request.task)
-            || workers.tasks.len() >= slots
+            || slots.is_some_and(|slots| !workers.tasks.is_empty() && workers.tasks.len() >= slots)
         {
             return Err(Error::Stopped);
         }
@@ -2049,7 +2065,6 @@ async fn execute(
                 now_ms: deps.clock.now_ms(),
             },
             explicit: request.explicit,
-            run_cap: Some(deps.config.scheduling.max_concurrent_agents),
             key: request.key,
             request_sha256: hash,
         },

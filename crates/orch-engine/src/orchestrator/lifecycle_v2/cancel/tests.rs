@@ -141,7 +141,6 @@ impl Fixture {
                     now_ms: NOW,
                 },
                 explicit: false,
-                run_cap: None,
                 key: "synthetic-start-1".into(),
                 request_sha256: "a".repeat(64),
             },

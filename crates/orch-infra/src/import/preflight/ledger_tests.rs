@@ -446,6 +446,7 @@ async fn a_memory_refusal_after_a_full_list_is_retained_and_counted_in_the_rest(
             "counts",
             "order",
             "run_cap",
+            "run_cap_default",
             "legacy_config_bytes",
             "preapproval_requires_confirmation",
             "refusals",

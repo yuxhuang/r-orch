@@ -1521,7 +1521,13 @@ impl Check<'_> {
         } else {
             None
         };
-        let rows = compatibility::native_config(&merged, &defaults, &unknown);
+        let limit_set = value.pointer("/scheduling/max_concurrent_agents").is_some();
+        let mut rows = compatibility::native_config(&merged, &defaults, &unknown);
+        // A source that sets no agent limit stores none: 1.1 reads an absent
+        // `run_cap` as six (T21-O1). A set one, six included, is copied.
+        if !limit_set {
+            rows.retain(|row| row.key != "run_cap");
+        }
         let rows_hold = match rows_hold {
             None => None,
             Some((mut hold, bound)) => {
@@ -1546,14 +1552,7 @@ impl Check<'_> {
         self.config.rows = rows;
         self.config_hold = rows_hold;
         self.report.run_cap = Some(config.scheduling.max_concurrent_agents as u64);
-        if value.pointer("/scheduling/max_concurrent_agents").is_none() {
-            self.note(
-                path,
-                "config_default",
-                Some("6".into()),
-                "run_cap 6 is 1.0's default, not a value set by the source file",
-            );
-        }
+        self.report.run_cap_default = !limit_set;
         self.report.preapproval_requires_confirmation = self.auto_agent
             || (self.inherited_agent_policy
                 && config.defaults.agent.approval_policy

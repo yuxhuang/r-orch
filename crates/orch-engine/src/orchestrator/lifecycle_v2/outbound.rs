@@ -11,6 +11,10 @@
 //! candidates; they never authorize anything the receiving worker decides for
 //! itself (its own agent configuration and approval policy).
 //!
+//! The project's agent limit ([`crate::run_cap`]) is on this machine's runs, so
+//! no claim here reads it. The peer limits its own, and the one active lease per
+//! agent holds a remote agent to one task.
+//!
 //! Not here: custody, restart/orphan policy, the event collector and its
 //! spool, metadata/liveness publication for a native daemon, cancellation.
 //! A claim that cannot send leaves its reservation held, and nothing submits
@@ -93,7 +97,6 @@ pub enum Dispatched {
     Replay(Option<String>),
     Blocked(&'static str),
     Refused(Refusal),
-    AtCapacity,
     /// The retry budget was exhausted and recorded as a final failure (R39).
     Exhausted(usize),
 }
@@ -381,7 +384,6 @@ impl Outbound {
                 Ok(Phase::Claimed(Claimed::Refused(reason))) => {
                     Ok(Dispatched::Refused(reason.clone()))
                 }
-                Ok(Phase::Claimed(Claimed::AtCapacity)) => Ok(Dispatched::AtCapacity),
                 Ok(Phase::Claimed(Claimed::KeyConflict)) => {
                     Err(StartError::RequestKeyConflict.into())
                 }
@@ -636,11 +638,6 @@ fn reserve_remote_start(
             return Ok(Claimed::Refused(Refusal::Held(lease)));
         }
         return Ok(Claimed::Exhausted(row));
-    }
-    if let Some(cap) = start::project_run_cap(unit)?
-        && unit.list_leases()?.len() >= cap
-    {
-        return Ok(Claimed::AtCapacity);
     }
     let (task, run, lease) =
         match claim_v2::reserve_remote(unit, input.selection, &input.projection, input.explicit)? {

@@ -193,8 +193,7 @@ async fn every_source_path_is_accounted_for() {
             ("mystery", "not_imported"),
             ("mystery.txt", "not_imported"),
             ("tasks/_index.json", "index_unreadable"),
-            ("tasks/readme.txt", "not_imported"),
-            ("config.yml", "config_default")
+            ("tasks/readme.txt", "not_imported")
         ]
     );
     assert_eq!(report.counts.left_in_place, 5);
@@ -324,7 +323,6 @@ async fn a_workspace_under_another_spelling_of_a_task_id_is_refused_unopened() {
         notes(&report),
         [
             ("tasks/_index.json", "index_unreadable"),
-            ("config.yml", "config_default"),
             ("workspaces/stray", "workspace_unclaimed")
         ]
     );
@@ -448,8 +446,7 @@ async fn an_event_stream_is_counted_and_unusable_lines_are_one_gap() {
         notes(&report),
         [
             ("runs/run_a.jsonl", "run_event_gaps"),
-            ("runs/run_b.jsonl", "run_event_gaps"),
-            ("config.yml", "config_default")
+            ("runs/run_b.jsonl", "run_event_gaps")
         ]
     );
 }

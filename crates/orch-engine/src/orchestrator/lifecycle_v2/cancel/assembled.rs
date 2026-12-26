@@ -76,7 +76,6 @@ async fn assembled_entry_cancels_a_leased_task_and_keeps_the_leftover_removal() 
                 now_ms: 1_000,
             },
             explicit: false,
-            run_cap: None,
             key: "synthetic-assembled-start".into(),
             request_sha256: "a".repeat(64),
         },

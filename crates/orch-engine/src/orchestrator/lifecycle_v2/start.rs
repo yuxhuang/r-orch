@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::claim_v2::{self, ClaimRequest, ClaimResult, Mode, Refusal};
 #[cfg(target_os = "linux")]
 use super::read_open;
+use crate::run_cap;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum StartError {
@@ -218,7 +219,6 @@ async fn abort_held(
 pub(super) struct StartRequest {
     pub(super) selection: ClaimRequest,
     pub(super) explicit: bool,
-    pub(super) run_cap: Option<usize>,
     pub(super) key: String,
     pub(super) request_sha256: String,
 }
@@ -1239,16 +1239,9 @@ fn reserve_start(
     if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
         return Ok(Reserved::Exhausted(row));
     }
-    // The daemon's worker bound is a resource limit. The owner's optional
-    // project cap is separate and is read again on this claim's writer.
-    let run_cap = if runtime_policy {
-        project_run_cap(unit)?
-    } else {
-        request.run_cap
-    };
-    if let Some(cap) = run_cap
-        && unit.list_leases()?.len() >= cap
-    {
+    // The project's one limit on local runs (T21-O1), read on this claim's
+    // writer. No caller supplies, raises or lowers it.
+    if run_cap::full_on_writer(unit)? {
         return Ok(Reserved::AtCapacity);
     }
     let (task, run, lease) = match claim_v2::reserve(unit, request.selection, mode)? {
@@ -1283,18 +1276,6 @@ fn reserve_start(
     Ok(Reserved::Prepared(Box::new((
         *task, *run, lease, intent, agent,
     ))))
-}
-
-/// The owner's optional project run cap, read on the claiming writer.
-pub(super) fn project_run_cap(unit: &dyn UnitOfWork) -> orch_core::store::Result<Option<usize>> {
-    match unit.get(EntityKind::Config, "run_cap")? {
-        Some(Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => serde_json::from_str::<Option<usize>>(&entry.value)
-            .map_err(|_| StoreError::Unrepresentable),
-        _ => Ok(None),
-    }
 }
 
 // Selection is advisory; dependency, goal and competing scope can change

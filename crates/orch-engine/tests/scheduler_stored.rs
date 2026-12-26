@@ -30,7 +30,9 @@ use orch_core::store::events::{EventGap, EventRead, SequencedEvent};
 use orch_core::store::expiry::ExpiryRead;
 use orch_core::store::finish::{FinishRead, ProjectTotals, RunResult};
 use orch_core::store::intents::{Intent, IntentRead};
-use orch_core::store::leases::{LEASE_MS, Lease, LeaseRead, NewLease};
+use orch_core::store::leases::{
+    LEASE_MS, Lease, LeaseRead, NewLease, restart::PeerReservationRecord,
+};
 use orch_core::store::retries::stream::{self, RetryTextPage, RetryTextRead, RetryTextSink};
 use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage, RetryRead};
 use orch_core::store::{
@@ -39,7 +41,7 @@ use orch_core::store::{
 };
 use orch_core::test_support::{FixedClock, make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
-use orch_domain::{Agent, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
+use orch_domain::{Agent, AgentStatus, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
@@ -956,6 +958,18 @@ impl TickSource for Tap<'_> {
         self.retry_page_peak.fetch_max(bytes, Ordering::SeqCst);
         Ok(page)
     }
+
+    async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
+        ReadSnapshot::get(self.inner, EntityKind::Config, "run_cap").await
+    }
+
+    async fn peer_reservation(
+        &self,
+        alias: &str,
+        execution_key: &str,
+    ) -> Result<Option<PeerReservationRecord>, StoreError> {
+        self.inner.read_peer_reservation(alias, execution_key).await
+    }
 }
 
 /// One tick of `storage` over a fresh snapshot, with `max_local_runs` slots.
@@ -965,9 +979,10 @@ async fn snapshot_tick(
     now_ms: i64,
     max_local_runs: usize,
 ) -> Result<Decision, StoredInputError> {
+    put_run_cap(storage, &max_local_runs.to_string()).await;
     let snapshot = storage.read(caller()).await.unwrap();
     measured
-        .tick_snapshot(snapshot.as_ref(), now_ms, TickSettings::new(max_local_runs))
+        .tick_snapshot(snapshot.as_ref(), now_ms, TickSettings::default())
         .await
 }
 
@@ -1034,10 +1049,11 @@ async fn a_reserved_agent_and_a_future_retry_decide_the_tick(storage: &dyn Stora
     let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
 
     // Before any retry is due, and with the only free agent being `agt_other`.
+    put_run_cap(storage, "3").await;
     let snapshot = storage.read(caller()).await.unwrap();
     let tap = Tap::of(snapshot.as_ref());
     let decision = measured
-        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .tick_snapshot(&tap, 1_000, TickSettings::default())
         .await
         .unwrap();
     let view = capture.view();
@@ -1900,7 +1916,7 @@ async fn a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write(
     let mut measured = MeasuredTick::new(capture.clone(), &clock);
     let pinned = storage.read(caller()).await.unwrap();
     let before = measured
-        .tick_snapshot(pinned.as_ref(), 0, TickSettings::new(3))
+        .tick_snapshot(pinned.as_ref(), 0, TickSettings::default())
         .await
         .unwrap();
     let before_view = capture.view();
@@ -1942,7 +1958,7 @@ async fn a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write(
     // The snapshot taken first still holds the state it had.
     let tap = Tap::of(pinned.as_ref());
     let after = measured
-        .tick_snapshot(&tap, 0, TickSettings::new(3))
+        .tick_snapshot(&tap, 0, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(after, before);
@@ -1958,7 +1974,7 @@ async fn a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write(
     let mut no_leases = Tap::of(pinned.as_ref());
     no_leases.reshape_leases = Some(Vec::clear);
     let without_leases = measured
-        .tick_snapshot(&no_leases, 0, TickSettings::new(3))
+        .tick_snapshot(&no_leases, 0, TickSettings::default())
         .await
         .unwrap();
     let mut expected = before_view.clone();
@@ -1977,7 +1993,7 @@ async fn a_pinned_snapshot_keeps_its_leases_and_retries_across_a_later_write(
         page.next = None;
     });
     let without_retries = measured
-        .tick_snapshot(&no_retries, 0, TickSettings::new(3))
+        .tick_snapshot(&no_retries, 0, TickSettings::default())
         .await
         .unwrap();
     let mut expected = before_view;
@@ -2032,7 +2048,7 @@ async fn refused_snapshot_tick(
     let mut tap = Tap::of(snapshot.as_ref());
     configure(&mut tap);
     let error = measured
-        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .tick_snapshot(&tap, 1_000, TickSettings::default())
         .await
         .expect_err("the tick must be refused");
     assert_eq!(measured.last(), Some(&sample), "no partial sample");
@@ -2057,7 +2073,7 @@ async fn an_empty_continuing_retry_page_after_a_valid_prefix_is_refused(storage:
     let snapshot = storage.read(caller()).await.unwrap();
     let whole = Tap::of(snapshot.as_ref());
     let decision = measured
-        .tick_snapshot(&whole, 1_000, TickSettings::new(3))
+        .tick_snapshot(&whole, 1_000, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(whole.reads()[3], 3, "one retry to a page, three pages");
@@ -2082,7 +2098,7 @@ async fn an_empty_continuing_retry_page_after_a_valid_prefix_is_refused(storage:
         }
     });
     let error = measured
-        .tick_snapshot(&emptied, 1_000, TickSettings::new(3))
+        .tick_snapshot(&emptied, 1_000, TickSettings::default())
         .await
         .expect_err("an empty page that names a next page must be refused");
     assert!(
@@ -2126,7 +2142,7 @@ async fn a_failed_lease_run_or_retry_read_decides_and_records_nothing(storage: &
     tap.fail = Some((Read::Retries, 1));
     assert!(
         measured
-            .tick_snapshot(&tap, 0, TickSettings::new(3))
+            .tick_snapshot(&tap, 0, TickSettings::default())
             .await
             .is_err()
     );
@@ -2157,7 +2173,7 @@ async fn a_failed_retry_continuation_discards_the_partial_tick(storage: &dyn Sto
         tap.fail_retry_after = Some(RetryCursor::after(&retry("tsk_wait_b", 6_000)));
 
         let result = measured
-            .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+            .tick_snapshot(&tap, 1_000, TickSettings::default())
             .await;
         assert_eq!(tap.retries.load(Ordering::SeqCst), 2, "one continuation");
         assert_eq!(
@@ -2236,7 +2252,7 @@ async fn a_second_run_lookup_failure_discards_the_partial_leases(storage: &dyn S
     let mut whole = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
     let tap = Tap::of(snapshot.as_ref());
     let decision = whole
-        .tick_snapshot(&tap, 1_000, TickSettings::new(5))
+        .tick_snapshot(&tap, 1_000, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(pairs(&decision), [("tsk_control_1", "agt_4_free")]);
@@ -2262,7 +2278,7 @@ async fn a_second_run_lookup_failure_discards_the_partial_leases(storage: &dyn S
         let mut tap = Tap::of(snapshot.as_ref());
         tap.run_lookup = Some((2, RunLookup::Fails));
         let result = measured
-            .tick_snapshot(&tap, 1_000, TickSettings::new(5))
+            .tick_snapshot(&tap, 1_000, TickSettings::default())
             .await;
 
         let looked = tap.looked_up();
@@ -2294,7 +2310,7 @@ async fn a_second_run_lookup_failure_discards_the_partial_leases(storage: &dyn S
     let mut tap = Tap::of(snapshot.as_ref());
     tap.run_lookup = Some((2, RunLookup::Absent));
     let decision = bare
-        .tick_snapshot(&tap, 1_000, TickSettings::new(5))
+        .tick_snapshot(&tap, 1_000, TickSettings::default())
         .await
         .unwrap();
     let looked = tap.looked_up();
@@ -2338,7 +2354,7 @@ async fn a_task_repeated_at_a_later_deadline_in_one_page_is_refused(storage: &dy
     let snapshot = storage.read(caller()).await.unwrap();
     let distinct = Tap::of(snapshot.as_ref());
     let decision = measured
-        .tick_snapshot(&distinct, 1_000, TickSettings::new(3))
+        .tick_snapshot(&distinct, 1_000, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(distinct.reads()[3], 2, "both pages of retries are read");
@@ -2363,7 +2379,7 @@ async fn a_task_repeated_at_a_later_deadline_in_one_page_is_refused(storage: &dy
         }
     });
     let error = measured
-        .tick_snapshot(&repeated, 1_000, TickSettings::new(3))
+        .tick_snapshot(&repeated, 1_000, TickSettings::default())
         .await
         .expect_err("a task named twice in one page must be refused");
     assert!(
@@ -2542,7 +2558,7 @@ async fn consistent_retry_evidence_is_accepted(storage: &dyn Storage) {
     let snapshot = storage.read(caller()).await.unwrap();
     let tap = Tap::of(snapshot.as_ref());
     measured
-        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .tick_snapshot(&tap, 1_000, TickSettings::default())
         .await
         .unwrap();
     assert!(capture.view().retries.is_empty());
@@ -2564,7 +2580,7 @@ async fn consistent_retry_evidence_is_accepted(storage: &dyn Storage) {
     let snapshot = storage.read(caller()).await.unwrap();
     let tap = Tap::of(snapshot.as_ref());
     measured
-        .tick_snapshot(&tap, 1_000, TickSettings::new(3))
+        .tick_snapshot(&tap, 1_000, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(
@@ -2604,7 +2620,7 @@ async fn equal_deadline_retries_must_be_in_task_id_order_across_pages(storage: &
     let snapshot = storage.read(caller()).await.unwrap();
     let ordered = Tap::of(snapshot.as_ref());
     let decision = measured
-        .tick_snapshot(&ordered, DEADLINE - 1, TickSettings::new(1))
+        .tick_snapshot(&ordered, DEADLINE - 1, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(ordered.reads()[3], 2, "one retry per page");
@@ -2641,7 +2657,7 @@ async fn equal_deadline_retries_must_be_in_task_id_order_across_pages(storage: &
         }
     });
     let error = measured
-        .tick_snapshot(&inverted, DEADLINE - 1, TickSettings::new(1))
+        .tick_snapshot(&inverted, DEADLINE - 1, TickSettings::default())
         .await
         .expect_err("the inverted retry tie must be refused");
     assert!(
@@ -2709,10 +2725,11 @@ async fn tapped_tick(
     let capture = Capture::default();
     let mut measured =
         MeasuredTick::new(capture.clone(), Shared::default()).with_page_limit(page_limit);
+    put_run_cap(storage, &max_local_runs.to_string()).await;
     let snapshot = storage.read(caller()).await.unwrap();
     let tap = Tap::of(snapshot.as_ref());
     let decision = measured
-        .tick_snapshot(&tap, now_ms, TickSettings::new(max_local_runs))
+        .tick_snapshot(&tap, now_ms, TickSettings::default())
         .await
         .unwrap();
     assert_eq!(
@@ -2873,7 +2890,7 @@ async fn the_default_page_reads_a_hundred_large_diagnostics_at_a_time(storage: &
         let tap = Tap::of(snapshot.as_ref());
         let started = std::time::Instant::now();
         let decision = measured
-            .tick_snapshot(&tap, now_ms, TickSettings::new(3))
+            .tick_snapshot(&tap, now_ms, TickSettings::default())
             .await
             .unwrap();
         elapsed = started.elapsed();
@@ -2989,7 +3006,7 @@ async fn refused_tick(
     let snapshot = storage.read(caller()).await.unwrap();
     let tap = Tap::of(snapshot.as_ref());
     let result = measured
-        .tick_snapshot(&tap, 6_000, TickSettings::new(3))
+        .tick_snapshot(&tap, 6_000, TickSettings::default())
         .await;
     assert!(!capture.decided(), "a refused tick decides nothing");
     (result, tap.reads()[3])
@@ -3057,7 +3074,7 @@ async fn an_unreadable_diagnostic_refuses_the_tick_and_keeps_the_last_sample(
             std::fs::write(&path, original).unwrap();
             let snapshot = storage.read(caller()).await.unwrap();
             measured
-                .tick_snapshot(snapshot.as_ref(), 6_000, TickSettings::new(3))
+                .tick_snapshot(snapshot.as_ref(), 6_000, TickSettings::default())
                 .await
                 .unwrap();
             assert_eq!(capture.view().retries, waits, "{label}");
@@ -3125,8 +3142,8 @@ fn admit_as(storage: &dyn Storage, owner: Caller, policy: AdmissionPolicy) -> De
     }
 }
 
-fn admit(storage: &dyn Storage, max_local_runs: usize) -> Desk<'_> {
-    admit_as(storage, caller(), AdmissionPolicy::new(max_local_runs))
+fn admit(storage: &dyn Storage) -> Desk<'_> {
+    admit_as(storage, caller(), AdmissionPolicy::new())
 }
 
 /// New facts for the bound owner, which the provider takes.
@@ -3225,7 +3242,7 @@ async fn seed_tied_retries(storage: &dyn Storage) {
 /// order instead, one pair at a time.
 async fn tied_deadlines_are_claimed_one_by_one_in_stored_order(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     assert!(choose(&desk, Request::Tick, DUE - 1).await.is_none());
     let agents_before = stored_rows(storage).await;
 
@@ -3429,7 +3446,7 @@ async fn a_malformed_continuation_refuses_selection_without_writing(storage: &dy
     seed_tied_retries(storage).await;
     let before = claimable_state(storage).await;
     let malformed = MalformedRetries(storage);
-    let desk = admit(&malformed, 5);
+    let desk = admit(&malformed);
 
     let refused = desk
         .provider
@@ -3492,7 +3509,7 @@ fn only_a_typed_overload_or_a_stale_answer_counts_as_a_lost_race() {
 /// Two claims of the same pair, raced, and a third after them: one grant.
 async fn competing_claims_of_one_pair_grant_it_once(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     let (one, two) = (due_pair(&desk).await, due_pair(&desk).await);
     let late = due_pair(&desk).await;
     assert_eq!(chosen(&one), chosen(&two));
@@ -3564,7 +3581,7 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     )
     .await;
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
 
     // The task is saved again, eligible as before.
     let selection = due_pair(&desk).await;
@@ -3590,7 +3607,8 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     release(storage, lease).await;
 
     // A running run takes the only local slot.
-    let one_slot = admit(storage, 1);
+    put_run_cap(storage, "1").await;
+    let one_slot = admit(storage);
     let selection = due_pair(&one_slot).await;
     let launch = choose(
         &one_slot,
@@ -3611,6 +3629,7 @@ async fn a_claim_rechecks_the_deadline_and_the_rules_in_its_unit(storage: &dyn S
     refused(&one_slot, selection, stale).await;
     refused(&one_slot, launch, stale).await;
     release(storage, lease).await;
+    put_run_cap(storage, "5").await;
 
     // A lease with no run yet holds the agent in the lease port alone.
     let selection = due_pair(&desk).await;
@@ -3659,7 +3678,7 @@ async fn an_explicit_override_skips_the_deadline_alone(storage: &dyn Storage) {
         task_id: task.into(),
         override_retry_wait,
     };
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     let early = choose(&desk, launch("tsk_wait", false), DUE).await;
     assert!(early.is_none());
     let spent = choose(&desk, launch("tsk_spent", true), DUE).await;
@@ -3733,7 +3752,7 @@ async fn a_claim_is_one_unit(storage: &dyn Storage) {
             Ok(())
         })
     });
-    let desk = admit(&failing, 5);
+    let desk = admit(&failing);
     let selection = due_pair(&desk).await;
     let clock = Arc::new(FixedClock::at(DUE));
     let error = desk
@@ -3797,7 +3816,7 @@ async fn a_claim_whose_answer_is_lost_is_settled_by_reading_the_rows(storage: &d
         inner: storage,
         writes: AtomicUsize::new(0),
     };
-    let desk = admit(&lost, 5);
+    let desk = admit(&lost);
     let (selection, other) = (due_pair(&desk).await, due_pair(&desk).await);
     let clock = Arc::new(FixedClock::at(DUE));
     let error = desk
@@ -3844,7 +3863,7 @@ async fn a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time(storage
             work(unit)
         })
     });
-    let desk = admit(&writer, 5);
+    let desk = admit(&writer);
     let before_due = due_pair(&desk).await;
     let due = due_pair(&desk).await;
     let shifted = DUE + LEASE_MS + 1;
@@ -3901,7 +3920,7 @@ async fn a_goal_paused_after_selection_refuses_tick_and_explicit_override(storag
         .await
         .unwrap();
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     let tick = due_pair(&desk).await;
     let launch = choose(
         &desk,
@@ -3956,9 +3975,9 @@ async fn a_claim_refuses_a_different_project_or_caller_before_opening_the_writer
     worker.principal = Principal::Worker {
         identity: "test-worker".into(),
     };
-    let workers = Provider::bind(storage, worker.clone(), AdmissionPolicy::new(5));
+    let workers = Provider::bind(storage, worker.clone(), AdmissionPolicy::new());
     assert!(workers.is_none(), "only an owner is bound");
-    let desk = admit(&writer, 5);
+    let desk = admit(&writer);
     for other in [project, owner, worker] {
         let selection = due_pair(&desk).await;
         let clock = Arc::new(FixedClock::at(DUE));
@@ -4029,7 +4048,7 @@ struct Change {
 
 fn changes() -> Vec<Change> {
     let change = |name, edit: fn(&mut AdmissionPolicy), tick_after, launch_after| {
-        let mut policy = AdmissionPolicy::new(5);
+        let mut policy = AdmissionPolicy::new();
         edit(&mut policy);
         Change {
             name,
@@ -4054,8 +4073,6 @@ fn changes() -> Vec<Change> {
             true,
             true,
         ),
-        change("local limit", |p| p.tick.max_local_runs = 0, false, false),
-        change("project limit", |p| p.run_cap = Some(0), false, false),
         change("dispatch off", |p| p.dispatch = false, false, true),
         change("launch denied", |p| p.explicit_launch = false, true, false),
         change("disk floor", |p| p.below_disk_floor = true, false, false),
@@ -4067,8 +4084,8 @@ fn changes() -> Vec<Change> {
 /// selected again.
 async fn a_replaced_admission_refuses_the_selection(storage: &dyn Storage) {
     seed_admission(storage).await;
-    let desk = admit(storage, 5);
-    let open = || AdmissionPolicy::new(5);
+    let desk = admit(storage);
+    let open = || AdmissionPolicy::new();
     for change in changes() {
         refresh(&desk, open()).await.unwrap();
         let tick = due_pair(&desk).await;
@@ -4107,7 +4124,7 @@ async fn a_replaced_admission_refuses_the_selection(storage: &dyn Storage) {
 /// store nor a retired one grants it.
 async fn another_or_a_retired_admission_grants_nothing(storage: &dyn Storage) {
     seed_admission(storage).await;
-    let (desk, restarted) = (admit(storage, 5), admit(storage, 5));
+    let (desk, restarted) = (admit(storage), admit(storage));
     let before = claimable_state(storage).await;
     let carried = due_pair(&desk).await;
     refused(&restarted, carried, stale).await;
@@ -4121,12 +4138,13 @@ async fn another_or_a_retired_admission_grants_nothing(storage: &dyn Storage) {
     assert!(granted(&attempt(&restarted, next, "run_next").await));
 }
 
-async fn put_run_cap(storage: &dyn Storage, value: &'static str) {
+async fn put_run_cap(storage: &dyn Storage, value: &str) {
+    let value = value.to_owned();
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             let entry = Entity::Config(ConfigEntry {
                 key: "run_cap".into(),
-                value: value.into(),
+                value,
             });
             match unit.get(EntityKind::Config, "run_cap")? {
                 Some(row) => unit.update(entry, row.revision)?,
@@ -4138,28 +4156,19 @@ async fn put_run_cap(storage: &dyn Storage, value: &'static str) {
         .unwrap();
 }
 
-/// The writer counts the leases it finds against both project limits. The
-/// lease here has no run, so it holds no local slot and no agent: the limit
-/// alone refuses.
+/// The writer counts the leases it finds against the project limit. The lease
+/// here has no run, so it holds no local slot and no agent: the limit alone
+/// refuses.
 async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
     seed_admission(storage).await;
-    let mut policy = AdmissionPolicy::new(5);
-    policy.run_cap = Some(1);
-    let desk = admit_as(storage, caller(), policy);
-
-    // The daemon's limit, consumed after the selection.
-    let selection = due_pair(&desk).await;
-    let lease = claim(storage, "tsk_busy", "agt_2", "run_other").await;
-    refused(&desk, selection, stale).await;
-    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
-    release(storage, lease).await;
+    let desk = admit(storage);
 
     // The owner's stored cap, consumed after the selection.
-    let desk = admit(storage, 5);
     put_run_cap(storage, "1").await;
     let selection = due_pair(&desk).await;
     let lease = claim(storage, "tsk_busy", "agt_2", "run_other").await;
     refused(&desk, selection, stale).await;
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
     release(storage, lease).await;
 
     // The owner's stored cap, reduced after the selection.
@@ -4168,6 +4177,7 @@ async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
     refused(&desk, selection, stale).await;
 
     // A cap that cannot be read is a storage error, not a refusal.
+    put_run_cap(storage, "1").await;
     let selection = due_pair(&desk).await;
     put_run_cap(storage, "not a number").await;
     let before = claimable_state(storage).await;
@@ -4178,6 +4188,21 @@ async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
         .await
         .expect_err("an unreadable cap");
     assert!(matches!(error, StoreError::Unrepresentable), "{error:?}");
+    let error = desk
+        .provider
+        .select(LegacyScheduler, 1, Request::Tick, DUE)
+        .await
+        .expect_err("an unreadable cap");
+    assert!(
+        matches!(
+            error,
+            StoredInputError::Read {
+                list: "run_cap",
+                source: StoreError::Unrepresentable
+            }
+        ),
+        "{error:?}"
+    );
     assert_eq!(claimable_state(storage).await, before);
 
     put_run_cap(storage, "1").await;
@@ -4185,11 +4210,175 @@ async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
     assert!(granted(&attempt(&desk, selection, "run_capped").await));
 }
 
+/// `count` tasks in progress and their agents, none of which a tick chooses.
+async fn seed_holders(storage: &dyn Storage, count: usize) {
+    seed(
+        storage,
+        (0..count)
+            .map(|n| task(&format!("tsk_held{n:02}"), InProgress))
+            .collect(),
+        (0..count)
+            .map(|n| Agent {
+                status: AgentStatus::Disabled,
+                ..agent(&format!("agt_held{n:02}"))
+            })
+            .collect(),
+    )
+    .await;
+}
+
+/// The run of the `n`-th holder, preparing and running in turn, and its lease.
+async fn hold(storage: &dyn Storage, n: usize) -> Lease {
+    let (task, agent) = (format!("tsk_held{n:02}"), format!("agt_held{n:02}"));
+    let id = format!("run_held{n:02}");
+    let status = [RunStatus::Preparing, RunStatus::Running][n % 2];
+    put_runs(storage, vec![run(&id, &task, &agent, status)]).await;
+    claim(storage, &task, &agent, &id).await
+}
+
+/// `limit` runs in progress refuse a claim, both of an earlier selection and of
+/// a new one; one fewer grants it. The project's limit alone decides (T21-O1).
+async fn claim_at_the_project_limit(storage: &dyn Storage, limit: usize) {
+    seed_admission(storage).await;
+    seed_holders(storage, limit).await;
+    for n in 0..limit - 1 {
+        hold(storage, n).await;
+    }
+    let desk = admit(storage);
+    let selection = due_pair(&desk).await;
+    let last = hold(storage, limit - 1).await;
+    refused(&desk, selection, stale).await;
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+    assert!(choose(&desk, launch("tsk_r"), DUE).await.is_none());
+
+    release(storage, last).await;
+    let selection = due_pair(&desk).await;
+    let before = claimable_state(storage).await;
+    assert!(granted(&attempt(&desk, selection, "run_last").await));
+    // The comparison `refused` makes does see a grant.
+    assert_ne!(claimable_state(storage).await, before);
+}
+
+async fn an_absent_project_limit_is_six(storage: &dyn Storage) {
+    claim_at_the_project_limit(storage, 6).await;
+    let snapshot = storage.read(caller()).await.unwrap();
+    let stored = snapshot.get(EntityKind::Config, "run_cap").await.unwrap();
+    assert_eq!(stored, None, "no claim writes the default");
+}
+
+async fn a_stored_project_limit_of_six_is_six(storage: &dyn Storage) {
+    put_run_cap(storage, "6").await;
+    claim_at_the_project_limit(storage, 6).await;
+}
+
+async fn a_stored_project_limit_of_two_is_not_raised_to_six(storage: &dyn Storage) {
+    put_run_cap(storage, "2").await;
+    claim_at_the_project_limit(storage, 2).await;
+}
+
+async fn a_stored_project_limit_of_twelve_is_not_cut_to_six(storage: &dyn Storage) {
+    put_run_cap(storage, "12").await;
+    claim_at_the_project_limit(storage, 12).await;
+}
+
+/// The seventh run: refused with nothing stored, granted once twelve is stored,
+/// under the same admission, and refused again when the limit is lowered
+/// between the selection and the claim.
+async fn a_seventh_run_follows_the_stored_limit(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    seed_holders(storage, 6).await;
+    for n in 0..6 {
+        hold(storage, n).await;
+    }
+    let desk = admit(storage);
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+    assert!(choose(&desk, launch("tsk_r"), DUE).await.is_none());
+
+    put_run_cap(storage, "12").await;
+    let selection = due_pair(&desk).await;
+    put_run_cap(storage, "6").await;
+    refused(&desk, selection, stale).await;
+
+    put_run_cap(storage, "12").await;
+    let selection = due_pair(&desk).await;
+    assert!(granted(&attempt(&desk, selection, "run_seventh").await));
+    assert_eq!(claimable_state(storage).await.1.len(), 7);
+}
+
+/// With every local place taken a peer's agent is still chosen and claimed, on
+/// a tick and on an explicit launch, and its run takes no place (T21-O1).
+async fn the_limit_never_refuses_a_peers_agent(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_held", InProgress),
+            task("tsk_1", Todo),
+            task("tsk_2", Todo),
+        ],
+        vec![
+            Agent {
+                status: AgentStatus::Disabled,
+                ..agent("agt_1_held")
+            },
+            agent("agt_2_local"),
+            remote_agent("agt_3_peer"),
+        ],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![run(
+            "run_held",
+            "tsk_held",
+            "agt_1_held",
+            RunStatus::Running,
+        )],
+    )
+    .await;
+    let local = claim(storage, "tsk_held", "agt_1_held", "run_held").await;
+    put_run_cap(storage, "1").await;
+    let desk = admit(storage);
+    let explicit = choose(&desk, launch("tsk_2"), DUE).await.expect("a pair");
+    assert_eq!(chosen(&explicit), ("tsk_2", "agt_3_peer"));
+    let selection = due_pair(&desk).await;
+    assert_eq!(chosen(&selection), ("tsk_1", "agt_3_peer"));
+    assert!(granted(&attempt(&desk, selection, "run_peer").await));
+    // The local place is taken and the peer's agent is busy.
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+
+    release(storage, local).await;
+    let selection = due_pair(&desk).await;
+    assert_eq!(chosen(&selection), ("tsk_2", "agt_2_local"));
+    assert!(granted(&attempt(&desk, selection, "run_local").await));
+}
+
+/// Each project's limit is its own: another project's zero holds nothing back.
+async fn another_projects_limit_holds_nothing_back(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let other = Caller {
+        project: "other-project".into(),
+        ..caller()
+    };
+    storage
+        .transaction(other, Lane::Entities, |unit| {
+            unit.create(Entity::Config(ConfigEntry {
+                key: "run_cap".into(),
+                value: "0".into(),
+            }))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let desk = admit(storage);
+    let selection = due_pair(&desk).await;
+    assert!(granted(&attempt(&desk, selection, "run_own").await));
+}
+
 /// A row deleted and made again under its id has the old revision. The claim
 /// must still tell the two apart, for the task and for the agent.
 async fn a_row_replaced_at_an_equal_revision_is_refused(storage: &dyn Storage) {
     seed(storage, vec![task("tsk_w", Todo)], vec![agent("agt_1")]).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     for (kind, id) in [(EntityKind::Task, "tsk_w"), (EntityKind::Agent, "agt_1")] {
         let selection = due_pair(&desk).await;
         let (old, new) = storage
@@ -4212,7 +4401,7 @@ async fn a_row_replaced_at_an_equal_revision_is_refused(storage: &dyn Storage) {
 async fn the_writer_rechecks_the_goal_and_scopes_in_progress(storage: &dyn Storage) {
     seed_admission(storage).await;
     set_scope(storage, "tsk_busy", "src/**").await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
 
     // Overlapping work goes in progress with no lease to show for it.
     let selection = due_pair(&desk).await;
@@ -4314,7 +4503,7 @@ async fn an_overlapping_task_in_progress_beyond_the_first_page_refuses_the_claim
     tasks.push(scoped("tsk_overlap", Review, "src/api/**"));
     seed(storage, tasks, vec![agent("agt_1"), agent("agt_2")]).await;
     put_retries(storage, vec![retry("tsk_r", DUE)]).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     // The default page size, so the selection does not read a task at a time.
     let pick = async || {
         desk.provider
@@ -4390,7 +4579,7 @@ async fn replacement_during_a_claim(storage: &dyn Storage, abandoned: bool, reti
             Ok(())
         })
     });
-    let desk = admit(&writer, 5);
+    let desk = admit(&writer);
     let selection = due_pair(&desk).await;
     let mut claiming = Box::pin(desk.provider.claim(
         selection,
@@ -4407,7 +4596,7 @@ async fn replacement_during_a_claim(storage: &dyn Storage, abandoned: bool, reti
         if retire {
             desk.provider.retire().await
         } else {
-            refresh(&desk, AdmissionPolicy::new(1)).await
+            refresh(&desk, AdmissionPolicy::new()).await
         }
     });
     let early = tokio::time::timeout(Duration::from_millis(200), &mut replacing).await;
@@ -4475,7 +4664,7 @@ async fn a_claim_reaching_the_writer_too_late(storage: &dyn Storage, retire: boo
         entered: Default::default(),
         release: Default::default(),
     };
-    let desk = admit(&delayed, 5);
+    let desk = admit(&delayed);
     let selection = due_pair(&desk).await;
     let before = claimable_state(storage).await;
     let mut claiming = Box::pin(desk.provider.claim(
@@ -4491,7 +4680,7 @@ async fn a_claim_reaching_the_writer_too_late(storage: &dyn Storage, retire: boo
     if retire {
         desk.provider.retire().await.unwrap();
     } else {
-        refresh(&desk, AdmissionPolicy::new(5)).await.unwrap();
+        refresh(&desk, AdmissionPolicy::new()).await.unwrap();
     }
     delayed.release.notify_one();
     let result = claiming.await.unwrap();
@@ -4535,9 +4724,9 @@ impl Storage for Unfenced<'_> {
 async fn an_unfenced_replacement_leaves_admission_closed(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let unfenced = Unfenced(storage);
-    let desk = admit(&unfenced, 5);
+    let desk = admit(&unfenced);
     let selection = due_pair(&desk).await;
-    let error = refresh(&desk, AdmissionPolicy::new(5))
+    let error = refresh(&desk, AdmissionPolicy::new())
         .await
         .expect_err("not fenced");
     assert!(error.to_string().contains(LATE_FAILURE), "{error}");
@@ -4636,21 +4825,21 @@ async fn selectable(desk: &Desk<'_>) -> (bool, bool) {
 
 /// Facts that admit a tick and no explicit launch.
 fn ticks_alone() -> AdmissionPolicy {
-    let mut policy = AdmissionPolicy::new(5);
+    let mut policy = AdmissionPolicy::new();
     policy.explicit_launch = false;
     policy
 }
 
 /// Facts that admit an explicit launch and no tick.
 fn launches_alone() -> AdmissionPolicy {
-    let mut policy = AdmissionPolicy::new(5);
+    let mut policy = AdmissionPolicy::new();
     policy.dispatch = false;
     policy
 }
 
 /// The unchanged control: a fenced replacement admits again and grants once.
 async fn a_fenced_replacement_grants_once(desk: &Desk<'_>) {
-    refresh(desk, AdmissionPolicy::new(5)).await.unwrap();
+    refresh(desk, AdmissionPolicy::new()).await.unwrap();
     let (first, second) = (due_pair(desk).await, due_pair(desk).await);
     let ClaimAttempt::Claimed { lease, .. } = attempt(desk, first, "run_fenced").await else {
         panic!("the fenced replacement did not grant");
@@ -4663,10 +4852,10 @@ async fn a_fenced_replacement_grants_once(desk: &Desk<'_>) {
 async fn a_rolled_back_fence_admits_nothing(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let fences = Fences::new(storage);
-    let desk = admit(&fences, 5);
+    let desk = admit(&fences);
     let selection = due_pair(&desk).await;
     fences.next(Fence::RolledBack);
-    let error = refresh(&desk, AdmissionPolicy::new(5))
+    let error = refresh(&desk, AdmissionPolicy::new())
         .await
         .expect_err("not fenced");
     assert!(error.to_string().contains(LATE_FAILURE), "{error}");
@@ -4683,7 +4872,7 @@ async fn a_rolled_back_fence_admits_nothing(storage: &dyn Storage) {
 async fn a_replacement_is_admitted_by_its_own_fence(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let fences = Fences::new(storage);
-    let desk = admit(&fences, 5);
+    let desk = admit(&fences);
 
     let (open_older, open_newer) = (fences.hold(), fences.hold());
     let mut older = Box::pin(refresh(&desk, ticks_alone()));
@@ -4713,7 +4902,7 @@ async fn a_replacement_is_admitted_by_its_own_fence(storage: &dyn Storage) {
 async fn a_failed_newer_replacement_leaves_admission_closed(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let fences = Fences::new(storage);
-    let desk = admit(&fences, 5);
+    let desk = admit(&fences);
     let selection = due_pair(&desk).await;
     let open_older = fences.hold();
     fences.next(Fence::Refused);
@@ -4736,11 +4925,11 @@ async fn a_failed_newer_replacement_leaves_admission_closed(storage: &dyn Storag
 async fn an_abandoned_replacement_admits_nothing(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
     let fences = Fences::new(storage);
-    let desk = admit(&fences, 5);
+    let desk = admit(&fences);
     let selection = due_pair(&desk).await;
     let (park, parked, go) = Park::new();
     fences.next(Fence::Parked(park));
-    let mut replacing = Box::pin(refresh(&desk, AdmissionPolicy::new(5)));
+    let mut replacing = Box::pin(refresh(&desk, AdmissionPolicy::new()));
     tokio::select! {
         result = &mut replacing => panic!("the fence did not park: {result:?}"),
         entered = parked => entered.unwrap(),
@@ -4767,7 +4956,7 @@ async fn stays_retired(desk: &Desk<'_>, held: Selection<LegacyScheduler>) {
     assert_eq!(selectable(desk).await, (false, false), "reopened");
     refused(desk, held, stale).await;
     assert_eq!(claimable_state(storage).await, before);
-    let next = admit(storage, 5);
+    let next = admit(storage);
     let selection = due_pair(&next).await;
     assert!(granted(&attempt(&next, selection, "run_next").await));
 }
@@ -4775,10 +4964,10 @@ async fn stays_retired(desk: &Desk<'_>, held: Selection<LegacyScheduler>) {
 /// A policy refresh that arrives after retirement.
 async fn a_refresh_after_retirement_does_not_reopen_it(storage: &dyn Storage) {
     seed_tied_retries(storage).await;
-    let desk = admit(storage, 5);
+    let desk = admit(storage);
     let held = due_pair(&desk).await;
     desk.provider.retire().await.unwrap();
-    refresh(&desk, AdmissionPolicy::new(5)).await.unwrap();
+    refresh(&desk, AdmissionPolicy::new()).await.unwrap();
     stays_retired(&desk, held).await;
 }
 
@@ -4787,7 +4976,7 @@ async fn a_refresh_after_retirement_does_not_reopen_it(storage: &dyn Storage) {
 async fn a_refresh_during_retirement(storage: &dyn Storage, fenced: bool) {
     seed_tied_retries(storage).await;
     let fences = Fences::new(storage);
-    let desk = admit(&fences, 5);
+    let desk = admit(&fences);
     let held = due_pair(&desk).await;
     let open_retirement = fences.hold();
     if !fenced {
@@ -4795,7 +4984,7 @@ async fn a_refresh_during_retirement(storage: &dyn Storage, fenced: bool) {
     }
     let mut retiring = Box::pin(desk.provider.retire());
     assert!(futures::poll!(retiring.as_mut()).is_pending());
-    let refreshed = refresh(&desk, AdmissionPolicy::new(5)).await;
+    let refreshed = refresh(&desk, AdmissionPolicy::new()).await;
     assert_eq!(refreshed.is_ok(), fenced, "{refreshed:?}");
     open_retirement.send(()).unwrap();
     retiring.await.unwrap();
@@ -4815,7 +5004,7 @@ async fn retirement_publishes_no_unfenced_refresh(storage: &dyn Storage) {
 type Bound<'a> = Provider<&'a dyn Storage>;
 
 fn bound(storage: &dyn Storage) -> Bound<'_> {
-    Provider::bind(storage, caller(), AdmissionPolicy::new(5)).expect("an owner")
+    Provider::bind(storage, caller(), AdmissionPolicy::new()).expect("an owner")
 }
 
 async fn bound_choice(
@@ -4879,13 +5068,13 @@ async fn a_provider_stays_with_its_owner_and_project(storage: &dyn Storage) {
     let provider = bound(storage);
     let held = bound_pair(&provider).await;
     let before = claimable_state(storage).await;
-    let mut shut = AdmissionPolicy::new(5);
+    let mut shut = AdmissionPolicy::new();
     shut.dispatch = false;
     shut.explicit_launch = false;
 
     for stranger in strangers() {
         if !matches!(stranger.principal, Principal::Owner { .. }) {
-            let other = Provider::bind(storage, stranger.clone(), AdmissionPolicy::new(5));
+            let other = Provider::bind(storage, stranger.clone(), AdmissionPolicy::new());
             assert!(other.is_none(), "{stranger:?}");
         }
         let refresh = provider.refresh(&stranger, shut.clone()).await.unwrap();
@@ -4911,21 +5100,19 @@ async fn a_provider_grants_only_its_current_generation(storage: &dyn Storage) {
 
     // Equal facts are still a new generation.
     let held = bound_pair(&provider).await;
-    let refresh = provider.refresh(&caller(), AdmissionPolicy::new(5)).await;
+    let refresh = provider.refresh(&caller(), AdmissionPolicy::new()).await;
     assert_eq!(refresh.unwrap(), Refresh::Fenced);
     let claim = spend(&provider, held, caller(), "run_old").await;
     assert!(stale(&claim), "{claim:?}");
 
-    // A lowered project limit reaches the old selection and the next one.
+    // A lowered project limit reaches the old selection and the next one, with
+    // no refresh.
     let held = bound_pair(&provider).await;
-    let mut full = AdmissionPolicy::new(5);
-    full.run_cap = Some(0);
-    provider.refresh(&caller(), full).await.unwrap();
+    put_run_cap(storage, "0").await;
     let claim = spend(&provider, held, caller(), "run_over").await;
     assert!(stale(&claim), "{claim:?}");
     assert!(bound_choice(&provider, Request::Tick).await.is_none());
-    let reopened = provider.refresh(&caller(), AdmissionPolicy::new(5)).await;
-    assert_eq!(reopened.unwrap(), Refresh::Fenced);
+    put_run_cap(storage, "5").await;
 
     // Another provider over the same store, as after a restart.
     let held = bound_pair(&provider).await;
@@ -4987,7 +5174,7 @@ async fn stored_pauses_do_not_hold_back_the_next_task(storage: &dyn Storage) {
         assert!(choice.is_none(), "{paused}");
     }
     let cut = MalformedRetries(storage);
-    let refused = admit(&cut, 5)
+    let refused = admit(&cut)
         .provider
         .select(LegacyScheduler, 1, Request::Tick, DUE)
         .await;
@@ -5023,7 +5210,7 @@ async fn a_foreign_selection_takes_no_turn_on_the_receiving_writer(storage: &dyn
         let receiver = Provider::bind(
             &counted as &dyn Storage,
             other.clone(),
-            AdmissionPolicy::new(5),
+            AdmissionPolicy::new(),
         )
         .expect("an owner");
         // The selection's own caller, and then the receiver's.
@@ -5093,7 +5280,7 @@ mod a_reopened_store_claims_only_in_the_current_project_and_generation {
         // Both projects have eligible rows with the same IDs, revisions and positions.
         assert_eq!(original, other);
 
-        let old_admission = admit(&storage, 5);
+        let old_admission = admit(&storage);
         let carried = due_pair(&old_admission).await;
         let crossed = due_pair(&old_admission).await;
         let retired = due_pair(&old_admission).await;
@@ -5105,11 +5292,11 @@ mod a_reopened_store_claims_only_in_the_current_project_and_generation {
 
         let storage = open();
         // The same owner and project: the new generation alone refuses it.
-        let reopened = admit(&storage, 5);
+        let reopened = admit(&storage);
         let stale_result = attempt(&reopened, carried, "run_stale").await;
         assert!(stale(&stale_result), "{stale_result:?}");
 
-        let admission = admit_as(&storage, second.clone(), AdmissionPolicy::new(5));
+        let admission = admit_as(&storage, second.clone(), AdmissionPolicy::new());
         // Another project's provider takes no selection of the first one.
         let crossed_over = attempt_as(&admission, crossed, first.clone(), "run_crossed").await;
         assert!(unauthorized(&crossed_over), "{crossed_over:?}");
@@ -5255,6 +5442,13 @@ on_both_stores!(
     a_replaced_admission_refuses_the_selection,
     another_or_a_retired_admission_grants_nothing,
     capacity_is_recounted_by_the_writer,
+    an_absent_project_limit_is_six,
+    a_stored_project_limit_of_six_is_six,
+    a_stored_project_limit_of_two_is_not_raised_to_six,
+    a_stored_project_limit_of_twelve_is_not_cut_to_six,
+    a_seventh_run_follows_the_stored_limit,
+    the_limit_never_refuses_a_peers_agent,
+    another_projects_limit_holds_nothing_back,
     a_row_replaced_at_an_equal_revision_is_refused,
     the_writer_rechecks_the_goal_and_scopes_in_progress,
     a_replacement_waits_for_a_claim_on_the_writer,
@@ -5364,7 +5558,7 @@ mod a_local_agent_is_picked_and_claimed_by_the_host_capability_after_a_reopen {
             "the stored capability of a local agent takes no task"
         );
 
-        let desk = admit(&storage, 5);
+        let desk = admit(&storage);
         let unmatched = Request::Launch {
             task_id: "tsk_1_stored".into(),
             override_retry_wait: false,
@@ -5486,7 +5680,7 @@ mod tied_rotation_survives_a_refused_claim_and_reopens {
         let tap = Tap::of(snapshot.as_ref());
         let mut measured = MeasuredTick::new(LegacyScheduler, Shared::default()).with_page_limit(2);
         let decision = measured
-            .tick_snapshot(&tap, 0, TickSettings::new(5))
+            .tick_snapshot(&tap, 0, TickSettings::default())
             .await
             .unwrap();
         assert_eq!(tap.reads()[0], 2 + 3, "pages of tasks and of agents");

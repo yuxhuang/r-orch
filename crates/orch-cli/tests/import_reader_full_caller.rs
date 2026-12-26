@@ -313,7 +313,7 @@ fn refusal_parity(root: &Path, existing: bool) -> Value {
 fn prepare(existing: bool) -> tempfile::TempDir {
     let root = fixture();
     if existing {
-        assert_eq!(unfinished(root.path(), &[])["imported"], 20);
+        assert_eq!(unfinished(root.path(), &[])["imported"], 19);
     }
     root
 }
@@ -380,8 +380,10 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_are_persisted() {
         (None, 6, true),
         (Some("{}\n"), 6, true),
         (Some("project: {name: p}\n"), 6, true),
+        (Some("scheduling: {poll_interval_ms: 1234}\n"), 6, true),
         (Some("scheduling: {max_concurrent_agents: 2}\n"), 2, false),
         (Some("scheduling: {max_concurrent_agents: 6}\n"), 6, false),
+        (Some("scheduling: {max_concurrent_agents: 12}\n"), 12, false),
     ] {
         let root = fixture();
         if let Some(input) = input {
@@ -393,14 +395,16 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_are_persisted() {
         let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["run_cap"], cap);
-        assert_eq!(
-            notes(&dry["preflight"], "config_default").count(),
-            usize::from(inherited)
-        );
+        assert_eq!(dry["preflight"]["run_cap_default"], inherited);
         assert_eq!(dry["preflight"]["refusals"]["listed"], json!([]));
-        assert_eq!(write["imported"], 20);
+        // Only a limit the source sets is stored, as one row more (T21-O1).
+        assert_eq!(write["imported"], 19 + usize::from(!inherited), "{input:?}");
         let settings = observe(root.path())["project_config"].clone();
-        assert_eq!(settings["run_cap"], cap);
+        assert_eq!(
+            settings.get("run_cap"),
+            (!inherited).then(|| json!(cap)).as_ref(),
+            "{input:?}"
+        );
         assert_eq!(
             settings["project.name"],
             if input == Some("project: {name: p}\n") {
@@ -548,7 +552,7 @@ fn x_v1_to_v3_v8_to_v11_index_order_is_persisted_in_every_family() {
                 usize::from(unreadable)
             );
             assert_completed_source(snapshot(&root.path().join("source")), &before);
-            assert_eq!(write["imported"], 23);
+            assert_eq!(write["imported"], 22);
             assert_family(root.path(), store, &expected);
         }
     }
@@ -887,7 +891,7 @@ fn full_fixture() -> tempfile::TempDir {
 fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resume() {
     let root = full_fixture();
     let before = snapshot(&root.path().join("source"));
-    assert_eq!(run(root.path(), &[], 0)["imported"], 35);
+    assert_eq!(run(root.path(), &[], 0)["imported"], 34);
     for store in STORES {
         assert_family(root.path(), store, &["b", "a", "c"]);
     }
@@ -898,10 +902,11 @@ fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resum
     assert_eq!(first["goals"][0]["title"], "b");
     assert_eq!(first["messages"][0]["body"], "m");
     assert_eq!(first["context_entries"][0]["value"], "b");
-    // 19 frozen config rows + 5 families of 3 + one template remain
-    // 35 imported entities, one state row and five legacy index digests.
+    // 18 frozen config rows (no run_cap: no limit is set) + 5 families of 3 +
+    // one template remain 34 imported entities, one state row and five legacy
+    // index digests.
     let manifest = first["manifest"].as_array().unwrap();
-    assert_eq!(manifest.len(), 35 + 1 + STORES.len());
+    assert_eq!(manifest.len(), 34 + 1 + STORES.len());
     let config_hash = format!("{:x}", Sha256::digest(b"missing config.yml"));
     let mut expected = Vec::new();
     for key in [
@@ -917,7 +922,6 @@ fn native_values_and_dense_positions_survive_writer_shutdown_and_unchanged_resum
         "defaults.task.max_attempts",
         "defaults.task.priority",
         "scheduling.poll_interval_ms",
-        "run_cap",
         "scheduling.retry_base_delay_ms",
         "scheduling.retry_max_delay_ms",
         "prompt",
@@ -1037,6 +1041,12 @@ fn known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert() {
 fn changed_retained_order_or_native_payload_refuses_resume_before_new_rows() {
     for changed in ["order", "native", "source"] {
         let root = full_fixture();
+        // The "native" case changes the stored limit row, which only a set limit writes.
+        put(
+            root.path(),
+            "config.yml",
+            "scheduling: {max_concurrent_agents: 2}\n",
+        );
         unfinished(root.path(), &[]);
         put(
             root.path(),
@@ -1234,7 +1244,7 @@ ssize_t read(int fd,void *buf,size_t count) {
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(result["unfinished"], true);
     let imported = result["imported"].as_u64().unwrap();
-    assert!(imported > 0 && imported < 35, "{result}");
+    assert!(imported > 0 && imported < 34, "{result}");
     let partial = observe(root.path());
     assert_eq!(
         partial["manifest"].as_array().unwrap().len(),
@@ -1256,7 +1266,7 @@ ssize_t read(int fd,void *buf,size_t count) {
     );
     assert!(!root.path().join("source/.orch-project").exists());
     assert_eq!(snapshot(&root.path().join("source")), source);
-    assert_eq!(run(root.path(), &["--resume"], 0)["imported"], 35);
+    assert_eq!(run(root.path(), &["--resume"], 0)["imported"], 34);
     let resumed = observe(root.path());
     fs::rename(root.path().join("data"), root.path().join("resumed-data")).unwrap();
     fs::remove_file(root.path().join("source/.orch-project")).unwrap();
@@ -1305,7 +1315,7 @@ fn durable_order_includes_entities_beyond_the_thousand_row_report_preview() {
     assert_eq!(dry["preflight"]["order"]["more"], 2);
     let write = run(root.path(), &[], 0);
     assert_eq!(dry["preflight"], write["preflight"]);
-    assert_eq!(write["imported"], 1022);
+    assert_eq!(write["imported"], 1021);
     let expected: Vec<_> = ids.iter().map(String::as_str).collect();
     assert_family(root.path(), "context", &expected);
 }
