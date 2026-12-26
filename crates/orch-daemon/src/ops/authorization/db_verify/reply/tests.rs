@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{
-    EpochSource, FindingName, RetryCheck, SqliteStorage, StorageOptions, VerifyFinding, VerifyStop,
+    ConnectionRole, EpochSource, FindingName, RetryCheck, SqliteStorage, StorageOptions,
+    Synchronous, VerifyFinding, VerifyStop, open_connection,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::MAX_FRAME_BYTES;
@@ -32,6 +33,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(|_| {})
+}
+
+fn fixture_with(seed: impl FnOnce(&DataDir)) -> Fixture {
     let root = tempfile::tempdir().expect("a temporary data root");
     let holder = Holder {
         kind: LockKind::Daemon,
@@ -41,8 +46,10 @@ fn fixture() -> Fixture {
         executable: "/synthetic/orch".into(),
     };
     let data = DataDir::acquire(&root.path().join("data"), &holder).expect("a free data directory");
-    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
         .expect("the fixture database opens");
+    seed(&data);
     Fixture { storage, root }
 }
 
@@ -306,6 +313,55 @@ async fn a_verification_changes_nothing_that_is_stored() {
     storage.close().await.expect("the storage closes");
 }
 
+#[tokio::test]
+async fn the_inactive_reply_carries_all_five_position_findings() {
+    let Fixture { storage, root } = fixture_with(|data| {
+        let writer = open_connection(data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        writer.execute_batch(
+            "INSERT INTO counters VALUES ('project','position:context',-1),
+                                         ('project','position:task',2),
+                                         ('other','position:task',-9);
+             INSERT INTO messages(project_id,id,from_agent_id,subject,body,created_at_text,
+                                  channel,status,position,revision)
+                  VALUES ('project','a','sender','','','','direct','pending',3,1),
+                         ('project','b','sender','','','','direct','pending',3,1);
+             INSERT INTO tasks(project_id,id,title,description,status,priority,attempts,max_attempts,
+                               position,created_by_kind,created_at,updated_at,revision)
+                  VALUES ('project','a','','','todo',1,0,1,0,'owner',0,0,1),
+                         ('project','b','','','todo',1,0,1,3,'owner',0,0,1);",
+        ).unwrap();
+    });
+    let before = stored_files(root.path());
+    let asked = args(true, false);
+    let ordinal = AtomicU64::new(0);
+    let expected = [
+        json!({"kind": "negative_position_counter", "table": "context_entries", "counter": -1}),
+        json!({"kind": "missing_position_counter", "table": "messages"}),
+        json!({"kind": "duplicate_position", "table": "messages", "position": 3}),
+        json!({"kind": "nonpositive_position", "table": "tasks", "row": {"id": "a"}, "position": 0}),
+        json!({"kind": "position_beyond_counter", "table": "tasks", "row": {"id": "b"}, "position": 3, "counter": 2}),
+    ];
+    for (rows, count, stop) in [(3, 4, Stop::RowLimit), (4, 5, Stop::ReadFailed)] {
+        let limits = VerifyLimits {
+            rows_per_walk: rows,
+            ..limits()
+        };
+        let frame = ask(&storage, SessionMode::Normal, asked, limits, &ordinal).await;
+        let result = report(&frame);
+        assert_eq!(result.stop(), Some(stop));
+        assert!(result.checks().integrity);
+        assert!(result.checks().foreign_keys);
+        assert!(!result.checks().invariants);
+        assert!(!result.is_clean_for(asked));
+        assert_eq!(body(&frame)["findings"], json!(expected[..count]));
+    }
+    assert!(
+        stored_files(root.path()) == before,
+        "verification changes stored files"
+    );
+    storage.close().await.expect("the storage closes");
+}
+
 /// Closed storage answers every access with a storage error, so a call that is
 /// refused as not permitted asked it for nothing.
 #[tokio::test]
@@ -491,7 +547,8 @@ fn every_stored_finding_keeps_its_kind_and_members_on_the_wire() {
     );
     for finding in stored {
         assert_eq!(
-            serde_json::to_value(wire_finding(&finding)).expect("the wire finding is JSON"),
+            serde_json::to_value(wire_finding(&finding).expect("the finding maps"))
+                .expect("the wire finding is JSON"),
             serde_json::to_value(&finding).expect("the stored finding is JSON"),
         );
     }

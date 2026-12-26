@@ -174,8 +174,7 @@ async fn a_worker_or_task_makes_the_reader_run_no_statement() {
 }
 
 /// The checks that no walk makes yet, so a healthy database still has them.
-const UNBUILT: [VerifyCheck; 5] = [
-    VerifyCheck::Positions,
+const UNBUILT: [VerifyCheck; 4] = [
     VerifyCheck::BlobRegistrations,
     VerifyCheck::TaskFoldIndexAndKeys,
     VerifyCheck::TaskRecordsAndOrphans,
