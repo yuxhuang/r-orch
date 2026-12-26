@@ -934,10 +934,8 @@ async fn outbound_capacity_follows_survivor_release(sqlite: bool) {
     }
 }
 
-/// The outbound reservation holds the same limit as a local start: six when
-/// none is stored (T21-O1). The survivor's lease is one of the six.
-async fn outbound_holds_six_without_a_stored_limit(sqlite: bool) {
-    let started = Earlier::new(sqlite).await.restart(true, 12).await;
+/// Five leases beside the survivor's, six in all.
+async fn hold_five_more(started: &Started) {
     started
         .storage
         .transaction(caller(), Lane::Claims, |unit| {
@@ -956,6 +954,45 @@ async fn outbound_holds_six_without_a_stored_limit(sqlite: bool) {
         })
         .await
         .unwrap();
+}
+
+/// A stored twelve admits a seventh run, whatever the 1.0 file limit says
+/// (T21-O1); with nothing stored the seventh is refused.
+async fn outbound_takes_a_seventh_run_with_a_stored_twelve(sqlite: bool) {
+    let started = Earlier::new(sqlite).await.restart(true, 0).await;
+    hold_five_more(&started).await;
+    let full = started.outbound("u1").await.unwrap();
+    assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
+
+    started.set_run_cap(12).await;
+    let seventh = started.outbound("u1").await;
+    if sqlite {
+        assert!(matches!(seventh, Ok(Claimed::Created(_))), "{seventh:?}");
+    } else {
+        // As above: the refusal for want of a peer port is past the limit.
+        assert!(
+            matches!(seventh, Err(StoreError::StaleEpoch)),
+            "{seventh:?}"
+        );
+    }
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_outbound_takes_a_seventh_run_with_a_stored_twelve() {
+    outbound_takes_a_seventh_run_with_a_stored_twelve(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_outbound_takes_a_seventh_run_with_a_stored_twelve() {
+    outbound_takes_a_seventh_run_with_a_stored_twelve(true).await;
+}
+
+/// The outbound reservation holds the same limit as a local start: six when
+/// none is stored (T21-O1). The survivor's lease is one of the six.
+async fn outbound_holds_six_without_a_stored_limit(sqlite: bool) {
+    let started = Earlier::new(sqlite).await.restart(true, 12).await;
+    hold_five_more(&started).await;
     let full = started.outbound("u1").await.unwrap();
     assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
 

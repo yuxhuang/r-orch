@@ -506,6 +506,61 @@ async fn start_holds_six_when_no_limit_is_stored_and_the_stored_limit_otherwise(
     }
 }
 
+/// Beside six runs, a todo task, a retry started early and an explicit rerun
+/// are each refused with no stored limit and admitted with a stored twelve
+/// (T21-O1).
+#[tokio::test]
+async fn every_start_takes_a_seventh_run_only_with_a_higher_stored_limit() {
+    for kind in ["memory", "file", "sqlite"] {
+        for (status, attempts, retry, explicit) in [
+            (TaskStatus::Todo, 0, false, false),
+            (TaskStatus::Retrying, 1, true, true),
+            (TaskStatus::Failed, 1, false, true),
+        ] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, status, attempts, retry).await;
+            storage
+                .transaction(caller(), Lane::Claims, |u| {
+                    for n in 0..6 {
+                        u.claim_lease(
+                            &orch_core::store::leases::NewLease {
+                                task: format!("held-{n}"),
+                                agent: format!("held-agent-{n}"),
+                                run: format!("held-run-{n}"),
+                            },
+                            1000,
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let start = || {
+                let mut req = request();
+                req.explicit = explicit;
+                req
+            };
+            let before = state(storage).await;
+            assert_eq!(before.1.len(), 6);
+            assert!(
+                matches!(prepare(storage, start()).await, PrepareOutcome::AtCapacity),
+                "{kind} {status:?}"
+            );
+            assert_eq!(state(storage).await, before);
+            set_run_cap(storage, "12").await;
+            assert!(
+                matches!(prepare(storage, start()).await, PrepareOutcome::Prepared(_)),
+                "{kind} {status:?}"
+            );
+            assert_eq!(state(storage).await.1.len(), 7);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn waiting_retry_approval_cap_and_task_authority_refuse_without_writes() {
     for kind in ["memory", "file", "sqlite"] {

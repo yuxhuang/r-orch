@@ -645,10 +645,7 @@ fn c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes() {
         let write = run(root.path(), &[], 0);
         assert_eq!(dry["preflight"], write["preflight"]);
         assert_eq!(dry["preflight"]["run_cap"], cap);
-        assert_eq!(
-            notes(&dry["preflight"], "config_default").count(),
-            usize::from(inherited)
-        );
+        assert_eq!(dry["preflight"]["run_cap_default"], inherited);
         assert_eq!(dry["preflight"]["refusals"]["listed"], json!([]));
         // Only a limit the source sets is stored, as one row more (T21-O1).
         assert_eq!(

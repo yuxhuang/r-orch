@@ -2252,6 +2252,28 @@ family is `unsupported retained import family`. The import result does not expos
    of the unfinished destination's progress. If returning to 1.0, use its legacy
    directory with the 1.0 binary.
 
+## Resume refuses a stored agent limit that the source does not set
+
+`orch import --resume`, and a dry run over the same destination, exit 2 with
+`the unfinished import in "<destination>" stored an agent limit that the source does not set; resume refused before writing, nothing changed; start the import again into a new destination (--data-dir)`.
+The JSON result has `imported: 0` and `unfinished: true`.
+
+The trigger is an unfinished destination that already holds the imported `run_cap` setting while the
+source's `config.yml` sets no `scheduling.max_concurrent_agents`. Either of these leaves one:
+
+- A development build stored six for a source that set no limit. No release contains `orch import`,
+  so no released binary did this. The current importer stores no limit for such a source and applies
+  six at run time.
+- The limit was removed from `config.yml` after the import stopped. If you meant to keep it, restore
+  the line and resume instead.
+
+1. Leave the unfinished destination as it is. The refusal changes nothing in it or in the 1.0
+   `.orchestry/` source.
+2. Start the import again with `--data-dir` set to a new, empty destination. It reads the source
+   from the start and carries over none of the unfinished destination's progress.
+3. Delete the unfinished destination only after the new import has completed, if you no longer need
+   it.
+
 ## Completed R119 replay fails its integrity check
 
 If a retained owner statement fails verification, replay exits 2 with

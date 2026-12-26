@@ -4205,7 +4205,9 @@ The spec describes the reachable offline command under "Offline importer first c
 
 The owner set the 1.1 default at six for any project without a stored cap. The current reachable
 `orch import` writes `run_cap = 6` for a missing source key. With T21-O1, the same input will leave
-the row absent and dry run will explain the runtime default. Explicit valid settings are copied exactly.
+the row absent and the report will say in `run_cap_default` that six is the default. Explicit valid
+settings are copied exactly. An unfinished import that already stored the synthesized row is refused on
+resume and in a dry run, before any write; the owner starts again into a new destination.
 The private docs parent and implementation ship in one PR with independent code and defensive importer
 reviews. The PR must call out the reachable behavior change, record rollback and verification limits,
 and use "not run locally" for the affected tests. A code rollback restores the old import behavior for
@@ -4218,7 +4220,7 @@ Implementation and Linux evidence due:
    retry and outbound paths, including any other path that can start work. Use one resolver at authoritative
    admission. Check for any earlier scheduling or worker limit that would silently cap a stored 12 at six.
    Preserve 1.0 behavior and existing refusals for damaged settings.
-2. For the C-V14 inputs, prove absent storage and the no-setting/six-by-default dry-run note without a
+2. For the C-V14 inputs, prove absent storage and the `run_cap_default` report field without a
    problem class. Compare with explicit 2, 6 and 12, including explicit six versus an absent row. Check report
    parity, retained hashes and positions, ledger accounting, unchanged-source resume and completed replay.
    Protect previously imported rows and source bytes. Keep unrelated settings and refusal expectations.

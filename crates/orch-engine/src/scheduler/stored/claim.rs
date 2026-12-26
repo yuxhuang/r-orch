@@ -36,7 +36,7 @@ use orch_core::store::{
 use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context};
-use super::{PageSource, StoredInputError, sched_agent, snapshot_view, walk};
+use super::{PageSource, StoredInputError, sched_agent, slots, snapshot_view, walk};
 use crate::run_cap;
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
@@ -105,7 +105,9 @@ where
     let settings = admitted.policy.tick.clone();
     let (mut view, revisions) =
         snapshot_view(snapshot.as_ref(), page_limit, now_ms, settings).await?;
-    if !admitted.policy.admits(&request, view.leases.len()) {
+    // Every lease counts against the limit on the writer; do not choose a pair
+    // it would refuse.
+    if !admitted.policy.admits(&request) || view.leases.len() >= view.max_local_runs {
         return Ok(None);
     }
     view.request = request.clone();
@@ -231,12 +233,8 @@ fn attempt<S: Scheduler>(
         task: (*task).clone(),
     };
     let view = recheck_view(selection, unit, chosen, agent, clock)?;
-    let held = view.leases.len();
-    let policy = &selection.admitted.policy;
-    if !policy.admits(&selection.request, held)
-        || run_cap::on_writer(unit)?
-            .limit()
-            .is_some_and(|cap| held >= cap)
+    if !selection.admitted.policy.admits(&selection.request)
+        || view.leases.len() >= view.max_local_runs
     {
         return Ok(ClaimAttempt::Stale);
     }
@@ -394,6 +392,6 @@ fn recheck_view<S>(
         retries,
         paused_goals: selection.admitted.policy.tick.paused_goals.clone(),
         controller: selection.admitted.policy.tick.controller.clone(),
-        max_local_runs: selection.admitted.policy.tick.max_local_runs,
+        max_local_runs: slots(run_cap::on_writer(unit)?),
     })
 }

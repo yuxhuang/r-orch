@@ -33,10 +33,12 @@ use orch_core::store::{Caller, CommitEvidence, Lane, ReadSnapshot, Storage, Stor
 
 use super::TickSettings;
 
-/// What only the daemon can attest about a start.
+/// What only the daemon can attest about a start. The project's agent limit
+/// ([`crate::run_cap`]) is not one of these facts: selection and claim read it
+/// from the store, and the daemon adds no limit of its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdmissionPolicy {
-    /// The pause policy, the controller and the local run limit of a tick.
+    /// The pause policy and the controller of a tick.
     pub tick: TickSettings,
     /// The persistent dispatch switch. A tick needs it; an explicit launch, as
     /// in 1.0, does not.
@@ -45,33 +47,32 @@ pub struct AdmissionPolicy {
     pub explicit_launch: bool,
     /// Free space is under the disk floor, so nothing starts (R85).
     pub below_disk_floor: bool,
-    /// A further limit of the daemon's over all leases. The project's own
-    /// limit ([`crate::run_cap`]) applies on the claiming writer whatever this
-    /// is, so a daemon that only enforces that one leaves this `None`.
-    pub run_cap: Option<usize>,
+}
+
+impl Default for AdmissionPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AdmissionPolicy {
-    /// Dispatch on, launches admitted and no project limit of the daemon's.
-    /// `max_local_runs` comes from the project's limit ([`crate::run_cap`]),
-    /// never from a 1.0 setting, or it would narrow a higher stored one.
-    pub fn new(max_local_runs: usize) -> Self {
+    /// Dispatch on and launches admitted.
+    pub fn new() -> Self {
         Self {
-            tick: TickSettings::new(max_local_runs),
+            tick: TickSettings::default(),
             dispatch: true,
             explicit_launch: true,
             below_disk_floor: false,
-            run_cap: None,
         }
     }
 
-    /// Whether `request` may start a run beside the `held` leases.
-    pub(super) fn admits(&self, request: &Request, held: usize) -> bool {
+    /// Whether the daemon admits a start for `request`.
+    pub(super) fn admits(&self, request: &Request) -> bool {
         let asked = match request {
             Request::Tick => self.dispatch,
             Request::Launch { .. } => self.explicit_launch,
         };
-        asked && !self.below_disk_floor && self.run_cap.is_none_or(|cap| held < cap)
+        asked && !self.below_disk_floor
     }
 }
 

@@ -34,11 +34,11 @@ bounded reader on the same synthetic bytes.
 
 | Source config | Effective legacy reader | Preflight |
 |---|---|---|
-| Missing | Defaults | Baseline `{}`. No problem; one `config_default` note for `run_cap` |
+| Missing | Defaults | Baseline `{}`. No problem; `run_cap_default` is true |
 | Empty; spaces and newlines only; comment only | Defaults | Refuses under `documents` (observed 0), saying `expected one document, found 0`, that 1.0 read the file as its defaults, and that after taking a copy the owner can write `{}` to keep those defaults |
 | Explicit `null`, `~`, a bare `---` | Defaults | Refuses as `unreadable` (a document that is not a mapping), with the same 1.0 statement |
 | `42`, `[1]`, `"x"` | Defaults | As the row above |
-| `{}` | Defaults | Baseline. No problem; one `config_default` note for `run_cap` |
+| `{}` | Defaults | Baseline. No problem; `run_cap_default` is true |
 | A tab at the start of a line (C-V5) | Rejects it as scanner syntax | Refuses as `unreadable`; says nothing about 1.0. A file that does not scan is never counted as a stream of no document. The bounded reader reaches this from `parse` (limit 0, observed 0), not from `documents` (PR 239) |
 | Two mappings separated by `---` | Refuses | Refuses under `documents`; says nothing about 1.0 |
 | A mapping | The mapping over the defaults | The mapping over the frozen 1.0 defaults, below |
@@ -54,19 +54,19 @@ budgets are terminal and are never read as a missing or an empty config.
 default. The file's mapping is merged over it and must then decode as the 1.0
 configuration type; a mapping that does not refuses as `unreadable`.
 
-**`run_cap` before T21-O1.** The report's `run_cap` is the merged `scheduling.max_concurrent_agents`,
-6 unless the file sets it. When the file does not set the key, including a missing or `{}`
-config, a note `config_default` (observed `6`) says that 6 is 1.0's default and not a
-value the source set. It is a note and stops nothing. `run_cap` is `null` in the report's
-JSON if the config check did not finish. The native settings include the merged value, so the
-reachable writer currently stores six for an omitted source key.
+**`run_cap` (T21-O1).** The owner decided on 2026-12-26 that a missing file, `{}`, or a valid
+mapping without `scheduling.max_concurrent_agents` yields no `run_cap` row. The report's `run_cap`
+is then 6 and its own field `run_cap_default` is true; this is not a note and stops nothing. An
+explicit valid limit, including six or twelve, produces a row with that exact value and
+`run_cap_default` false. `run_cap` is `null` in the report's JSON if the config check did not
+finish, and `run_cap_default` is then false. The runtime resolves the same effective limit for new
+and imported projects. Validation and the import of other settings continue to use the existing
+rules. See R65, R70 and record J in the spec.
 
-**T21-O1 contract, pending implementation and Linux proof.** The owner decided on 2026-12-26 that a
-missing file, `{}`, or a valid mapping without `scheduling.max_concurrent_agents` yields no
-`run_cap` row. Dry run notes that no limit was set and that 1.1 uses six by default. This is
-informational. An explicit valid limit, including six or twelve, produces a row with that exact
-value. The runtime resolves the same effective limit for new and imported projects. Validation and
-the import of other settings continue to use the existing rules. See R65, R70 and record J in the spec.
+An unfinished import that holds a `run_cap` setting while the source sets no limit is refused on
+resume and in a dry run before any write: one an earlier development build wrote, which stored six
+for an omitted key, or one whose limit was removed from the source after it stopped. Start the
+import again into a new destination.
 
 **Unknown keys.** A key that is not in the frozen defaults is unknown, at any depth: an unknown key inside
 a known section is unknown too, and `prompt` has the known children `template`,
@@ -151,7 +151,7 @@ synthetic sources in disposable directories:
 | Vectors | Test |
 |---|---|
 | C-V2 to C-V4, C-V6, C-V9, C-V12 and the C-V13 wording, and the preflight's result for the tab-only stream of C-V5 | `config_empty_null_and_non_mapping_diagnostics_match_the_contract` |
-| C-V1, C-V7, C-V8, C-V14 | `omitted_config_run_cap_uses_frozen_legacy_default_and_a_note` pins the pre-T21-O1 expectation. T21-O1 must cover absent storage and the new note |
+| C-V1, C-V7, C-V8, C-V14 | `omitted_config_run_cap_is_reported_as_the_default_in_its_own_field`; `a_full_note_list_does_not_drop_the_default_agent_limit` keeps the field beside a full note list |
 | C-V10, X-V12, X-V14 | `budgets_and_file_kind_stops_never_become_index_unreadable` |
 | C-V11 | `an_entity_file_with_no_document_is_refused_as_1_0_refuses_it`, which also runs 1.0's `FileTaskStore`, `FileAgentStore`, `FileGoalStore` and `FileTeamStore` `get` on a separately created zero-byte file for each and requires each to error, as the preflight does |
 | C-V5 | `a_config_that_does_not_scan_stops_before_its_documents_are_counted`, a unit test of the bounded reader in `crates/orch-infra/src/import/tests/compatibility.rs` (PR 239). It runs six tab-only streams through 1.0's `FileConfigStore::read_merged` (each fails) and requires rule `parse`, limit 0 and observed 0 from `check_yaml`, `parse_yaml` and `decode_yaml`, while five streams that scan and hold no document keep `documents`. The preflight's result for one such stream, `unreadable` with no statement about 1.0, is a row of the C-V2 test above |
@@ -215,7 +215,7 @@ No timestamp is restored to hide a change.
 | Vectors | Command test |
 |---|---|
 | C-V2–6, C-V9, C-V12–13; bare document-end marker | `c_v2_to_v6_v9_v12_v13_refusals_match_in_both_modes_without_writes` |
-| C-V1, C-V7–8, C-V14 | `c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes` pins the pre-T21-O1 report. T21-O1 must cover the new report and writing-mode agreement |
+| C-V1, C-V7–8, C-V14 | `c_v1_v7_v8_v14_defaults_and_explicit_caps_match_before_template_writes`: the same report in both modes, and a `run_cap` row only for a limit the source sets |
 | C-V11 | `c_v11_empty_typed_documents_keep_zero_document_wording_without_writes` |
 | X-V4–7, including identity-only and complete duplicates in all five stores | `x_v4_to_v7_bad_entries_precede_both_duplicate_shapes_without_writes` |
 | X-V1–3, X-V8–11 | `x_v1_to_v3_v8_to_v11_index_order_is_previewed_identically_before_template_writes` |
@@ -245,8 +245,8 @@ of a new run or complete T21 acceptance. None supplies live-copy evidence.
 
 Issue 146 remains open for final T21 acceptance. Config/index preflight parity is only part of it.
 
-- T21-O1 needs new report, row, resume and admission evidence. The pre-T21-O1 tests listed above
-  establish the earlier expectations.
+- T21-O1 report, row, resume and admission tests are in the tree. Their hosted Linux qualification is
+  still pending.
 - Native config, index-order persistence, R93/R133 confirmation, state/events/attachments and completion
   are implemented. The full integrated evidence, selected-memory allocation proof (E26 / issue 680)
   and acceptance disposition remain outstanding. A successful preview imports no policy.

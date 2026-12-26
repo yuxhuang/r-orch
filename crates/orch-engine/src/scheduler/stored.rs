@@ -36,11 +36,12 @@
 //! promise about what it is given.
 //!
 //! Besides the tasks and agents, [`MeasuredTick::tick_snapshot`] reads the
-//! leases, the status of the run each lease names and every retry from the same
-//! snapshot, and the agent of a lease says whether it holds a local slot. It
-//! does not guess what it cannot read: a lease whose agent is not in the agent
-//! list has no known locality and refuses the tick. Paused goals, the
-//! controller and the local run cap are not stored with these; the caller
+//! leases, the status of the run each lease names, every retry and the
+//! project's agent limit ([`crate::run_cap`]) from the same snapshot, and the
+//! agent of a lease says whether it holds a local slot. It does not guess what
+//! it cannot read: a lease whose agent is not in the agent list has no known
+//! locality and refuses the tick, and so does a limit that cannot be read.
+//! Paused goals and the controller are not stored with these; the caller
 //! supplies them in [`TickSettings`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,7 @@ use orch_core::store::{
 
 use super::metrics::{MonotonicClock, TickRecorder, TickSample};
 use crate::agent_service::project_local_capability;
+use crate::run_cap::{self, RunCap};
 
 mod admission;
 mod claim;
@@ -100,6 +102,8 @@ pub trait TickSource: PageSource {
         after: Option<&RetryCursor>,
         limit: usize,
     ) -> Result<RetryPage, StoreError>;
+    /// The [`run_cap::KEY`] row, or `None` when the project stores none.
+    async fn run_cap(&self) -> Result<Option<Record>, StoreError>;
 }
 
 #[async_trait]
@@ -119,6 +123,15 @@ impl<T: ReadSnapshot + ?Sized> TickSource for T {
     ) -> Result<RetryPage, StoreError> {
         orch_core::store::retries::RetryRead::read_retries(self, after, limit).await
     }
+
+    async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
+        ReadSnapshot::get(self, EntityKind::Config, run_cap::KEY).await
+    }
+}
+
+/// The local slots a scheduler is given. Only a stored `null` has no limit.
+fn slots(cap: RunCap) -> usize {
+    cap.limit().unwrap_or(usize::MAX)
 }
 
 /// How a walk fell short of the complete, ordered set.
@@ -263,23 +276,12 @@ async fn walk<P: PageSource + ?Sized>(
     }
 }
 
-/// What a snapshot tick reads besides the snapshot.
-#[derive(Debug, Clone, PartialEq)]
+/// What a snapshot tick reads besides the snapshot. The default has no paused
+/// goal and no controller.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TickSettings {
     pub paused_goals: BTreeSet<String>,
     pub controller: Option<String>,
-    pub max_local_runs: usize,
-}
-
-impl TickSettings {
-    /// No paused goal and no controller.
-    pub fn new(max_local_runs: usize) -> Self {
-        Self {
-            paused_goals: BTreeSet::new(),
-            controller: None,
-            max_local_runs,
-        }
-    }
 }
 
 /// The revision of each task and agent a walk read, by id, for a claim to
@@ -492,7 +494,8 @@ async fn retry_waits<P: TickSource + ?Sized>(
 }
 
 /// The view of a tick at `now_ms` over one snapshot: the tasks and agents of
-/// [`assemble_tick_view`], and the leases and retries the same snapshot holds.
+/// [`assemble_tick_view`], and the leases, retries and agent limit the same
+/// snapshot holds.
 pub async fn assemble_snapshot_view<P: TickSource + ?Sized>(
     snapshot: &P,
     page_limit: usize,
@@ -513,13 +516,18 @@ async fn snapshot_view<P: TickSource + ?Sized>(
     let (tasks, agents, revisions) = walk_rows(snapshot, page_limit).await?;
     let leases = lease_views(snapshot, &agents).await?;
     let retries = retry_waits(snapshot, page_limit).await?;
+    let unread = |source| StoredInputError::Read {
+        list: run_cap::KEY,
+        source,
+    };
+    let row = snapshot.run_cap().await.map_err(unread)?;
     let context = TickContext {
         now_ms,
         leases,
         retries,
         paused_goals: settings.paused_goals,
         controller: settings.controller,
-        max_local_runs: settings.max_local_runs,
+        max_local_runs: slots(run_cap::resolve(row.as_ref()).map_err(unread)?),
     };
     Ok((view_of(tasks, agents, context), revisions))
 }
@@ -550,9 +558,10 @@ impl<S: Scheduler, C: MonotonicClock> MeasuredTick<S, C> {
         self
     }
 
-    /// Read the snapshot's tasks, agents, leases and retries, decide at `now_ms`,
-    /// and record the tick. Everything comes from `snapshot`, so the view is the
-    /// one committed state it holds. On an error nothing was decided or recorded.
+    /// Read the snapshot's tasks, agents, leases, retries and agent limit,
+    /// decide at `now_ms`, and record the tick. Everything comes from `snapshot`,
+    /// so the view is the one committed state it holds. On an error nothing was
+    /// decided or recorded.
     pub async fn tick_snapshot<P: TickSource + ?Sized>(
         &mut self,
         snapshot: &P,
@@ -1013,6 +1022,10 @@ mod tests {
             panic!("no lease names a run")
         }
 
+        async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
+            Ok(None)
+        }
+
         async fn retries(
             &self,
             after: Option<&RetryCursor>,
@@ -1049,7 +1062,7 @@ mod tests {
         pages: Vec<Result<RetryPage, StoreError>>,
     ) -> (Vec<(String, i64)>, Vec<(Option<RetryCursor>, usize)>) {
         let wire = Wire::new(pages);
-        let view = assemble_snapshot_view(&wire, 2, 0, TickSettings::new(1))
+        let view = assemble_snapshot_view(&wire, 2, 0, TickSettings::default())
             .await
             .unwrap();
         let waits = view
@@ -1082,7 +1095,7 @@ mod tests {
         let mut measured = MeasuredTick::new(decided.clone(), &clock).with_page_limit(2);
         let good = Wire::new(vec![retry_page(Vec::new(), None)]);
         measured
-            .tick_snapshot(&good, 0, TickSettings::new(1))
+            .tick_snapshot(&good, 0, TickSettings::default())
             .await
             .unwrap();
         let sample = measured.last().cloned().unwrap();
@@ -1090,7 +1103,7 @@ mod tests {
 
         let wire = Wire::new(pages);
         let error = measured
-            .tick_snapshot(&wire, 0, TickSettings::new(1))
+            .tick_snapshot(&wire, 0, TickSettings::default())
             .await
             .expect_err("the walk must be refused");
         assert_eq!(decided.0.load(Ordering::SeqCst), 1, "nothing was decided");

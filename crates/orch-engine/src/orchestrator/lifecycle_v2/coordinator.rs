@@ -1163,10 +1163,13 @@ impl Runtime {
     ) -> Result<Self> {
         Self::assemble(deps, spool, lineage)
     }
+    /// The launch permits this runtime's factory has free.
+    #[cfg(test)]
+    pub(super) fn launch_permits(&self) -> usize {
+        self.deps.factory.worker_permits_available()
+    }
     fn assemble(deps: Dependencies, spool: Arc<dyn FinishSpool>, lineage: String) -> Result<Self> {
-        if !matches!(deps.caller.principal, Principal::Owner { .. })
-            || deps.config.scheduling.max_concurrent_agents == 0
-        {
+        if !matches!(deps.caller.principal, Principal::Owner { .. }) {
             return Err(Error::Stopped);
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);

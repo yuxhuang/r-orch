@@ -1552,14 +1552,7 @@ impl Check<'_> {
         self.config.rows = rows;
         self.config_hold = rows_hold;
         self.report.run_cap = Some(config.scheduling.max_concurrent_agents as u64);
-        if !limit_set {
-            self.note(
-                path,
-                "config_default",
-                Some("6".into()),
-                "no agent limit is set in the source file; 1.1 uses six by default and stores no run_cap",
-            );
-        }
+        self.report.run_cap_default = !limit_set;
         self.report.preapproval_requires_confirmation = self.auto_agent
             || (self.inherited_agent_policy
                 && config.defaults.agent.approval_policy

@@ -149,9 +149,13 @@ pub struct Report {
     pub counts: Counts,
     /// A preview only. The durable caller must repeat the checked reads under its lock.
     pub order: Capped<OrderedEntity>,
-    /// Effective agent limit: the source's, or six when it sets none, and then
-    /// no `run_cap` is stored. Null if config checking did not finish.
+    /// Effective agent limit: the source's, or six when it sets none. Null if
+    /// config checking did not finish.
     pub run_cap: Option<u64>,
+    /// The source sets no agent limit: `run_cap` is the default six and no
+    /// `run_cap` is stored. A field of its own, not a note, so that a full note
+    /// list cannot drop it.
+    pub run_cap_default: bool,
     /// Size of the compact JSON legacy object, not its potentially sensitive values.
     pub legacy_config_bytes: u64,
     /// Input never grants trust: the command must ask the owner before enabling it.

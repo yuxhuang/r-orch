@@ -405,9 +405,14 @@ async fn stored_retries(storage: &dyn Storage) -> Vec<Retry> {
 
 async fn retry_tick_view(storage: &dyn Storage, now_ms: i64) -> SchedulerView {
     let snapshot = storage.read(caller()).await.unwrap();
-    assemble_snapshot_view(snapshot.as_ref(), RETRY_PAGE, now_ms, TickSettings::new(5))
-        .await
-        .unwrap()
+    assemble_snapshot_view(
+        snapshot.as_ref(),
+        RETRY_PAGE,
+        now_ms,
+        TickSettings::default(),
+    )
+    .await
+    .unwrap()
 }
 
 // A retry is held back only while the tick time is earlier than its deadline.
