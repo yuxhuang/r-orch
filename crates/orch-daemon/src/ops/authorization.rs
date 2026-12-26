@@ -14,6 +14,12 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::{CallerKind, SessionMode};
 use orch_proto::ops::Request;
 
+#[allow(
+    dead_code,
+    reason = "the context list session reply is inactive until T24"
+)]
+mod read_context_reply;
+
 #[allow(dead_code, reason = "db.export is inactive until it is registered")]
 pub(crate) mod db_export;
 #[allow(dead_code, reason = "db.status is inactive until it is registered")]
@@ -24,6 +30,7 @@ pub(crate) mod db_verify;
 mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
+mod read_catalog_reply;
 #[allow(dead_code, reason = "the dispatcher entry is inactive until T24")]
 mod session;
 

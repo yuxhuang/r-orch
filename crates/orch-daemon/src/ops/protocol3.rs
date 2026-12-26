@@ -660,7 +660,7 @@ where
 
 // -- paged lists -----------------------------------------------------------
 
-fn refuse(message: &str) -> ErrorBody {
+pub(super) fn refuse(message: &str) -> ErrorBody {
     ErrorBody::new(ErrorCode::InvalidArguments, message, Execution::NotExecuted)
 }
 
@@ -974,7 +974,25 @@ pub async fn dispatch_list_reply<S: Storage + ?Sized>(
         return Err(refuse("this operation has no entity list reply"));
     }
     permit(authority, request)?;
-    let mut query = list_query(request, SystemClock.now_ms())?;
+    admitted_list_reply_at(
+        storage,
+        authority,
+        request,
+        commit_seq,
+        SystemClock.now_ms(),
+    )
+    .await
+}
+
+/// Build the bounded reply after the entry has authorized the list request.
+pub(super) async fn admitted_list_reply_at<S: Storage + ?Sized>(
+    storage: &S,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    commit_seq: u64,
+    now_ms: i64,
+) -> Result<ReadReply, ErrorBody> {
+    let mut query = list_query(request, now_ms)?;
     let snapshot = storage
         .read(authority.caller.clone())
         .await
