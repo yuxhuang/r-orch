@@ -239,6 +239,81 @@ fn structured_output_is_the_typed_result() {
     }
 }
 
+/// The C0 and C1 controls, DEL and every `Bidi_Control` character.
+fn terminal_controls() -> Vec<char> {
+    ('\0'..='\u{1f}')
+        .chain('\u{7f}'..='\u{9f}')
+        .chain(['\u{61c}', '\u{200e}', '\u{200f}'])
+        .chain('\u{202a}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}')
+        .collect()
+}
+
+/// An `ok` result that carries the given text in one of its strings.
+type ReplyWith = fn(&str) -> serde_json::Value;
+
+#[test]
+fn no_format_writes_a_control_of_outside_text_to_the_terminal() {
+    let controls = terminal_controls();
+    let hostile: String = "a\nb\u{1b}[2J\u{202e}"
+        .chars()
+        .chain(controls.iter().copied())
+        .collect();
+    let replies: [(&[&str], ReplyWith); 3] = [
+        (
+            &["query", "x"],
+            |name| serde_json::json!({"columns": [name], "rows": []}),
+        ),
+        (
+            &["query", "x"],
+            |value| serde_json::json!({"columns": ["c"], "rows": [[{"type": "text", "value": value}]]}),
+        ),
+        (
+            &["prune"],
+            |explanation| serde_json::json!({"runs": 0, "events": 0, "explanations": [explanation]}),
+        ),
+    ];
+    for (args, reply) in replies {
+        let command = parse(args).unwrap();
+        let expected = reply(&hostile);
+        for format in [
+            None,
+            Some(StructuredFormat::Json),
+            Some(StructuredFormat::Yaml),
+        ] {
+            let render = |result: serde_json::Value| {
+                command
+                    .render(&raw(&result.to_string()), &Styles::plain(), format)
+                    .unwrap()
+            };
+            let output = render(expected.clone());
+            // A newline is the layout's own, so the text must add no line.
+            let leaked: Vec<char> = output
+                .chars()
+                .filter(|c| *c != '\n' && controls.contains(c))
+                .collect();
+            assert!(leaked.is_empty(), "{args:?} {format:?} wrote {leaked:?}");
+            assert_eq!(
+                output.lines().count(),
+                render(reply("x")).lines().count(),
+                "{args:?} {format:?}"
+            );
+            let back: serde_json::Value = match format {
+                Some(StructuredFormat::Json) => serde_json::from_str(&output).unwrap(),
+                Some(StructuredFormat::Yaml) => serde_yaml_ng::from_str(&output).unwrap(),
+                None => {
+                    for c in &controls {
+                        let shown = c.escape_unicode().to_string();
+                        assert!(output.contains(&shown), "{args:?} lost {shown}");
+                    }
+                    continue;
+                }
+            };
+            assert_eq!(back, expected, "{args:?} {format:?}");
+        }
+    }
+}
+
 #[test]
 fn a_reply_that_is_not_this_commands_result_is_an_error() {
     let prune = r#"{"runs":1,"events":1,"explanations":[]}"#;

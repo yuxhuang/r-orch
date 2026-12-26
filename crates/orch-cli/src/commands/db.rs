@@ -127,13 +127,43 @@ fn unreadable(op: &str) -> ErrorBody {
 }
 
 fn structured(format: StructuredFormat, result: &impl Serialize) -> Result<String, ErrorBody> {
-    format.render(result).map_err(|_| {
+    let encoded = format.render(result).map_err(|_| {
         ErrorBody::new(
             ErrorCode::General,
             "cannot encode the output",
             Execution::Completed,
         )
-    })
+    })?;
+    Ok(escaped_in_strings(&encoded))
+}
+
+/// Each encoder leaves some of these raw, always inside a quoted string, where
+/// `\uXXXX` reads back as the same character. A newline is the layout's own.
+fn escaped_in_strings(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    for c in encoded.chars() {
+        if c != '\n' && drives_the_terminal(c) {
+            // Every one of them is below U+10000, so four digits hold it.
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A control character, or one with the Unicode `Bidi_Control` property: a
+/// terminal acts on it instead of showing it.
+fn drives_the_terminal(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// Names and values are stored text from outside: nothing in them may drive the
@@ -141,7 +171,7 @@ fn structured(format: StructuredFormat, result: &impl Serialize) -> Result<Strin
 fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+        if drives_the_terminal(c) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
