@@ -280,6 +280,7 @@ fn changed_reopened_inventory_refuses_before_sync_or_movement() {
         "moved out",
         "missing staged",
         "unexpected archived",
+        "oversized staging",
         "absent staging",
     ] {
         let import = fixture();
@@ -306,6 +307,12 @@ fn changed_reopened_inventory_refuses_before_sync_or_movement() {
                         fs::rename(staging.join("spool"), import.base.join("aside")).unwrap()
                     }
                     "unexpected archived" => file(&archived.join("unexpected"), b"extra", 0o600),
+                    "oversized staging" => {
+                        for index in 0..64 {
+                            let extra = staging.join(format!("unexpected-{index}"));
+                            file(&extra, b"extra", 0o600);
+                        }
+                    }
                     "absent staging" => fs::remove_dir(&staging).unwrap(),
                     _ => unreachable!(),
                 }
@@ -314,16 +321,12 @@ fn changed_reopened_inventory_refuses_before_sync_or_movement() {
             &mut |step| panic!("{case}: transfer acted before refusing: {step:?}"),
         )
         .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(if case == "unexpected archived" {
-                    "scratch inventory has unexpected or changed entries"
-                } else {
-                    "transfer inventory changed after admission"
-                }),
-            "{case}: {error}"
-        );
+        let reason = if matches!(case, "unexpected archived" | "oversized staging") {
+            "scratch inventory has unexpected or changed entries"
+        } else {
+            "transfer inventory changed after admission"
+        };
+        assert!(error.to_string().contains(reason), "{case}: {error}");
         assert_eq!(snapshot(&import.base), before.unwrap(), "{case}");
 
         if case == "absent staging" {

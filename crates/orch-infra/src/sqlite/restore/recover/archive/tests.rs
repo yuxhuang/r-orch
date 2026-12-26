@@ -2,6 +2,7 @@
 //! SQLite: the files that stand for databases are a few synthetic bytes.
 use super::{
     binding::{Selection, Verified, verify, verify_with_boot},
+    bounded_names,
     record::{BootId, Expected, Identity, Place, Record},
 };
 use crate::{
@@ -17,7 +18,9 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    ffi::OsStr,
     fs, io,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
@@ -698,6 +701,70 @@ fn only_an_installed_member_is_held_to_the_marker() {
 }
 
 #[test]
+fn scratch_stream_stops_after_the_fixed_names_and_first_excess() {
+    let pulls = Cell::new(0);
+    let entries = [".", ".."]
+        .into_iter()
+        .chain(super::MEMBERS.iter().map(|member| member.name))
+        .chain(["unexpected", "must not read"]);
+    let names = bounded_names(
+        entries.map(|name| {
+            assert_ne!(name, "must not read");
+            pulls.set(pulls.get() + 1);
+            Ok(name)
+        }),
+        |name| OsStr::new(*name),
+    )
+    .unwrap();
+    assert_eq!(names.len(), super::MEMBERS.len() + 1);
+    assert_eq!(pulls.get(), names.len() + 2);
+    assert!(names.iter().any(|name| name == "unexpected"));
+}
+
+#[test]
+fn scratch_stream_preserves_io_errors_and_refuses_duplicate_names() {
+    let error = bounded_names(
+        [
+            Ok("orch.db"),
+            Err(io::Error::from_raw_os_error(nix::libc::EIO)),
+        ]
+        .into_iter(),
+        |name| OsStr::new(*name),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, super::ConfinedError::Io(error) if error.raw_os_error() == Some(nix::libc::EIO))
+    );
+
+    let error = bounded_names(
+        ["orch.db", "orch.db", "must not read"]
+            .into_iter()
+            .map(|name| {
+                assert_ne!(name, "must not read");
+                Ok(name)
+            }),
+        |name| OsStr::new(*name),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, super::ConfinedError::Io(error) if error.kind() == io::ErrorKind::InvalidData)
+    );
+}
+
+#[test]
+fn admission_refuses_unexpected_and_oversized_scratch_without_changes() {
+    for (parent, label, extras) in [(STAGING, "staging", 1), (REPLACED, "pre-restore", 64)] {
+        let import = Import::new();
+        let scratch = import.root().join(parent);
+        for index in 0..extras {
+            let extra = scratch.join(format!("unexpected-{index}"));
+            file(&extra, b"extra", 0o600);
+        }
+        import.refuses_both(&format!("unexpected name in {label}:"));
+    }
+}
+
+#[test]
 fn an_ended_abandonment_has_no_installed_member_to_check() {
     let import = Import::new();
     for name in ["orch.db", "generation"] {
@@ -706,6 +773,9 @@ fn an_ended_abandonment_has_no_installed_member_to_check() {
     for name in ["blobs", "repos", "spool"] {
         fs::remove_dir(import.root().join(REPLACED).join(name)).unwrap();
     }
+    // At the end of abandonment the remaining staging contents are unread.
+    let leftover = import.root().join(STAGING).join("leftover");
+    file(&leftover, b"extra", 0o600);
     import.stand(&import.marker.back().unwrap());
     let verified = import.passes(Command::Abandon);
     assert_eq!(verified.layout.route, Route::CleanUpBack);

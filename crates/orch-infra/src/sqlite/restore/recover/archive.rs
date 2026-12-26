@@ -22,14 +22,18 @@ use crate::{
         restore::{
             layout::classify_archive,
             marker::{
-                Direction, Member,
+                Direction, MEMBERS, Member,
                 archive::{ArchiveDirection, ArchiveMarker},
             },
         },
     },
 };
 
-use std::io;
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    os::unix::ffi::OsStrExt,
+};
 
 fn member_present(parent: &ConfinedDir, member: &Member) -> Result<bool> {
     let opened = if member.directory {
@@ -55,6 +59,43 @@ fn member_present(parent: &ConfinedDir, member: &Member) -> Result<bool> {
             "remove the mount crossing while stopped",
         )),
     }
+}
+
+fn list_scratch(dir: &ConfinedDir) -> std::result::Result<Vec<OsString>, ConfinedError> {
+    let mut entries = dir.entries()?;
+    bounded_names(
+        entries.iter().map(|entry| entry.map_err(io::Error::from)),
+        |entry| OsStr::from_bytes(entry.file_name().to_bytes()),
+    )
+}
+
+/// An accepted inventory contains only distinct fixed names. Keep the first
+/// unexpected name for the layout diagnostic, then stop reading the directory.
+fn bounded_names<T>(
+    entries: impl Iterator<Item = io::Result<T>>,
+    name: impl Fn(&T) -> &OsStr,
+) -> std::result::Result<Vec<OsString>, ConfinedError> {
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = name(&entry);
+        if name == "." || name == ".." {
+            continue;
+        }
+        if names.iter().any(|seen| seen == name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate archive scratch entry",
+            )
+            .into());
+        }
+        names.push(name.to_owned());
+        if !MEMBERS.iter().any(|member| name == member.name) {
+            break;
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// What one read found. It holds no temporary file to remove and no lock, and
@@ -90,6 +131,7 @@ pub(in crate::sqlite::restore) fn read_layout(
         direction,
         marker.common(),
         member_present,
+        list_scratch,
         &|read, observed| classify_archive(&marker, read, observed),
     )?;
     // `discovery` is published only after the final layout check.

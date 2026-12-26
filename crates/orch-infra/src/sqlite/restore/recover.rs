@@ -66,6 +66,7 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         marker.direction,
         marker.common(),
         present,
+        ConfinedDir::list,
         &|read, observed| classify(&marker, read, observed),
     )?;
 
@@ -116,6 +117,8 @@ struct Inventory {
     pre_restore: Option<Vec<OsString>>,
 }
 
+type ListScratch = fn(&ConfinedDir) -> std::result::Result<Vec<OsString>, ConfinedError>;
+
 /// R138's reads for either kind of marker: where the members lie and the route
 /// that follows. `fields` and `classify` are those of one checked marker, and
 /// `direction` is `back` once its abandonment has begun.
@@ -125,6 +128,7 @@ fn observe(
     direction: Direction,
     fields: CommonFields<'_>,
     member_present: fn(&ConfinedDir, &Member) -> Result<bool>,
+    list_scratch: ListScratch,
     classify: &dyn Fn(RecoveryRead, Observed<'_>) -> Result<Classification>,
 ) -> Result<(Route, Option<Inventory>)> {
     if command == Command::Continue && direction == Direction::Back {
@@ -145,13 +149,13 @@ fn observe(
     };
 
     let live = observed_members(root, member_present)?;
-    let pre_restore = replaced.as_ref().map(ConfinedDir::list).transpose()?;
+    let pre_restore = replaced.as_ref().map(list_scratch).transpose()?;
     if direction == Direction::Back
         && ended(fields, &live, staging.as_ref(), pre_restore.as_deref())?
     {
         return Ok((Route::CleanUpBack, None));
     }
-    let staging_names = staging.as_ref().map(ConfinedDir::list).transpose()?;
+    let staging_names = staging.as_ref().map(list_scratch).transpose()?;
     if command == Command::Abandon && direction == Direction::Forward && staging.is_none() {
         return Err(refused("staging is gone; use --continue"));
     }
