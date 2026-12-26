@@ -10,6 +10,9 @@ use orch_core::{
     },
 };
 use orch_domain::{AgentStatus, RunEvent, RunEventType, RunStatus, TaskStatus, WorkspaceMode};
+use orch_infra::sqlite::{
+    ConnectionHandle, ExportRefusal, ExportRefused, FailureSource, FatalCause, Role,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -1014,5 +1017,251 @@ fn a_live_joined_owner_exports_its_snapshot_and_leaves_the_seeded_records_unchan
         assert!(run_ids(&copy, caller()).await.is_empty());
         assert_no_claim_or_intent(&copy, caller()).await;
         copy.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_joined_export_refuses_live_check_damage_and_keeps_seeded_evidence() {
+    within_bound(EXPORT_BOUND, || async {
+        const PROBE: &str = "tsk_export_probe";
+        const CANARY: &[u8] = b"synthetic archive sibling";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = open(root.path()).await;
+        let storage = runtime.inner.storage.clone();
+        save_off(&storage).await;
+        seed_ready_work(&storage).await;
+        let seeded = records(&storage).await;
+        assert_eq!(seeded.len(), 2);
+        assert_eq!(storage.failure_state().failure(), None);
+        let status = runtime.db_status(caller(), Origin::Local).await.unwrap();
+        assert_eq!(status.tasks, 1);
+        assert_eq!(records(&storage).await, seeded);
+        assert_eq!(saved_dispatch(&storage).await, Some(false));
+        assert!(run_ids(&storage, caller()).await.is_empty());
+        assert_no_claim_or_intent(&storage, caller()).await;
+
+        let out = root.path().join("out");
+        std::fs::DirBuilder::new().mode(0o700).create(&out).unwrap();
+        let to = out.join("export.tar");
+        let sibling = out.join("incumbent");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&sibling)
+            .unwrap()
+            .write_all(CANARY)
+            .unwrap();
+        let sibling_mode = std::fs::metadata(&sibling).unwrap().mode() & 0o7777;
+        let workspaces = root.path().join(".orchestry/workspaces");
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let workspaces = ConfinedDir::open(&workspaces).unwrap();
+        let data_path = root.path().join("data");
+        let backups = data_path.join("backups");
+        let initial_backups = entries(&backups);
+        assert_eq!(entries(&out), ["incumbent"]);
+        assert!(!to.exists());
+
+        let durable_rows = |db: &ConnectionHandle<'_>| {
+            let task = db
+                .query_row(
+                    "SELECT t.position,t.revision,d.detail
+                       FROM tasks t JOIN task_details d
+                         ON t.project_id=d.project_id AND t.id=d.task_id
+                      WHERE t.project_id='synthetic-stop' AND t.id=?1",
+                    [READY],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            let agent = db
+                .query_row(
+                    "SELECT position,revision,status,current_task FROM agents
+                      WHERE project_id='synthetic-stop' AND id_form=0 AND id=?1",
+                    [AGENT],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            (task, agent)
+        };
+        let ttl = |db: &ConnectionHandle<'_>| {
+            db.query_row(
+                "SELECT ttl_ms FROM context_entries
+                  WHERE project_id='synthetic-stop' AND key_form=0 AND key='row10_damage'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let quick_check = |db: &ConnectionHandle<'_>| {
+            db.query_row("PRAGMA main.quick_check(1)", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let directory = runtime.inner.directory.upgrade().expect("a live owner");
+        let writer =
+            open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        writer
+            .execute(
+                "INSERT INTO projects VALUES ('synthetic-stop','synthetic-stop','synthetic','active',0,1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            writer
+                .execute(
+                    "INSERT INTO context_entries
+                        (project_id,key,value,set_by_kind,set_by_identity,ttl_ms,position,revision)
+                     VALUES ('synthetic-stop','row10_damage','invented','owner','synthetic-owner',5,0,1)",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(ttl(&writer), 5);
+        assert_eq!(quick_check(&writer), "ok");
+        let durable_before = durable_rows(&writer);
+
+        let (notice, noticed) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::sync_channel::<()>(1);
+        let exporting = tokio::task::spawn_blocking({
+            let storage = storage.clone();
+            let to = to.clone();
+            move || {
+                storage.export_to(
+                    caller(),
+                    &DeletionExclusion::default(),
+                    GENERATION,
+                    &workspaces,
+                    &to,
+                    move |line| {
+                        notice
+                            .send(line.to_owned())
+                            .map_err(|_| std::io::Error::other("export notice receiver dropped"))?;
+                        held.recv_timeout(BOUND).map_err(std::io::Error::other)
+                    },
+                )
+            }
+        });
+        let Ok(line) = noticed.await else {
+            panic!("the export gave no notice: {:?}", exporting.await);
+        };
+        assert_eq!(line, EXPORT_NOTICE);
+        assert_eq!(entries(&backups), initial_backups);
+        assert_eq!(entries(&out), ["incumbent"]);
+
+        // Commit one invalid CHECK value while the live source is still unpinned.
+        writer
+            .pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
+        let changed = writer.execute(
+            "UPDATE context_entries SET ttl_ms=-1
+              WHERE project_id='synthetic-stop' AND key_form=0 AND key='row10_damage' AND ttl_ms=5",
+            [],
+        );
+        writer
+            .pragma_update(None, "ignore_check_constraints", false)
+            .unwrap();
+        assert_eq!(changed.unwrap(), 1);
+        assert_eq!(ttl(&writer), -1);
+        assert_eq!(
+            quick_check(&writer),
+            "CHECK constraint failed in context_entries"
+        );
+        drop(writer);
+        drop(directory);
+        assert_eq!(storage.failure_state().failure(), None);
+        release.send(()).unwrap();
+
+        let refusal = exporting
+            .await
+            .unwrap()
+            .expect_err("the live source is damaged");
+        assert_eq!(
+            refusal,
+            ExportRefused {
+                why: ExportRefusal::Unavailable,
+                backup_removed: true,
+                backup_name: None,
+            }
+        );
+        assert_eq!(
+            refusal.why.to_string(),
+            "export refused: storage is unavailable"
+        );
+        let failure = storage
+            .failure_state()
+            .failure()
+            .expect("export latched live damage");
+        assert_eq!(failure.source, FailureSource::Tool);
+        assert_eq!(
+            failure.causes,
+            [(Role::Operation, FatalCause::SqliteCorrupt)]
+        );
+
+        let denied = storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = PROBE.into();
+                unit.create(Entity::Task(Box::new(task))).map(|_| ())
+            })
+            .await
+            .expect_err("the damaged storage refused a benign write");
+        assert!(
+            matches!(&denied, StoreError::Backend(error) if error.to_string() == "storage_unavailable"),
+            "{denied:?}"
+        );
+        assert_eq!(
+            records(&storage).await,
+            seeded,
+            "including absence of the probe"
+        );
+        assert_eq!(saved_dispatch(&storage).await, Some(false));
+        assert!(run_ids(&storage, caller()).await.is_empty());
+        assert_no_claim_or_intent(&storage, caller()).await;
+        // The live check precedes the first backup step. These inventories
+        // separately check that the refusal leaves no staged or final output.
+        assert_eq!(entries(&backups), initial_backups);
+        assert_eq!(entries(&out), ["incumbent"]);
+        assert!(!to.exists());
+        assert_eq!(std::fs::read(&sibling).unwrap(), CANARY);
+        assert_eq!(
+            std::fs::metadata(&sibling).unwrap().mode() & 0o7777,
+            sibling_mode
+        );
+
+        drop(storage);
+        let mut stop = runtime.stop();
+        let expected = Ok(NativeShutdown {
+            completed: 0,
+            failed: 0,
+            restart_remaining: 0,
+            workspace_outstanding: vec![],
+        });
+        assert_eq!(stop.wait().await, &expected);
+        assert_eq!(stop.wait().await, &expected);
+        let mut holder = tests::holder();
+        holder.started_at = "synthetic-after-export".into();
+        let data = DataDir::acquire(&data_path, &holder).expect("the stop released the directory");
+        let reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        assert_eq!(
+            ttl(&reader),
+            -1,
+            "the refused export preserved the damaged source"
+        );
+        assert_eq!(durable_rows(&reader), durable_before);
     });
 }
