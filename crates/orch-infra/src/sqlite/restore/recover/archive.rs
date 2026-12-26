@@ -11,22 +11,51 @@ pub(in crate::sqlite::restore) mod binding;
 pub(in crate::sqlite::restore) mod record;
 pub(in crate::sqlite::restore) mod resume;
 mod retained;
+pub(in crate::sqlite::restore) mod transfer;
 pub(in crate::sqlite::restore) mod writer;
 
-use super::{Command, Route, observe, refused, standing};
+use super::{Command, Route, mount_refusal, observe, refused, standing};
 use crate::{
-    data_dir::confined::ConfinedDir,
+    data_dir::confined::{ConfinedDir, ConfinedError, FileAccess},
     sqlite::{
         Result,
         restore::{
             layout::classify_archive,
             marker::{
-                Direction,
+                Direction, Member,
                 archive::{ArchiveDirection, ArchiveMarker},
             },
         },
     },
 };
+
+use std::io;
+
+fn member_present(parent: &ConfinedDir, member: &Member) -> Result<bool> {
+    let opened = if member.directory {
+        parent.open_dir_no_mount(member.name).map(drop)
+    } else {
+        parent
+            .open_file_no_mount(member.name, FileAccess::Untrusted)
+            .map(drop)
+    };
+    // Treat only a missing name as absence. A mount, link or wrong type refuses
+    // even if this member will not supply the incoming payload.
+    match opened {
+        Ok(()) => Ok(true),
+        Err(ConfinedError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(ConfinedError::Io(error))
+            if member.directory && error.kind() == io::ErrorKind::NotADirectory =>
+        {
+            Err(ConfinedError::WrongType(member.name.into()).into())
+        }
+        Err(error) => Err(mount_refusal(
+            member.name,
+            error,
+            "remove the mount crossing while stopped",
+        )),
+    }
+}
 
 /// What one read found. It holds no temporary file to remove and no lock, and
 /// [`super::clear_at`] does not take it.
@@ -59,6 +88,7 @@ pub(in crate::sqlite::restore) fn read_layout(
         command,
         direction,
         marker.common(),
+        member_present,
         &|read, observed| classify_archive(&marker, read, observed),
     )?;
     // `discovery` is published only after the final layout check.

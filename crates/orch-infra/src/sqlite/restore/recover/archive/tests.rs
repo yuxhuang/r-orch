@@ -93,6 +93,9 @@ impl Import {
         for name in ["blobs", "repos", "spool"] {
             directory(&root.join(REPLACED).join(name));
         }
+        // Remove the startup scaffolding absent from the staged full payload.
+        fs::remove_dir(root.join("blobs/tmp")).unwrap();
+        fs::remove_dir(root.join("spool/finish")).unwrap();
 
         let scratch = root.join("archive-recovery");
         let input = scratch.join("input");
@@ -636,6 +639,10 @@ fn retained_blob_is_checked_without_following_a_shard_link() {
     directory(&input.join(&first));
     directory(&input.join(&second));
     file(&input.join(&leaf), blob, 0o600);
+    let live = import.root();
+    directory(&live.join(&first));
+    directory(&live.join(&second));
+    file(&live.join(&leaf), blob, 0o600);
     let manifest = serde_json::to_vec(&serde_json::json!({
         "kind": "full",
         "schema_version": SCHEMA_VERSION,

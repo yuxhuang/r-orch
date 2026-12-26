@@ -4,7 +4,7 @@
 use super::{
     Result, SqliteError,
     layout::{Classification, MemberState, Observed, RecoveryRead, classify},
-    marker::{CommonFields, Direction, MAX_BYTES, MEMBERS, Marker, NAME},
+    marker::{CommonFields, Direction, MAX_BYTES, MEMBERS, Marker, Member, NAME},
     swap::present,
     sweep::{is_temporary, open_backups, own_file},
 };
@@ -65,6 +65,7 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         command,
         marker.direction,
         marker.common(),
+        present,
         &|read, observed| classify(&marker, read, observed),
     )?;
 
@@ -116,6 +117,7 @@ fn observe(
     command: Command,
     direction: Direction,
     fields: CommonFields<'_>,
+    member_present: fn(&ConfinedDir, &Member) -> Result<bool>,
     classify: &dyn Fn(RecoveryRead, Observed<'_>) -> Result<Classification>,
 ) -> Result<Route> {
     if command == Command::Continue && direction == Direction::Back {
@@ -135,7 +137,7 @@ fn observe(
         None => None,
     };
 
-    let live = observed_members(root)?;
+    let live = observed_members(root, member_present)?;
     let pre_restore = replaced.as_ref().map(ConfinedDir::list).transpose()?;
     if direction == Direction::Back
         && ended(fields, &live, staging.as_ref(), pre_restore.as_deref())?
@@ -147,7 +149,7 @@ fn observe(
         return Err(refused("staging is gone; use --continue"));
     }
     for dir in [&staging, &replaced].into_iter().flatten() {
-        observed_members(dir)?;
+        observed_members(dir, member_present)?;
     }
     // With staging gone, validate the final placements as if it were
     // empty. The table's missing-staging result alone validates nothing.
@@ -247,10 +249,13 @@ fn scratch(parent: &ConfinedDir, name: &str) -> Result<Option<ConfinedDir>> {
     }
 }
 
-fn observed_members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
+fn observed_members(
+    dir: &ConfinedDir,
+    member_present: fn(&ConfinedDir, &Member) -> Result<bool>,
+) -> Result<Vec<OsString>> {
     let mut names = Vec::new();
     for member in &MEMBERS {
-        if present(dir, member)? {
+        if member_present(dir, member)? {
             names.push(member.name.into());
         }
     }
