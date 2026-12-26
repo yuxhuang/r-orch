@@ -1,15 +1,18 @@
-//! Inactive `db.query` request and result encoding (R74, R130, E576 Q11–Q12).
+//! Inactive `db.query` request and result (R74, R130, E576 Q11–Q12).
 //!
-//! Only [`DbQueryFrame::decode`] reads the request. The query runner owns
-//! authorization, SQLite limits, and interruption. It supplies the same absolute
-//! deadline used to run the statement, and calls `finish` only after the source
-//! has ended successfully.
+//! Only [`DbQueryFrame::decode`] reads the request and only
+//! [`DbQueryResult::decode`] the result. The query runner owns authorization,
+//! SQLite limits, and interruption. It supplies the same absolute deadline used
+//! to run the statement, and calls `finish` only after the source has ended
+//! successfully.
 
-use super::{decode_standalone, request::RequestError};
-use crate::bounded::BoundedString;
+use super::{decode_standalone, deserialize_object, request::RequestError};
+use crate::bounded::{BoundedString, BoundedVec};
 use crate::frame::RequestId;
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -112,17 +115,110 @@ pub enum QueryRefusal {
     EncodingFailed,
 }
 
-#[derive(Serialize)]
+/// One value of a result, as the encoder writes it and a client reads it. An
+/// integer travels as a string, so that no reader rounds it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
-enum Cell<'a> {
+pub enum Cell<T = String> {
     Integer(#[serde(serialize_with = "serialize_integer")] i64),
     Real(f64),
-    Text(&'a str),
+    Text(T),
     Null,
+}
+
+impl<'de> Deserialize<'de> for Cell {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire<'a> {
+            #[serde(borrow, rename = "type")]
+            kind: Cow<'a, str>,
+            #[serde(borrow, default, deserialize_with = "present")]
+            value: Option<&'a RawValue>,
+        }
+
+        // A `null` member is there, and is not an absent one.
+        fn present<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<&'de RawValue>, D::Error> {
+            <&RawValue>::deserialize(deserializer).map(Some)
+        }
+
+        fn string(value: &RawValue) -> Option<String> {
+            serde_json::from_str(value.get()).ok()
+        }
+
+        let Wire { kind, value } = deserialize_object(deserializer)?;
+        let cell = match (kind.as_ref(), value) {
+            ("integer", Some(value)) => string(value).and_then(|text| {
+                let integer: i64 = text.parse().ok()?;
+                (integer.to_string() == text).then_some(Self::Integer(integer))
+            }),
+            // From the number's own text: serde_json's parser can give a
+            // neighbouring `f64`.
+            ("real", Some(value)) => value
+                .get()
+                .parse()
+                .ok()
+                .filter(|real: &f64| real.is_finite())
+                .map(Self::Real),
+            ("text", Some(value)) => string(value).map(Self::Text),
+            ("null", None) => Some(Self::Null),
+            _ => None,
+        };
+        cell.ok_or_else(|| de::Error::custom("invalid query value"))
+    }
 }
 
 fn serialize_integer<S: Serializer>(integer: &i64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(integer)
+}
+
+/// A result that is not one the daemon writes. It says nothing of the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid result")]
+pub struct InvalidResult;
+
+/// A whole result, inline or reassembled from its parts. Every row has one value
+/// for each column.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DbQueryResult {
+    columns: Vec<String>,
+    rows: Vec<Vec<Cell>>,
+}
+
+impl DbQueryResult {
+    /// Read the result member of an `ok` frame, held to R130's rows and bytes.
+    pub fn decode(result: &RawValue) -> Result<Self, InvalidResult> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            columns: Vec<String>,
+            rows: BoundedVec<Vec<Cell>, MAX_ROWS>,
+        }
+
+        // Before anything is read: this also bounds the columns and the values.
+        if result.get().len() > MAX_RESULT_BYTES {
+            return Err(InvalidResult);
+        }
+        let mut decoder = serde_json::Deserializer::from_str(result.get());
+        let Wire { columns, rows } = deserialize_object(&mut decoder).map_err(|_| InvalidResult)?;
+        if rows.iter().any(|row| row.len() != columns.len()) {
+            return Err(InvalidResult);
+        }
+        Ok(Self {
+            columns,
+            rows: rows.into_inner(),
+        })
+    }
+
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    pub fn rows(&self) -> &[Vec<Cell>] {
+        &self.rows
+    }
 }
 
 /// Accumulates one compact object with ordered `columns` and positional
@@ -192,7 +288,7 @@ impl QueryResultEncoder {
                 QueryValue::Real(value) if value.is_finite() => Cell::Real(value),
                 QueryValue::Real(_) => return Err(QueryRefusal::NonFiniteReal),
                 QueryValue::Text(value) => Cell::Text(self.output.text(value)?),
-                QueryValue::Null => Cell::Null,
+                QueryValue::Null => Cell::<&str>::Null,
                 QueryValue::Blob => return Err(QueryRefusal::UnsupportedBlob),
             };
             self.output.encode(&cell)?;
@@ -373,6 +469,131 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    fn decode_result(json: &str) -> Result<DbQueryResult, InvalidResult> {
+        DbQueryResult::decode(&RawValue::from_string(json.to_owned()).unwrap())
+    }
+
+    #[test]
+    fn result_reads_back_exactly_what_the_encoder_writes() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut encoder =
+            QueryResultEncoder::new(&[b"i", b"r", b"t", b"n", b"i"], deadline).unwrap();
+        // A real that serde_json's own number parser reads as its neighbour.
+        let real = "1.0715660391465826e-75".parse::<f64>().unwrap();
+        for integer in [i64::MIN, i64::MAX] {
+            encoder
+                .push_row(&[
+                    QueryValue::Integer(integer),
+                    QueryValue::Real(real),
+                    QueryValue::Text("\u{1b}[2J\n\"é".as_bytes()),
+                    QueryValue::Null,
+                    QueryValue::Integer(0),
+                ])
+                .unwrap();
+        }
+        let sent = encoder.finish().unwrap();
+        let result = DbQueryResult::decode(&sent).unwrap();
+        assert_eq!(result.columns(), ["i", "r", "t", "n", "i"]);
+        assert_eq!(result.rows().len(), 2);
+        for (row, integer) in result.rows().iter().zip([i64::MIN, i64::MAX]) {
+            assert_eq!(
+                row.as_slice(),
+                [
+                    Cell::Integer(integer),
+                    Cell::Real(real),
+                    Cell::Text("\u{1b}[2J\n\"é".to_owned()),
+                    Cell::Null,
+                    Cell::Integer(0),
+                ]
+            );
+        }
+        // The typed result is the same JSON again.
+        assert_eq!(serde_json::to_string(&result).unwrap(), sent.get());
+
+        let empty = decode_result(r#"{"columns":[],"rows":[]}"#).unwrap();
+        assert!(empty.columns().is_empty() && empty.rows().is_empty());
+    }
+
+    #[test]
+    fn result_refuses_every_shape_the_encoder_cannot_write() {
+        let cell = |cell: &str| format!(r#"{{"columns":["a"],"rows":[[{cell}]]}}"#);
+        for value in [
+            "null",
+            "1",
+            r#""a""#,
+            r#"["integer","1"]"#,
+            "{}",
+            r#"{"value":"1"}"#,
+            r#"{"type":"blob","value":""}"#,
+            r#"{"type":"integer"}"#,
+            r#"{"type":"integer","value":null}"#,
+            r#"{"type":"integer","value":1}"#,
+            r#"{"type":"integer","value":""}"#,
+            r#"{"type":"integer","value":"+1"}"#,
+            r#"{"type":"integer","value":"01"}"#,
+            r#"{"type":"integer","value":"-0"}"#,
+            r#"{"type":"integer","value":" 1"}"#,
+            r#"{"type":"integer","value":"9223372036854775808"}"#,
+            r#"{"type":"real","value":"1.0"}"#,
+            r#"{"type":"real","value":null}"#,
+            r#"{"type":"real","value":1e400}"#,
+            r#"{"type":"text","value":1}"#,
+            r#"{"type":"text"}"#,
+            r#"{"type":"null","value":"a"}"#,
+            r#"{"type":"null","type":"null"}"#,
+            r#"{"type":"text","value":"a","value":"a"}"#,
+            r#"{"type":"null","extra":1}"#,
+        ] {
+            assert_eq!(decode_result(&cell(value)), Err(InvalidResult), "{value}");
+        }
+        for result in [
+            "null",
+            "[]",
+            r#"[["a"],[]]"#,
+            "{}",
+            r#"{"columns":[]}"#,
+            r#"{"rows":[]}"#,
+            r#"{"columns":[],"rows":[],"truncated":false}"#,
+            r#"{"columns":[],"columns":[],"rows":[]}"#,
+            r#"{"columns":[1],"rows":[]}"#,
+            r#"{"columns":["a"],"rows":[{}]}"#,
+            r#"{"columns":["a"],"rows":[[]]}"#,
+            r#"{"columns":["a"],"rows":[[{"type":"null"},{"type":"null"}]]}"#,
+            r#"{"columns":[],"rows":[[{"type":"null"}]]}"#,
+        ] {
+            assert_eq!(decode_result(result), Err(InvalidResult), "{result}");
+        }
+    }
+
+    #[test]
+    fn result_holds_the_rows_and_bytes_of_r130() {
+        let rows = |count: usize| {
+            format!(
+                r#"{{"columns":[],"rows":[{}]}}"#,
+                vec!["[]"; count].join(",")
+            )
+        };
+        assert_eq!(
+            decode_result(&rows(MAX_ROWS)).unwrap().rows().len(),
+            MAX_ROWS
+        );
+        assert_eq!(decode_result(&rows(MAX_ROWS + 1)), Err(InvalidResult));
+
+        // The limit is of the bytes received, whatever they spell.
+        let empty = r#"{"columns":[],"rows":[]}"#;
+        let padded = |bytes: usize| {
+            format!(
+                r#"{{"columns":[],"rows":[{}]}}"#,
+                " ".repeat(bytes - empty.len())
+            )
+        };
+        assert!(decode_result(&padded(MAX_RESULT_BYTES)).is_ok());
+        assert_eq!(
+            decode_result(&padded(MAX_RESULT_BYTES + 1)),
+            Err(InvalidResult)
+        );
     }
 
     #[test]
