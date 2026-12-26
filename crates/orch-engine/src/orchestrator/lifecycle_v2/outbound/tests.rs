@@ -1013,7 +1013,21 @@ async fn a_held_peers_run_leaves_the_stored_scheduler_its_local_place() {
         choose().await.unwrap().is_none(),
         "the local place is taken"
     );
-    assert_eq!(f.durable().await.leases.len(), 2);
+    // Both leases, read from storage. Not through `durable()`: it also reads
+    // peer discovery, which refuses while the local run's lease is preparing.
+    let mut held: Vec<String> = f
+        .storage
+        .read(caller())
+        .await
+        .unwrap()
+        .read_leases()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|lease| lease.run)
+        .collect();
+    held.sort();
+    assert_eq!(held, ["run_local", "run_remote"]);
 }
 
 #[tokio::test]
