@@ -7,7 +7,10 @@ pub(super) use crate::data_dir::RESTORE_MARKER as NAME;
 use serde::{Deserialize, Serialize};
 use std::io;
 
+pub(super) mod archive;
+
 pub(super) const MAX_BYTES: usize = 4096;
+/// A plain restore's; an archive import's is [`archive::FORMAT`].
 const FORMAT: u32 = 1;
 /// The longest name one directory entry can have on Linux.
 const BACKUP_NAME_BYTES: usize = 255;
@@ -115,8 +118,8 @@ impl Marker {
 
     /// One whole marker of at most [`MAX_BYTES`] with every field in bounds.
     pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_BYTES {
-            return Err(refused("it is larger than the bound"));
+        if number(bytes)? != FORMAT {
+            return Err(refused("it marks an archive import"));
         }
         let marker: Self =
             serde_json::from_slice(bytes).map_err(|_| refused("it is not one marker"))?;
@@ -152,6 +155,43 @@ impl Marker {
         };
         Err(refused(format!("its {bad} is outside its bounds")))
     }
+}
+
+/// A standing marker of either kind.
+#[derive(Debug)]
+pub(crate) enum Standing {
+    Plain(Marker),
+    Archive(archive::ArchiveMarker),
+}
+
+impl Standing {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(match number(bytes)? {
+            FORMAT => Self::Plain(Marker::decode(bytes)?),
+            _ => Self::Archive(archive::ArchiveMarker::decode(bytes)?),
+        })
+    }
+}
+
+/// The format number of a marker of at most [`MAX_BYTES`], read before anything
+/// else of it: another format may hold other fields. One of the two known here.
+fn number(bytes: &[u8]) -> Result<u32> {
+    #[derive(Deserialize)]
+    struct Number {
+        format: Option<u64>,
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err(refused("it is larger than the bound"));
+    }
+    let Number { format } =
+        serde_json::from_slice(bytes).map_err(|_| refused("it is not one marker"))?;
+    let Some(format) = format else {
+        return Err(refused("it has no format number"));
+    };
+    [FORMAT, archive::FORMAT]
+        .into_iter()
+        .find(|&known| u64::from(known) == format)
+        .ok_or_else(|| refused(format!("a newer orch wrote it, in format {format}")))
 }
 
 pub(super) fn is_hex(text: &str, length: usize) -> bool {
