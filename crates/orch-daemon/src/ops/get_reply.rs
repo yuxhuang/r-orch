@@ -1,6 +1,9 @@
-//! Inactive protocol 3 replies for single stored entities. `goal.get` and
-//! `agent.get` keep the shape protocol 2 gives them, read from one snapshot.
+//! Inactive protocol 3 replies for reads of one stored result. `goal.get` and
+//! `agent.get` keep the shape protocol 2 gives them, and so do `goal.progress`,
+//! `team.for_agent`, `task.definition.get` and `agent.definition.get`. Each is
+//! read from one snapshot.
 
+use super::authored::{agent_authored, definition_document, task_authored};
 use super::authorization::Authority;
 use super::protocol3::{dispatch_get, display_entity_id, permit, read_error, versioned};
 use super::read_reply::{ReadReply, too_large};
@@ -9,11 +12,11 @@ use orch_core::clock::Clock;
 use orch_core::store::{
     Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Sort, Storage,
 };
-use orch_domain::{PromptMode, PromptModeSource, default_config};
+use orch_domain::{PromptMode, PromptModeSource, TeamStatus, default_config};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
-use orch_proto::ops::results::EffectiveConfig;
+use orch_proto::ops::results::{DefinitionDocument, EffectiveConfig};
 use orch_proto::v3::page::MAX_LIMIT;
 use orch_proto::v3::revision::Versioned;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
@@ -38,8 +41,8 @@ struct AgentView {
     effective_config: Option<EffectiveConfig>,
 }
 
-/// Answer a stored-entity get using the caller and commit ordinal observed by
-/// the dispatcher. A remote agent id is not resolved: only stored rows are read.
+/// Answer a stored read using the caller and commit ordinal observed by the
+/// dispatcher. A remote agent id is not resolved: only stored rows are read.
 pub async fn get_reply<S: Storage + ?Sized>(
     storage: &S,
     authority: &Authority<'_>,
@@ -64,6 +67,61 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .map_err(|e| read_error(&e))?;
             let view = agent_view(snapshot.as_ref(), &args.id, args.effective).await?;
             (encode(&view)?, "agent", &args.id)
+        }
+        Request::TaskDefinitionGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = definition(snapshot.as_ref(), EntityKind::Task, &args.id).await?;
+            (encode(&view)?, "task", &args.id)
+        }
+        Request::AgentDefinitionGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = definition(snapshot.as_ref(), EntityKind::Agent, &args.id).await?;
+            (encode(&view)?, "agent", &args.id)
+        }
+        Request::GoalProgress(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            // As in protocol 2, the goal itself is not looked up.
+            let note = progress_note(snapshot.as_ref(), &args.id).await?;
+            (encode(&note)?, "goal", &args.id)
+        }
+        Request::TeamForAgent(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = snapshot.as_ref();
+            let team = team_of(&args.agent_id, |page| async move {
+                view.list(&Filter::Teams, &page).await
+            })
+            .await?;
+            // A refusal names the team that was found, not the agent asked about.
+            let id = team
+                .as_ref()
+                .and_then(|team| team.entity.get("id")?.as_str())
+                .map(str::to_owned);
+            let body = encode(&team)?;
+            return ReadReply::new(
+                OkFrame3::applied(request.id, body, observed_commit_seq),
+                || {
+                    format!(
+                        "team {}",
+                        display_entity_id(id.as_deref().unwrap_or_default())
+                    )
+                },
+            );
         }
         _ => {
             let mut result = dispatch_get(storage, authority, request).await?;
@@ -110,15 +168,64 @@ async fn goal_view(snapshot: &dyn ReadSnapshot, id: &str) -> Result<GoalView, Er
         async move { snapshot.list(filter, &page).await }
     })
     .await?;
-    let progress = stored(snapshot, EntityKind::Context, &format!("{id}-progress"))
-        .await?
-        .filter(|row| !expired(&row.entity))
-        .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned));
+    let progress = progress_note(snapshot, id).await?;
     Ok(GoalView {
         goal,
         tasks,
         progress,
     })
+}
+
+/// The goal's live progress note, which is the context row `<id>-progress`.
+async fn progress_note(snapshot: &dyn ReadSnapshot, id: &str) -> Result<Option<String>, ErrorBody> {
+    Ok(
+        stored(snapshot, EntityKind::Context, &format!("{id}-progress"))
+            .await?
+            .filter(|row| !expired(&row.entity))
+            .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned)),
+    )
+}
+
+/// The first active team that has `agent`, in the default order of the team
+/// list: creation text, then id. 1.0 took the first in directory order, which
+/// no contract fixes, so an agent in several active teams gets this one.
+/// `list` reads one page from the reply's snapshot.
+async fn team_of<F>(
+    agent: &str,
+    mut list: impl FnMut(PageRequest) -> F,
+) -> Result<Option<Versioned<Value>>, ErrorBody>
+where
+    F: Future<Output = orch_core::store::Result<Page<Record>>>,
+{
+    let mut page = PageRequest {
+        limit: MAX_LIMIT as usize,
+        cursor: None,
+        sort: Sort::Default,
+        with_count: false,
+    };
+    loop {
+        let found = list(page.clone()).await.map_err(|e| read_error(&e))?;
+        // Nothing else would end a walk over such pages.
+        if found.items.is_empty() && found.next_cursor.is_some() {
+            return Err(ErrorBody::new(
+                ErrorCode::General,
+                "the team list returned an empty page with a cursor",
+                Execution::NotExecuted,
+            ));
+        }
+        let member = found.items.iter().find(|record| {
+            matches!(&record.entity, Entity::Team(team)
+                if team.status == TeamStatus::Active
+                    && team.members.iter().any(|m| m.agent_id == agent))
+        });
+        if let Some(record) = member {
+            return versioned(record).map(Some);
+        }
+        match found.next_cursor {
+            Some(next) => page.cursor = Some(next),
+            None => return Ok(None),
+        }
+    }
 }
 
 /// All pages of a goal's tasks. `list` reads one page from the reply's snapshot.
@@ -191,6 +298,28 @@ async fn agent_view(
         agent: versioned(&record)?,
         effective_config,
     })
+}
+
+/// The authored fields of a stored task or agent, projected and digested as
+/// protocol 2 does, so that the digest is the `base_digest` which
+/// `definition.apply` compares. No runtime field is among them, an agent's host
+/// capability included, and the document carries no revision.
+async fn definition(
+    snapshot: &dyn ReadSnapshot,
+    kind: EntityKind,
+    id: &str,
+) -> Result<DefinitionDocument, ErrorBody> {
+    let record = snapshot
+        .get(kind, id)
+        .await
+        .map_err(|e| read_error(&e))?
+        .ok_or_else(not_found)?;
+    let authored = match &record.entity {
+        Entity::Task(task) => task_authored(task),
+        Entity::Agent(agent) => agent_authored(agent),
+        _ => return Err(not_found()),
+    };
+    definition_document(&authored)
 }
 
 /// The project's prompt mode: its config row, or the default when it has none.
