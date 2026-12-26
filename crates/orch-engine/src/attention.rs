@@ -1,10 +1,13 @@
-//! Attention decisions over caller-supplied observations (R82, R83), and in
-//! [`persist`] the transactions that apply them.
+//! Attention decisions over caller-supplied observations (R82, R83), in
+//! [`persist`] the transactions that apply them and in [`waiting`] the sample
+//! that the dispatch-off evaluation is given.
 //!
-//! Inactive. [`inputs`] owns observation tasks for a caller-supplied disk probe.
+//! Inactive: nothing calls them. [`inputs`] owns observation tasks for a
+//! caller-supplied disk probe.
 
 pub mod inputs;
 pub mod persist;
+pub mod waiting;
 
 use std::num::NonZeroU64;
 
