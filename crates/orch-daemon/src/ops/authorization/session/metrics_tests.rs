@@ -105,13 +105,13 @@ fn served(lease: Option<&Lease>) -> Served<'_> {
 
 /// The reply to request `id` through the entry. `taken` gets an entry for each
 /// thing the handler takes from the daemon.
-fn reply<'a>(
+fn reply(
     binding: &MetricsBinding,
     served: &Served<'_>,
     connection: &OpContext,
     id: u64,
     commit_seq: u64,
-    recorder: &'a TickRecorder<Stepping>,
+    recorder: &TickRecorder<Stepping>,
     taken: &RefCell<Vec<&'static str>>,
 ) -> Result<ReadReply, ErrorBody> {
     let line = format!(r#"{{"id":{id},"req":{{"op":"metrics.get","args":{{}}}}}}"#);
