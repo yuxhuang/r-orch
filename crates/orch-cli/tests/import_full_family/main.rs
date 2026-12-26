@@ -24,3 +24,5 @@ mod resources;
 mod completion;
 
 mod order_rotation;
+
+mod consumer;

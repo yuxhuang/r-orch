@@ -403,6 +403,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        JOINED_IMPORT,
+        Verdict::Scoped(
+            "the resume fixture collects three importer children from legacy_runs with cleared \
+             environments and private roots, two isolated Python children for its completion \
+             trigger, and four read-only Python snapshots from completion. The one joined build \
+             uses the private destination and reads the boot UUID and uptime for elapsed time",
+        ),
+    ),
+    (
         "crates/orch-infra/src/import/event.rs",
         Verdict::Scoped(
             "the cfg(test) calibration child reads only this process's own \
@@ -986,6 +995,9 @@ const JOINED_SESSION: &str = "crates/orch-daemon/src/ops/authorization/joined_se
 const JOINED_STOP: &str = "crates/orch-engine/src/container/assembly/stop_tests.rs";
 const JOINED_T19: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests/t19.rs";
 const JOINED_T22: &str = "crates/orch-daemon/src/ops/authorization/joined_session_tests/t22/mod.rs";
+const JOINED_IMPORT: &str = "crates/orch-cli/tests/import_full_family/consumer.rs";
+const JOINED_IMPORT_TEST: &str =
+    "a_resumed_import_is_read_by_the_joined_owner_with_dispatch_still_off";
 
 // The assembly's readers are inventoried at their definitions. Check the
 // indirect entry sites explicitly before attributing them to a Scoped row.
@@ -1416,6 +1428,32 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 lines,
                 &found,
                 &[("within(exercise_status_facts)", 1), ("start(", 1)],
+            );
+        }
+        if path == JOINED_IMPORT {
+            let header = format!("async fn {JOINED_IMPORT_TEST}() {{");
+            assert_eq!(
+                lines
+                    .windows(2)
+                    .filter(|pair| pair[0] == "#[tokio::test]" && pair[1] == header)
+                    .count(),
+                1,
+                "{path}: expected one {JOINED_IMPORT_TEST} test"
+            );
+            assert!(
+                !CONFIG.contains(JOINED_IMPORT_TEST),
+                "{path}: {JOINED_IMPORT_TEST} is Scoped"
+            );
+            found = joined_runtime_observations(
+                path,
+                lines,
+                &found,
+                &[
+                    ("unfinished(", 1),
+                    ("run(", 2),
+                    ("all_rows(", 4),
+                    ("NativeRuntime::build(", 1),
+                ],
             );
         }
         if path == BACKUP_TESTS {
