@@ -202,7 +202,10 @@ async fn exercise_verified_status_snapshot() {
 
     let storage = reopen_storage(&data);
     assert_eq!(
-        storage.wal_backlog(owner.clone()).unwrap().oldest_read,
+        storage
+            .wal_backlog(owner.clone())
+            .expect("the WAL backlog is readable")
+            .oldest_read,
         None
     );
     let (walked, entered) = oneshot::channel();
@@ -241,7 +244,7 @@ async fn exercise_verified_status_snapshot() {
         assert!(
             storage
                 .wal_backlog(owner.clone())
-                .unwrap()
+                .expect("the WAL backlog is readable")
                 .oldest_read
                 .is_some(),
             "the verification pin is registered before the write"
@@ -255,7 +258,7 @@ async fn exercise_verified_status_snapshot() {
         assert!(
             storage
                 .wal_backlog(owner.clone())
-                .unwrap()
+                .expect("the WAL backlog is readable")
                 .oldest_read
                 .is_some(),
             "the verification pin is still registered after commit"
@@ -289,18 +292,25 @@ async fn exercise_verified_status_snapshot() {
     };
     assert_eq!(pinned.status.tasks, 2, "status must use the verifier's pin");
     assert_eq!(
-        storage.wal_backlog(owner.clone()).unwrap().oldest_read,
+        storage
+            .wal_backlog(owner.clone())
+            .expect("the WAL backlog is readable")
+            .oldest_read,
         None
     );
     assert_eq!(
-        storage.database_status(owner.clone()).await.unwrap().tasks,
+        storage
+            .database_status(owner.clone())
+            .await
+            .expect("the database status is readable")
+            .tasks,
         3
     );
     assert_eq!(
         storage
             .database_status(foreign.clone())
             .await
-            .unwrap()
+            .expect("the database status is readable")
             .tasks,
         1
     );
@@ -325,10 +335,10 @@ async fn exercise_verified_status_snapshot() {
     assert_eq!(
         reopened
             .saved_dispatch(owner)
-            .unwrap()
+            .expect("the saved dispatch store opens")
             .load()
             .await
-            .unwrap(),
+            .expect("the saved dispatch value loads"),
         Some(false)
     );
     reopened.close().await.expect("the reopened storage closes");
