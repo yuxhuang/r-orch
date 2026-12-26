@@ -2,8 +2,8 @@ use super::*;
 use crate::attention::persist::Evaluator;
 use orch_core::store::attention::{AttentionFacts, MAX_ATTENTION_DELETE, ResolutionReason};
 
-const RETENTION: Duration = Duration::from_secs(90 * 86_400);
-const CUTOFF: i64 = T0 - 90 * DAY;
+pub(super) const RETENTION: Duration = Duration::from_secs(90 * 86_400);
+pub(super) const CUTOFF: i64 = T0 - 90 * DAY;
 const JOB: Job = Job::ExpireAttention;
 
 fn facts() -> AttentionFacts {
@@ -13,7 +13,7 @@ fn facts() -> AttentionFacts {
     }
 }
 
-async fn seed(f: &Fixture, resolved: impl IntoIterator<Item = i64>) -> Vec<u64> {
+pub(super) async fn seed(f: &Fixture, resolved: impl IntoIterator<Item = i64>) -> Vec<u64> {
     let resolved: Vec<_> = resolved.into_iter().collect();
     f.store
         .inner
@@ -38,7 +38,7 @@ async fn seed(f: &Fixture, resolved: impl IntoIterator<Item = i64>) -> Vec<u64> 
         .unwrap()
 }
 
-async fn present(f: &Fixture, ids: &[u64]) -> Vec<bool> {
+pub(super) async fn present(f: &Fixture, ids: &[u64]) -> Vec<bool> {
     let snapshot = f.store.read(owner()).await.unwrap();
     let mut states = Vec::new();
     for &id in ids {
