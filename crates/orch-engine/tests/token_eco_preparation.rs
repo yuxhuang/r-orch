@@ -7,6 +7,7 @@
 
 mod token_eco_support;
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use orch_domain::{
@@ -388,9 +389,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The part of a source file that is not `#[cfg(test)]` code: everything up to
-/// the first `#[cfg(test)]` module attribute at column zero or a `mod tests`.
-/// (Every file in this workspace keeps its tests in one trailing module.)
+/// Everything up to the first column-zero `#[cfg(test)]` module or
+/// `#[cfg(test)] #[allow]` item. Production code after that point is not
+/// returned; the audit reads `container.rs` with [`without_test_modules`].
 fn production_part(source: &str) -> &str {
     let mut cut = source.len();
     for marker in [
@@ -403,6 +404,127 @@ fn production_part(source: &str) -> &str {
         }
     }
     &source[..cut]
+}
+
+/// `source` with each `#[cfg(test)]` module blanked, so that production code
+/// after one stays in the scan. Line numbers are unchanged. This relies on the
+/// rustfmt layout that CI checks: a module's closing brace starts a line at the
+/// module's own indentation. Test-only items that are not modules are kept:
+/// they can fail the audit but cannot hide a call from it.
+fn without_test_modules(source: &str) -> String {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let mut kept = lines.clone();
+    let mut next = 0;
+    for (start, line) in lines.iter().enumerate() {
+        if start < next || line.trim_start() != "#[cfg(test)]" {
+            continue;
+        }
+        let indent = &line[..line.len() - line.trim_start().len()];
+        // Further attributes and comments may sit between this one and its item.
+        let (item, head) = (start + 1..lines.len())
+            .find_map(|at| {
+                let head = lines[at].strip_prefix(indent)?;
+                let is_item = !head.is_empty() && !head.starts_with([' ', '#', ')', ']', '/']);
+                is_item.then_some((at, head))
+            })
+            .expect("an item follows #[cfg(test)]");
+        let bare = ["pub(crate) ", "pub(super) ", "pub "]
+            .iter()
+            .find_map(|visibility| head.strip_prefix(visibility))
+            .unwrap_or(head);
+        if !bare.starts_with("mod ") {
+            continue;
+        }
+        let end = if head.ends_with(';') || head.ends_with("{}") {
+            item
+        } else {
+            assert!(
+                head.ends_with('{'),
+                "unread test module opener at line {}: {head}",
+                item + 1
+            );
+            let close = format!("{indent}}}");
+            (item + 1..lines.len())
+                .find(|&at| lines[at].starts_with(close.as_str()))
+                .unwrap_or_else(|| panic!("the test module at line {} does not close", item + 1))
+        };
+        kept[start..=end].fill("");
+        next = end + 1;
+    }
+    kept.join("\n")
+}
+
+#[test]
+fn production_code_after_a_test_module_stays_in_the_scan() {
+    let source = r#"fn before() {}
+#[cfg(test)]
+mod tests {
+    fn call() { adapter.execute(params) }
+}
+pub(crate) mod held {
+    fn launch() { adapter.execute(params) }
+    #[cfg(test)]
+    pub(crate) mod tests {
+        mod deeper {
+        }
+        fn call() { adapter.execute(params) }
+    }
+    fn after() {}
+}
+"#;
+    assert_eq!(
+        without_test_modules(source).split('\n').collect::<Vec<_>>(),
+        [
+            "fn before() {}",
+            "",
+            "",
+            "",
+            "",
+            "pub(crate) mod held {",
+            "    fn launch() { adapter.execute(params) }",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "    fn after() {}",
+            "}",
+            "",
+        ]
+    );
+}
+
+#[test]
+fn a_test_module_in_another_file_or_behind_more_attributes_removes_only_itself() {
+    let source = r#"#[cfg(test)]
+#[path = "external.rs"]
+pub(crate) mod external;
+fn between() {}
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "fixture"
+)]
+mod tests {
+} // mod tests
+fn after() {}
+"#;
+    let scanned = without_test_modules(source);
+    let kept: Vec<&str> = scanned.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(kept, ["fn between() {}", "fn after() {}"]);
+}
+
+#[test]
+fn a_test_only_item_that_is_not_a_module_stays_in_the_scan() {
+    let source = "fn launch() {\n    #[cfg(test)]\n    probe.execute(params);\n}\n";
+    assert_eq!(without_test_modules(source), source);
+}
+
+#[test]
+#[should_panic(expected = "does not close")]
+fn a_test_module_that_does_not_close_fails_the_audit() {
+    without_test_modules("#[cfg(test)]\nmod tests {\n    fn call() {}\n");
 }
 
 // Recognise only a borrowed format! with one complete cooked string literal,
@@ -515,8 +637,10 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
     );
 
     let mut callers = Vec::new();
+    let mut wrapper_callers = Vec::new();
     let mut observing_callers = Vec::new();
     let mut item_callers = Vec::new();
+    let mut version_fills = Vec::new();
     for file in &files {
         // A whole file that is test support (e.g. core/test_support, tests/ modules).
         let rel = file
@@ -528,7 +652,14 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             continue;
         }
         let text = std::fs::read_to_string(file).unwrap();
-        let prod = production_part(&text);
+        // container.rs keeps production code, the held launch among it, after
+        // its test modules.
+        let in_container = rel == "orch-engine/src/container.rs";
+        let prod = if in_container {
+            Cow::Owned(without_test_modules(&text))
+        } else {
+            Cow::Borrowed(production_part(&text))
+        };
         if rel == "orch-engine/src/orchestrator/collect.rs" {
             assert!(
                 prod.contains("async fn collect_items_observing("),
@@ -541,6 +672,13 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             offset += line.len();
             let t = line.trim_start();
             if t.starts_with("//") || t.starts_with("///") {
+                continue;
+            }
+            // The held launch's wrapper shares the method name. It takes two
+            // arguments, so this exact call cannot be `Adapter::execute`, and
+            // the wrapper's body is scanned like any other production code.
+            if in_container && t.trim_end() == "launched.execute(adapter.as_ref(), params)" {
+                wrapper_callers.push((rel.clone(), n + 1));
                 continue;
             }
             if line.contains(".execute(")
@@ -556,13 +694,16 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             if line.contains(".execute_observing_items(") {
                 item_callers.push((rel.clone(), n + 1, line.trim().to_owned()));
             }
+            if line.contains(".fill_adapter_version(") {
+                version_fills.push((rel.clone(), n + 1, line.trim().to_owned()));
+            }
         }
     }
 
     // Amendment 6: the launch calls the provided `execute_observing`, whose
     // default is the only remaining `execute` call. Amendment 7: the provided
-    // `execute_observing_items` delegates to it by default, and no launch
-    // calls the item method yet.
+    // `execute_observing_items` delegates to it by default, and only the held
+    // launch calls the item method.
     assert_eq!(
         callers.len(),
         1,
@@ -590,7 +731,17 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             "{file}: {observing_callers:#?}"
         );
     }
-    assert!(item_callers.is_empty(), "{item_callers:#?}");
+    assert_eq!(wrapper_callers.len(), 1, "{wrapper_callers:#?}");
+    assert_eq!(item_callers.len(), 1, "{item_callers:#?}");
+    assert_eq!(item_callers[0].0, "orch-engine/src/container.rs");
+    // The one item call belongs to the inactive held launch.
+    let container = std::fs::read_to_string(crates.join("orch-engine/src/container.rs")).unwrap();
+    let held = &container[container
+        .find("pub(crate) mod held_launch {")
+        .expect("held launch module")..];
+    assert_eq!(held.matches("adapter.execute_observing_items(").count(), 1);
+    // E401: no run is given a probed CLI version in 1.1.
+    assert!(version_fills.is_empty(), "{version_fills:#?}");
 
     // The only execute call stays shared. Both launch paths must await the
     // hook and install its checked config before handing off to that helper.

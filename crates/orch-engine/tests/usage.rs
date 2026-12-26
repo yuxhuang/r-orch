@@ -20,7 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use common::{Rig, ScriptedProcessManager, adapter_fixture};
 use indexmap::IndexMap;
-use orch_core::adapter::{Adapter, AdapterTestResult};
+use orch_core::adapter::Adapter;
 use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::process::{ProcessManager, Signal, SpawnOptions, SpawnedChild};
 use orch_core::storage::RunStore;
@@ -155,23 +155,29 @@ fn adapter_for(kind: &str, pm: Arc<dyn ProcessManager>) -> Arc<dyn Adapter> {
 async fn run_fake(
     kind: &str,
     scenario: Option<&str>,
-    probe: Option<AdapterTestResult>,
+    diagnose: bool,
     status: TaskStatus,
 ) -> (Rig, Arc<Recorder>) {
     let pm = Arc::new(FakeAgentProcessManager {
         inner: SystemProcessManager::new(),
     });
+    let adapter = adapter_for(kind, pm);
+    if diagnose {
+        let version = adapter.test().await.version;
+        assert_eq!(
+            version.as_deref(),
+            Some("0.0.0-fake"),
+            "{kind}: the diagnostic reached the stand-in"
+        );
+    }
     let rig = Rig::new(
         vec![task()],
         vec![agent(kind, scenario)],
-        adapter_for(kind, pm),
+        adapter,
         ScriptedProcessManager::new(1),
     );
     let recorder = Arc::new(Recorder::default());
     rig.orchestrator.set_run_usage_observer(recorder.clone());
-    if let Some(probe) = probe {
-        rig.orchestrator.record_adapter_probe(kind, probe);
-    }
     rig.orchestrator.daemon_tick(true).await.unwrap();
     rig.wait_for_status("tsk_usage", status).await;
     (rig, recorder)
@@ -189,7 +195,7 @@ async fn a_normal_run_reports_exactly_the_counters_its_cli_supplied() {
         ("pi", [Some(11), Some(7), None, None, None]),
     ];
     for (kind, counts) in expected {
-        let (rig, recorder) = run_fake(kind, None, None, TaskStatus::Done).await;
+        let (rig, recorder) = run_fake(kind, None, false, TaskStatus::Done).await;
         let (run_id, usage) = recorder.only();
         assert_eq!(counters(&usage), counts, "{kind}");
         assert_eq!(
@@ -210,7 +216,7 @@ async fn a_failed_run_reports_unknown_counters_not_zeros() {
     // The `fail` scenario exits 1 with an error and no usage at all. The old
     // path would have recorded zeros; observation records nothing.
     for kind in ["claude", "cursor", "codex", "opencode", "pi"] {
-        let (rig, recorder) = run_fake(kind, Some("fail"), None, TaskStatus::Failed).await;
+        let (rig, recorder) = run_fake(kind, Some("fail"), false, TaskStatus::Failed).await;
         let (run_id, usage) = recorder.only();
         assert_eq!(counters(&usage), [None; 5], "{kind}");
         assert_eq!(
@@ -218,6 +224,7 @@ async fn a_failed_run_reports_unknown_counters_not_zeros() {
             Some(MODEL),
             "{kind}: requested model"
         );
+        assert_eq!(usage.adapter_version, None, "{kind}: nothing was probed");
         assert_eq!(
             rig.runs.peek(&run_id).expect("run").status,
             RunStatus::Failed
@@ -225,43 +232,15 @@ async fn a_failed_run_reports_unknown_counters_not_zeros() {
     }
 }
 
+/// 1.1 probes no version for a run (owner decision E401). A diagnostic that
+/// does learn one, through the very adapter that then runs, hands it to no run,
+/// whatever that run's outcome.
 #[tokio::test]
-async fn the_cached_probe_version_reaches_normal_and_failed_runs() {
+async fn a_diagnostic_that_learns_a_version_gives_a_run_none() {
     for (scenario, status) in [(None, TaskStatus::Done), (Some("fail"), TaskStatus::Failed)] {
-        let (_rig, recorder) = run_fake(
-            "claude",
-            scenario,
-            Some(AdapterTestResult::ok("fake-cli 9.9.9")),
-            status,
-        )
-        .await;
-        let (_, usage) = recorder.only();
-        assert_eq!(usage.adapter_version.as_deref(), Some("fake-cli 9.9.9"));
+        let (_rig, recorder) = run_fake("claude", scenario, true, status).await;
+        assert_eq!(recorder.only().1.adapter_version, None, "{scenario:?}");
     }
-}
-
-#[tokio::test]
-async fn a_failed_version_probe_neither_fails_the_run_nor_invents_a_version() {
-    let unreachable = AdapterTestResult {
-        ok: false,
-        error: Some("cli unavailable".into()),
-        ..Default::default()
-    };
-    let (_rig, recorder) = run_fake("claude", None, Some(unreachable), TaskStatus::Done).await;
-    assert_eq!(recorder.only().1.adapter_version, None);
-
-    // A probe that failed but still printed a version keeps it.
-    let partial = AdapterTestResult {
-        ok: false,
-        version: Some("fake-cli 1.0.0".into()),
-        error: Some("exit 2".into()),
-        ..Default::default()
-    };
-    let (_rig, recorder) = run_fake("claude", None, Some(partial), TaskStatus::Done).await;
-    assert_eq!(
-        recorder.only().1.adapter_version.as_deref(),
-        Some("fake-cli 1.0.0")
-    );
 }
 
 /// A scripted run (no real child) of `kind` that writes `lines`, ends stdout
