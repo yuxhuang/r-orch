@@ -129,9 +129,7 @@ fn encode(store: &DiskBlobStore, family: Family, entity: &impl Serialize) -> Res
     })
 }
 
-/// The SQL caller checks format, native projections, metadata and project-scoped
-/// blob registration in its selecting snapshot. All locators here are schema-owned.
-fn decode(store: &DiskBlobStore, family: Family, detail: &Detail) -> Result<Value> {
+fn read_detail_root(store: &DiskBlobStore, detail: &Detail) -> Result<Vec<u8>> {
     let bytes = match &detail.inline {
         Some(text) if text.len() <= INLINE_TEXT_MAX_BYTES && text.len() as u64 == detail.bytes => {
             text.as_bytes().to_vec()
@@ -152,6 +150,13 @@ fn decode(store: &DiskBlobStore, family: Family, detail: &Detail) -> Result<Valu
     if bytes.len() as u64 != detail.bytes || BlobHash::of(&bytes).to_string() != detail.sha256 {
         return Err(invalid("detail length or hash", ""));
     }
+    Ok(bytes)
+}
+
+/// The SQL caller checks format, native projections, metadata and project-scoped
+/// blob registration in its selecting snapshot. All locators here are schema-owned.
+fn decode(store: &DiskBlobStore, family: Family, detail: &Detail) -> Result<Value> {
+    let bytes = read_detail_root(store, detail)?;
     let mut value = serde_json::from_slice::<UniqueValue>(&bytes)
         .map_err(|_| invalid("strict JSON", ""))?
         .0;
@@ -1795,6 +1800,321 @@ mod tests {
     }
 
     #[test]
+    fn e580_team_page_checks_a_large_excluded_description() {
+        let (temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        sql.create(key_team("a-kept", "wanted", "a")).unwrap();
+        let Entity::Team(mut excluded) = key_team("z-excluded", "other", "z") else {
+            unreachable!()
+        };
+        let description = "x".repeat(1024 * 1024 + 1);
+        let hash = BlobHash::of(description.as_bytes());
+        let size = description.len();
+        excluded.description = Some(description);
+        sql.create(Entity::Team(excluded)).unwrap();
+
+        let teams = Filter::Teams;
+        let query = || NativeSelection {
+            name: Some("wanted"),
+            ..selection(&teams, Sort::Default)
+        };
+        drop(disk.take_accesses());
+        let workspace = team_charge::REPLY_WORKSPACE;
+        let census_budget = Arc::new(Semaphore::new(1024 * 1024 * 1024));
+        let working = sql
+            .charge_team(&census_budget, 0, "z-excluded")
+            .unwrap()
+            .num_permits() as u64;
+        let budget = Arc::new(Semaphore::new((workspace + working - 1) as usize));
+        let mut held = team_charge::reserve(&budget, workspace).unwrap();
+        assert!(matches!(
+            sql.select_after_charged(query(), None, 1, Some((&budget, &mut held))),
+            Err(NativeError::Store(StoreError::Backend(_)))
+        ));
+        assert_eq!(held.num_permits() as u64, workspace);
+        assert!(!disk.take_accesses().iter().any(|a| a.hash == hash));
+
+        let budget = Arc::new(Semaphore::new((workspace + working + 1024 * 1024) as usize));
+        let mut held = team_charge::reserve(&budget, workspace).unwrap();
+        let page = sql
+            .select_after_charged(query(), None, 1, Some((&budget, &mut held)))
+            .unwrap();
+        assert_eq!(
+            (page_ids(&page), page.total, page.has_more),
+            (vec!["a-kept".to_owned()], 1, false)
+        );
+        // The current trace is a witness for object access only.
+        assert!(
+            disk.take_accesses()
+                .iter()
+                .any(|access| access.op == "open" && access.hash == hash)
+        );
+
+        // Preserve length and registration so a metadata-only check misses the damage.
+        let hex = hash.to_string();
+        let object = temp
+            .path()
+            .join("data/blobs/sha256")
+            .join(&hex[..2])
+            .join(&hex[2..4])
+            .join(&hex);
+        std::fs::write(object, vec![b'y'; size]).unwrap();
+        assert!(matches!(
+            sql.select_after_charged(query(), None, 1, Some((&budget, &mut held))),
+            Err(NativeError::Corrupt {
+                family: "team",
+                form: 0,
+                ref locator,
+                ..
+            }) if locator == "/description"
+        ));
+    }
+
+    #[test]
+    fn e580_team_page_admits_and_checks_a_384_kib_indirect_root() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let mut large = team();
+        large.id = "z".into();
+        large.name = "other".into();
+        large.created_at = "z".into();
+        large.updated_at = "z".into();
+        large.task_pool = vec!["x".repeat(32_752); 12];
+        large.task_pool[0].push_str("xx");
+        sql.create(Entity::Team(Box::new(large))).unwrap();
+
+        let (bytes, root_hash): (i64, String) = tx
+            .query_row(
+                "SELECT detail_bytes,detail_sha256 FROM entity_details
+                 WHERE project_id='p' AND family='team' AND entity_key='z' AND detail IS NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bytes, 393_216);
+        let root_hash: BlobHash = root_hash.parse().unwrap();
+
+        // This fixture has one root reference (64 hash bytes and 4 for
+        // disk), a 64-byte detail hash, and two distinct projected task IDs.
+        // The compact root template with empty pool strings is 190 bytes.
+        // Its plain string interiors account for 92, leaving 98 units.
+        let task_cells = (1 + 32_752) + (1 + 32_754);
+        let team_cells = 1 + 5 + 1 + 1 + 6 + r#"{"auto_claim":false}"#.len();
+        let cells = task_cells + team_cells + 64 + 4 + 64;
+        let rows = 2 + 2 + 2; // Team and detail, root reference and registration, two tasks.
+        let scratch = 16 * (2 * 393_216 + cells) + 1024 * rows + 4 * (67_108_864 + 1) + 65_536;
+        let workspace = 8 * 1024 * 1024;
+        let exact = workspace + scratch + 98 * (2048 + 1);
+        let teams = Filter::Teams;
+        let query = || NativeSelection {
+            name: Some("wanted"),
+            ..selection(&teams, Sort::Default)
+        };
+
+        drop(disk.take_accesses());
+        for (capacity, expected_opens) in [(workspace + scratch - 1, 0), (exact - 1, 1)] {
+            let budget = Arc::new(Semaphore::new(capacity));
+            let mut held = team_charge::reserve(&budget, workspace as u64).unwrap();
+            assert!(matches!(
+                sql.select_after_charged(query(), None, 1, Some((&budget, &mut held))),
+                Err(NativeError::Store(StoreError::Backend(_)))
+            ));
+            assert_eq!(budget.available_permits(), capacity - workspace);
+            assert_eq!(
+                disk.take_accesses()
+                    .iter()
+                    .filter(|a| a.op == "open" && a.hash == root_hash)
+                    .count(),
+                expected_opens
+            );
+        }
+
+        let budget = Arc::new(Semaphore::new(exact));
+        let mut held = team_charge::reserve(&budget, workspace as u64).unwrap();
+        let page = sql
+            .select_after_charged(query(), None, 1, Some((&budget, &mut held)))
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, 0);
+        assert!(!page.has_more);
+        assert_eq!(budget.available_permits(), exact - workspace);
+        assert!(
+            disk.take_accesses()
+                .iter()
+                .filter(|a| a.op == "open" && a.hash == root_hash)
+                .count()
+                > 1
+        );
+
+        sql.create(key_team("a", "wanted", "a")).unwrap();
+        let capacity = 1024 * 1024 * 1024;
+        let budget = Arc::new(Semaphore::new(capacity));
+        for (query, total, more) in [
+            (query(), 1, false),
+            (selection(&teams, Sort::Default), 2, true),
+        ] {
+            let mut held = team_charge::reserve(&budget, workspace as u64).unwrap();
+            let page = sql
+                .select_after_charged(query, None, 1, Some((&budget, &mut held)))
+                .unwrap();
+            assert_eq!(
+                (page_ids(&page), page.total, page.has_more),
+                (vec!["a".to_owned()], total, more)
+            );
+            drop(page);
+            drop(held);
+            assert_eq!(budget.available_permits(), capacity);
+        }
+
+        // The chunk still has its original registration and valid object.
+        // A damaged whole-root digest must fail even when this row is excluded.
+        assert_eq!(
+            tx.execute(
+                "UPDATE entity_details SET detail_sha256=?1
+                 WHERE project_id='p' AND family='team' AND entity_key='z'",
+                [BlobHash::of(b"different invented root").to_string()],
+            )
+            .unwrap(),
+            1
+        );
+        drop(disk.take_accesses());
+        let mut held = team_charge::reserve(&budget, workspace as u64).unwrap();
+        assert!(matches!(
+            sql.select_after_charged(query(), None, 1, Some((&budget, &mut held))),
+            Err(NativeError::Corrupt {
+                family: "team",
+                form: 0,
+                ..
+            })
+        ));
+        assert_eq!(
+            disk.take_accesses()
+                .iter()
+                .filter(|a| a.op == "open" && a.hash == root_hash)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn e580_team_page_of_one_keeps_order_total_and_continuation_across_many_matches() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let description = "x".repeat(INLINE_TEXT_MAX_BYTES + 1);
+        // The two best rows are last by ID and tie on creation text.
+        for n in 0..256 {
+            let id = format!("team-{n:03}");
+            let created = if n < 254 { "z" } else { "a" };
+            let Entity::Team(mut row) = key_team(&id, "same", created) else {
+                unreachable!()
+            };
+            row.description = Some(description.clone());
+            sql.create(Entity::Team(row)).unwrap();
+        }
+
+        let teams = Filter::Teams;
+        let query = || selection(&teams, Sort::Default);
+        // Enough for a candidate, the page workspace and one retained row.
+        // Even one copy of all descriptions would exceed the remaining headroom.
+        let cap = 272 * 1024 * 1024;
+        let budget = Arc::new(Semaphore::new(cap));
+        let mut held = team_charge::reserve(&budget, team_charge::REPLY_WORKSPACE).unwrap();
+        let first = sql
+            .select_after_charged(query(), None, 1, Some((&budget, &mut held)))
+            .unwrap();
+        assert_eq!(
+            (page_ids(&first), first.total, first.has_more),
+            (vec!["team-254".to_owned()], 256, true)
+        );
+        assert!(held.num_permits() as u64 > team_charge::REPLY_WORKSPACE);
+        assert!(held.num_permits() as u64 <= team_charge::REPLY_WORKSPACE + 1024 * 1024);
+        let key = query().key_of(&first.items[0]).unwrap();
+        let mut next_held = team_charge::reserve(&budget, team_charge::REPLY_WORKSPACE).unwrap();
+        let next =
+            sql.select_after_charged(query(), Some(&key), 1, Some((&budget, &mut next_held)));
+        // A competing page holds its own workspace, which makes its candidate
+        // too large for the remaining shared capacity.
+        assert!(matches!(
+            next,
+            Err(NativeError::Store(StoreError::Backend(_)))
+        ));
+        drop(next_held);
+        drop(first);
+        drop(held);
+        let mut held = team_charge::reserve(&budget, team_charge::REPLY_WORKSPACE).unwrap();
+        let key = OrderKey::TeamCreated {
+            created_at: Cow::Borrowed("a"),
+            id: Cow::Borrowed("team-254"),
+        };
+        let next = sql
+            .select_after_charged(query(), Some(&key), 1, Some((&budget, &mut held)))
+            .unwrap();
+        assert_eq!(
+            (page_ids(&next), next.total, next.has_more),
+            (vec!["team-255".to_owned()], 256, true)
+        );
+    }
+
+    #[test]
+    fn e580_team_page_of_one_checks_membership_before_the_resume_key() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let disk = DiskBlobStore::open(data.root()).unwrap();
+        let mut conn = native_conn();
+        let tx = conn.transaction().unwrap();
+        let mut sql = NativeSql::new(&tx, &disk, "p", 123);
+        let mut unrelated = team();
+        unrelated.id = "a-unrelated".into();
+        unrelated.members = serde_json::from_value(json!([
+            {"agent_id":"other","role":"member","joined_at":"opaque"}
+        ]))
+        .unwrap();
+        sql.create(Entity::Team(Box::new(unrelated))).unwrap();
+        sql.create(key_team("c-kept", "same", "opaque")).unwrap();
+
+        let teams = Filter::Teams;
+        let query = || selection(&teams, Sort::Id);
+        let key = OrderKey::Id(Cow::Borrowed("b-resume"));
+        let budget = Arc::new(Semaphore::new(1024 * 1024 * 1024));
+        let mut held = team_charge::reserve(&budget, team_charge::REPLY_WORKSPACE).unwrap();
+        let page = sql
+            .select_after_charged(query(), Some(&key), 1, Some((&budget, &mut held)))
+            .unwrap();
+        assert_eq!(
+            (page_ids(&page), page.total, page.has_more),
+            (vec!["c-kept".to_owned()], 2, false)
+        );
+        drop(page);
+        drop(held);
+        let mut held = team_charge::reserve(&budget, team_charge::REPLY_WORKSPACE).unwrap();
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM team_members WHERE project_id='p' AND team_id_form=0 AND team_id='a-unrelated'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matches!(
+            sql.select_after_charged(query(), Some(&key), 1, Some((&budget, &mut held))),
+            Err(NativeError::Corrupt {
+                family: "team",
+                form: 0,
+                check: "membership",
+                ref locator,
+            }) if locator == "members"
+        ));
+    }
+
+    #[test]
     fn native_selection_runs_refuse_name_sort_and_name_filter() {
         let (_temp, data) = crate::sqlite::test_data();
         let disk = DiskBlobStore::open(data.root()).unwrap();
@@ -3245,7 +3565,13 @@ mod tests {
 // the combined adapter. This type neither opens nor commits a transaction.
 use crate::blob::{BlobReferences, ReferenceError};
 use orch_core::store::{Entity, EntityKind, Filter, Record, Revision, Sort, StoreError};
+use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Transaction, params, types::Value as SqlValue};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(super) mod team_charge;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -3406,6 +3732,28 @@ fn native_corrupt(family: Family, id: &str, check: &'static str, locator: &str) 
         form: key(id).0,
         check,
         locator: locator.into(),
+    }
+}
+fn stored_error(family: Family, form: i64, error: NativeError) -> NativeError {
+    match error {
+        NativeError::Corrupt {
+            family,
+            check,
+            locator,
+            ..
+        } => NativeError::Corrupt {
+            family,
+            form,
+            check,
+            locator,
+        },
+        NativeError::Sql(rusqlite::Error::Utf8Error(..)) => NativeError::Corrupt {
+            family: family.name(),
+            form,
+            check: "text encoding",
+            locator: "native/detail/ref".into(),
+        },
+        other => other,
     }
 }
 fn key(id: &str) -> (i64, String) {
@@ -3961,7 +4309,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             }
             None => None,
         };
-        self.page(&query, family, key.as_ref(), limit)
+        self.page(&query, family, key.as_ref(), limit, None)
     }
     /// The same page, resumed after the ordering tuple a cursor recorded. Rows
     /// are hydrated and filtered in this selecting transaction, and the first
@@ -3977,11 +4325,21 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         after: Option<&OrderKey<'_>>,
         limit: usize,
     ) -> NativeResult<NativePage> {
+        self.select_after_charged(query, after, limit, None)
+    }
+
+    pub(super) fn select_after_charged(
+        &self,
+        query: NativeSelection<'_>,
+        after: Option<&OrderKey<'_>>,
+        limit: usize,
+        charge: Option<(&Arc<Semaphore>, &mut OwnedSemaphorePermit)>,
+    ) -> NativeResult<NativePage> {
         let family = self.check(&query, limit)?;
         if after.is_some_and(|key| key.shape() != query.shape()) {
             return Err(StoreError::InvalidCursor.into());
         }
-        self.page(&query, family, after, limit)
+        self.page(&query, family, after, limit, charge)
     }
     fn check(&self, query: &NativeSelection<'_>, limit: usize) -> NativeResult<Family> {
         self.ensure_committable()?;
@@ -3997,53 +4355,79 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         family: Family,
         after: Option<&OrderKey<'_>>,
         limit: usize,
+        charge: Option<(&Arc<Semaphore>, &mut OwnedSemaphorePermit)>,
     ) -> NativeResult<NativePage> {
+        let budget = charge.as_ref().map(|(budget, _)| *budget);
         let mut stmt = self.tx.compiled_prepare(&format!(
             "SELECT id_form,id FROM {} WHERE project_id=?1",
             family.table()
         ))?;
-        // Keep the stored form even when decoding the key fails. In particular,
-        // malformed TEXT is stored-data corruption before any detail is read.
-        let keys = stmt
-            .query_map([self.project], |row| {
-                Ok((row.get::<_, SqlValue>(0)?, row.get::<_, SqlValue>(1)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut records = Vec::new();
-        for (form, stored) in keys {
-            let SqlValue::Integer(form @ (0 | 1)) = form else {
+        let mut keys = stmt.query([self.project])?;
+        let mut records: Vec<(Record, Option<OwnedSemaphorePermit>)> = Vec::with_capacity(limit);
+        let mut total = 0;
+        let mut has_more = false;
+        while let Some(row) = keys.next()? {
+            let ValueRef::Integer(form @ (0 | 1)) = row.get_ref(0)? else {
                 return Err(native_corrupt(family, "", "identity metadata", "id"));
             };
-            let stored = stored.map_err(|error| match error {
-                rusqlite::Error::Utf8Error(..) => NativeError::Corrupt {
-                    family: family.name(),
-                    form,
-                    check: "text encoding",
-                    locator: "native/id".into(),
-                },
-                other => NativeError::Sql(other),
+            let ValueRef::Text(stored) = row.get_ref(1)? else {
+                return Err(native_corrupt(family, "", "identity metadata", "id"));
+            };
+            let stored = std::str::from_utf8(stored).map_err(|_| NativeError::Corrupt {
+                family: family.name(),
+                form,
+                check: "text encoding",
+                locator: "native/id".into(),
             })?;
-            let SqlValue::Text(stored) = stored else {
-                return Err(native_corrupt(family, "", "identity metadata", "id"));
-            };
-            // Stored keys are locators, not original IDs: form 1's key can be
-            // equal to a form 0 ID. Never feed a digest into get as an ID.
-            let candidate = self.read_stored(family, form, &stored)?;
-            if query.matches(&candidate) {
-                records.push(candidate);
+            let mut scratch = budget
+                .map(|budget| self.charge_team(budget, form, stored))
+                .transpose()?;
+            // Stored keys are locators, not original IDs. Check every candidate,
+            // even one excluded by the filter, resume key or page size.
+            let candidate = self.read_stored(family, form, stored)?;
+            if !query.matches(&candidate) {
+                continue;
             }
-        }
-        records.sort_by(|a, b| query.compare(a, b));
-        let total = records.len() as u64;
-        let mut remaining = records.into_iter().filter(|row| {
-            after.is_none_or(|key| {
+            total += 1;
+            if after.is_some_and(|key| {
                 query
-                    .key_of(row)
-                    .is_some_and(|row| row.cmp_key(key) == Ordering::Greater)
+                    .key_of(&candidate)
+                    .is_none_or(|row| row.cmp_key(key) != Ordering::Greater)
+            }) {
+                continue;
+            }
+            let at = records.partition_point(|(row, _)| query.compare(row, &candidate).is_lt());
+            if records.len() == limit {
+                has_more = true;
+                if at == limit {
+                    continue;
+                }
+                records.pop();
+            }
+            let retained = if let (Some(budget), Some(scratch)) = (budget, scratch.as_mut()) {
+                let bytes = team_charge::retained_bytes(&candidate)?;
+                let extra = bytes.saturating_sub(scratch.num_permits() as u64);
+                if extra > 0 {
+                    scratch.merge(team_charge::reserve(budget, extra)?);
+                }
+                // This includes the candidate's already-owned allocations.
+                let bytes = usize::try_from(bytes).map_err(|_| team_charge::overloaded())?;
+                Some(scratch.split(bytes).ok_or_else(team_charge::overloaded)?)
+            } else {
+                None
+            };
+            records.insert(at, (candidate, retained));
+        }
+        let mut charge = charge.map(|(_, page)| page);
+        let items = records
+            .into_iter()
+            .map(|(record, held)| {
+                if let (Some(page), Some(held)) = (charge.as_deref_mut(), held) {
+                    page.merge(held);
+                }
+                record
             })
-        });
-        let items = remaining.by_ref().take(limit).collect();
-        let has_more = remaining.next().is_some();
+            .collect();
         Ok(NativePage {
             items,
             total,
@@ -4088,26 +4472,7 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             self.get(family, entity.id())?
                 .ok_or_else(|| native_corrupt(family, entity.id(), "selected row missing", "id"))
         })()
-        .map_err(|error| match error {
-            NativeError::Corrupt {
-                family,
-                check,
-                locator,
-                ..
-            } => NativeError::Corrupt {
-                family,
-                form,
-                check,
-                locator,
-            },
-            NativeError::Sql(rusqlite::Error::Utf8Error(..)) => NativeError::Corrupt {
-                family: family.name(),
-                form,
-                check: "text encoding",
-                locator: "native/detail/ref".into(),
-            },
-            other => other,
-        })
+        .map_err(|error| stored_error(family, form, error))
     }
 
     pub(super) fn hydrate(&self, family: Family, ids: &[String]) -> NativeResult<Vec<Record>> {

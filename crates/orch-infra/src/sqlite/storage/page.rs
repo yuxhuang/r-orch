@@ -10,6 +10,7 @@ use crate::blob::DiskBlobStore;
 use orch_core::store::{Entity, Filter, Page, PageRequest, Record, Sort, StoreError};
 use rusqlite::Transaction;
 use std::borrow::Cow;
+use tokio::sync::OwnedSemaphorePermit;
 
 fn invalid() -> SqliteError {
     StoreError::InvalidCursor.into()
@@ -182,6 +183,23 @@ pub(super) fn page(
     f: &Filter,
     p: &PageRequest,
 ) -> Result<Page<Record>> {
+    page_charged(tx, disk, project, cursors, now, f, p, None)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the selecting transaction and optional inactive reply charge are explicit"
+)]
+pub(super) fn page_charged(
+    tx: &Transaction<'_>,
+    disk: &DiskBlobStore,
+    project: &str,
+    cursors: &NonTaskCursors,
+    now: i64,
+    f: &Filter,
+    p: &PageRequest,
+    charge: Option<&mut OwnedSemaphorePermit>,
+) -> Result<Page<Record>> {
     if !(1..=1000).contains(&p.limit) {
         return Err(StoreError::InvalidPage("limit must be between 1 and 1000".into()).into());
     }
@@ -197,13 +215,40 @@ pub(super) fn page(
     if Layout::of(f, p.sort).is_none() {
         return Err(StoreError::InvalidPage("unsupported sort".into()).into());
     }
+    let budget = charge.as_ref().map(|_| &*atr::team_charge::REPLY_BYTES);
+    let mut anchor_charge = None;
     let after = p
         .cursor
         .as_ref()
         .map(|token| {
             cursors.resume(token, project, f, p.sort, now, tx, |_, form, stored| {
+                if let Some(budget) = budget {
+                    anchor_charge = Some(
+                        atr::NativeSql::new(tx, disk, project, now)
+                            .charge_team(budget, form, stored)
+                            .map_err(super::super::entity_router::native)?,
+                    );
+                }
                 let row = get(tx, disk, project, f, form, stored)?.ok_or_else(invalid)?;
-                tuple(f, p.sort, &row)
+                let position = tuple(f, p.sort, &row)?;
+                if let Some(scratch) = anchor_charge.as_mut() {
+                    // The tuple owns only the original ordering texts. Drop
+                    // the hydration scratch before scanning the next row.
+                    let bytes = position
+                        .components()
+                        .iter()
+                        .map(|part| match part {
+                            Component::Text(text) => text.len(),
+                            Component::Int(_) => 0,
+                        })
+                        .sum::<usize>();
+                    let retained = scratch
+                        .split(bytes)
+                        .ok_or_else(atr::team_charge::overloaded)?;
+                    drop(row);
+                    anchor_charge = Some(retained);
+                }
+                Ok(position)
             })
         })
         .transpose()?;
@@ -211,7 +256,7 @@ pub(super) fn page(
         Filter::Agents | Filter::Teams | Filter::Runs { .. } => {
             let key = after.as_ref().map(|t| atr_key(f, p.sort, t)).transpose()?;
             let page = atr::NativeSql::new(tx, disk, project, now)
-                .select_after(
+                .select_after_charged(
                     atr::NativeSelection {
                         filter: f,
                         sort: p.sort,
@@ -220,6 +265,7 @@ pub(super) fn page(
                     },
                     key.as_ref(),
                     p.limit,
+                    budget.zip(charge),
                 )
                 .map_err(super::super::entity_router::native)?;
             (page.items, page.total, page.has_more)

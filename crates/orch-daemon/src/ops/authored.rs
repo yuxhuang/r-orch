@@ -1,5 +1,7 @@
 //! Authored definitions and configuration operations.
 
+pub(super) mod attachment_reply;
+
 use super::{OpContext, ServiceHandler, service_error};
 use crate::coordinator::OpResult;
 use base64::Engine as _;

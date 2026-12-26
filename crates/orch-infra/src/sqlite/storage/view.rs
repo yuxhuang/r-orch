@@ -1,4 +1,8 @@
+mod attachment;
+pub use attachment::{AttachmentDamage, AttachmentRead};
+
 use super::super::{
+    agent_team_run::team_charge::{REPLY_BYTES, REPLY_WORKSPACE, reserve},
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
     events::{self, array},
@@ -8,6 +12,8 @@ use super::super::{
 use super::*;
 use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
 use rusqlite::Transaction;
+use std::ops::ControlFlow;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 fn family(kind: EntityKind) -> Option<Family> {
@@ -334,8 +340,8 @@ impl SqliteStorage {
     }
 }
 
-/// What stops a long event read: an expired snapshot, a closing store, or a
-/// caller that stopped waiting for it.
+/// What stops a long event or attachment read: an expired snapshot, a closing
+/// store, or a caller that stopped waiting for it.
 struct EventReadWatch<'a> {
     expired: &'a AtomicBool,
     stopping: &'a AtomicBool,
@@ -347,6 +353,56 @@ impl array::Watch for EventReadWatch<'_> {
         !self.expired.load(Ordering::SeqCst)
             && !self.stopping.load(Ordering::SeqCst)
             && !self.abandoned.is_cancelled()
+    }
+}
+
+impl SqliteStorage {
+    /// Prepare a bounded Team page in one snapshot. The consumer may request a
+    /// smaller page to fit its wire envelope. On success the byte permit is
+    /// independent of the snapshot, so delivery need not hold a reader.
+    ///
+    /// The caller must already be authorized for a Team page.
+    pub async fn read_team_page_with<T>(
+        &self,
+        caller: Caller,
+        mut request: PageRequest,
+        mut prepare: impl FnMut(&Page<Record>) -> ControlFlow<T, usize>,
+    ) -> store::Result<(T, OwnedSemaphorePermit)> {
+        let snapshot = self.snapshot(caller).await?;
+        loop {
+            let charge = reserve(&REPLY_BYTES, REPLY_WORKSPACE)?;
+            let page = request.clone();
+            let charged = snapshot
+                .call(move |view| {
+                    let mut charge = charge;
+                    let found = page::page_charged(
+                        view.tx,
+                        &view.shared.disk,
+                        &view.caller.project,
+                        &view.shared.cursors,
+                        view.shared.clock.now_ms(),
+                        &Filter::Teams,
+                        &page,
+                        Some(&mut charge),
+                    )?;
+                    Ok((found, charge))
+                })
+                .await?;
+            let decision = prepare(&charged.0);
+            let (page, charge) = charged;
+            drop(page);
+            match decision {
+                ControlFlow::Break(reply) => return Ok((reply, charge)),
+                ControlFlow::Continue(limit) if limit > 0 && limit < request.limit => {
+                    request.limit = limit;
+                }
+                ControlFlow::Continue(_) => {
+                    return Err(StoreError::InvalidPage(
+                        "the Team reply retry must request a smaller positive page".into(),
+                    ));
+                }
+            }
+        }
     }
 }
 

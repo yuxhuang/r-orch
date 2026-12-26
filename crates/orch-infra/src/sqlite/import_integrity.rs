@@ -75,6 +75,14 @@ impl std::io::Write for EncodingSize {
     }
 }
 impl EncodingSize {
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub(super) fn structure(&self) -> u64 {
+        self.structure
+    }
+
     pub(crate) fn inline_flat(&self) -> bool {
         self.bytes
             .checked_mul(2)

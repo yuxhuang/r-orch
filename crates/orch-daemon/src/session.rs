@@ -639,6 +639,8 @@ struct Queued {
     bytes: Vec<u8>,
     _budget: OwnedSemaphorePermit,
     activate: Option<u64>,
+    // A cancelled producer may leave earlier frames in the queue.
+    _reply_charge: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 #[derive(Clone)]
@@ -653,6 +655,15 @@ impl Outbox {
     }
 
     async fn send_with_activation(&self, bytes: Vec<u8>, activate: Option<u64>) -> bool {
+        self.enqueue(bytes, activate, None).await
+    }
+
+    async fn enqueue(
+        &self,
+        bytes: Vec<u8>,
+        activate: Option<u64>,
+        reply_charge: Option<Arc<OwnedSemaphorePermit>>,
+    ) -> bool {
         let Ok(count) = u32::try_from(bytes.len().min(limits::MAX_QUEUED_OUTPUT_BYTES_PER_SESSION))
         else {
             return false;
@@ -665,6 +676,7 @@ impl Outbox {
                 bytes,
                 _budget: budget,
                 activate,
+                _reply_charge: reply_charge,
             })
             .await
             .is_ok()
@@ -688,7 +700,7 @@ impl Outbox {
         match reply {
             Ok(reply) => {
                 for line in reply.lines() {
-                    if !self.send(line).await {
+                    if !self.enqueue(line, None, reply.charge()).await {
                         return false;
                     }
                 }
@@ -977,6 +989,8 @@ async fn send_ok(
 
 #[cfg(test)]
 mod tests {
+    mod e580_delivery;
+
     use super::*;
     use crate::lifecycle::test_support::{TestDaemon, start};
     use orch_proto::error::ConnectFailure;
