@@ -221,6 +221,11 @@ impl Fixture {
         let data = Arc::new(acquire(&temp.path().join("data")));
         let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
         migrate(&data, &mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+            [],
+        )
+        .unwrap();
         drop(conn);
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
         seed(&storage, "p", TaskStatus::InProgress).await;
@@ -232,6 +237,7 @@ impl Fixture {
         let copy = backup::copy(
             &data,
             &DeletionExclusion::default(),
+            "p",
             "synthetic-generation1",
         )
         .unwrap();

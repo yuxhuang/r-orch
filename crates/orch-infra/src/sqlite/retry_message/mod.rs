@@ -14,6 +14,8 @@ pub(super) mod message;
 mod retries;
 mod text;
 
+#[cfg(test)]
+pub(super) use retries::COPY_READ_FAULT;
 pub(super) use retries::{BoundedRetryError, bounded_retry_page};
 #[allow(
     unused_imports,

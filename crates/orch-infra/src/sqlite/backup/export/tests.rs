@@ -29,6 +29,8 @@ const NAME: &str = "export.tar";
 const FIVE_GIB: u64 = 5 << 30;
 /// A synthetic stored id.
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+const HEALTHY_RETRY: &str = r#"{"v":1,"inline":"synthetic"}"#;
+const RETRY_KEY: &str = "zz_tail";
 const EVERY: [ExportSubject; 4] = [
     ExportSubject::Destination,
     ExportSubject::DataDirectory,
@@ -54,6 +56,11 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn writer(&self) -> Connection {
+        // This test writer is independent of the copy's pinned reader.
+        Connection::open(self.data.database_path()).unwrap()
+    }
+
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let data = DataDir::acquire(
@@ -70,6 +77,12 @@ impl Fixture {
         let mut writer =
             open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
         migrate(&data, &mut writer).unwrap();
+        writer
+            .execute(
+                "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+                [],
+            )
+            .unwrap();
         drop(writer);
         let destination = temp.path().join("destination").into_boxed_path();
         fs::create_dir(&destination).unwrap();
@@ -124,6 +137,7 @@ impl Fixture {
         export_with(
             &Export {
                 data: &self.data,
+                project: "p",
                 state: &self.state,
                 exclusion: &self.exclusion,
                 generation: GENERATION,
@@ -152,6 +166,372 @@ impl Fixture {
 
     fn output(&self) -> Box<Path> {
         self.destination.join(NAME).into_boxed_path()
+    }
+}
+
+fn retry_row(conn: &Connection, project: &str, key: &str, document: Option<&str>) {
+    conn.execute(
+        "INSERT INTO retry_queue VALUES (?1,?2,1,0,?3)",
+        params![project, key, document],
+    )
+    .unwrap();
+}
+
+fn retry_document(conn: &Connection, key: &str) -> String {
+    conn.query_row(
+        "SELECT error FROM retry_queue WHERE project_id='p' AND task_id=?1",
+        [key],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn copied_database(f: &Fixture, export_route: bool, expected_members: &[String]) -> Connection {
+    if export_route {
+        let exported = f.export(ample).unwrap();
+        assert!(matches!(exported.settlement, Settlement::Complete));
+        let members = unpacked(&f.output());
+        for member in expected_members {
+            assert!(members.contains_key(member), "{member}");
+        }
+        let db = f._temp.path().join("archive.db");
+        fs::write(&db, members["orch.db"].as_ref().unwrap()).unwrap();
+        fs::remove_file(f.output()).unwrap();
+        Connection::open(db).unwrap()
+    } else {
+        let attempt = copy(&f.data, &f.exclusion, "p", GENERATION).unwrap();
+        for member in expected_members {
+            assert!(
+                attempt.files.iter().any(|file| file.name == *member),
+                "{member}"
+            );
+        }
+        Connection::open(f.backups.join(attempt.directory).join("orch.db")).unwrap()
+    }
+}
+
+fn refused_copy(f: &Fixture, export_route: bool) -> Stopped {
+    if export_route {
+        f.export(|_| panic!("packing after refusal")).unwrap_err()
+    } else {
+        let error = copy(&f.data, &f.exclusion, "p", GENERATION).unwrap_err();
+        let (why, backup_name) = classify(&error);
+        Stopped {
+            why,
+            backup_removed: backup_name.is_none(),
+            backup_name,
+            detail: Some(Box::new(error)),
+        }
+    }
+}
+
+fn naming(task: Option<&str>, check: &'static str) -> ExportRefusal {
+    ExportRefusal::Naming {
+        task: task.map(str::to_owned),
+        check,
+    }
+}
+
+#[test]
+fn m11_both_commit_orders_use_the_same_snapshot_on_both_routes() {
+    use super::super::{PROBE, Phase};
+
+    for export_route in [false, true] {
+        for initially_healthy in [false, true] {
+            let f = Fixture::new();
+            let writer = f.writer();
+            let original = if initially_healthy {
+                HEALTHY_RETRY
+            } else {
+                "private-marker"
+            };
+            let updated = if initially_healthy {
+                "private-marker"
+            } else {
+                HEALTHY_RETRY
+            };
+            retry_row(&writer, "p", RETRY_KEY, Some(original));
+            let phase = if initially_healthy {
+                Phase::RetriesChecked
+            } else {
+                Phase::SourcePinned
+            };
+            PROBE.set(Some(Box::new(move |at| {
+                if at == phase {
+                    writer
+                        .execute(
+                            "UPDATE retry_queue SET error=?1 WHERE project_id='p' AND task_id=?2",
+                            params![updated, RETRY_KEY],
+                        )
+                        .unwrap();
+                }
+                Ok(())
+            })));
+            if initially_healthy {
+                assert_eq!(
+                    retry_document(&copied_database(&f, export_route, &[]), RETRY_KEY),
+                    original
+                );
+                PROBE.take();
+                assert_eq!(
+                    refused_copy(&f, export_route).why,
+                    naming(Some(RETRY_KEY), "document syntax")
+                );
+            } else {
+                BACKUP_API_FAULT.set(Some(BackupApiPhase::Init));
+                let stopped = refused_copy(&f, export_route);
+                PROBE.take();
+                assert_eq!(stopped.why, naming(Some(RETRY_KEY), "document syntax"));
+                assert!(!format!("{stopped:?} {stopped}").contains("private-marker"));
+                assert_eq!(BACKUP_API_FAULT.take(), Some(BackupApiPhase::Init));
+                assert!(stopped.backup_removed);
+                assert_eq!(
+                    retry_document(&copied_database(&f, export_route, &[]), RETRY_KEY),
+                    updated
+                );
+            }
+            assert_eq!(retry_document(&f.writer(), RETRY_KEY), updated);
+            assert!(f.state.failure().is_none());
+        }
+    }
+}
+
+#[test]
+fn m11_walk_refuses_missing_tail_before_backup_api_and_preserves_cleanup_cause() {
+    use super::super::{PROBE, Phase};
+    use crate::blob::MAX_BLOB_BYTES;
+
+    let f = Fixture::new();
+    let prior = copy(&f.data, &f.exclusion, "p", GENERATION).unwrap();
+    let incumbent = f.backups.join(&prior.directory).join(MANIFEST);
+    let manifest = fs::read(&incumbent).unwrap();
+    let writer = f.writer();
+    let head = f.blob(&vec![b'a'; MAX_BLOB_BYTES as usize]);
+    let tail = f.blob(b"z");
+    register(&writer, "p", &head, MAX_BLOB_BYTES as usize);
+    register(&writer, "p", &tail, 1);
+    retry_row(&writer, "p", "aa_good", Some(HEALTHY_RETRY));
+    let document = serde_json::json!({
+        "v": 2, "refs": {"sha256": head, "bytes": MAX_BLOB_BYTES + 1}
+    })
+    .to_string();
+    retry_row(&writer, "p", RETRY_KEY, Some(&document));
+    writer
+        .execute(
+            "INSERT INTO retry_blob_refs VALUES ('p',?1,0,?2,?3)",
+            params![RETRY_KEY, head, MAX_BLOB_BYTES as i64],
+        )
+        .unwrap();
+    for export_route in [false, true] {
+        for cleanup_fault in [false, true] {
+            if cleanup_fault {
+                PROBE.set(Some(Box::new(|at| {
+                    if at == Phase::CleanupParentSync {
+                        return Err(io::Error::other("synthetic cleanup sync fault"));
+                    }
+                    Ok(())
+                })));
+            }
+            let untouched = if cleanup_fault {
+                BackupApiPhase::Step
+            } else {
+                BackupApiPhase::Init
+            };
+            BACKUP_API_FAULT.set(Some(untouched));
+            let stopped = refused_copy(&f, export_route);
+            PROBE.take();
+            assert_eq!(BACKUP_API_FAULT.take(), Some(untouched));
+            assert_eq!(stopped.why, naming(Some(RETRY_KEY), "chunk count"));
+            assert_eq!(stopped.backup_removed, !cleanup_fault);
+            assert_eq!(stopped.backup_name.is_some(), cleanup_fault);
+            assert_eq!(entries(&f.backups), [prior.directory.as_str()]);
+            assert_eq!(fs::read(&incumbent).unwrap(), manifest);
+            assert!(entries(&f.destination).is_empty());
+            assert_eq!(retry_document(&writer, RETRY_KEY), document);
+            assert_eq!(
+                writer
+                    .query_row(
+                        "SELECT count(*) FROM blobs WHERE project_id='p'",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                2
+            );
+            for hash in [&head, &tail] {
+                assert!(
+                    f.data
+                        .database_path()
+                        .with_file_name(member(hash))
+                        .is_file()
+                );
+            }
+            assert!(f.state.failure().is_none());
+        }
+    }
+    writer
+        .execute(
+            "INSERT INTO retry_blob_refs VALUES ('p',?1,1,?2,1)",
+            params![RETRY_KEY, tail],
+        )
+        .unwrap();
+    for export_route in [false, true] {
+        let db = copied_database(&f, export_route, &[member(&head), member(&tail)]);
+        assert_eq!(retry_document(&db, RETRY_KEY), document);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM retry_blob_refs WHERE project_id='p' AND task_id=?1",
+                [RETRY_KEY],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+    }
+}
+
+#[test]
+fn m11_key_bounds_and_bad_documents_apply_to_both_routes() {
+    for export_route in [false, true] {
+        let f = Fixture::new();
+        let writer = f.writer();
+        retry_row(&writer, "p", "aa_good.legacy", Some(HEALTHY_RETRY));
+        let max = "Z".repeat(128);
+        for (key, document, expected) in [
+            (
+                "zz_valid",
+                None,
+                naming(Some("zz_valid"), "missing diagnostic"),
+            ),
+            (
+                &max,
+                Some("private-marker"),
+                naming(Some(&max), "document syntax"),
+            ),
+            (
+                "zz.legacy",
+                Some("private-marker"),
+                naming(None, "document syntax"),
+            ),
+            (
+                "zz\nmarker",
+                Some("private-marker"),
+                naming(None, "document syntax"),
+            ),
+            (
+                "zz_valid",
+                Some(r#"{"v":1,"inline":"private-marker","inline":"duplicate"}"#),
+                naming(Some("zz_valid"), "document syntax"),
+            ),
+        ] {
+            retry_row(&writer, "p", key, document);
+            let stopped = refused_copy(&f, export_route);
+            assert_eq!(stopped.why, expected);
+            assert!(!format!("{stopped:?} {stopped}").contains("private-marker"));
+            assert!(stopped.backup_removed);
+            writer
+                .execute("DELETE FROM retry_queue WHERE task_id=?1", [key])
+                .unwrap();
+        }
+        for (key, document, expected) in [
+            (
+                "CAST(x'7aff' AS TEXT)",
+                "'private-marker'",
+                naming(None, "column value"),
+            ),
+            (
+                "'zz_valid'",
+                "CAST(x'ff' AS TEXT)",
+                naming(Some("zz_valid"), "column value"),
+            ),
+            (
+                "printf('%.*c',4194305,'z')",
+                "'private-marker'",
+                naming(None, "task key size"),
+            ),
+            (
+                "'zz_valid'",
+                "printf('%.*c',4194305,'z')",
+                naming(Some("zz_valid"), "document size"),
+            ),
+        ] {
+            writer
+                .execute_batch(&format!(
+                    "INSERT INTO retry_queue VALUES ('p',{key},1,0,{document})"
+                ))
+                .unwrap();
+            assert_eq!(refused_copy(&f, export_route).why, expected);
+            writer
+                .execute(
+                    "DELETE FROM retry_queue WHERE task_id<>'aa_good.legacy'",
+                    [],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            retry_document(&copied_database(&f, export_route, &[]), "aa_good.legacy"),
+            HEALTHY_RETRY
+        );
+    }
+}
+
+#[test]
+fn m11_binding_refuses_a_mixed_catalogue_before_naming_either_project() {
+    let f = Fixture::new();
+    let writer = f.writer();
+    writer
+        .execute(
+            "INSERT INTO projects VALUES ('q','q','second','active',0,1)",
+            [],
+        )
+        .unwrap();
+    retry_row(&writer, "p", RETRY_KEY, None);
+    retry_row(&writer, "q", RETRY_KEY, Some(HEALTHY_RETRY));
+    for export_route in [false, true] {
+        let stopped = refused_copy(&f, export_route);
+        assert_eq!(stopped.why, ExportRefusal::Project);
+        assert!(!format!("{stopped:?} {stopped}").contains(RETRY_KEY));
+    }
+    use crate::sqlite::retry_message::RetryReader;
+    RetryReader::check_copy_complete(&writer, "q").unwrap();
+    assert!(matches!(
+        RetryReader::check_copy_complete(&writer, "p"),
+        Err(SqliteError::BackupRetryNaming { .. })
+    ));
+}
+
+#[test]
+fn m11_native_codes_survive_queue_and_chunk_faults_and_only_fatal_faults_latch() {
+    use crate::sqlite::retry_message::COPY_READ_FAULT;
+    use rusqlite::ffi::{SQLITE_CORRUPT_INDEX, SQLITE_INTERRUPT};
+
+    for at_chunk in [false, true] {
+        for code in [SQLITE_CORRUPT_INDEX, SQLITE_INTERRUPT] {
+            let f = Fixture::new();
+            let writer = f.writer();
+            let document = serde_json::json!({
+                "v":2, "refs":{"sha256": BlobHash::of(b"synthetic").to_string(), "bytes":65537}
+            })
+            .to_string();
+            retry_row(&writer, "p", "aa_earlier", Some(HEALTHY_RETRY));
+            retry_row(&writer, "p", RETRY_KEY, Some(&document));
+            for export_route in [false, true] {
+                COPY_READ_FAULT.set(Some((at_chunk, code)));
+                let stopped = refused_copy(&f, export_route);
+                assert_eq!(COPY_READ_FAULT.take(), None);
+                assert_eq!(stopped.why, ExportRefusal::Failed);
+                assert!(matches!(
+                    stopped.detail.as_deref(),
+                    Some(SqliteError::Sql(rusqlite::Error::SqliteFailure(error, _)))
+                        if error.extended_code == code
+                ));
+                assert!(stopped.backup_removed);
+            }
+            assert_eq!(
+                f.state.failure().map(|failure| failure.source),
+                (code == SQLITE_CORRUPT_INDEX).then_some(FailureSource::Tool)
+            );
+        }
     }
 }
 
@@ -282,7 +662,7 @@ fn a_notice_that_cannot_be_given_starts_no_work() {
 fn a_durable_export_removes_only_its_own_temporary_backup() {
     let f = Fixture::new();
     let hash = f.seed();
-    let prior = copy(&f.data, &f.exclusion, GENERATION).unwrap();
+    let prior = copy(&f.data, &f.exclusion, "p", GENERATION).unwrap();
     let before = tree(&f.backups);
     let released = format!("{:?}", DeletionExclusion::default());
     let measured = Cell::new(0);
@@ -435,19 +815,11 @@ fn member(hash: &str) -> String {
 /// Rows and objects of each kind the oracle has to carry. Synthetic throughout.
 fn seed_every_kind(f: &Fixture) -> Seeded {
     let writer = open_connection(&f.data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-    writer
-        .execute_batch(
-            "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1);
-             INSERT INTO projects VALUES ('other','other','second','active',0,1);",
-        )
-        .unwrap();
     let object = |project: &str, bytes: &[u8]| {
         let hash = f.blob(bytes);
         register(&writer, project, &hash, bytes.len());
         hash
     };
-    let shared = object("p", b"shared by two projects");
-    register(&writer, "other", &shared, b"shared by two projects".len());
     object("p", b"");
     let unreferenced = object("p", b"registered and referred to by nothing");
     let unregistered = f.blob(b"no row names this file");
@@ -463,7 +835,7 @@ fn seed_every_kind(f: &Fixture) -> Seeded {
     let chunks = [object("p", b"first chunk"), object("p", b"second chunk")];
     writer
         .execute(
-            "INSERT INTO retry_queue VALUES ('p','task',1,0,'synthetic')",
+            "INSERT INTO retry_queue VALUES ('p','task',1,0,'{\"v\":1,\"inline\":\"synthetic\"}')",
             [],
         )
         .unwrap();
@@ -593,8 +965,8 @@ fn the_archive_reproduces_every_row_and_blob_of_the_backup() {
     // Each kind is there, or the comparisons below would prove little.
     for (kind, query) in [
         (
-            "shared blob",
-            "SELECT count(*)=1 FROM (SELECT 1 FROM blobs GROUP BY sha256 HAVING count(*)=2)",
+            "repeated retry object",
+            "SELECT count(*)=1 FROM (SELECT 1 FROM retry_blob_refs GROUP BY sha256 HAVING count(*)=2)",
         ),
         (
             "zero-byte blob",
@@ -794,7 +1166,7 @@ fn a_failure_before_publication_removes_the_backup_and_publishes_nothing() {
     for case in ["taken", "write", "name", "source"] {
         let f = Fixture::new();
         let hash = f.seed();
-        let prior = copy(&f.data, &f.exclusion, GENERATION).unwrap();
+        let prior = copy(&f.data, &f.exclusion, "p", GENERATION).unwrap();
         let before = tree(&f.backups);
         if case == "taken" {
             fs::write(f.output(), b"original").unwrap();
@@ -1247,6 +1619,7 @@ fn an_id_that_ends_in_export_still_gets_the_exports_suffix() {
     let exported = export_with(
         &Export {
             data: &f.data,
+            project: "p",
             state: &f.state,
             exclusion: &f.exclusion,
             generation: ID,
@@ -1275,6 +1648,7 @@ fn a_generation_that_is_not_a_stored_id_starts_no_work() {
         let stopped = export_with(
             &Export {
                 data: &f.data,
+                project: "p",
                 state: &f.state,
                 exclusion: &f.exclusion,
                 generation,
@@ -1351,6 +1725,7 @@ fn the_held_backups_directory_owns_attempt_creation_and_cleanup() {
         Timestamp::now(),
         |_| {},
         Watch {
+            project: "p",
             admit: &mut |_| panic!("refuse the changed SQLite pathname before copying"),
             state: Some(&f.state),
             backups: Some(&held),
