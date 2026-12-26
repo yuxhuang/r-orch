@@ -16,6 +16,7 @@ mod get_reply;
 mod lifetime;
 mod metrics;
 mod peripheral;
+pub mod peripheral_reply;
 pub mod protocol3;
 mod read_reply;
 mod transport;
