@@ -5,20 +5,42 @@
 //! kind, is daemon-wide, so a project's reading never holds it: an answer about
 //! the daemon reads the empty project too, in a session of its own.
 //!
-//! Retry deletion reports count as open items like any other. A reading has no
-//! count or listing of their own for them yet (#876).
+//! [`compose`] sets both readings beside the adapter checks. Retry deletion
+//! reports count as open items like any other; a composed reading also counts
+//! them apart and lists a bounded number of them. #876 stays open: no reply
+//! carries a composed reading.
+//!
+//! A reading that cannot be had whole is an error: another project's session,
+//! a queue past [`MAX_SCANNED_ITEMS`] or a composed reading past
+//! [`READ_LIMIT`] gives no count and no item.
 
 use std::ops::Deref;
+use std::time::Duration;
 
 use orch_core::store::attention::{
-    AttentionCursor, AttentionFacts, AttentionFilter, AttentionRead, MAX_ATTENTION_PAGE, Severity,
+    AttentionCursor, AttentionFacts, AttentionFilter, AttentionKind, AttentionRead,
+    MAX_ATTENTION_PAGE, Severity,
 };
 use orch_core::store::{ReadSnapshot, Result, StoreError};
+use tokio::time::Instant;
 
 use super::progress::MAX_RESTARTS;
+use crate::doctor_service::DoctorReport;
+
+/// R84: a composed reading lists at most this many retry deletion reports of
+/// one queue. The others are counted, and attention paging reaches them all.
+const MAX_LISTED_RETRY_DELETIONS: u64 = 20;
+
+/// The most open items one walk reads. A longer queue is refused, since a count
+/// of part of it could pass for a count of all of it.
+pub(super) const MAX_SCANNED_ITEMS: u64 = 100 * MAX_ATTENTION_PAGE as u64;
+
+/// The longest a composed reading takes, from the first snapshot it asks for,
+/// with both walks and every restart.
+pub(super) const READ_LIMIT: Duration = Duration::from_secs(5);
 
 /// What a completed walk of one scope's open items found. It does not count
-/// retry deletion reports apart (#876).
+/// retry deletion reports apart; [`QueueReading`] does.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OpenItems {
     pub(super) open: u64,
@@ -107,11 +129,19 @@ async fn walk<I: AttentionRead + ?Sized>(
         {
             return Err(StoreError::InvalidCursor);
         }
+        if found.open + page.items.len() as u64 > MAX_SCANNED_ITEMS {
+            return Err(refused("doctor's attention scan budget is spent"));
+        }
         for row in page.items {
             if row.id <= last {
                 return Err(StoreError::InvalidCursor);
             }
             last = row.id;
+            if !AttentionFilter::Open.matches(&row) {
+                return Err(StoreError::InvalidAttention(
+                    "doctor was given an item that is not open".into(),
+                ));
+            }
             row.facts.validate(project, row.opened_at)?;
             found.open += 1;
             found.blocking += u64::from(row.facts.severity() == Severity::Blocking);
@@ -128,17 +158,160 @@ async fn walk<I: AttentionRead + ?Sized>(
     }
 }
 
+fn refused(why: &str) -> StoreError {
+    orch_core::Error::other(why).into()
+}
+
+fn wrong_queue() -> StoreError {
+    StoreError::InvalidAttention("doctor was given the wrong queue".into())
+}
+
+/// One queue as a completed walk found it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct QueueReading {
+    /// The caller's time for the snapshot of the attempt that completed.
+    pub(super) observed_at: i64,
+    pub(super) found: OpenItems,
+    /// Every open retry deletion report, listed or not. Only a project's queue
+    /// can hold one.
+    pub(super) retry_deletions: u64,
+    /// Open items in ascending id order; each queue counts its own ids. It
+    /// holds at most [`MAX_LISTED_RETRY_DELETIONS`] retry deletion reports and
+    /// [`MAX_ATTENTION_PAGE`] other items, so a long queue is not held whole.
+    pub(super) listed: Vec<(u64, AttentionFacts)>,
+}
+
+#[derive(Default)]
+struct Listing {
+    retry_deletions: u64,
+    others: usize,
+    listed: Vec<(u64, AttentionFacts)>,
+}
+
+impl Listing {
+    fn add(&mut self, id: u64, facts: &AttentionFacts) {
+        let keep = if facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+            self.retry_deletions += 1;
+            self.retry_deletions <= MAX_LISTED_RETRY_DELETIONS
+        } else {
+            self.others += 1;
+            self.others <= MAX_ATTENTION_PAGE
+        };
+        if keep {
+            self.listed.push((id, facts.clone()));
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Queues {
+    pub(super) project: QueueReading,
+    pub(super) daemon: QueueReading,
+}
+
+/// Doctor's checks with its reading of both queues. The checks stand whether or
+/// not the queues could be read. When either could not, there is no count or
+/// item of either.
+#[derive(Debug)]
+pub(super) struct Composed {
+    pub(super) report: DoctorReport,
+    pub(super) attention: Result<Queues>,
+}
+
+impl Composed {
+    /// R84: doctor fails while a blocking item is open, and when a queue cannot
+    /// be read. Warnings and the checks do not make it fail.
+    pub(super) fn fails(&self) -> bool {
+        self.attention.as_ref().map_or(true, |queues| {
+            queues.project.found.blocked() || queues.daemon.found.blocked()
+        })
+    }
+}
+
+/// Read the queue of the project `trusted` and then the daemon's, one snapshot
+/// at a time.
+///
+/// Each source takes a snapshot of a session the caller has already authorized
+/// for its queue, and returns the time and the snapshot. It is asked again when
+/// a walk restarts, as in [`read_open_with`], and every snapshot's own session
+/// must name its queue: `trusted`, or the empty project for the daemon.
+/// Dropping the composition gives no result.
+pub(super) async fn compose<S>(
+    report: DoctorReport,
+    trusted: &str,
+    project: impl AsyncFnMut() -> Result<(i64, S)>,
+    daemon: impl AsyncFnMut() -> Result<(i64, S)>,
+) -> Composed
+where
+    S: Deref,
+    S::Target: ReadSnapshot,
+{
+    let started = Instant::now();
+    let read = async {
+        // An empty project would read the daemon's queue twice.
+        if trusted.is_empty() {
+            return Err(wrong_queue());
+        }
+        Ok(Queues {
+            project: read_queue(trusted, project).await?,
+            daemon: read_queue("", daemon).await?,
+        })
+    };
+    // A store that answers without yielding never lets the timer in, so the
+    // time is looked at again.
+    let attention = match tokio::time::timeout(READ_LIMIT, read).await {
+        Ok(read) if started.elapsed() <= READ_LIMIT => read,
+        _ => Err(refused("doctor's attention reading is late")),
+    };
+    Composed { report, attention }
+}
+
+async fn read_queue<S>(
+    bound: &str,
+    mut snapshot: impl AsyncFnMut() -> Result<(i64, S)>,
+) -> Result<QueueReading>
+where
+    S: Deref,
+    S::Target: ReadSnapshot,
+{
+    let mut observed_at = 0;
+    let (found, listing) = read_open_with(
+        async || {
+            let (at, items) = snapshot().await?;
+            let project = items.caller().project.clone();
+            // Most facts name no project, and a project's queue holds no
+            // blocker: another queue would pass for this one.
+            if project != bound {
+                return Err(wrong_queue());
+            }
+            observed_at = at;
+            Ok((project, items))
+        },
+        Listing::add,
+    )
+    .await?;
+    Ok(QueueReading {
+        observed_at,
+        found,
+        retry_deletions: listing.retry_deletions,
+        listed: listing.listed,
+    })
+}
+
 #[cfg(test)]
 mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use futures::FutureExt;
-    use orch_core::store::attention::{Attention, AttentionPage, DiskSubject, ResolutionReason};
+    use orch_core::store::attention::{
+        Attention, AttentionPage, DeadlineGate, DiagnosticClass, DiskSubject, Resolution,
+        ResolutionReason, RetryDeletionRoute, RetryOperation,
+    };
     use orch_core::store::fake::FakeStorage;
     use orch_core::store::{Caller, Lane, Principal, Revision, Storage, StorageExt};
 
@@ -194,7 +367,7 @@ mod tests {
     }
 
     /// Open one item per fact, in order, so ids count up from the scope's next.
-    async fn open(store: &FakeStorage, project: &str, facts: Vec<AttentionFacts>) {
+    async fn open(store: &dyn Storage, project: &str, facts: Vec<AttentionFacts>) {
         store
             .transaction(caller(project), Lane::Entities, move |unit| {
                 for fact in &facts {
@@ -206,7 +379,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn acknowledge(store: &FakeStorage, project: &str, id: u64) {
+    async fn acknowledge(store: &dyn Storage, project: &str, id: u64) {
         store
             .transaction(caller(project), Lane::Entities, move |unit| {
                 let row = unit.get_attention(id)?.expect("seeded row");
@@ -217,7 +390,7 @@ mod tests {
             .unwrap();
     }
 
-    async fn resolve_disk(store: &FakeStorage, id: u64) {
+    async fn resolve_disk(store: &dyn Storage, id: u64) {
         store
             .transaction(caller(DAEMON), Lane::Entities, move |unit| {
                 let row = unit.get_attention(id)?.expect("seeded row");
@@ -754,6 +927,8 @@ mod tests {
     struct ShortPages {
         snapshot: Box<dyn ReadSnapshot>,
         lose_resume: bool,
+        /// Answers the attention pages in the snapshot's place.
+        script: Option<Arc<Scripted>>,
     }
 
     #[async_trait]
@@ -766,8 +941,11 @@ mod tests {
             &self,
             filter: AttentionFilter,
             after: Option<&AttentionCursor>,
-            _limit: usize,
+            limit: usize,
         ) -> Result<AttentionPage> {
+            if let Some(script) = &self.script {
+                return script.read_attention_page(filter, after, limit).await;
+            }
             if after.is_some() && self.lose_resume {
                 return Err(StoreError::InvalidCursor);
             }
@@ -827,6 +1005,7 @@ mod tests {
                             Box::new(ShortPages {
                                 snapshot,
                                 lose_resume,
+                                script: None,
                             }),
                         ))
                     },
@@ -878,6 +1057,7 @@ mod tests {
                             Box::new(ShortPages {
                                 snapshot,
                                 lose_resume: lose_first_resume && snapshots == 1,
+                                script: None,
                             }),
                         ))
                     },
@@ -919,6 +1099,7 @@ mod tests {
             let held = ShortPages {
                 snapshot: store.read(caller(DAEMON)).await.unwrap(),
                 lose_resume: true,
+                script: None,
             };
             let mut delivered = Vec::new();
 
@@ -1075,6 +1256,490 @@ mod tests {
             limit: usize,
         ) -> Result<orch_core::store::retries::RetryPage> {
             self.snapshot.read_retries(after, limit).await
+        }
+    }
+
+    /// Checks with one failed adapter, to show what a composition leaves alone.
+    fn checks() -> DoctorReport {
+        DoctorReport {
+            checks: vec![orch_domain::DoctorCheck {
+                name: "synthetic".into(),
+                status: orch_domain::CheckStatus::Fail,
+                detail: Some("not found".into()),
+            }],
+            adapters_ready: 0,
+            adapters_total: 1,
+        }
+    }
+
+    /// A queue session that reads one item a page.
+    async fn session(
+        store: &dyn Storage,
+        project: &str,
+        at: i64,
+    ) -> Result<(i64, Box<ShortPages>)> {
+        let pages = ShortPages {
+            snapshot: store.read(caller(project)).await?,
+            lose_resume: false,
+            script: None,
+        };
+        Ok((at, Box::new(pages)))
+    }
+
+    /// A session of `project` whose attention pages come from `script`.
+    async fn scripted_session(
+        script: &Arc<Scripted>,
+        project: &str,
+        at: i64,
+    ) -> Result<(i64, Box<ShortPages>)> {
+        let (at, mut pages) = session(&FakeStorage::default(), project, at).await?;
+        pages.script = Some(script.clone());
+        Ok((at, pages))
+    }
+
+    /// Project `p1`'s queue read at time 10, then the daemon's at time 20.
+    async fn composed(store: &dyn Storage) -> Composed {
+        compose(
+            checks(),
+            "p1",
+            async || session(store, "p1", 10).await,
+            async || session(store, DAEMON, 20).await,
+        )
+        .await
+    }
+
+    fn queue(
+        observed_at: i64,
+        found: OpenItems,
+        retry_deletions: u64,
+        listed: Vec<(u64, AttentionFacts)>,
+    ) -> QueueReading {
+        QueueReading {
+            observed_at,
+            found,
+            retry_deletions,
+            listed,
+        }
+    }
+
+    fn assert_composed(
+        result: Composed,
+        project: QueueReading,
+        daemon: QueueReading,
+        fails: bool,
+        backend: &str,
+    ) {
+        assert_eq!(result.report, checks(), "{backend}");
+        assert_eq!(result.fails(), fails, "{backend}");
+        let queues = result.attention.unwrap();
+        assert_eq!(queues.project, project, "{backend}");
+        assert_eq!(queues.daemon, daemon, "{backend}");
+    }
+
+    #[tokio::test]
+    async fn composed_doctor_fails_only_while_a_blocking_item_is_open() {
+        for backend in ["file", "sqlite"] {
+            let fixture = Fixture::new(backend).await;
+            let store = fixture.storage.as_ref();
+            let warnings = vec![(1, dispatch_off()), (2, stranded("run_1"))];
+            let project = || queue(10, found(2, 0), 0, warnings.clone());
+            open(store, "p1", vec![dispatch_off(), stranded("run_1")]).await;
+            acknowledge(store, "p1", 2).await;
+            assert_composed(
+                composed(store).await,
+                project(),
+                queue(20, found(0, 0), 0, vec![]),
+                false,
+                backend,
+            );
+
+            // Each queue counts its own ids, and both daemon pages are counted.
+            open(store, DAEMON, vec![data_directory(), workspaces("p1")]).await;
+            acknowledge(store, DAEMON, 1).await;
+            assert_composed(
+                composed(store).await,
+                project(),
+                queue(
+                    20,
+                    found(2, 2),
+                    0,
+                    vec![(1, data_directory()), (2, workspaces("p1"))],
+                ),
+                true,
+                backend,
+            );
+
+            resolve_disk(store, 1).await;
+            assert_composed(
+                composed(store).await,
+                project(),
+                queue(20, found(1, 1), 0, vec![(2, workspaces("p1"))]),
+                true,
+                backend,
+            );
+
+            resolve_disk(store, 2).await;
+            assert_composed(
+                composed(store).await,
+                project(),
+                queue(20, found(0, 0), 0, vec![]),
+                false,
+                backend,
+            );
+        }
+    }
+
+    fn retry_deleted(n: u32) -> AttentionFacts {
+        AttentionFacts::RetryDiagnosticDeleted {
+            task: format!("tsk_{n}"),
+            route: RetryDeletionRoute::LocalClaim,
+            due_at: 0,
+            gate: DeadlineGate::Elapsed,
+            class: DiagnosticClass::Damaged,
+            operation: RetryOperation::Claim {
+                run: format!("run_{n}"),
+                attempt: 1,
+                epoch: 1,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn composed_doctor_counts_every_retry_report_and_lists_twenty() {
+        for backend in ["file", "sqlite"] {
+            let fixture = Fixture::new(backend).await;
+            let store = fixture.storage.as_ref();
+            // Ids 1 to 23: a warning, 21 reports, another warning.
+            let mut facts = vec![dispatch_off()];
+            facts.extend((2..=22).map(retry_deleted));
+            facts.push(stranded("run_1"));
+            open(store, "p1", facts.clone()).await;
+            open(store, "p2", vec![retry_deleted(99)]).await;
+            let expect = |ids: Vec<u64>| -> Vec<_> {
+                ids.into_iter()
+                    .map(|id| (id, facts[id as usize - 1].clone()))
+                    .collect()
+            };
+            let daemon = || queue(20, found(0, 0), 0, vec![]);
+
+            assert_composed(
+                composed(store).await,
+                queue(10, found(23, 0), 21, expect((1..=21).chain([23]).collect())),
+                daemon(),
+                false,
+                backend,
+            );
+
+            // Its acknowledgement resolves a report, leaving exactly twenty.
+            acknowledge(store, "p1", 2).await;
+            assert_composed(
+                composed(store).await,
+                queue(
+                    10,
+                    found(22, 0),
+                    20,
+                    expect([1].into_iter().chain(3..=23).collect()),
+                ),
+                daemon(),
+                false,
+                backend,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn composed_doctor_holds_one_page_of_other_items_and_counts_the_rest() {
+        let store = FakeStorage::default();
+        let total = MAX_ATTENTION_PAGE as u64 + 1;
+        let facts = (1..=total).map(|n| stranded(&format!("run_{n}"))).collect();
+        open(&store, "p1", facts).await;
+
+        let queues = composed(&store).await.attention.unwrap();
+
+        assert_eq!(queues.project.found, found(total, 0));
+        assert!(queues.project.listed.iter().map(|(id, _)| *id).eq(1..total));
+    }
+
+    /// A composition over one script per queue, and how often each was asked
+    /// for a snapshot. Times count the daemon's snapshots from 1.
+    async fn composed_from(
+        project: &Arc<Scripted>,
+        daemon: &Arc<Scripted>,
+    ) -> (Composed, usize, usize) {
+        let (mut projects, mut daemons) = (0_usize, 0_usize);
+        let result = compose(
+            checks(),
+            "p1",
+            async || {
+                projects += 1;
+                scripted_session(project, "p1", 0).await
+            },
+            async || {
+                daemons += 1;
+                scripted_session(daemon, DAEMON, daemons as i64).await
+            },
+        )
+        .await;
+        (result, projects, daemons)
+    }
+
+    #[tokio::test]
+    async fn a_queue_that_cannot_be_read_fails_composed_doctor_and_keeps_its_checks() {
+        let first = |project: &str, facts| page(vec![row(1, facts)], next(project, 1));
+        let late = || Err(StoreError::CounterExhausted);
+        let empty = || page(vec![], None);
+        let cases = [
+            (
+                "project fails after an item",
+                vec![first("p1", dispatch_off()), late()],
+                vec![],
+                (1, 0),
+            ),
+            (
+                "daemon fails after a blocker",
+                vec![empty()],
+                vec![first(DAEMON, data_directory()), late()],
+                (1, 1),
+            ),
+        ];
+        for (case, project, daemon, asked) in cases {
+            let project = Arc::new(Scripted::new(project));
+            let daemon = Arc::new(Scripted::new(daemon));
+
+            let (result, projects, daemons) = composed_from(&project, &daemon).await;
+
+            assert_eq!(result.report, checks(), "{case}");
+            assert!(result.fails(), "{case}");
+            assert!(
+                matches!(result.attention, Err(StoreError::CounterExhausted)),
+                "{case}: {:?}",
+                result.attention
+            );
+            assert_eq!((projects, daemons), asked, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_composition_reports_the_completed_attempt() {
+        let project = Arc::new(Scripted::new([page(vec![], None)]));
+        let mut pages: Vec<_> = lost_after(1).into();
+        pages.push(page(vec![row(9, workspaces("p9"))], None));
+        let daemon = Arc::new(Scripted::new(pages));
+
+        let (result, _, daemons) = composed_from(&project, &daemon).await;
+
+        assert_eq!(daemons, 2);
+        assert_eq!(
+            result.attention.unwrap().daemon,
+            queue(2, found(1, 1), 0, vec![(9, workspaces("p9"))])
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_doctor_refuses_one_queue_given_for_the_other() {
+        let store = FakeStorage::default();
+        open(&store, DAEMON, vec![data_directory()]).await;
+        for (case, project, daemon) in [
+            ("a project as the daemon", "p1", "p2"),
+            ("the daemon as a project", DAEMON, DAEMON),
+        ] {
+            let result = compose(
+                checks(),
+                "p1",
+                async || session(&store, project, 0).await,
+                async || session(&store, daemon, 0).await,
+            )
+            .await;
+
+            assert!(result.fails(), "{case}");
+            assert!(
+                matches!(result.attention, Err(StoreError::InvalidAttention(_))),
+                "{case}: {:?}",
+                result.attention
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_composition_gives_no_result() {
+        let project = Arc::new(Scripted::new([page(vec![], None)]));
+        let daemon = Arc::new(
+            Scripted::new([page(vec![row(1, data_directory())], next(DAEMON, 1))]).then_pending(),
+        );
+
+        assert!(composed_from(&project, &daemon).now_or_never().is_none());
+        assert_eq!(daemon.requests.lock().unwrap().len(), 2);
+    }
+
+    fn assert_refused(result: &Composed, case: &str) {
+        assert_eq!(result.report, checks(), "{case}");
+        assert!(result.fails(), "{case}");
+        assert!(
+            matches!(result.attention, Err(StoreError::InvalidAttention(_))),
+            "{case}: {:?}",
+            result.attention
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_doctor_refuses_the_queue_of_a_foreign_project() {
+        for backend in ["file", "sqlite"] {
+            let fixture = Fixture::new(backend).await;
+            let store = fixture.storage.as_ref();
+            // Its facts name no project, so only the session can tell.
+            open(store, "p2", vec![stranded("run_1"), stranded("run_2")]).await;
+            for (case, trusted, project) in [
+                ("another project", "p1", "p2"),
+                ("no trusted project", DAEMON, DAEMON),
+            ] {
+                let result = compose(
+                    checks(),
+                    trusted,
+                    async || session(store, project, 10).await,
+                    async || session(store, DAEMON, 20).await,
+                )
+                .await;
+                assert_refused(&result, &format!("{backend}: {case}"));
+            }
+
+            // A restart takes a new session, which is checked like the first.
+            open(store, "p1", vec![stranded("run_3"), stranded("run_4")]).await;
+            let mut attempts = 0;
+            let result = compose(
+                checks(),
+                "p1",
+                async || {
+                    attempts += 1;
+                    let first = attempts == 1;
+                    let (at, mut pages) =
+                        session(store, if first { "p1" } else { "p2" }, 10).await?;
+                    pages.lose_resume = first;
+                    Ok((at, pages))
+                },
+                async || session(store, DAEMON, 20).await,
+            )
+            .await;
+            assert_eq!(attempts, 2, "{backend}");
+            assert_refused(&result, &format!("{backend}: restart"));
+        }
+    }
+
+    /// `total` warnings of project `p1`, in full pages and one shorter last one.
+    fn warnings(total: u64) -> Arc<Scripted> {
+        let mut pages = Vec::new();
+        let mut first = 1;
+        while first <= total {
+            let last = total.min(first + MAX_ATTENTION_PAGE as u64 - 1);
+            let rows = (first..=last)
+                .map(|id| row(id, stranded(&format!("run_{id}"))))
+                .collect();
+            let more =
+                (last < total).then(|| AttentionCursor::after("p1", AttentionFilter::Open, last));
+            pages.push(page(rows, more));
+            first = last + 1;
+        }
+        Arc::new(Scripted::new(pages))
+    }
+
+    // The paused clock keeps a slow host from reaching the deadline first.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_past_the_scan_budget_gives_no_count() {
+        for (total, within) in [(MAX_SCANNED_ITEMS, true), (MAX_SCANNED_ITEMS + 1, false)] {
+            let daemon = Arc::new(Scripted::new([page(vec![], None)]));
+
+            let (result, _, daemons) = composed_from(&warnings(total), &daemon).await;
+
+            assert_eq!(result.fails(), !within, "{total}");
+            match result.attention {
+                Ok(queues) => {
+                    assert!(within, "{total} items were read");
+                    assert_eq!(queues.project.found, found(total, 0));
+                }
+                Err(error) => {
+                    assert!(!within, "{total}: {error:?}");
+                    assert!(matches!(error, StoreError::Backend(_)), "{error:?}");
+                    assert_eq!(daemons, 0, "nothing is read after a refused walk");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn twenty_of_many_retry_reports_are_listed_and_all_are_counted() {
+        let total = 2 * MAX_ATTENTION_PAGE as u64 + 500;
+        let rows = |from: u64, to: u64| (from..=to).map(|id| row(id, retry_deleted(id as u32)));
+        let project = Arc::new(Scripted::new([
+            page(rows(1, 1000).collect(), next("p1", 1000)),
+            page(rows(1001, 2000).collect(), next("p1", 2000)),
+            page(rows(2001, total).collect(), None),
+        ]));
+        let daemon = Arc::new(Scripted::new([page(vec![], None)]));
+
+        let (result, ..) = composed_from(&project, &daemon).await;
+
+        let queue = result.attention.unwrap().project;
+        assert_eq!(queue.found, found(total, 0));
+        assert_eq!(queue.retry_deletions, total);
+        assert!(queue.listed.iter().map(|(id, _)| *id).eq(1..=20));
+    }
+
+    #[tokio::test]
+    async fn an_item_that_is_not_open_refuses_the_reading() {
+        let mut resolved = row(1, data_directory());
+        resolved.resolution = Some(Resolution {
+            reason: ResolutionReason::DiskSpaceRecovered,
+            at: 1,
+        });
+        let project = Arc::new(Scripted::new([page(vec![], None)]));
+        let daemon = Arc::new(Scripted::new([page(vec![resolved], None)]));
+
+        let (result, ..) = composed_from(&project, &daemon).await;
+
+        assert_refused(&result, "resolved");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_that_never_answers_ends_at_the_deadline() {
+        let project = Arc::new(Scripted::new([]).then_pending());
+        let daemon = Arc::new(Scripted::new([]));
+        let started = tokio::time::Instant::now();
+
+        let (result, ..) = tokio::time::timeout(2 * READ_LIMIT, composed_from(&project, &daemon))
+            .await
+            .expect("the reading has a deadline of its own");
+
+        // The timer rounds up to its next millisecond.
+        let waited = started.elapsed();
+        assert!(waited >= READ_LIMIT && waited - READ_LIMIT < Duration::from_millis(2));
+        assert_eq!(result.report, checks());
+        assert!(result.fails());
+        assert!(matches!(result.attention, Err(StoreError::Backend(_))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_queues_share_one_deadline() {
+        for (seconds, within) in [(2, true), (3, false)] {
+            let wait = Duration::from_secs(seconds);
+            // Each source is ready on the poll that ends it, as a store that
+            // never yields is, so the elapsed time is checked after the walks.
+            let store = FakeStorage::default();
+
+            let result = compose(
+                checks(),
+                "p1",
+                async || {
+                    tokio::time::advance(wait).await;
+                    session(&store, "p1", 10).await
+                },
+                async || {
+                    tokio::time::advance(wait).await;
+                    session(&store, DAEMON, 20).await
+                },
+            )
+            .await;
+
+            assert_eq!(result.fails(), !within, "{seconds} s each");
+            assert_eq!(result.attention.is_ok(), within, "{seconds} s each");
         }
     }
 

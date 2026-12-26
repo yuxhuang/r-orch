@@ -9,6 +9,9 @@ use serde::Serialize;
 
 use crate::output::{Color, Icon, Styles};
 
+#[allow(dead_code, reason = "inactive until doctor.run carries a reading")]
+mod attention;
+
 /// The printed shape of a report: camelCase here, unlike
 /// every stored entity, and this is the only place that matters.
 #[derive(Debug, Serialize)]
