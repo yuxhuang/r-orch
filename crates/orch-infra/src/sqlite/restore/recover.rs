@@ -68,7 +68,21 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         &|read, observed| classify(&marker, read, observed),
     )?;
 
-    // Check every eligible name before removing any. Never read their bytes.
+    let temporaries = temporaries(root)?;
+    Ok(Some(Admitted {
+        root,
+        command,
+        marker,
+        route,
+        temporaries,
+    }))
+}
+
+type Temporaries = Vec<(OsString, EntryIdentity)>;
+
+/// The temporary marker files that recovery may remove. Every eligible name is
+/// checked before any is removed. Their bytes are never read.
+fn temporaries(root: &ConfinedDir) -> Result<Temporaries> {
     let mut temporaries = Vec::new();
     for name in root.list()? {
         if name.to_str().is_some_and(is_temporary)
@@ -77,13 +91,7 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
             temporaries.push((name, EntryIdentity::of(&file)?));
         }
     }
-    Ok(Some(Admitted {
-        root,
-        command,
-        marker,
-        route,
-        temporaries,
-    }))
+    Ok(temporaries)
 }
 
 /// The bytes at the standing marker's name, one more than the bound at most.
@@ -194,12 +202,23 @@ pub(super) fn clear_at(data: &DataDir, admitted: Admitted<'_>, gate: Gate<'_>) -
         return Err(refused("recovery observations changed after admission"));
     }
 
+    remove_temporaries(root, admitted.temporaries, gate)
+}
+
+/// An admitted recovery's first change to restore state: sync the data
+/// directory, remove the temporary marker files that were checked and are
+/// still the same, and sync it again, even when there were none.
+fn remove_temporaries(
+    root: &ConfinedDir,
+    temporaries: Temporaries,
+    gate: Gate<'_>,
+) -> Result<usize> {
     // What admission read may not be durable yet. Nothing changes until it is.
     gate(Step::Sync(root.as_fd()))?;
     root.sync()?;
 
-    let count = admitted.temporaries.len();
-    for (name, identity) in admitted.temporaries {
+    let count = temporaries.len();
+    for (name, identity) in temporaries {
         let file = own_file(root, &name)?
             .ok_or_else(|| refused(format_args!("temporary marker changed: {name:?}")))?;
         if EntryIdentity::of(&file)? != identity {

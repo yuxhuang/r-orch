@@ -5,8 +5,11 @@
 //! admit nothing. A caller that acts on them still owes, under the data
 //! directory lock, the holder record before them and the syncs that come before
 //! any change. [`writer`] writes the recovery record and nothing else.
+//! [`resume`] keeps that order for a restart of `--continue`, up to its first
+//! restore action.
 pub(in crate::sqlite::restore) mod binding;
 pub(in crate::sqlite::restore) mod record;
+pub(in crate::sqlite::restore) mod resume;
 mod retained;
 pub(in crate::sqlite::restore) mod writer;
 
