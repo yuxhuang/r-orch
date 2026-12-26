@@ -1,0 +1,1 @@
+The inactive protocol 3 reply code also answers `goal.progress` and `team.for_agent` over stored rows, within the same 96 MiB bound as the other reads; an agent in several active teams gets the first in team-list order. Protocol 2 is unchanged.

@@ -1,6 +1,7 @@
 //! Bounded protocol 3 read replies at the dispatcher (issue 1091; spec R9, R10,
-//! R49, R97), inactive: every get and list over SQLite, at and around the frame
-//! bound, through parts, and up to the streamed ceiling.
+//! R49, R97), inactive: every get and list over SQLite, `goal.progress` and
+//! `team.for_agent`, at and around the frame bound, through parts, and up to the
+//! streamed ceiling.
 //!
 //! The bound is on the encoded frame without its LF. Cases named `P…` follow the
 //! check matrix of the issue.
@@ -946,6 +947,13 @@ async fn p12_a_refused_principal_learns_nothing_of_a_row() {
                 .unwrap_err(),
         );
     }
+    for (op, args) in [
+        ("goal.progress", json!({"id": "r1"})),
+        ("team.for_agent", json!({"agent_id": "r1"})),
+    ] {
+        let request = request(op, args, 7);
+        refused(get_as(&Unread, &outsider, &request, SEQ).await.unwrap_err());
+    }
 }
 
 // -- the ceiling ------------------------------------------------------------
@@ -1124,7 +1132,8 @@ fn check_ceiling_reply(reply: &ReadReply) {
 }
 
 /// A value SQLite stored and read back is answered in parts when its body is
-/// exactly at the ceiling. One encoded byte more, in as many stored bytes, is
+/// exactly at the ceiling. The page that holds only that row is over it, by the
+/// envelope of the page. One encoded byte more, in as many stored bytes, is
 /// refused by name: the counted page before it is whole, and the resumed list
 /// and the point read answer alike.
 #[tokio::test]
@@ -1148,6 +1157,35 @@ async fn p6_sqlite_context_refuses_an_over_ceiling_value_by_name() {
         &get_as(&db.storage, &me(), &get, SEQ)
             .await
             .expect("a body at the ceiling is answered"),
+    );
+    let refusal = (
+        ErrorCode::General,
+        1,
+        Execution::NotExecuted,
+        "context k2: the result is more than the 100663296-byte local transport bound",
+    );
+
+    // Still at revision 1: the row is at the ceiling, and `{"items":[` with
+    // `],"total":2}` puts its page 22 bytes over.
+    let early = answer(
+        &list_as(&db.storage, &me(), &list("context.list", 1, None))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(ids(&early.result), ["k1"]);
+    let cursor = early.result["next_cursor"].as_str().unwrap();
+    let next = list("context.list", 1, Some(cursor));
+    let Err(page) = list_as(&db.storage, &me(), &next).await else {
+        panic!("a page was answered over the ceiling");
+    };
+    assert_eq!(
+        (
+            page.code,
+            page.exit_code,
+            page.execution,
+            page.message.as_str()
+        ),
+        refusal
     );
 
     let replacement = context_row("k2", over);
@@ -1182,12 +1220,6 @@ async fn p6_sqlite_context_refuses_an_over_ceiling_value_by_name() {
     let Err(point) = get_as(&db.storage, &me(), &get, SEQ).await else {
         panic!("the point read answered over the ceiling");
     };
-    let refusal = (
-        ErrorCode::General,
-        1,
-        Execution::NotExecuted,
-        "context k2: the result is more than the 100663296-byte local transport bound",
-    );
     for error in [resumed, point] {
         assert_eq!(
             (
@@ -1428,5 +1460,239 @@ async fn a_streamed_entity_decodes_as_the_stored_domain_value() {
     let got = answer(&get_as(&db.storage, &me(), &request, SEQ).await.unwrap());
     let team: Team = serde_json::from_value(got.result).unwrap();
     assert_eq!(Entity::Team(Box::new(team)), stored);
+    db.storage.close().await.unwrap();
+}
+
+// -- goal.progress and team.for_agent ---------------------------------------
+
+/// The progress note of `goal`.
+fn note(goal: &str, text: &str) -> Entity {
+    context_row(&format!("{goal}-progress"), text.into())
+}
+
+async fn progress<S: Storage + ?Sized>(storage: &S, goal: &str) -> Result<ReadReply, ErrorBody> {
+    let request = request("goal.progress", json!({"id": goal}), 7);
+    get_as(storage, &me(), &request, SEQ).await
+}
+
+/// `goal.progress` is the live note or `null`, as protocol 2 answers it: the
+/// goal itself is not looked up.
+#[tokio::test]
+async fn goal_progress_returns_the_live_note_or_null() {
+    let mut old = note("goal_2", "stale");
+    let Entity::Context(entry) = &mut old else {
+        unreachable!("a context row")
+    };
+    entry.expires_at = Some("2000-01-01T00:00:00.000Z".into());
+    let db = db(vec![note("goal_1", "half way"), old]).await;
+    for (goal, expected) in [
+        ("goal_1", json!("half way")),
+        ("goal_2", Value::Null),
+        ("goal_3", Value::Null),
+    ] {
+        let got = answer(&progress(&db.storage, goal).await.unwrap());
+        assert_eq!(got.result, expected, "{goal}");
+    }
+    db.storage.close().await.unwrap();
+}
+
+/// The frame bound is on the encoded note, and over it the note goes in parts.
+#[tokio::test]
+async fn goal_progress_is_one_frame_up_to_the_bound_on_encoded_bytes() {
+    const PROBE: usize = 70_000;
+    for (special, width) in [("a", 1), ("\"", 2), ("\u{1}", 6), ("é", 2), ("𝄞", 4)] {
+        let db = db(vec![note("goal_0", &"a".repeat(PROBE))]).await;
+        let read = async |goal: &str| answer(&progress(&db.storage, goal).await.unwrap());
+        let room = PROBE + MAX_FRAME_BYTES - one_line(&read("goal_0").await);
+        for (goal, encoded) in [("goal_1", room - 1), ("goal_2", room), ("goal_3", room + 1)] {
+            let text = special.repeat(encoded / width) + &"a".repeat(encoded % width);
+            create(&db.storage, vec![note(goal, &text)]).await;
+            let got = read(goal).await;
+            assert_eq!(got.result, json!(text), "{special:?} {goal}");
+            assert_eq!(got.parts.is_some(), encoded > room, "{special:?} {goal}");
+            if encoded == room {
+                assert_eq!(one_line(&got), MAX_FRAME_BYTES, "{special:?}");
+            }
+        }
+        db.storage.close().await.unwrap();
+    }
+}
+
+/// A note whose body is at the ceiling is answered whole. One encoded byte
+/// more, in as many stored bytes, is refused by the goal's name.
+#[tokio::test]
+async fn goal_progress_over_the_ceiling_is_refused_by_name() {
+    // Two quotes around the control characters and four bytes of text.
+    let value = |tail: &str| "\u{1}".repeat((CEILING - 2) / 6) + tail;
+    let (exact, over) = (value("aaaa"), value("aaa\""));
+    assert_eq!(exact.len(), over.len());
+    assert_eq!(serde_json::to_string(&exact).unwrap().len(), CEILING);
+    assert_eq!(serde_json::to_string(&over).unwrap().len(), CEILING + 1);
+
+    let db = db(vec![note("goal_1", &exact), note("goal_2", &over)]).await;
+    let got = answer(&progress(&db.storage, "goal_1").await.unwrap());
+    assert!(got.parts.is_some());
+    // `assert_eq!` would print the note.
+    assert!(
+        got.result.as_str() == Some(exact.as_str()),
+        "the note is not whole"
+    );
+
+    let Err(error) = progress(&db.storage, "goal_2").await else {
+        panic!("a note was answered over the ceiling");
+    };
+    assert_eq!(
+        (
+            error.code,
+            error.exit_code,
+            error.execution,
+            error.message.as_str()
+        ),
+        (
+            ErrorCode::General,
+            1,
+            Execution::NotExecuted,
+            "goal goal_2: the result is more than the 100663296-byte local transport bound"
+        )
+    );
+    db.storage.close().await.unwrap();
+}
+
+fn team_value(
+    id: &str,
+    created_at: &str,
+    status: &str,
+    members: &[&str],
+    description: &str,
+) -> Value {
+    let members: Vec<Value> = members
+        .iter()
+        .map(|agent| json!({"agent_id": agent, "role": "member", "joined_at": AT}))
+        .collect();
+    json!({
+        "id": id, "name": id, "description": description, "status": status,
+        "members": members, "task_pool": [], "lead_agent_id": "agt_0",
+        "created_at": created_at, "updated_at": AT, "config": {"auto_claim": false},
+    })
+}
+
+fn team(id: &str, created_at: &str, status: &str, members: &[&str]) -> Entity {
+    entity("team", team_value(id, created_at, status, members, "d"))
+}
+
+async fn team_for<S: Storage + ?Sized>(storage: &S, agent: &str) -> Result<ReadReply, ErrorBody> {
+    let request = request("team.for_agent", json!({"agent_id": agent}), 7);
+    get_as(storage, &me(), &request, SEQ).await
+}
+
+/// `team.for_agent` answers the first active team with the agent in the team
+/// list's default order, creation text then id, on SQLite and on the file
+/// reference.
+#[tokio::test]
+async fn team_for_agent_takes_the_first_active_team_in_list_order() {
+    const EARLY: &str = "2026-01-09T00:00:00.000Z";
+    const LATE: &str = "2026-01-11T00:00:00.000Z";
+    let rows = vec![
+        // Stored first and first by id, but created later.
+        team("tm_a", LATE, "active", &["agt_1", "agt_2"]),
+        team("tm_c", EARLY, "active", &["agt_1"]),
+        team("tm_b", EARLY, "active", &["agt_0", "agt_1"]),
+        // Earlier than every other, but not active.
+        team("tm_d", "2026-01-08T00:00:00.000Z", "disbanded", &["agt_1"]),
+        team("tm_e", EARLY, "paused", &["agt_3"]),
+    ];
+    let root = tempfile::tempdir().unwrap();
+    let file = FileStorage::new(root.path());
+    let db = db(Vec::new()).await;
+    for storage in [&db.storage as &dyn Storage, &file] {
+        create(storage, rows.clone()).await;
+        storage
+            .transaction(me(), Lane::Entities, |unit| {
+                let row = unit.get(EntityKind::Team, "tm_b")?.unwrap();
+                unit.update(row.entity, row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for (agent, expected) in [("agt_1", "tm_b"), ("agt_2", "tm_a")] {
+            let got = answer(&team_for(storage, agent).await.unwrap());
+            assert_eq!(got.result["id"], expected, "{agent}");
+            let revision = if expected == "tm_b" { 2 } else { 1 };
+            assert_eq!(got.result["revision"], revision, "{agent}");
+        }
+        for agent in ["agt_3", "agt_9"] {
+            let got = answer(&team_for(storage, agent).await.unwrap());
+            assert_eq!(got.result, Value::Null, "{agent}");
+        }
+    }
+    db.storage.close().await.unwrap();
+}
+
+/// A team past the first page of the walk is found, from one snapshot.
+#[tokio::test]
+async fn team_for_agent_walks_every_page_of_one_snapshot() {
+    let mut rows: Vec<Entity> = (0..1000)
+        .map(|n| team(&format!("tm_{n:04}"), AT, "active", &[]))
+        .collect();
+    rows.push(team("tm_9999", AT, "active", &["agt_1"]));
+    let storage = Counting::new();
+    storage
+        .inner
+        .transaction(me(), Lane::Entities, move |unit| {
+            for row in rows {
+                unit.create(row)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let got = answer(&team_for(&*storage, "agt_1").await.unwrap());
+    assert_eq!(got.result["id"], "tm_9999");
+    assert_eq!(storage.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The team found has the same ceiling, and its refusal names that team, not
+/// the agent asked about.
+#[tokio::test]
+async fn team_for_agent_over_the_ceiling_is_refused_by_the_team_name() {
+    let mut empty = team_value("tm_1", AT, "active", &["agt_1"], "");
+    empty["revision"] = json!(1);
+    // Control characters are six bytes each; ASCII takes the remainder.
+    let room = CEILING - serde_json::to_string(&empty).unwrap().len();
+    let (controls, rest) = (room / 6 - 1, room % 6 + 6);
+    let exact = "\u{1}".repeat(controls) + &"a".repeat(rest);
+    let over = "\u{1}".repeat(controls) + &"a".repeat(rest - 1) + "\"";
+    assert_eq!(exact.len(), over.len());
+
+    let db = db(vec![
+        entity("team", team_value("tm_1", AT, "active", &["agt_1"], &exact)),
+        entity("team", team_value("tm_2", AT, "active", &["agt_2"], &over)),
+    ])
+    .await;
+    let got = answer(&team_for(&db.storage, "agt_1").await.unwrap());
+    assert!(got.parts.is_some());
+    assert_eq!(got.result["id"], "tm_1");
+    assert!(
+        got.result["description"].as_str() == Some(exact.as_str()),
+        "the team is not whole"
+    );
+
+    let Err(error) = team_for(&db.storage, "agt_2").await else {
+        panic!("a team was answered over the ceiling");
+    };
+    assert_eq!(
+        (
+            error.code,
+            error.exit_code,
+            error.execution,
+            error.message.as_str()
+        ),
+        (
+            ErrorCode::General,
+            1,
+            Execution::NotExecuted,
+            "team tm_2: the result is more than the 100663296-byte local transport bound"
+        )
+    );
     db.storage.close().await.unwrap();
 }
