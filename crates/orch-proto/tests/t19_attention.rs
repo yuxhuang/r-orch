@@ -2,9 +2,9 @@ use orch_proto::bounded::BoundedVec;
 use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES, RequestFrame};
 use orch_proto::ops::{CATALOGUE, OpClass};
 use orch_proto::v3::attention::{
-    AttentionError, AttentionFrame, AttentionGetArgs, AttentionId, AttentionItem,
-    AttentionListArgs, AttentionListResult, AttentionRequest, Filter, GET_OP, LIST_OP,
-    continuation,
+    Admission, AdmissionReason, AttentionError, AttentionFrame, AttentionGetArgs, AttentionId,
+    AttentionItem, AttentionListArgs, AttentionListResult, AttentionRequest, Filter, GET_OP,
+    LIST_OP, continuation,
 };
 use orch_proto::v3::page::{Cursor, Sort};
 use orch_proto::v3::request::{RequestError, RequestFrame3};
@@ -284,12 +284,120 @@ fn attention_rows_refuse_unknown_positional_and_inconsistent_fields() {
             r#""kind":"data_directory""#,
             r#""kind":"data_directory","kind":"data_directory""#,
         ),
+        // A prose row from before typed facts has none to recover.
+        r#"{"id":1,"title":"test","detail":"test","opened_at":0,"acknowledgement":null,"resolution":null,"revision":1}"#.to_owned(),
     ] {
         assert!(
             AttentionItem::decode(body.as_bytes(), "", get(1)).is_err(),
             "{body}"
         );
     }
+}
+
+#[test]
+fn attention_resolved_rows_stay_readable_by_get_and_the_all_and_resolved_lists() {
+    for (base, scope, reason) in [
+        (DISK, "", "disk_space_recovered"),
+        (WAITING, PROJECT, "dispatch_enabled"),
+        (WAITING, PROJECT, "no_dispatchable_work"),
+    ] {
+        let mut item = row(base, 1);
+        // The opening instant is the earliest time a row can resolve.
+        let at = item["opened_at"].clone();
+        item["resolution"] = json!({"reason":reason,"at":at});
+        assert!(
+            AttentionItem::decode(item.to_string().as_bytes(), scope, get(1)).is_ok(),
+            "{item}"
+        );
+        let body = json!({"items":[item]}).to_string();
+        for (filter, listed) in [
+            (Filter::All, true),
+            (Filter::Resolved, true),
+            (Filter::Open, false),
+        ] {
+            let args = AttentionListArgs { filter, ..list() };
+            assert_eq!(
+                AttentionListResult::decode(body.as_bytes(), scope, &args).is_ok(),
+                listed,
+                "{filter:?} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn attention_results_hold_their_numeric_and_text_boundaries() {
+    let max = i64::MAX as u64;
+    for (base, scope, pointer, value, accepted) in [
+        (DISK, "", "/revision", json!(max), true),
+        (DISK, "", "/facts/floor_bytes", json!(max), true),
+        (WAITING, PROJECT, "/facts/waiting_tasks", json!(max), true),
+        (
+            WAITING,
+            PROJECT,
+            "/facts/waiting_tasks",
+            json!(max + 1),
+            false,
+        ),
+        (WAITING, PROJECT, "/facts/oldest_waiting_at", json!(5), true),
+        (STRANDED, PROJECT, "/facts/epoch", json!(max + 1), false),
+        (
+            STRANDED,
+            PROJECT,
+            "/facts/lineage",
+            json!("a".repeat(31)),
+            false,
+        ),
+        (
+            STRANDED,
+            PROJECT,
+            "/facts/lineage",
+            json!("a".repeat(33)),
+            false,
+        ),
+        (STRANDED, PROJECT, "/facts/task", json!(""), false),
+        (STRANDED, PROJECT, "/acknowledgement/at", json!(5), true),
+    ] {
+        let mut item = row(base, 1);
+        *item.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            AttentionItem::decode(item.to_string().as_bytes(), scope, get(1)).is_ok(),
+            accepted,
+            "{item}"
+        );
+    }
+
+    let args = AttentionListArgs {
+        limit: Some(1),
+        with_count: true,
+        ..list()
+    };
+    let cursor = continuation(PROJECT, Filter::Open, id(1)).unwrap();
+    for (total, accepted) in [(max, true), (max + 1, false)] {
+        let body = json!({"items":[row(STRANDED, 1)],"next_cursor":cursor,"total":total});
+        assert_eq!(
+            AttentionListResult::decode(body.to_string().as_bytes(), PROJECT, &args).is_ok(),
+            accepted,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn attention_facts_fit_the_signed_512_bytes_at_their_largest() {
+    let max = i64::MAX as u64;
+    let long = "a".repeat(128);
+    let disk = json!({"kind":"disk_floor","subject":{"kind":"project_workspaces","project":long},"free_bytes":max - 1,"floor_bytes":max});
+    let waiting =
+        json!({"kind":"dispatch_off_with_work","waiting_tasks":max,"oldest_waiting_at":max});
+    let stranded = json!({"kind":"stranded_lease","run":long,"task":long,"lineage":"a".repeat(32),"epoch":max,"task_in_progress":true,"agent_busy":false});
+    let sizes = [("", disk), (PROJECT, waiting), (PROJECT, stranded)].map(|(scope, facts)| {
+        let body = json!({"id":1,"facts":facts,"opened_at":max,"acknowledgement":null,"resolution":null,"revision":1});
+        let item = AttentionItem::decode(body.to_string().as_bytes(), scope, get(1)).unwrap();
+        serde_json::to_vec(&item.facts).unwrap().len()
+    });
+    // The plan's witness for the largest facts, inside the 512-byte column.
+    assert_eq!(sizes.into_iter().max(), Some(416));
 }
 
 #[test]
@@ -403,12 +511,201 @@ fn attention_pages_reject_wrong_filters_counts_order_and_unknown_fields() {
             items: BoundedVec::new(vec![item]).unwrap(),
             next_cursor: None,
             total: bad_total,
+            admission: None,
         };
         let args = AttentionListArgs {
             with_count: true,
             ..list()
         };
         assert!(page.encode(PROJECT, &args).is_err());
+    }
+}
+
+fn with_debt(mut body: Value, unresolved: u64) -> Value {
+    body["admission"] = json!({"reason":"restart_recovery","unresolved":unresolved});
+    body
+}
+
+#[test]
+fn attention_list_header_rides_every_page_apart_from_its_items() {
+    let all = AttentionListArgs {
+        filter: Filter::All,
+        limit: Some(2),
+        with_count: true,
+        ..list()
+    };
+    let cursor = continuation(PROJECT, Filter::All, id(10)).unwrap();
+    let later = AttentionListArgs {
+        cursor: Some(cursor.clone()),
+        ..all.clone()
+    };
+    let resolved = AttentionListArgs {
+        filter: Filter::Resolved,
+        ..list()
+    };
+    for (scope, args, body) in [
+        // Empty pages, with and without a count, in both kinds of scope.
+        (PROJECT, list(), json!({"items":[]})),
+        ("", list(), json!({"items":[]})),
+        (PROJECT, all.clone(), json!({"items":[],"total":0})),
+        // Filtered pages.
+        (PROJECT, resolved, json!({"items":[row(WAITING, 1)]})),
+        ("", list(), json!({"items":[row(DISK, 1)]})),
+        // A page of mixed kinds and states, then the page its cursor resumes.
+        (
+            PROJECT,
+            all,
+            json!({"items":[row(WAITING, 2), row(STRANDED, 10)],"next_cursor":cursor,"total":3}),
+        ),
+        (
+            PROJECT,
+            later.clone(),
+            json!({"items":[row(STRANDED, 11)],"total":3}),
+        ),
+        (PROJECT, later, json!({"items":[],"total":3})),
+    ] {
+        // A settled reply omits the member, as does one that predates it.
+        let settled =
+            AttentionListResult::decode(body.to_string().as_bytes(), scope, &args).unwrap();
+        assert_eq!(settled.admission, None, "{body}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&settled.encode(scope, &args).unwrap()).unwrap(),
+            body
+        );
+
+        let open = with_debt(body, 1);
+        let page = AttentionListResult::decode(open.to_string().as_bytes(), scope, &args).unwrap();
+        assert_eq!(
+            page.admission,
+            Some(Admission {
+                reason: AdmissionReason::RestartRecovery,
+                unresolved: 1,
+            }),
+            "{open}"
+        );
+        // Items, cursor and count are what they were without the header.
+        assert_eq!(
+            AttentionListResult {
+                admission: None,
+                ..page.clone()
+            },
+            settled
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&page.encode(scope, &args).unwrap()).unwrap(),
+            open
+        );
+    }
+}
+
+#[test]
+fn attention_list_header_leaves_page_checks_and_scope_in_force() {
+    let paged = AttentionListArgs {
+        limit: Some(1),
+        with_count: true,
+        ..list()
+    };
+    let other = continuation(OTHER, Filter::Open, id(1)).unwrap();
+    for (scope, args, body) in [
+        (PROJECT, list(), json!({"items":[row(DISK, 1)]})),
+        ("", list(), json!({"items":[row(STRANDED, 1)]})),
+        (PROJECT, list(), json!({"items":[row(WAITING, 1)]})),
+        (
+            PROJECT,
+            list(),
+            json!({"items":[row(STRANDED, 2), row(STRANDED, 1)]}),
+        ),
+        (PROJECT, paged.clone(), json!({"items":[]})),
+        (
+            PROJECT,
+            paged.clone(),
+            json!({"items":[row(STRANDED, 1)],"total":0}),
+        ),
+        (
+            PROJECT,
+            paged,
+            json!({"items":[row(STRANDED, 1)],"next_cursor":other,"total":2}),
+        ),
+        (
+            PROJECT,
+            AttentionListArgs {
+                cursor: Some(other.clone()),
+                ..list()
+            },
+            json!({"items":[]}),
+        ),
+    ] {
+        let body = with_debt(body, 1);
+        assert!(
+            AttentionListResult::decode(body.to_string().as_bytes(), scope, &args).is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn attention_list_header_refuses_malformed_values_in_both_directions() {
+    let max = i64::MAX as u64;
+    for unresolved in [1, max] {
+        let body = with_debt(json!({"items":[]}), unresolved).to_string();
+        let page = AttentionListResult::decode(body.as_bytes(), PROJECT, &list()).unwrap();
+        assert_eq!(page.admission.unwrap().unresolved, unresolved);
+    }
+    for header in [
+        "null",
+        "{}",
+        "true",
+        r#""restart_recovery""#,
+        r#"["restart_recovery",1]"#,
+        r#"{"reason":"restart_recovery"}"#,
+        r#"{"unresolved":1}"#,
+        r#"{"reason":null,"unresolved":1}"#,
+        r#"{"reason":0,"unresolved":1}"#,
+        r#"{"reason":{"restart_recovery":null},"unresolved":1}"#,
+        r#"{"reason":"RestartRecovery","unresolved":1}"#,
+        r#"{"reason":"writer_latched","unresolved":1}"#,
+        r#"{"reason":"restart_recovery","unresolved":null}"#,
+        r#"{"reason":"restart_recovery","unresolved":0}"#,
+        r#"{"reason":"restart_recovery","unresolved":-1}"#,
+        r#"{"reason":"restart_recovery","unresolved":1.0}"#,
+        r#"{"reason":"restart_recovery","unresolved":"1"}"#,
+        r#"{"reason":"restart_recovery","unresolved":9223372036854775808}"#,
+        r#"{"reason":"restart_recovery","unresolved":18446744073709551616}"#,
+        r#"{"reason":"restart_recovery","unresolved":1,"since":0}"#,
+        r#"{"reason":"restart_recovery","reason":"restart_recovery","unresolved":1}"#,
+        r#"{"reason":"restart_recovery","unresolved":1,"unresolved":1}"#,
+    ] {
+        let body = format!(r#"{{"items":[],"admission":{header}}}"#);
+        assert_eq!(
+            AttentionListResult::decode(body.as_bytes(), PROJECT, &list()),
+            Err(AttentionError::Result),
+            "{body}"
+        );
+    }
+    let header = r#""admission":{"reason":"restart_recovery","unresolved":1}"#;
+    let twice = format!(r#"{{"items":[],{header},{header}}}"#);
+    assert!(AttentionListResult::decode(twice.as_bytes(), PROJECT, &list()).is_err());
+    // The header belongs to the list reply, never to a row or the get reply.
+    let item = with_debt(row(STRANDED, 1), 1);
+    assert!(AttentionItem::decode(item.to_string().as_bytes(), PROJECT, get(1)).is_err());
+    let listed = json!({"items":[item]}).to_string();
+    assert!(AttentionListResult::decode(listed.as_bytes(), PROJECT, &list()).is_err());
+
+    for unresolved in [0, max + 1] {
+        let page = AttentionListResult {
+            items: BoundedVec::new(Vec::new()).unwrap(),
+            next_cursor: None,
+            total: None,
+            admission: Some(Admission {
+                reason: AdmissionReason::RestartRecovery,
+                unresolved,
+            }),
+        };
+        assert_eq!(
+            page.encode(PROJECT, &list()),
+            Err(AttentionError::Result),
+            "{unresolved}"
+        );
     }
 }
 
