@@ -25,6 +25,40 @@ const FORMAT: u32 = 1;
 /// Room for the ids of more than two million tasks.
 const MAX_BYTES: u64 = 64 << 20;
 
+/// The kernel boot that supplied the confirmation's device numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub(in crate::sqlite::restore) struct BootId(String);
+
+impl TryFrom<String> for BootId {
+    type Error = &'static str;
+
+    fn try_from(mut id: String) -> std::result::Result<Self, Self::Error> {
+        if !crate::clock::valid_boot_id(&id) {
+            return Err("invalid boot id");
+        }
+        id.make_ascii_lowercase();
+        Ok(Self(id))
+    }
+}
+
+impl BootId {
+    pub(in crate::sqlite::restore) fn current() -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::from_current(crate::clock::linux_boot_id())
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(refused("the current boot id is unavailable"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_current(source: io::Result<String>) -> Result<Self> {
+        let id = source.map_err(|_| refused("the current boot id is unreadable or malformed"))?;
+        Self::try_from(id).map_err(|_| refused("the current boot id is malformed"))
+    }
+}
+
 /// One filesystem object, by device and inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +73,11 @@ impl Identity {
             device: stat.st_dev,
             inode: stat.st_ino,
         }
+    }
+
+    /// Compare a current observation with one persisted at confirmation.
+    pub(super) fn matches_confirmation(self, confirmed: Self, same_boot: bool) -> bool {
+        self.inode == confirmed.inode && (!same_boot || self.device == confirmed.device)
     }
 }
 
@@ -68,6 +107,7 @@ pub(in crate::sqlite::restore) enum Expected {
 #[serde(deny_unknown_fields)]
 pub(in crate::sqlite::restore) struct Record {
     pub(in crate::sqlite::restore) format: u32,
+    pub(in crate::sqlite::restore) boot_id: BootId,
     /// With `archive_sha256`, what binds the record to its marker.
     pub(in crate::sqlite::restore) project_id: String,
     pub(in crate::sqlite::restore) archive_sha256: String,

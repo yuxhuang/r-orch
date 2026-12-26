@@ -226,21 +226,21 @@ pub(crate) fn verify_execution(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_boot_id() -> std::io::Result<String> {
+pub(crate) fn linux_boot_id() -> std::io::Result<String> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let boot = boot.trim();
-    if boot.len() != 36
-        || !boot.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-    {
+    if !valid_boot_id(boot) {
         return Err(std::io::Error::other("invalid boot identity"));
     }
     Ok(boot.to_owned())
+}
+
+pub(crate) fn valid_boot_id(boot: &str) -> bool {
+    boot.len() == 36
+        && boot.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// Linux boot elapsed time from /proc/uptime includes suspend. The session must be the storage-issued

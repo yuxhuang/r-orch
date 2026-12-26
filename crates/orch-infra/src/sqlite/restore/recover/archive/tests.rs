@@ -1,8 +1,8 @@
 //! Invented data only. No process is started and no database is opened by
 //! SQLite: the files that stand for databases are a few synthetic bytes.
 use super::{
-    binding::{Selection, Verified, verify},
-    record::{Expected, Identity, Place, Record},
+    binding::{Selection, Verified, verify, verify_with_boot},
+    record::{BootId, Expected, Identity, Place, Record},
 };
 use crate::{
     blob::BlobHash,
@@ -18,12 +18,14 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
 const PROJECT: &str = "prj_test1";
+const BOOT: &str = "01234567-89ab-4cde-8fab-0123456789ab";
+const PRIOR_BOOT: &str = "fedcba98-7654-4321-8fed-cba987654321";
 const DATABASE: &[u8] = b"synthetic installed database";
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
 const STAGING: &str = "restore-staging-0123456789abcdef0123456789abcdef";
@@ -142,6 +144,7 @@ impl Import {
         let marker = ArchiveMarker::new(restore, PROJECT, &"9a".repeat(32)).unwrap();
         let record = Record {
             format: 1,
+            boot_id: BootId::try_from(BOOT.to_owned()).unwrap(),
             project_id: PROJECT.into(),
             archive_sha256: "9a".repeat(32),
             data_dir: place(&root),
@@ -206,6 +209,14 @@ impl Import {
         file(&self.root().join(NAME), &marker.encode().unwrap(), 0o600);
     }
 
+    fn retain_manifest(&self, manifest: &[u8]) {
+        file(&self.scratch().join("input/manifest.json"), manifest, 0o600);
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&self.marker.encode().unwrap()).unwrap();
+        marker["manifest_sha256"] = digest(manifest).into();
+        self.stand(&ArchiveMarker::decode(&serde_json::to_vec(&marker).unwrap()).unwrap());
+    }
+
     fn save(&self) {
         let bytes = serde_json::to_vec(&self.record).unwrap();
         file(&self.scratch().join("record.json"), &bytes, 0o600);
@@ -214,13 +225,22 @@ impl Import {
     /// What verification gives, having changed nothing below the fixture.
     #[track_caller]
     fn run(&self, command: Command) -> std::result::Result<Verified, String> {
+        self.run_with_boot(command, Ok(BOOT.to_owned()))
+    }
+
+    #[track_caller]
+    fn run_with_boot(
+        &self,
+        command: Command,
+        boot: io::Result<String>,
+    ) -> std::result::Result<Verified, String> {
         let selection = Selection {
             data: &self.data,
             data_home: &self.data_home,
             project_dir: &self.project,
         };
         let before = snapshot(&self.base);
-        let result = verify(&selection, command);
+        let result = verify_with_boot(&selection, command, || BootId::from_current(boot));
         assert_eq!(snapshot(&self.base), before, "{command:?}");
         result
             .map(|verified| verified.expect("a standing marker"))
@@ -256,6 +276,130 @@ fn a_bound_import_is_verified_for_either_command_and_changes_nothing() {
     let back = import.passes(Command::Abandon);
     assert!(matches!(back.layout.route, Route::TurnBack(_)));
     assert!(back.drift.is_empty());
+}
+
+#[test]
+fn task_ids_roundtrip_verbatim_and_drive_adoption_without_a_sqlite_connection() {
+    let mut import = Import::new();
+    // The retained bytes contain a header and no SQLite pages or task table.
+    assert_eq!(
+        fs::metadata(import.scratch().join("input/orch.db"))
+            .unwrap()
+            .len(),
+        100,
+    );
+    import.record.task_ids = vec!["Tsk_Z".into(), "tsk_a".into(), "tsk_b".into()];
+    import.save();
+    assert_eq!(
+        import.passes(Command::Continue).record.task_ids,
+        ["Tsk_Z", "tsk_a", "tsk_b"],
+    );
+    assert_eq!(
+        import.passes(Command::Abandon).record.task_ids,
+        ["Tsk_Z", "tsk_a", "tsk_b"],
+    );
+    directory(&import.workspaces().join("tsk_z"));
+    import.refuses_both("aliases a task id");
+}
+
+fn renumbered(path: &Path) -> Identity {
+    let mut stat = nix::sys::stat::lstat(path).unwrap();
+    stat.st_dev ^= 1;
+    Identity::of(&stat)
+}
+
+#[test]
+fn only_an_earlier_boot_allows_device_renumbering() {
+    let mut import = Import::new();
+    import.publish();
+    import.record.project_record = Expected::Present(renumbered(&import.record_entry()));
+    import.record.pointer = Expected::Present(renumbered(&import.pointer_entry()));
+    import.save();
+    import.refuses(Command::Continue, "the discovery entries drifted");
+    assert_eq!(import.passes(Command::Abandon).drift, ALL);
+
+    import.record.adoptions.insert(
+        "tsk_a".into(),
+        renumbered(&import.workspaces().join("tsk_a")),
+    );
+    import.save();
+    import.refuses_both("the workspace adoptions are not the confirmed ones");
+
+    import.record.data_dir.identity = renumbered(&import.root());
+    import.record.project_dir.identity = renumbered(&import.project);
+    import.record.data_home.identity = renumbered(&import.data_home);
+    import.record.projects = renumbered(&import.data_home.join("projects"));
+    import.save();
+    import.refuses_both("the data directory is not the recorded one");
+
+    import.record.boot_id = BootId::try_from(PRIOR_BOOT.to_owned()).unwrap();
+    import.save();
+    for command in [Command::Continue, Command::Abandon] {
+        assert!(import.passes(command).drift.is_empty());
+    }
+}
+
+#[test]
+fn an_earlier_boot_still_refuses_path_inode_and_bound_content_drift() {
+    let mut import = Import::new();
+    import.record.boot_id = BootId::try_from(PRIOR_BOOT.to_owned()).unwrap();
+    import.record.project_dir.path.push_str("-different");
+    import.save();
+    import.refuses_both("the project directory is not the recorded one");
+
+    import.record.project_dir = place(&import.project);
+    let mut stat = nix::sys::stat::lstat(&import.project).unwrap();
+    stat.st_ino ^= 1;
+    import.record.project_dir.identity = Identity::of(&stat);
+    import.save();
+    import.refuses_both("the project directory is not the recorded one");
+
+    import.record.project_dir = place(&import.project);
+    import.save();
+    file(
+        &import.root().join("orch.db"),
+        b"changed installed bytes",
+        0o600,
+    );
+    import.refuses_both("the installed database is not the staged one");
+}
+
+#[test]
+fn an_unreadable_or_malformed_current_boot_id_refuses() {
+    let import = Import::new();
+    for command in [Command::Continue, Command::Abandon] {
+        let error = import
+            .run_with_boot(command, Ok("invalid".into()))
+            .unwrap_err();
+        assert!(
+            error.contains("the current boot id is malformed"),
+            "{error}"
+        );
+        let error = import
+            .run_with_boot(
+                command,
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            )
+            .unwrap_err();
+        assert!(
+            error.contains("the current boot id is unreadable or malformed"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_confirmation_boot_id_is_required_and_validated() {
+    let import = Import::new();
+    let mut record = serde_json::to_value(&import.record).unwrap();
+    assert_eq!(record["boot_id"], BOOT);
+    record["boot_id"] = serde_json::json!("01234567-89ab-4cde-8fab-0123456789ag");
+    let path = import.scratch().join("record.json");
+    file(&path, &serde_json::to_vec(&record).unwrap(), 0o600);
+    import.refuses_both("it is not one recovery record");
+    record.as_object_mut().unwrap().remove("boot_id");
+    file(&path, &serde_json::to_vec(&record).unwrap(), 0o600);
+    import.refuses_both("it is not one recovery record");
 }
 
 #[test]
@@ -366,6 +510,7 @@ fn another_destination_than_the_recorded_one_is_refused() {
     fs::rename(import.root(), &locked).unwrap();
     directory(&import.root());
     import.record.data_dir = place(&import.root());
+    import.record.boot_id = BootId::try_from(PRIOR_BOOT.to_owned()).unwrap();
     let bytes = serde_json::to_vec(&import.record).unwrap();
     file(&locked.join("archive-recovery/record.json"), &bytes, 0o600);
     import.refuses_both("the data directory is not the recorded one");
@@ -432,6 +577,78 @@ fn a_retained_input_other_than_the_verified_one_is_refused() {
         let import = Import::new();
         change(&import.scratch().join("input"));
         import.refuses_both(reason);
+    }
+}
+
+#[test]
+fn retained_input_refuses_linked_manifest_and_payload_even_with_matching_bytes() {
+    for name in ["manifest.json", "orch.db"] {
+        let import = Import::new();
+        let path = import.scratch().join("input").join(name);
+        let outside = import.base.join("outside");
+        fs::rename(&path, &outside).unwrap();
+        symlink(&outside, &path).unwrap();
+        for command in [Command::Continue, Command::Abandon] {
+            assert!(import.run(command).is_err(), "{name}: {command:?}");
+        }
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&outside, &path).unwrap();
+        for command in [Command::Continue, Command::Abandon] {
+            assert!(import.run(command).is_err(), "{name}: {command:?}");
+        }
+    }
+}
+
+#[test]
+fn retained_database_header_must_match_the_digest_bound_schema() {
+    let import = Import::new();
+    let input = import.scratch().join("input");
+    let path = input.join("orch.db");
+    let mut header = fs::read(&path).unwrap();
+    header[60..64].copy_from_slice(&0_u32.to_be_bytes());
+    file(&path, &header, 0o600);
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "kind": "full",
+        "schema_version": SCHEMA_VERSION,
+        "files": [{"name": "orch.db", "size": header.len(), "sha256": digest(&header)}],
+    }))
+    .unwrap();
+    import.retain_manifest(&manifest);
+    import.refuses_both("the retained input does not match its manifest");
+}
+
+#[test]
+fn retained_blob_is_checked_without_following_a_shard_link() {
+    let import = Import::new();
+    let input = import.scratch().join("input");
+    let header = fs::read(input.join("orch.db")).unwrap();
+    let blob = b"synthetic retained blob";
+    let hash = digest(blob);
+    let first = format!("blobs/sha256/{}", &hash[..2]);
+    let second = format!("{first}/{}", &hash[2..4]);
+    let leaf = format!("{second}/{hash}");
+    directory(&input.join(&first));
+    directory(&input.join(&second));
+    file(&input.join(&leaf), blob, 0o600);
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "kind": "full",
+        "schema_version": SCHEMA_VERSION,
+        "files": [
+            {"name": "orch.db", "size": header.len(), "sha256": digest(&header)},
+            {"name": leaf, "size": blob.len(), "sha256": hash},
+        ],
+    }))
+    .unwrap();
+    import.retain_manifest(&manifest);
+    import.passes(Command::Continue);
+    file(&input.join(&leaf), b"different retained blob", 0o600);
+    import.refuses_both("the retained input does not match its manifest");
+    file(&input.join(&leaf), blob, 0o600);
+    let outside = import.base.join("outside-shard");
+    fs::rename(input.join(&second), &outside).unwrap();
+    symlink(&outside, input.join(&second)).unwrap();
+    for command in [Command::Continue, Command::Abandon] {
+        assert!(import.run(command).is_err(), "{command:?}");
     }
 }
 
