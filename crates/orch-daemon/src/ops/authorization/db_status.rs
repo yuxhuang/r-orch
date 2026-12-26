@@ -12,6 +12,8 @@ use super::session::{Authenticated, Served, enter};
 use super::{Authority, DaemonOperation, Subject};
 use crate::ops::OpContext;
 
+pub(crate) mod reply;
+
 /// The owner the schema seeds and the importer writes as.
 const LOCAL_OWNER: &str = "local_owner";
 

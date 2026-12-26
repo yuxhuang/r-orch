@@ -1,0 +1,288 @@
+//! The **inactive** reply of `db.verify` behind [`DbVerifyBinding`] (T22, R73):
+//! nothing registers the operation and no connection reaches this.
+//!
+//! The walk and its bounds are storage's ([`SqliteStorage::verified_status`]);
+//! this only says in the closed wire result what the walk established. A check
+//! that is not built did not finish, so no report here is clean. The wire has no
+//! reason for an unbuilt check, and the result gives `read_failed`, as it does
+//! for any incomplete coverage without a reason. That wording is due before
+//! first use.
+
+use std::time::Instant;
+
+use orch_infra::sqlite::{
+    EpochSource as StoredSource, FindingName, RetryCheck as StoredRetryCheck, SqliteStorage,
+    VerifyCheck, VerifyFinding, VerifyOptions, VerifyReport, VerifyStop,
+};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::RequestId;
+use orch_proto::v3::db_export::Sha256Hex;
+use orch_proto::v3::db_verify::{
+    Checks, DbVerifyArgs, DbVerifyFrame, DbVerifyRequest, DbVerifyResult, DiagnosticId,
+    EpochSource, Finding, Findings, Name, RetryCheck, Stop,
+};
+use orch_proto::v3::response::OkFrame3;
+
+use super::super::refusal;
+use super::{Authority, DbVerifyBinding};
+use crate::ops::OpContext;
+use crate::ops::protocol3::read_error;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
+/// The daemon's own bounds on one verification. The request names neither.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VerifyLimits {
+    /// Ends the walk.
+    pub(crate) deadline: Instant,
+    /// The most rows or names each walk reads.
+    pub(crate) rows_per_walk: u64,
+}
+
+impl DbVerifyBinding {
+    /// Answers `request` for the served `project`. A refused call takes no commit
+    /// ordinal and reaches no storage.
+    ///
+    /// A walk that found faults or ended early is a reply that says so. An `Err`
+    /// is a call that was refused or made no report.
+    pub(crate) async fn reply(
+        &self,
+        project: &str,
+        connection: &OpContext,
+        request: DbVerifyFrame,
+        storage: &SqliteStorage,
+        limits: VerifyLimits,
+        commit_seq: impl FnOnce() -> u64,
+    ) -> Result<OkFrame3, ErrorBody> {
+        self.admit(project, connection, |authority| {
+            read(authority, request, storage, limits, commit_seq)
+        })?
+        .await
+    }
+}
+
+async fn read(
+    authority: Authority<'_>,
+    request: DbVerifyFrame,
+    storage: &SqliteStorage,
+    limits: VerifyLimits,
+    commit_seq: impl FnOnce() -> u64,
+) -> Result<OkFrame3, ErrorBody> {
+    let DbVerifyRequest::Verify(args) = request.req;
+    // Before the pin, so that the ordinal is not newer than what was walked.
+    let commit_seq = commit_seq();
+    let options = VerifyOptions {
+        quick: args.quick,
+        blobs: args.blobs,
+        deadline: limits.deadline,
+        rows_per_walk: limits.rows_per_walk,
+    };
+    // The status records of the same transaction are `db.status`'s; this result
+    // has no member for them.
+    let read = storage
+        .verified_status(authority.caller.clone(), authority.project, options)
+        .await
+        .map_err(|error| read_error(&error))?;
+    frame(request.id, commit_seq, &result(args, &read.verification)?)
+}
+
+fn frame(id: RequestId, commit_seq: u64, result: &DbVerifyResult) -> Result<OkFrame3, ErrorBody> {
+    let body = serde_json::value::to_raw_value(result).map_err(|_| unreportable())?;
+    Ok(OkFrame3::applied(id, body, commit_seq))
+}
+
+fn result(args: DbVerifyArgs, report: &VerifyReport) -> Result<DbVerifyResult, ErrorBody> {
+    let mut findings = Findings::default();
+    for finding in report.findings() {
+        // The sink keeps the overflow and settles the report as incomplete.
+        if findings.push(wire_finding(finding)).is_break() {
+            break;
+        }
+    }
+    DbVerifyResult::finish(
+        args,
+        checks(args, report.pending()),
+        findings,
+        wire_stop(report.stop())?,
+    )
+    .map_err(|_| unreportable())
+}
+
+/// The groups of the wire in which every check of the walk finished.
+fn checks(args: DbVerifyArgs, pending: &[VerifyCheck]) -> Checks {
+    let mut checks = Checks {
+        integrity: true,
+        foreign_keys: true,
+        invariants: true,
+        blobs: args.blobs,
+    };
+    for check in pending {
+        match check {
+            VerifyCheck::Integrity => checks.integrity = false,
+            VerifyCheck::ForeignKeys => checks.foreign_keys = false,
+            VerifyCheck::Leases
+            | VerifyCheck::LandingState
+            | VerifyCheck::Retries
+            | VerifyCheck::Positions
+            | VerifyCheck::BlobRegistrations
+            | VerifyCheck::TaskFoldIndexAndKeys
+            | VerifyCheck::TaskRecordsAndOrphans
+            | VerifyCheck::EntityRecordsAndOrphans => checks.invariants = false,
+            VerifyCheck::BlobNames | VerifyCheck::BlobBytes => checks.blobs = false,
+        }
+    }
+    checks
+}
+
+/// `None` leaves the result to say why its coverage is incomplete.
+fn wire_stop(stop: Option<VerifyStop>) -> Result<Option<Stop>, ErrorBody> {
+    Ok(match stop {
+        None | Some(VerifyStop::ChecksMissing) => None,
+        // Admission comes first, so a walk that refused its caller is no report.
+        Some(VerifyStop::Refused) => return Err(refusal()),
+        Some(VerifyStop::SnapshotUnavailable) => Some(Stop::SnapshotUnavailable),
+        Some(VerifyStop::SnapshotExpired) => Some(Stop::SnapshotExpired),
+        Some(VerifyStop::Cancelled) => Some(Stop::Cancelled),
+        Some(VerifyStop::IntegrityDamage) => Some(Stop::IntegrityDamage),
+        Some(VerifyStop::ReadFailed) => Some(Stop::ReadFailed),
+        Some(VerifyStop::RowLimit) => Some(Stop::RowLimit),
+        Some(VerifyStop::IndirectCounterLimit) => Some(Stop::IndirectCounterLimit),
+        Some(VerifyStop::RetryKeyLimit) => Some(Stop::RetryKeyLimit),
+        Some(VerifyStop::FindingLimit) => Some(Stop::FindingLimit),
+    })
+}
+
+/// A key that the wire cannot carry is unavailable and never echoed.
+fn wire_name(name: &FindingName) -> Name {
+    match name {
+        FindingName::Id(id) => {
+            DiagnosticId::try_from(id.clone()).map_or(Name::Unavailable, Name::Id)
+        }
+        FindingName::Sha256(hash) => {
+            Sha256Hex::try_from(hash.clone()).map_or(Name::Unavailable, Name::Sha256)
+        }
+        FindingName::Unavailable => Name::Unavailable,
+    }
+}
+
+fn wire_source(source: &StoredSource) -> EpochSource {
+    match source {
+        StoredSource::Lease => EpochSource::Lease,
+        StoredSource::Run => EpochSource::Run,
+        StoredSource::Counter => EpochSource::Counter,
+    }
+}
+
+fn wire_retry_check(check: &StoredRetryCheck) -> RetryCheck {
+    use StoredRetryCheck as Stored;
+    match check {
+        Stored::ColumnValue => RetryCheck::ColumnValue,
+        Stored::TaskKeySize => RetryCheck::TaskKeySize,
+        Stored::TaskId => RetryCheck::TaskId,
+        Stored::Attempt => RetryCheck::Attempt,
+        Stored::Deadline => RetryCheck::Deadline,
+        Stored::DocumentSize => RetryCheck::DocumentSize,
+        Stored::MissingDiagnostic => RetryCheck::MissingDiagnostic,
+        Stored::FormatVersion => RetryCheck::FormatVersion,
+        Stored::InlineSize => RetryCheck::InlineSize,
+        Stored::DocumentMembers => RetryCheck::DocumentMembers,
+        Stored::DocumentSyntax => RetryCheck::DocumentSyntax,
+        Stored::WholeHashSyntax => RetryCheck::WholeHashSyntax,
+        Stored::IndirectSize => RetryCheck::IndirectSize,
+        Stored::ChunkCount => RetryCheck::ChunkCount,
+        Stored::ChunkOrder => RetryCheck::ChunkOrder,
+        Stored::ChunkSize => RetryCheck::ChunkSize,
+        Stored::ChunkHashSyntax => RetryCheck::ChunkHashSyntax,
+        Stored::BlobRegistration => RetryCheck::BlobRegistration,
+        Stored::Other => RetryCheck::Other,
+    }
+}
+
+fn wire_finding(finding: &VerifyFinding) -> Finding {
+    use VerifyFinding as Stored;
+    match finding {
+        Stored::IntegrityDamage {} => Finding::IntegrityDamage {},
+        Stored::ForeignKey {
+            table,
+            row,
+            constraint,
+        } => Finding::ForeignKey {
+            table: wire_name(table),
+            row: wire_name(row),
+            constraint: *constraint,
+        },
+        Stored::NoMatchingRun { lease } => Finding::NoMatchingRun {
+            lease: wire_name(lease),
+        },
+        Stored::FinishedRun { lease } => Finding::FinishedRun {
+            lease: wire_name(lease),
+        },
+        Stored::UnreadableRunStatus { lease } => Finding::UnreadableRunStatus {
+            lease: wire_name(lease),
+        },
+        Stored::CounterBelowOne { task, next_epoch } => Finding::CounterBelowOne {
+            task: wire_name(task),
+            next_epoch: *next_epoch,
+        },
+        Stored::EpochBelowMinimum { source, row, epoch } => Finding::EpochBelowMinimum {
+            source: wire_source(source),
+            row: wire_name(row),
+            epoch: *epoch,
+        },
+        Stored::EpochAtOrAboveNext {
+            source,
+            row,
+            epoch,
+            next_epoch,
+        } => Finding::EpochAtOrAboveNext {
+            source: wire_source(source),
+            row: wire_name(row),
+            epoch: *epoch,
+            next_epoch: *next_epoch,
+        },
+        Stored::UnreadableIdentity { source, row } => Finding::UnreadableIdentity {
+            source: wire_source(source),
+            row: wire_name(row),
+        },
+        Stored::UnreadableEpoch { source, row } => Finding::UnreadableEpoch {
+            source: wire_source(source),
+            row: wire_name(row),
+        },
+        Stored::DoneWithoutLandingState { task } => Finding::DoneWithoutLandingState {
+            task: wire_name(task),
+        },
+        Stored::InvalidRetryRow {
+            task,
+            check,
+            key_bytes,
+        } => Finding::InvalidRetryRow {
+            task: wire_name(task),
+            check: wire_retry_check(check),
+            key_bytes: *key_bytes,
+        },
+        Stored::HeaderlessRetryChunk { task, ordinal } => Finding::HeaderlessRetryChunk {
+            task: wire_name(task),
+            ordinal: *ordinal,
+        },
+        Stored::OrphanRetryChunk { task, ordinal } => Finding::OrphanRetryChunk {
+            task: wire_name(task),
+            ordinal: *ordinal,
+        },
+        Stored::OversizedRetryChunkKey { bytes, ordinal } => Finding::OversizedRetryChunkKey {
+            // A stored length, so never negative.
+            bytes: bytes.unsigned_abs(),
+            ordinal: *ordinal,
+        },
+        Stored::StrayBlobName {} => Finding::StrayBlobName {},
+    }
+}
+
+/// A report that the closed result cannot carry.
+fn unreportable() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::General,
+        "database verification cannot be reported",
+        Execution::NotExecuted,
+    )
+}
