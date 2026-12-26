@@ -22,6 +22,8 @@ mod read_context_reply;
 
 #[allow(dead_code, reason = "db.export is inactive until it is registered")]
 pub(crate) mod db_export;
+#[allow(dead_code, reason = "db.query is inactive until it is registered")]
+pub(crate) mod db_query;
 #[allow(dead_code, reason = "db.status is inactive until it is registered")]
 pub(crate) mod db_status;
 #[allow(dead_code, reason = "db.verify is inactive until it is registered")]
@@ -64,6 +66,8 @@ pub enum DaemonOperation {
     ReadDbStatus,
     /// The owner's verification of the database (R73).
     ReadDbVerify,
+    /// The owner's statement over the diagnostic views (R74).
+    ReadDbQuery,
     /// The owner's export of the database to a file (R80).
     ExportDatabase,
 }
@@ -250,6 +254,7 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::ReadMetrics
             | Port::ReadDbStatus
             | Port::ReadDbVerify
+            | Port::ReadDbQuery
             | Port::ExportDatabase,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
@@ -347,6 +352,7 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
                     | DaemonOperation::ReadMetrics
                     | DaemonOperation::ReadDbStatus
                     | DaemonOperation::ReadDbVerify
+                    | DaemonOperation::ReadDbQuery
             );
             if matches!(session.caller.kind, CallerKind::Mcp | CallerKind::Agent)
                 || (session.mode == SessionMode::ReadOnly && !reads)

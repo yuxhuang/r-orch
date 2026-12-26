@@ -246,6 +246,7 @@ const DAEMON_OPERATIONS: &[(DaemonOperation, bool)] = &[
     (DaemonOperation::ReadMetrics, false),
     (DaemonOperation::ReadDbStatus, false),
     (DaemonOperation::ReadDbVerify, false),
+    (DaemonOperation::ReadDbQuery, false),
     (DaemonOperation::ExportDatabase, false),
 ];
 
@@ -545,6 +546,7 @@ fn a_read_only_session_changes_nothing_through_a_port_operation() {
                 | DaemonOperation::ReadMetrics
                 | DaemonOperation::ReadDbStatus
                 | DaemonOperation::ReadDbVerify
+                | DaemonOperation::ReadDbQuery
         ) {
             result.expect("a read");
         } else {

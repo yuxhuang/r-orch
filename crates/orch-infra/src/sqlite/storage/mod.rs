@@ -31,6 +31,7 @@ mod prior_latch_tests;
 mod prune;
 #[cfg(test)]
 mod prune_tests;
+mod query;
 #[cfg(test)]
 mod queue_expiry_tests;
 mod reservation;
