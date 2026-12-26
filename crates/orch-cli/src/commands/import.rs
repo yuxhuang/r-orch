@@ -174,6 +174,9 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
             outcome
         } else if SourceIdentity::read(source).as_ref() == Some(&bound) {
             drop(outcome);
+            // The path can still change before the importer opens it. The importer
+            // holds the directory its first pass reported on and refuses any other
+            // (#1239), provided both passes name the same path.
             import(
                 request(&bound.path, true),
                 &cancel,

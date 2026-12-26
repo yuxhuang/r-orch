@@ -1,4 +1,7 @@
 //! Offline bounded import. No daemon, protocol operation or storage handle escapes.
+mod confirmed;
+
+use confirmed::Confirmed;
 #[cfg(test)]
 use native_tests::stage;
 use orch_core::store::{Caller, Principal};
@@ -150,6 +153,8 @@ fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
         detail: detail.into(),
     }
 }
+
+const SOURCE_CHANGED: &str = "source project changed while awaiting confirmation";
 
 const PRE_WRITE_MEMORY: &str =
     "memory budget exhausted before any write; nothing was changed; raise --memory-limit-bytes";
@@ -913,6 +918,12 @@ async fn execute(
         Ok(p) => p,
         Err(_) => return outcome(2, "cannot resolve source project"),
     };
+    // Checked here before any destination is read, and again on each handle of the
+    // source that the import goes on to use.
+    let confirmed = Confirmed::of(&request.source, request.confirm_preapproval);
+    if !confirmed.admits_path(&source) {
+        return outcome(2, SOURCE_CHANGED);
+    }
     let project = match paths::default_name(&source) {
         Ok(id) => id,
         Err(_) => return outcome(2, "cannot derive project identity"),
@@ -1051,6 +1062,9 @@ async fn execute(
                     result
                 };
                 let root = guard.root();
+                if !confirmed.admits(root) {
+                    return repair_outcome(2, SOURCE_CHANGED);
+                }
                 let identity = match nix::sys::stat::fstat(root) {
                     Ok(meta) => (meta.st_dev, meta.st_ino),
                     Err(_) => {
@@ -1188,6 +1202,10 @@ async fn execute(
         Ok(root) => root,
         Err(_) => return outcome(2, "cannot open source directory"),
     };
+    // Preflight must report this same directory, so this binds what it reads too.
+    if !confirmed.admits(&project_root) {
+        return outcome(2, SOURCE_CHANGED);
+    }
     match read_pointer(&project_root) {
         Ok(None) => (),
         _ => {
@@ -1284,6 +1302,10 @@ async fn execute(
             result.detail = PRE_WRITE_MEMORY.into();
             result.unfinished = existing.is_some();
             attach_refusal(&mut result, &refusal);
+        }
+        // Only a confirmation can lift this one: hold what it reports on (#1239).
+        if !prepared.report.refused() {
+            confirmed::keep(&request.source, project_root);
         }
         drop(stage(&dest, "refused", &budget));
         return result;
@@ -2448,6 +2470,7 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 
 #[cfg(test)]
 mod native_tests {
+    mod confirmed;
     mod r39;
 
     use super::*;
