@@ -7,9 +7,9 @@
 //! the marker included. The empty staging directory goes next and the marker
 //! last.
 //!
-//! `--continue` and `--abandon` are not built: the staging directory must still
-//! stand, empty. An archive import's marker is refused, since none of R115's
-//! discovery checks is made here.
+//! The staging directory must still stand, empty: a restore stopped after its
+//! removal is [`super::continue_restore`]'s. An archive import's marker is
+//! refused, since none of R115's discovery checks is made here.
 use super::{
     GENERATION, Result, SqliteError, hash_database_file,
     layout::{Observed, RecoveryRead, classify},
@@ -80,7 +80,7 @@ pub(super) fn finish_at(data: &DataDir, gate: Gate<'_>) -> Result<()> {
 }
 
 /// The standing marker of a plain restore, and which file it was read from.
-fn standing(root: &ConfinedDir) -> Result<(Marker, EntryIdentity)> {
+pub(super) fn standing(root: &ConfinedDir) -> Result<(Marker, EntryIdentity)> {
     let file = match root.open_file_no_mount(marker::NAME, FileAccess::Untrusted) {
         Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
             return Err(refused("no marker of an unfinished restore stands"));

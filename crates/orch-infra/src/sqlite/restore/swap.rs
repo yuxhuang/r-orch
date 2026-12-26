@@ -5,8 +5,8 @@
 //! member goes to `backups/pre-restore-<time>/`, and only then every staged
 //! member comes to its live name, with both directories synced after each move.
 //! An error stops at once and leaves everything, the marker included, for
-//! `--continue` and `--abandon`, which are not built. A completed swap is taken
-//! by [`super::finish`], R138's step 5. No database is opened.
+//! [`super::continue_restore`] and [`super::abandon_restore`]. A completed swap
+//! is taken by [`super::finish`], R138's step 5. No database is opened.
 //!
 //! A database-only restore has no blobs and no repositories to put in place of
 //! the live ones, so R138 keeps those two members (R76, R124): its marker calls
@@ -156,7 +156,7 @@ pub(super) fn present(dir: &ConfinedDir, member: &Member) -> Result<bool> {
 
 /// Written under a name of its own, synced and renamed onto the marker's name,
 /// so the marker is absent or whole.
-fn publish(root: &ConfinedDir, marker: &Marker, gate: Gate<'_>) -> Result<()> {
+pub(super) fn publish(root: &ConfinedDir, marker: &Marker, gate: Gate<'_>) -> Result<()> {
     let bytes = marker.encode()?;
     // What is published is what a reader accepts, the size included.
     Marker::decode(&bytes)?;
