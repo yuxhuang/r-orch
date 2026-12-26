@@ -248,6 +248,7 @@ const DAEMON_OPERATIONS: &[(DaemonOperation, bool)] = &[
     (DaemonOperation::ReadDbVerify, false),
     (DaemonOperation::ReadDbQuery, false),
     (DaemonOperation::ExportDatabase, false),
+    (DaemonOperation::BackupDatabase, false),
 ];
 
 fn request(name: &str, args: &str) -> Request {
