@@ -12,13 +12,87 @@ use crate::{
             Export, ExportBackup, ExportRefusal, ExportReport, Exported, Refused, Settlement,
             export,
         },
+        connection::open_live_keeper,
     },
 };
 use std::{io, path::Path};
 
+/// The storage's one export at a time, and the stop that seals it (R139). The
+/// turn is held until the attempt has settled, and no export waits for it.
+#[derive(Default)]
+pub(super) struct Exports {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Orders the seal with the admission of each step. Never held across
+    /// I/O, so a stop does not wait on it for an export.
+    phase: Mutex<ExportPhase>,
+}
+
+#[derive(Default)]
+struct ExportPhase {
+    sealed: bool,
+    /// What the holder of the turn does now, for a stop that has to say so.
+    step: &'static str,
+}
+
+impl Exports {
+    /// `None`: another export holds the turn, or the stop has begun.
+    fn admit(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let turn = self.turn.clone().try_lock_owned().ok()?;
+        self.proceed("starting").ok()?;
+        Some(turn)
+    }
+
+    fn phase(&self) -> std::sync::MutexGuard<'_, ExportPhase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Admit a step, or refuse it once the stop has begun. A step is wholly
+    /// before the seal or wholly after it, the link's included.
+    fn proceed(&self, step: &'static str) -> io::Result<()> {
+        let mut phase = self.phase();
+        if phase.sealed {
+            // What is left is the removal of what the attempt has made.
+            phase.step = "cleaning up";
+            return Err(io::Error::other(ExportRefusal::Unavailable));
+        }
+        phase.step = step;
+        Ok(())
+    }
+
+    /// Record a step that follows the link, which no stop refuses.
+    fn settling(&self, step: &'static str) {
+        self.phase().step = step;
+    }
+
+    fn sealed(&self) -> bool {
+        self.phase().sealed
+    }
+
+    /// No export starts from here on. A running one starts no further step,
+    /// unless its link is already admitted. Waits for no export.
+    pub(super) fn seal(&self) {
+        self.phase().sealed = true;
+    }
+
+    /// The step of an export that has not settled.
+    pub(super) fn pending(&self) -> Option<&'static str> {
+        self.turn.try_lock().is_err().then(|| self.phase().step)
+    }
+
+    /// Wait, after [`Self::seal`], until no export holds the turn.
+    pub(super) async fn settled(&self) {
+        drop(self.turn.lock().await);
+    }
+}
+
 impl SqliteStorage {
     /// Write the project's archive to `to`. This blocks until the archive is
-    /// settled, so an async caller runs it on a blocking thread.
+    /// settled, so an async caller runs it on a blocking thread. A second call
+    /// meanwhile, or a call once the stop has begun, is refused at once. A stop
+    /// ends an export whose link is not yet admitted, and closing the storage
+    /// waits until the export has settled.
     ///
     /// The caller's project is supplied by the owner boundary and must match
     /// the pinned source catalogue before a stored retry key can be disclosed.
@@ -42,6 +116,12 @@ impl SqliteStorage {
             backup_name: None,
         };
         outbound::owner(&caller).map_err(|_| refuse(ExportRefusal::NotOwner))?;
+        let exports = &self.owner.exports;
+        // Declared first, so given up last: after the keeper and this call's
+        // hold on the directory.
+        let _turn = exports
+            .admit()
+            .ok_or_else(|| refuse(ExportRefusal::Unavailable))?;
         let shared = &self.owner.shared;
         shared
             .available()
@@ -53,6 +133,14 @@ impl SqliteStorage {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| refuse(ExportRefusal::Unavailable))?;
+        let proceed = |step| {
+            #[cfg(test)]
+            crate::sqlite::backup::probe(crate::sqlite::backup::Phase::Step(step))?;
+            exports.proceed(step)
+        };
+        let settling = |step| exports.settling(step);
+        let unavailable = |_| refuse(ExportRefusal::Unavailable);
+        proceed("opening the destination").map_err(unavailable)?;
         let destination = Destination::open(&data, to).map_err(|error| match error {
             OpenError::Fault(fault) => refuse(ExportRefusal::Destination(fault)),
             OpenError::Io(error) => {
@@ -60,6 +148,22 @@ impl SqliteStorage {
                 refuse(ExportRefusal::Failed)
             }
         })?;
+        proceed("checking the write-ahead log").map_err(unavailable)?;
+        // Held from before the live source opens until the attempt has settled.
+        // While it is open, no close of the source or of a storage connection
+        // is the last one, and its own close never checkpoints.
+        let keeper = open_live_keeper(&data, &shared.memory, &proceed).map_err(|error| {
+            shared.state.observe(FailureSource::Tool, &error);
+            tracing::warn!(%error, "export could not hold the database open");
+            refuse(match shared.state.failure() {
+                None if !exports.sealed() => ExportRefusal::Failed,
+                _ => ExportRefusal::Unavailable,
+            })
+        })?;
+        // The writer may have gone while the keeper was set up.
+        shared
+            .available()
+            .map_err(|_| refuse(ExportRefusal::Unavailable))?;
         let job = Export {
             data: &data,
             project: &caller.project,
@@ -68,6 +172,9 @@ impl SqliteStorage {
             generation,
             workspaces,
             destination: &destination,
+            keeper: &keeper,
+            proceed: &proceed,
+            settling: &settling,
         };
         match export(&job, started) {
             Ok(exported) => Ok(report(exported)),

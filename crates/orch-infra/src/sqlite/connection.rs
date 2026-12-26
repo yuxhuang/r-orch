@@ -2,10 +2,111 @@ use super::{Result, SqliteError, SqliteMemory};
 use crate::data_dir::DataDir;
 use crate::data_dir::confined::{ConfinedError, FileAccess};
 use crate::import::memory::{Mechanism, Reservation};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, config::DbConfig};
 use std::ops::Deref;
 
 pub(super) mod verify;
+
+/// Open a private CHECK-capable connection to an already managed WAL database.
+/// The caller's borrowed keeper stays open until the returned handle closes.
+/// A borrowed directory alone cannot provide this SQLite lifetime.
+pub(super) fn open_live_integrity_source<'keeper>(
+    data: &DataDir,
+    keeper: &'keeper ConnectionHandle<'_>,
+) -> Result<LiveIntegritySource<'keeper>> {
+    keeper.ensure_directory(data)?;
+    if keeper.is_readonly(rusqlite::MAIN_DB)? {
+        return Err(SqliteError::Backup(
+            "live integrity source requires a writable WAL keeper".into(),
+        ));
+    }
+    // Dropped with this call: it outlasts the source's own open.
+    let _preflight = require_managed_wal(data)?;
+    let source = crate::import::completion::open_integrity_reader(&data.database_path())?;
+    check(&source, "query_only", 1)?;
+    if source.is_readonly(rusqlite::MAIN_DB)? {
+        return Err(SqliteError::Backup(
+            "live integrity source requires CHECK support".into(),
+        ));
+    }
+    Ok(LiveIntegritySource {
+        source,
+        _keeper: keeper,
+    })
+}
+
+/// Open the writable connection that keeps an already managed database's WAL
+/// while a tool source of it is open and closing. It opens only what is there,
+/// converts and writes nothing, and is told before its first statement never
+/// to checkpoint at its close, also where it is the last connection to close.
+/// `proceed` is given each step before it starts, and its error ends the setup.
+pub(super) fn open_live_keeper<'a>(
+    data: &'a DataDir,
+    memory: &SqliteMemory,
+    proceed: &dyn Fn(&'static str) -> std::io::Result<()>,
+) -> Result<ConnectionHandle<'a>> {
+    // Held until the keeper is attached: while it is open, no close of a
+    // writable connection is the database's last, also where the writer goes.
+    let preflight = require_managed_wal(data)?;
+    proceed("opening the keeper")?;
+    let keeper = open_handle(data, FileAccess::Modify, memory, || {
+        let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(
+            data.database_path(),
+            flags | OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        crate::import::work::trace(&mut conn)?;
+        if memory.is_offline() {
+            super::heap::HeapPolicy::early_connection(&conn)?;
+        }
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        proceed("attaching the keeper to the log")?;
+        conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        Ok(conn)
+    })?;
+    drop(preflight);
+    Ok(keeper)
+}
+
+/// Refuse unless the database and both WAL files are there and say WAL, asked
+/// through a connection that cannot change them.
+fn require_managed_wal(data: &DataDir) -> Result<Connection> {
+    for name in ["orch.db", "orch.db-wal", "orch.db-shm"] {
+        data.root().check_file(name, FileAccess::Modify)?;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let preflight = Connection::open_with_flags(
+        data.database_path(),
+        flags | OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    preflight.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+    let journal: String = preflight.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if journal != "wal" {
+        return Err(SqliteError::Setting {
+            name: "journal_mode",
+            expected: "wal".into(),
+            actual: journal,
+        });
+    }
+    Ok(preflight)
+}
+
+/// Field order closes the tool connection while the keeper is still borrowed.
+pub(super) struct LiveIntegritySource<'keeper> {
+    source: Connection,
+    _keeper: &'keeper ConnectionHandle<'keeper>,
+}
+
+impl LiveIntegritySource<'_> {
+    pub(super) fn pin(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        let snapshot = self
+            .source
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
+        Ok(snapshot)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionRole {
@@ -122,36 +223,12 @@ pub fn open_connection_with_memory<'a>(
     sync: Synchronous,
     memory: &SqliteMemory,
 ) -> Result<ConnectionHandle<'a>> {
-    let reservation = memory.budget().reserve(
-        Mechanism::Orch,
-        std::mem::size_of::<ConnectionHandle<'_>>() as u64,
-    )?;
-    let cache = super::statement_cache::reserve(memory)?;
-    // SQLite opens these fixed names itself. Inspect without opening/closing
-    // them: an outside close would release SQLite's POSIX locks. The locked
-    // 0700 root is the protection against replacement between check and open.
     let access = if role == ConnectionRole::Reader {
         FileAccess::Read
     } else {
         FileAccess::Modify
     };
-    for name in ["orch.db", "orch.db-wal", "orch.db-shm"] {
-        match data.root().check_file(name, access) {
-            Ok(_) => (),
-            Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    memory.admit(data.root())?;
-    let heap = if memory.is_offline() {
-        Some(super::heap::HeapPolicy::install_with_memory(memory)?)
-    } else {
-        None
-    };
-    // From here SQLite itself can refuse for want of heap. Its raw error carries no
-    // byte count and the caller sees only a connection failure, so latch it on the
-    // shared ledger for the facade to report as a resource refusal.
-    let opened = (|| -> Result<Connection> {
+    open_handle(data, access, memory, || {
         if role != ConnectionRole::Reader {
             match data.root().create_file("orch.db") {
                 Ok(_) => (),
@@ -183,8 +260,42 @@ pub fn open_connection_with_memory<'a>(
         configure(&mut conn, role, sync, memory.is_offline())?;
         super::statement_cache::enable(&conn);
         Ok(conn)
-    })();
-    let connection = opened.inspect_err(|error| memory.observe(error))?;
+    })
+}
+
+/// The admission that every handle passes: its charges, its fixed names and the
+/// heap policy. `open` then opens the connection.
+fn open_handle<'a>(
+    data: &'a DataDir,
+    access: FileAccess,
+    memory: &SqliteMemory,
+    open: impl FnOnce() -> Result<Connection>,
+) -> Result<ConnectionHandle<'a>> {
+    let reservation = memory.budget().reserve(
+        Mechanism::Orch,
+        std::mem::size_of::<ConnectionHandle<'_>>() as u64,
+    )?;
+    let cache = super::statement_cache::reserve(memory)?;
+    // SQLite opens these fixed names itself. Inspect without opening/closing
+    // them: an outside close would release SQLite's POSIX locks. The locked
+    // 0700 root is the protection against replacement between check and open.
+    for name in ["orch.db", "orch.db-wal", "orch.db-shm"] {
+        match data.root().check_file(name, access) {
+            Ok(_) => (),
+            Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    memory.admit(data.root())?;
+    let heap = if memory.is_offline() {
+        Some(super::heap::HeapPolicy::install_with_memory(memory)?)
+    } else {
+        None
+    };
+    // From here SQLite itself can refuse for want of heap. Its raw error carries no
+    // byte count and the caller sees only a connection failure, so latch it on the
+    // shared ledger for the facade to report as a resource refusal.
+    let connection = open().inspect_err(|error| memory.observe(error))?;
     Ok(ConnectionHandle {
         connection,
         directory: data,

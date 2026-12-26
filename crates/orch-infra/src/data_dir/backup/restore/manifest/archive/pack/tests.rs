@@ -61,6 +61,7 @@ impl Fixture {
             &self.parent,
             OsStr::new(NAME),
             &mut |_| Ok(()),
+            &mut |_| Ok(()),
         )
     }
 
@@ -73,6 +74,7 @@ impl Fixture {
             self.files,
             &self.parent,
             OsStr::new(NAME),
+            &mut |_| Ok(()),
             &mut |_| Ok(()),
             probe,
         )
@@ -135,9 +137,14 @@ fn the_limits_win_before_create_with_a_live_fault_control() {
                 .unwrap();
         }
         PUBLICATION_FAULT.set(Some((PublicationPhase::Write, false)));
-        let error = pack(&f.backup, files, &f.parent, OsStr::new(NAME), &mut |_| {
-            Ok(())
-        })
+        let error = pack(
+            &f.backup,
+            files,
+            &f.parent,
+            OsStr::new(NAME),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        )
         .unwrap_err();
         let armed = PUBLICATION_FAULT.replace(None).is_some();
         assert!(error.to_string().contains(expected), "{error}");
@@ -284,6 +291,7 @@ fn space_callbacks_see_exact_remaining_bytes_and_own_no_destination_name() {
                 }
                 Ok(())
             },
+            &mut |_| Ok(()),
         );
         assert_eq!(
             PUBLICATION_FAULT.replace(None).is_some(),
@@ -302,6 +310,46 @@ fn space_callbacks_see_exact_remaining_bytes_and_own_no_destination_name() {
             assert_eq!(result.unwrap_err().to_string(), "space refused");
         } else {
             assert!(matches!(result.unwrap().publication, Publication::Durable));
+        }
+    }
+}
+
+#[test]
+fn every_step_before_the_link_can_end_the_attempt_and_none_after_it() {
+    let steps = [
+        Step::Stage,
+        Step::Member,
+        Step::Sync,
+        Step::ReadBack,
+        Step::Link,
+        Step::Linked,
+    ];
+    for refused_at in steps {
+        let f = Fixture::new(&[b"abc"]);
+        let mut seen = Vec::new();
+        let result = pack(
+            &f.backup,
+            f.files,
+            &f.parent,
+            OsStr::new(NAME),
+            &mut |_| Ok(()),
+            &mut |step| {
+                // The name appears between the admission and the notification.
+                assert_eq!(f.output().exists(), step == Step::Linked, "{step:?}");
+                seen.push(step);
+                if step == refused_at {
+                    return Err(io::Error::other("synthetic stop").into());
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(seen.last(), Some(&refused_at));
+        if refused_at == Step::Linked {
+            assert!(matches!(result.unwrap().publication, Publication::Durable));
+            assert!(f.output().exists());
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "synthetic stop");
+            assert_eq!(fs::read_dir(f.destination()).unwrap().count(), 0);
         }
     }
 }
@@ -341,13 +389,19 @@ fn source_changes_and_invalid_names_leave_the_destination_empty() {
         &f.parent,
         OsStr::new(NAME),
         &mut |_| panic!("space checked before row count"),
+        &mut |_| panic!("a step before row count"),
     )
     .unwrap_err();
     assert!(error.to_string().contains("different file count"));
     for name in ["", ".", "..", "a/b", "a\0b"] {
-        let error = pack(&f.backup, f.files, &f.parent, OsStr::new(name), &mut |_| {
-            panic!("space checked for invalid name")
-        })
+        let error = pack(
+            &f.backup,
+            f.files,
+            &f.parent,
+            OsStr::new(name),
+            &mut |_| panic!("space checked for invalid name"),
+            &mut |_| panic!("a step for invalid name"),
+        )
         .unwrap_err();
         assert!(matches!(
             error,
@@ -537,6 +591,7 @@ fn publication_uses_the_opened_parent_after_rename_or_retarget() {
             &held,
             OsStr::new(NAME),
             &mut |_| Ok(()),
+            &mut |_| Ok(()),
             &mut |phase, _| {
                 if phase == Phase::BeforeLink {
                     if rename {
@@ -668,6 +723,7 @@ fn pack_at_both_real_e539_limits() {
         1_048_576,
         &f.parent,
         OsStr::new(NAME),
+        &mut |_| Ok(()),
         &mut |_| Ok(()),
     )
     .unwrap();
@@ -802,6 +858,7 @@ fn publication_child() {
         1,
         &parent,
         OsStr::new(NAME),
+        &mut |_| Ok(()),
         &mut |_| Ok(()),
         &mut |phase, _| {
             if action == "before" && phase == Phase::BeforeLink {

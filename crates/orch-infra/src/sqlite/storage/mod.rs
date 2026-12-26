@@ -542,6 +542,8 @@ struct Owner {
     thread: Mutex<Option<JoinHandle<()>>>,
     /// See `SqliteStorage::stop_record_turn`.
     publication: Arc<tokio::sync::Mutex<()>>,
+    /// The one export at a time and its stop (see `export::Exports`).
+    exports: export::Exports,
     /// Set by the first retained event producer and never cleared.
     producer: AtomicBool,
     /// Set by `fail_next_read`; the next snapshot takes it and is refused.
@@ -552,6 +554,7 @@ struct Owner {
 }
 impl Owner {
     fn stop(&self) {
+        self.exports.seal();
         self.shared.stop();
         self.data
             .lock()
@@ -910,6 +913,7 @@ impl SqliteStorage {
                     stop,
                     thread: Mutex::new(Some(thread)),
                     publication: Arc::default(),
+                    exports: Default::default(),
                     producer: AtomicBool::new(false),
                     #[cfg(any(test, feature = "test-support"))]
                     read_fault: AtomicBool::new(false),
@@ -999,6 +1003,12 @@ impl SqliteStorage {
         )?;
         Ok(life.custody.get_or_init(|| owner))
     }
+    /// The first act of the ordered stop (R139), ahead of every drain: no export
+    /// is admitted from here on, and a running one starts no further step unless
+    /// its link is already admitted. Waits for nothing.
+    pub(in crate::sqlite) fn seal_exports(&self) {
+        self.owner.exports.seal();
+    }
     /// The writer's part of the ordered stop (R139). Admission is closed before
     /// the first wait and no blocking slot is waited for, so a busy executor
     /// delays neither past `bound`. `None`: the writer may still commit.
@@ -1007,6 +1017,7 @@ impl SqliteStorage {
         drain: Instant,
         bound: Instant,
     ) -> Option<WriterEnded> {
+        self.owner.exports.seal();
         self.owner.writer.begin_end(drain);
         self.owner.writer.ended_by(bound).await
     }
@@ -1020,13 +1031,21 @@ impl SqliteStorage {
         let turn = self.owner.publication.clone().lock_owned();
         tokio::time::timeout_at(bound.into(), turn).await.ok()
     }
-    /// `close`, bounded. `false`: a worker was still running at `bound`, or
-    /// failed; it keeps its own hold on the directory until it ends.
+    /// `close`, bounded. `false`: a worker or an export was still running at
+    /// `bound`, or a worker failed; it keeps its own hold on the directory
+    /// until it ends.
     pub(in crate::sqlite) async fn close_by(&self, bound: Instant) -> bool {
-        matches!(
+        let closed = matches!(
             tokio::time::timeout_at(bound.into(), self.close()).await,
             Ok(Ok(()))
-        )
+        );
+        if !closed && let Some(step) = self.owner.exports.pending() {
+            tracing::warn!(
+                step,
+                "the stop still waits for an export, which keeps the data directory locked"
+            );
+        }
+        closed
     }
     /// A read connection of the stop itself, which closing does not interrupt.
     pub(in crate::sqlite) fn stop_reader<'a>(
@@ -1043,8 +1062,13 @@ impl SqliteStorage {
     /// Stop admission, interrupt readers, drain admitted writes and join every
     /// worker off the runtime. Safe even when other handles still exist. External
     /// `Arc<DataDir>` clones must also be dropped to release the directory lock.
+    /// An export that runs is waited for first: it holds the directory and its
+    /// WAL until it has settled.
     pub async fn close(&self) -> store::Result<()> {
         self.owner.stop();
+        // Before the job that takes the worker handle: a cancelled wait leaves
+        // the handle for the next close.
+        self.owner.exports.settled().await;
         let owner = self.owner.clone();
         // Test observation only: one attempt identity per call, assigned here.
         #[cfg(test)]
