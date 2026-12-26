@@ -4,16 +4,12 @@
 //! nothing, and passing permits no change.
 use super::{
     Command, LayoutRead, read_layout,
-    record::{self, Expected, Identity, Place, Record},
+    record::{self, BootId, Expected, Identity, Place, Record},
+    retained,
 };
 use crate::{
-    blob::BlobHash,
     data_dir::{
         DataDir,
-        backup::restore::manifest::{
-            self, Limits,
-            admission::{MAX_ARCHIVE_FILES, MAX_ARCHIVE_MANIFEST_BYTES},
-        },
         confined::{ConfinedDir, ConfinedError, FileAccess},
     },
     sqlite::{
@@ -23,7 +19,7 @@ use crate::{
             layout::MemberState,
             marker::archive::{ArchiveDirection, ArchiveMarker},
             read_generation,
-            recover::{Route, refused, scratch},
+            recover::{Route, refused},
         },
     },
 };
@@ -63,6 +59,14 @@ pub(in crate::sqlite::restore) fn verify(
     selection: &Selection<'_>,
     command: Command,
 ) -> Result<Option<Verified>> {
+    verify_with_boot(selection, command, BootId::current)
+}
+
+pub(super) fn verify_with_boot(
+    selection: &Selection<'_>,
+    command: Command,
+    boot: impl FnOnce() -> Result<BootId>,
+) -> Result<Option<Verified>> {
     let root = selection.data.root();
     let Some(layout) = read_layout(root, command)? else {
         return Ok(None);
@@ -75,15 +79,24 @@ pub(in crate::sqlite::restore) fn verify(
     if record.archive_sha256 != marker.archive_sha256() {
         return Err(refused("the recovery record names another archive"));
     }
-    let (project, projects) = destination(selection, &record)?;
-    retained_input(&scratch, marker)?;
+    let same_boot = boot()? == record.boot_id;
+    let (project, projects) = destination(selection, &record, same_boot)?;
+    retained::verify_input(&scratch, marker)?;
     installed(root, marker, &layout.route)?;
-    if adoptions(&project, &record.task_ids)? != record.adoptions {
+    let actual = adoptions(&project, &record.task_ids)?;
+    if actual.len() != record.adoptions.len()
+        || actual.iter().any(|(name, current)| {
+            !record
+                .adoptions
+                .get(name)
+                .is_some_and(|confirmed| current.matches_confirmation(*confirmed, same_boot))
+        })
+    {
         return Err(refused(
             "the workspace adoptions are not the confirmed ones",
         ));
     }
-    let drift = discovery(root, &project, &projects, &record, marker)?;
+    let drift = discovery(root, &project, &projects, &record, marker, same_boot)?;
     // Under `discovery` the layout read has already refused `--abandon`.
     if !drift.is_empty() && command != Command::Abandon {
         return Err(refused(format_args!(
@@ -100,34 +113,46 @@ pub(in crate::sqlite::restore) fn verify(
 
 /// Hold what is selected to what was confirmed, and give the two parents of the
 /// discovery entries: the project directory and the record's.
-fn destination(selection: &Selection<'_>, record: &Record) -> Result<(ConfinedDir, ConfinedDir)> {
+fn destination(
+    selection: &Selection<'_>,
+    record: &Record,
+    same_boot: bool,
+) -> Result<(ConfinedDir, ConfinedDir)> {
     const DATA: &str = "data directory";
     // The locked directory, and what its path now names.
     let database = selection.data.database_path();
     let data = database.parent().ok_or_else(|| not_recorded(DATA))?;
-    recorded(data, &record.data_dir, DATA)?;
-    if identity(selection.data.root())? != record.data_dir.identity {
+    let named = recorded(data, &record.data_dir, DATA, same_boot)?;
+    if identity(selection.data.root())? != identity(&named)? {
         return Err(not_recorded(DATA));
     }
     let project = recorded(
         selection.project_dir,
         &record.project_dir,
         "project directory",
+        same_boot,
     )?;
-    let home = recorded(selection.data_home, &record.data_home, "data home")?;
+    let home = recorded(
+        selection.data_home,
+        &record.data_home,
+        "data home",
+        same_boot,
+    )?;
     private(&home, "data home")?;
     let projects = home.open_dir("projects")?;
-    if identity(&projects)? != record.projects {
+    if !identity(&projects)?.matches_confirmation(record.projects, same_boot) {
         return Err(not_recorded("record parent"));
     }
     private(&projects, "record parent")?;
     Ok((project, projects))
 }
 
-fn recorded(selected: &Path, place: &Place, what: &str) -> Result<ConfinedDir> {
+fn recorded(selected: &Path, place: &Place, what: &str, same_boot: bool) -> Result<ConfinedDir> {
     let path = selected.canonicalize()?;
     let dir = ConfinedDir::open(&path)?;
-    if path.to_str() != Some(place.path.as_str()) || identity(&dir)? != place.identity {
+    if path.to_str() != Some(place.path.as_str())
+        || !identity(&dir)?.matches_confirmation(place.identity, same_boot)
+    {
         return Err(not_recorded(what));
     }
     Ok(dir)
@@ -146,33 +171,6 @@ fn private(dir: &ConfinedDir, what: &str) -> Result<()> {
     if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
         return Err(refused(format_args!("the {what} is not private")));
     }
-    Ok(())
-}
-
-/// The marker's manifest digest binds the retained manifest, and the manifest
-/// binds every other file of the input.
-fn retained_input(scratch_dir: &ConfinedDir, marker: &ArchiveMarker) -> Result<()> {
-    let input = scratch(scratch_dir, record::INPUT)?
-        .ok_or_else(|| refused("the retained input is missing"))?;
-    let mut bytes = Vec::new();
-    input
-        .open_file_no_mount("manifest.json", FileAccess::Untrusted)?
-        .take(MAX_ARCHIVE_MANIFEST_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if BlobHash::of(&bytes).to_string() != marker.common().manifest_sha256 {
-        return Err(refused("the retained input's manifest is not the marker's"));
-    }
-    // No longer than what was just matched.
-    let limits = Limits {
-        bytes: bytes.len() as u64,
-        files: MAX_ARCHIVE_FILES,
-    };
-    drop(bytes);
-    manifest::read(&input, limits).map_err(|error| {
-        refused(format_args!(
-            "the retained input does not match its manifest: {error}"
-        ))
-    })?;
     Ok(())
 }
 
@@ -280,6 +278,7 @@ fn discovery(
     projects: &ConfinedDir,
     record: &Record,
     marker: &ArchiveMarker,
+    same_boot: bool,
 ) -> Result<Vec<&'static str>> {
     let publishing = marker.direction() == ArchiveDirection::Discovery;
     // Staging is removed only once both entries stand and are synced.
@@ -289,11 +288,11 @@ fn discovery(
         |expected: Expected, stands: &Found, written: nix::libc::mode_t| match (expected, stands) {
             (Expected::Absent | Expected::Staged(_), Found::Absent) => may_be_absent,
             (Expected::Present(confirmed), Found::Mapping { identity, .. }) => {
-                *identity == confirmed
+                identity.matches_confirmation(confirmed, same_boot)
             }
             // This import writes neither entry before the discovery transition.
             (Expected::Staged(staged), Found::Mapping { identity, mode }) => {
-                publishing && *identity == staged && *mode == written
+                publishing && identity.matches_confirmation(staged, same_boot) && *mode == written
             }
             _ => false,
         };

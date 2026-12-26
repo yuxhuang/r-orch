@@ -6,6 +6,7 @@
 //! lock, the holder record before them and the syncs that come before any change.
 pub(in crate::sqlite::restore) mod binding;
 pub(in crate::sqlite::restore) mod record;
+mod retained;
 
 use super::{Command, Route, observe, refused, standing};
 use crate::{
