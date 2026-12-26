@@ -7,6 +7,7 @@ use super::{
         LiveIntegritySource, open_live_integrity_source,
         verify::{IntegrityFailure, IntegrityMode, check_integrity},
     },
+    migrations::DiskSpace,
     open_connection,
     restore::is_generation,
     retry_message::RetryReader,
@@ -38,6 +39,7 @@ use std::{
 };
 
 mod export;
+pub(super) mod standalone;
 
 pub(in crate::sqlite) use export::{Export, Exported, Settlement, export};
 pub use export::{
@@ -177,6 +179,7 @@ fn copy_at(
             keeper: None,
             proceed: &|_| Ok(()),
             backups: None,
+            standalone_space: None,
         },
         |_, copy| Ok(copy),
     )
@@ -198,6 +201,8 @@ struct Watch<'a> {
     proceed: &'a dyn Fn(&'static str) -> io::Result<()>,
     /// Export already holds the directory whose space it measures.
     backups: Option<&'a ConfinedDir>,
+    /// Only standalone backup measures the data filesystem at both copy cuts.
+    standalone_space: Option<&'a mut dyn FnMut() -> io::Result<DiskSpace>>,
 }
 
 enum Source<'a> {
@@ -237,6 +242,7 @@ fn copy_then<T>(
         keeper,
         proceed,
         backups,
+        mut standalone_space,
     } = watch;
     // Only the source's own errors are reported: the latch is about live data.
     let live = |error: SqliteError| {
@@ -267,26 +273,14 @@ fn copy_then<T>(
             &opened
         }
     };
-    let mut attempt = Attempt::new(backups, &name)?;
+    let mut attempt = None;
     let result = (|| -> Result<BackupCopy> {
-        #[cfg(test)]
-        probe(Phase::Created)?;
-        attempt.check_root()?;
-        let (database, database_identity) = attempt.create_file(0, "orch.db")?;
-        drop(database);
-        // As in the migration backup, SQLite opens the fixed, precreated file
-        // itself. All other access uses the held directory descriptors.
-        data.root().check_held_dir("backups".as_ref(), backups)?;
-        let path = data
-            .database_path()
-            .with_file_name("backups")
-            .join(&name)
-            .join("orch.db");
-        let mut dest = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        {
+        let early_output = if standalone_space.is_none() {
+            Some(open_destination(data, backups, &name, &mut attempt, false)?)
+        } else {
+            None
+        };
+        let (dest, database_identity) = {
             let sql = |error: rusqlite::Error| live(error.into());
             proceed("pinning the source")?;
             let snapshot = source.pin().map_err(live)?;
@@ -315,6 +309,18 @@ fn copy_then<T>(
             probe(Phase::RetriesChecked)?;
             proceed("measuring the space")?;
             admit(&snapshot).map_err(live)?;
+            let (mut dest, database_identity) = match early_output {
+                Some(output) => output,
+                None => {
+                    let bytes = standalone::size(&snapshot).map_err(live)?;
+                    if let Some(measure) = standalone_space.as_mut() {
+                        standalone::admit(measure(), bytes)?;
+                    }
+                    proceed("creating the backup output")?;
+                    standalone::check_parent(data, backups)?;
+                    open_destination(data, backups, &name, &mut attempt, true)?
+                }
+            };
             // Either participant can account for a backup API error. Only an
             // independent read of the live snapshot can justify a latch here.
             let api_error = |error: rusqlite::Error| {
@@ -329,29 +335,35 @@ fn copy_then<T>(
             proceed("copying the database")?;
             #[cfg(test)]
             backup_api_test_fault(BackupApiPhase::Init).map_err(api_error)?;
-            let backup = Backup::new(&snapshot, &mut dest).map_err(api_error)?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            #[cfg(test)]
-            backup_api_test_fault(BackupApiPhase::Step).map_err(api_error)?;
-            let mut step = backup.step(128).map_err(api_error)?;
-            #[cfg(test)]
-            after_first_step(&step);
-            loop {
-                match step {
-                    StepResult::Done => break,
-                    StepResult::More => (),
-                    StepResult::Busy | StepResult::Locked if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10));
+            {
+                let backup = Backup::new(&snapshot, &mut dest).map_err(api_error)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                #[cfg(test)]
+                backup_api_test_fault(BackupApiPhase::Step).map_err(api_error)?;
+                let mut step = backup.step(128).map_err(api_error)?;
+                #[cfg(test)]
+                after_first_step(&step);
+                loop {
+                    match step {
+                        StepResult::Done => break,
+                        StepResult::More => (),
+                        StepResult::Busy | StepResult::Locked if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        StepResult::Busy | StepResult::Locked => {
+                            return Err(refused("online copy stayed busy for 5 seconds"));
+                        }
+                        _ => return Err(refused("unknown online copy result")),
                     }
-                    StepResult::Busy | StepResult::Locked => {
-                        return Err(refused("online copy stayed busy for 5 seconds"));
-                    }
-                    _ => return Err(refused("unknown online copy result")),
+                    proceed("copying the database")?;
+                    step = backup.step(128).map_err(api_error)?;
                 }
-                proceed("copying the database")?;
-                step = backup.step(128).map_err(api_error)?;
             }
-        }
+            (dest, database_identity)
+        };
+        let attempt = attempt
+            .as_mut()
+            .ok_or_else(|| refused("backup directory not created"))?;
         proceed("finishing the copy")?;
         let journal: String = dest.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
         if journal != "delete" {
@@ -370,7 +382,7 @@ fn copy_then<T>(
             return Err(refused("SQLite copy failed quick_check"));
         }
 
-        let mut files = copy_blobs(&dest, data.root(), &mut attempt, proceed)?;
+        let mut files = copy_blobs(&dest, data.root(), attempt, proceed)?;
         proceed("hashing the database")?;
         dest.close().map_err(|(_, error)| error)?;
         attempt.create_dir(0, "repos")?;
@@ -395,18 +407,29 @@ fn copy_then<T>(
         backups.sync()?;
         #[cfg(test)]
         probe(Phase::Synced)?;
-        proceed("publishing the backup")?;
+        if standalone_space.is_none() {
+            proceed("publishing the backup")?;
+        }
         let manifest = serde_json::to_vec(&Manifest {
             kind: "full",
             schema_version,
             files: &files,
         })
         .map_err(io::Error::other)?;
+        if let Some(measure) = standalone_space.as_mut() {
+            proceed("measuring room for the manifest")?;
+            standalone::admit(measure(), manifest.len() as u64)?;
+            proceed("publishing the backup")?;
+            standalone::check_parent(data, backups)?;
+        }
         attempt.publish_manifest(&manifest)?;
         #[cfg(test)]
         probe(Phase::Published)?;
         proceed("reading the backup back")?;
-        verify_published(&attempt, &manifest, &files)?;
+        if standalone_space.is_some() {
+            standalone::check_parent(data, backups)?;
+        }
+        verify_published(attempt, &manifest, &files)?;
         Ok(BackupCopy {
             directory: name.clone(),
             schema_version,
@@ -415,11 +438,63 @@ fn copy_then<T>(
     })();
     let copy = match result {
         Ok(copy) => copy,
-        Err(operation) => return Err(abandon(&attempt, operation)),
+        Err(operation) => {
+            return Err(match &attempt {
+                Some(attempt) => abandon(attempt, operation),
+                None => operation,
+            });
+        }
     };
+    let attempt = attempt.ok_or_else(|| refused("backup directory not created"))?;
     drop(source);
     drop(hold);
     then(&attempt, copy)
+}
+
+fn open_destination<'a>(
+    data: &DataDir,
+    backups: &'a ConfinedDir,
+    name: &'a str,
+    attempt: &mut Option<Attempt<'a>>,
+    require_mount: bool,
+) -> Result<(Connection, EntryIdentity)> {
+    let attempt = attempt.insert(Attempt::new(backups, name)?);
+    #[cfg(test)]
+    probe(Phase::Created)?;
+    if require_mount {
+        standalone::check_parent(data, backups)?;
+    }
+    attempt.check_root()?;
+    let (database, identity) = attempt.create_file(0, "orch.db")?;
+    drop(database);
+    // SQLite opens the fixed, precreated file, as in the migration backup.
+    data.root().check_held_dir("backups".as_ref(), backups)?;
+    let path = data
+        .database_path()
+        .with_file_name("backups")
+        .join(name)
+        .join("orch.db");
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    Ok((connection, identity))
+}
+
+fn measure_space(dir: &ConfinedDir) -> io::Result<DiskSpace> {
+    // fsblkcnt_t is 32 bits on macOS and 64 bits on Linux.
+    fn bytes(blocks: impl Into<u64>, block: u64) -> io::Result<u64> {
+        blocks
+            .into()
+            .checked_mul(block)
+            .ok_or_else(|| io::Error::other("the filesystem size overflows"))
+    }
+    let stat = nix::sys::statvfs::fstatvfs(dir)?;
+    let block = stat.fragment_size();
+    Ok(DiskSpace {
+        available: bytes(stat.blocks_available(), block)?,
+        total: bytes(stat.blocks(), block)?,
+    })
 }
 
 #[cfg(test)]

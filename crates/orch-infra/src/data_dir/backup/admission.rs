@@ -3,11 +3,9 @@
 //! filesystem is measured, before the first byte and again before the manifest.
 //! Workspaces are not charged, and export keeps its own checks.
 //!
-//! Nothing calls this: the standalone copy still admits everything. The backup
-//! that connects it still owes:
+//! The standalone SQLite copy uses the size and admission checks here. Before
+//! serving the operation, its caller still owes:
 //!
-//! - The common-mount rule, bind mounts included, before [`run`]. Without it
-//!   the measured filesystem may not be the one written.
 //! - The public answer: `quota_exceeded` for [`Refusal::Space`] alone, and
 //!   `not_executed` only where nothing was written or [`Failed::cleanup`] is
 //!   `None`.
@@ -18,6 +16,9 @@ use crate::{
     sqlite::migrations::DiskSpace,
 };
 use std::io;
+
+// The manifest allowance export makes: 192 bytes a row, 512 around them.
+const MANIFEST_ROW: u64 = 192;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Refusal {
@@ -76,22 +77,26 @@ pub(crate) fn backup_bytes(
     page_size: i64,
     blob_sizes: impl IntoIterator<Item = i64>,
 ) -> Result<u64, Refusal> {
-    // The manifest allowance export makes: 192 bytes a row, 512 around them.
-    const ROW: u64 = 192;
     let unsigned = |value: i64| u64::try_from(value).map_err(|_| Refusal::Calculation);
     // The database, its row and the text around the rows.
     let mut bytes = unsigned(pages)?
         .checked_mul(unsigned(page_size)?)
-        .and_then(|database| database.checked_add(ROW + 512))
+        .and_then(|database| database.checked_add(MANIFEST_ROW + 512))
         .ok_or(Refusal::Calculation)?;
     for size in blob_sizes {
-        let size = unsigned(size)?;
-        if size > MAX_BLOB_BYTES {
-            return Err(Refusal::Calculation);
-        }
-        bytes = bytes.checked_add(size + ROW).ok_or(Refusal::Calculation)?;
+        bytes = add_blob_bytes(bytes, size)?;
     }
     Ok(bytes)
+}
+
+pub(crate) fn add_blob_bytes(bytes: u64, size: i64) -> Result<u64, Refusal> {
+    let size = u64::try_from(size).map_err(|_| Refusal::Calculation)?;
+    if size > MAX_BLOB_BYTES {
+        return Err(Refusal::Calculation);
+    }
+    bytes
+        .checked_add(size + MANIFEST_ROW)
+        .ok_or(Refusal::Calculation)
 }
 
 /// Make the backup if the data directory's filesystem keeps R85's floor free
@@ -127,11 +132,15 @@ fn admitted<S: Steps>(
 }
 
 /// Equality passes. `remaining` is what the backup has still to write.
-fn require(space: io::Result<DiskSpace>, remaining: u64) -> Result<(), Refusal> {
+pub(crate) fn require(space: io::Result<DiskSpace>, remaining: u64) -> Result<(), Refusal> {
     let space = space.map_err(Refusal::Measurement)?;
     if space.total == 0 {
         let none = io::Error::other("the filesystem states no capacity");
         return Err(Refusal::Measurement(none));
+    }
+    if space.available > space.total {
+        let invalid = io::Error::other("available space exceeds filesystem capacity");
+        return Err(Refusal::Measurement(invalid));
     }
     let needed = floor(space.total)
         .checked_add(remaining)
@@ -326,8 +335,9 @@ mod tests {
         for (answers, steps) in [
             (vec![unread()], first),
             (vec![empty()], first),
-            (vec![free(u64::MAX), unread()], second),
-            (vec![free(u64::MAX), empty()], second),
+            (vec![free(TOTAL + 1)], first),
+            (vec![free(TOTAL), unread()], second),
+            (vec![free(TOTAL), empty()], second),
         ] {
             let log = Log::default();
             let failed = scripted(Attempt::new(&log, 1_000, 10), answers).unwrap_err();
@@ -342,14 +352,20 @@ mod tests {
 
     #[test]
     fn a_need_that_overflows_is_a_calculation_failure() {
-        let largest = u64::MAX - FLOOR;
+        let full = || {
+            Ok(DiskSpace {
+                available: u64::MAX,
+                total: u64::MAX,
+            })
+        };
+        let largest = u64::MAX - floor(u64::MAX);
         let log = Log::default();
-        let answers = [free(u64::MAX), free(u64::MAX)];
+        let answers = [full(), full()];
         scripted(Attempt::new(&log, largest, 10), answers).unwrap();
 
         let log = Log::default();
         let attempt = Attempt::new(&log, largest + 1, 10);
-        let failed = scripted(attempt, [free(u64::MAX)]).unwrap_err();
+        let failed = scripted(attempt, [full()]).unwrap_err();
         let TestError::Refused(refusal) = failed.cause else {
             panic!("{:?}", failed.cause);
         };
@@ -376,7 +392,7 @@ mod tests {
                 let mut attempt = Attempt::new(&log, 1_000, 10);
                 attempt.fails_at = Some(step);
                 attempt.left = left;
-                let answers = (0..measurements).map(|_| free(u64::MAX));
+                let answers = (0..measurements).map(|_| free(TOTAL));
                 let failed = scripted(attempt, answers).unwrap_err();
                 assert!(
                     matches!(failed.cause, TestError::Operation(at) if at == step),
