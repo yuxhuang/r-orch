@@ -1,22 +1,28 @@
-//! T22 assertions for the status facts available through the test-only session.
+//! T22 assertions for status and verification through the test-only session.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
+use orch_core::store::wal::WalStore;
 use orch_core::store::{Caller, Entity, EntityKind, Lane, Record, Storage, StorageExt};
 use orch_infra::data_dir::DataDir;
-use orch_infra::sqlite::{SqliteStorage, StorageOptions, migrations::SHIPPED_STEPS};
+use orch_infra::sqlite::{
+    SqliteStorage, StorageOptions, VerifiedFacts, VerifyCheck, VerifyOptions, VerifyStop,
+    migrations::SHIPPED_STEPS,
+};
 use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
 use orch_proto::handshake::{Caller as WireCaller, CallerKind, Hello, SessionMode};
 use orch_proto::ndjson;
 use orch_proto::path::WirePath;
 use orch_proto::v3::db_status::{DbStatusArgs, DbStatusFrame, DbStatusRequest, DbStatusResult};
 use serde_json::{Value, json};
+use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 
 use super::{
-    DbStatus, ReadProbe, ServedProject, db_status, exchange_status, holder, seed, start,
-    status_result, stop_and_reopen, within,
+    DbStatus, Origin, ReadProbe, ServedProject, connection, db_status, exchange_status, holder,
+    open_session, seed, start, status_result, stop_and_reopen, within,
 };
 
 const FIXTURE_TASK: &str = "tsk_session";
@@ -158,6 +164,194 @@ async fn exercise_status_facts() {
 #[test]
 fn joined_status_reports_scoped_facts_and_preserves_the_seeded_records() {
     within(exercise_status_facts);
+}
+
+async fn exercise_verified_status_snapshot() {
+    const INSERTED_TASK: &str = "tsk_status_committed";
+    const WRITE_BOUND: Duration = Duration::from_secs(10);
+
+    let temp = tempfile::tempdir().expect("a temporary project root");
+    let root = temp.path();
+    std::fs::create_dir(root.join(".orchestry")).expect("the project marker directory is created");
+    let served = ServedProject::from_root(root);
+    let data = root.join("data");
+    let (foreign, _) = seed(&data, "synthetic-status-other").await;
+    let (owner, served_position) = seed(&data, &served.key).await;
+    assert_ne!(owner.project, foreign.project);
+
+    let fixture = reopen_storage(&data);
+    let served_task = task_record(&fixture, &owner, FIXTURE_TASK).await;
+    assert_eq!(served_task.position, served_position);
+    let foreign_task = task_record(&fixture, &foreign, FIXTURE_TASK).await;
+    let Entity::Task(mut second) = served_task.entity.clone() else {
+        panic!("the served fixture must contain a task");
+    };
+    second.id = ADDITIONAL_TASK.into();
+    second.title = "Synthetic second status task".into();
+    let mut third = second.clone();
+    third.id = INSERTED_TASK.into();
+    third.title = "Synthetic task committed after verification".into();
+    let second_task = fixture
+        .transaction(owner.clone(), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(second))
+        })
+        .await
+        .expect("the second task commits before verification");
+    fixture.close().await.expect("the fixture storage closes");
+    drop(fixture);
+
+    let storage = reopen_storage(&data);
+    assert_eq!(
+        storage
+            .wal_backlog(owner.clone())
+            .expect("the WAL backlog is readable")
+            .oldest_read,
+        None
+    );
+    let (walked, entered) = oneshot::channel();
+    let (committed, release) = mpsc::sync_channel(1);
+    storage.before_next_verified_facts(move || {
+        walked.send(()).expect("the fixture writer is waiting");
+        release
+            .recv_timeout(WRITE_BOUND)
+            .expect("the writer confirms the commit before status SQL");
+    });
+
+    let (_client, server) = UnixStream::pair().expect("a private socket pair");
+    let (peer, ctx) = connection(&server, CallerKind::Cli);
+    let (_server, mut binding) =
+        open_session(server, &served, served.directory, peer, Origin::Local, &ctx)
+            .expect("the synthetic local owner session opens");
+    let read = binding
+        .admit(&served.key, &ctx, |authority| {
+            storage.verified_status(
+                authority.caller.clone(),
+                authority.project,
+                VerifyOptions {
+                    quick: false,
+                    blobs: false,
+                    deadline: Instant::now() + super::BOUND,
+                    rows_per_walk: 1024,
+                },
+            )
+        })
+        .expect("the status binding admits the local owner");
+    let insert = async {
+        tokio::time::timeout(super::BOUND, entered)
+            .await
+            .expect("the verification walk reaches the facts boundary")
+            .expect("the facts hook signals the writer");
+        assert!(
+            storage
+                .wal_backlog(owner.clone())
+                .expect("the WAL backlog is readable")
+                .oldest_read
+                .is_some(),
+            "the verification pin is registered before the write"
+        );
+        let record = storage
+            .transaction(owner.clone(), Lane::Entities, move |unit| {
+                unit.create(Entity::Task(third))
+            })
+            .await
+            .expect("the third task commits while the reader is pinned");
+        assert!(
+            storage
+                .wal_backlog(owner.clone())
+                .expect("the WAL backlog is readable")
+                .oldest_read
+                .is_some(),
+            "the verification pin is still registered after commit"
+        );
+        committed.send(()).expect("the facts hook is still waiting");
+        record
+    };
+    let (during, third_task) = tokio::join!(read, insert);
+    let during = during.expect("the real verification and facts read returns");
+    binding.retire();
+
+    let report = during.verification;
+    assert_eq!(report.findings(), []);
+    assert_eq!(report.stop(), Some(VerifyStop::ChecksMissing));
+    // The report starts with all requested checks pending. This exact
+    // remainder requires Integrity, ForeignKeys, Leases, LandingState and
+    // Retries to have completed. Blob checks were not requested.
+    use VerifyCheck::*;
+    assert_eq!(
+        report.pending(),
+        [
+            Positions,
+            BlobRegistrations,
+            TaskFoldIndexAndKeys,
+            TaskRecordsAndOrphans,
+            EntityRecordsAndOrphans,
+        ]
+    );
+    let VerifiedFacts::Read(pinned) = during.facts else {
+        panic!("the pinned facts were not read: {:?}", during.facts);
+    };
+    assert_eq!(pinned.status.tasks, 2, "status must use the verifier's pin");
+    assert_eq!(
+        storage
+            .wal_backlog(owner.clone())
+            .expect("the WAL backlog is readable")
+            .oldest_read,
+        None
+    );
+    assert_eq!(
+        storage
+            .database_status(owner.clone())
+            .await
+            .expect("the database status is readable")
+            .tasks,
+        3
+    );
+    assert_eq!(
+        storage
+            .database_status(foreign.clone())
+            .await
+            .expect("the database status is readable")
+            .tasks,
+        1
+    );
+    storage.close().await.expect("the joined storage stops");
+    drop(storage);
+
+    let reopened = reopen_storage(&data);
+    for (caller, expected) in [
+        (&owner, served_task),
+        (&owner, second_task),
+        (&owner, third_task),
+        (&foreign, foreign_task),
+    ] {
+        let id = expected.entity.id();
+        assert_eq!(
+            task_record(&reopened, caller, id).await,
+            expected,
+            "reopened record for {} / {id}",
+            caller.project
+        );
+    }
+    assert_eq!(
+        reopened
+            .saved_dispatch(owner)
+            .expect("the saved dispatch store opens")
+            .load()
+            .await
+            .expect("the saved dispatch value loads"),
+        Some(false)
+    );
+    reopened.close().await.expect("the reopened storage closes");
+}
+
+#[tokio::test]
+async fn joined_verify_status_excludes_a_task_committed_between_the_walk_and_facts() {
+    tokio::time::timeout(
+        super::BOUND + Duration::from_secs(10),
+        exercise_verified_status_snapshot(),
+    )
+    .await
+    .expect("the synthetic joined verification finishes");
 }
 
 #[test]
