@@ -14,7 +14,7 @@ mod retained;
 pub(in crate::sqlite::restore) mod transfer;
 pub(in crate::sqlite::restore) mod writer;
 
-use super::{Command, Route, mount_refusal, observe, refused, standing};
+use super::{Command, Inventory, Route, mount_refusal, observe, refused, standing};
 use crate::{
     data_dir::confined::{ConfinedDir, ConfinedError, FileAccess},
     sqlite::{
@@ -59,11 +59,12 @@ fn member_present(parent: &ConfinedDir, member: &Member) -> Result<bool> {
 
 /// What one read found. It holds no temporary file to remove and no lock, and
 /// [`super::clear_at`] does not take it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(in crate::sqlite::restore) struct LayoutRead {
     pub(in crate::sqlite::restore) marker: ArchiveMarker,
     /// Where the layout leads `command`. It is no permission to go there.
     pub(in crate::sqlite::restore) route: Route,
+    inventory: Option<Inventory>,
 }
 
 /// None means nothing has the standing marker's name. A plain marker is refused
@@ -83,7 +84,7 @@ pub(in crate::sqlite::restore) fn read_layout(
         ArchiveDirection::Forward | ArchiveDirection::Discovery => Direction::Forward,
         ArchiveDirection::Back => Direction::Back,
     };
-    let route = observe(
+    let (route, inventory) = observe(
         root,
         command,
         direction,
@@ -97,7 +98,11 @@ pub(in crate::sqlite::restore) fn read_layout(
             "discovery publication has begun but members are still to be moved",
         ));
     }
-    Ok(Some(LayoutRead { marker, route }))
+    Ok(Some(LayoutRead {
+        marker,
+        route,
+        inventory,
+    }))
 }
 
 #[cfg(test)]

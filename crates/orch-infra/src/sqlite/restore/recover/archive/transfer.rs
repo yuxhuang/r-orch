@@ -12,12 +12,12 @@ use crate::{
         restore::{
             layout::MemberState,
             marker::{MEMBERS, Member, archive::ArchiveMarker},
-            recover::{Route, observed_members, refused, scratch},
+            recover::{Inventory, Route, observed_members, refused, scratch},
             swap::{self, Phase, Step},
         },
     },
 };
-use std::{os::fd::AsFd, path::Path};
+use std::{ffi::OsString, os::fd::AsFd, path::Path};
 
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> std::io::Result<()>;
 
@@ -29,13 +29,14 @@ pub(in crate::sqlite::restore) fn finish_members(
     data_home: &Path,
     project_dir: &Path,
 ) -> Result<Resumed> {
-    finish_at(resumed, data_home, project_dir, &mut |_| Ok(()))
+    finish_at(resumed, data_home, project_dir, || {}, &mut |_| Ok(()))
 }
 
 fn finish_at(
     mut resumed: Resumed,
     data_home: &Path,
     project_dir: &Path,
+    before_reopen: impl FnOnce(),
     gate: Gate<'_>,
 ) -> Result<Resumed> {
     let selection = binding::Selection {
@@ -50,13 +51,11 @@ fn finish_at(
         .ok_or_else(|| refused("the standing archive marker disappeared"))
     };
     let (admitted, manifest) = verify()?;
-    if admitted.layout.marker != resumed.layout.marker
-        || admitted.layout.route != resumed.layout.route
-        || admitted.record != resumed.record
-    {
+    if admitted.layout != resumed.layout || admitted.record != resumed.record {
         return Err(refused("the archive recovery state changed after restart"));
     }
 
+    before_reopen();
     let root = resumed.data.root();
     let marker = &admitted.layout.marker;
     let fields = marker.common();
@@ -64,13 +63,18 @@ fn finish_at(
     let backups = root.open_dir_no_mount("backups")?;
     let replaced = backups.open_dir_no_mount(fields.pre_restore_directory())?;
 
-    // Recheck on the parent handles that will perform the transfer. A
-    // refusal on even the last outgoing member must precede the first sync.
-    for parent in [Some(root), staging.as_ref(), Some(&replaced)]
-        .into_iter()
-        .flatten()
-    {
-        observed_members(parent, member_present)?;
+    // Recheck the complete inventory through the handles used for the moves.
+    // In particular, an absent staging directory and an empty one can both
+    // select FinalCheck but require different parent syncs.
+    let reopened = Inventory {
+        live: observed_members(root, member_present)?,
+        staging: staging.as_ref().map(checked_scratch_members).transpose()?,
+        pre_restore: Some(checked_scratch_members(&replaced)?),
+    };
+    if admitted.layout.inventory.as_ref() != Some(&reopened) {
+        return Err(refused(
+            "the archive transfer inventory changed after admission",
+        ));
     }
 
     let states = match admitted.layout.route {
@@ -151,6 +155,17 @@ fn verify_payload<'a>(
         ));
     }
     retained::verify_swap_directories(parent, marker, manifest)
+}
+
+fn checked_scratch_members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
+    let mut members = observed_members(dir, member_present)?;
+    members.sort();
+    if members != dir.list()? {
+        return Err(refused(
+            "the archive transfer scratch inventory has unexpected or changed entries",
+        ));
+    }
+    Ok(members)
 }
 
 fn check_source(parent: &ConfinedDir, member: &Member) -> Result<()> {

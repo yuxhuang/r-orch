@@ -60,7 +60,7 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         return Ok(None);
     };
     let marker = Marker::decode(&bytes)?;
-    let route = observe(
+    let (route, _) = observe(
         root,
         command,
         marker.direction,
@@ -109,6 +109,13 @@ fn standing(root: &ConfinedDir) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Inventory {
+    live: Vec<OsString>,
+    staging: Option<Vec<OsString>>,
+    pre_restore: Option<Vec<OsString>>,
+}
+
 /// R138's reads for either kind of marker: where the members lie and the route
 /// that follows. `fields` and `classify` are those of one checked marker, and
 /// `direction` is `back` once its abandonment has begun.
@@ -119,7 +126,7 @@ fn observe(
     fields: CommonFields<'_>,
     member_present: fn(&ConfinedDir, &Member) -> Result<bool>,
     classify: &dyn Fn(RecoveryRead, Observed<'_>) -> Result<Classification>,
-) -> Result<Route> {
+) -> Result<(Route, Option<Inventory>)> {
     if command == Command::Continue && direction == Direction::Back {
         return Err(refused("abandonment has begun; use --abandon"));
     }
@@ -142,7 +149,7 @@ fn observe(
     if direction == Direction::Back
         && ended(fields, &live, staging.as_ref(), pre_restore.as_deref())?
     {
-        return Ok(Route::CleanUpBack);
+        return Ok((Route::CleanUpBack, None));
     }
     let staging_names = staging.as_ref().map(ConfinedDir::list).transpose()?;
     if command == Command::Abandon && direction == Direction::Forward && staging.is_none() {
@@ -172,14 +179,22 @@ fn observe(
     else {
         return Err(refused("final placements were not checked"));
     };
-    Ok(match (command, direction) {
+    let route = match (command, direction) {
         (Command::Continue, _) if staging.is_some_and(|names| names.is_empty()) => {
             Route::FinalCheck
         }
         (Command::Continue, _) => Route::MoveForward(states),
         (Command::Abandon, Direction::Forward) => Route::TurnBack(states),
         (Command::Abandon, Direction::Back) => Route::MoveBack(states),
-    })
+    };
+    Ok((
+        route,
+        Some(Inventory {
+            live,
+            staging: staging_names,
+            pre_restore,
+        }),
+    ))
 }
 
 /// The first restore change. An interrupted cleanup must be admitted again.

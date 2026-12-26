@@ -208,6 +208,7 @@ fn every_member_move_and_sync_resumes_to_the_same_rows_and_blobs() {
         restart(&control),
         &control.data_home,
         &control.project,
+        || {},
         &mut |step| {
             trace.push(step_name(&control, step));
             Ok(())
@@ -248,6 +249,7 @@ fn every_member_move_and_sync_resumes_to_the_same_rows_and_blobs() {
             restart(&import),
             &import.data_home,
             &import.project,
+            || {},
             &mut |step| {
                 attempted.push(step_name(&import, step));
                 if attempted.len() == stop + 1 {
@@ -268,6 +270,78 @@ fn every_member_move_and_sync_resumes_to_the_same_rows_and_blobs() {
         assert_eq!(handed.layout.route, Route::FinalCheck);
         drop(handed);
         assert_eq!(installed(&import), expected, "stop {stop}");
+    }
+}
+
+#[test]
+fn changed_reopened_inventory_refuses_before_sync_or_movement() {
+    for case in [
+        "missing live",
+        "moved out",
+        "missing staged",
+        "unexpected archived",
+        "absent staging",
+    ] {
+        let import = fixture();
+        let root = import.root();
+        let staging = root.join(STAGING);
+        let archived = root
+            .join("backups")
+            .join(import.marker.common().pre_restore_directory());
+        if case == "absent staging" {
+            drop(finish_members(restart(&import), &import.data_home, &import.project).unwrap());
+        }
+        let mut before = None;
+        let error = finish_at(
+            restart(&import),
+            &import.data_home,
+            &import.project,
+            || {
+                match case {
+                    "missing live" => {
+                        fs::rename(root.join("spool"), import.base.join("aside")).unwrap()
+                    }
+                    "moved out" => fs::rename(root.join("blobs"), archived.join("blobs")).unwrap(),
+                    "missing staged" => {
+                        fs::rename(staging.join("spool"), import.base.join("aside")).unwrap()
+                    }
+                    "unexpected archived" => file(&archived.join("unexpected"), b"extra", 0o600),
+                    "absent staging" => fs::remove_dir(&staging).unwrap(),
+                    _ => unreachable!(),
+                }
+                before = Some(snapshot(&import.base));
+            },
+            &mut |step| panic!("{case}: transfer acted before refusing: {step:?}"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(if case == "unexpected archived" {
+                    "scratch inventory has unexpected or changed entries"
+                } else {
+                    "transfer inventory changed after admission"
+                }),
+            "{case}: {error}"
+        );
+        assert_eq!(snapshot(&import.base), before.unwrap(), "{case}");
+
+        if case == "absent staging" {
+            let mut trace = Vec::new();
+            let handed = finish_at(
+                restart(&import),
+                &import.data_home,
+                &import.project,
+                || {},
+                &mut |step| {
+                    trace.push(step_name(&import, step));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(handed.layout.route, Route::FinalCheck);
+            assert_eq!(trace, [("sync", "root"), ("sync", "replaced")]);
+        }
     }
 }
 
@@ -296,9 +370,13 @@ fn corrupt_staged_or_installed_members_refuse_without_moving_anything() {
         fs::write(path, bytes).unwrap();
 
         let before = snapshot(&import.base);
-        let error = finish_at(resumed, &import.data_home, &import.project, &mut |step| {
-            panic!("mutation after damage was present: {step:?}");
-        })
+        let error = finish_at(
+            resumed,
+            &import.data_home,
+            &import.project,
+            || {},
+            &mut |step| panic!("mutation after damage was present: {step:?}"),
+        )
         .unwrap_err();
         assert!(
             error.to_string().contains(if name == blob_path() {
