@@ -41,6 +41,8 @@ mod read_catalog_reply;
 mod read_goal_list;
 #[allow(dead_code, reason = "goal.tasks session entry is inactive until T24")]
 mod read_goal_tasks;
+mod read_message_inbox;
+mod read_message_list;
 #[allow(dead_code, reason = "the dispatcher entry is inactive until T24")]
 mod session;
 
