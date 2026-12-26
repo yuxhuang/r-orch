@@ -1,4 +1,5 @@
 use super::super::read_goal_tasks::read_goal_tasks;
+use super::goal_list::{Overtaken, rewrite};
 use super::*;
 use orch_core::clock::iso_from_epoch_ms;
 use orch_proto::frame::MAX_FRAME_BYTES;
@@ -191,4 +192,129 @@ async fn goal_tasks_refuses_before_opening_a_snapshot() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArguments);
     assert_eq!(error.execution, Execution::NotExecuted);
+}
+
+#[tokio::test]
+async fn goal_tasks_stale_cursor_resumes_at_the_current_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    let served = served(None);
+    let connection = cli();
+    let caller = owner(PROJECT);
+    let record = authenticated(&connection, caller.clone(), None);
+
+    for storage in storages(&root) {
+        let positions = storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                unit.create(goal_task("tsk_a", "goal_a", "todo", "before"))?;
+                let b = unit.create(goal_task("tsk_b", "goal_a", "todo", "before"))?;
+                unit.create(goal_task("tsk_c", "goal_a", "todo", "before"))?;
+                let d = unit.create(goal_task("tsk_d", "goal_a", "todo", "before"))?;
+                Ok([b.position, d.position])
+            })
+            .await
+            .unwrap();
+        let port = Counted::new(storage.as_ref());
+
+        let mut first = list("goal_a", None, true);
+        first.page.as_mut().unwrap().limit = 1;
+        let reply = read_goal_tasks(&served, &connection, Some(&record), &port, &first, 30)
+            .await
+            .unwrap();
+        let found = page(reply, 30);
+        assert_eq!(found.total, Some(4));
+        assert_eq!(found.items[0].entity.entity["id"], "tsk_a");
+        assert_eq!(found.items[0].revision.get(), 1);
+        let mut cursor = found.next_cursor;
+
+        // The returned row and the next one change, and one leaves the goal.
+        storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                rewrite(unit, goal_task("tsk_a", "goal_a", "done", "after"))?;
+                rewrite(unit, goal_task("tsk_b", "goal_a", "todo", "between"))?;
+                rewrite(unit, goal_task("tsk_b", "goal_a", "done", "after"))?;
+                rewrite(unit, goal_task("tsk_c", "goal_b", "todo", "after"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+
+        for (id, status, description, revision, position) in [
+            ("tsk_b", "done", "after", 3, positions[0]),
+            ("tsk_d", "todo", "before", 1, positions[1]),
+        ] {
+            let mut next = list("goal_a", cursor.as_ref(), true);
+            next.page.as_mut().unwrap().limit = 1;
+            let reply = read_goal_tasks(&served, &connection, Some(&record), &port, &next, 31)
+                .await
+                .unwrap();
+            assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+            let found = page(reply, 31);
+            assert_eq!(found.total, Some(3));
+            assert_eq!(found.items.len(), 1);
+            let row = &found.items[0];
+            assert_eq!(row.entity.entity["id"], id);
+            assert_eq!(row.entity.entity["status"], status);
+            assert_eq!(row.entity.entity["description"], description);
+            assert_eq!(row.revision.get(), revision);
+            assert_eq!(row.entity.position.unwrap().get(), position);
+            cursor = found.next_cursor;
+        }
+        assert!(cursor.is_none());
+    }
+}
+
+#[tokio::test]
+async fn goal_tasks_revisions_are_those_of_the_snapshot_an_update_overtakes() {
+    let root = tempfile::tempdir().unwrap();
+    let served = served(None);
+    let connection = cli();
+    let caller = owner(PROJECT);
+    let record = authenticated(&connection, caller.clone(), None);
+    // Three of these do not fit a frame, so each reply lists its snapshot again.
+    let wide = |letter: &str| letter.repeat(300_000);
+    let rows = |description: String| {
+        ["tsk_a", "tsk_b", "tsk_c"].map(|id| goal_task(id, "goal_a", "todo", &description))
+    };
+
+    for storage in storages(&root) {
+        let seed = rows(wide("é"));
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                for row in seed {
+                    unit.create(row)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let overtaken = Overtaken::new(storage.as_ref());
+        let port = Counted::new(&overtaken);
+
+        let mut cursor = None;
+        for (id, revision, seen, committed) in [
+            ("tsk_a", 1, "é", Some("ü")),
+            ("tsk_b", 2, "ü", Some("ö")),
+            ("tsk_c", 3, "ö", None),
+        ] {
+            if let Some(letter) = committed {
+                let next = rows(wide(letter));
+                overtaken
+                    .overtake(move |unit| next.into_iter().try_for_each(|row| rewrite(unit, row)));
+            }
+            let read = list("goal_a", cursor.as_ref(), true);
+            let reply = read_goal_tasks(&served, &connection, Some(&record), &port, &read, 32)
+                .await
+                .unwrap();
+            assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+            let found = page(reply, 32);
+            assert_eq!(found.total, Some(3));
+            assert_eq!(found.items.len(), 1);
+            let row = &found.items[0];
+            assert_eq!(row.entity.entity["id"], id);
+            assert_eq!(row.entity.entity["description"], wide(seen));
+            assert_eq!(row.revision.get(), revision);
+            cursor = found.next_cursor;
+        }
+        assert!(cursor.is_none());
+    }
 }
