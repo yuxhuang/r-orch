@@ -386,6 +386,8 @@ enum Reply {
     Collect,
     /// This line, whatever the request says.
     Line(&'static str),
+    /// A scripted multipart read reply, including its line terminators.
+    Multipart(Vec<u8>),
 }
 
 const NOT_PERMITTED: Reply = Reply::Refusal(ErrorCode::NotPermitted, Execution::NotExecuted);
@@ -503,6 +505,10 @@ fn peer_with(reply: Reply, gate: Gate) -> (Wire, tokio::task::JoinHandle<Option<
                     .unwrap();
             }
             Reply::Line(line) => writer.write_all(line.as_bytes()).await.unwrap(),
+            Reply::Multipart(bytes) => {
+                // A refused part can close the stream before the script is sent.
+                let _ = writer.write_all(&bytes).await;
+            }
             Reply::ReadError(kind) => *faults.read_error.lock().unwrap() = Some(kind),
             Reply::Refusal(..) | Reply::WrongId => {
                 let (id, code, execution) = match reply {
@@ -558,6 +564,64 @@ fn assert_unknown(error: ClientError) {
         ),
         "{error:?}"
     );
+}
+
+/// The first part carries `[`. A valid second part carries `1]`.
+async fn read_with_second_part(second_part: &[u8]) -> Result<OkFrame3, ClientError> {
+    let mut reply = br#"{"id":1,"part":{"n":0,"kind":"result_chunk","data":"Ww=="}}"#.to_vec();
+    reply.push(b'\n');
+    reply.extend_from_slice(second_part);
+    reply.push(b'\n');
+    let summary = serde_json::json!({
+        "id": 1,
+        "commit_seq": 42,
+        "ok": {
+            "streamed": true,
+            "encoding": "json_utf8",
+            "bytes": 3,
+            "sha256": crate::call::hex_sha256(b"[1]"),
+        },
+    });
+    reply.extend_from_slice(&serde_json::to_vec(&summary).unwrap());
+    reply.push(b'\n');
+
+    let harness = Harness::new();
+    let frame =
+        RequestFrame3::parse(r#"{"id":1,"req":{"op":"task.get","args":{"id":"tsk_fixture"}}}"#)
+            .unwrap();
+    let (wire, sent) = peer(Reply::Multipart(reply));
+    let result = harness.invoke(frame, &mut VecDeque::from([wire])).await;
+    assert!(sent.await.unwrap().is_some());
+    result
+}
+
+// The wire limit excludes the terminating LF.
+const MULTIPART_FRAME_LIMIT: usize = 1024 * 1024;
+
+fn padded_second_part(len: usize) -> Vec<u8> {
+    let mut part = br#"{"id":1,"part":{"n":1,"kind":"result_chunk","data":"MV0="}}"#.to_vec();
+    part.resize(len, b' ');
+    part
+}
+
+#[tokio::test]
+async fn a_multipart_read_accepts_a_part_at_the_frame_limit() {
+    let second_part = padded_second_part(MULTIPART_FRAME_LIMIT);
+    let ok = read_with_second_part(&second_part).await.unwrap();
+    assert_eq!(ok.ok.get(), "[1]");
+}
+
+#[tokio::test]
+async fn a_multipart_read_refuses_a_part_one_byte_over_the_frame_limit() {
+    let second_part = padded_second_part(MULTIPART_FRAME_LIMIT + 1);
+    assert_unknown(read_with_second_part(&second_part).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn a_multipart_read_refuses_a_duplicate_part_field_after_a_valid_prefix() {
+    // Either occurrence of `n` would complete the stream if duplicates were allowed.
+    let second_part = br#"{"id":1,"part":{"n":1,"n":1,"kind":"result_chunk","data":"MV0="}}"#;
+    assert_unknown(read_with_second_part(second_part).await.unwrap_err());
 }
 
 #[tokio::test]
