@@ -1,9 +1,11 @@
-//! Inactive protocol 3 replies for reads of one stored result. `goal.get` and
+//! Inactive protocol 3 replies for reads of one result. `goal.get` and
 //! `agent.get` keep the shape protocol 2 gives them, and so do `goal.progress`,
-//! `team.for_agent`, `task.definition.get` and `agent.definition.get`. Each is
-//! read from one snapshot.
+//! `team.for_agent`, `task.definition.get`, `agent.definition.get`,
+//! `config.prompt_mode.get`, `config.global.get` and `config.global.show`. Each
+//! stored read is answered from one snapshot. The global config is not stored:
+//! its two reads answer from a value the caller supplies.
 
-use super::authored::{agent_authored, definition_document, task_authored};
+use super::authored::{agent_authored, definition_document, global_value, task_authored};
 use super::authorization::Authority;
 use super::protocol3::{dispatch_get, display_entity_id, permit, read_error, versioned};
 use super::read_reply::{ReadReply, too_large};
@@ -12,11 +14,11 @@ use orch_core::clock::Clock;
 use orch_core::store::{
     Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Sort, Storage,
 };
-use orch_domain::{PromptMode, PromptModeSource, TeamStatus, default_config};
+use orch_domain::{GlobalConfig, PromptMode, PromptModeSource, TeamStatus, default_config};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
-use orch_proto::ops::results::{DefinitionDocument, EffectiveConfig};
+use orch_proto::ops::results::{ConfigValue, DefinitionDocument, EffectiveConfig};
 use orch_proto::v3::page::MAX_LIMIT;
 use orch_proto::v3::revision::Versioned;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
@@ -96,6 +98,19 @@ pub async fn get_reply<S: Storage + ?Sized>(
             let note = progress_note(snapshot.as_ref(), &args.id).await?;
             (encode(&note)?, "goal", &args.id)
         }
+        // Unlike protocol 2, the rest of the project config is not validated.
+        Request::ConfigPromptModeGet(_) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let body = encode(&project_prompt_mode(snapshot.as_ref()).await?)?;
+            return ReadReply::new(
+                OkFrame3::applied(request.id, body, observed_commit_seq),
+                || "project prompt mode".into(),
+            );
+        }
         Request::TeamForAgent(args) => {
             permit(authority, request)?;
             let snapshot = storage
@@ -151,6 +166,43 @@ pub async fn get_reply<S: Storage + ?Sized>(
     ReadReply::new(
         OkFrame3::applied(request.id, body, observed_commit_seq),
         || format!("{family} {}", display_entity_id(id)),
+    )
+}
+
+/// `config.global.get` and `config.global.show` in the shape protocol 2 gives
+/// them, from a `config` the caller supplies. The host file is not read here.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "inactive until the host read is wired")
+)]
+pub(super) fn global_config_reply(
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    config: &GlobalConfig,
+    observed_commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    permit(authority, request)?;
+    let (body, name) = match &request.req {
+        Request::ConfigGlobalGet(args) => {
+            let view = ConfigValue {
+                key: args.key.as_str().to_owned(),
+                value: global_value(config, args.key.as_str()),
+            };
+            let name = format!("global config {}", display_entity_id(&args.key));
+            (encode(&view)?, name)
+        }
+        Request::ConfigGlobalShow(_) => (encode(config)?, "global config".to_owned()),
+        _ => {
+            return Err(ErrorBody::new(
+                ErrorCode::InvalidArguments,
+                "this operation does not read the global config",
+                Execution::NotExecuted,
+            ));
+        }
+    };
+    ReadReply::new(
+        OkFrame3::applied(request.id, body, observed_commit_seq),
+        || name,
     )
 }
 
@@ -382,18 +434,20 @@ fn encode<T: Serialize>(value: &T) -> Result<Box<RawValue>, ErrorBody> {
 mod tests {
     use super::*;
     use crate::ops::OpContext;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use orch_core::store::{
         Caller, CommitEvidence, Cursor, Entity, EntityKind, Lane, Principal, ReadSnapshot,
         Revision, StorageExt, WriteWork,
     };
+    use orch_domain::TuiPaletteName;
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
     use orch_proto::bounded::Id;
-    use orch_proto::frame::RequestId;
+    use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
     use orch_proto::handshake::{self, CallerKind, Session, SessionMode};
     use orch_proto::ops::args::{
-        AgentGetArgs, ContextGetArgs, GoalGetArgs, RunGetArgs, TaskGetArgs, TaskListArgs,
-        TeamGetArgs,
+        AgentGetArgs, ConfigGlobalGetArgs, ConfigGlobalShowArgs, ContextGetArgs, GoalGetArgs,
+        RunGetArgs, TaskGetArgs, TaskListArgs, TeamGetArgs,
     };
     use orch_proto::v3::key::RequestKey;
     use serde_json::{Value, json};
@@ -792,6 +846,182 @@ mod tests {
                 Some(cursor("test-cursor-2"))
             ]
         );
+    }
+
+    fn global_get(key: &str) -> Request {
+        Request::ConfigGlobalGet(ConfigGlobalGetArgs {
+            key: Id::try_from(key).unwrap(),
+        })
+    }
+
+    fn global_show() -> Request {
+        Request::ConfigGlobalShow(ConfigGlobalShowArgs {})
+    }
+
+    /// A supplied config that differs from the default in every field.
+    fn supplied(activity_filter: String) -> GlobalConfig {
+        let mut config = GlobalConfig::default();
+        config.tui.palette = TuiPaletteName::Nord;
+        config.tui.activity_filter = activity_filter;
+        config.tui.notifications.toast = false;
+        config.tui.notifications.bell = true;
+        config
+    }
+
+    fn global(request: Request, config: &GlobalConfig) -> Result<ReadReply, ErrorBody> {
+        global_config_reply(
+            &authority(&owner(), &session()),
+            &frame(request),
+            config,
+            OBSERVED,
+        )
+    }
+
+    /// The result of a reply, and for a single frame its length without the LF.
+    fn decoded(reply: ReadReply) -> (Value, Option<usize>) {
+        let mut lines: Vec<_> = reply.lines().collect();
+        let last = lines.pop().unwrap();
+        assert!(last.len() - 1 <= MAX_FRAME_BYTES);
+        let terminal: Value = serde_json::from_slice(&last).unwrap();
+        assert_eq!(terminal["commit_seq"], OBSERVED);
+        if lines.is_empty() {
+            return (terminal["ok"].clone(), Some(last.len() - 1));
+        }
+        let mut raw = Vec::new();
+        for line in &lines {
+            assert!(line.len() - 1 <= MAX_FRAME_BYTES);
+            let line: Value = serde_json::from_slice(line).unwrap();
+            let data = line["part"]["data"].as_str().unwrap();
+            raw.extend(STANDARD.decode(data).unwrap());
+        }
+        assert_eq!(terminal["ok"]["bytes"], raw.len());
+        (serde_json::from_slice(&raw).unwrap(), None)
+    }
+
+    #[test]
+    fn global_config_get_answers_its_two_keys_from_the_supplied_value() {
+        let config = supplied("errors".into());
+        for (key, expected) in [
+            (
+                "activity_filter",
+                json!({"key": "activity_filter", "value": "errors"}),
+            ),
+            ("palette", json!({"key": "palette", "value": "nord"})),
+            // Any other key has no value, as in protocol 2.
+            ("notifications", json!({"key": "notifications"})),
+            ("tui.palette", json!({"key": "tui.palette"})),
+            ("", json!({"key": ""})),
+        ] {
+            let reply = global(global_get(key), &config).unwrap();
+            assert_eq!(decoded(reply).0, expected);
+        }
+    }
+
+    #[test]
+    fn global_config_show_returns_the_whole_supplied_value() {
+        let reply = global(global_show(), &supplied("tools".into())).unwrap();
+        assert_eq!(
+            decoded(reply).0,
+            json!({"tui": {
+                "palette": "nord",
+                "activity_filter": "tools",
+                "notifications": {"toast": false, "bell": true},
+            }})
+        );
+    }
+
+    /// The host reader passes any activity filter through, so both reads are
+    /// bounded on encoded bytes: one frame, then parts.
+    #[test]
+    fn global_config_replies_are_one_frame_up_to_the_bound_and_parts_above_it() {
+        const PROBE: usize = 70_000;
+        for request in [global_get("activity_filter"), global_show()] {
+            let read = |filter: String| {
+                let config = supplied(filter.clone());
+                let (result, frame) = decoded(global(request.clone(), &config).unwrap());
+                let value = if result.get("tui").is_some() {
+                    &result["tui"]["activity_filter"]
+                } else {
+                    &result["value"]
+                };
+                assert!(value.as_str() == Some(filter.as_str()), "not whole");
+                frame
+            };
+            let edge = PROBE + MAX_FRAME_BYTES - read("a".repeat(PROBE)).unwrap();
+            assert_eq!(read("a".repeat(edge)), Some(MAX_FRAME_BYTES));
+            assert_eq!(read("a".repeat(edge + 1)), None, "{}", request.name());
+            // Short as stored, six times as long on the wire.
+            assert_eq!(read("\u{1}".repeat(MAX_FRAME_BYTES / 6 + 1)), None);
+        }
+    }
+
+    #[test]
+    fn global_config_replies_over_the_ceiling_are_refused_by_name() {
+        // Six bytes each on the wire, so the value alone reaches the ceiling.
+        let config = supplied("\u{1}".repeat(MAX_STREAMED_RESULT_BYTES / 6));
+        for (request, name) in [
+            (
+                global_get("activity_filter"),
+                "global config activity_filter",
+            ),
+            (global_show(), "global config"),
+        ] {
+            let error = global(request, &config).unwrap_err();
+            assert_eq!(error.code, ErrorCode::General);
+            assert_eq!(error.execution, Execution::NotExecuted);
+            assert_eq!(
+                error.message.as_str(),
+                format!(
+                    "{name}: the result is more than the {MAX_STREAMED_RESULT_BYTES}-byte local transport bound"
+                )
+            );
+        }
+    }
+
+    /// Permission is decided first: a refused principal is told nothing of the
+    /// supplied value, and another operation is not answered from it.
+    #[test]
+    fn global_config_replies_refuse_other_principals_and_operations() {
+        let config = supplied("all".into());
+        let other_project = Caller {
+            project: "other-test-project".into(),
+            ..owner()
+        };
+        let worker = Caller {
+            principal: Principal::Worker {
+                identity: "test-worker".into(),
+            },
+            project: PROJECT.into(),
+        };
+        // `authority` holds no lease, without which a task principal has no access.
+        let task = Caller {
+            principal: Principal::Task {
+                identity: "test-task-identity".into(),
+                task: "test-task".into(),
+                run: "test-run".into(),
+                lineage: "test-lineage".into(),
+                epoch: 1,
+            },
+            project: PROJECT.into(),
+        };
+        let session = session();
+        for caller in [other_project, worker, task] {
+            for request in [global_get("palette"), global_show()] {
+                let error = global_config_reply(
+                    &authority(&caller, &session),
+                    &frame(request),
+                    &config,
+                    OBSERVED,
+                )
+                .unwrap_err();
+                assert_eq!(error.code, ErrorCode::NotPermitted, "{caller:?}");
+                assert_eq!(error.execution, Execution::NotExecuted);
+            }
+        }
+        let [_, _, _, _, _, stored] = gets(ID);
+        let error = global(stored, &config).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArguments);
+        assert_eq!(error.execution, Execution::NotExecuted);
     }
 
     // The session that will own this reply is a spawned task.
