@@ -1,50 +1,96 @@
-//! Binds a confirmation to the directory it was asked about (#1239).
-//!
-//! The caller asks between two imports: the first refuses and reports what needs
-//! confirming, the second carries the answer. Each opens the source by path, so the
-//! first keeps the directory it reported on and the second goes on only while every
-//! look reaches that directory. The open handle also keeps its inode from being given
-//! to a replacement while the question is open. A later process was asked nothing.
+//! Custody of a source between the CLI's reporting and confirmed passes.
+use nix::sys::stat::fstat;
 use orch_infra::data_dir::confined::ConfinedDir;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak, atomic::AtomicBool};
 
-/// By the requested path, not its resolution: a link put there afterwards resolves
-/// elsewhere and must still be held to what was asked.
-static ASKED: Mutex<BTreeMap<PathBuf, Arc<ConfinedDir>>> = Mutex::new(BTreeMap::new());
-
-fn asked() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Arc<ConfinedDir>>> {
-    ASKED.lock().unwrap_or_else(PoisonError::into_inner)
+/// The original selection, its canonical path, and the directory opened there.
+/// The open description prevents its inode from being reused during consent.
+pub(super) struct SourceBinding {
+    requested: PathBuf,
+    canonical: PathBuf,
+    root: ConfinedDir,
 }
 
-/// Keep the directory a refusal that only a confirmation can lift reported on.
-pub(super) fn keep(requested: &Path, reported: ConfinedDir) {
-    asked().insert(requested.to_owned(), Arc::new(reported));
-}
-
-/// The directory one import is held to; none when nothing was asked.
-pub(super) struct Confirmed(Option<Arc<ConfinedDir>>);
-
-impl Confirmed {
-    pub(super) fn of(requested: &Path, confirmed: bool) -> Self {
-        Self(confirmed.then(|| asked().get(requested).cloned()).flatten())
+impl SourceBinding {
+    pub(super) fn open(requested: &Path, canonical: &Path) -> Option<Self> {
+        let bound = Self {
+            requested: requested.to_owned(),
+            canonical: canonical.to_owned(),
+            root: ConfinedDir::open(canonical).ok()?,
+        };
+        bound.is_current(requested).then_some(bound)
     }
 
-    /// Whether the import may go on with `opened`. An unreadable identity may not.
-    pub(super) fn admits(&self, opened: &ConfinedDir) -> bool {
-        use nix::sys::stat::fstat;
-        self.0.as_deref().is_none_or(|asked| {
-            matches!(
-                (fstat(asked), fstat(opened)),
-                (Ok(asked), Ok(opened))
-                    if (asked.st_dev, asked.st_ino) == (opened.st_dev, opened.st_ino)
+    pub(super) fn matches_path(&self, canonical: &Path) -> bool {
+        canonical == self.canonical
+    }
+
+    pub(super) fn is_current(&self, requested: &Path) -> bool {
+        ConfinedDir::open(&self.canonical).is_ok_and(|root| self.admits(requested, &root))
+    }
+
+    pub(super) fn admits(&self, requested: &Path, opened: &ConfinedDir) -> bool {
+        requested == self.requested
+            && requested
+                .canonicalize()
+                .is_ok_and(|path| path == self.canonical)
+            && matches!(
+                (fstat(&self.root), fstat(opened)),
+                (Ok(held), Ok(opened))
+                    if (held.st_dev, held.st_ino) == (opened.st_dev, opened.st_ino)
             )
-        })
     }
+}
 
-    /// The same question for a path the caller is not yet ready to open for use.
-    pub(super) fn admits_path(&self, source: &Path) -> bool {
-        self.0.is_none() || ConfinedDir::open(source).is_ok_and(|dir| self.admits(&dir))
+type Pending = (Weak<AtomicBool>, SourceBinding);
+
+// The reviewed facade exposes the cancellation Arc on both calls. Its identity
+// distinguishes attempts whose paths match. The CLI runs one conversation, then
+// exits. A consumed answer releases the slot at once. A declined question's
+// binding is swept at the next invocation or closed when the CLI exits.
+static PENDING: Mutex<Vec<Pending>> = Mutex::new(Vec::new());
+
+pub(super) fn take(attempt: &Arc<AtomicBool>, confirmed: bool) -> Option<SourceBinding> {
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    pending.retain(|(owner, _)| owner.strong_count() != 0);
+    if !confirmed {
+        return None;
+    }
+    let owner = Arc::downgrade(attempt);
+    let index = pending.iter().position(|(key, _)| key.ptr_eq(&owner))?;
+    Some(pending.swap_remove(index).1)
+}
+
+pub(super) fn keep(attempt: &Arc<AtomicBool>, binding: SourceBinding) {
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let owner = Arc::downgrade(attempt);
+    if !pending.iter().any(|(key, _)| key.ptr_eq(&owner)) {
+        pending.push((owner, binding));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_reporting_attempt_consumes_its_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().canonicalize().unwrap();
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        let standalone = Arc::new(AtomicBool::new(false));
+
+        for attempt in [&first, &second] {
+            keep(
+                attempt,
+                SourceBinding::open(&canonical, &canonical).unwrap(),
+            );
+        }
+        assert!(take(&standalone, true).is_none());
+        assert!(take(&second, true).is_some());
+        assert!(take(&first, true).is_some());
+        assert!(take(&first, true).is_none());
     }
 }
