@@ -539,6 +539,117 @@ async fn a_walk_follows_cursors_and_stops_at_a_refused_row_or_a_bad_page() {
     assert!(result.is_err());
 }
 
+#[tokio::test]
+async fn a_walk_that_comes_round_is_refused() {
+    // Each page is one goal and the cursor after it. The script ends at the
+    // page which must be refused, so that page's row is never given.
+    let cases: [&[(&str, &str)]; 6] = [
+        // The same page again, at once, after one which no doubling mark holds.
+        &[("a", "1"), ("b", "2"), ("c", "3"), ("c", "3")],
+        // The same row under a new cursor.
+        &[("a", "1"), ("a", "2")],
+        // The same cursor over a new row.
+        &[("a", "1"), ("b", "1")],
+        // Two rows in turn, under new cursors.
+        &[("a", "1"), ("b", "2"), ("a", "3"), ("b", "4")],
+        // Two cursors in turn, over new rows.
+        &[("a", "1"), ("b", "2"), ("c", "1"), ("d", "2")],
+        // Three pages round, after one that does not come back.
+        &[
+            ("x", "0"),
+            ("a", "1"),
+            ("b", "2"),
+            ("c", "3"),
+            ("a", "1"),
+            ("b", "2"),
+            ("c", "3"),
+        ],
+    ];
+    for case in cases {
+        let script = case
+            .iter()
+            .map(|(id, next)| goals(&[id], Some(next)))
+            .collect();
+        let (result, seen, asked) = walked(script, "").await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error,
+            ErrorBody::new(
+                ErrorCode::General,
+                "a timing list repeated a cursor or a row",
+                Execution::NotExecuted,
+            ),
+            "{case:?}",
+        );
+        assert_eq!(asked.len(), case.len(), "{case:?}");
+        assert_eq!(seen.len(), case.len() - 1, "{case:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_walk_of_many_new_pages_reads_them_all() {
+    let ids: Vec<_> = (0..40).map(|n| format!("goal-{n:02}")).collect();
+    let script = ids
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            let next = format!("after-{n}");
+            goals(&[id], (n + 1 < ids.len()).then_some(next.as_str()))
+        })
+        .collect();
+    let (result, seen, asked) = walked(script, "").await;
+    result.unwrap();
+    assert_eq!(seen, ids);
+    assert_eq!(asked.len(), ids.len());
+}
+
+#[tokio::test]
+async fn a_repeated_page_of_any_list_refuses_the_whole_reply() {
+    // Each list's first page again, in place of the page after it.
+    let cases = [
+        (
+            2,
+            page(vec![task("task-a", "in_progress", 5)], Some("task/after-a")),
+        ),
+        (
+            4,
+            page(vec![goal("goal-a", "active", 30, 32)], Some("goal/after-a")),
+        ),
+        (
+            6,
+            page(vec![run("run-a", "task-a", 2, 40)], Some("run/after-a")),
+        ),
+    ];
+    for (step, repeat) in cases {
+        let (result, asked) = scripted(Some((step, repeat))).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.message.as_str(),
+            "a timing list repeated a cursor or a row"
+        );
+        assert_eq!(error.code, ErrorCode::General);
+        assert_eq!(error.execution, Execution::NotExecuted);
+        assert_eq!(asked, scripted_requests()[..step]);
+    }
+}
+
+#[tokio::test]
+async fn timings_walk_more_than_two_sqlite_pages() {
+    let (_root, storage, clock) = sqlite();
+    let count = 2 * MAX_LIMIT as usize + 1;
+    create(
+        &storage,
+        (0..count)
+            .map(|n| task(&format!("task-{n:04}"), "todo", 1))
+            .collect(),
+    )
+    .await;
+    clock.set(ms(100), 0);
+    let found = timings_of_reply(&reply(&storage).await.unwrap());
+    assert_eq!(found.tasks.len(), count);
+    storage.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_three_lists_come_from_one_snapshot() {
     let (_root, storage, clock) = sqlite();

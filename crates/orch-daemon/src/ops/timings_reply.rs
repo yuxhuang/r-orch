@@ -19,14 +19,18 @@
 //! The finished result is then measured, and one over the ceiling is refused
 //! before any of it is encoded. No part of a result is sent.
 //!
+//! A list whose walk comes round, to a cursor or a row it has given, fails the
+//! reply (`CycleGuard`).
+//!
 //! What this does not bound: the port hands out whole records, a page at a time,
-//! with no byte bound and no narrower projection for timings, the number of runs
-//! walked is not limited, and a cursor that repeats a nonempty page is not
-//! detected.
+//! with no byte bound and no narrower projection for timings, and the number of
+//! runs walked is not limited, so a list whose cursors and rows stay new is
+//! walked for as long as it goes on.
 //!
 //! Nothing routes `run.timings` here yet.
 
 use super::authorization::Authority;
+use super::get_reply::CycleGuard;
 use super::protocol3::{permit, read_error};
 use super::read_reply::{ReadReply, too_large};
 use crate::session::MAX_STREAMED_RESULT_BYTES;
@@ -262,12 +266,23 @@ where
         sort: Sort::Default,
         with_count: false,
     };
+    let mut guard = CycleGuard::default();
     loop {
         let found = list(page.clone()).await.map_err(|e| read_error(&e))?;
         if found.items.is_empty() && found.next_cursor.is_some() {
             return Err(ErrorBody::new(
                 ErrorCode::General,
                 "a timing list returned an empty page with a cursor",
+                Execution::NotExecuted,
+            ));
+        }
+        // Before the rows are given, so that no page is counted a second time.
+        if let Some(next) = &found.next_cursor
+            && !guard.advances(&found.items, next)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::General,
+                "a timing list repeated a cursor or a row",
                 Execution::NotExecuted,
             ));
         }
