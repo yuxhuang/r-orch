@@ -26,6 +26,11 @@ mod memory;
 )]
 pub(crate) mod restore;
 pub(crate) mod statement_cache;
+#[allow(
+    dead_code,
+    reason = "T23 vacuum stays switched off pending first-use admission"
+)]
+mod vacuum;
 pub use memory::SqliteMemory;
 mod growth;
 pub(crate) mod heap;
