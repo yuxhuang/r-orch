@@ -11,6 +11,7 @@ mod authored;
 pub mod authorization;
 mod control;
 mod core;
+mod event_reply;
 mod get_reply;
 mod lifetime;
 mod metrics;

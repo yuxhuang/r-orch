@@ -45,6 +45,20 @@ impl Hooks for Direct {
     }
 }
 
+/// One access to a stored object, so a test can prove what a reader touched:
+/// `op` is `open`, `stat` or `read`, and only a read asks for and gets bytes.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Access {
+    pub(crate) op: &'static str,
+    pub(crate) hash: BlobHash,
+    pub(crate) asked: usize,
+    pub(crate) got: usize,
+}
+
+/// The most [`DiskBlobStore::read_registered`] asks the file for at a time.
+const REGISTERED_WINDOW: usize = 64 * 1024;
+
 /// `blobs/sha256/` and `blobs/tmp/` of one data directory, held by descriptor.
 pub struct DiskBlobStore {
     sha256: ConfinedDir,
@@ -52,6 +66,8 @@ pub struct DiskBlobStore {
     hooks: Box<dyn Hooks>,
     #[cfg(test)]
     fail_stream_read: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    accesses: std::sync::Mutex<Vec<Access>>,
 }
 
 impl std::fmt::Debug for DiskBlobStore {
@@ -90,6 +106,8 @@ impl DiskBlobStore {
             hooks: Box::new(Direct),
             #[cfg(test)]
             fail_stream_read: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            accesses: Default::default(),
         })
     }
 
@@ -111,7 +129,33 @@ impl DiskBlobStore {
             hooks,
             #[cfg(test)]
             fail_stream_read: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            accesses: Default::default(),
         })
+    }
+
+    #[cfg(test)]
+    fn record(&self, op: &'static str, hash: &BlobHash, asked: usize, got: usize) {
+        self.accesses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Access {
+                op,
+                hash: *hash,
+                asked,
+                got,
+            });
+    }
+
+    /// Every access since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_accesses(&self) -> Vec<Access> {
+        std::mem::take(
+            &mut *self
+                .accesses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     #[cfg(test)]
@@ -175,9 +219,80 @@ impl DiskBlobStore {
         })
     }
 
+    /// A blob registered as `size` bytes. The open file itself must have that
+    /// length, no read asks for more than is left of it or, at the end, for
+    /// more than the one byte that shows growth, and the bytes are hashed
+    /// against the name. `keep_going` is asked before every read.
+    ///
+    /// `None` where the whole registered extent was not read: the file is
+    /// shorter or longer than that, or `keep_going` answered no.
+    pub(crate) fn read_registered(
+        &self,
+        hash: &BlobHash,
+        size: u64,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        if size > MAX_BLOB_BYTES {
+            return Err(BlobError::TooLarge {
+                limit: MAX_BLOB_BYTES,
+            });
+        }
+        let (ab, cd, name) = names(hash);
+        #[cfg(test)]
+        self.record("open", hash, 0, 0);
+        let mut file = self
+            .shard(&ab, &cd)
+            .and_then(|dir| dir.open_file(&name, FileAccess::Read))
+            .map_err(|e| missing(hash, e))?;
+        #[cfg(test)]
+        self.record("stat", hash, 0, 0);
+        if file.metadata()?.len() != size {
+            return Ok(None);
+        }
+        let size = size as usize;
+        let mut bytes = vec![0; size];
+        let mut probe = [0];
+        let mut seen = 0;
+        loop {
+            if !keep_going() {
+                return Ok(None);
+            }
+            let window = if seen < size {
+                &mut bytes[seen..size.min(seen + REGISTERED_WINDOW)]
+            } else {
+                &mut probe[..]
+            };
+            #[cfg(test)]
+            let asked = window.len();
+            let n = match file.read(window) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            #[cfg(test)]
+            self.record("read", hash, asked, n);
+            if seen == size {
+                if n != 0 {
+                    return Ok(None);
+                }
+                break;
+            }
+            if n == 0 {
+                return Ok(None);
+            }
+            seen += n;
+        }
+        if BlobHash::of(&bytes) != *hash {
+            return Err(BlobError::Corrupt(*hash));
+        }
+        Ok(Some(bytes))
+    }
+
     /// The whole blob, after its bytes have been hashed against its name.
     pub fn get(&self, hash: &BlobHash) -> Result<Vec<u8>> {
         let (ab, cd, name) = names(hash);
+        #[cfg(test)]
+        self.record("open", hash, 0, 0);
         let mut file = self
             .shard(&ab, &cd)
             .and_then(|dir| dir.open_file(&name, FileAccess::Read))
@@ -378,6 +493,8 @@ impl DiskBlobStore {
             return Err(RetryStreamError::Resource);
         }
         let (ab, cd, name) = names(hash);
+        #[cfg(test)]
+        self.record("open", hash, 0, 0);
         let mut file = self
             .shard(&ab, &cd)
             .and_then(|dir| dir.open_file(&name, FileAccess::Read))
@@ -436,6 +553,8 @@ impl orch_core::store::blob::BlobStore for DiskBlobStore {
     }
     fn stream_len(&self, hash: &BlobHash) -> StreamResult<u64> {
         let (ab, cd, name) = names(hash);
+        #[cfg(test)]
+        self.record("stat", hash, 0, 0);
         let file = self
             .shard(&ab, &cd)
             .and_then(|dir| dir.open_file(&name, FileAccess::Read))
@@ -643,6 +762,141 @@ mod retry_stream_tests {
             ),
             Err(RetryStreamError::Corrupt)
         ));
+    }
+}
+
+#[cfg(test)]
+mod registered_read_tests {
+    use super::*;
+
+    fn stored(
+        bytes: &[u8],
+    ) -> (
+        tempfile::TempDir,
+        DiskBlobStore,
+        BlobHash,
+        std::path::PathBuf,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = ConfinedDir::open(temp.path()).unwrap();
+        let store = DiskBlobStore::open(&root).unwrap();
+        let hash = store.put(bytes).unwrap();
+        let (ab, cd, name) = names(&hash);
+        let path = temp
+            .path()
+            .join("blobs/sha256")
+            .join(ab)
+            .join(cd)
+            .join(name);
+        store.take_accesses();
+        (temp, store, hash, path)
+    }
+
+    /// The bytes asked for and received, over every read.
+    fn totals(accesses: &[Access]) -> (usize, usize) {
+        accesses.iter().fold((0, 0), |sum, access| {
+            (sum.0 + access.asked, sum.1 + access.got)
+        })
+    }
+
+    fn ops(accesses: &[Access]) -> Vec<&'static str> {
+        accesses.iter().map(|access| access.op).collect()
+    }
+
+    #[test]
+    fn reads_the_registered_extent_and_one_probe_byte() {
+        for size in [0, 1, REGISTERED_WINDOW, 2 * REGISTERED_WINDOW + 7] {
+            let bytes = vec![b'x'; size];
+            let (_temp, store, hash, _) = stored(&bytes);
+            let read = store
+                .read_registered(&hash, size as u64, &mut || true)
+                .unwrap();
+            assert!(read == Some(bytes), "{size}");
+            let accesses = store.take_accesses();
+            assert_eq!(ops(&accesses)[..2], ["open", "stat"], "{size}");
+            assert_eq!(totals(&accesses), (size + 1, size), "{size}");
+            assert!(
+                accesses
+                    .iter()
+                    .all(|access| access.asked <= REGISTERED_WINDOW),
+                "{size}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_length_that_differs_from_the_registration_reads_nothing() {
+        let (_temp, store, hash, _) = stored(b"synthetic");
+        for size in [8, 10] {
+            let read = store.read_registered(&hash, size, &mut || true).unwrap();
+            assert!(read.is_none(), "{size}");
+            assert_eq!(ops(&store.take_accesses()), ["open", "stat"], "{size}");
+        }
+    }
+
+    #[test]
+    fn growth_or_truncation_after_the_length_check_is_caught_within_one_byte() {
+        let bytes = vec![b'x'; 2 * REGISTERED_WINDOW];
+        for changed in [3 * REGISTERED_WINDOW, REGISTERED_WINDOW / 2] {
+            let (_temp, store, hash, path) = stored(&bytes);
+            // The first call comes after the length check and before any read.
+            let mut calls = 0;
+            let read = store
+                .read_registered(&hash, bytes.len() as u64, &mut || {
+                    if calls == 0 {
+                        std::fs::write(&path, vec![b'x'; changed]).unwrap();
+                    }
+                    calls += 1;
+                    true
+                })
+                .unwrap();
+            assert!(read.is_none(), "{changed}");
+            let (_, got) = totals(&store.take_accesses());
+            assert_eq!(got, changed.min(bytes.len() + 1), "{changed}");
+        }
+    }
+
+    #[test]
+    fn other_bytes_of_the_same_length_and_a_missing_file_are_errors() {
+        let (_temp, store, hash, path) = stored(b"synthetic");
+        std::fs::write(&path, b"different").unwrap();
+        assert!(matches!(
+            store.read_registered(&hash, 9, &mut || true),
+            Err(BlobError::Corrupt(named)) if named == hash
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            store.read_registered(&hash, 9, &mut || true),
+            Err(BlobError::NotFound(named)) if named == hash
+        ));
+    }
+
+    #[test]
+    fn a_stop_between_two_windows_reads_no_further() {
+        let bytes = vec![b'x'; 3 * REGISTERED_WINDOW];
+        let (_temp, store, hash, _) = stored(&bytes);
+        let mut windows = 0;
+        let read = store
+            .read_registered(&hash, bytes.len() as u64, &mut || {
+                windows += 1;
+                windows == 1
+            })
+            .unwrap();
+        assert!(read.is_none());
+        assert_eq!(
+            totals(&store.take_accesses()),
+            (REGISTERED_WINDOW, REGISTERED_WINDOW)
+        );
+    }
+
+    #[test]
+    fn a_registration_over_the_object_limit_touches_no_file() {
+        let (_temp, store, hash, _) = stored(b"synthetic");
+        assert!(matches!(
+            store.read_registered(&hash, MAX_BLOB_BYTES + 1, &mut || true),
+            Err(BlobError::TooLarge { .. })
+        ));
+        assert_eq!(store.take_accesses(), []);
     }
 }
 
