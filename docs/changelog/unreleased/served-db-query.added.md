@@ -1,0 +1,1 @@
+An inactive SQLite database query reply runs one statement of the local owner over diagnostic views that show no token, key or configured secret, within row, byte and time budgets, and refuses anything else by name; the daemon continues to use file storage.

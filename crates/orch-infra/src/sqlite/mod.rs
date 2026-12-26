@@ -300,11 +300,18 @@ mod agent_team_run;
 #[allow(dead_code, reason = "private Task SQL awaits Storage composition")]
 mod task_sql;
 
+#[allow(dead_code, reason = "db.query is inactive until it is registered")]
+mod query;
 #[allow(
     dead_code,
     reason = "the shared time projection serves the inactive entity mappings"
 )]
 pub(crate) mod time_projection;
+pub use query::{
+    DEFAULT_ROWS as QUERY_DEFAULT_ROWS, MAX_ROWS as QUERY_MAX_ROWS, MAX_RUN as QUERY_MAX_RUN,
+    MAX_STATEMENT_BYTES as QUERY_MAX_STATEMENT_BYTES, QueryCell, QueryError, QuerySink,
+    StatementRefusal,
+};
 mod verify;
 pub use verify::{
     Check as VerifyCheck, Finding as VerifyFinding, Name as FindingName, Report as VerifyReport,
