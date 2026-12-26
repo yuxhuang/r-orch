@@ -309,11 +309,9 @@ T21-X2 of "Open questions"), and a fifth with them (T21-O1). The owner had answe
 written (record J of "Owner's answers"). Each of the four carried a default for that case, and this text is
 drafted from the four defaults. Each default keeps a stop that this spec or the bounded reader already had:
 the stricter rule stays, and its refusal now says what 1.0 did with the file. The spec owner's recommendation differs from the
-default on three of the four, and the table keeps the two apart. The fifth question carried no default: this
-text shows one proposed reading, its alternative and what each does to `run_cap`. None of the five is an
-answer, and no row says "decided" for them. The corrections of fact and the two new rows are needed under
-every answer. This revision changes no status line and no other rule, no independent review had read it
-when it was written, and nothing was built from it.
+default on three of the four, and the table records those recommendations. The fifth question carried
+no default at the time. The owner answered it on 2026-12-26 (record J), and R65 and R70 carry the answer.
+The corrections of fact and the two new rows applied under every answer.
 
 Corrected on 2026-11-22, after the first independent review of that revision. As first written it had the
 refusal of an index array that holds one identity twice say that 1.0 read the index. That is true only of
@@ -763,8 +761,8 @@ Test names are the names the implementing PR creates. A PR may choose another na
 the same PR. "Both" meant macOS and Linux CI; since the owner's ruling of 2026-11-23 (record K) it means Linux CI, and
 where a row names macOS, Darwin, APFS or a Mac as the place of a check still to be run, that part is withdrawn and
 the Linux part stands. Requirements marked "(O*n*)" or "(AP*n*)" rest on that point.
-Five points added on 2026-11-22 are marked "(T21-*x*)" and are not answered: the rows that rest on one say
-that they are drafted from its default or, for T21-O1, from a proposal (record J of "Owner's answers").
+Four importer questions from 2026-11-22 still use their drafted defaults. The owner answered the fifth,
+T21-O1, on 2026-12-26 (record J of "Owner's answers").
 The owner has answered each of the others; "Owner's answers" says what the owner still holds, which is the
 numbers and results of AP13 and the separate permission to use the live copy for plan task T4c (AP8).
 The documents of the other entry steps named here
@@ -842,12 +840,12 @@ holds them.
 | R62 | The `events.prune` job shall delete the events of a run that finished successfully more than `retention.events.success_days` (90) ago or otherwise more than `retention.events.failed_days` (365) ago, shall skip a class set to `never`, shall record `events_pruned_at` and `events_pruned_count` on the run when pruning removes events, and shall never delete a run, a result or a blob named by one. | M, B10 | must | `maintenance::events_are_pruned_by_outcome_and_age`, `::never_disables_pruning`, `::results_survive_pruning`, `::an_interrupted_prune_resumes`; both |
 | R63 | Run events shall be stored in SQLite in release 1.1, as rows of `run_events` and `run_event_gaps`, by the batched design of "Writer lanes": a collector hands a run's batch over at 256 events or when its oldest event is 250 ms old; the batches that wait are committed together, in the one transaction that the event lane has queued for all runs (R26), cut at R27's bound; and a collector whose buffer is full drops the oldest raw output and leaves a gap row (R61). 1.1 shall build no event fallback: no event file, no `run_event_batches` table and no setting that chooses another event path. No latency or throughput figure shall be a condition of storing events in SQLite, of a PR or of the gate. This is the owner's decision of 2026-11-21 (record I of "Owner's answers"). It defers the rest of this requirement as it stood until then: the measurement that was to precede storing events in SQLite, the selection of a path from its misses, and the measurement of the shipped path as built. That text is kept below as a record. It is not in force in 1.1, and nothing is built, run or held back on account of it. The owner's ruling and the answers in it (records E, F and H) are not withdrawn, and they have nothing to act on until latency is taken up again. **As it stood until 2026-11-21, deferred:** Events shall be stored in SQLite only when the revised measurement of "Event measurement" has passed on macOS and on native Linux hardware and the owner has accepted its budget and its results. Every miss of the revised budget shall be kept and reported, whatever follows from it. A miss shall select the event fallback of "Writer lanes", behind the same port operations, only when it is attributable to events: a miss in a population that holds no events (cell C0, or the claims of a burst alone) and a miss that only one platform shows shall select no event path and go back to the owner, the second even when its population holds events ("Event measurement", "What a miss selects"). The two sentences before this one state the owner's ruling of 2026-11-21: the owner answered "1." to the option that keeps every miss, selects the fallback only for a miss that is attributable to events, and sends a miss without events or on one platform alone back to the owner (record E of "Owner's answers"). The ruling amends the sentence "If the revised budget also fails, the file fallback applies" of the direction of 2026-11-20. Before any of that is read, a data set shall be eligible to select a path: no path, SQLite as the candidate included, shall be selected from a data set in which any repetition, mandatory or diagnostic, has a correctness defect or a correctness that is unknown, in which a required repetition is invalid or does not show its backend, its settings, its timing check or its platform class, or whose coverage is incomplete; every miss and every axis of such a data set shall be reported all the same, under the headline and the exit that "The verdict" gives it. This eligibility rule is this spec's proposal, which the method review asked for. It is not in the ruling's words, and the owner has not ruled on it. By the owner's two answers of 2026-11-21 that followed it (record F of "Owner's answers"): a miss shall count as shown by both platforms only when each has a valid mandatory repetition of the same cell that missed the same kind of limit in the same population, so that two different kinds of miss in one cell, one on each platform, shall select no path and go back to the owner; and after a data set in which a mandatory repetition that is `valid` or `host_not_idle` has missed, no further data set shall be started without the owner's word, whatever its headline, a data set that only fixes a defect included. By four answers of 2026-11-21 that were given under the owner's delegation (record H of "Owner's answers"): the kinds by which that judgment is made shall be the five of "What a miss selects" (the regular claims, the claims of a checkpoint window, the claims of a burst window, an event's age, and a refusal or something still queued), and the match shall be made on the cell, the population and the kind together, by whatever computes the selection and not in a report alone; a miss that step 2, 3 or 4 of "What a miss selects" covers, anywhere in a data set, shall keep that data set from selecting an event path, and an eligible data set in which every miss is a valid miss in a population that holds events, shown by both platforms in the same cell, population and kind, shall still select the fallback; and starting the second platform's block after the first platform's block has a mandatory miss in a repetition that is `valid` or `host_not_idle`, and replacing an `invalid` or `host_not_idle` set of five while the data set holds such a miss, shall each be further measurement that is not started without the owner's word, with the replaced set and every miss kept. A path that is selected is not by that permitted to be measured and is not by that qualified to ship. The first run's budget, samples, figures and FAIL verdict shall be kept as they are: no later figure shall replace them, be pooled with them or be reported without them. Every repetition that counts shall contain completed checkpoints by the production rule (R126) while traffic runs, with the claims around each checkpoint reported apart; a run without them is incomplete and never a pass. Each data set shall get its verdict by the one rule of "Event measurement" ("The verdict"), with its axes reported apart, and a repetition measured on a host that was not idle ("The host") shall never count toward a pass and shall never remove a miss. Whichever path ships shall itself be measured as built (the port, the writer, the checkpoint job and the shipped collector's settings) by the same method and against the same budget, on macOS and on native Linux hardware, before its PR merges; a path that misses goes back to the owner and is not shipped on a restated budget. No number of the revised budget is accepted until the owner says so. (AP13) | M; the owner's decision of 2026-11-21 (record I of "Owner's answers"). As it stood, deferred: G7, D; the owner's direction on AP13 and the owner's ruling of 2026-11-21 on what a miss selects; red team W2, W2-R1, O1, O2 and O5; the method challenge MC1 to MC3 and MC8; the resilience review F4; the method review of `a914e78`, MC3 (the ordered steps reached the fallback from a data set with a defect); the owner's answers of 2026-11-21 on how "one platform alone" is judged and on a further data set after a miss, which the red team's review of `3c50293` asked to be put to the owner (L1, D1); the four answers of 2026-11-21 given under the owner's delegation (record H), on the list of kinds, on the whole data set and on the two questions about further measurement; the facts review of `3c50293`, N4 (the sentence "That is the owner's ruling" stood after the eligibility rule and so named a proposal as the ruling) | must | The event checks of R14, R26, R27, R61, R62 and R139, and the event scenarios of `storage_conformance` on SQLite (G1); both. As it stood until 2026-11-21, deferred and not due in 1.1: The record of R5, with every figure of the first run kept; the record of the revised measurement and of the path that ships (`docs/sqlite-event-throughput.md`, the method and its cells frozen before the run, each repetition's checkpoint calls with their outcomes, its host record and its verdict axes listed); the owner's acceptance of the numbers, recorded in "Owner's answers"; if the fallback ships, the `storage_conformance` event scenarios pass on it; macOS and native Linux hardware |
 | R64 | `orch import` shall open every source file read-only and create, change or delete nothing under the source `.orchestry/`. | N, B2 | must | `crates/orch-cli/tests/import.rs::source_tree_is_byte_identical_after_import` (content and metadata snapshot; source made read-only); both |
-| R65 | `orch import --dry-run` shall write nothing anywhere except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the locked destination reads permitted by "Escalation 18: locked destination reads (2026-12-01)" under "Import bounds", and shall report the counts per entity, every file it cannot read, every source entry that a budget of "Import bounds" refuses (with the rule, the limit and what was observed), every task id and workspace name that R117 refuses, every workspace that no task names, every unknown key, every dangling reference, every field over 64 KiB, the policy it would turn on, the in-flight state it would close, every in-flight entry that R119 refuses (`in_flight_live`, `in_flight_remote`), every entity whose index entry differs from its file (`index_differs`), every index it goes on without (`index_unreadable`) and every index that stops it (`index_entry`, `index_duplicate`) (R122), a `config.yml` that it refuses and that 1.0 read as its defaults (R70), every setting that it would import at 1.0's default because `config.yml` does not set it (R70; a note and no problem class; it rests on T21-O1, a proposal), and the space it needs. For each class it shall say whether the import stops there (R123). | N, O7 | must | `import::dry_run_writes_nothing` (subject only to the escalation 15 scratch and escalation 18 locked destination-read exceptions and their verification obligations), `::dry_run_report_lists_every_problem_class` (pathology corpus, with the hostile corpus of "Import bounds"); both |
+| R65 | `orch import --dry-run` shall write nothing anywhere except the native Run planning scratch permitted by "Escalation 15: native Run planning and R116 (2026-11-30)" and the locked destination reads permitted by "Escalation 18: locked destination reads (2026-12-01)" under "Import bounds", and shall report the counts per entity, every file it cannot read, every source entry that a budget of "Import bounds" refuses (with the rule, the limit and what was observed), every task id and workspace name that R117 refuses, every workspace that no task names, every unknown key, every dangling reference, every field over 64 KiB, the policy it would turn on, the in-flight state it would close, every in-flight entry that R119 refuses (`in_flight_live`, `in_flight_remote`), every entity whose index entry differs from its file (`index_differs`), every index it goes on without (`index_unreadable`) and every index that stops it (`index_entry`, `index_duplicate`) (R122), a `config.yml` that it refuses and that 1.0 read as its defaults (R70), and the space it needs. When a valid source sets no agent limit, the report shall note that no limit was set and that 1.1 uses six by default (R70, T21-O1). This note adds no problem class. For each class it shall say whether the import stops there (R123). | N, O7 | must | `import::dry_run_writes_nothing` (subject only to the escalation 15 scratch and escalation 18 locked destination-read exceptions and their verification obligations), `::dry_run_report_lists_every_problem_class` (pathology corpus, with the hostile corpus of "Import bounds"), and C-V14 for the note; Linux |
 | R66 | `orch import` shall read its source in bounded memory and bounded transactions, refuse a source file over the byte bounds in "Import bounds" (R109 has the budgets inside a document, R111 the event lines and the counts), and commit an entity and its `import_manifest` row together. | N; security review S1 | must | `import::memory_stays_bounded_on_a_large_project` (generated corpus of the live project's shape), `::oversize_source_file_is_refused_by_name`; both |
 | R67 | When an import from a 1.0 directory was stopped part-way, `orch import --resume` shall continue from the manifest, shall refuse when a source file it already imported has changed, and the daemon shall refuse to start on an unfinished import. Archive import refuses `--resume` with exit 2. If interrupted after its restore marker is written, use R138 recovery (R115). | N; security review S1 | must | `import::resume_completes_an_interrupted_import` (stops injected at every batch boundary), `::resume_refuses_a_changed_source`, `daemon_data_dir::unfinished_import_is_refused`, `crates/orch-cli/tests/db_export_import.rs::resume_is_refused_for_an_export_file`; both |
 | R68 | `orch import` shall refuse, changing nothing, when a 1.0 or 1.1 daemon holds the project or the data directory, when the data directory already holds a finished project, or when free space is under the disk floor plus the estimate. (O3) | N, O3 | must | `import::refuses_while_a_daemon_runs`, `::refuses_a_second_project`, `::refuses_without_space`; both |
 | R69 | An imported project shall keep its ids, its order (`position` from each `_index.json`), its retry queue, its totals and its runs; state that was in flight shall be closed as 1.0's reconcile would close it when its process is gone (R105), once R119 has let the import proceed; every task's next epoch shall be above every epoch given to its imported runs. | N | must | `import::order_and_rotation_survive_import` (the order scenarios run on the imported database), `::in_flight_state_is_closed`, `::epochs_continue_after_import`; both |
-| R70 | A known `config.yml` key shall be imported to its setting; unknown keys shall be stored in the `legacy.config` object, at most 64 KiB, which the daemon never reads; `scheduling.max_concurrent_agents` shall become the project's optional `run_cap`; a project with an agent whose policy is `auto` shall be imported with `preapproval` on. (O7) A project with no `config.yml` shall be imported as one whose `config.yml` is the empty mapping, and no problem shall be listed for the absence. A `config.yml` whose stream holds no document shall be refused under `documents` (R109), and one whose one document is not a mapping (null, a scalar, a sequence) shall stop the import as a document that does not fit its type; each refusal shall name the file and say that 1.0 read it as its defaults (F18). The two refusals are drafted from the unanswered defaults of T21-C1 and T21-C2. A known key that the mapping does not set shall be imported at the value 1.0 ran the project with, which is 1.0's default for it, so `run_cap` shall be 6 where `scheduling.max_concurrent_agents` is not set, and the dry run shall say that the value is 1.0's default. That sentence is a proposal (T21-O1): the owner has not answered it, and "Import rules" has the alternative and what each does. | N, O7, B14; [issue 146](https://github.com/yuxhuang/r-orch/issues/146); F18 | must | `import::unknown_config_keys_go_to_the_legacy_object`, `::max_concurrent_agents_becomes_run_cap`, `::auto_policy_turns_preapproval_on`, and the vectors C-V1 to C-V14 of "Vectors for `config.yml` and for an index", each with its test; both |
+| R70 | A known `config.yml` key shall be imported to its setting; unknown keys shall be stored in the `legacy.config` object, at most 64 KiB, which the daemon never reads; an explicit valid `scheduling.max_concurrent_agents` shall be copied exactly to the project's `run_cap`; a project with an agent whose policy is `auto` shall be imported with `preapproval` on. (O7) A project with no `config.yml` shall be imported as one whose `config.yml` is the empty mapping, and no problem shall be listed for the absence. A `config.yml` whose stream holds no document shall be refused under `documents` (R109), and one whose one document is not a mapping (null, a scalar, a sequence) shall stop the import as a document that does not fit its type; each refusal shall name the file and say that 1.0 read it as its defaults (F18). The two refusals are drafted from the unanswered defaults of T21-C1 and T21-C2. If the source sets no `scheduling.max_concurrent_agents`, the import shall emit no `run_cap` row. One effective-limit resolver shall use a valid stored cap when present and six when absent, for both imported and new 1.1 projects. Every 1.1 start path shall enforce that limit at authoritative admission, without a second ceiling or implicit clamp. The decision applies only to the agent limit (T21-O1, record J). | N, O7, B14; [issue 146](https://github.com/yuxhuang/r-orch/issues/146); F18 | must | `import::unknown_config_keys_go_to_the_legacy_object`, `::max_concurrent_agents_becomes_run_cap`, `::auto_policy_turns_preapproval_on`, and the vectors C-V1 to C-V14 of "Vectors for `config.yml` and for an index", each with its test, and the T21-O1 admission and persistence checks in the plan; Linux |
 | R71 | The importer shall be verified on a copy of the owner's live project, outside the repository: a dry run, an import stopped and resumed, `orch db verify`, and counts equal to the dry run's; the record shall hold counts, sizes, durations and hashes only. | G2, DL | must | `cargo xtask import-verify --source <copy> --record <dir>`; the owner's machine, with the owner's permission |
 | R72 | `orch db status` shall report the path, sizes, schema version, generation, journal and sync modes, free space and floor, row counts, the last run of each maintenance job and the import record. | O | must | `crates/orch-cli/tests/db_commands.rs::status_reports_the_listed_fields`; both |
 | R73 | `orch db verify` shall run SQLite's integrity and foreign-key checks and the invariants in "`orch db` commands", check every blob's size and hash with `--blobs`, and exit 1 naming each failure. | O | must | `db_commands::verify_passes_on_a_healthy_database`, `::verify_names_each_planted_fault`; both |
@@ -8521,7 +8519,7 @@ The new operations are in no MCP allowlist.
   | A stream of no document: zero bytes, spaces and newlines only, comments only | Its defaults | Refused under `documents`, limit 1, observed 0, saying that 1.0 read the file as its defaults. Drafted from the default of T21-C1 |
   | One document that is null: `null`, `~` | Its defaults | Stops as a document that does not fit its type, saying the same. Drafted from the default of T21-C2 |
   | One document that is a scalar or a sequence: `42`, `[1]`, `"x"` | Its defaults | Stops as a document that does not fit its type, saying the same. The stop was this spec's before 2026-11-22; what the refusal says is new |
-  | One document that is a mapping, `{}` included | The mapping's keys over its defaults | R70: each key the mapping sets. A key it does not set: T21-O1, below |
+  | One document that is a mapping, `{}` included | The mapping's keys over its defaults | R70: import known settings. T21-O1 below governs the agent limit |
   | Two documents or more | Nothing: 1.0 refused the file | Refused under `documents`, limit 1, observed 2 |
 
   The file kind (R103), the byte bound, an input or output error, and a file that is not UTF-8 or does not
@@ -8534,34 +8532,27 @@ The new operations are in no MCP allowlist.
   or a team whose stream holds no document is refused under `documents` and 1.0 could not read it either
   (F18), so nothing is said about 1.0 there.
 
-  A key that the mapping does not set (T21-O1; proposed, not answered). O7's answer makes
-  `scheduling.max_concurrent_agents` the optional `run_cap`. Neither that answer nor R70 as it stood when
-  the owner gave it says what an absent key gives, and no other answer in the record does. Two readings:
+  The owner decided the agent limit on 2026-12-26 (T21-O1, record J). These are the required outcomes
+  for successful imports and the 1.1 admission behavior to prove.
 
-  | Source `config.yml` | 1.0 ran at most | A, proposed: the value 1.0 ran with is carried | B: only the keys the file sets are imported |
-  |---|---|---|---|
-  | Missing | 6 local runs at a time | `run_cap` 6 | No `run_cap` |
-  | `{}` | 6 | `run_cap` 6 | No `run_cap` |
-  | A mapping without the key, such as `project: {name: p}` | 6 | `run_cap` 6 | No `run_cap` |
-  | A mapping with `scheduling: {max_concurrent_agents: 2}` | 2 | `run_cap` 2 | `run_cap` 2 |
-  | The file as 1.0's `orch init` wrote it, which sets the key to 6 | 6 | `run_cap` 6 | `run_cap` 6 |
+  | Source `config.yml` | Imported setting | Effective 1.1 limit |
+  |---|---|---|
+  | Missing | No `run_cap` row | 6 by default |
+  | `{}` | No `run_cap` row | 6 by default |
+  | Mapping with no `scheduling` section or with a `scheduling` mapping that omits the key | No `run_cap` row | 6 by default |
+  | Mapping that explicitly sets `scheduling.max_concurrent_agents` to 2, 6 or 12 | `run_cap` stores the exact value | 2, 6 or 12 respectively |
 
-  This text is drafted from A: the import carries what `read_merged` gave 1.0, which is the mapping over
-  1.0's defaults, and the dry run says for `run_cap` that the 6 is 1.0's default and not the file's. That
-  line is a note and no problem: it is no class of "Import problem classes", it stops nothing, and the dry
-  run still lists no problem for the file (R65; vectors C-V1, C-V7 and C-V14). Why A
-  is proposed: under B a project that 1.0 held to six local runs is imported with no cap of its own, in an
-  import that is one way, and that is found out only when more agents start at once; a cap that is kept is
-  seen in the dry run and lifted with one setting. It is the reasoning of B14, which keeps an `auto`
-  project running as it ran. What A costs: the importer holds a copy of 1.0's defaults that must never
-  follow a later change of 1.1's, and an imported project cannot tell a value its owner chose from one
-  that 1.0 supplied. B is R70 read to the letter, needs no such copy, and leaves `run_cap` as optional as
-  its name says. Where 1.0's default and 1.1's are the same value the two readings do not differ in effect;
-  `run_cap` is the one setting this spec names where they differ, and no other setting was traced for it.
-  "No `run_cap`" is read here as no cap of the project's own on its runs at one time: this spec calls the
-  setting optional and says nothing more about leaving it unset, so that reading is unverified. A file that
-  1.0 wrote sets every key (F18), so the two readings differ only for a missing file and for one a person
-  cut down. The owner ratifies A or chooses B; until then no caller is built on either (plan task T21).
+  Keeping absence in storage preserves whether the source chose a limit, including an explicit six.
+  Applying six at runtime gives new and imported projects the same default and preserves the six local
+  runs that 1.0 allowed with no setting (F18). The effective limit is per project, with one project on
+  this machine in 1.1. An explicit 12 remains 12. Dry run explains that the source set no limit and that
+  1.1 uses six by default. This note stops nothing and adds no problem class (R65).
+
+  The decision applies only to the agent limit. Existing parsing, validation, damage refusals and
+  import behavior for other settings still apply. The importer leaves the source and previously imported
+  rows intact. T17's `ui.bootstrap.max_concurrent` and `scheduling.max_concurrent_agents` config alias
+  must use the same effective limit as admission and show default provenance where supported. The read
+  implementation and its first-use proofs are follow-up work.
 - Text over 64 KiB in a description, message or context value becomes a blob (R97) and is listed by the dry
   run.
 - A finished import writes `.orch-project` and records its time and source in `daemon_config`. A stop between
@@ -8716,9 +8707,11 @@ over a generic post-setup failure description.
 - Indexed families. Tasks, agents, goals, messages and context follow the usable index entries whose files
   exist, then unlisted identities in binary ID order. Missing index entries do not leave holes: native source
   ranks are dense from 1 per family. Teams and Runs use their own checked source order, not an index.
-- Settings. The effective frozen 1.0 config becomes dotted native keys with compact JSON values preserving
+- Settings at the pre-T21-O1 baseline. The effective frozen 1.0 config becomes dotted native keys with compact JSON values preserving
   JSON types. Only `run_cap` represents `scheduling.max_concurrent_agents`; there is no second native key of
-  that dotted name. Unknown keys, including policy-looking names, stay only in the inert `legacy.config`.
+  that dotted name. The baseline copies six into `run_cap` when the source omits the key. T21-O1 replaces
+  that write with the runtime default described under "Import rules". Unknown keys, including
+  policy-looking names, stay only in the inert `legacy.config`.
   An absent `prompt` becomes compact JSON `null` at key `prompt`. A present prompt object instead emits
   only its present known children (`prompt.template`, `prompt.system_template`, `prompt.user_template`),
   with no parent `prompt` row. An empty object or one containing only unknown children emits no known
@@ -10312,8 +10305,8 @@ creates them: until then the names are forward references. Every input is synthe
 Every row leaves the source byte-identical (R64), the index included, and the dry run agrees with the
 import's check (R112). A row that stops or is refused ends at the check, exit 2, with nothing created below
 the data home. "As `{}`" means that every imported setting, `legacy.config`, `run_cap` and `preapproval` equal
-those of C-V7, and that the dry run lists no problem for the file; the note of T21-O1 on a value that is
-1.0's default is not a problem. `parse`, `type` and `io` are the bounded
+those of C-V7, and that the dry run lists no problem for the file. The T21-O1 note explains the absent
+agent limit and the 1.1 runtime default. `parse`, `type` and `io` are the bounded
 reader's own diagnostics for a document that does not scan, that does not fit its type, and that met an input
 or output error. They are not report rules of this spec: how the report words a file the import cannot read
 is R65's, and this revision does not change it. The column "Rests on" names the unanswered point that a row
@@ -10327,14 +10320,14 @@ is drafted from ("Open questions"); a row with none holds under every answer.
 | C-V4 | `"# synthetic config\n"` | As C-V2 | T21-C1 | The test of C-V2 |
 | C-V5 | Whitespace with a tab at the start of a line, which 1.0's scanner rejects as well (the sample of issue 146's evidence) | Stops, `parse`; says nothing about 1.0. A file that does not scan is never counted as a stream of no document | | `a_config_that_does_not_scan_stops_before_its_documents_are_counted` |
 | C-V6 | `"null\n"`; `"~\n"`; `"---\n"` | Each stops and says that 1.0 read the file as its defaults. `"null\n"` and `"~\n"` stop as `type`. `"---\n"` stops as `type` if the pass counts it as one document and as `documents` if it counts none; which it does is unverified, and the test records it | T21-C2 | `a_null_config_stops_and_says_1_0_read_it` |
-| C-V7 | `"{}\n"` | The baseline: imported, and no problem listed for the file | T21-O1, for what the baseline holds | `an_empty_mapping_config_is_the_baseline` |
-| C-V8 | `"scheduling: {max_concurrent_agents: 2}\n"` | `run_cap` 2; every other value as C-V7 | | `a_partial_config_imports_its_keys_over_the_baseline` |
+| C-V7 | `"{}\n"` | Imported as the baseline with no `run_cap` row. Dry run explains the six-agent default and lists no problem for the file | | `an_empty_mapping_config_is_the_baseline` (T21-O1 proof due) |
+| C-V8 | `"scheduling: {max_concurrent_agents: 2}\n"` | `run_cap` 2 with no default note for the limit. Other imported settings match C-V7 | | `a_partial_config_imports_its_keys_over_the_baseline` |
 | C-V9 | `"{}\n---\n{}\n"` | Refused, `documents`, limit 1, observed 2; says nothing about 1.0, which refused it too | | `a_config_of_two_documents_is_refused` |
 | C-V10 | 1,048,577 bytes of comment | Refused, `bytes`: the byte bound comes before the count of documents | | `a_config_over_the_byte_bound_is_refused_for_its_bytes` |
 | C-V11 | A zero-byte task, agent, goal and team file | Each refused, `documents`, observed 0; says nothing about 1.0, whose reader refuses each (the test runs that reader on a disposable copy) | | `an_entity_file_with_no_document_is_refused_as_1_0_refuses_it` |
 | C-V12 | `"42\n"`; `"[1]\n"`; `"\"x\"\n"` | Each stops, `type`, naming the escaped relative path and saying that 1.0 read the file as its defaults | | `a_config_that_is_not_a_mapping_stops_and_says_1_0_read_it` |
 | C-V13 | The refusals of C-V2 to C-V4 and of C-V11 | The text of each holds `expected one document, found 0` | | `source_budget::a_stream_of_no_document_is_refused` |
-| C-V14 | No file; `"{}\n"`; `"project: {name: p}\n"` | `run_cap` is 6 in each, and the dry run says that the 6 is 1.0's default, as a note and with no problem listed for the file | T21-O1 (proposal A) | `a_key_the_config_does_not_set_takes_the_value_1_0_ran_with` |
+| C-V14 | No file; `"{}\n"`; `"project: {name: p}\n"`; `"scheduling: {poll_interval_ms: 1234}\n"`. Controls set `scheduling.max_concurrent_agents` explicitly to 2, 6 and 12 | The omitted-key cases have no `run_cap` row. Dry run notes that the source sets no limit and 1.1 uses six by default, with no problem listed. Controls store the supplied cap and have no default note for the limit | | [T21-O1 import and admission checks](../plans/2026-11-20-sqlite-storage.md#t21-o1-effective-agent-limit) (Linux proof due) |
 
 For an index: a directory with the entity files `a`, `b` and `c`. The same rules hold with the identity
 `key` under `context/`, and the tests run both.
@@ -10363,8 +10356,6 @@ rule it rests on:
 - T21-C2 answered A: C-V6 becomes "As `{}`" for a document the pass counts as one null.
 - T21-X1 answered A: X-V4 and X-V6 become "As X-V1".
 - T21-X2 answered B: X-V5 and X-V7 become "As X-V1". This is not recommended.
-- T21-O1 answered B: C-V14 becomes "no `run_cap` in each", the dry run says nothing about a default, and
-  R65 loses its clause on that note.
 
 Unverified, and marked so where it is used:
 
@@ -10376,8 +10367,6 @@ Unverified, and marked so where it is used:
   were read and each writes a mapping; any other writer was not traced (F18).
 - That no 1.0 writer leaves one identity twice in an index. The writers were read once, at v1.0.0, and not
   again for this text (F19).
-- That an unset `run_cap` means no cap of the project's own, and that `run_cap` is the only setting whose
-  1.0 default and 1.1 default differ in effect (T21-O1). Neither was traced in code.
 - The compatibility tests of issue 146, which pin 1.0's side of several rows, reached `main` on 2026-11-22,
   after this text was first written. For an index they run 1.0's reader with a test type of one field and
   with no entity type. What the reader of a real directory does with a repeated identity (it uses the
@@ -11230,8 +11219,9 @@ Each goal open point with a recommendation, then the points this spec and its re
 eight decisions that the approval request of 2026-11-20 asked beside them (D1 to D8). The owner has answered
 all 38 ids: 37 as recommended, and AP13 in its direction, with its numbers and results still the owner's to
 accept. On 2026-11-21 the owner deferred the measurement of AP13, and with it those numbers and results
-(record I). Five points were added on 2026-11-22 and are not answered: they have a table of their own,
-"Points raised on 2026-11-22 and not answered", and record J. "Owner's answers" below the tables has one
+(record I). Five importer points were added on 2026-11-22. The owner answered T21-O1 on 2026-12-26.
+The points have a table of their own, "Importer points raised on 2026-11-22", and record J.
+"Owner's answers" below the tables has one
 row for each id and says what each answer does not
 settle. An answer is the owner's word on a recommendation. It is not a proof, a review or a measured
 result, and neither a reviewer's nor the lead's agreement stands in for one. Where an answered row
@@ -11270,14 +11260,14 @@ recommended nothing, the original answer chose nothing there. The owner later an
 | AP19 | What `orch db query` may read, and where a backup may be written (security review S3, S4) | **Decided by the owner, 2026-11-21: as recommended.** Fixed diagnostic views under an authorizer that denies by default (R74, R130), and backups only inside the data directory (R75). The view names and the function list belong to O9. | Every table, read-only, as the first draft: better for diagnosis, and it shows token hashes and any later credential table to whoever may run the command. Or a backup destination outside the data directory under the same private-parent rules: one command for a copy on another disk, and every rule must then hold on a directory orch does not own. |
 | AP20 | The shape of the release (red team, "the path not taken"). 1.1 delivers the engine's move to port v2, protocol 3 and the one-way import on the same day. | **Decided by the owner, 2026-11-21: as recommended**, as D7 was on 2026-11-20: one phase 1.1, the ordered PR stack, no release in between. Neither alternative of the next column is chosen, and binding decision B1 excludes the second unless the owner amends B1. Keep one release 1.1 and the ordered PR stack: `main` stays on files until the switch, and each PR before it can be reverted alone. This is the plan as written; it is a point here because the first draft did not put the alternatives to the owner. | Cut a release after plan task T20, with the engine on port v2 over files, protocol 3 and authorization, and make 1.1 the switch, the import and `orch db` alone: a regression in the engine can then be told from an import defect, at the cost of one more release and its compatibility window. Or ship 1.1 with SQLite chosen for each project and files as the default: field use of the importer before any project must convert, two tiers of guarantees for one release, and a change to binding decision B1. |
 
-### Points raised on 2026-11-22 and not answered
+### Importer points raised on 2026-11-22
 
 The compatibility evidence on the import's bounded reader
 ([issue 146](https://github.com/yuxhuang/r-orch/issues/146)) raised five points. They were put to the owner
-on 2026-11-22 and none is answered (record J of "Owner's answers"). The first four each carried a default for
+on 2026-11-22. The first four each carried a default for
 the case that the owner does not answer, and each default keeps a stop that this spec or the bounded reader
-already had; this text is drafted from those four defaults. The fifth carried none, and this text is
-drafted from the proposal in its row. The column "Recommended" is the spec owner's recommendation and is nobody's answer: on T21-C1, T21-C2
+already had. The fifth, T21-O1, records the owner's answer of 2026-12-26. For the four open points the
+column "Recommended" is the spec owner's recommendation: on T21-C1, T21-C2
 and T21-X1 it is not the default that this text drafts. An explicit answer of the owner replaces a default,
 through a PR that changes the rows named in the last column.
 
@@ -11287,7 +11277,7 @@ through a PR that changes the rows named in the last column.
 | T21-C2 | A `config.yml` whose one document is null | **A.** Import it as `{}`, by the same sentence: an empty stream and a null document hold no content, and a scalar or a sequence holds some. Confidence is lower than on T21-C1, and the two can be answered apart | **B.** Keep the type stop and say that 1.0 read the file | **B, the default.** Not an answer | R70, "Import rules" (the same three places), C-V6 |
 | T21-X1 | An index array with an entry that is not an object or has no string identity | **A.** `index_unreadable`, and the import goes on in id order, as for an index that does not parse. 1.0 treats the two alike (F19), no entity is lost, and otherwise the more damaged file gets the gentler rule. Answered A together with T21-X2 answered A, it leaves the pair that T21-X2's row describes | **B.** Stop, as `index_entry` | **B, the default.** Not an answer | R65, R122, R123's list of tests, "Order", the row `index_entry` and the repair under that table, the `rule` list of the `--json` report, X-V4, X-V6 |
 | T21-X2 | An index array whose every entry has a string identity, with one identity twice | **A.** Stop, as `index_duplicate`, naming the identity. Where every entry of the array is a complete entity, 1.0 still uses this index (F19), so its order is live and it is ambiguous; the first and the last occurrence are both guesses that a one-way import would make permanent. Where an entry is not complete, 1.0 rebuilds the index and its order is already dead; the import stops there too, because it judges identities alone and cannot tell the two cases apart, and decoding entries to tell them apart would make the index's content an input again (R122). No 1.0 writer produces either state. For the owner, added on 2026-11-22 (the first draft said only that 1.0 still uses this index): the line between T21-X1 and T21-X2 is not the line 1.0 draws. If both are answered A, `[{}]`, which 1.0 rebuilt, goes on in id order, while `[{"id":"b"},{"id":"b"}]`, which 1.0 also rebuilt, stops; the reason given for T21-X1, that the more damaged file should not get the gentler rule, then speaks against this pair. Under the two defaults drafted here both stop, and the rows do not disagree | **B.** `index_unreadable`, and the import goes on in id order. That drops an order that 1.0 used where every entry was a complete entity; where one was not, 1.0 drops that order itself when it next reads the index. Not recommended | **A, the default.** Not an answer | R65, R122, R123's list of tests, "Order", the row `index_duplicate` and the repair under that table, the `rule` list of the `--json` report, X-V5, X-V7 |
-| T21-O1 | What a known key that `config.yml` does not set imports as. It decides `run_cap` for a missing file, for `{}` and for a mapping without `scheduling.max_concurrent_agents` | **A.** The value 1.0 ran the project with, which is 1.0's default: `run_cap` 6. "Import rules" has the table of cases and the reasons | **B.** Nothing: only the keys the file sets are imported, the 1.1 default of each other setting applies, and there is no `run_cap` | **A, a proposal.** No default came with the question. Not an answer: the owner ratifies A or chooses B | R65 (the note on a default), R70, "Import rules", C-V7, C-V14 |
+| T21-O1 | Agent limit when the source sets no `scheduling.max_concurrent_agents` | **Decided by the owner, 2026-12-26** (record J). Leave `run_cap` absent and apply six as the effective 1.1 default for imported and new projects. Copy explicit valid limits exactly. | Earlier proposals were to materialize the legacy default or to omit the cap without a defined effective limit. | Owner decision recorded. Implementation and Linux proof are due. | R65, R70, "Import rules", C-V7, C-V14 and the plan's T21-O1 checks |
 
 Not questions, and confirmed with their rows when the owner merges the PR that carries them: that a missing
 `config.yml` is the empty mapping; that the refusal of a `config.yml` which is a scalar or a sequence says
@@ -11427,14 +11417,12 @@ lifetime of a reader's snapshot that answers no id and changes none of the answe
   not ask for, and no benchmark as a gate. I defers what AP13 still held. It accepts no number, method,
   eligibility rule or result, it closes no review finding (those that exist only for the measurement are
   parked), and it answers no other id.
-- **J.** No answer. The lead's decision record of 2026-11-22, made at 19:24 UTC, says that five points of
-  this spec were put to the owner (T21-C1, T21-C2, T21-X1, T21-X2 and T21-O1) and that the owner had not
-  answered them when it was made. For the first four it gives the default that each question carried for
-  that case: B, B, B and A. For the fifth it gives none, and asks that the effect on `run_cap` be shown
-  to the owner with the text, for a missing file, an empty mapping and a partial one. The same record says
-  that the owner ratifies the drafted rows by merging the PR that carries them, and that an explicit answer
-  given later replaces the default it speaks to. J is the absence of an answer. It is no word of the
-  owner, it approves no row, and a default is not a choice that the owner made.
+- **J.** On 2026-11-22 the lead recorded five questions for the owner. T21-C1, T21-C2, T21-X1 and T21-X2
+  still use the drafted defaults B, B, B and A respectively. On 2026-12-26 at 06:05 UTC the owner
+  answered T21-O1 ("Yes keep this simpler approach"). A project without a stored agent limit uses six
+  in 1.1, whether imported or new. Import copies explicit valid limits exactly, including 12, and
+  leaves `run_cap` absent when the source sets none. This answer supplies the contract for R65 and R70.
+  Implementation, review and Linux verification remain due.
 - **K.** The owner's ruling of 2026-11-23 on platforms, given directly to the session that supervises this
   work for the owner. Its first form covered release 1.1: develop, test and qualify it on Linux only, and
   defer every macOS-only failure, check and compatibility gap. The owner then widened it, in the words as the
@@ -11626,8 +11614,9 @@ has neither this table nor the corrected rows, and confirms none of them.
 In the 2026-11-20 and 2026-11-21 answers, 37 of 38 ids were answered as recommended and AP13 was answered
 in its direction only. The owner answered AP14's fifth point separately on 2026-12-23. Record I defers
 AP13's numbers and results with the measurement, outside the 1.1 gate. Permission to use the live copy
-for plan task T4c remains a separate owner decision beyond D6 and AP8. Five ids added on 2026-11-22
-remain unanswered (record J). The last column records remaining proofs, reviews, deliveries and owner decisions.
+for plan task T4c remains a separate owner decision beyond D6 and AP8. Four importer ids added on
+2026-11-22 remain unanswered. Record J includes the later answer to T21-O1. The last column records
+remaining proofs, reviews, deliveries and owner decisions.
 
 | Point | Answered | Record | Answer | Not settled by the answer |
 |---|---|---|---|---|
@@ -11637,7 +11626,7 @@ remain unanswered (record J). The last column records remaining proofs, reviews,
 | O4 | 2026-11-21 | D | As recommended: the saved setting is kept; dispatch is off after an import, a restore and a migrating start; the flag overrides; the `dispatch_off_with_work` item stays |  |
 | O5 | 2026-11-21 | D | As recommended: one timer with a due time for each job that survives a restart, and a bounded shutdown | The writer's failure policy, which the recommendation asked for before the build, is R128 (AP18). The bounded shutdown is R139, written after the answer from the resilience review; its times are proposals |
 | O6 | 2026-11-21 | D | As recommended: resolved items are kept 90 days; a blocking item makes `orch doctor` exit 1 and a warning does not; doctor's existing exits do not change |  |
-| O7 | 2026-11-21 | D | As recommended: unknown keys are kept as an inert legacy object of at most 64 KiB and listed by the dry run; `max_concurrent_agents` becomes the optional `run_cap`; input over the limit stops the import and the source is not edited | What a known key that `config.yml` does not set imports as, and so `run_cap` for a missing file, for `{}` and for a mapping without the key: T21-O1, not answered |
+| O7 | 2026-11-21 | D | As recommended: unknown keys are kept as an inert legacy object of at most 64 KiB and listed by the dry run; `max_concurrent_agents` becomes the optional `run_cap`; input over the limit stops the import and the source is not edited | The later T21-O1 decision covers only the agent limit. Other settings retain their existing import behavior. |
 | O8 | 2026-11-21 | D | As recommended: keys are kept for one hour and the expiry job ships in 1.1 | The recommendation's tests of scope and its exclusion of credential operations are R134 |
 | O9 | 2026-11-21 | D | As recommended: the names of this spec approved as a set, with the names that accepted review corrections added | A name added after this revision is not covered: `index_entry` and `index_duplicate`, added on 2026-11-22, are proposals. A rename after the protocol PR costs a protocol bump |
 | O10 | 2026-11-21 | D | As recommended: a hand-written invented corpus for conformance, a seeded generated corpus and damaged-input cases for the importer, and only aggregate sizes from a private copy | The check on the live copy is still due (R71) |
@@ -11674,7 +11663,7 @@ remain unanswered (record J). The last column records remaining proofs, reviews,
 | T21-C2 | Not answered | J | None. Drafted from the default B: a `config.yml` whose one document is null stops on its type, and the refusal says the same | The answer. The spec owner recommends A: import it as `{}` |
 | T21-X1 | Not answered | J | None. Drafted from the default B: an index array with an entry that has no string identity stops, as `index_entry` | The answer. The spec owner recommends A: `index_unreadable`, and the import goes on |
 | T21-X2 | Not answered | J | None. Drafted from the default A: an index array with one identity twice stops, as `index_duplicate` | The answer. The default and the spec owner's recommendation are the same here. The row of T21-X2 says what 1.0 did with such an array, in its two cases, and what answering T21-X1 and T21-X2 both A leaves; that is for the owner to read before answering either |
-| T21-O1 | Not answered | J | None, and no default. Drafted from the proposal A: a known key that `config.yml` does not set takes the value 1.0 ran with, so `run_cap` is 6 | The answer: the owner ratifies A, or chooses B, under which such a project has no `run_cap` |
+| T21-O1 | 2026-12-26 | J | Import stores only an explicit valid agent limit. Without a stored cap, new and imported 1.1 projects use six at admission. Dry run explains absence and the runtime default. | Import, admission and Linux proof are due. T17 rows 27, 28 and 33 depend on the shared resolver and retain their own read proofs and first-use gates. |
 
 ## Gate lines
 
