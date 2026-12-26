@@ -92,10 +92,6 @@ pub(super) struct Collected {
     /// What the adapter supplied about tokens, model and version. `None`
     /// when the caller named no adapter, so nothing is observed.
     usage: Option<ObservedUsage>,
-    /// The model observed beside the item in hand (Amendment 7), taken when
-    /// that event's usage is observed. An item that is discarded never puts
-    /// one here.
-    model_beside_event: Option<String>,
 }
 
 #[cfg(test)]
@@ -294,7 +290,7 @@ impl Orchestrator {
             if self.is_shutting_down() {
                 break;
             }
-            let (event, model_beside_event) = match item {
+            let item = match item {
                 Ok(item) => item,
                 // The adapter's generator threw: the run failed. The stream
                 // ends here.
@@ -303,9 +299,8 @@ impl Orchestrator {
                     break;
                 }
             };
-            collected.model_beside_event = model_beside_event;
             if let Err(err) = self
-                .record_event(&mut collected, event, run_id, task_id, agent_id)
+                .record_item(&mut collected, item, run_id, task_id, agent_id)
                 .await
             {
                 drop(supervision);
@@ -418,6 +413,18 @@ impl Orchestrator {
         task_id: &str,
         agent_id: &str,
     ) -> Result<()> {
+        self.record_item(collected, (event, None), run_id, task_id, agent_id)
+            .await
+    }
+
+    async fn record_item(
+        &self,
+        collected: &mut Collected,
+        (event, model): (AgentEvent, Option<String>),
+        run_id: &str,
+        task_id: &str,
+        agent_id: &str,
+    ) -> Result<()> {
         self.deps()
             .events
             .operation_boundary()
@@ -450,7 +457,7 @@ impl Orchestrator {
                         observed.usage.observe_event(observed.adapter, &event);
                         // Consumed with its event: the adapter supplies it only
                         // where the event names no usable model.
-                        if let Some(model) = collected.model_beside_event.take() {
+                        if let Some(model) = model {
                             observed.usage.model = Some(model);
                             #[cfg(test)]
                             MODELS_BESIDE_APPLIED.with(|count| count.set(count.get() + 1));
