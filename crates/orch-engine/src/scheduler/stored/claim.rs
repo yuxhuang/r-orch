@@ -37,6 +37,7 @@ use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context};
 use super::{PageSource, StoredInputError, sched_agent, snapshot_view, walk};
+use crate::run_cap;
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
 /// one attempt.
@@ -233,7 +234,9 @@ fn attempt<S: Scheduler>(
     let held = view.leases.len();
     let policy = &selection.admitted.policy;
     if !policy.admits(&selection.request, held)
-        || stored_run_cap(unit)?.is_some_and(|cap| held >= cap)
+        || run_cap::on_writer(unit)?
+            .limit()
+            .is_some_and(|cap| held >= cap)
     {
         return Ok(ClaimAttempt::Stale);
     }
@@ -324,18 +327,6 @@ fn overlaps_work_in_progress(unit: &dyn UnitOfWork, task: &Task) -> Result<bool,
             Some(cursor) if !overlaps => request.cursor = Some(cursor),
             _ => return Ok(overlaps),
         }
-    }
-}
-
-/// The owner's stored project run cap, read on the claiming writer as the start
-/// transaction reads it.
-fn stored_run_cap(unit: &dyn UnitOfWork) -> Result<Option<usize>, StoreError> {
-    match unit.get(EntityKind::Config, "run_cap")? {
-        Some(Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => serde_json::from_str(&entry.value).map_err(|_| StoreError::Unrepresentable),
-        _ => Ok(None),
     }
 }
 

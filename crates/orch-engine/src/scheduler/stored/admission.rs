@@ -45,13 +45,16 @@ pub struct AdmissionPolicy {
     pub explicit_launch: bool,
     /// Free space is under the disk floor, so nothing starts (R85).
     pub below_disk_floor: bool,
-    /// The daemon's project run limit, over all leases. The owner's stored
-    /// `run_cap` applies as well.
+    /// A further limit of the daemon's over all leases. The project's own
+    /// limit ([`crate::run_cap`]) applies on the claiming writer whatever this
+    /// is, so a daemon that only enforces that one leaves this `None`.
     pub run_cap: Option<usize>,
 }
 
 impl AdmissionPolicy {
     /// Dispatch on, launches admitted and no project limit of the daemon's.
+    /// `max_local_runs` comes from the project's limit ([`crate::run_cap`]),
+    /// never from a 1.0 setting, or it would narrow a higher stored one.
     pub fn new(max_local_runs: usize) -> Self {
         Self {
             tick: TickSettings::new(max_local_runs),

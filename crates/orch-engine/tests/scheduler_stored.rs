@@ -39,7 +39,7 @@ use orch_core::store::{
 };
 use orch_core::test_support::{FixedClock, make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
-use orch_domain::{Agent, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
+use orch_domain::{Agent, AgentStatus, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
@@ -4185,6 +4185,63 @@ async fn capacity_is_recounted_by_the_writer(storage: &dyn Storage) {
     assert!(granted(&attempt(&desk, selection, "run_capped").await));
 }
 
+/// `limit` leases with no run, held by tasks and agents that are never chosen,
+/// refuse a claim; one fewer grants it. The daemon's own facts are far above,
+/// so the project's limit alone decides (T21-O1).
+async fn claim_at_the_project_limit(storage: &dyn Storage, limit: usize) {
+    seed_admission(storage).await;
+    seed(
+        storage,
+        (0..limit)
+            .map(|n| task(&format!("tsk_held{n:02}"), Review))
+            .collect(),
+        (0..limit)
+            .map(|n| Agent {
+                status: AgentStatus::Disabled,
+                ..agent(&format!("agt_held{n:02}"))
+            })
+            .collect(),
+    )
+    .await;
+    let mut leases = Vec::new();
+    for n in 0..limit {
+        let (task, agent) = (format!("tsk_held{n:02}"), format!("agt_held{n:02}"));
+        leases.push(claim(storage, &task, &agent, &format!("run_held{n:02}")).await);
+    }
+    let desk = admit(storage, 50);
+    let selection = due_pair(&desk).await;
+    refused(&desk, selection, stale).await;
+
+    release(storage, leases.pop().expect("a lease")).await;
+    let selection = due_pair(&desk).await;
+    let before = claimable_state(storage).await;
+    assert!(granted(&attempt(&desk, selection, "run_last").await));
+    // The comparison `refused` makes does see a grant.
+    assert_ne!(claimable_state(storage).await, before);
+}
+
+async fn an_absent_project_limit_is_six(storage: &dyn Storage) {
+    claim_at_the_project_limit(storage, 6).await;
+    let snapshot = storage.read(caller()).await.unwrap();
+    let stored = snapshot.get(EntityKind::Config, "run_cap").await.unwrap();
+    assert_eq!(stored, None, "no claim writes the default");
+}
+
+async fn a_stored_project_limit_of_six_is_six(storage: &dyn Storage) {
+    put_run_cap(storage, "6").await;
+    claim_at_the_project_limit(storage, 6).await;
+}
+
+async fn a_stored_project_limit_of_two_is_not_raised_to_six(storage: &dyn Storage) {
+    put_run_cap(storage, "2").await;
+    claim_at_the_project_limit(storage, 2).await;
+}
+
+async fn a_stored_project_limit_of_twelve_is_not_cut_to_six(storage: &dyn Storage) {
+    put_run_cap(storage, "12").await;
+    claim_at_the_project_limit(storage, 12).await;
+}
+
 /// A row deleted and made again under its id has the old revision. The claim
 /// must still tell the two apart, for the task and for the agent.
 async fn a_row_replaced_at_an_equal_revision_is_refused(storage: &dyn Storage) {
@@ -5255,6 +5312,10 @@ on_both_stores!(
     a_replaced_admission_refuses_the_selection,
     another_or_a_retired_admission_grants_nothing,
     capacity_is_recounted_by_the_writer,
+    an_absent_project_limit_is_six,
+    a_stored_project_limit_of_six_is_six,
+    a_stored_project_limit_of_two_is_not_raised_to_six,
+    a_stored_project_limit_of_twelve_is_not_cut_to_six,
     a_row_replaced_at_an_equal_revision_is_refused,
     the_writer_rechecks_the_goal_and_scopes_in_progress,
     a_replacement_waits_for_a_claim_on_the_writer,

@@ -4054,7 +4054,7 @@ mod native_tests {
             assert!(!has_refusal(&done), "dry {dry_run}");
             assert_eq!(
                 done.imported,
-                if dry_run { 0 } else { 21 },
+                if dry_run { 0 } else { 20 },
                 "dry {dry_run}: {}",
                 done.detail
             );
@@ -4070,11 +4070,11 @@ mod native_tests {
     async fn the_config_bearing_catalogue_imports_at_the_default_limit() {
         let _serial = SERIAL.lock().await;
         for (parts, imported) in [
-            (vec!["task1m", "state", "config"], 20),
-            (vec!["tasks3k", "config"], 3019),
-            (vec!["run0", "state", "config"], 20),
-            (vec!["run200", "state", "config"], 219),
-            (vec!["task1m", "run0", "state", "config"], 21),
+            (vec!["task1m", "state", "config"], 19),
+            (vec!["tasks3k", "config"], 3018),
+            (vec!["run0", "state", "config"], 19),
+            (vec!["run200", "state", "config"], 218),
+            (vec!["task1m", "run0", "state", "config"], 20),
         ] {
             for dry_run in [true, false] {
                 let root = tempfile::tempdir().unwrap();
@@ -4183,7 +4183,7 @@ mod native_tests {
         ))
         .await;
         assert_eq!(full.exit_code, 0, "{}", full.detail);
-        assert_eq!(full.imported, 21, "{}", full.detail);
+        assert_eq!(full.imported, 20, "{}", full.detail);
     }
 
     /// What one SQLite context takes from a ledger: its fixed record, the write-ahead-log
@@ -6294,7 +6294,7 @@ mod native_tests {
             ]
         );
         // Every native row (config, Tasks, Agents, Runs) precedes the refused boundary.
-        assert_eq!(first.imported, 25, "{}", first.detail);
+        assert_eq!(first.imported, 24, "{}", first.detail);
         assert_eq!(
             recovered_runs(root.path()),
             0,

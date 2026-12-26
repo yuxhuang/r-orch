@@ -119,11 +119,15 @@ async fn config_empty_null_and_non_mapping_diagnostics_match_the_contract() {
 
 #[tokio::test]
 async fn omitted_config_run_cap_uses_frozen_legacy_default_and_a_note() {
-    for input in [
-        None,
-        Some("{}\n"),
-        Some("project: {name: p}\n"),
-        Some("scheduling: {max_concurrent_agents: 2}\n"),
+    // The input and the limit it sets, if it sets one (T21-O1).
+    for (input, set) in [
+        (None, None),
+        (Some("{}\n"), None),
+        (Some("project: {name: p}\n"), None),
+        (Some("scheduling: {poll_interval_ms: 1234}\n"), None),
+        (Some("scheduling: {max_concurrent_agents: 2}\n"), Some(2)),
+        (Some("scheduling: {max_concurrent_agents: 6}\n"), Some(6)),
+        (Some("scheduling: {max_concurrent_agents: 12}\n"), Some(12)),
     ] {
         let src = source();
         if let Some(input) = input {
@@ -131,18 +135,20 @@ async fn omitted_config_run_cap_uses_frozen_legacy_default_and_a_note() {
         }
         let report = run(src.path()).await;
         assert!(!report.refused(), "{report:?}");
-        let explicit = input.is_some_and(|s| s.contains("max_concurrent_agents"));
         let value = serde_json::to_value(&report).unwrap();
-        assert_eq!(value["run_cap"], if explicit { json!(2) } else { json!(6) });
+        assert_eq!(value["run_cap"], json!(set.unwrap_or(6)), "{input:?}");
         let notes: Vec<_> = report
             .notes
             .listed
             .iter()
             .filter(|f| f.rule == "config_default")
             .collect();
-        assert_eq!(notes.len(), usize::from(!explicit));
-        if !explicit {
-            assert!(notes[0].detail.contains("1.0"));
+        assert_eq!(notes.len(), usize::from(set.is_none()), "{input:?}");
+        if set.is_none() {
+            assert_eq!(
+                notes[0].detail,
+                "no agent limit is set in the source file; 1.1 uses six by default and stores no run_cap"
+            );
         }
     }
 }

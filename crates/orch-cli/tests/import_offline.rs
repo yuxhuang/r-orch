@@ -5,11 +5,12 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-// This fixture has no config.yml. Frozen preflight defaults contribute 18
-// settings: project (2), agent (7), task (2), scheduling (4), prompt (1),
-// peer (2), including optional nulls. The run cap replaces its scheduling key;
-// the inert legacy.config row adds one, and the fixture has one template.
-const DEFAULT_CONFIG_ROWS: usize = 19;
+// This fixture has no config.yml. Frozen preflight defaults contribute 17
+// settings: project (2), agent (7), task (2), scheduling (3), prompt (1),
+// peer (2), including optional nulls. No agent limit is set, so there is no
+// run_cap row (T21-O1); the inert legacy.config row adds one, and the fixture
+// has one template.
+const DEFAULT_CONFIG_ROWS: usize = 18;
 const FIXTURE_ROWS: usize = DEFAULT_CONFIG_ROWS + 1;
 // Completion provenance is not an imported source entity. Even an absent
 // state.json has one signed manifest row, hashing the empty source bytes.
@@ -31,7 +32,6 @@ fn assert_fixture_manifest(rows: &serde_json::Value, templates: &[(&str, &str)])
         "defaults.task.max_attempts",
         "defaults.task.priority",
         "scheduling.poll_interval_ms",
-        "run_cap",
         "scheduling.retry_base_delay_ms",
         "scheduling.retry_max_delay_ms",
         "prompt",
@@ -1098,12 +1098,12 @@ sys.stdin.readline();c.rollback();c.close()"#,
     let mut expected_counters = rows["counters"].clone();
     for counter in expected_counters.as_array_mut().unwrap() {
         if counter[1] == "position:config" {
-            counter[2] = serde_json::json!(21);
+            counter[2] = serde_json::json!(20);
         }
     }
     assert_eq!(completed["counters"], expected_counters);
     let mut expected_config = rows["config"].as_array().unwrap().clone();
-    expected_config.push(serde_json::json!(["preapproval", "false", 21, 1]));
+    expected_config.push(serde_json::json!(["preapproval", "false", 20, 1]));
     expected_config.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
     assert_eq!(completed["config"], serde_json::json!(expected_config));
     assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(0));

@@ -622,8 +622,10 @@ async fn sqlite_a_live_survivor_keeps_its_own_task_and_agent() {
 }
 
 async fn survivor_is_charged_once(sqlite: bool) {
-    // The daemon's worker bound.
-    let started = Earlier::new(sqlite).await.restart(true, 2).await;
+    // The daemon's worker bound is the project's stored limit (T21-O1). The
+    // configured number above it must not be what refuses.
+    let started = Earlier::new(sqlite).await.restart(true, 6).await;
+    started.set_run_cap(2).await;
     let guard = started
         .runtime
         .admit_claim()
@@ -656,12 +658,12 @@ async fn survivor_is_charged_once(sqlite: bool) {
     started.assert_runs("u3", "b3", 1).await;
     started.close().await;
 
-    // A survivor alone can fill the daemon, and its removal frees the slot.
-    let started = Earlier::new(sqlite).await.restart(true, 1).await;
-    assert!(matches!(
-        started.offer("u1", "b1").await,
-        Err(Error::Stopped)
-    ));
+    // A survivor alone can fill the limit, and its removal frees the slot.
+    // With no worker in flight the claiming writer answers, not the daemon.
+    let started = Earlier::new(sqlite).await.restart(true, 6).await;
+    started.set_run_cap(1).await;
+    let full = started.run("u1", "b1").await;
+    assert!(matches!(full.as_ref(), Ok(Outcome::AtCapacity)), "{full:?}");
     started.release("t1").await;
     started.assert_runs("u1", "b1", 1).await;
     started.close().await;
@@ -930,6 +932,52 @@ async fn outbound_capacity_follows_survivor_release(sqlite: bool) {
         }
         started.close().await;
     }
+}
+
+/// The outbound reservation holds the same limit as a local start: six when
+/// none is stored (T21-O1). The survivor's lease is one of the six.
+async fn outbound_holds_six_without_a_stored_limit(sqlite: bool) {
+    let started = Earlier::new(sqlite).await.restart(true, 12).await;
+    started
+        .storage
+        .transaction(caller(), Lane::Claims, |unit| {
+            for n in 1..6 {
+                let new = orch_core::store::leases::NewLease {
+                    task: format!("held-{n}"),
+                    agent: format!("held-agent-{n}"),
+                    run: format!("held-run-{n}"),
+                };
+                assert!(matches!(
+                    unit.claim_lease(&new, 100)?,
+                    orch_core::store::leases::ClaimOutcome::Granted(_)
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let full = started.outbound("u1").await.unwrap();
+    assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
+
+    started.release("held-5").await;
+    let free = started.outbound("u1").await;
+    if sqlite {
+        assert!(matches!(free, Ok(Claimed::Created(_))), "{free:?}");
+    } else {
+        // As above: the refusal for want of a peer port is past the limit.
+        assert!(matches!(free, Err(StoreError::StaleEpoch)), "{free:?}");
+    }
+    started.close().await;
+}
+
+#[tokio::test]
+async fn file_outbound_holds_six_without_a_stored_limit() {
+    outbound_holds_six_without_a_stored_limit(false).await;
+}
+
+#[tokio::test]
+async fn sqlite_outbound_holds_six_without_a_stored_limit() {
+    outbound_holds_six_without_a_stored_limit(true).await;
 }
 
 #[tokio::test]

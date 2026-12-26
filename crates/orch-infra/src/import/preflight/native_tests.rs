@@ -121,9 +121,54 @@ async fn a_missing_config_cannot_become_present_after_preflight() {
         .unwrap(),
     );
     let settings = prepared.inventory();
-    assert!(settings.contains_key(&(EntityKind::Config, "run_cap".into())));
+    let witness = (EntityKind::Config, "scheduling.poll_interval_ms".into());
+    assert!(settings.contains_key(&witness));
+    // No file sets no limit, so no limit is stored (T21-O1).
+    assert!(!settings.contains_key(&(EntityKind::Config, "run_cap".into())));
     fs::write(root.path().join(".orchestry/config.yml"), "{}\n").unwrap();
     assert!(load(prepared, 0).await.is_err());
+}
+
+#[tokio::test]
+async fn a_run_cap_row_is_prepared_only_for_a_limit_the_source_sets() {
+    // The source and its limit row (T21-O1). The rest of the settings stay.
+    for (input, stored) in [
+        ("{}\n", None),
+        ("project: {name: synthetic}\n", None),
+        ("scheduling: {poll_interval_ms: 1234}\n", None),
+        ("scheduling: {max_concurrent_agents: 2}\n", Some("2")),
+        ("scheduling: {max_concurrent_agents: 6}\n", Some("6")),
+        ("scheduling: {max_concurrent_agents: 12}\n", Some("12")),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".orchestry")).unwrap();
+        fs::write(root.path().join(".orchestry/config.yml"), input).unwrap();
+        let prepared = Arc::new(
+            prepare(
+                root.path().to_owned(),
+                Options::default(),
+                Arc::new(SystemProbe),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(!prepared.report.refused(), "{input:?}");
+        let mut settings = std::collections::BTreeMap::new();
+        for index in 0..prepared.row_count() {
+            let Entity::Config(row) = load(prepared.clone(), index).await.unwrap().entity else {
+                panic!("config row");
+            };
+            settings.insert(row.key, row.value);
+        }
+        assert_eq!(
+            settings.get("run_cap").map(String::as_str),
+            stored,
+            "{input:?}"
+        );
+        assert!(!settings.contains_key("scheduling.max_concurrent_agents"));
+        assert!(settings.contains_key("scheduling.poll_interval_ms"));
+        assert!(settings.contains_key("legacy.config"), "{input:?}");
+    }
 }
 
 #[tokio::test]

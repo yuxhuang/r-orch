@@ -40,6 +40,7 @@ mod drain;
 use crate::{
     orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
     peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
+    run_cap,
 };
 
 /// A native outbound dispatch: stored task, remote agent and request key.
@@ -637,7 +638,7 @@ fn reserve_remote_start(
         }
         return Ok(Claimed::Exhausted(row));
     }
-    if let Some(cap) = start::project_run_cap(unit)?
+    if let Some(cap) = run_cap::on_writer(unit)?.limit()
         && unit.list_leases()?.len() >= cap
     {
         return Ok(Claimed::AtCapacity);
