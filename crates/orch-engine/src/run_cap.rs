@@ -6,8 +6,17 @@
 //! `scheduling.max_concurrent_agents` alias, T17) passes the [`KEY`] row of its
 //! snapshot to [`resolve`], so it shows the number admission enforces and can
 //! mark the default. The 1.0 file daemon does not use this module.
+//!
+//! The limit is on this machine, as in 1.0: a run sent to a peer takes no place
+//! and is never refused by it, so the outbound claim does not ask. A lease is a
+//! peer's when the store holds the peer association of that very claim, which
+//! the outbound claim writes in its own unit, or when its stored agent names a
+//! remote. Every other lease counts, one whose agent row is gone included.
 
-use orch_core::store::{Entity, EntityKind, Record, StoreError, UnitOfWork};
+use orch_core::store::{
+    Entity, EntityKind, Record, StoreError, UnitOfWork,
+    leases::{Lease, restart::PeerReservationRecord},
+};
 
 /// The key of the stored setting.
 pub const KEY: &str = "run_cap";
@@ -51,6 +60,73 @@ pub fn resolve(row: Option<&Record>) -> Result<RunCap, StoreError> {
 /// The limit as the claiming writer reads it.
 pub(crate) fn on_writer(unit: &dyn UnitOfWork) -> Result<RunCap, StoreError> {
     resolve(unit.get(EntityKind::Config, KEY)?.as_ref())
+}
+
+/// The alias and execution key under which an outbound claim records the peer
+/// association of a lease. An agent ID with no `@alias` has none.
+pub(crate) fn peer_key(lease: &Lease) -> Option<(&str, &str)> {
+    let (_, alias) = lease.agent.rsplit_once('@')?;
+    Some((alias, &lease.run))
+}
+
+/// Whether what was read under [`peer_key`] is the association of this very
+/// claim. Renewal and reattach move only the expiry, which is not compared.
+pub(crate) fn sent_to_peer(
+    lease: &Lease,
+    found: Result<Option<PeerReservationRecord>, StoreError>,
+) -> Result<bool, StoreError> {
+    match found {
+        Ok(found) => Ok(found.is_some_and(|record| {
+            let claim = record.reservation.lease;
+            claim.task == lease.task
+                && claim.agent == lease.agent
+                && claim.run == lease.run
+                && claim.lineage == lease.lineage
+                && claim.epoch == lease.epoch
+        })),
+        // A backend without the peer ports, or a suffix that is no alias, has
+        // no association. The run then counts, which refuses more, never less.
+        Err(StoreError::StaleEpoch) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`sent_to_peer`] as the claiming writer reads it.
+pub(crate) fn sent_to_peer_on_writer(
+    unit: &dyn UnitOfWork,
+    lease: &Lease,
+) -> Result<bool, StoreError> {
+    match peer_key(lease) {
+        Some((alias, key)) => sent_to_peer(lease, unit.get_peer_reservation(alias, key)),
+        None => Ok(false),
+    }
+}
+
+/// Whether the local runs of this unit fill the limit, so that one more local
+/// start is refused.
+pub(crate) fn full_on_writer(unit: &dyn UnitOfWork) -> Result<bool, StoreError> {
+    let Some(cap) = on_writer(unit)?.limit() else {
+        return Ok(false);
+    };
+    let leases = unit.list_leases()?;
+    // Fewer leases than the limit cannot fill it, whoever holds them.
+    if leases.len() < cap {
+        return Ok(false);
+    }
+    let mut local = 0;
+    for lease in &leases {
+        if sent_to_peer_on_writer(unit, lease)? {
+            continue;
+        }
+        if matches!(
+            unit.get(EntityKind::Agent, &lease.agent)?,
+            Some(Record { entity: Entity::Agent(agent), .. }) if agent.remote.is_some()
+        ) {
+            continue;
+        }
+        local += 1;
+    }
+    Ok(local >= cap)
 }
 
 #[cfg(test)]

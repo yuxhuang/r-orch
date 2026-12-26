@@ -48,9 +48,9 @@ use tokio::{
 };
 
 /// Permits of the held process manager and launch factory of an inactive
-/// runtime. The project's agent limit ([`crate::run_cap`]) is enforced on the
-/// claiming writer and can change after assembly, so a pool sized here would be
-/// a second limit.
+/// runtime. The project's limit on local runs ([`crate::run_cap`]) is enforced
+/// on the claiming writer and can change after assembly, so a pool sized here
+/// would be a second limit.
 const HELD_LAUNCH_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
 
 /// The authenticated session source supplied by the command dispatcher.

@@ -12,6 +12,7 @@ use crate::orchestrator::lifecycle_v2::coordinator::{
 };
 use crate::orchestrator::lifecycle_v2::finish::owner::Failure as FinishFailure;
 use crate::orchestrator::lifecycle_v2::outbound::tests as outbound;
+use crate::orchestrator::lifecycle_v2::start::{PrepareOutcome, StartRequest, prepare_start};
 use crate::peer_facade::runtime::Claimed;
 use orch_core::store::retries::Retry;
 
@@ -394,6 +395,33 @@ impl Started {
                 outbound::reserve_with_readback(unit, &session, &task, &run, sqlite)
             })
             .await
+    }
+
+    /// The local start's claim transaction, which launches nothing.
+    async fn start(&self, task: &str, agent: &str) -> PrepareOutcome {
+        use orch_core::process::SpawnAdmission as _;
+        let request = StartRequest {
+            selection: ClaimRequest {
+                task_id: task.into(),
+                task_revision: self.row(EntityKind::Task, task).await.revision,
+                agent_id: agent.into(),
+                agent_revision: self.row(EntityKind::Agent, agent).await.revision,
+                run_id: format!("started-{task}"),
+                now_ms: 100,
+            },
+            explicit: false,
+            key: format!("synthetic-start-{task}"),
+            request_sha256: "a".repeat(64),
+        };
+        prepare_start(
+            self.storage.as_ref(),
+            caller(),
+            request,
+            NoopSpawnAdmission.reserve().await,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap()
     }
 
     async fn row(&self, kind: EntityKind, id: &str) -> Record {
@@ -897,32 +925,34 @@ async fn sqlite_outbound_refuses_a_held_task_before_exhaustion() {
     outbound_refuses_held_exhaustion(true).await;
 }
 
-async fn outbound_capacity_follows_survivor_release(sqlite: bool) {
+/// A full local limit refuses no peer's run (T21-O1): the survivor holds the one
+/// place, the reservation is made all the same, and the remote agent's own
+/// lease is what refuses it a second task.
+async fn outbound_is_not_refused_by_a_full_local_limit(sqlite: bool) {
     for task in ["u1", "u2"] {
         let started = Earlier::new(sqlite).await.restart(true, 6).await;
         started.set_run_cap(1).await;
-        let full = started.outbound(task).await.unwrap();
-        assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
-
         let before = started.row(EntityKind::Task, task).await;
-        started.release("t1").await;
-        let free = started.outbound(task).await;
+        let made = started.outbound(task).await;
         if sqlite {
-            let Claimed::Created(created) = free.unwrap() else {
-                panic!("the released slot permits an outbound reservation");
+            let Claimed::Created(created) = made.unwrap() else {
+                panic!("the local limit holds no peer's run back");
             };
             assert_eq!(created.lease.task, task);
             let replay = started.outbound(task).await.unwrap();
             assert!(matches!(replay, Claimed::Replay(Some(run)) if run == created.lease.run));
-            let capped = started.outbound("u3").await.unwrap();
-            assert!(matches!(capped, Claimed::AtCapacity), "{capped:?}");
+            let second = started.outbound("u3").await.unwrap();
+            assert!(
+                matches!(second, Claimed::Refused(Refusal::Held(_))),
+                "{second:?}"
+            );
         } else {
             // The file reference has no peer reservation port. Reaching its
-            // refusal proves cap admission, and the unit rolls back the grant.
-            assert!(matches!(free, Err(StoreError::StaleEpoch)), "{free:?}");
+            // refusal shows that the limit let it pass, and the unit rolls back.
+            assert!(matches!(made, Err(StoreError::StaleEpoch)), "{made:?}");
             assert_eq!(started.row(EntityKind::Task, task).await, before);
             let view = started.storage.read(caller()).await.unwrap();
-            assert!(view.read_leases().await.unwrap().is_empty());
+            assert_eq!(view.read_leases().await.unwrap().len(), 1);
             assert!(
                 view.get(EntityKind::Run, &format!("outbound-{task}"))
                     .await
@@ -956,75 +986,71 @@ async fn hold_five_more(started: &Started) {
         .unwrap();
 }
 
-/// A stored twelve admits a seventh run, whatever the 1.0 file limit says
-/// (T21-O1); with nothing stored the seventh is refused.
-async fn outbound_takes_a_seventh_run_with_a_stored_twelve(sqlite: bool) {
-    let started = Earlier::new(sqlite).await.restart(true, 0).await;
-    hold_five_more(&started).await;
-    let full = started.outbound("u1").await.unwrap();
-    assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
-
-    started.set_run_cap(12).await;
-    let seventh = started.outbound("u1").await;
-    if sqlite {
-        assert!(matches!(seventh, Ok(Claimed::Created(_))), "{seventh:?}");
-    } else {
-        // As above: the refusal for want of a peer port is past the limit.
+/// The limit counts local runs only (T21-O1), with nothing stored and with a
+/// stored six. Beside six local runs a peer's run is reserved. While it is held
+/// the sixth local start still fits, the seventh is refused, and a stored twelve
+/// takes it.
+async fn outbound_is_outside_the_limit_of_six(sqlite: bool) {
+    for stored in [None, Some(6)] {
+        let started = Earlier::new(sqlite).await.restart(true, 12).await;
+        if let Some(cap) = stored {
+            started.set_run_cap(cap).await;
+        }
+        // Six local runs, the survivor's among them.
+        hold_five_more(&started).await;
+        let peer = started.outbound("u1").await;
+        if !sqlite {
+            // As above: past the limit, and no peer's run can be held here.
+            assert!(matches!(peer, Err(StoreError::StaleEpoch)), "{peer:?}");
+            assert!(matches!(
+                started.start("u3", "b3").await,
+                PrepareOutcome::AtCapacity
+            ));
+            started.close().await;
+            continue;
+        }
+        assert!(matches!(peer, Ok(Claimed::Created(_))), "{peer:?}");
         assert!(
-            matches!(seventh, Err(StoreError::StaleEpoch)),
-            "{seventh:?}"
+            matches!(started.start("u3", "b3").await, PrepareOutcome::AtCapacity),
+            "a seventh local run, {stored:?}"
         );
+        // Five local runs and the peer's: six leases, one local place free.
+        started.release("held-5").await;
+        assert!(
+            matches!(started.start("u3", "b3").await, PrepareOutcome::Prepared(_)),
+            "the peer's run takes no local place, {stored:?}"
+        );
+        assert!(
+            matches!(started.start("u4", "b4").await, PrepareOutcome::AtCapacity),
+            "a seventh local run beside the peer's, {stored:?}"
+        );
+        started.set_run_cap(12).await;
+        assert!(
+            matches!(started.start("u4", "b4").await, PrepareOutcome::Prepared(_)),
+            "a stored twelve takes the seventh, {stored:?}"
+        );
+        started.close().await;
     }
-    started.close().await;
 }
 
 #[tokio::test]
-async fn file_outbound_takes_a_seventh_run_with_a_stored_twelve() {
-    outbound_takes_a_seventh_run_with_a_stored_twelve(false).await;
+async fn file_outbound_is_outside_the_limit_of_six() {
+    outbound_is_outside_the_limit_of_six(false).await;
 }
 
 #[tokio::test]
-async fn sqlite_outbound_takes_a_seventh_run_with_a_stored_twelve() {
-    outbound_takes_a_seventh_run_with_a_stored_twelve(true).await;
-}
-
-/// The outbound reservation holds the same limit as a local start: six when
-/// none is stored (T21-O1). The survivor's lease is one of the six.
-async fn outbound_holds_six_without_a_stored_limit(sqlite: bool) {
-    let started = Earlier::new(sqlite).await.restart(true, 12).await;
-    hold_five_more(&started).await;
-    let full = started.outbound("u1").await.unwrap();
-    assert!(matches!(full, Claimed::AtCapacity), "{full:?}");
-
-    started.release("held-5").await;
-    let free = started.outbound("u1").await;
-    if sqlite {
-        assert!(matches!(free, Ok(Claimed::Created(_))), "{free:?}");
-    } else {
-        // As above: the refusal for want of a peer port is past the limit.
-        assert!(matches!(free, Err(StoreError::StaleEpoch)), "{free:?}");
-    }
-    started.close().await;
+async fn sqlite_outbound_is_outside_the_limit_of_six() {
+    outbound_is_outside_the_limit_of_six(true).await;
 }
 
 #[tokio::test]
-async fn file_outbound_holds_six_without_a_stored_limit() {
-    outbound_holds_six_without_a_stored_limit(false).await;
+async fn file_outbound_is_not_refused_by_a_full_local_limit() {
+    outbound_is_not_refused_by_a_full_local_limit(false).await;
 }
 
 #[tokio::test]
-async fn sqlite_outbound_holds_six_without_a_stored_limit() {
-    outbound_holds_six_without_a_stored_limit(true).await;
-}
-
-#[tokio::test]
-async fn file_outbound_capacity_follows_survivor_release() {
-    outbound_capacity_follows_survivor_release(false).await;
-}
-
-#[tokio::test]
-async fn sqlite_outbound_capacity_follows_survivor_release() {
-    outbound_capacity_follows_survivor_release(true).await;
+async fn sqlite_outbound_is_not_refused_by_a_full_local_limit() {
+    outbound_is_not_refused_by_a_full_local_limit(true).await;
 }
 
 /// E451: a pending removal with no ticket in this process is counted and holds

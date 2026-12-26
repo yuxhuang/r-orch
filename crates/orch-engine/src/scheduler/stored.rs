@@ -38,8 +38,9 @@
 //! Besides the tasks and agents, [`MeasuredTick::tick_snapshot`] reads the
 //! leases, the status of the run each lease names, every retry and the
 //! project's agent limit ([`crate::run_cap`]) from the same snapshot, and the
-//! agent of a lease says whether it holds a local slot. It does not guess what
-//! it cannot read: a lease whose agent is not in the agent list has no known
+//! peer association or else the agent of a lease says whether it holds a local
+//! slot. It does not guess what it cannot read: a lease that no peer
+//! association names and whose agent is not in the agent list has no known
 //! locality and refuses the tick, and so does a limit that cannot be read.
 //! Paused goals and the controller are not stored with these; the caller
 //! supplies them in [`TickSettings`].
@@ -50,7 +51,7 @@ use async_trait::async_trait;
 use orch_core::scheduler::{
     Decision, LeaseView, Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView,
 };
-use orch_core::store::leases::Lease;
+use orch_core::store::leases::{Lease, restart::PeerReservationRecord};
 use orch_core::store::retries::{MAX_DUE_RETRIES, RetryCursor, RetryPage};
 use orch_core::store::{
     Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Revision, Sort, StoreError,
@@ -104,6 +105,15 @@ pub trait TickSource: PageSource {
     ) -> Result<RetryPage, StoreError>;
     /// The [`run_cap::KEY`] row, or `None` when the project stores none.
     async fn run_cap(&self) -> Result<Option<Record>, StoreError>;
+    /// The peer association recorded under `alias` and `execution_key`, as
+    /// [`LeaseRead::read_peer_reservation`].
+    ///
+    /// [`LeaseRead::read_peer_reservation`]: orch_core::store::leases::LeaseRead::read_peer_reservation
+    async fn peer_reservation(
+        &self,
+        alias: &str,
+        execution_key: &str,
+    ) -> Result<Option<PeerReservationRecord>, StoreError>;
 }
 
 #[async_trait]
@@ -126,6 +136,14 @@ impl<T: ReadSnapshot + ?Sized> TickSource for T {
 
     async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
         ReadSnapshot::get(self, EntityKind::Config, run_cap::KEY).await
+    }
+
+    async fn peer_reservation(
+        &self,
+        alias: &str,
+        execution_key: &str,
+    ) -> Result<Option<PeerReservationRecord>, StoreError> {
+        orch_core::store::leases::LeaseRead::read_peer_reservation(self, alias, execution_key).await
     }
 }
 
@@ -370,8 +388,10 @@ pub async fn assemble_tick_view<P: PageSource + ?Sized>(
 
 /// The leases of the snapshot as the scheduler sees them. Each lease says what
 /// holds its task; the run it names says how far it has got (no such run is a
-/// bare claim), and its agent says whether it is a peer's. An agent that is not
-/// in the list has no locality to read, and nothing stands in for it.
+/// bare claim), and it is a peer's when its peer association or its agent says
+/// so ([`crate::run_cap`]). An outbound claim has no agent row. Any other lease
+/// whose agent is not in the list has no locality to read, and nothing stands in
+/// for it.
 async fn lease_views<P: TickSource + ?Sized>(
     source: &P,
     agents: &[SchedAgent],
@@ -388,7 +408,18 @@ async fn lease_views<P: TickSource + ?Sized>(
         if !seen.insert(lease.task.as_str()) {
             return Err(incomplete(Defect::Repeated(lease.task.clone())));
         }
-        let Some(holder) = agents.iter().find(|a| a.agent.id == lease.agent) else {
+        let sent = match run_cap::peer_key(lease) {
+            Some((alias, key)) => {
+                run_cap::sent_to_peer(lease, source.peer_reservation(alias, key).await)
+                    .map_err(read("peer reservations"))?
+            }
+            None => false,
+        };
+        let remote = if sent {
+            true
+        } else if let Some(holder) = agents.iter().find(|a| a.agent.id == lease.agent) {
+            holder.agent.remote.is_some()
+        } else {
             return Err(incomplete(Defect::UnknownAgent(lease.task.clone())));
         };
         let run = match source.run(&lease.run).await.map_err(read("runs"))? {
@@ -404,11 +435,7 @@ async fn lease_views<P: TickSource + ?Sized>(
                 });
             }
         };
-        views.push(LeaseView::from_lease(
-            lease,
-            run,
-            holder.agent.remote.is_some(),
-        ));
+        views.push(LeaseView::from_lease(lease, run, remote));
     }
     Ok(views)
 }
@@ -1024,6 +1051,14 @@ mod tests {
 
         async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
             Ok(None)
+        }
+
+        async fn peer_reservation(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<PeerReservationRecord>, StoreError> {
+            panic!("no lease names a peer's agent")
         }
 
         async fn retries(

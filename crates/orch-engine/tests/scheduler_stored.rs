@@ -30,7 +30,9 @@ use orch_core::store::events::{EventGap, EventRead, SequencedEvent};
 use orch_core::store::expiry::ExpiryRead;
 use orch_core::store::finish::{FinishRead, ProjectTotals, RunResult};
 use orch_core::store::intents::{Intent, IntentRead};
-use orch_core::store::leases::{LEASE_MS, Lease, LeaseRead, NewLease};
+use orch_core::store::leases::{
+    LEASE_MS, Lease, LeaseRead, NewLease, restart::PeerReservationRecord,
+};
 use orch_core::store::retries::stream::{self, RetryTextPage, RetryTextRead, RetryTextSink};
 use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage, RetryRead};
 use orch_core::store::{
@@ -959,6 +961,14 @@ impl TickSource for Tap<'_> {
 
     async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
         ReadSnapshot::get(self.inner, EntityKind::Config, "run_cap").await
+    }
+
+    async fn peer_reservation(
+        &self,
+        alias: &str,
+        execution_key: &str,
+    ) -> Result<Option<PeerReservationRecord>, StoreError> {
+        self.inner.read_peer_reservation(alias, execution_key).await
     }
 }
 
@@ -4295,6 +4305,53 @@ async fn a_seventh_run_follows_the_stored_limit(storage: &dyn Storage) {
     assert_eq!(claimable_state(storage).await.1.len(), 7);
 }
 
+/// With every local place taken a peer's agent is still chosen and claimed, on
+/// a tick and on an explicit launch, and its run takes no place (T21-O1).
+async fn the_limit_never_refuses_a_peers_agent(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_held", InProgress),
+            task("tsk_1", Todo),
+            task("tsk_2", Todo),
+        ],
+        vec![
+            Agent {
+                status: AgentStatus::Disabled,
+                ..agent("agt_1_held")
+            },
+            agent("agt_2_local"),
+            remote_agent("agt_3_peer"),
+        ],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![run(
+            "run_held",
+            "tsk_held",
+            "agt_1_held",
+            RunStatus::Running,
+        )],
+    )
+    .await;
+    let local = claim(storage, "tsk_held", "agt_1_held", "run_held").await;
+    put_run_cap(storage, "1").await;
+    let desk = admit(storage);
+    let explicit = choose(&desk, launch("tsk_2"), DUE).await.expect("a pair");
+    assert_eq!(chosen(&explicit), ("tsk_2", "agt_3_peer"));
+    let selection = due_pair(&desk).await;
+    assert_eq!(chosen(&selection), ("tsk_1", "agt_3_peer"));
+    assert!(granted(&attempt(&desk, selection, "run_peer").await));
+    // The local place is taken and the peer's agent is busy.
+    assert!(choose(&desk, Request::Tick, DUE).await.is_none());
+
+    release(storage, local).await;
+    let selection = due_pair(&desk).await;
+    assert_eq!(chosen(&selection), ("tsk_2", "agt_2_local"));
+    assert!(granted(&attempt(&desk, selection, "run_local").await));
+}
+
 /// Each project's limit is its own: another project's zero holds nothing back.
 async fn another_projects_limit_holds_nothing_back(storage: &dyn Storage) {
     seed_admission(storage).await;
@@ -5390,6 +5447,7 @@ on_both_stores!(
     a_stored_project_limit_of_two_is_not_raised_to_six,
     a_stored_project_limit_of_twelve_is_not_cut_to_six,
     a_seventh_run_follows_the_stored_limit,
+    the_limit_never_refuses_a_peers_agent,
     another_projects_limit_holds_nothing_back,
     a_row_replaced_at_an_equal_revision_is_refused,
     the_writer_rechecks_the_goal_and_scopes_in_progress,

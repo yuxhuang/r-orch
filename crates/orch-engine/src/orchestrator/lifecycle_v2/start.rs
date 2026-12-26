@@ -1239,11 +1239,9 @@ fn reserve_start(
     if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
         return Ok(Reserved::Exhausted(row));
     }
-    // The project's one limit (T21-O1), read on this claim's writer. No caller
-    // supplies, raises or lowers it.
-    if let Some(cap) = run_cap::on_writer(unit)?.limit()
-        && unit.list_leases()?.len() >= cap
-    {
+    // The project's one limit on local runs (T21-O1), read on this claim's
+    // writer. No caller supplies, raises or lowers it.
+    if run_cap::full_on_writer(unit)? {
         return Ok(Reserved::AtCapacity);
     }
     let (task, run, lease) = match claim_v2::reserve(unit, request.selection, mode)? {

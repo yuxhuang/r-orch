@@ -60,7 +60,7 @@ is then 6 and its own field `run_cap_default` is true; this is not a note and st
 explicit valid limit, including six or twelve, produces a row with that exact value and
 `run_cap_default` false. `run_cap` is `null` in the report's JSON if the config check did not
 finish, and `run_cap_default` is then false. The runtime resolves the same effective limit for new
-and imported projects. Validation and the import of other settings continue to use the existing
+and imported projects, to runs on this machine only. Validation and the import of other settings continue to use the existing
 rules. See R65, R70 and record J in the spec.
 
 An unfinished import that holds a `run_cap` setting while the source sets no limit is refused on

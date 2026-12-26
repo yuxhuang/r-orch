@@ -4206,8 +4206,10 @@ The spec describes the reachable offline command under "Offline importer first c
 The owner set the 1.1 default at six for any project without a stored cap. The current reachable
 `orch import` writes `run_cap = 6` for a missing source key. With T21-O1, the same input will leave
 the row absent and the report will say in `run_cap_default` that six is the default. Explicit valid
-settings are copied exactly. An unfinished import that already stored the synthesized row is refused on
-resume and in a dry run, before any write; the owner starts again into a new destination.
+settings are copied exactly. The limit is on runs on this machine, as in 1.0: a run on a peer machine
+takes no place under it and is never refused by it. An unfinished import that already stored the
+synthesized row is refused on resume and in a dry run, before any write; the owner starts again into
+a new destination.
 The private docs parent and implementation ship in one PR with independent code and defensive importer
 reviews. The PR must call out the reachable behavior change, record rollback and verification limits,
 and use "not run locally" for the affected tests. A code rollback restores the old import behavior for
@@ -4226,7 +4228,8 @@ Implementation and Linux evidence due:
    Protect previously imported rows and source bytes. Keep unrelated settings and refusal expectations.
 3. At the admission boundary, prove room at five and refusal at six when unset, room at eleven and
    refusal at twelve for an explicit twelve, and equivalent behavior at an explicit lower limit. Include
-   malformed settings and project isolation. Use storage-level evidence or inspection for the
+   malformed settings and project isolation. Count local runs only: a held peer run uses no place, and
+   a full limit refuses no peer run, the outbound claim included. Use storage-level evidence or inspection for the
    nothing-given-out assertion. Hosted CI is the first counted execution. No dispatch execution.
 4. T17 rows 27, 28 and 33 follow T21-O1. Config reads of `scheduling.max_concurrent_agents` and
    `ui.bootstrap.max_concurrent` use the same resolved number and identify the default where supported.

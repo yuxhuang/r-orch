@@ -506,6 +506,81 @@ async fn start_holds_six_when_no_limit_is_stored_and_the_stored_limit_otherwise(
     }
 }
 
+/// A peer's run takes no local place (T21-O1), with nothing stored and with a
+/// stored six: beside it six local runs are still the limit. Its stored agent
+/// names a remote here; the outbound claim's own association is covered beside
+/// the recovery claims.
+#[tokio::test]
+async fn a_start_does_not_count_a_peers_run() {
+    for kind in ["memory", "file", "sqlite"] {
+        for stored in [None, Some("6")] {
+            let fixture = Fixture::new(kind).await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, TaskStatus::Todo, 0, false).await;
+            if let Some(value) = stored {
+                set_run_cap(storage, value).await;
+            }
+            let local = storage
+                .transaction(caller(), Lane::Claims, |u| {
+                    let peer = serde_json::from_value(serde_json::json!({
+                        "id":"peer-agent", "name":"peer", "adapter":"remote", "status":"idle",
+                        "config":{}, "remote":{"alias":"peer","online":true},
+                        "stats":{"tasks_completed":0,"tasks_failed":0,"total_runs":0,"total_runtime_ms":0}
+                    }))
+                    .unwrap();
+                    u.create(Entity::Agent(Box::new(peer)))?;
+                    let held = |name: &str, agent: String| orch_core::store::leases::NewLease {
+                        task: format!("{name}-task"),
+                        agent,
+                        run: format!("{name}-run"),
+                    };
+                    u.claim_lease(&held("peer", "peer-agent".into()), 1000)?;
+                    let mut last = None;
+                    for n in 0..6 {
+                        let name = format!("held-{n}");
+                        let new = held(&name, format!("{name}-agent"));
+                        let orch_core::store::leases::ClaimOutcome::Granted(lease) =
+                            u.claim_lease(&new, 1000)?
+                        else {
+                            panic!("synthetic lease refused")
+                        };
+                        last = Some(lease);
+                    }
+                    Ok(last.expect("a lease"))
+                })
+                .await
+                .unwrap();
+            let before = state(storage).await;
+            assert!(
+                matches!(
+                    prepare(storage, request()).await,
+                    PrepareOutcome::AtCapacity
+                ),
+                "{kind} {stored:?}: a seventh local run"
+            );
+            assert_eq!(state(storage).await, before);
+            storage
+                .transaction(caller(), Lane::Entities, move |u| {
+                    u.release_lease(&local.task, &local.lineage, local.epoch)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    prepare(storage, request()).await,
+                    PrepareOutcome::Prepared(_)
+                ),
+                "{kind} {stored:?}: five local runs and a peer's"
+            );
+            assert_eq!(state(storage).await.1.len(), 7);
+            if let Some(sql) = fixture.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
 /// Beside six runs, a todo task, a retry started early and an explicit rerun
 /// are each refused with no stored limit and admitted with a stored twelve
 /// (T21-O1).

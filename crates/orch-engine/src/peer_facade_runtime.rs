@@ -118,7 +118,6 @@ pub(crate) enum Claimed {
     Created(Box<Created>),
     Replay(Option<String>),
     Refused(crate::orchestrator::claim_v2::Refusal),
-    AtCapacity,
     Exhausted(Record),
     KeyConflict,
     /// The live link refused to be pinned. This precedes any commit, so no
