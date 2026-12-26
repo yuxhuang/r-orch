@@ -7,8 +7,8 @@
 //! in the same savepoint and compared with it on every read, so no read can
 //! return a value that its row and its detail disagree about. All comparison
 //! and ordering is on original UTF-8 bytes, so a text over 65,536 bytes takes
-//! part like any other: candidates are hydrated whole, in the selecting
-//! snapshot, before they are filtered, ordered, counted or cut.
+//! part like any other: each candidate is hydrated whole, in the selecting
+//! snapshot, before it is filtered, ordered, counted or cut.
 //!
 //! The helpers borrow the caller's connection or writer transaction, never
 //! commit it, and are not the borrowed `UnitOfWork` facade. No clock is read:
@@ -34,6 +34,53 @@ use crate::sqlite::{Result, SqliteError};
 use format::{FormatError, SLOTS};
 
 mod format;
+/// What this thread's message pages have checked and held. Tests only: the
+/// bound is a property of the scan, which a returned page cannot show.
+#[cfg(test)]
+mod probe {
+    use std::cell::Cell;
+
+    use super::{Entity, Record, format};
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Scan {
+        /// Candidates hydrated and checked.
+        pub checked: usize,
+        /// The most rows held at once, the candidate in hand included.
+        pub rows: usize,
+        /// The most text bytes of those rows.
+        pub bytes: usize,
+    }
+
+    thread_local! {
+        static SCAN: Cell<Scan> = const { Cell::new(Scan { checked: 0, rows: 0, bytes: 0 }) };
+    }
+
+    fn bytes(record: &Record) -> usize {
+        let Entity::Message(message) = &record.entity else {
+            return 0;
+        };
+        format::SLOTS
+            .iter()
+            .filter_map(|(slot, _)| format::slot_text(message, slot))
+            .map(str::len)
+            .sum()
+    }
+
+    pub(super) fn observe(held: &[Record], candidate: &Record) {
+        let now = bytes(candidate) + held.iter().map(bytes).sum::<usize>();
+        let mut scan = SCAN.get();
+        scan.checked += 1;
+        scan.rows = scan.rows.max(held.len() + 1);
+        scan.bytes = scan.bytes.max(now);
+        SCAN.set(scan);
+    }
+
+    /// Everything observed since the last call.
+    pub(super) fn take() -> Scan {
+        SCAN.take()
+    }
+}
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -540,6 +587,10 @@ impl<'a> MessageReader<'a> {
     /// return them. Any candidate that is damaged fails the page.
     /// The anchor is a record that must still match the filter; a page that
     /// resumes after a recorded ordering tuple is [`Self::select_after`].
+    ///
+    /// Candidates are read one at a time and only the page's rows are kept, so
+    /// memory is bounded by the page and one row. Work and I/O grow linearly
+    /// with the candidates, not with the limit (#1091).
     pub(in crate::sqlite) fn select(
         &self,
         query: MessageSelection<'_>,
@@ -590,38 +641,47 @@ impl<'a> MessageReader<'a> {
     ) -> Result<MessagePage> {
         let (sql, values) = query.candidates(self.project);
         let mut stmt = self.conn.prepare(&sql)?;
-        let keys = stmt
-            .query_map(params_from_iter(&values), |row| {
-                Ok((row.get::<_, SqlValue>(0)?, row.get::<_, SqlValue>(1)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut records = Vec::new();
-        for (form, stored) in keys {
-            let SqlValue::Integer(form @ (0 | 1)) = form else {
+        // The keys are stepped, not collected: a key can be 65,536 bytes, and
+        // the candidates are not bounded by the page.
+        let mut keys = stmt.query(params_from_iter(&values))?;
+        // The page so far, in order.
+        let mut items: Vec<Record> = Vec::with_capacity(limit);
+        let mut total = 0;
+        let mut has_more = false;
+        while let Some(row) = keys.next()? {
+            let SqlValue::Integer(form @ (0 | 1)) = row.get::<_, SqlValue>(0)? else {
                 return Err(corrupt(-1, "identity metadata", "id"));
             };
-            let stored = stored.map_err(|e| read_error(form, e))?;
+            let stored = row.get::<_, SqlValue>(1).map_err(|e| read_error(form, e))?;
             let SqlValue::Text(stored) = stored else {
                 return Err(corrupt(form, "identity metadata", "id"));
             };
             let record = self
                 .read(form, &stored)?
                 .ok_or_else(|| corrupt(form, "selected row missing", "id"))?;
-            if query.matches(&record) {
-                records.push(record);
+            #[cfg(test)]
+            probe::observe(&items, &record);
+            if !query.matches(&record) {
+                continue;
             }
-        }
-        records.sort_by(|a, b| query.compare(a, b));
-        let total = records.len() as u64;
-        let mut remaining = records.into_iter().filter(|row| {
-            after.is_none_or(|key| {
+            total += 1;
+            if after.is_some_and(|key| {
                 query
-                    .key_of(row)
-                    .is_some_and(|row| row.cmp_key(key) == Ordering::Greater)
-            })
-        });
-        let items = remaining.by_ref().take(limit).collect();
-        let has_more = remaining.next().is_some();
+                    .key_of(&record)
+                    .is_none_or(|row| row.cmp_key(key) != Ordering::Greater)
+            }) {
+                continue;
+            }
+            let at = items.partition_point(|held| query.compare(held, &record).is_lt());
+            if items.len() == limit {
+                has_more = true;
+                if at == limit {
+                    continue;
+                }
+                items.pop();
+            }
+            items.insert(at, record);
+        }
         Ok(MessagePage {
             items,
             total,

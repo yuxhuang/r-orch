@@ -18,7 +18,8 @@ use super::read_reply::{ReadReply, too_large};
 use crate::session::MAX_STREAMED_RESULT_BYTES;
 use orch_core::clock::Clock;
 use orch_core::store::{
-    Entity, EntityKind, Filter, Page, PageRequest, Principal, ReadSnapshot, Record, Sort, Storage,
+    Cursor, Entity, EntityKind, Filter, Page, PageRequest, Principal, ReadSnapshot, Record, Sort,
+    Storage,
 };
 use orch_domain::{GlobalConfig, PromptMode, PromptModeSource, TeamStatus, default_config};
 use orch_infra::clock::SystemClock;
@@ -296,9 +297,10 @@ where
         sort: Sort::Default,
         with_count: false,
     };
+    let mut guard = CycleGuard::default();
     loop {
         let found = list(page.clone()).await.map_err(|e| read_error(&e))?;
-        // Nothing else would end a walk over such pages.
+        // Such a page names no row for the guard to watch.
         if found.items.is_empty() && found.next_cursor.is_some() {
             return Err(ErrorBody::new(
                 ErrorCode::General,
@@ -314,10 +316,53 @@ where
         if let Some(record) = member {
             return versioned(record, reader).map(Some);
         }
-        match found.next_cursor {
-            Some(next) => page.cursor = Some(next),
-            None => return Ok(None),
+        let Some(next) = found.next_cursor else {
+            return Ok(None);
+        };
+        if !guard.advances(&found.items, &next) {
+            return Err(ErrorBody::new(
+                ErrorCode::General,
+                "the team list repeated a cursor or a team",
+                Execution::NotExecuted,
+            ));
         }
+        page.cursor = Some(next);
+    }
+}
+
+/// Tells a cursor walk which has come round from one which goes on, keeping two
+/// pages' marks however long the walk is: the one before, so a page given twice
+/// running is caught at once, and one taken at pages 1, 2, 4, 8 and so on, which
+/// a cycle of any length meets again (Brent's method). A mark is a page's cursor
+/// and its first row id; either coming back counts, since a store may issue new
+/// cursor text for the same place. A walk whose cursors and rows are all new is
+/// not caught.
+#[derive(Default)]
+pub(super) struct CycleGuard {
+    last: Option<(Cursor, String)>,
+    kept: Option<(Cursor, String)>,
+    pages: u64,
+}
+
+impl CycleGuard {
+    /// Take a page of `rows` which continues at `next`. False if the cursor or
+    /// a row of a mark is among them.
+    pub(super) fn advances(&mut self, rows: &[Record], next: &Cursor) -> bool {
+        let met = [&self.last, &self.kept]
+            .into_iter()
+            .flatten()
+            .any(|(cursor, id)| cursor == next || rows.iter().any(|row| row.entity.id() == id));
+        if met {
+            return false;
+        }
+        self.pages += 1;
+        self.last = rows
+            .first()
+            .map(|row| (next.clone(), row.entity.id().to_owned()));
+        if self.pages.is_power_of_two() {
+            self.kept.clone_from(&self.last);
+        }
+        true
     }
 }
 
@@ -495,7 +540,7 @@ mod tests {
     use orch_proto::handshake::{self, CallerKind, Session, SessionMode};
     use orch_proto::ops::args::{
         AgentGetArgs, ConfigGlobalGetArgs, ConfigGlobalShowArgs, ContextGetArgs, GoalGetArgs,
-        RunGetArgs, TaskGetArgs, TaskListArgs, TeamGetArgs,
+        RunGetArgs, TaskGetArgs, TaskListArgs, TeamForAgentArgs, TeamGetArgs,
     };
     use orch_proto::v3::key::RequestKey;
     use serde_json::{Value, json};
@@ -936,6 +981,129 @@ mod tests {
         ] {
             assert!(walk_teams(script).await.unwrap().is_none());
         }
+    }
+
+    /// A team row, with `test-agent` among its members or not.
+    fn team(id: &str, status: &str, has_agent: bool) -> Record {
+        let members = if has_agent {
+            json!([{"agent_id": "test-agent", "role": "member", "joined_at": AT}])
+        } else {
+            json!([])
+        };
+        let value = json!({
+            "id": id, "name": "test team", "status": status, "members": members,
+            "task_pool": [], "lead_agent_id": "test-lead", "created_at": AT,
+            "updated_at": AT, "config": {"auto_claim": false}
+        });
+        Record {
+            entity: serde_json::from_value(json!({"kind": "team", "value": value})).unwrap(),
+            revision: Revision::ONE,
+            position: 1,
+        }
+    }
+
+    fn team_page(teams: Vec<Record>, next: &str) -> Page<Record> {
+        Page {
+            items: teams,
+            next_cursor: Some(cursor(next)),
+            total: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn team_lookup_refuses_a_walk_that_comes_round() {
+        // Each page is one team without the agent and the cursor after it. The
+        // script ends at the page which must be refused.
+        let cases: [&[(&str, &str)]; 6] = [
+            // The same page again, at once, after one which no doubling mark holds.
+            &[("a", "1"), ("b", "2"), ("c", "3"), ("c", "3")],
+            // The same team under a new cursor.
+            &[("a", "1"), ("a", "2")],
+            // The same cursor over a new team.
+            &[("a", "1"), ("b", "1")],
+            // Two teams in turn, under new cursors.
+            &[("a", "1"), ("b", "2"), ("a", "3"), ("b", "4")],
+            // Two cursors in turn, over new teams.
+            &[("a", "1"), ("b", "2"), ("c", "1"), ("d", "2")],
+            // Three pages round, after one that does not come back.
+            &[
+                ("x", "0"),
+                ("a", "1"),
+                ("b", "2"),
+                ("c", "3"),
+                ("a", "1"),
+                ("b", "2"),
+                ("c", "3"),
+            ],
+        ];
+        for case in cases {
+            let script = case
+                .iter()
+                .map(|(id, next)| team_page(vec![team(id, "active", false)], next))
+                .collect();
+            let error = walk_teams(script).await.unwrap_err();
+            assert_eq!(
+                error,
+                ErrorBody::new(
+                    ErrorCode::General,
+                    "the team list repeated a cursor or a team",
+                    Execution::NotExecuted,
+                ),
+                "{case:?}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn team_lookup_takes_the_first_active_team_after_many_pages() {
+        let mut script: Vec<_> = (0..40)
+            .map(|n| {
+                // An inactive team with the agent is passed over.
+                let row = team(&format!("test-team-{n:02}"), "disbanded", true);
+                team_page(vec![row], &format!("test-cursor-{n}"))
+            })
+            .collect();
+        script.push(team_page(
+            vec![
+                team("test-other", "active", false),
+                team("test-first", "active", true),
+                team("test-second", "active", true),
+            ],
+            "test-cursor-last",
+        ));
+        let found = walk_teams(script).await.unwrap().expect("a team");
+        assert_eq!(json!(found)["id"], "test-first");
+    }
+
+    #[tokio::test]
+    async fn team_for_agent_walks_more_than_two_sqlite_pages() {
+        let (_root, storage) = sqlite();
+        let caller = owner();
+        let count = 2 * MAX_LIMIT as usize + 1;
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                for n in 0..count {
+                    // Only the last team in list order has the agent.
+                    let row = team(&format!("test-team-{n:04}"), "active", n + 1 == count);
+                    unit.create(row.entity)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let request = frame(Request::TeamForAgent(TeamForAgentArgs {
+            agent_id: Id::try_from("test-agent").unwrap(),
+        }));
+        let session = session();
+        let authority = authority(&caller, &session);
+        let reply = get_reply(&Reads(Some(&storage)), &authority, &request, OBSERVED)
+            .await
+            .unwrap();
+        let lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let frame: Value = serde_json::from_slice(&lines[0]).unwrap();
+        assert_eq!(frame["ok"]["id"], format!("test-team-{:04}", count - 1));
+        storage.close().await.unwrap();
     }
 
     #[tokio::test]

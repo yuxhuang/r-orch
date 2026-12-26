@@ -22,7 +22,10 @@ use orch_core::store::{
     TemplateEntry,
 };
 use orch_domain::{Goal, GoalStatus};
-use rusqlite::{OptionalExtension, Transaction, params, types::Value as SqlValue};
+use rusqlite::{
+    OptionalExtension, Transaction, params,
+    types::{Value as SqlValue, ValueRef},
+};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -1015,6 +1018,10 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
     /// filter and sort in the public cursor.
     /// The anchor is a record that must still match the filter; a page that
     /// resumes after a recorded ordering tuple is [`Self::select_after`].
+    ///
+    /// Candidates are read one at a time and at most `limit` rows are kept
+    /// beside the one in hand. That bounds rows, not bytes, and the work still
+    /// grows with the project, not with the limit (#1091).
     pub(super) fn select(
         &self,
         query: NativeSelection<'_>,
@@ -1073,47 +1080,54 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             "SELECT {id}_form,{id} FROM {} WHERE project_id=?1",
             family.table()
         ))?;
-        // Keep the stored form even when decoding the key fails: malformed TEXT
-        // is stored-data corruption before any detail is read.
-        let keys = stmt
-            .query_map([self.project], |row| {
-                Ok((row.get::<_, SqlValue>(0)?, row.get::<_, SqlValue>(1)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut records = Vec::new();
-        for (form, stored) in keys {
-            let SqlValue::Integer(form @ (0 | 1)) = form else {
+        // Keys are stepped, not collected: each can be 65,536 bytes, and the
+        // limit does not bound how many a project has.
+        let mut keys = stmt.query([self.project])?;
+        // The page so far, in order.
+        let mut items: Vec<Record> = Vec::with_capacity(limit);
+        let mut total = 0;
+        let mut has_more = false;
+        while let Some(row) = keys.next()? {
+            let ValueRef::Integer(form @ (0 | 1)) = row.get_ref(0)? else {
                 return Err(native_corrupt(family, -1, "identity metadata", "id"));
             };
-            let stored = stored.map_err(|error| match error {
-                rusqlite::Error::Utf8Error(..) => {
-                    native_corrupt(family, form, "text encoding", "native/id")
-                }
-                other => NativeError::Sql(other),
-            })?;
-            let SqlValue::Text(stored) = stored else {
+            let ValueRef::Text(stored) = row.get_ref(1)? else {
                 return Err(native_corrupt(family, form, "identity metadata", "id"));
             };
+            // Keep the stored form when decoding the key fails: malformed TEXT
+            // is stored-data corruption before any detail is read.
+            let stored = std::str::from_utf8(stored)
+                .map_err(|_| native_corrupt(family, form, "text encoding", "native/id"))?;
             // A stored key is a locator, not an original ID: form 1's key can
             // equal a form 0 ID, so a digest is never fed back into `get`.
+            // Every candidate is hydrated and checked, even one that the
+            // filter, the tuple or a full page then leaves out.
             let candidate = self
-                .row(family, form, &stored)?
+                .row(family, form, stored)?
                 .ok_or_else(|| native_corrupt(family, form, "selected row missing", "id"))?;
-            if query.matches(&candidate) {
-                records.push(candidate);
+            #[cfg(test)]
+            probe::observe(items.len());
+            if !query.matches(&candidate) {
+                continue;
             }
-        }
-        records.sort_by(|a, b| query.compare(a, b));
-        let total = records.len() as u64;
-        let mut remaining = records.into_iter().filter(|row| {
-            after.is_none_or(|key| {
+            total += 1;
+            if after.is_some_and(|key| {
                 query
-                    .key_of(row)
-                    .is_some_and(|row| row.cmp_key(key) == Ordering::Greater)
-            })
-        });
-        let items = remaining.by_ref().take(limit).collect();
-        let has_more = remaining.next().is_some();
+                    .key_of(&candidate)
+                    .is_none_or(|row| row.cmp_key(key) != Ordering::Greater)
+            }) {
+                continue;
+            }
+            let at = items.partition_point(|held| query.compare(held, &candidate).is_lt());
+            if items.len() == limit {
+                has_more = true;
+                if at == limit {
+                    continue;
+                }
+                items.pop();
+            }
+            items.insert(at, candidate);
+        }
         Ok(NativePage {
             items,
             total,
@@ -1525,10 +1539,32 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
     }
 }
 
+/// What this thread's pages have checked and held. Tests only: a returned page
+/// cannot show what the scan kept on the way.
+#[cfg(test)]
+mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCAN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    /// One checked candidate, in hand beside `held` rows.
+    pub(super) fn observe(held: usize) {
+        let (checked, rows) = SCAN.get();
+        SCAN.set((checked + 1, rows.max(held + 1)));
+    }
+    /// `(candidates checked, most rows held at once)` since the last call.
+    pub(super) fn take() -> (usize, usize) {
+        SCAN.take()
+    }
+}
+
 #[cfg(test)]
 mod driver_regression;
 #[cfg(test)]
 mod key_tests;
+#[cfg(test)]
+mod retention_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
