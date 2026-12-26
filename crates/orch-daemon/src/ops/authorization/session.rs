@@ -10,19 +10,23 @@
 //! session and does not pass here: it renews the runs it supervises whatever
 //! their deadline (R42).
 //!
-//! The intent reads, lease changes, metrics read and metrics reply below are
-//! those handlers behind the entry. Each names its own operation and takes its
-//! authority, and the time of a renewal, from the same facts the entry decided
-//! on.
+//! The intent reads, lease changes, list replies and metrics reads below name
+//! their own operations. They take authority and served time from the same
+//! facts the entry decided on.
 
 use orch_core::store::intents::Intent;
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Storage};
 use orch_engine::scheduler::metrics::TickSample;
+use orch_infra::sqlite::SqliteStorage;
+use orch_infra::storage::v2::FileStorage;
 use orch_proto::error::ErrorBody;
+use orch_proto::ops::Request;
 use orch_proto::v3::metrics_get::MetricsGetFrame;
+use orch_proto::v3::request::RequestFrame3;
 
 use super::{Authority, DaemonOperation, LeaseState, Subject, authorize, intents, leases, refusal};
+use crate::ops::protocol3::{admitted_list_reply_at, refuse, team_list_reply};
 use crate::ops::read_reply::ReadReply;
 use crate::ops::{OpContext, metrics};
 
@@ -155,6 +159,121 @@ pub(super) async fn release_lease(
     .await
 }
 
+/// Inactive task list entry (R49).
+pub(super) async fn read_task_list(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+    request: &RequestFrame3,
+    commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    if !matches!(request.req, Request::TaskList(_)) {
+        return Err(refuse("this operation does not list tasks"));
+    }
+    read_list_page(
+        served,
+        connection,
+        authenticated,
+        storage,
+        request,
+        commit_seq,
+    )
+    .await
+}
+
+/// Inactive run list entry (R49). A `since_ms` walk takes its instant from the
+/// served time of its first page.
+pub(super) async fn read_run_list(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+    request: &RequestFrame3,
+    commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    if !matches!(request.req, Request::RunList(_)) {
+        return Err(refuse("this operation does not list runs"));
+    }
+    read_list_page(
+        served,
+        connection,
+        authenticated,
+        storage,
+        request,
+        commit_seq,
+    )
+    .await
+}
+
+/// SQLite Team pages reserve reply bytes before hydrating rows.
+#[derive(Clone, Copy)]
+pub(super) enum TeamListStorage<'a> {
+    Sqlite(&'a SqliteStorage),
+    File(&'a FileStorage),
+}
+
+/// Inactive Team list entry (R49). Each page needs fresh session admission.
+pub(super) async fn read_team_list(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: TeamListStorage<'_>,
+    request: &RequestFrame3,
+    commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    if !matches!(request.req, Request::TeamList(_)) {
+        return Err(refuse("this operation does not list teams"));
+    }
+    match storage {
+        TeamListStorage::Sqlite(storage) => {
+            enter(
+                served,
+                connection,
+                authenticated,
+                Subject::Request(&request.req),
+                |authority| async move {
+                    team_list_reply(storage, &authority, request, commit_seq).await
+                },
+            )?
+            .await
+        }
+        TeamListStorage::File(storage) => {
+            read_list_page(
+                served,
+                connection,
+                authenticated,
+                storage,
+                request,
+                commit_seq,
+            )
+            .await
+        }
+    }
+}
+
+/// Admit the connection, then let the page reader open its snapshot. The
+/// calling entry checks its own operation first.
+async fn read_list_page(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    storage: &dyn Storage,
+    request: &RequestFrame3,
+    commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Request(&request.req),
+        |authority| async move {
+            admitted_list_reply_at(storage, &authority, request, commit_seq, served.now_ms).await
+        },
+    )?
+    .await
+}
+
 /// Read authority owned by one connection. The daemon supplies its recorded
 /// identity and served facts. Session metadata only narrows the matrix decision.
 /// The connection owner retires this handle before accepting more reads on
@@ -270,6 +389,8 @@ impl ReadBinding {
     }
 }
 
+#[cfg(test)]
+mod list_tests;
 #[cfg(test)]
 mod metrics_tests;
 
