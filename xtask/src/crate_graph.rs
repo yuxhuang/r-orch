@@ -103,6 +103,8 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[
     ("orch-engine", &["orch-core", "orch-infra"]),
     // The R39 barrier is dev-only and default-off, and stays out of production builds.
     ("orch-peer", &["orch-core", "orch-engine"]),
+    // The verified-facts hook is used only by the daemon's SQLite tests.
+    ("orch-daemon", &["orch-infra"]),
     (
         "orch-cli",
         &["orch-core", "orch-daemon", "orch-engine", "orch-infra"],
@@ -603,7 +605,7 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
                     edge.name, edge.kind, edge.rename, edge.target, edge.optional));
             }
             let expected_features: &[&str] = match (*name, edge.kind.as_str(), edge.name.as_str()) {
-                ("orch-engine", "dev", "orch-infra") => &["test-support"],
+                ("orch-engine" | "orch-daemon", "dev", "orch-infra") => &["test-support"],
                 ("orch-peer", "dev", "orch-engine") => &["r39-test-barrier"],
                 (_, "dev", "orch-core") => &["test-support"],
                 (_, "dev", "orch-daemon") => &["testing"],
@@ -2472,7 +2474,7 @@ mod tests {
                     optional: false,
                     uses_default_features: true,
                     features: match (*name, *dep) {
-                        ("orch-engine", "orch-infra") => vec!["test-support".into()],
+                        ("orch-engine" | "orch-daemon", "orch-infra") => vec!["test-support".into()],
                         ("orch-peer", "orch-engine") => vec!["r39-test-barrier".into()],
                         (_, "orch-core") => vec!["test-support".into()],
                         (_, "orch-daemon") => vec!["testing".into()],
@@ -2485,13 +2487,21 @@ mod tests {
         actual
     }
 
-    // The concrete SQLite fixture is reachable only through this reviewed dev
-    // declaration. Keep the controls independent of the allowance table.
     #[test]
     fn engine_sqlite_fixture_allows_only_the_exact_dev_feature_edge() {
+        assert_exact_sqlite_fixture_edge("orch-engine");
+    }
+
+    #[test]
+    fn daemon_sqlite_fixture_allows_only_the_exact_dev_feature_edge() {
+        assert_exact_sqlite_fixture_edge("orch-daemon");
+    }
+
+    // Construct the reviewed dev declaration independently of the allowance table.
+    fn assert_exact_sqlite_fixture_edge(owner: &str) {
         let mut actual = edge_fixture();
         actual
-            .get_mut("orch-engine")
+            .get_mut(owner)
             .unwrap()
             .retain(|edge| !(edge.name == "orch-infra" && edge.kind == "dev"));
         let fixture = Edge {
@@ -2503,7 +2513,7 @@ mod tests {
             features: vec!["test-support".into()],
             uses_default_features: true,
         };
-        actual.get_mut("orch-engine").unwrap().push(fixture.clone());
+        actual.get_mut(owner).unwrap().push(fixture.clone());
         assert!(
             graph_problems(&actual).is_empty(),
             "{:?}",
@@ -2512,7 +2522,7 @@ mod tests {
 
         for variant in 0..7 {
             let mut rejected = actual.clone();
-            let edge = rejected.get_mut("orch-engine").unwrap().last_mut().unwrap();
+            let edge = rejected.get_mut(owner).unwrap().last_mut().unwrap();
             match variant {
                 0 => edge.kind = "normal".into(),
                 1 => edge.kind = "build".into(),
