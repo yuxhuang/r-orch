@@ -1,0 +1,1 @@
+Add an inactive protocol 3 reader for paged agent lists. The reader omits agent environment settings for task principals. AP3: in 1.1 every real session is the local owner, so running agents still see env, as in 1.0.

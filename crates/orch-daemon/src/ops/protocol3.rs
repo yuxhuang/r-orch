@@ -46,10 +46,10 @@ use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::store::attention::Attention;
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{
-    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, ReadSnapshot, Record, Storage,
-    StoreError, UnitOfWork, WriteWork,
+    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot, Record,
+    Storage, StoreError, UnitOfWork, WriteWork,
 };
-use orch_domain::DomainError;
+use orch_domain::{Agent, DomainError};
 use orch_engine::agent_service::project_local_capability;
 use orch_infra::clock::SystemClock;
 use orch_infra::sqlite::SqliteStorage;
@@ -317,13 +317,27 @@ pub fn entity_value(entity: &Entity) -> Result<Value, ErrorBody> {
     })
 }
 
-/// An entity as a read returns it, with the `revision` of its row (R48). A local
-/// agent carries the host's capability, as 1.0 read it, and its row keeps what
-/// was stored (R142). The reply to a change is not built here.
-pub fn versioned(record: &Record) -> Result<Versioned<Value>, ErrorBody> {
+/// A stored agent as `reader` may read it (E591). The configured `env` is for
+/// the owner alone; for any other reader the record has no such field. Every
+/// protocol 3 read that returns an agent's configuration goes through here, and
+/// `reader` is the principal of this call, never of the one that issued a cursor.
+pub(super) fn readable_agent(stored: &Agent, reader: &Principal) -> Agent {
+    let mut read = stored.clone();
+    match reader {
+        Principal::Owner { .. } => {}
+        Principal::Task { .. } | Principal::Worker { .. } => read.config.env = None,
+    }
+    read
+}
+
+/// An entity as a read returns it to `reader`, with the `revision` of its row
+/// (R48). An agent is [`readable_agent`]; a local one carries the host's
+/// capability, as 1.0 read it, and its row keeps what was stored (R142). The
+/// reply to a change is not built here.
+pub fn versioned(record: &Record, reader: &Principal) -> Result<Versioned<Value>, ErrorBody> {
     let entity = match &record.entity {
         Entity::Agent(stored) => {
-            let mut read = stored.clone();
+            let mut read = Box::new(readable_agent(stored, reader));
             project_local_capability(&mut read);
             entity_value(&Entity::Agent(read))?
         }
@@ -337,8 +351,11 @@ pub fn versioned(record: &Record) -> Result<Versioned<Value>, ErrorBody> {
 
 /// [`versioned`] with the record's `position`, for a row of a positioned list.
 /// All three come from the one record, so they agree.
-fn versioned_with_position(record: &Record) -> Result<Versioned<Value>, ErrorBody> {
-    let row = versioned(record)?;
+fn versioned_with_position(
+    record: &Record,
+    reader: &Principal,
+) -> Result<Versioned<Value>, ErrorBody> {
+    let row = versioned(record, reader)?;
     let position = Position::new(record.position).ok_or_else(|| {
         ErrorBody::new(
             ErrorCode::General,
@@ -364,9 +381,13 @@ pub async fn get_versioned<S: Storage + ?Sized>(
     kind: EntityKind,
     id: &str,
 ) -> Result<Option<Versioned<Value>>, ErrorBody> {
+    let reader = caller.principal.clone();
     let snapshot = storage.read(caller).await.map_err(|e| read_error(&e))?;
     let record = snapshot.get(kind, id).await.map_err(|e| read_error(&e))?;
-    record.as_ref().map(versioned).transpose()
+    record
+        .as_ref()
+        .map(|record| versioned(record, &reader))
+        .transpose()
 }
 
 /// Replace `entity`. With `expected` the port refuses a revision that is not the
@@ -748,8 +769,9 @@ pub async fn list_page_at<S: Storage + ?Sized>(
     now_ms: i64,
 ) -> Result<Page<Versioned<Value>>, ErrorBody> {
     let query = list_query(request, now_ms)?;
+    let reader = caller.principal.clone();
     let snapshot = storage.read(caller).await.map_err(|e| read_error(&e))?;
-    query.page_of(snapshot.as_ref()).await
+    query.page_of(snapshot.as_ref(), &reader).await
 }
 
 /// What one list request asks a snapshot for.
@@ -793,28 +815,34 @@ fn list_query(request: &RequestFrame3, now_ms: i64) -> Result<ListQuery, ErrorBo
 }
 
 impl ListQuery {
-    /// The page `snapshot` holds for this query.
+    /// The page `snapshot` holds for this query, as `reader` may read it.
     async fn page_of(
         &self,
         snapshot: &dyn ReadSnapshot,
+        reader: &Principal,
     ) -> Result<Page<Versioned<Value>>, ErrorBody> {
         let found = snapshot
             .list(&self.filter, &self.page)
             .await
             .map_err(|e| read_error(&e))?;
-        self.project_page(&found)
+        self.project_page(&found, reader)
     }
 
     fn project_page(
         &self,
         found: &store::Page<Record>,
+        reader: &Principal,
     ) -> Result<Page<Versioned<Value>>, ErrorBody> {
         let row = if self.positioned {
             versioned_with_position
         } else {
             versioned
         };
-        let items = found.items.iter().map(row).collect::<Result<Vec<_>, _>>()?;
+        let items = found
+            .items
+            .iter()
+            .map(|record| row(record, reader))
+            .collect::<Result<Vec<_>, _>>()?;
         let next_cursor = found
             .next_cursor
             .as_ref()
@@ -998,7 +1026,9 @@ pub(super) async fn admitted_list_reply_at<S: Storage + ?Sized>(
         .await
         .map_err(|e| read_error(&e))?;
     loop {
-        let page = query.page_of(snapshot.as_ref()).await?;
+        let page = query
+            .page_of(snapshot.as_ref(), &authority.caller.principal)
+            .await?;
         let body = serde_json::value::to_raw_value(&page).map_err(|_| encoding_refusal())?;
         let frame = OkFrame3::applied(request.id, body, commit_seq);
         if page.items.len() <= 1 || read_reply::fits(&frame) {
@@ -1022,7 +1052,8 @@ pub async fn team_list_reply(
     let query = list_query(request, SystemClock.now_ms())?;
     let (reply, charge) = storage
         .read_team_page_with(authority.caller.clone(), query.page.clone(), |found| {
-            match prepare_team_list_page(&query, request, commit_seq, found) {
+            let reader = &authority.caller.principal;
+            match prepare_team_list_page(&query, request, commit_seq, found, reader) {
                 Ok(flow) => flow,
                 Err(error) => ControlFlow::Break(Err(error)),
             }
@@ -1039,8 +1070,9 @@ fn prepare_team_list_page(
     request: &RequestFrame3,
     commit_seq: u64,
     found: &store::Page<Record>,
+    reader: &Principal,
 ) -> Result<TeamPageReply, ErrorBody> {
-    let page = query.project_page(found)?;
+    let page = query.project_page(found, reader)?;
     let body = serde_json::value::to_raw_value(&page).map_err(|_| encoding_refusal())?;
     let frame = OkFrame3::applied(request.id, body, commit_seq);
     if page.items.len() <= 1 || read_reply::fits(&frame) {
