@@ -167,6 +167,14 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          inactive composition",
     ),
     (
+        "container/assembly/retention.rs",
+        "assembly binds the daily event prune to SqliteStorage",
+    ),
+    (
+        "container/assembly/retention_tests.rs",
+        "cfg(test) daily event prune fixtures use a locked data directory and SQLite commit faults",
+    ),
+    (
         "container/assembly/stop_tests.rs",
         "cfg(test) joined export fixture uses a SQLite connection to inject CHECK damage and \
          verify export refusal and the fatal latch",
