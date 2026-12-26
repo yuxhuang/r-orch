@@ -1,0 +1,1 @@
+Let the inactive maintenance driver time its first write-ahead-log checkpoint from a supplied default, so a database with no stored checkpoint time can have one before the log reaches 64 MiB; the daemon does not run it yet.

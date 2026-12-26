@@ -1,6 +1,6 @@
 //! `context.expire` and `messages.expire` beside attention expiry, over the real
 //! SQLite adapter, through real reopens. The adapter keeps no due time for the
-//! two row jobs, so this test holds theirs.
+//! two row jobs, so the fixture supplies those deadlines explicitly.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
@@ -132,7 +132,7 @@ impl EventPruner for Unscheduled {
     }
 }
 
-/// One daemon over the open database, for project `p`, with the clock at `now`,
+/// One inactive driver over the open database, for project `p`, with the clock at `now`,
 /// driven from the stored due times until `saves` were asked for. The row steps
 /// use `steps`.
 async fn daemon(
@@ -377,6 +377,123 @@ async fn a_refused_row_expiry_save_is_replayed_after_a_reopen_and_deletes_no_liv
     assert_eq!(records(&storage, PROJECT, &MESSAGES).await, messages);
     assert_eq!(records(&storage, OTHER, &CONTEXT).await, foreign.0);
     assert_eq!(records(&storage, OTHER, &MESSAGES).await, foreign.1);
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_full_row_expiry_batches_leave_only_the_remainder_for_a_fresh_driver() {
+    let root = tempfile::tempdir().unwrap();
+    let (data, storage) = open(root.path());
+    let context_rows = (0..101)
+        .map(|n| context(format!("old{n:03}"), EXPIRED))
+        .chain([context("live".into(), LIVE)])
+        .collect();
+    let message_rows = (0..100)
+        .map(|n| message(&format!("old{n:03}"), Some(EXPIRED), None))
+        .chain([
+            message("old100", None, Some(EXPIRED)),
+            message("live", Some(LIVE), None),
+        ])
+        .collect();
+    seed(&storage, PROJECT, context_rows).await;
+    seed(&storage, PROJECT, message_rows).await;
+    seed(
+        &storage,
+        OTHER,
+        vec![
+            context("old000".into(), EXPIRED),
+            context("old100".into(), EXPIRED),
+            message("old000", Some(EXPIRED), None),
+            message("old100", None, Some(EXPIRED)),
+        ],
+    )
+    .await;
+    seed_attention(&storage).await;
+    let foreign_attention_due = NOW - 4;
+    for (project, due) in [(PROJECT, NOW - 3), (OTHER, foreign_attention_due)] {
+        storage
+            .due_times(owner(project))
+            .unwrap()
+            .save(DueJob::ExpireAttention, due)
+            .await
+            .unwrap();
+    }
+    let filters = [&CONTEXT, &MESSAGES];
+    let mut expected = Vec::new();
+    for filter in filters {
+        let before = records(&storage, PROJECT, filter).await;
+        let remainder = before
+            .into_iter()
+            .filter(|row| matches!(row.entity.id(), "live" | "old100"))
+            .collect::<Vec<_>>();
+        assert_eq!(ids(&remainder), ["live", "old100"]);
+        expected.push((filter, remainder, records(&storage, OTHER, filter).await));
+    }
+
+    let initial = Arc::new(Mutex::new(BTreeMap::from([
+        (Job::ExpireContext, NOW - 2),
+        (Job::ExpireMessages, NOW - 1),
+    ])));
+    let (stopped, asked) =
+        daemon(&storage, Arc::new(storage.clone()), NOW, &initial, false, 3).await;
+    assert_eq!(
+        asked,
+        [
+            (Job::ExpireAttention, NOW + DAY),
+            (Job::ExpireContext, NOW),
+            (Job::ExpireMessages, NOW),
+        ]
+    );
+    assert!(stopped.interrupted.is_empty());
+    for (job, due) in asked {
+        assert_eq!(stopped.due[&job], due);
+    }
+    assert_eq!(attention_items(&storage).await, 0);
+    storage.close().await.unwrap();
+    drop((storage, data, initial, stopped));
+
+    let (data, storage) = open(root.path());
+    for (filter, remainder, foreign) in &expected {
+        assert_eq!(&records(&storage, PROJECT, filter).await, remainder);
+        assert_eq!(&records(&storage, OTHER, filter).await, foreign);
+    }
+    for (project, due) in [(PROJECT, NOW + DAY), (OTHER, foreign_attention_due)] {
+        let deadlines = storage
+            .due_times(owner(project))
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(deadlines, BTreeMap::from([(DueJob::ExpireAttention, due)]));
+    }
+
+    // The row jobs have no SQLite deadline key. Bootstrap a fresh fixture
+    // schedule at this clock, without handing over the first driver's state.
+    let restart = Arc::new(Mutex::new(BTreeMap::from([
+        (Job::ExpireContext, NOW),
+        (Job::ExpireMessages, NOW),
+    ])));
+    let (stopped, asked) =
+        daemon(&storage, Arc::new(storage.clone()), NOW, &restart, false, 2).await;
+    let next = BTreeMap::from([
+        (Job::ExpireContext, NOW + CONTEXT_PERIOD),
+        (Job::ExpireMessages, NOW + MESSAGE_PERIOD),
+    ]);
+    assert_eq!(BTreeMap::from_iter(asked.iter().copied()), next);
+    assert_eq!(asked.len(), next.len());
+    assert!(stopped.interrupted.is_empty());
+    for (job, due) in next {
+        assert_eq!(stopped.due[&job], due);
+    }
+    assert_eq!(stopped.due[&Job::ExpireAttention], NOW + DAY);
+    storage.close().await.unwrap();
+    drop((storage, data));
+
+    let (_data, storage) = open(root.path());
+    for (filter, remainder, foreign) in expected {
+        assert_eq!(records(&storage, PROJECT, filter).await, remainder[..1]);
+        assert_eq!(records(&storage, OTHER, filter).await, foreign);
+    }
     storage.close().await.unwrap();
 }
 
