@@ -1,10 +1,12 @@
 use super::*;
 use orch_core::{
+    RunUsage,
     clock::{Clock, iso_from_epoch_ms},
     store::{
         Entity, EntityKind, Filter, Lane, PageRequest, Record, StorageExt,
         events::{EventGap, EventTail, SequencedEvent, read_event_tail_with_gaps},
-        leases::{ClaimOutcome, NewLease},
+        finish::{FinishOutcome, ProjectTotals, RunFinish, RunOnlyWrite, RunOutcome, TotalsDelta},
+        leases::{ClaimedRunOutcome, Lease},
     },
 };
 use orch_domain::{AgentStatus, RunEvent, RunEventType, RunStatus, TaskStatus, WorkspaceMode};
@@ -29,6 +31,7 @@ const DURING: &str = "tsk_during";
 const AFTER: &str = "tsk_after";
 const OLD_RUN: &str = "run_old";
 const RECENT_RUN: &str = "run_recent";
+const ABSENT_RUN: &str = "run_absent";
 /// `OLD_FINISH` is 91 days before this, and `RECENT_FINISH` one day before it.
 const PRUNE_NOW_MS: i64 = 1_767_225_600_000 + 91 * 86_400_000;
 const OLD_FINISH: &str = "2026-01-01T00:00:00Z";
@@ -465,41 +468,84 @@ fn event(seq: u64, text: &str) -> SequencedEvent {
     }
 }
 
-/// A succeeded run with its events and gap. The lease that admits the events is
-/// released in the same transaction.
+/// Stores a terminal run bound to its claim and releases its lease after writing
+/// the events and gap in the same transaction.
 async fn seed_run(
     storage: &SqliteStorage,
     caller: Caller,
     id: &str,
+    status: RunStatus,
     finished_at: &str,
     events: Vec<SequencedEvent>,
     gap: Option<EventGap>,
-) {
+) -> Lease {
     let mut run = orch_core::test_support::make_run();
     run.id = id.into();
     run.task_id = format!("tsk_of_{id}");
     run.agent_id = format!("agt_of_{id}");
-    run.status = RunStatus::Succeeded;
+    run.error = (status == RunStatus::Failed).then(|| "synthetic foreign failure".into());
+    run.status = status;
     run.finished_at = Some(finished_at.into());
     storage
         .transaction(caller, Lane::Entities, move |unit| {
-            let claim = NewLease {
-                task: run.task_id.clone(),
-                agent: run.agent_id.clone(),
-                run: run.id.clone(),
-            };
-            let ClaimOutcome::Granted(lease) = unit.claim_lease(&claim, 0)? else {
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+            else {
                 panic!("fresh seeded claim is blocked");
             };
-            unit.append_events(&run.id, &lease.lineage, lease.epoch, &events)?;
+            unit.append_events(&lease.run, &lease.lineage, lease.epoch, &events)?;
             if let Some(gap) = gap {
-                unit.record_event_gap(&run.id, gap.after_seq, gap.dropped)?;
+                unit.record_event_gap(&lease.run, gap.after_seq, gap.dropped)?;
             }
             unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
-            unit.create(Entity::Run(Box::new(run))).map(|_| ())
+            Ok(lease)
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn run_record(storage: &SqliteStorage, caller: Caller, id: &str) -> Record {
+    let view = storage.read(caller).await.unwrap();
+    view.get(EntityKind::Run, id)
+        .await
+        .unwrap()
+        .expect("seeded run")
+}
+
+async fn assert_usage_survives(
+    storage: &SqliteStorage,
+    usage: &RunUsage,
+    old_run: &Record,
+    foreign_run: &Record,
+    when: &str,
+) {
+    let served = storage.read(caller()).await.unwrap();
+    let other = storage.read(foreign()).await.unwrap();
+    let unknown = RunUsage::default();
+    for (view, id, expected) in [
+        (served.as_ref(), OLD_RUN, Some(usage)),
+        (served.as_ref(), RECENT_RUN, Some(&unknown)),
+        (served.as_ref(), ABSENT_RUN, None),
+        (other.as_ref(), OLD_RUN, Some(&unknown)),
+        (other.as_ref(), RECENT_RUN, None),
+    ] {
+        assert_eq!(
+            view.read_run_usage(id).await.unwrap().as_ref(),
+            expected,
+            "usage for {id} {when}"
+        );
+    }
+    for (view, expected) in [(served, old_run), (other, foreign_run)] {
+        assert_eq!(
+            view.get(EntityKind::Run, OLD_RUN).await.unwrap().as_ref(),
+            Some(expected),
+            "terminal run record {when}"
+        );
+        assert_eq!(
+            view.read_totals().await.unwrap(),
+            ProjectTotals::default(),
+            "totals {when}"
+        );
+    }
 }
 
 /// What one snapshot says about a run's events.
@@ -552,12 +598,90 @@ fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run() {
             dropped: 2,
         };
         let old = vec![event(4, "fourth"), event(1, "first")];
-        seed_run(&storage, caller(), OLD_RUN, OLD_FINISH, old, Some(gap)).await;
+        let lease = seed_run(
+            &storage,
+            caller(),
+            OLD_RUN,
+            RunStatus::Succeeded,
+            OLD_FINISH,
+            old,
+            Some(gap),
+        )
+        .await;
         let recent = vec![event(1, "recent")];
-        seed_run(&storage, caller(), RECENT_RUN, RECENT_FINISH, recent, None).await;
-        // The same run id, as old, in another project.
+        seed_run(
+            &storage,
+            caller(),
+            RECENT_RUN,
+            RunStatus::Succeeded,
+            RECENT_FINISH,
+            recent,
+            None,
+        )
+        .await;
+        // The same run ID in another project, old enough to meet failed retention.
         let other = vec![event(1, "foreign")];
-        seed_run(&storage, foreign(), OLD_RUN, OLD_FINISH, other, None).await;
+        seed_run(
+            &storage,
+            foreign(),
+            OLD_RUN,
+            RunStatus::Failed,
+            "2025-01-01T00:00:00Z",
+            other,
+            None,
+        )
+        .await;
+        let foreign_run = run_record(&storage, foreign(), OLD_RUN).await;
+        let before = run_record(&storage, caller(), OLD_RUN).await;
+        assert_eq!(before.revision.get(), 1);
+        let usage = RunUsage {
+            tokens_input: Some(17),
+            tokens_output: Some(0),
+            tokens_cache_read: Some(4),
+            model: Some("synthetic-reported-model".into()),
+            ..Default::default()
+        };
+        let finish = RunFinish {
+            run: lease.run,
+            lineage: lease.lineage,
+            epoch: lease.epoch,
+            outcome: RunOutcome {
+                status: RunStatus::Failed,
+                finished_at: RECENT_FINISH.into(),
+                error: Some("synthetic late failure".into()),
+                error_kind: None,
+                tokens: None,
+            },
+            usage: usage.clone(),
+            result: None,
+            task: None,
+            agent: None,
+            retry: None,
+            totals: TotalsDelta {
+                runs: 1,
+                tokens_input: Some(17),
+                tokens_output: Some(0),
+                tokens_cache_read: Some(4),
+                ..Default::default()
+            },
+            remove_workspace: false,
+        };
+        let outcome = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.finish_run(&finish, PRUNE_NOW_MS)
+            })
+            .await
+            .unwrap();
+        let FinishOutcome::RunOnly {
+            run: old_run,
+            wrote: RunOnlyWrite::Usage,
+        } = outcome
+        else {
+            panic!("expected a run-only usage write, got {outcome:?}");
+        };
+        assert_eq!(old_run.entity, before.entity);
+        assert_eq!(old_run.position, before.position);
+        assert_eq!(old_run.revision.get(), 2);
         assert_eq!(records(&storage).await, seeded);
         assert_eq!(run_ids(&storage, caller()).await, [OLD_RUN, RECENT_RUN]);
         assert_no_claim_or_intent(&storage, caller()).await;
@@ -579,7 +703,11 @@ fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run() {
         *runtime.retained_drain.lock().await = Some(tokio::spawn(async move {
             entered.send(()).unwrap();
             held.await.unwrap();
-            let _ = report_read.send(seen(&storage, caller(), OLD_RUN).await);
+            let events = seen(&storage, caller(), OLD_RUN).await;
+            let view = storage.read(caller()).await.unwrap();
+            let usage = view.read_run_usage(OLD_RUN).await.unwrap();
+            drop(view);
+            let _ = report_read.send((events, usage));
             drop(storage);
             Report::workspace_pending(vec![DRAINED.into()])
         }));
@@ -593,8 +721,9 @@ fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run() {
             "stop returned before its retained drain ended"
         );
         release.send(()).unwrap();
-        let during = read.await.expect("the drain ran to its read");
+        let (during, during_usage) = read.await.expect("the drain ran to its read");
         assert_eq!(during.expect("storage was open for the drain"), expected);
+        assert_eq!(during_usage.as_ref(), Some(&usage));
         let report = stop.wait().await.as_ref().expect("the joined stop");
         assert_eq!(report.workspace_outstanding, [DRAINED]);
 
@@ -618,6 +747,7 @@ fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run() {
         assert_eq!(recent_before.from_start, [event(1, "recent")]);
         let foreign_before = seen(&storage, foreign(), OLD_RUN).await.unwrap();
         assert_eq!(foreign_before.from_start, [event(1, "foreign")]);
+        assert_usage_survives(&storage, &usage, &old_run, &foreign_run, "after reopen").await;
 
         let pruned = storage
             .prune_retained_run_events(caller(), Some(90), Some(365))
@@ -645,6 +775,7 @@ fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run() {
         );
         assert_eq!(run_ids(&storage, caller()).await, [OLD_RUN, RECENT_RUN]);
         assert_eq!(run_ids(&storage, foreign()).await, [OLD_RUN]);
+        assert_usage_survives(&storage, &usage, &old_run, &foreign_run, "after prune").await;
         assert_eq!(records(&storage).await, seeded);
         count_an_attempt(&storage).await;
         assert_ne!(records(&storage).await, seeded);

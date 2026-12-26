@@ -46,6 +46,7 @@ const BOUND: Duration = Duration::from_secs(15);
 struct ServedProject {
     directory: ProjectId,
     key: String,
+    seeded_task_position: Cell<Option<u64>>,
 }
 
 impl ServedProject {
@@ -55,6 +56,7 @@ impl ServedProject {
                 .expect("the fixture project root has an identity")
                 .0,
             key: default_name(root).expect("the fixture project root has a default name"),
+            seeded_task_position: Cell::new(None),
         }
     }
 }
@@ -153,7 +155,7 @@ fn holder() -> Holder {
     }
 }
 
-async fn seed(data: &Path, project: &str) -> Caller {
+async fn seed(data: &Path, project: &str) -> (Caller, u64) {
     let caller = Caller {
         principal: Principal::Owner {
             identity: "local_owner".into(),
@@ -183,14 +185,14 @@ async fn seed(data: &Path, project: &str) -> Caller {
         "max_attempts": 3
     }))
     .expect("the literal fixture row is a valid task");
-    storage
+    let task = storage
         .transaction(caller.clone(), Lane::Entities, move |unit| {
-            unit.create(Entity::Task(Box::new(row))).map(|_| ())
+            unit.create(Entity::Task(Box::new(row)))
         })
         .await
         .expect("the fixture task row is stored");
     storage.close().await.expect("the seeding storage closes");
-    caller
+    (caller, task.position)
 }
 
 fn connection(stream: &UnixStream, kind: CallerKind) -> (Peer, OpContext) {
@@ -206,7 +208,8 @@ async fn start(root: &Path, data: &Path, served: &ServedProject) -> NativeRuntim
     std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
         .expect("the unused image is made owner-executable");
     // Finish fixture creation and close its writer before the runtime opens.
-    let caller = seed(data, &served.key).await;
+    let (caller, position) = seed(data, &served.key).await;
+    served.seeded_task_position.set(Some(position));
     NativeRuntime::build(
         root.to_path_buf(),
         Arc::new(DataDir::acquire(data, &holder()).expect("seeding released the data directory")),
