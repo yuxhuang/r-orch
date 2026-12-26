@@ -2474,7 +2474,9 @@ mod tests {
                     optional: false,
                     uses_default_features: true,
                     features: match (*name, *dep) {
-                        ("orch-engine" | "orch-daemon", "orch-infra") => vec!["test-support".into()],
+                        ("orch-engine" | "orch-daemon", "orch-infra") => {
+                            vec!["test-support".into()]
+                        }
                         ("orch-peer", "orch-engine") => vec!["r39-test-barrier".into()],
                         (_, "orch-core") => vec!["test-support".into()],
                         (_, "orch-daemon") => vec!["testing".into()],

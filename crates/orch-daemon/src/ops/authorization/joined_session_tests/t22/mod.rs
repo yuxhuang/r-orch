@@ -201,7 +201,10 @@ async fn exercise_verified_status_snapshot() {
     drop(fixture);
 
     let storage = reopen_storage(&data);
-    assert_eq!(storage.wal_backlog(owner.clone()).unwrap().oldest_read, None);
+    assert_eq!(
+        storage.wal_backlog(owner.clone()).unwrap().oldest_read,
+        None
+    );
     let (walked, entered) = oneshot::channel();
     let (committed, release) = mpsc::sync_channel(1);
     storage.before_next_verified_facts(move || {
@@ -285,10 +288,20 @@ async fn exercise_verified_status_snapshot() {
         panic!("the pinned facts were not read: {:?}", during.facts);
     };
     assert_eq!(pinned.status.tasks, 2, "status must use the verifier's pin");
-    assert_eq!(storage.wal_backlog(owner.clone()).unwrap().oldest_read, None);
-    assert_eq!(storage.database_status(owner.clone()).await.unwrap().tasks, 3);
     assert_eq!(
-        storage.database_status(foreign.clone()).await.unwrap().tasks,
+        storage.wal_backlog(owner.clone()).unwrap().oldest_read,
+        None
+    );
+    assert_eq!(
+        storage.database_status(owner.clone()).await.unwrap().tasks,
+        3
+    );
+    assert_eq!(
+        storage
+            .database_status(foreign.clone())
+            .await
+            .unwrap()
+            .tasks,
         1
     );
     storage.close().await.expect("the joined storage stops");
@@ -310,7 +323,12 @@ async fn exercise_verified_status_snapshot() {
         );
     }
     assert_eq!(
-        reopened.saved_dispatch(owner).unwrap().load().await.unwrap(),
+        reopened
+            .saved_dispatch(owner)
+            .unwrap()
+            .load()
+            .await
+            .unwrap(),
         Some(false)
     );
     reopened.close().await.expect("the reopened storage closes");
