@@ -371,6 +371,10 @@ fn sources(dir: &Path, paths: &mut Vec<PathBuf>) {
 // cannot invent a construction or unbalance a closure. The scoped fix permits
 // no new parser dependency, so this guard uses only the tokens it checks.
 fn tokens(source: &str) -> Vec<String> {
+    scan_tokens(source, false)
+}
+
+fn scan_tokens(source: &str, keep_literals: bool) -> Vec<String> {
     let b = source.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -413,12 +417,16 @@ fn tokens(source: &str) -> Vec<String> {
                 i = source[quote + 1..]
                     .find(&end)
                     .map_or(b.len(), |n| quote + 1 + n + end.len());
+                if keep_literals {
+                    out.push(source[start..i].into());
+                }
                 continue;
             }
         }
         let character =
             b[i] == b'\'' && (b.get(i + 2) == Some(&b'\'') || b.get(i + 1) == Some(&b'\\'));
         if b[i] == b'"' || character {
+            let start = i;
             let quote = b[i];
             i += 1;
             while i < b.len() {
@@ -430,6 +438,9 @@ fn tokens(source: &str) -> Vec<String> {
                 } else {
                     i += 1;
                 }
+            }
+            if keep_literals {
+                out.push(source[start..i].into());
             }
             continue;
         }
@@ -607,11 +618,18 @@ fn direct_statements(
     within: std::ops::Range<usize>,
     statement: &str,
 ) -> Vec<std::ops::Range<usize>> {
-    let statement = tokens(statement);
+    matching_direct_statements(t, within, &tokens(statement))
+}
+
+fn matching_direct_statements(
+    t: &[String],
+    within: std::ops::Range<usize>,
+    statement: &[String],
+) -> Vec<std::ops::Range<usize>> {
     let mut sites = Vec::new();
     let mut i = within.start;
     while i < within.end {
-        if t[i..within.end].starts_with(&statement) {
+        if t[i..within.end].starts_with(statement) {
             sites.push(i..i + statement.len());
         }
         i = if t[i] == "{" {
@@ -703,14 +721,70 @@ fn reviewed_fixture_scope(
 }
 
 // The R37 cancel before the acknowledgement builds no `Command`: its shell
-// child starts through the native held manager inside the shared
-// `run_with_attempts`, so no count here sees it. The row is the test, the call
-// it makes to that helper and the helper's launch.
-const HELD_BEFORE_ACKNOWLEDGEMENT: (&str, &str, &str) = (
-    "a_cancel_before_the_acknowledgement_numbers_no_later_line",
-    r#"run_with_attempts(kind, "pi", "pi", &body, 1, Interrupt::CancelEarly)"#,
-    "let (manager, work, seal) = real(root.path());",
-);
+// child starts through the native held manager via run_with_attempts and
+// run_requesting. Keep the literal arguments as opaque tokens for this check.
+fn assert_held_before_acknowledgement(source: &str) {
+    let t = scan_tokens(source, true);
+    let body = |within, header: &str| {
+        let header_tokens = tokens(header);
+        let header_tokens: Vec<_> = header_tokens.iter().map(String::as_str).collect();
+        let bodies = direct_bodies(&t, within, &header_tokens);
+        let [body] = bodies.as_slice() else {
+            panic!("{R37_USAGE}: expected one direct body for {header}");
+        };
+        body.clone()
+    };
+    let file = 0..t.len();
+    let test = body(
+        file.clone(),
+        "#[tokio::test] async fn a_cancel_before_the_acknowledgement_numbers_no_later_line()",
+    );
+    let backend = body(test.clone(), "for kind in BACKENDS");
+    let wrapper = body(
+        file.clone(),
+        "async fn run_with_attempts(kind: &str, adapter: &str, command: &str, body: &str, \
+         max_attempts: u32, interrupt: Interrupt,) -> Seen",
+    );
+    let launch = body(
+        file,
+        "async fn run_requesting(requested: Option<&'static str>, kind: &str, adapter: &str, \
+         command: &str, body: &str, max_attempts: u32, interrupt: Interrupt,) -> Seen",
+    );
+
+    for (scope, direct, callee, statement) in [
+        (
+            test,
+            backend,
+            "run_with_attempts",
+            r#"let Seen { settled, replayed, reopened, .. } =
+                run_with_attempts(kind, "pi", "pi", &body, 1, Interrupt::CancelEarly).await;"#,
+        ),
+        (
+            wrapper.clone(),
+            wrapper,
+            "run_requesting",
+            "run_requesting(Some(REQUESTED), kind, adapter, command, body, max_attempts, interrupt,).await",
+        ),
+        (
+            launch.clone(),
+            launch,
+            "real",
+            "let (manager, work, seal) = real(root.path());",
+        ),
+    ] {
+        assert_eq!(
+            t[scope].iter().filter(|token| *token == callee).count(),
+            1,
+            "{R37_USAGE}: expected one reference to {callee} in its caller"
+        );
+        let statement_tokens = scan_tokens(statement, true);
+        assert_eq!(
+            matching_direct_statements(&t, direct, &statement_tokens).len(),
+            1,
+            "{R37_USAGE}: expected one direct launch-path statement: {statement}"
+        );
+    }
+}
 
 // The left-run cases build no `Command`: each shell child, and the synthetic npm
 // of a criterion case, starts through the native held manager in `left_after`,
@@ -1122,33 +1196,7 @@ fn daemon_linked_process_constructions_are_gated_or_explicitly_excluded() {
         1,
         "the reviewed R37 fixture starts one background writer"
     );
-    let (test, call, launch) = HELD_BEFORE_ACKNOWLEDGEMENT;
-    let usage = tokens(&usage);
-    let header = tokens(&format!("#[tokio::test] async fn {test}()"));
-    let header: Vec<_> = header.iter().map(String::as_str).collect();
-    let [body] = &direct_bodies(&usage, 0..usage.len(), &header)[..] else {
-        panic!("{test} is not a tokio test of the R37 file");
-    };
-    let helper = tokens("async fn run_with_attempts(");
-    let at = usage
-        .windows(helper.len())
-        .position(|w| w == helper)
-        .expect("the R37 file has its shared launch helper");
-    let open = at + usage[at..].iter().position(|s| s == "{").unwrap();
-    for (within, site) in [
-        (body.clone(), call),
-        (open + 1..closing(&usage, open), launch),
-    ] {
-        let site = tokens(site);
-        assert_eq!(
-            usage[within]
-                .windows(site.len())
-                .filter(|w| *w == site)
-                .count(),
-            1,
-            "{test} has one reviewed launch path: {site:?}"
-        );
-    }
+    assert_held_before_acknowledgement(&usage);
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(crates).unwrap() {
         let src = entry.unwrap().path().join("src");
@@ -1349,7 +1397,7 @@ fn a_test_that_borrows_a_counted_constructor_is_named() {
         .unwrap();
     assert_eq!(gate_case.matches("fixture.launch(OTHER)").count(), 1);
     // The exit 1 and signalled outcome cases share one native held launch, in
-    // `run_with_attempts`. Its fixture seals the child's PATH and HOME.
+    // `run_requesting` via `run_with_attempts`. Its fixture seals PATH and HOME.
     let usage = std::fs::read_to_string(crates.join(R37_USAGE)).unwrap();
     for (test, body) in HELD_OUTCOMES {
         let case = format!("#[tokio::test]\nasync fn {test}() {{\n    {body}\n}}\n");
