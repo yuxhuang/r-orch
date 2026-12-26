@@ -1,12 +1,13 @@
-//! Switched-off T23 restore: R138 steps 2 to 4. Nothing calls this.
+//! Switched-off T23 restore: R138 steps 2 to 5. Nothing calls this.
 //!
 //! [`stage`] builds the whole restored state below `restore-staging-<random>/`
 //! in the data directory and makes the empty directory for the replaced state.
 //! It writes no marker, moves nothing and opens no database at a live name. A
 //! failure leaves what was built: R138 has the next command or start remove it
 //! unread, which [`sweep`] does. [`swap`] publishes the marker and moves the
-//! members; [`recover`] admits recovery of a marked restore and clears eligible
-//! temporary marker files. R138's end step is not built.
+//! members, and [`finish`] checks what it left and removes the marker;
+//! [`recover`] admits recovery of a marked restore and clears eligible
+//! temporary marker files. `--continue` and `--abandon` are not built.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -35,11 +36,15 @@ use std::{
 };
 
 mod close;
+pub(crate) mod finish;
 mod layout;
 mod marker;
 mod recover;
-mod swap;
+pub(crate) mod swap;
 mod sweep;
+
+/// [`swap::Record`] holds one.
+pub(crate) use marker::Confirmation;
 
 /// The staged file and the `daemon_config` key that hold the generation.
 const GENERATION: &str = "generation";
