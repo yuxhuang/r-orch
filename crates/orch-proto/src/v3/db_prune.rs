@@ -1,10 +1,14 @@
-//! Inactive `db.prune` request (R79, plan T22).
-//! Only [`DbPruneFrame::decode`] reads it. The caller owns authorization, the
+//! Inactive `db.prune` request and result (R79, plan T22).
+//! Only [`DbPruneFrame::decode`] reads the request and only
+//! [`DbPruneResult::decode`] the result. The daemon owns authorization, the
 //! project and the configured retention.
 
-use super::{decode_standalone, request::RequestError};
+use super::db_query::InvalidResult;
+use super::{decode_standalone, deserialize_object, request::RequestError};
+use crate::bounded::{BoundedString, BoundedVec};
 use crate::frame::RequestId;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 pub const OP: &str = "db.prune";
 
@@ -39,6 +43,34 @@ impl DbPruneFrame {
             id,
             req: DbPruneRequest::Prune(args),
         })
+    }
+}
+
+/// One explanation for each retention class of R79.
+pub const MAX_EXPLANATIONS: usize = 2;
+pub const MAX_EXPLANATION_BYTES: usize = 512;
+/// Room for every explanation with each of its bytes escaped.
+pub const MAX_RESULT_BYTES: usize = 8 * 1024;
+
+/// The daemon's reply facts: the events deleted, or for a dry run those that
+/// would be, the runs that held them, and why a class is kept for longer than
+/// asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbPruneResult {
+    pub runs: u64,
+    pub events: u64,
+    pub explanations: BoundedVec<BoundedString<MAX_EXPLANATION_BYTES>, MAX_EXPLANATIONS>,
+}
+
+impl DbPruneResult {
+    /// Read the result member of an `ok` frame.
+    pub fn decode(result: &RawValue) -> Result<Self, InvalidResult> {
+        if result.get().len() > MAX_RESULT_BYTES {
+            return Err(InvalidResult);
+        }
+        let mut decoder = serde_json::Deserializer::from_str(result.get());
+        deserialize_object(&mut decoder).map_err(|_| InvalidResult)
     }
 }
 
@@ -88,6 +120,62 @@ mod tests {
         assert!(!CATALOGUE.iter().any(|(op, _)| *op == OP));
         assert!(serde_json::from_str::<RequestFrame>(FRAME).is_err());
         assert!(RequestFrame3::decode(FRAME.as_bytes()).is_err());
+    }
+
+    fn decode_result(json: &str) -> Result<DbPruneResult, InvalidResult> {
+        DbPruneResult::decode(&RawValue::from_string(json.to_owned()).unwrap())
+    }
+
+    #[test]
+    fn result_carries_the_counts_and_the_explanations() {
+        let json =
+            r#"{"runs":2,"events":18446744073709551615,"explanations":["failed runs: kept"]}"#;
+        let result = decode_result(json).unwrap();
+        assert_eq!((result.runs, result.events), (2, u64::MAX));
+        assert_eq!(result.explanations.len(), 1);
+        assert_eq!(result.explanations[0].as_str(), "failed runs: kept");
+        assert_eq!(serde_json::to_string(&result).unwrap(), json);
+    }
+
+    #[test]
+    fn result_is_closed_and_holds_one_explanation_per_retention_class() {
+        let with = |explanations: &str| {
+            format!(r#"{{"runs":0,"events":0,"explanations":{explanations}}}"#)
+        };
+        let longest = "é".repeat(MAX_EXPLANATION_BYTES / 2);
+        let exact = with(&format!(r#"["{longest}","{longest}"]"#));
+        assert!(decode_result(&exact).is_ok());
+        for explanations in [
+            format!(r#"["{longest}a"]"#),
+            r#"["a","b","c"]"#.to_owned(),
+            "[1]".to_owned(),
+            r#""a""#.to_owned(),
+            "null".to_owned(),
+        ] {
+            assert_eq!(
+                decode_result(&with(&explanations)),
+                Err(InvalidResult),
+                "{explanations}"
+            );
+        }
+        for json in [
+            "null",
+            "[0,0,[]]",
+            "{}",
+            r#"{"runs":0,"events":0}"#,
+            r#"{"runs":0,"explanations":[]}"#,
+            r#"{"events":0,"explanations":[]}"#,
+            r#"{"runs":-1,"events":0,"explanations":[]}"#,
+            r#"{"runs":0,"events":1.5,"explanations":[]}"#,
+            r#"{"runs":"0","events":0,"explanations":[]}"#,
+            r#"{"runs":0,"runs":0,"events":0,"explanations":[]}"#,
+            r#"{"runs":0,"events":0,"explanations":[],"dry_run":true}"#,
+        ] {
+            assert_eq!(decode_result(json), Err(InvalidResult), "{json}");
+        }
+        // The bytes are bounded before anything is read from them.
+        let padded = with(&format!("[{}]", " ".repeat(MAX_RESULT_BYTES)));
+        assert_eq!(decode_result(&padded), Err(InvalidResult));
     }
 
     #[test]
