@@ -6,6 +6,7 @@
 )]
 
 mod findings;
+mod positions;
 #[cfg(test)]
 mod tests;
 
@@ -362,6 +363,8 @@ fn scan(
     let blobs = DiskBlobStore::open_read_only(data.root()).map_err(|_| Stop::ReadFailed)?;
     retries(tx, &blobs, request, &mut report.findings)?;
     report.finished(Check::Retries);
+    positions::walk(tx, request, |finding| report.findings.push(finding))?;
+    report.finished(Check::Positions);
     if request.blobs {
         findings::blob_names(data, &request.bounds, &mut report.findings)?;
         report.finished(Check::BlobNames);

@@ -274,13 +274,12 @@ async fn exercise_verified_status_snapshot() {
     assert_eq!(report.findings(), []);
     assert_eq!(report.stop(), Some(VerifyStop::ChecksMissing));
     // The report starts with all requested checks pending. This exact
-    // remainder requires Integrity, ForeignKeys, Leases, LandingState and
-    // Retries to have completed. Blob checks were not requested.
+    // remainder requires Integrity, ForeignKeys, Leases, LandingState,
+    // Retries and Positions to have completed. Blob checks were not requested.
     use VerifyCheck::*;
     assert_eq!(
         report.pending(),
         [
-            Positions,
             BlobRegistrations,
             TaskFoldIndexAndKeys,
             TaskRecordsAndOrphans,
