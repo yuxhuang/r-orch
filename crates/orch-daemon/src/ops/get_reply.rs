@@ -1,9 +1,13 @@
 //! Inactive protocol 3 replies for reads of one result. `goal.get` and
 //! `agent.get` keep the shape protocol 2 gives them, and so do `goal.progress`,
 //! `team.for_agent`, `task.definition.get`, `agent.definition.get`,
-//! `config.prompt_mode.get`, `config.global.get` and `config.global.show`. Each
-//! stored read is answered from one snapshot. The global config is not stored:
-//! its two reads answer from a value the caller supplies.
+//! `config.prompt_mode.get`, `config.global.get` and `config.global.show`.
+//! `config.get` and `config.definition.get` answer from the known settings only
+//! (the `config` module), so their results differ from protocol 2. Each stored
+//! read is answered from one snapshot. The global config is not stored: its two
+//! reads answer from a value the caller supplies.
+
+mod config;
 
 use super::authored::{agent_authored, definition_document, global_value, task_authored};
 use super::authorization::Authority;
@@ -97,6 +101,28 @@ pub async fn get_reply<S: Storage + ?Sized>(
             // As in protocol 2, the goal itself is not looked up.
             let note = progress_note(snapshot.as_ref(), &args.id).await?;
             (encode(&note)?, "goal", &args.id)
+        }
+        Request::ConfigGet(args) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = config::value(snapshot.as_ref(), &args.key).await?;
+            (encode(&view)?, "config", &args.key)
+        }
+        Request::ConfigDefinitionGet(_) => {
+            permit(authority, request)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let view = definition_document(&config::canonical(snapshot.as_ref()).await?)?;
+            let body = encode(&view)?;
+            return ReadReply::new(
+                OkFrame3::applied(request.id, body, observed_commit_seq),
+                || "project config definition".into(),
+            );
         }
         // Unlike protocol 2, the rest of the project config is not validated.
         Request::ConfigPromptModeGet(_) => {
