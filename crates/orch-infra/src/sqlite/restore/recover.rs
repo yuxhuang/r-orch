@@ -194,6 +194,10 @@ pub(super) fn clear_at(data: &DataDir, admitted: Admitted<'_>, gate: Gate<'_>) -
         return Err(refused("recovery observations changed after admission"));
     }
 
+    // What admission read may not be durable yet. Nothing changes until it is.
+    gate(Step::Sync(root.as_fd()))?;
+    root.sync()?;
+
     let count = admitted.temporaries.len();
     for (name, identity) in admitted.temporaries {
         let file = own_file(root, &name)?
