@@ -1486,6 +1486,7 @@ fn numbers(stored: &Stored) -> (Vec<u64>, Vec<(u64, u64)>) {
     )
 }
 
+mod claim_retry;
 mod finish_gaps;
 
 async fn retry_sampled_cancel(fault: CommitFault, expected: cancel::Outcome) {
