@@ -1,12 +1,17 @@
 use super::*;
+use crate::session::MAX_STREAMED_RESULT_BYTES;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use orch_core::store::{Caller, Principal, leases::Lease};
 use orch_proto::error::{ErrorCode, Execution};
 use orch_proto::frame::MAX_FRAME_BYTES;
 use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
 use orch_proto::ops::results::{AgentShopTemplate, OrgTemplate, UpdateInfo};
+use serde::Serializer;
+use serde::ser::SerializeSeq;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 
 const OPERATIONS: [&str; 4] = [
     "catalog.agents",
@@ -60,6 +65,16 @@ fn one_frame(reply: &ReadReply) -> Value {
     frame["ok"].clone()
 }
 
+/// The result of a one-frame reply as it is written on the line.
+fn result_bytes(reply: &ReadReply) -> String {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        ok: Box<RawValue>,
+    }
+    let line: Line = serde_json::from_slice(&reply.lines().next().unwrap()).unwrap();
+    line.ok.get().to_owned()
+}
+
 #[tokio::test]
 async fn each_build_embedded_read_preserves_the_legacy_shape_in_one_frame() {
     let connection = connection(CallerKind::Cli);
@@ -70,6 +85,7 @@ async fn each_build_embedded_read_preserves_the_legacy_shape_in_one_frame() {
         now_ms: 1,
     };
     let mut results = Vec::new();
+    let mut wire = Vec::new();
     for op in OPERATIONS {
         let frame = request(op);
         let first = read(&served, &connection, Some(&authenticated), &frame, SEQ)
@@ -84,7 +100,20 @@ async fn each_build_embedded_read_preserves_the_legacy_shape_in_one_frame() {
             .unwrap();
         assert_eq!(one_frame(&first), one_frame(&second));
         results.push(one_frame(&first));
+        wire.push(result_bytes(&first));
     }
+
+    // The bytes, not only the values: the reply is the source's own encoding.
+    let orgs_json = serde_json::to_string(&org_catalog().await.unwrap()).unwrap();
+    assert_eq!(
+        wire,
+        [
+            serde_json::to_string(&agent_catalog()).unwrap(),
+            orgs_json.clone(),
+            orgs_json,
+            serde_json::to_string(&update_info()).unwrap(),
+        ]
+    );
 
     let agents: Vec<AgentShopTemplate> = serde_json::from_value(results[0].clone()).unwrap();
     assert_eq!(agents, agent_catalog());
@@ -247,4 +276,71 @@ fn embedded_reply_framing_counts_the_encoded_result_and_envelope_at_the_edge() {
         }
         assert_eq!(bytes, serde_json::to_vec(&result).unwrap());
     }
+}
+
+fn assert_too_large(op: &str, error: &ErrorBody) {
+    assert_eq!(error.code, ErrorCode::General);
+    assert_eq!(error.execution, Execution::NotExecuted);
+    assert_eq!(
+        error.message.as_str(),
+        format!(
+            "{op}: the result is more than the {MAX_STREAMED_RESULT_BYTES}-byte local transport bound"
+        )
+    );
+}
+
+/// One large member many times over, counting the ones an encoder asked for.
+struct Counted {
+    member: String,
+    members: usize,
+    asked: Cell<usize>,
+}
+
+impl Serialize for Counted {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.members))?;
+        for _ in 0..self.members {
+            self.asked.set(self.asked.get() + 1);
+            seq.serialize_element(&self.member)?;
+        }
+        seq.end()
+    }
+}
+
+#[test]
+fn a_result_over_the_ceiling_is_refused_before_its_remaining_members_are_encoded() {
+    let result = Counted {
+        member: "a".repeat(1 << 20),
+        members: 128,
+        asked: Cell::new(0),
+    };
+    let error = reply(&request("org.list"), SEQ, &result).unwrap_err();
+    assert_too_large("org.list", &error);
+    // Each member takes its MiB, two quotes and a comma, so the 96th crosses.
+    assert_eq!(result.asked.get(), MAX_STREAMED_RESULT_BYTES >> 20);
+}
+
+#[test]
+fn escaped_text_counts_as_encoded_and_the_ceiling_is_inclusive() {
+    let frame = request("update.check");
+    let mut result = UpdateInfo {
+        current_version: "test".into(),
+        instructions: String::new(),
+    };
+    let room = MAX_STREAMED_RESULT_BYTES - serde_json::to_vec(&result).unwrap().len();
+    // A control character is written as six bytes; letters fill the rest.
+    result.instructions = "\u{1}".repeat(room / 6) + &"a".repeat(room % 6);
+    let encoded = serde_json::to_vec(&result).unwrap();
+    assert_eq!(encoded.len(), MAX_STREAMED_RESULT_BYTES);
+
+    let terminal = reply(&frame, SEQ, &result).unwrap().lines().last().unwrap();
+    let terminal: Value = serde_json::from_slice(&terminal).unwrap();
+    assert_eq!(terminal["ok"]["bytes"], MAX_STREAMED_RESULT_BYTES);
+    assert_eq!(
+        terminal["ok"]["sha256"],
+        format!("{:x}", Sha256::digest(&encoded))
+    );
+
+    result.instructions.push('a');
+    assert_too_large("update.check", &reply(&frame, SEQ, &result).unwrap_err());
 }
