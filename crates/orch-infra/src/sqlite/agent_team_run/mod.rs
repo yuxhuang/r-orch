@@ -531,7 +531,7 @@ mod tests {
     include!("key_tests.rs");
     include!("usage_tests.rs");
 
-    fn native_conn() -> rusqlite::Connection {
+    pub(super) fn native_conn() -> rusqlite::Connection {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(crate::sqlite::migrations::INITIAL_SCHEMA)
             .unwrap();
@@ -3570,6 +3570,7 @@ use rusqlite::{OptionalExtension, Transaction, params, types::Value as SqlValue}
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(super) mod run_selection;
 pub(super) mod team_charge;
 
 use std::borrow::Cow;
