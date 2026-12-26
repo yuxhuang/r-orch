@@ -675,6 +675,30 @@ Only recovery of that same marked import may continue after database installatio
 database carries SQL history, which grants no old-lineage authority.
 [The storage spec](../specs/2026-11-20-sqlite-storage.md#an-export-file) specifies R80 and R113 to R115.
 
+#### Archive recovery marker (2026-12-25)
+
+Use a separate numbered document and writer for archive recovery. No released binary through
+1.0.0 reads or writes the restore marker. Read the format number first and keep the 4 KiB cap.
+The archive marker carries the project id, the SHA-256 of the admitted archive and the
+discovery transition in addition to the regular restore fields. The digest matches the separate
+durable recovery record and verified input. Recovery information stays in that record.
+Publish and sync the transition before writing discovery.
+
+Both recovery commands use existing destination and project selection and refuse drift.
+Before the transition, abandonment alone may proceed when drift is confined to the two
+discovery entries. It leaves both entries as found. The archive importer retires only proven
+scratch at one private, exclusively created name outside the ordinary sweep. Establish marker
+absence, sync the data directory and reclaim before checking for an existing database. Before a
+record exists and after its removal leaves empty scratch, the proof is the exact name, directory
+type, owner and mode under the lock. Identify and preserve unverifiable scratch in the refusal.
+
+An unknown number reports that a newer orch wrote the marker. It gives no manual recovery
+referral. T26 gives recognized archive recovery its own section and requires both discovery
+entries to be finished and verified before manual marker removal. Qualify plain recovery first.
+Archive import publishes only when its own recovery is complete and qualified. See the
+[format and recovery order](../specs/2026-11-20-sqlite-storage.md#archive-import-destination-and-recovery)
+and [pending archive proofs](../plans/2026-11-20-sqlite-storage.md#archive-import-proof-plan).
+
 ### R119 owner statements in the import manifest
 
 **Decision accepted for R119. Draft #1156 implements the repair. Linux CI qualification
