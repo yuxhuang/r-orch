@@ -1002,6 +1002,14 @@ Stream errors are modelled as `Result` items rather than terminating the stream,
 distinguishes "an `error` event occurred" (continue) from "the generator threw" (run failed). The thrown case
 is the stream yielding `Err` and then ending.
 
+[Adapter Amendment 7](TRAITS-FROZEN.md#amendment-7--model-attribution-for-opencode-terminal-items)
+specifies one optional method for [inactive item observation](#inactive-opencode-terminal-model-observation).
+The provided synchronous `execute_observing_items(ExecuteParams, UsageFeed)` returns the PID and
+a stream of `Result<(AgentEvent, Option<String>), AdapterError>`. The default delegates once to
+`execute_observing`, returns its PID, and lazily pairs each successful event with `None`.
+Launch errors still return from the call, and stream errors keep their order and contents.
+The installed file-backed path continues to call `execute_observing` and keeps its existing persisted records.
+
 ```rust
 pub struct AdapterRegistry { adapters: Vec<Arc<dyn Adapter>> }  // Vec, not HashMap — order is contract
 impl AdapterRegistry {
@@ -1310,6 +1318,22 @@ finishes and adds no publication. A winning stop preserves the running row and l
 OB-1 includes a paused-time check of the original stall deadline and is required for T28 acceptance.
 Legacy observer proof covers the file runtime. Durable finish qualification and remote accounting
 remain separate. See the [T28 plan](plans/2026-11-20-sqlite-storage.md#t28-codex-lifecycle-usage-accounting-887).
+
+#### Inactive OpenCode terminal model observation
+
+[ADR 0040](decisions/0040-opencode-item-model.md) defines model attribution for terminal
+`step_finish` items (`Done` and reported `Error`). Only OpenCode supplies a model companion.
+It pairs a valid wrapper model with the same event when the event's original `part` lacks a valid
+model. The order is valid part, valid wrapper, then the prior model or unknown.
+
+The inactive collector folds the event and applies its companion once, when it consumes that item.
+Cutoff discards the event and companion together, including during final drain. `UsageFeed` remains
+reserved for suppressed records, including any that precede a discarded item. The companion affects
+only model attribution. Diagnostic bytes, event counts, nullable counters, legacy totals,
+classification and recovery follow the existing rules.
+
+Activation requires separate approval. Release 1.1 does not depend on this work.
+[#123](https://github.com/yuxhuang/r-orch/issues/123) remains open.
 
 ### 6.4 Cancellation
 

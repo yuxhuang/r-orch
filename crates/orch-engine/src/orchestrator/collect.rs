@@ -33,8 +33,6 @@ use crate::review_runner::{ReviewRunner, ReviewRunnerOptions, all_passed, format
 
 pub(in crate::orchestrator) mod custody;
 mod tap_bound;
-#[cfg(test)]
-mod tap_bound_tests;
 
 /// Whether a string is a timestamp `Date.prototype.toISOString` would produce.
 ///
@@ -94,6 +92,17 @@ pub(super) struct Collected {
     /// What the adapter supplied about tokens, model and version. `None`
     /// when the caller named no adapter, so nothing is observed.
     usage: Option<ObservedUsage>,
+    /// The model observed beside the item in hand (Amendment 7), taken when
+    /// that event's usage is observed. An item that is discarded never puts
+    /// one here.
+    model_beside_event: Option<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Item model observations applied on this thread, for the collector's
+    /// own tests.
+    static MODELS_BESIDE_APPLIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The adapter and requested model a run was started with, so the collector
@@ -231,11 +240,32 @@ impl Orchestrator {
             .await
     }
 
-    /// [`Self::collect_events`], also observing the run's usage from the
-    /// events the adapter supplies. With no seed nothing is observed.
+    /// Drain the events the adapter supplies and observe usage when seeded.
     pub(super) async fn collect_events_observing(
         &self,
-        mut events: BoxStream<'static, std::result::Result<AgentEvent, AdapterError>>,
+        events: BoxStream<'static, std::result::Result<AgentEvent, AdapterError>>,
+        run_id: &str,
+        task_id: &str,
+        agent_id: &str,
+        seed: Option<UsageSeed>,
+    ) -> Result<()> {
+        let items = events.map(|item| item.map(|event| (event, None)));
+        self.collect_items_observing(items.boxed(), run_id, task_id, agent_id, seed)
+            .await
+    }
+
+    /// [`Self::collect_events_observing`] for a stream that pairs each event
+    /// with an optional model observation (TRAITS-FROZEN Amendment 7, ADR
+    /// 0040). The observation reaches usage only, once, when its event is
+    /// consumed; an item shutdown discards takes it with it, before the final
+    /// drain. No production caller supplies such a stream yet: the installed
+    /// launch paths keep `execute_observing`.
+    pub(super) async fn collect_items_observing(
+        &self,
+        mut items: BoxStream<
+            'static,
+            std::result::Result<(AgentEvent, Option<String>), AdapterError>,
+        >,
         run_id: &str,
         task_id: &str,
         agent_id: &str,
@@ -260,12 +290,12 @@ impl Orchestrator {
         };
         let mut stream_error: Option<AdapterError> = None;
 
-        while let Some(item) = events.next().await {
+        while let Some(item) = items.next().await {
             if self.is_shutting_down() {
                 break;
             }
-            let event = match item {
-                Ok(event) => event,
+            let (event, model_beside_event) = match item {
+                Ok(item) => item,
                 // The adapter's generator threw: the run failed. The stream
                 // ends here.
                 Err(err) => {
@@ -273,6 +303,7 @@ impl Orchestrator {
                     break;
                 }
             };
+            collected.model_beside_event = model_beside_event;
             if let Err(err) = self
                 .record_event(&mut collected, event, run_id, task_id, agent_id)
                 .await
@@ -417,6 +448,13 @@ impl Orchestrator {
                     if let Some(observed) = collected.usage.as_mut() {
                         observed.feed.drain_into(&mut observed.usage);
                         observed.usage.observe_event(observed.adapter, &event);
+                        // Consumed with its event: the adapter supplies it only
+                        // where the event names no usable model.
+                        if let Some(model) = collected.model_beside_event.take() {
+                            observed.usage.model = Some(model);
+                            #[cfg(test)]
+                            MODELS_BESIDE_APPLIED.with(|count| count.set(count.get() + 1));
+                        }
                     }
                     match event.kind {
                         AgentEventKind::Done => {
@@ -1225,6 +1263,11 @@ fn write_tool_file_path(data: &serde_json::Value) -> Option<String> {
         .contains(&name.to_lowercase().as_str())
         .then(|| file_path.to_owned())
 }
+
+#[cfg(test)]
+mod items_tests;
+#[cfg(test)]
+mod tap_bound_tests;
 
 #[cfg(test)]
 mod tests {
