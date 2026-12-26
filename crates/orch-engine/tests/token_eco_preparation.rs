@@ -608,7 +608,13 @@ const HELD_ITEM_CALL: &str = "adapter.execute_observing_items(";
 fn held_launch_item_call_lines(code: &str) -> Vec<usize> {
     let (start, declaration) = code
         .match_indices("pub(crate) mod held_launch {")
-        .find(|&(start, _)| start == 0 || code.as_bytes()[start - 1] == b'\n')
+        .find(|&(start, _)| {
+            // The filtered mask never closes an unopened brace, so equal
+            // counts put the declaration at the top level.
+            let before = &code[..start];
+            (start == 0 || before.ends_with('\n'))
+                && before.matches('{').count() == before.matches('}').count()
+        })
         .expect("held launch module");
     let open = start + declaration.len() - 1;
     let block = &code[open..];
@@ -779,6 +785,23 @@ pub(crate) mod held_launch {
 mod later { fn moved() { adapter.execute_observing_items(); } }
 ";
     assert!(held_launch_item_call_lines(&without_test_modules(source).1).is_empty());
+}
+
+#[test]
+fn a_column_zero_nested_module_is_not_mistaken_for_held_launch() {
+    let source = r"mod sibling {
+pub(crate) mod held_launch {
+    fn moved() { adapter.execute_observing_items(); }
+}
+}
+pub(crate) mod held_launch {
+    fn launch() { adapter.execute_observing_items(); }
+}
+";
+    assert_eq!(
+        held_launch_item_call_lines(&without_test_modules(source).1),
+        [7]
+    );
 }
 
 // Recognise only a borrowed format! with one complete cooked string literal,
