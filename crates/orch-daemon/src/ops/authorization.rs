@@ -20,6 +20,8 @@ use orch_proto::ops::Request;
 )]
 mod read_context_reply;
 
+#[allow(dead_code, reason = "db.backup is inactive until it is registered")]
+pub(crate) mod db_backup;
 #[allow(dead_code, reason = "db.export is inactive until it is registered")]
 pub(crate) mod db_export;
 #[allow(dead_code, reason = "db.prune is inactive until it is registered")]
@@ -76,6 +78,8 @@ pub enum DaemonOperation {
     ReadDbQuery,
     /// The owner's export of the database to a file (R80).
     ExportDatabase,
+    /// The owner's standalone backup into the data directory (R75).
+    BackupDatabase,
 }
 
 /// What is asked for.
@@ -261,7 +265,8 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::ReadDbStatus
             | Port::ReadDbVerify
             | Port::ReadDbQuery
-            | Port::ExportDatabase,
+            | Port::ExportDatabase
+            | Port::BackupDatabase,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
