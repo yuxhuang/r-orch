@@ -1,10 +1,17 @@
 //! The facts of `orch db status` (R72) that the database holds, for the owner
 //! alone. Inactive: nothing in the product calls it.
 
+use std::time::Instant;
+
 use orch_core::store::expiry::ExpiryJob;
+use tokio_util::sync::CancellationToken;
 
 use super::{view::DatabaseFacts, *};
 use crate::import::completion::{ImportComplete, LegacyFile};
+use crate::sqlite::{
+    connection::verify::IntegrityMode,
+    verify::{self, Report as VerifyReport},
+};
 
 mod records;
 #[cfg(test)]
@@ -59,7 +66,98 @@ pub struct LeaseExpiry {
     pub current_lineage: bool,
 }
 
+/// What a test arms between the walk and the first status query. It is given
+/// the cancellation of its own call and nothing of the storage.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) type FactsHook = Box<dyn FnOnce(&CancellationToken) + Send>;
+
+/// The bounds of one [`SqliteStorage::verified_status`].
+#[derive(Debug, Clone, Copy)]
+pub struct VerifyOptions {
+    /// `quick_check` in place of `integrity_check`.
+    pub quick: bool,
+    /// Look for stray names in the blob store. Sizes and hashes are not checked
+    /// yet, so that check stays pending.
+    pub blobs: bool,
+    /// Ends the walk and the status read alike.
+    pub deadline: Instant,
+    /// The most rows or names each walk reads. It does not bound the status
+    /// counts, which the deadline does.
+    pub rows_per_walk: u64,
+}
+
+/// A verification and the status records of the same transaction.
+#[derive(Debug)]
+pub struct VerifiedStatus {
+    pub verification: VerifyReport,
+    pub facts: VerifiedFacts,
+}
+
+/// The status part of [`VerifiedStatus`].
+#[derive(Debug)]
+pub enum VerifiedFacts {
+    NotRead,
+    Read(Box<DatabaseRecords>),
+    Failed(StoreError),
+}
+
 impl SqliteStorage {
+    /// Test support: the next [`Self::verified_status`] that gets as far as its
+    /// facts runs `hook` first, on the pinned transaction's thread, after the
+    /// walk and before the first status query. Its own transaction stays open
+    /// while `hook` runs, and writers are free to commit. A hook that was not
+    /// reached stays armed. Another crate reaches this through the `test-support`
+    /// feature in its dev-dependencies; product builds do not have it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn before_next_verified_facts(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .owner
+            .before_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |_| hook()));
+    }
+
+    /// Verifies the database (R73) and reads the records of
+    /// [`Self::database_records`] on the same transaction, so both describe one
+    /// state. Inactive: nothing in the product calls it, and the serving layer
+    /// still has to check the owner's session before it does.
+    ///
+    /// The caller has to be the owner and `caller.project` the project that the
+    /// daemon serves, `admitted_project`; anyone else gets `Unrepresentable`
+    /// before the database is reached. An `Ok` is not a healthy database:
+    /// - [`VerifyReport::pending`] names every check that did not finish, so
+    ///   while a check is unbuilt no report is clean.
+    /// - The status is [`VerifiedFacts::NotRead`] after damage, a fatal result or
+    ///   a pin lost during the walk, and [`VerifiedFacts::Failed`] when it could
+    ///   not be read or the pin did not outlast its last query. Neither discards
+    ///   what the walk found. A walk that ended at a limit keeps the status.
+    ///
+    /// Each call opens its own CHECK-capable connection and blocks a thread, and
+    /// nothing here limits how many run at once. `options.deadline` ends the walk
+    /// and the status read, not a lock wait of opening the connection. A
+    /// checkpoint can expire the pin as it can any read. Closing the storage or
+    /// dropping the future cancels the call, and `close` does not wait for it, so
+    /// the data directory stays held until it has ended.
+    pub async fn verified_status(
+        &self,
+        caller: Caller,
+        admitted_project: &str,
+        options: VerifyOptions,
+    ) -> store::Result<VerifiedStatus> {
+        outbound::owner(&caller)?;
+        if caller.project != admitted_project {
+            return Err(StoreError::Unrepresentable);
+        }
+        port(self.owner.shared.readable())?;
+        let owner = self.owner.clone();
+        let admitted = admitted_project.to_owned();
+        let cancel = owner.shared.closing.child_token();
+        let _abandoned = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || on_one_pin(&owner, &caller, &admitted, options, cancel))
+            .await
+            .map_err(|_| backend("SQLite verification worker failed"))?
+    }
+
     /// Reads the status from one snapshot. Anyone but the owner is refused before
     /// it opens, and a query that fails returns no part of the status.
     pub async fn database_status(&self, caller: Caller) -> store::Result<DatabaseStatus> {
@@ -82,12 +180,28 @@ pub(super) async fn read(
     snapshot: &Snapshot,
     writer_sync: Synchronous,
 ) -> store::Result<DatabaseStatus> {
+    snapshot
+        .call(move |view| status_of(view, writer_sync))
+        .await
+}
+
+/// [`read`] and the records of the same snapshot.
+async fn read_records(
+    snapshot: &Snapshot,
+    writer_sync: Synchronous,
+) -> store::Result<DatabaseRecords> {
+    snapshot
+        .call(move |view| records_of(view, writer_sync))
+        .await
+}
+
+fn status_of(view: &ReadView<'_, '_>, writer_sync: Synchronous) -> Result<DatabaseStatus> {
     // The count refuses a project with an unfinished import, so it comes first.
-    let tasks = snapshot.task_count().await?;
+    let tasks = view.task_count()?;
     let DatabaseFacts {
         schema_version,
         journal_mode,
-    } = snapshot.database_facts().await?;
+    } = view.database_facts()?;
     Ok(DatabaseStatus {
         tasks,
         schema_version,
@@ -96,28 +210,89 @@ pub(super) async fn read(
     })
 }
 
-/// [`read`] and the records of the same snapshot.
-async fn read_records(
-    snapshot: &Snapshot,
-    writer_sync: Synchronous,
-) -> store::Result<DatabaseRecords> {
-    let status = read(snapshot, writer_sync).await?;
-    snapshot
-        .call(move |view| {
-            let project = &view.caller.project;
-            let stores_jobs = records::stores_jobs(view.tx)?;
-            Ok(DatabaseRecords {
-                status,
-                generation: records::generation(view.tx)?,
-                project_rows: records::project_rows(view.tx, project, stores_jobs)?,
-                daemon_rows: records::daemon_rows(view.tx)?,
-                lease_expiry: match stores_jobs {
-                    true => records::lease_expiry(view.tx, project)?,
-                    false => None,
-                },
-                unrecorded_jobs: records::unrecorded_jobs(stores_jobs),
-                import: records::import(view.tx, project)?,
-            })
-        })
-        .await
+/// [`status_of`] and the records of the same transaction.
+fn records_of(view: &ReadView<'_, '_>, writer_sync: Synchronous) -> Result<DatabaseRecords> {
+    let status = status_of(view, writer_sync)?;
+    let project = &view.caller.project;
+    let stores_jobs = records::stores_jobs(view.tx)?;
+    Ok(DatabaseRecords {
+        status,
+        generation: records::generation(view.tx)?,
+        project_rows: records::project_rows(view.tx, project, stores_jobs)?,
+        daemon_rows: records::daemon_rows(view.tx)?,
+        lease_expiry: match stores_jobs {
+            true => records::lease_expiry(view.tx, project)?,
+            false => None,
+        },
+        unrecorded_jobs: records::unrecorded_jobs(stores_jobs),
+        import: records::import(view.tx, project)?,
+    })
+}
+
+/// The walk, then the records, on the verifier's transaction. Blocks.
+fn on_one_pin(
+    owner: &Owner,
+    caller: &Caller,
+    admitted_project: &str,
+    options: VerifyOptions,
+    cancel: CancellationToken,
+) -> store::Result<VerifiedStatus> {
+    let shared = &*owner.shared;
+    let data = owner
+        .data
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let data = port(data.ok_or(SqliteError::WriterClosed))?;
+    let request = verify::Request {
+        caller,
+        admitted_project,
+        mode: if options.quick {
+            IntegrityMode::Quick
+        } else {
+            IntegrityMode::Full
+        },
+        blobs: options.blobs,
+        bounds: verify::Bounds {
+            deadline: options.deadline,
+            expired: Arc::default(),
+            cancel: cancel.clone(),
+            rows_per_walk: options.rows_per_walk,
+        },
+        failure: &shared.state,
+        active: &shared.active_reads,
+        #[cfg(test)]
+        before_finish: None,
+    };
+    let fatal = shared.state.fatal_observations();
+    let (verification, read) = verify::verify_then(&data, &request, |tx| {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = owner
+                .before_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook(&cancel);
+            }
+        }
+        let view = ReadView::new(tx, caller, shared);
+        port(view.observed(records_of(&view, owner.sync)))
+    });
+    let facts = match read {
+        None => VerifiedFacts::NotRead,
+        Some(Ok(Ok(records))) => VerifiedFacts::Read(Box::new(records)),
+        Some(Ok(Err(error))) => VerifiedFacts::Failed(error),
+        // Dropped with the pin, or after a fatal result on any connection.
+        Some(Err(_)) => VerifiedFacts::Failed(
+            port(shared.refuse_fresh_fatal(fatal))
+                .err()
+                .unwrap_or_else(|| backend("snapshot_expired")),
+        ),
+    };
+    Ok(VerifiedStatus {
+        verification,
+        facts,
+    })
 }

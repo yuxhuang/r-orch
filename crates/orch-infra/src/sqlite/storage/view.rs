@@ -509,37 +509,45 @@ pub(super) struct DatabaseFacts {
     pub(super) journal_mode: String,
 }
 
-impl Snapshot {
+impl ReadView<'_, '_> {
     /// Query the schema version and journal mode. Neither is set or assumed.
-    pub(super) async fn database_facts(&self) -> store::Result<DatabaseFacts> {
-        self.call(|view| {
-            Ok(DatabaseFacts {
-                schema_version: view
-                    .tx
-                    .pragma_query_value(None, "user_version", |r| r.get(0))?,
-                journal_mode: view
-                    .tx
-                    .pragma_query_value(None, "journal_mode", |r| r.get(0))?,
-            })
+    pub(super) fn database_facts(&self) -> Result<DatabaseFacts> {
+        Ok(DatabaseFacts {
+            schema_version: self
+                .tx
+                .pragma_query_value(None, "user_version", |r| r.get(0))?,
+            journal_mode: self
+                .tx
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))?,
         })
-        .await
     }
 
     /// Count Task headers without loading details or walking a page.
+    pub(super) fn task_count(&self) -> Result<u64> {
+        let project = &self.caller.project;
+        TaskSql {
+            tx: self.tx,
+            project,
+            state: self.shared.state.clone(),
+            source: FailureSource::Reader,
+            disk: &self.shared.disk,
+        }
+        .ensure_visible()?;
+        Ok(task_page::count_project(self.tx, project)?)
+    }
+}
+
+impl Snapshot {
+    /// [`ReadView::database_facts`] as one call on this snapshot.
+    #[cfg(test)]
+    pub(super) async fn database_facts(&self) -> store::Result<DatabaseFacts> {
+        self.call(|view| view.database_facts()).await
+    }
+
+    /// [`ReadView::task_count`] as one call on this snapshot.
+    #[cfg(test)]
     pub(super) async fn task_count(&self) -> store::Result<u64> {
-        self.call(|view| {
-            let project = &view.caller.project;
-            TaskSql {
-                tx: view.tx,
-                project,
-                state: view.shared.state.clone(),
-                source: FailureSource::Reader,
-                disk: &view.shared.disk,
-            }
-            .ensure_visible()?;
-            Ok(task_page::count_project(view.tx, project)?)
-        })
-        .await
+        self.call(|view| view.task_count()).await
     }
 }
 

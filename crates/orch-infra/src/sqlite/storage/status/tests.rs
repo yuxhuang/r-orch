@@ -1,15 +1,23 @@
-//! The R72 records under a concurrent writer and behind the owner check. Both
-//! need the reader connection's hook, so they cannot use the public storage.
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+//! The R72 records under a concurrent writer and behind the owner check, and
+//! the same records on the verifier's pin. They use the reader connection's hook
+//! or the hook before the verified facts, so they are inside the storage.
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
+use futures::FutureExt as _;
 use orch_core::store::{Entity, Lane, Principal, StorageExt};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::tests::without_admission_expiry;
 use super::*;
+use crate::sqlite::{
+    FailureSource, FindingName, RetryCheck, SqliteError, VerifyCheck, VerifyFinding, VerifyStop,
+};
 
 fn owner() -> Caller {
     Caller {
@@ -162,5 +170,429 @@ async fn a_worker_or_task_makes_the_reader_run_no_statement() {
     // The same hook does see the owner's read.
     storage.database_records(owner()).await.unwrap();
     assert!(*actions.lock().unwrap() > 0);
+    storage.close().await.unwrap();
+}
+
+/// The checks that no walk makes yet, so a healthy database still has them.
+const UNBUILT: [VerifyCheck; 5] = [
+    VerifyCheck::Positions,
+    VerifyCheck::BlobRegistrations,
+    VerifyCheck::TaskFoldIndexAndKeys,
+    VerifyCheck::TaskRecordsAndOrphans,
+    VerifyCheck::EntityRecordsAndOrphans,
+];
+
+fn caller_of(project: &str) -> Caller {
+    Caller {
+        project: project.into(),
+        ..owner()
+    }
+}
+
+fn options() -> VerifyOptions {
+    VerifyOptions {
+        quick: false,
+        blobs: false,
+        deadline: Instant::now() + Duration::from_secs(30),
+        rows_per_walk: 1024,
+    }
+}
+
+async fn create(storage: &SqliteStorage, project: &str, id: &str) -> u64 {
+    let mut task = orch_core::test_support::make_task();
+    task.id = id.into();
+    storage
+        .transaction(caller_of(project), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(task)))
+        })
+        .await
+        .unwrap()
+        .position
+}
+
+async fn verified(storage: &SqliteStorage, project: &str) -> VerifiedStatus {
+    storage
+        .verified_status(caller_of(project), project, options())
+        .await
+        .unwrap()
+}
+
+fn tasks(facts: &VerifiedFacts) -> u64 {
+    match facts {
+        VerifiedFacts::Read(records) => records.status.tasks,
+        other => panic!("the facts were not read: {other:?}"),
+    }
+}
+
+fn failure_of(facts: &VerifiedFacts) -> String {
+    match facts {
+        VerifiedFacts::Failed(error) => error.to_string(),
+        other => panic!("the facts did not fail: {other:?}"),
+    }
+}
+
+/// One retry row whose attempt no writer stores.
+fn plant_retry_fault(data: &DataDir) {
+    rusqlite::Connection::open(data.database_path())
+        .unwrap()
+        .execute(
+            "INSERT INTO retry_queue(project_id,task_id,attempt,due_at,error)
+             VALUES ('p','a-bad',0,0,'{\"v\":1,\"inline\":\"ok\"}')",
+            [],
+        )
+        .unwrap();
+}
+
+fn retry_fault() -> VerifyFinding {
+    VerifyFinding::InvalidRetryRow {
+        task: FindingName::Id("a-bad".into()),
+        check: RetryCheck::Attempt,
+        key_bytes: None,
+    }
+}
+
+fn database() -> (tempfile::TempDir, Arc<DataDir>, SqliteStorage) {
+    let (temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), without_admission_expiry()).unwrap();
+    (temp, data, storage)
+}
+
+/// The reads are not two views that happen to agree: a task committed after the
+/// walk and before the first status query is in neither.
+#[tokio::test]
+async fn a_commit_between_the_walk_and_the_status_is_in_neither() {
+    let (_temp, _data, storage) = database();
+    create(&storage, "p", "first").await;
+    create(&storage, "p", "second").await;
+    create(&storage, "q", "foreign").await;
+    let committed = Arc::new(Mutex::new(None));
+    let (writer, position) = (storage.clone(), committed.clone());
+    let runtime = tokio::runtime::Handle::current();
+    // The hook returns only once the writer has answered.
+    storage.before_next_verified_facts(move || {
+        let registered = writer.owner.shared.active_reads.oldest().is_some();
+        let third = runtime.block_on(create(&writer, "p", "third"));
+        *position.lock().unwrap() = Some((registered, third));
+    });
+
+    let during = verified(&storage, "p").await;
+
+    let (registered, _) = committed.lock().unwrap().expect("the writer never ran");
+    assert!(registered, "a checkpoint sees the held pin");
+    assert_eq!(during.verification.pending(), UNBUILT);
+    assert_eq!(during.verification.findings(), []);
+    assert_eq!(during.verification.stop(), Some(VerifyStop::ChecksMissing));
+    assert_eq!(tasks(&during.facts), 2);
+    assert_eq!(tasks(&verified(&storage, "p").await.facts), 3);
+    assert_eq!(tasks(&verified(&storage, "q").await.facts), 1);
+    assert_eq!(storage.owner.shared.active_reads.oldest(), None);
+    storage.close().await.unwrap();
+}
+
+/// The facts are the ones `database_records` gives, not a shorter set.
+#[tokio::test]
+async fn the_facts_are_the_status_records() {
+    let (_temp, data, storage) = database();
+    create(&storage, "p", "first").await;
+    // The shipped schema lacks the expiry job's table.
+    rusqlite::Connection::open(data.database_path())
+        .unwrap()
+        .execute_batch(crate::sqlite::migrations::MAINTENANCE_JOBS_FIXTURE)
+        .unwrap();
+    change_every_record(&data.database_path());
+    let VerifiedFacts::Read(records) = verified(&storage, "p").await.facts else {
+        panic!("the facts were not read");
+    };
+    assert!(records.generation.is_some() && records.import.is_some());
+    assert_eq!(*records, storage.database_records(owner()).await.unwrap());
+    storage.close().await.unwrap();
+}
+
+/// A refused call answers on its first poll, so it has handed no work to the
+/// blocking thread that reaches the database.
+#[tokio::test]
+async fn a_refused_caller_or_project_reaches_no_database() {
+    let (_temp, _data, storage) = database();
+    let reached = Arc::new(AtomicBool::new(false));
+    let seen = reached.clone();
+    storage.before_next_verified_facts(move || seen.store(true, Ordering::SeqCst));
+    let worker = Caller {
+        principal: Principal::Worker {
+            identity: "synthetic".into(),
+        },
+        ..owner()
+    };
+    let task = Caller {
+        principal: Principal::Task {
+            identity: "synthetic".into(),
+            task: "t".into(),
+            run: "r".into(),
+            lineage: "l".into(),
+            epoch: 1,
+        },
+        ..owner()
+    };
+    for (caller, admitted) in [
+        (worker, "p"),
+        (task, "p"),
+        (caller_of("q"), "p"),
+        (owner(), "q"),
+    ] {
+        let answer = storage
+            .verified_status(caller, admitted, options())
+            .now_or_never()
+            .expect("a refusal does not wait");
+        assert!(
+            matches!(answer, Err(StoreError::Unrepresentable)),
+            "{answer:?}"
+        );
+    }
+    assert!(!reached.load(Ordering::SeqCst));
+    verified(&storage, "p").await;
+    assert!(
+        reached.load(Ordering::SeqCst),
+        "the owner does reach the facts"
+    );
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn damage_reads_no_status_fact() {
+    let (_temp, data, storage) = database();
+    rusqlite::Connection::open(data.database_path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE synthetic_check(value INTEGER CHECK(value > 0)) STRICT;
+             PRAGMA ignore_check_constraints=ON;
+             INSERT INTO synthetic_check VALUES (-7);",
+        )
+        .unwrap();
+    let reached = Arc::new(AtomicBool::new(false));
+    let seen = reached.clone();
+    storage.before_next_verified_facts(move || seen.store(true, Ordering::SeqCst));
+
+    let report = verified(&storage, "p").await;
+
+    assert_eq!(
+        report.verification.stop(),
+        Some(VerifyStop::IntegrityDamage)
+    );
+    assert_eq!(
+        report.verification.findings(),
+        [VerifyFinding::IntegrityDamage {}]
+    );
+    assert!(
+        matches!(report.facts, VerifiedFacts::NotRead),
+        "{:?}",
+        report.facts
+    );
+    assert!(!reached.load(Ordering::SeqCst));
+    assert!(storage.failure_state().failure().is_some(), "R140");
+    assert_eq!(storage.owner.shared.active_reads.oldest(), None);
+    storage.close().await.unwrap();
+}
+
+/// The walk ends well inside the deadline, and the deadline passes before the
+/// status queries: no part of the status is returned.
+#[tokio::test]
+async fn a_deadline_that_passes_during_the_facts_returns_none_of_them() {
+    let (_temp, data, storage) = database();
+    plant_retry_fault(&data);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let reached = Arc::new(AtomicBool::new(false));
+    let seen = reached.clone();
+    storage.before_next_verified_facts(move || {
+        seen.store(true, Ordering::SeqCst);
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    });
+
+    let report = storage
+        .verified_status(
+            owner(),
+            "p",
+            VerifyOptions {
+                deadline,
+                ..options()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        reached.load(Ordering::SeqCst),
+        "the walk did not get to the facts"
+    );
+    assert_eq!(
+        report.verification.stop(),
+        Some(VerifyStop::SnapshotExpired)
+    );
+    assert_eq!(report.verification.findings(), [retry_fault()]);
+    assert!(failure_of(&report.facts).contains("snapshot_expired"));
+    assert_eq!(storage.owner.shared.active_reads.oldest(), None);
+    assert!(storage.failure_state().failure().is_none());
+    storage.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_status_fact_that_cannot_be_read_keeps_the_findings() {
+    let (_temp, data, storage) = database();
+    plant_retry_fault(&data);
+    rusqlite::Connection::open(data.database_path())
+        .unwrap()
+        .execute(
+            "INSERT INTO daemon_config(key,value,revision) VALUES('generation','short',1)",
+            [],
+        )
+        .unwrap();
+
+    let report = verified(&storage, "p").await;
+
+    assert_eq!(report.verification.findings(), [retry_fault()]);
+    assert_eq!(report.verification.stop(), Some(VerifyStop::ChecksMissing));
+    assert!(failure_of(&report.facts).contains("damaged generation"));
+    storage.close().await.unwrap();
+}
+
+/// A walk that ends at its own limit leaves the pin sound, so the facts are read
+/// and the stop says what is missing.
+#[tokio::test]
+async fn a_walk_limit_stops_the_walk_and_not_the_facts() {
+    let (_temp, data, storage) = database();
+    create(&storage, "p", "first").await;
+    plant_retry_fault(&data);
+    let report = storage
+        .verified_status(
+            owner(),
+            "p",
+            VerifyOptions {
+                rows_per_walk: 0,
+                ..options()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.verification.stop(), Some(VerifyStop::RowLimit));
+    assert!(
+        report
+            .verification
+            .pending()
+            .contains(&VerifyCheck::Retries)
+    );
+    assert_eq!(tasks(&report.facts), 1);
+    storage.close().await.unwrap();
+}
+
+/// R140: a fatal result anywhere during the read takes the status with it, while
+/// one from before the read does not (issue 389).
+#[tokio::test]
+async fn a_fatal_result_during_the_facts_returns_none_of_them() {
+    let (_temp, data, storage) = database();
+    plant_retry_fault(&data);
+    let state = storage.failure_state();
+    storage.before_next_verified_facts(move || {
+        state.observe(
+            FailureSource::Tool,
+            &SqliteError::from(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                None,
+            )),
+        );
+    });
+
+    let report = verified(&storage, "p").await;
+    assert_eq!(report.verification.findings(), [retry_fault()]);
+    assert!(failure_of(&report.facts).contains("storage_unavailable"));
+
+    assert_eq!(tasks(&verified(&storage, "p").await.facts), 0);
+    storage.close().await.unwrap();
+}
+
+/// Closing the storage, or a caller that stops waiting, cancels the call that is
+/// on its pin.
+#[tokio::test]
+async fn closing_or_leaving_cancels_the_call() {
+    for close in [true, false] {
+        let (_temp, _data, storage) = database();
+        let (entered, at_hook) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (answer, cancelled) = tokio::sync::oneshot::channel();
+        *storage.owner.before_facts.lock().unwrap() = Some(Box::new(move |cancel| {
+            entered.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(30)).unwrap();
+            answer.send(cancel.is_cancelled()).unwrap();
+        }));
+        let call = {
+            let storage = storage.clone();
+            tokio::spawn(async move { storage.verified_status(owner(), "p", options()).await })
+        };
+        // A call that never gets to its facts keeps the sender, so bound the wait.
+        tokio::time::timeout(Duration::from_secs(30), at_hook)
+            .await
+            .expect("the call did not get to its facts")
+            .unwrap();
+        if close {
+            storage.close().await.unwrap();
+        } else {
+            call.abort();
+            while !call.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        }
+        release.send(()).unwrap();
+        assert!(cancelled.await.unwrap(), "close={close}");
+        if close {
+            let report = call.await.unwrap().unwrap();
+            assert_eq!(report.verification.stop(), Some(VerifyStop::Cancelled));
+            assert!(failure_of(&report.facts).contains("snapshot_expired"));
+        } else {
+            assert!(call.await.unwrap_err().is_cancelled());
+            storage.close().await.unwrap();
+        }
+    }
+}
+
+/// An index that no longer holds what its definition says: `integrity_check`
+/// compares the two and `quick_check` does not.
+#[tokio::test]
+async fn the_options_choose_the_integrity_check_and_the_blob_walk() {
+    for (quick, stop) in [
+        (true, VerifyStop::ChecksMissing),
+        (false, VerifyStop::IntegrityDamage),
+    ] {
+        let (_temp, data, storage) = database();
+        rusqlite::Connection::open(data.database_path())
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE synthetic_index(a INTEGER, b INTEGER) STRICT;
+                 CREATE INDEX synthetic_by ON synthetic_index(a);
+                 INSERT INTO synthetic_index VALUES (1,2);
+                 PRAGMA writable_schema=ON;
+                 UPDATE sqlite_schema SET sql='CREATE INDEX synthetic_by ON synthetic_index(b)'
+                  WHERE name='synthetic_by';",
+            )
+            .unwrap();
+        let report = storage
+            .verified_status(owner(), "p", VerifyOptions { quick, ..options() })
+            .await
+            .unwrap();
+        assert_eq!(report.verification.stop(), Some(stop), "quick={quick}");
+        storage.close().await.unwrap();
+    }
+    let (_temp, _data, storage) = database();
+    let report = storage
+        .verified_status(
+            owner(),
+            "p",
+            VerifyOptions {
+                blobs: true,
+                ..options()
+            },
+        )
+        .await
+        .unwrap();
+    let pending = report.verification.pending();
+    assert!(pending.contains(&VerifyCheck::BlobBytes), "{pending:?}");
+    assert!(!pending.contains(&VerifyCheck::BlobNames), "{pending:?}");
     storage.close().await.unwrap();
 }
