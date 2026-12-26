@@ -5,6 +5,7 @@ mod goal_list;
 mod goal_tasks;
 #[cfg(target_os = "linux")]
 mod prune_served;
+mod reader_matrix;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
