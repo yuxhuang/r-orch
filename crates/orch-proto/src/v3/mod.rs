@@ -22,13 +22,14 @@
 //! protocol 2 never emits them, and the frame of protocol 2 refuses them on
 //! decode, so adding them does not change the active wire.
 //!
-//! Protocol 3 carries no operation of its own yet. The twelve planned operations
-//! are only named, in [`FUTURE_OPERATIONS`], so that the rules above are checked
-//! against them before their argument and result types exist.
+//! The live decoder accepts none of the planned operations in
+//! [`FUTURE_OPERATIONS`]. Some have standalone message formats for later use.
 
 pub mod db_export;
 pub mod db_status;
+pub mod db_verify;
 pub mod key;
+pub mod metrics_get;
 pub mod page;
 pub mod request;
 pub mod response;
@@ -36,6 +37,74 @@ pub mod revision;
 pub mod time;
 
 use crate::ops::OpClass;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+use serde_json::value::RawValue;
+use std::fmt;
+use std::marker::PhantomData;
+
+/// A standalone read envelope. The operation decoder selects its only name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandaloneFrame<'a> {
+    id: crate::frame::RequestId,
+    #[serde(borrow, deserialize_with = "deserialize_object")]
+    req: StandaloneRequest<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StandaloneRequest<'a> {
+    #[serde(borrow)]
+    op: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    args: &'a RawValue,
+}
+
+fn decode_standalone<T: de::DeserializeOwned>(
+    line: &[u8],
+    op: &str,
+) -> Result<(crate::frame::RequestId, T), request::RequestError> {
+    use crate::frame::{MAX_DEPTH, MAX_FRAME_BYTES};
+    use request::RequestError;
+
+    if line.len() > MAX_FRAME_BYTES {
+        return Err(RequestError::TooLarge);
+    }
+    crate::ndjson::check_depth(line, MAX_DEPTH).map_err(|_| RequestError::TooDeep)?;
+    let mut decoder = serde_json::Deserializer::from_slice(line);
+    let frame: StandaloneFrame =
+        deserialize_object(&mut decoder).map_err(|_| RequestError::Shape)?;
+    decoder.end().map_err(|_| RequestError::Shape)?;
+    if frame.req.op != op {
+        return Err(RequestError::Arguments);
+    }
+    let mut decoder = serde_json::Deserializer::from_str(frame.req.args.get());
+    let args = deserialize_object(&mut decoder).map_err(|_| RequestError::Arguments)?;
+    Ok((frame.id, args))
+}
+
+// Derived structs also accept positional arrays. The standalone JSON formats
+// use objects so each field must be supplied by name.
+fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct Object<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(PhantomData))
+}
 
 /// The protocol revision that activation will make [`crate::LOCAL_PROTOCOL`]
 /// (spec R50). Until then the two differ on purpose, and the test
@@ -44,11 +113,9 @@ use crate::ops::OpClass;
 pub const PROTOCOL: u32 = 3;
 
 /// The twelve operations that protocol 3 adds (spec "Protocol 3 and errors"),
-/// with the class the spec gives them. They are planned, not implemented: their
-/// argument and result types belong to the tasks that build them (T19 attention
-/// and policy, T22 `db.*` and metrics, T23 backup and export). Naming them here
-/// lets the request-key, revision and paging rules be tested against the whole
-/// protocol-3 catalogue.
+/// with the class the spec gives them. Naming the dormant operations here
+/// lets the request-key, revision and paging rules be tested against the entire
+/// planned catalogue.
 pub const FUTURE_OPERATIONS: [(&str, OpClass); 12] = [
     ("db.status", OpClass::Read),
     ("db.verify", OpClass::Read),
