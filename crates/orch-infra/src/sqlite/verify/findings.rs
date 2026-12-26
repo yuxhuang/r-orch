@@ -15,7 +15,7 @@ const MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Name {
+pub enum Name {
     Id(String),
     Sha256(String),
     Unavailable,
@@ -49,7 +49,7 @@ impl From<TaskName> for Name {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Source {
+pub enum Source {
     Lease,
     Run,
     Counter,
@@ -57,7 +57,7 @@ pub(super) enum Source {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RetryCheck {
+pub enum RetryCheck {
     ColumnValue,
     TaskKeySize,
     TaskId,
@@ -107,7 +107,7 @@ impl From<&'static str> for RetryCheck {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum Finding {
+pub enum Finding {
     IntegrityDamage {},
     ForeignKey {
         table: Name,
@@ -243,6 +243,7 @@ impl From<RetryFinding> for Finding {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct Findings {
     pub(super) items: Vec<Finding>,
     bytes: usize,

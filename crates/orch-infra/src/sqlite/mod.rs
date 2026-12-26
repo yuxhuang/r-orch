@@ -301,6 +301,10 @@ mod task_sql;
 )]
 pub(crate) mod time_projection;
 mod verify;
+pub use verify::{
+    Check as VerifyCheck, Finding as VerifyFinding, Name as FindingName, Report as VerifyReport,
+    RetryCheck, Source as EpochSource, Stop as VerifyStop,
+};
 
 #[allow(
     dead_code,
@@ -332,8 +336,9 @@ mod non_task_cursor;
 )]
 mod storage;
 pub use storage::{
-    CustodyRefused, DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession, RetainedWrite,
-    SavedDispatchStore, SqliteStorage, StorageOptions, WriteAttempt, import_working_bytes,
+    CustodyRefused, DatabaseRecords, DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession,
+    LeaseExpiry, RetainedWrite, SavedDispatchStore, SqliteStorage, StorageOptions, VerifiedFacts,
+    VerifiedStatus, VerifyOptions, WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]

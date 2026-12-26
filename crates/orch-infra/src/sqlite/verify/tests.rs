@@ -890,3 +890,28 @@ fn retry_budget_retains_the_typed_check_and_key_length() {
         );
     }
 }
+
+/// The caller's read is given the pin only where the walk left it usable: a
+/// handle that cannot run the CHECK constraints gets none.
+#[test]
+fn the_read_after_the_walk_runs_on_a_checking_handle_only() {
+    let (_temp, data) = database();
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let caller = owner();
+    let options = request(&caller, &failure, &active, IntegrityMode::Quick);
+    let (report, value) = run(
+        &data,
+        &options,
+        || {
+            Connection::open_with_flags(data.database_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(Into::into)
+        },
+        |_| panic!("read on a handle that cannot check"),
+    );
+    assert_eq!(report.stop, Some(Stop::SnapshotUnavailable));
+    assert_eq!(value, None::<Result<(), Stop>>);
+    let (report, value) = verify_then(&data, &options, |tx| !tx.is_autocommit());
+    assert_eq!(report.stop, Some(Stop::ChecksMissing));
+    assert_eq!(value, Some(Ok(true)));
+}

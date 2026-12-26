@@ -39,7 +39,8 @@ mod restart;
 pub(in crate::sqlite) mod restart_tests;
 mod retained;
 mod status;
-pub use status::DatabaseStatus;
+pub use status::{DatabaseRecords, DatabaseStatus, LeaseExpiry};
+pub use status::{VerifiedFacts, VerifiedStatus, VerifyOptions};
 #[cfg(test)]
 mod tests;
 pub(in crate::sqlite) mod view;
@@ -431,6 +432,8 @@ struct Shared {
     import_declaration: Mutex<import_batch::DeclarationSlot>,
     clock: Arc<dyn Clock>,
     stopping: AtomicBool,
+    /// Cancelled with `stopping`, for work that no worker of this storage runs.
+    closing: tokio_util::sync::CancellationToken,
     interrupts: Mutex<Vec<Option<rusqlite::InterruptHandle>>>,
     idle: Duration,
     active_reads: Arc<super::read_pool::ActiveReads>,
@@ -495,6 +498,7 @@ impl Shared {
     }
     fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.closing.cancel();
         for handle in self
             .interrupts
             .lock()
@@ -547,6 +551,10 @@ struct Owner {
     /// Set by `fail_next_read`; the next snapshot takes it and is refused.
     #[cfg(any(test, feature = "test-support"))]
     read_fault: AtomicBool,
+    /// Set by `before_next_verified_facts`; the next `verified_status` that
+    /// reaches its facts runs it first.
+    #[cfg(any(test, feature = "test-support"))]
+    before_facts: Mutex<Option<status::FactsHook>>,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
@@ -767,6 +775,7 @@ impl SqliteStorage {
                     import_declaration: Mutex::default(),
                     clock: options.clock,
                     stopping: AtomicBool::new(false),
+                    closing: Default::default(),
                     interrupts: Mutex::new((0..options.read_connections).map(|_| None).collect()),
                     idle: options.snapshot_idle,
                     active_reads: Arc::new(super::read_pool::ActiveReads::default()),
@@ -913,6 +922,8 @@ impl SqliteStorage {
                     producer: AtomicBool::new(false),
                     #[cfg(any(test, feature = "test-support"))]
                     read_fault: AtomicBool::new(false),
+                    #[cfg(any(test, feature = "test-support"))]
+                    before_facts: Mutex::new(None),
                     #[cfg(test)]
                     close_control,
                 });
