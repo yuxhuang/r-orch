@@ -17,10 +17,13 @@
 //! A sample holds one tick and replaces the one before it: nothing carries over,
 //! so an empty tick reports zero for every open status.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use orch_core::scheduler::{Decision, Request, SchedTask, Scheduler, SchedulerView};
 use orch_domain::{TaskStatus, is_terminal};
+
+mod selection;
 
 /// A clock that only moves forward, read as the time since a fixed origin that
 /// the caller does not see. Only the difference of two readings means anything.
@@ -112,13 +115,16 @@ pub struct TickSample {
 /// Runs a scheduler's tick and records its [`TickSample`].
 #[derive(Debug)]
 pub struct TickRecorder<C> {
-    clock: C,
+    clock: Arc<C>,
     last: Option<TickSample>,
 }
 
 impl<C: MonotonicClock> TickRecorder<C> {
     pub fn new(clock: C) -> Self {
-        Self { clock, last: None }
+        Self {
+            clock: Arc::new(clock),
+            last: None,
+        }
     }
 
     /// Ask the scheduler to decide and, for a tick, record it. The decision is
