@@ -17,6 +17,8 @@
 //! - [`dispatch_list_reply`], [`dispatch_get_reply`] and
 //!   [`dispatch_events_reply`]: a read's answer as [`ReadReply`] bounds it to the
 //!   frame (issue 1091).
+//! - SQLite Team and attachment replies admit before hydration and carry the
+//!   charge through delivery.
 //!
 //! A dispatcher reaches storage through [`dispatch_change`], [`dispatch_get`]
 //! and [`dispatch_list`], which ask the authorization matrix
@@ -28,6 +30,7 @@
 //! from the authenticated connection, call those entries, send a read's answer
 //! through the session's `read_reply`, and choose the clock.
 
+pub use super::authored::attachment_reply::attachment_reply;
 pub use super::event_reply::events_reply as dispatch_events_reply;
 pub use super::get_reply::get_reply as dispatch_get_reply;
 pub use super::read_reply::ReadReply;
@@ -36,6 +39,7 @@ use super::authorization::{Authority, Subject, authorize};
 use super::read_reply;
 use super::write_evidence;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
@@ -798,6 +802,13 @@ impl ListQuery {
             .list(&self.filter, &self.page)
             .await
             .map_err(|e| read_error(&e))?;
+        self.project_page(&found)
+    }
+
+    fn project_page(
+        &self,
+        found: &store::Page<Record>,
+    ) -> Result<Page<Versioned<Value>>, ErrorBody> {
         let row = if self.positioned {
             versioned_with_position
         } else {
@@ -806,6 +817,7 @@ impl ListQuery {
         let items = found.items.iter().map(row).collect::<Result<Vec<_>, _>>()?;
         let next_cursor = found
             .next_cursor
+            .as_ref()
             .map(|c| {
                 if self.timed {
                     time::seal(self.as_of, c.as_str()).map_err(|e| refuse(&e.to_string()))
@@ -976,6 +988,51 @@ pub async fn dispatch_list_reply<S: Storage + ?Sized>(
         }
         query.page.limit = rows_that_fit(&page, request.id, commit_seq)?;
     }
+}
+
+/// The inactive SQLite Team list entry with admission before hydration.
+pub async fn team_list_reply(
+    storage: &SqliteStorage,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    if !matches!(request.req, Request::TeamList(_)) {
+        return Err(refuse("this operation does not list teams"));
+    }
+    permit(authority, request)?;
+    let query = list_query(request, SystemClock.now_ms())?;
+    let (reply, charge) = storage
+        .read_team_page_with(authority.caller.clone(), query.page.clone(), |found| {
+            match prepare_team_list_page(&query, request, commit_seq, found) {
+                Ok(flow) => flow,
+                Err(error) => ControlFlow::Break(Err(error)),
+            }
+        })
+        .await
+        .map_err(|error| read_error(&error))?;
+    reply.map(|reply| reply.with_charge(Some(charge)))
+}
+
+type TeamPageReply = ControlFlow<Result<ReadReply, ErrorBody>, usize>;
+
+fn prepare_team_list_page(
+    query: &ListQuery,
+    request: &RequestFrame3,
+    commit_seq: u64,
+    found: &store::Page<Record>,
+) -> Result<TeamPageReply, ErrorBody> {
+    let page = query.project_page(found)?;
+    let body = serde_json::value::to_raw_value(&page).map_err(|_| encoding_refusal())?;
+    let frame = OkFrame3::applied(request.id, body, commit_seq);
+    if page.items.len() <= 1 || read_reply::fits(&frame) {
+        return Ok(ControlFlow::Break(ReadReply::new(frame, || {
+            row_name(&request.req, page.items.first())
+        })));
+    }
+    Ok(ControlFlow::Continue(rows_that_fit(
+        &page, request.id, commit_seq,
+    )?))
 }
 
 /// [`get_versioned`] behind the authorization matrix. The entity is the one the

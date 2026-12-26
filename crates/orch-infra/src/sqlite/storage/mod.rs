@@ -45,6 +45,7 @@ pub use status::{VerifiedFacts, VerifiedStatus, VerifyOptions};
 #[cfg(test)]
 mod tests;
 pub(in crate::sqlite) mod view;
+pub use view::{AttachmentDamage, AttachmentRead};
 mod wal;
 #[cfg(test)]
 mod wal_tests;
