@@ -43,12 +43,16 @@ const CHUNKS: &str = "SELECT r.ordinal,
     FROM retry_blob_refs r LEFT JOIN blobs b ON b.project_id=r.project_id AND b.sha256=r.sha256
     WHERE r.project_id=?1 AND r.task_id=?2 ORDER BY r.ordinal LIMIT ?3";
 
+/// `admit` is asked for each row the cursor yields, before any of it is read,
+/// so that a malformed or surplus row costs what a healthy one does. Its error
+/// ends the walk. The end of the cursor is not a row.
 fn next_chunk(
     rows: &mut rusqlite::Rows<'_>,
     ordinal: &mut u64,
     bytes: u64,
     split: u64,
     deferred: &mut Option<&'static str>,
+    admit: &mut impl FnMut() -> Result<()>,
 ) -> Result<Option<text::Chunk>> {
     let count = bytes.div_ceil(split);
     let Some(row) = rows.next()? else {
@@ -60,6 +64,7 @@ fn next_chunk(
             None => Ok(None),
         };
     };
+    admit()?;
     if row.get::<_, i64>(0)? != *ordinal as i64 {
         return Err(corrupt("chunk order"));
     }
@@ -342,7 +347,7 @@ impl<'a> RetryReader<'a> {
                 Err(corrupt("task key size"))
             } else {
                 raw(row).map_err(SqliteError::from).and_then(|row| {
-                    Self::check_row_on(conn, project, crate::blob::MAX_BLOB_BYTES, &row)
+                    Self::check_row_on(conn, project, crate::blob::MAX_BLOB_BYTES, &row, || Ok(()))
                 })
             };
             if let Err(error) = outcome {
@@ -359,17 +364,27 @@ impl<'a> RetryReader<'a> {
     /// its document and, behind a header, its chunk rows. Returns whether the
     /// validated row contains a header.
     fn check_row(&self, row: &Raw) -> Result<bool> {
-        Self::check_row_on(self.conn, self.project, self.split, row)
+        Self::check_row_on(self.conn, self.project, self.split, row, || Ok(()))
     }
 
-    fn check_row_on(conn: &Connection, project: &str, split: u64, row: &Raw) -> Result<bool> {
+    /// [`check_row`](Self::check_row) on an explicit connection, asking `admit`
+    /// for each chunk row it reads.
+    fn check_row_on(
+        conn: &Connection,
+        project: &str,
+        split: u64,
+        row: &Raw,
+        admit: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
         let (_, stored) = Self::parse_document(row)?;
         let Stored::Blob(blob) = stored else {
             return Ok(false);
         };
         #[cfg(test)]
         copy_read_fault(true)?;
-        Self::walk_chunks(conn, project, split, &row.task, blob.bytes, |_| Ok(()))?;
+        Self::walk_chunks(conn, project, split, &row.task, blob.bytes, admit, |_| {
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -427,13 +442,21 @@ impl<'a> RetryReader<'a> {
         split: u64,
         task: &str,
         bytes: u64,
+        mut admit: impl FnMut() -> Result<()>,
         mut visit: impl FnMut(text::Chunk) -> Result<()>,
     ) -> Result<()> {
         let mut statement = conn.prepare_cached(CHUNKS)?;
         let mut rows = statement.query(params![project, task, bytes.div_ceil(split) as i64 + 1])?;
         let mut ordinal = 0;
         let mut deferred = None;
-        while let Some(chunk) = next_chunk(&mut rows, &mut ordinal, bytes, split, &mut deferred)? {
+        while let Some(chunk) = next_chunk(
+            &mut rows,
+            &mut ordinal,
+            bytes,
+            split,
+            &mut deferred,
+            &mut admit,
+        )? {
             visit(chunk)?;
         }
         Ok(())
@@ -501,6 +524,7 @@ impl<'a> RetryReader<'a> {
                 self.split,
                 &row.task,
                 blob.bytes,
+                || Ok(()),
                 |chunk| {
                     blob.chunks.push(chunk);
                     Ok(())
@@ -976,8 +1000,15 @@ pub(super) fn bounded_retry_page_split(
                 ])?;
                 let mut ordinal = 0;
                 let mut deferred = None;
-                while next_chunk(&mut query, &mut ordinal, blob.bytes, split, &mut deferred)?
-                    .is_some()
+                while next_chunk(
+                    &mut query,
+                    &mut ordinal,
+                    blob.bytes,
+                    split,
+                    &mut deferred,
+                    &mut || Ok(()),
+                )?
+                .is_some()
                 {
                     check_cancel(cancel)?;
                 }
@@ -1056,6 +1087,7 @@ pub(super) fn bounded_retry_page_split(
                         blob.bytes,
                         split,
                         &mut deferred,
+                        &mut || Ok(()),
                     ) {
                         Ok(Some(chunk)) => Ok(Some((
                             chunk

@@ -49,7 +49,7 @@ fn verify_round_trips_within_the_terminal_frame_and_stays_dormant() {
 
     let mut findings = Findings::default();
     let finding = Finding::FinishedRun {
-        run: Name::Id(DiagnosticId::try_from("run_1".to_owned()).unwrap()),
+        lease: Name::Id(DiagnosticId::try_from("lease_task".to_owned()).unwrap()),
     };
     assert_eq!(findings.push(finding.clone()), ControlFlow::Continue(()));
     let result = DbVerifyResult::finish(ARGS, CHECKED, findings, None).unwrap();
@@ -90,16 +90,17 @@ fn verify_request_refuses_invalid_or_non_object_members() {
 #[test]
 fn verify_count_limit_keeps_the_prefix_and_forces_an_incomplete_report() {
     let mut findings = Findings::default();
-    let list = format!("[{}]", [FOREIGN_KEY; MAX_FINDINGS].join(","));
+    assert_eq!(MAX_FINDINGS, 100);
+    let list = format!("[{}]", [FOREIGN_KEY; 100].join(","));
     let finding = serde_json::from_str::<Finding>(FOREIGN_KEY).unwrap();
-    for _ in 0..MAX_FINDINGS {
+    for _ in 0..100 {
         assert_eq!(findings.push(finding.clone()), ControlFlow::Continue(()));
     }
     let exact = read_result(&result_json(&list)).unwrap();
-    assert_eq!(exact.findings().len(), MAX_FINDINGS);
+    assert_eq!(exact.findings().len(), 100);
     assert_eq!(exact.stop(), None);
 
-    let extra = format!("[{}]", [FOREIGN_KEY; MAX_FINDINGS + 1].join(","));
+    let extra = format!("[{}]", [FOREIGN_KEY; 101].join(","));
     assert!(read_result(&result_json(&extra)).is_err());
     assert_eq!(
         findings.push(Finding::MissingTaskFoldIndex {}),
@@ -118,16 +119,87 @@ fn verify_count_limit_keeps_the_prefix_and_forces_an_incomplete_report() {
 
 #[test]
 fn verify_byte_limit_counts_the_actual_array_spelling_and_delimiters() {
-    let padding = " ".repeat(MAX_FINDING_BYTES - FOREIGN_KEY.len() - 2);
+    assert_eq!(MAX_FINDING_BYTES, 65_536);
+    let padding = " ".repeat(65_536 - FOREIGN_KEY.len() - 2);
     let exact = format!("[{FOREIGN_KEY}{padding}]");
-    assert_eq!(exact.len(), MAX_FINDING_BYTES);
+    assert_eq!(exact.len(), 65_536);
     assert_eq!(
         read_result(&result_json(&exact)).unwrap().findings().len(),
         1
     );
     let extra = format!("[{FOREIGN_KEY}{padding} ]");
-    assert_eq!(extra.len(), MAX_FINDING_BYTES + 1);
+    assert_eq!(extra.len(), 65_537);
     assert!(read_result(&result_json(&extra)).is_err());
+}
+
+#[test]
+fn verify_without_blobs_accepts_complete_checks_and_keeps_interrupted_prefixes() {
+    let args = DbVerifyArgs {
+        blobs: false,
+        ..ARGS
+    };
+    let checks = Checks {
+        blobs: false,
+        ..CHECKED
+    };
+    let clean = DbVerifyResult::finish(args, checks, Findings::default(), None).unwrap();
+    assert!(clean.is_clean_for(args));
+    for stop in [Stop::Cancelled, Stop::SnapshotExpired, Stop::RetryKeyLimit] {
+        let mut prefix = Findings::default();
+        let finding = serde_json::from_str::<Finding>(FOREIGN_KEY).unwrap();
+        assert!(prefix.push(finding.clone()).is_continue());
+        let result = DbVerifyResult::finish(args, checks, prefix, Some(stop)).unwrap();
+        assert_eq!(result.findings(), &[finding]);
+        assert_eq!(result.stop(), Some(stop));
+        assert!(!result.is_clean_for(args));
+        assert_eq!(
+            read_result(&serde_json::to_string(&result).unwrap()).unwrap(),
+            result
+        );
+    }
+}
+
+#[test]
+fn verify_names_the_lease_and_preserves_typed_retry_damage() {
+    for finding in [
+        r#"{"kind":"finished_run","lease":{"id":"lease_task"}}"#,
+        r#"{"kind":"unreadable_run_status","lease":{"id":"lease_task"}}"#,
+        r#"{"kind":"invalid_retry_row","task":"unavailable","check":"task_key_size","key_bytes":65537}"#,
+        r#"{"kind":"stray_blob_name"}"#,
+    ] {
+        let decoded: Finding = serde_json::from_str(finding).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), finding);
+    }
+    for finding in [
+        r#"{"kind":"finished_run","run":{"id":"lease_task"}}"#,
+        r#"{"kind":"unreadable_run_status","run":{"id":"lease_task"}}"#,
+        r#"{"kind":"invalid_retry_row","task":"unavailable","check":"native error","key_bytes":8}"#,
+        r#"{"kind":"stray_blob_name","path":"stray"}"#,
+        r#"{"kind":"foreign_key","table":"unavailable","row":"unavailable","constraint":-1}"#,
+        r#"{"kind":"foreign_key","table":"unavailable","row":"unavailable","constraint":4294967296}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Finding>(finding).is_err(),
+            "{finding}"
+        );
+    }
+    let mut findings = Findings::default();
+    assert!(findings.push(Finding::StrayBlobName {}).is_continue());
+    assert!(
+        DbVerifyResult::finish(
+            DbVerifyArgs {
+                blobs: false,
+                ..ARGS
+            },
+            Checks {
+                blobs: false,
+                ..CHECKED
+            },
+            findings,
+            None,
+        )
+        .is_err()
+    );
 }
 
 #[test]

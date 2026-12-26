@@ -1,5 +1,5 @@
 //! Report-everything verification of one project's retry rows, for
-//! `orch db verify` (T22). Nothing calls it yet.
+//! `orch db verify` (T22). Only its inactive composition calls the walk.
 //!
 //! It applies the same checks as [`RetryReader::check_named_complete`] and goes on
 //! past a failure, then names the chunk rows that no readable header covers.
@@ -27,14 +27,17 @@ pub(super) const QUEUE: &str = "SELECT
     FROM retry_queue WHERE project_id=?1 ORDER BY task_id";
 const TASK_CHUNKS: &str = "SELECT ordinal FROM retry_blob_refs
     WHERE project_id=?1 AND task_id=?2 ORDER BY ordinal";
+// Every chunk row, flagged when no queue row covers it: covered rows are read
+// too, so that a caller's row budget counts them.
 const ORPHANS: &str = "SELECT
     CASE WHEN octet_length(r.task_id)<=?2 THEN r.task_id END,
-    r.ordinal,octet_length(r.task_id)
-    FROM retry_blob_refs r WHERE r.project_id=?1 AND CASE
+    r.ordinal,octet_length(r.task_id),
+    CASE
       WHEN octet_length(r.task_id)>?2 THEN 1
       ELSE NOT EXISTS
         (SELECT 1 FROM retry_queue q WHERE q.project_id=r.project_id AND q.task_id=r.task_id)
-    END ORDER BY r.task_id,r.ordinal";
+    END
+    FROM retry_blob_refs r WHERE r.project_id=?1 ORDER BY r.task_id,r.ordinal";
 
 /// The task of a finding, safe to print: a stored key is data that a damaged or
 /// imported database chose.
@@ -122,7 +125,7 @@ impl RetryReader<'_> {
     pub(in crate::sqlite) fn verify_retries(
         &self,
         max_findings: usize,
-        mut report: impl FnMut(RetryFinding) -> Result<()>,
+        report: impl FnMut(RetryFinding) -> Result<()>,
     ) -> Result<ControlFlow<RetryVerifyStop, u64>> {
         if self.conn.is_autocommit() {
             return Err(SqliteError::TransactionAborted);
@@ -141,7 +144,24 @@ impl RetryReader<'_> {
                 return Err(rusqlite::Error::SqliteFailure(code, None).into());
             }
         }
+        self.walk_checked_pin(max_findings, || Ok(()), report)
+    }
 
+    /// The walk of [`verify_retries`](Self::verify_retries) without its check.
+    /// The caller must have had `Ok` from [`check_integrity`] on this same
+    /// transaction. `admit_row` is asked for each row the walk reads, before
+    /// any of it is read, and its error ends the walk. A chunk row is asked for
+    /// each time it is read: when its header is checked and again in the last
+    /// pass, covered or not.
+    pub(in crate::sqlite) fn walk_checked_pin(
+        &self,
+        max_findings: usize,
+        mut admit_row: impl FnMut() -> Result<()>,
+        mut report: impl FnMut(RetryFinding) -> Result<()>,
+    ) -> Result<ControlFlow<RetryVerifyStop, u64>> {
+        if self.conn.is_autocommit() {
+            return Err(SqliteError::TransactionAborted);
+        }
         let mut remaining = max_findings;
         let mut emit = |finding| {
             if remaining == 0 {
@@ -156,6 +176,7 @@ impl RetryReader<'_> {
         let mut statement = self.conn.prepare_cached(QUEUE)?;
         let mut rows = statement.query(params![self.project, field_bytes])?;
         while let Some(row) = rows.next()? {
+            admit_row()?;
             checked += 1;
             let key_bytes: i64 = row.get(5)?;
             if key_bytes > field_bytes {
@@ -170,9 +191,9 @@ impl RetryReader<'_> {
             }
             // Bind back as stored, so a key that is not UTF-8 still matches.
             let key = row.get_ref(0)?;
-            let outcome = raw(row)
-                .map_err(SqliteError::from)
-                .and_then(|row| self.check_row(&row));
+            let outcome = raw(row).map_err(SqliteError::from).and_then(|row| {
+                Self::check_row_on(self.conn, self.project, self.split, &row, &mut admit_row)
+            });
             let mut task = None;
             let has_header = match outcome {
                 Ok(has_header) => has_header,
@@ -193,6 +214,7 @@ impl RetryReader<'_> {
                 let mut chunks =
                     statement.query(params![self.project, ToSqlOutput::Borrowed(key)])?;
                 while let Some(chunk) = chunks.next()? {
+                    admit_row()?;
                     let ordinal = chunk.get(0)?;
                     let name = task.get_or_insert_with(|| TaskName::of(key));
                     if !emit(RetryFinding::HeaderlessChunk {
@@ -208,6 +230,11 @@ impl RetryReader<'_> {
         let mut chunks = statement.query(params![self.project, field_bytes])?;
         let mut group: Option<(Vec<u8>, TaskName)> = None;
         while let Some(chunk) = chunks.next()? {
+            admit_row()?;
+            // A covered row is only counted: its own values are not decoded here.
+            if !chunk.get::<_, bool>(3)? {
+                continue;
+            }
             let ordinal = chunk.get(1)?;
             let key_bytes: i64 = chunk.get(2)?;
             let finding = if key_bytes > field_bytes {
