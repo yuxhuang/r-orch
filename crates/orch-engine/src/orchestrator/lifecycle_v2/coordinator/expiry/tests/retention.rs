@@ -1488,6 +1488,130 @@ fn numbers(stored: &Stored) -> (Vec<u64>, Vec<(u64, u64)>) {
 
 mod finish_gaps;
 
+async fn retry_sampled_cancel(fault: CommitFault, expected: cancel::Outcome) {
+    let root = tempfile::tempdir().expect("a fixture directory");
+    let data = recovery_fixture::data(&root.path().join("data"));
+    let (sqlite, controls) = recovery_fixture::sqlite(&data);
+    let authority = Arc::new(
+        Authority::begin(sqlite.clone(), caller())
+            .await
+            .expect("begin restart authority"),
+    );
+    let storage = authority.storage(&caller()).expect("fenced storage");
+    disposal_record_for(storage.as_ref(), &caller().project, "r1", "t1", AGENT).await;
+    // Give R37 the facts of a running process through storage. No child is
+    // started and its eventual stop intent is never executed.
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Run, "r1")?.expect("seeded run");
+            let Entity::Run(mut run) = row.entity else {
+                panic!("expected run");
+            };
+            run.pid = Some(1234);
+            run.process_start = Some("synthetic-start".into());
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("record synthetic PID");
+    let view = storage.read(caller()).await.expect("read the claim");
+    let lease = view
+        .read_lease("t1")
+        .await
+        .expect("read the lease")
+        .expect("standing lease");
+    let request = cancel::Request {
+        task: lease.task.clone(),
+        revision: view
+            .get(EntityKind::Task, &lease.task)
+            .await
+            .expect("read the task")
+            .expect("seeded task")
+            .revision,
+        key: "synthetic-sampled-cancel".into(),
+    };
+    drop(view);
+    let transaction = cancel::Transaction::new(authority, caller(), Arc::new(FixedClock::at(100)));
+    let (readback_started, mut readback) = tokio::sync::oneshot::channel();
+    *transaction.readback_started.lock().expect("readback hook") = Some(readback_started);
+    let mut collector = Collector::default();
+    push(&mut collector, 1..=1);
+    let release_fault = controls.clone();
+    collector.on_sample(Box::new(move |collector, sampled| {
+        if sampled {
+            release_fault.arm(fault).expect("arm the release commit");
+            release_fault.expire_next_after_begin();
+        } else {
+            push(&mut collector.share(), 2..=3);
+        }
+        Ok(())
+    }));
+
+    let first = within(
+        "the unknown release and refused readback",
+        transaction.apply_retained(request.clone(), Some((lease.clone(), collector.share()))),
+    )
+    .await;
+    assert!(first.is_err(), "release must answer unknown: {first:?}");
+    readback
+        .try_recv()
+        .expect("release tried the lease readback");
+    assert!(!controls.expiry_pending(), "lease readback was not refused");
+    assert!(collector.pending_cut().is_some(), "sample still in custody");
+
+    let before_retry = read_run(storage.as_ref(), "r1").await;
+    let expected_before_retry = match expected {
+        cancel::Outcome::Replay => (RunStatus::Cancelled, 0, vec![(1, 2)]),
+        cancel::Outcome::Cancelled => (RunStatus::Running, 1, vec![]),
+        ref other => panic!("unexpected retry outcome: {other:?}"),
+    };
+    assert_eq!(
+        (
+            before_retry.status,
+            before_retry.leases,
+            numbers(&before_retry).1
+        ),
+        expected_before_retry
+    );
+    assert_rows(&before_retry, 1, 1);
+
+    let retry = within(
+        "retry the same cancellation",
+        transaction.apply_retained(request, Some((lease, collector.share()))),
+    )
+    .await
+    .expect("retry resolves the release");
+    assert_eq!(retry, expected);
+    assert!(
+        collector.released(),
+        "resolved release retires the collector"
+    );
+
+    drop(transaction);
+    drop(storage);
+    within(
+        "close SQLite before reading durable coverage",
+        sqlite.close(),
+    )
+    .await
+    .expect("close the original store");
+    drop(sqlite);
+    let stored = within("reopen the cancelled run", read_sqlite(data, "r1")).await;
+    assert_eq!((stored.status, stored.leases), (RunStatus::Cancelled, 0));
+    assert_eq!(stored.events, before_retry.events);
+    assert_eq!(numbers(&stored), (vec![1], vec![(1, 2)]));
+}
+
+#[tokio::test]
+async fn t16_unknown_sampled_cancel_replays_a_committed_gap_once() {
+    retry_sampled_cancel(CommitFault::CommittedUnknown, cancel::Outcome::Replay).await;
+}
+
+#[tokio::test]
+async fn t16_unknown_sampled_cancel_restores_a_rolled_back_gap_once() {
+    retry_sampled_cancel(CommitFault::RolledBackUnknown, cancel::Outcome::Cancelled).await;
+}
+
 #[tokio::test]
 async fn e10_counted_lines_get_a_gap_whether_or_not_a_row_waits() {
     for backend in STORES {
