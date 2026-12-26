@@ -10,6 +10,8 @@
 
 use std::time::Instant;
 
+use serde::{Deserialize, de::value::StrDeserializer};
+
 use orch_infra::sqlite::{
     EpochSource as StoredSource, FindingName, RetryCheck as StoredRetryCheck, SqliteStorage,
     VerifyCheck, VerifyFinding, VerifyOptions, VerifyReport, VerifyStop,
@@ -19,7 +21,7 @@ use orch_proto::frame::RequestId;
 use orch_proto::v3::db_export::Sha256Hex;
 use orch_proto::v3::db_verify::{
     Checks, DbVerifyArgs, DbVerifyFrame, DbVerifyRequest, DbVerifyResult, DiagnosticId,
-    EpochSource, Finding, Findings, Name, RetryCheck, Stop,
+    EpochSource, Finding, Findings, Name, PositionTable, RetryCheck, Stop,
 };
 use orch_proto::v3::response::OkFrame3;
 
@@ -96,7 +98,7 @@ fn result(args: DbVerifyArgs, report: &VerifyReport) -> Result<DbVerifyResult, E
     let mut findings = Findings::default();
     for finding in report.findings() {
         // The sink keeps the overflow and settles the report as incomplete.
-        if findings.push(wire_finding(finding)).is_break() {
+        if findings.push(wire_finding(finding)?).is_break() {
             break;
         }
     }
@@ -199,9 +201,14 @@ fn wire_retry_check(check: &StoredRetryCheck) -> RetryCheck {
     }
 }
 
-fn wire_finding(finding: &VerifyFinding) -> Finding {
+fn wire_position_table(name: &str) -> Result<PositionTable, ErrorBody> {
+    PositionTable::deserialize(StrDeserializer::<serde::de::value::Error>::new(name))
+        .map_err(|_| unreportable())
+}
+
+fn wire_finding(finding: &VerifyFinding) -> Result<Finding, ErrorBody> {
     use VerifyFinding as Stored;
-    match finding {
+    Ok(match finding {
         Stored::IntegrityDamage {} => Finding::IntegrityDamage {},
         Stored::ForeignKey {
             table,
@@ -249,6 +256,37 @@ fn wire_finding(finding: &VerifyFinding) -> Finding {
             source: wire_source(source),
             row: wire_name(row),
         },
+        Stored::DuplicatePosition { table, position } => Finding::DuplicatePosition {
+            table: wire_position_table(table.as_str())?,
+            position: *position,
+        },
+        Stored::NonpositivePosition {
+            table,
+            row,
+            position,
+        } => Finding::NonpositivePosition {
+            table: wire_position_table(table.as_str())?,
+            row: wire_name(row),
+            position: *position,
+        },
+        Stored::MissingPositionCounter { table } => Finding::MissingPositionCounter {
+            table: wire_position_table(table.as_str())?,
+        },
+        Stored::NegativePositionCounter { table, counter } => Finding::NegativePositionCounter {
+            table: wire_position_table(table.as_str())?,
+            counter: *counter,
+        },
+        Stored::PositionBeyondCounter {
+            table,
+            row,
+            position,
+            counter,
+        } => Finding::PositionBeyondCounter {
+            table: wire_position_table(table.as_str())?,
+            row: wire_name(row),
+            position: *position,
+            counter: *counter,
+        },
         Stored::DoneWithoutLandingState { task } => Finding::DoneWithoutLandingState {
             task: wire_name(task),
         },
@@ -275,7 +313,7 @@ fn wire_finding(finding: &VerifyFinding) -> Finding {
             ordinal: *ordinal,
         },
         Stored::StrayBlobName {} => Finding::StrayBlobName {},
-    }
+    })
 }
 
 /// A report that the closed result cannot carry.

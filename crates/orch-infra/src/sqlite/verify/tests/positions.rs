@@ -1,10 +1,16 @@
-use super::super::positions::{Finding, Table, walk};
-use super::{database, open_reader, owner, request, writer};
+use super::super::{
+    Finding,
+    positions::{PositionTable, walk},
+};
+use super::{
+    Check, bad_attempt, database, observed_reader, open_reader, owner, request, retry_row, verify,
+    verify_with, writer,
+};
 use crate::sqlite::{
     FailureState, connection::verify::IntegrityMode, read_pool::ActiveReads, verify::Name,
     verify::Stop,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, hooks::AuthAction, params};
 
 fn task(db: &Connection, project: &str, id: &str, position: i64) {
     db.execute(
@@ -104,24 +110,24 @@ fn named_damage_keeps_its_prefix_at_the_row_or_finding_limit() {
     task(&db, "p", "a", -1);
     task(&db, "p", "b", 3);
     let expected = [
-        Finding::NegativeCounter {
-            table: Table::ContextEntries,
+        Finding::NegativePositionCounter {
+            table: PositionTable::ContextEntries,
             counter: -1,
         },
-        Finding::MissingCounter {
-            table: Table::Messages,
+        Finding::MissingPositionCounter {
+            table: PositionTable::Messages,
         },
-        Finding::Duplicate {
-            table: Table::Messages,
+        Finding::DuplicatePosition {
+            table: PositionTable::Messages,
             position: 3,
         },
-        Finding::Nonpositive {
-            table: Table::Tasks,
+        Finding::NonpositivePosition {
+            table: PositionTable::Tasks,
             row: Name::Id("a".into()),
             position: -1,
         },
-        Finding::BeyondCounter {
-            table: Table::Tasks,
+        Finding::PositionBeyondCounter {
+            table: PositionTable::Tasks,
             row: Name::Id("b".into()),
             position: 3,
             counter: 2,
@@ -187,8 +193,8 @@ fn the_walk_sees_the_old_row_and_counter_in_one_read_only_pin() {
     .unwrap();
     assert_eq!(
         findings,
-        [Finding::BeyondCounter {
-            table: Table::Tasks,
+        [Finding::PositionBeyondCounter {
+            table: PositionTable::Tasks,
             row: Name::Id("a".into()),
             position: 2,
             counter: 1,
@@ -199,8 +205,8 @@ fn the_walk_sees_the_old_row_and_counter_in_one_read_only_pin() {
         collect(&mut reader, &options),
         (
             Ok(()),
-            vec![Finding::BeyondCounter {
-                table: Table::Tasks,
+            vec![Finding::PositionBeyondCounter {
+                table: PositionTable::Tasks,
                 row: Name::Id("a".into()),
                 position: 5,
                 counter: 4,
@@ -238,8 +244,8 @@ fn cancellation_keeps_the_findings_already_given_to_the_sink() {
     );
     assert_eq!(
         findings,
-        [Finding::MissingCounter {
-            table: Table::Tasks
+        [Finding::MissingPositionCounter {
+            table: PositionTable::Tasks
         }]
     );
 }
@@ -268,25 +274,188 @@ fn key_forms_remain_distinct_and_an_oversized_key_is_unavailable() {
     assert_eq!(
         findings,
         [
-            Finding::Nonpositive {
-                table: Table::ProjectConfig,
+            Finding::NonpositivePosition {
+                table: PositionTable::ProjectConfig,
                 row: Name::Id(digest.clone()),
                 position: 0
             },
-            Finding::Duplicate {
-                table: Table::ProjectConfig,
+            Finding::DuplicatePosition {
+                table: PositionTable::ProjectConfig,
                 position: 0
             },
-            Finding::Nonpositive {
-                table: Table::ProjectConfig,
+            Finding::NonpositivePosition {
+                table: PositionTable::ProjectConfig,
                 row: Name::Sha256(digest),
                 position: 0
             },
-            Finding::Nonpositive {
-                table: Table::Tasks,
+            Finding::NonpositivePosition {
+                table: PositionTable::Tasks,
                 row: Name::Unavailable,
                 position: 0
             },
         ]
     );
+}
+
+#[test]
+fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
+    let (_temp, data) = database();
+    let db = writer(&data.database_path());
+    retry_row(&db, "retry", 0);
+    message(&db, "p", "a", 1);
+    task(&db, "p", "a", 2);
+    counter(&db, "p", "position:task", 1);
+    task(&db, "other", "a", 0);
+    counter(&db, "other", "position:task", -1);
+
+    let caller = owner();
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let mut options = request(&caller, &failure, &active, IntegrityMode::Quick);
+    options.blobs = true;
+    options.bounds.rows_per_walk = 1;
+    let missing = Finding::MissingPositionCounter {
+        table: PositionTable::Messages,
+    };
+    let report = verify(&data, &options);
+    assert_eq!(report.stop(), Some(Stop::RowLimit));
+    assert!(report.pending().contains(&Check::Positions));
+    assert_eq!(report.findings(), [bad_attempt("retry"), missing]);
+
+    options.bounds.rows_per_walk = 2;
+    let report = verify(&data, &options);
+    assert_eq!(report.stop(), Some(Stop::ChecksMissing));
+    assert_eq!(
+        report.pending(),
+        [
+            Check::BlobRegistrations,
+            Check::TaskFoldIndexAndKeys,
+            Check::TaskRecordsAndOrphans,
+            Check::EntityRecordsAndOrphans,
+            Check::BlobBytes,
+        ]
+    );
+    assert_eq!(
+        report.findings(),
+        [
+            bad_attempt("retry"),
+            Finding::MissingPositionCounter {
+                table: PositionTable::Messages
+            },
+            Finding::PositionBeyondCounter {
+                table: PositionTable::Tasks,
+                row: Name::Id("a".into()),
+                position: 2,
+                counter: 1,
+            },
+        ]
+    );
+}
+
+#[test]
+fn composed_positions_spend_the_remaining_findings_from_earlier_checks() {
+    let (_temp, data) = database();
+    let db = writer(&data.database_path());
+    for n in 0..99 {
+        retry_row(&db, &format!("retry-{n:02}"), 0);
+    }
+    message(&db, "p", "a", 0);
+    let caller = owner();
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let options = request(&caller, &failure, &active, IntegrityMode::Quick);
+
+    let report = verify(&data, &options);
+    assert_eq!(report.stop(), Some(Stop::FindingLimit));
+    assert!(report.pending().contains(&Check::Positions));
+    let expected: Vec<_> = (0..99)
+        .map(|n| bad_attempt(&format!("retry-{n:02}")))
+        .chain([Finding::MissingPositionCounter {
+            table: PositionTable::Messages,
+        }])
+        .collect();
+    assert_eq!(report.findings(), expected);
+}
+
+fn position_counter(action: &AuthAction<'_>) -> bool {
+    matches!(
+        action,
+        AuthAction::Read {
+            table_name: "counters",
+            column_name: "value"
+        }
+    )
+}
+
+#[test]
+fn cancellation_in_composed_positions_keeps_the_prefix_and_check_pending() {
+    let (_temp, data) = database();
+    let db = writer(&data.database_path());
+    counter(&db, "p", "position:agent", -1);
+    counter(&db, "p", "position:context", -2);
+    let caller = owner();
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let options = request(&caller, &failure, &active, IntegrityMode::Quick);
+    let cancel = options.bounds.cancel.clone();
+    let mut reads = 0;
+    let report = verify_with(&data, &options, || {
+        observed_reader(&data, move |action| {
+            if position_counter(action) {
+                reads += 1;
+                if reads == 2 {
+                    cancel.cancel();
+                }
+            }
+        })
+    });
+
+    assert_eq!(report.stop(), Some(Stop::Cancelled));
+    assert!(report.pending().contains(&Check::Positions));
+    assert_eq!(
+        report.findings(),
+        [Finding::NegativePositionCounter {
+            table: PositionTable::Agents,
+            counter: -1,
+        }]
+    );
+}
+
+#[test]
+fn composed_positions_use_the_snapshot_pinned_before_the_walk() {
+    let (_temp, data) = database();
+    let db = writer(&data.database_path());
+    task(&db, "p", "a", 2);
+    counter(&db, "p", "position:task", 1);
+    let caller = owner();
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let options = request(&caller, &failure, &active, IntegrityMode::Quick);
+
+    let mut late = Some(db);
+    let report = verify_with(&data, &options, || {
+        observed_reader(&data, move |action| {
+            if position_counter(action)
+                && let Some(mut db) = late.take()
+            {
+                let tx = db.transaction().unwrap();
+                tx.execute_batch("UPDATE tasks SET position=5; UPDATE counters SET value=4;")
+                    .unwrap();
+                tx.commit().unwrap();
+            }
+        })
+    });
+    for (report, position, counter) in [(report, 2, 1), (verify(&data, &options), 5, 4)] {
+        assert_eq!(report.stop(), Some(Stop::ChecksMissing));
+        assert!(!report.pending().contains(&Check::Positions));
+        assert_eq!(
+            report.findings(),
+            [Finding::PositionBeyondCounter {
+                table: PositionTable::Tasks,
+                row: Name::Id("a".into()),
+                position,
+                counter,
+            }]
+        );
+    }
 }

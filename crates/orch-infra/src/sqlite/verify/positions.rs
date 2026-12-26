@@ -1,11 +1,13 @@
 use std::collections::{HashMap, hash_map::Entry};
 
 use rusqlite::{OptionalExtension, Transaction, params, types::ValueRef};
+use serde::Serialize;
 
-use super::{Name, Request, Stop};
+use super::{Finding, Name, Request, Stop};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Table {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionTable {
     Agents,
     ContextEntries,
     Goals,
@@ -17,7 +19,7 @@ pub(super) enum Table {
     Templates,
 }
 
-impl Table {
+impl PositionTable {
     const ALL: [Self; 9] = [
         Self::Agents,
         Self::ContextEntries,
@@ -29,6 +31,11 @@ impl Table {
         Self::Teams,
         Self::Templates,
     ];
+
+    /// The canonical table name used in verification diagnostics.
+    pub fn as_str(self) -> &'static str {
+        self.columns().0
+    }
 
     /// Static identifiers from the current schema. Only Tasks lack a key form.
     fn columns(
@@ -58,32 +65,6 @@ impl Table {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Finding {
-    Duplicate {
-        table: Table,
-        position: i64,
-    },
-    Nonpositive {
-        table: Table,
-        row: Name,
-        position: i64,
-    },
-    MissingCounter {
-        table: Table,
-    },
-    NegativeCounter {
-        table: Table,
-        counter: i64,
-    },
-    BeyondCounter {
-        table: Table,
-        row: Name,
-        position: i64,
-        counter: i64,
-    },
-}
-
 /// Read only the admitted project's keys, positions and counters from the
 /// verifier's pin. One row budget covers all families, including healthy rows.
 /// The sink applies the report's shared finding cap.
@@ -98,7 +79,7 @@ pub(super) fn walk(
         request.bounds.check()?;
         emit(finding)
     };
-    for table in Table::ALL {
+    for table in PositionTable::ALL {
         request.bounds.check()?;
         let (name, key, form, counter_key) = table.columns();
         let counter: Option<i64> = tx
@@ -110,7 +91,7 @@ pub(super) fn walk(
             .optional()
             .map_err(|error| request.sql(error))?;
         if let Some(counter) = counter.filter(|value| *value < 0) {
-            emit(Finding::NegativeCounter { table, counter })?;
+            emit(Finding::NegativePositionCounter { table, counter })?;
         }
 
         let order = form.map_or_else(|| key.to_owned(), |form| format!("{form}, {key}"));
@@ -135,7 +116,7 @@ pub(super) fn walk(
             request.bounds.check()?;
             remaining = remaining.checked_sub(1).ok_or(Stop::RowLimit)?;
             if seen.is_empty() && counter.is_none() {
-                emit(Finding::MissingCounter { table })?;
+                emit(Finding::MissingPositionCounter { table })?;
             }
             let position: i64 = row.get(0).map_err(|error| request.sql(error))?;
             match seen.entry(position) {
@@ -143,7 +124,7 @@ pub(super) fn walk(
                     entry.insert(false);
                 }
                 Entry::Occupied(mut entry) if !entry.get() => {
-                    emit(Finding::Duplicate { table, position })?;
+                    emit(Finding::DuplicatePosition { table, position })?;
                     entry.insert(true);
                 }
                 Entry::Occupied(_) => {}
@@ -155,13 +136,13 @@ pub(super) fn walk(
                 ))
             };
             if position <= 0 {
-                emit(Finding::Nonpositive {
+                emit(Finding::NonpositivePosition {
                     table,
                     row: locator()?,
                     position,
                 })?;
             } else if let Some(counter) = watermark.filter(|value| position > *value) {
-                emit(Finding::BeyondCounter {
+                emit(Finding::PositionBeyondCounter {
                     table,
                     row: locator()?,
                     position,

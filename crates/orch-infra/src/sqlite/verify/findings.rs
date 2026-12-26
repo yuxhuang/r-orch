@@ -4,7 +4,7 @@ use orch_core::store::attention::check_id;
 use rusqlite::types::ValueRef;
 use serde::Serialize;
 
-use super::{Bounds, RetryFinding, Stop, TaskName, leases, tasks};
+use super::{Bounds, RetryFinding, Stop, TaskName, leases, positions::PositionTable, tasks};
 use crate::{
     blob::BlobHash,
     data_dir::{DataDir, confined::ConfinedDir},
@@ -145,6 +145,28 @@ pub enum Finding {
     UnreadableEpoch {
         source: Source,
         row: Name,
+    },
+    DuplicatePosition {
+        table: PositionTable,
+        position: i64,
+    },
+    NonpositivePosition {
+        table: PositionTable,
+        row: Name,
+        position: i64,
+    },
+    MissingPositionCounter {
+        table: PositionTable,
+    },
+    NegativePositionCounter {
+        table: PositionTable,
+        counter: i64,
+    },
+    PositionBeyondCounter {
+        table: PositionTable,
+        row: Name,
+        position: i64,
+        counter: i64,
     },
     DoneWithoutLandingState {
         task: Name,

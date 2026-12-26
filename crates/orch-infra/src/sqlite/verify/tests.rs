@@ -718,8 +718,8 @@ fn lease_walk_sees_pinned_rows_after_concurrent_commit_and_uses_task_locators() 
     lease(&writer, "lease-task", "named-run");
     writer
         .execute(
-            "INSERT INTO runs(project_id,id,task_id,agent_id,run_no,counted,epoch,status,revision)
-         VALUES ('p','named-run','other-task','synthetic',1,0,1,'succeeded',1)",
+            "INSERT INTO runs(project_id,id,task_id,agent_id,run_no,counted,epoch,status,position,revision)
+         VALUES ('p','named-run','other-task','synthetic',1,0,1,'succeeded',1,1)",
             [],
         )
         .unwrap();
@@ -728,6 +728,9 @@ fn lease_walk_sees_pinned_rows_after_concurrent_commit_and_uses_task_locators() 
             "INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES ('p','other-task',2)",
             [],
         )
+        .unwrap();
+    writer
+        .execute("INSERT INTO counters VALUES ('p','position:run',1)", [])
         .unwrap();
     let mut reader = open_reader(&data).unwrap();
     let pin = reader.transaction().unwrap();
