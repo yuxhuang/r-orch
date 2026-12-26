@@ -1,6 +1,6 @@
 //! Switched-off R80 caller: a temporary R75 backup, packed into a directory the
 //! owner chose. `orch db export` and the daemon adapter come later (T23).
-use super::{BackupCopy, Uncleared, Watch, abandon, copy_then, refused};
+use super::{BackupCopy, Uncleared, Watch, abandon, copy_then, measure_space, refused};
 use crate::{
     blob::BlobHash,
     data_dir::{
@@ -203,7 +203,7 @@ pub(in crate::sqlite) fn export(
     job: &Export<'_>,
     notify: impl FnOnce(&str) -> io::Result<()>,
 ) -> Result<Exported, Stopped> {
-    export_with(job, notify, |_, dir| destination_space(dir))
+    export_with(job, notify, |_, dir| measure_space(dir))
 }
 
 /// `space` is the measurement seam: each filesystem is asked by its subject.
@@ -315,6 +315,7 @@ fn attempt(
             keeper: Some((job.keeper, job.state)),
             proceed: job.proceed,
             backups: Some(&backups),
+            standalone_space: None,
         },
         |attempt, copy| {
             // The writer reads the manifest itself and needs only the count, so
@@ -468,23 +469,6 @@ fn peak(database: u64, blobs: u64, blob_bytes: u64, unit: u64) -> Option<u64> {
     .into_iter()
     .try_fold(1024, u64::checked_add)?;
     backup.checked_add(charge(1, archive, unit)?)
-}
-
-fn destination_space(dir: &ConfinedDir) -> io::Result<DiskSpace> {
-    let stat = nix::sys::statvfs::fstatvfs(dir)?;
-    let block = stat.fragment_size();
-    Ok(DiskSpace {
-        available: capacity(stat.blocks_available(), block)?,
-        total: capacity(stat.blocks(), block)?,
-    })
-}
-
-// fsblkcnt_t is 32 bits on macOS and 64 bits on Linux.
-fn capacity(blocks: impl Into<u64>, block: u64) -> io::Result<u64> {
-    blocks
-        .into()
-        .checked_mul(block)
-        .ok_or_else(|| io::Error::other("the filesystem size overflows"))
 }
 
 /// The writer's I/O errors stay typed. Its other refusals keep their words.
