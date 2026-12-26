@@ -134,7 +134,8 @@ impl Driver {
 
     /// Use defaults for jobs that lack a stored deadline. The defaults set
     /// first-pass eligibility until the job or the due-time save confirms a
-    /// deadline. WAL keeps its own timer and uses only a stored deadline.
+    /// deadline. A WAL default times the first timer checkpoint until a call
+    /// succeeds. With neither deadline, only the backlog size calls one.
     pub fn with_defaults(stored: BTreeMap<Job, i64>, defaults: BTreeMap<Job, i64>) -> Self {
         let mut due: BTreeMap<_, _> = stored
             .into_iter()
@@ -167,11 +168,7 @@ impl Driver {
         stop: CancellationToken,
         look_grace: Duration,
     ) -> Stopped {
-        let mut wal = Wal::new(
-            self.due
-                .remove(&Job::CheckpointWal)
-                .and_then(|due| due.stored),
-        );
+        let mut wal = Wal::new(self.due.remove(&Job::CheckpointWal));
         let started = clock.now_ms();
         for (&job, due) in &mut self.due {
             if let Some(period) = period_ms(job) {
@@ -316,8 +313,8 @@ impl Driver {
             .into_iter()
             .map(|(job, deadline)| (job, deadline.effective))
             .collect();
-        if let Some(stored) = wal.stored_due {
-            due.insert(Job::CheckpointWal, stored);
+        if let Some(wal_due) = wal.stored_due.or(wal.supplied_due) {
+            due.insert(Job::CheckpointWal, wal_due);
         }
         Stopped {
             due,
@@ -372,6 +369,9 @@ struct Wal<'a> {
     // Only a confirmed save moves the deadline returned for restart custody.
     next_due: Option<i64>,
     stored_due: Option<i64>,
+    // The loaded or default deadline. It is never saved: it times the call
+    // while there is no next one.
+    supplied_due: Option<i64>,
     save_requested: bool,
     look: Option<BoxFuture<'a, Result<WalSample, JobError>>>,
     checkpoint: Option<BoxFuture<'a, Result<i64, JobError>>>,
@@ -379,13 +379,15 @@ struct Wal<'a> {
 }
 
 impl<'a> Wal<'a> {
-    fn new(stored_due: Option<i64>) -> Self {
+    fn new(supplied: Option<Deadline>) -> Self {
         let now = Instant::now();
+        let stored_due = supplied.as_ref().and_then(|due| due.stored);
         Self {
             next_look: now,
             retry_at: now,
             next_due: stored_due,
             stored_due,
+            supplied_due: supplied.map(|due| due.effective),
             save_requested: false,
             look: None,
             checkpoint: None,
@@ -411,7 +413,11 @@ impl<'a> Wal<'a> {
         }
         let trigger = if bytes >= WAL_THRESHOLD {
             CheckpointTrigger::Size
-        } else if self.next_due.is_some_and(|due| due <= now) {
+        } else if self
+            .next_due
+            .or(self.supplied_due)
+            .is_some_and(|due| due <= now)
+        {
             CheckpointTrigger::Timer
         } else {
             return;
@@ -974,6 +980,38 @@ mod tests {
         assert_eq!(fake.looks().len(), 4);
         assert_eq!(fake.saves(), [(Job::CheckpointWal, HOUR)]);
         assert_eq!(stopped.due, BTreeMap::from([(Job::CheckpointWal, HOUR)]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_default_times_the_first_checkpoint_and_only_a_completion_is_saved() {
+        let cases = [
+            (does(Act::Fail), vec![2_000, 3_000], vec![], 1_500),
+            (does(Act::Due(HOUR)), vec![2_000], vec![HOUR], HOUR),
+        ];
+        for (script, called, saved, due) in cases {
+            let clock = Utc::new();
+            let mut fake = Fake::new(&clock, []);
+            fake.checkpoint = script;
+            let stop = CancellationToken::new();
+            let defaults = BTreeMap::from([(Job::CheckpointWal, 1_500)]);
+            let driver = Driver::with_defaults(BTreeMap::new(), defaults);
+            let (stopped, ()) =
+                tokio::join!(driver.run(&fake, &clock, stop.clone(), GRACE), async {
+                    sleep(Duration::from_millis(3_500)).await;
+                    stop.cancel();
+                });
+            let called: Vec<_> = called
+                .into_iter()
+                .map(|at| (at, CheckpointTrigger::Timer))
+                .collect();
+            assert_eq!(*fake.calls.lock().unwrap(), called);
+            let saved: Vec<_> = saved
+                .into_iter()
+                .map(|due| (Job::CheckpointWal, due))
+                .collect();
+            assert_eq!(fake.saves(), saved);
+            assert_eq!(stopped.due, BTreeMap::from([(Job::CheckpointWal, due)]));
+        }
     }
 
     #[tokio::test(start_paused = true)]

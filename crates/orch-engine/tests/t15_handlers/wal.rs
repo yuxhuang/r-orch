@@ -10,6 +10,7 @@ use std::time::Duration;
 use orch_core::clock::Clock;
 use orch_core::store::wal::{CheckpointCall, WalStore};
 use orch_core::store::{Lane, StorageExt};
+use orch_engine::maintenance::driver::Driver;
 use orch_engine::maintenance::jobs::wal::SIZE_TRIGGER_BYTES;
 use orch_engine::maintenance::timer::Job;
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
@@ -171,6 +172,75 @@ fn assert_retried(wired: &Wired, recorded: &Recorded, failure: (&str, Checkpoint
         wired.handlers.wal.reports().failing_calls,
         Some(u32::try_from(calls.len()).unwrap())
     );
+}
+
+/// The driver a daemon would build: a checkpoint is due at once unless an
+/// earlier daemon stored a time.
+fn starting(stored: BTreeMap<Job, i64>) -> Driver {
+    Driver::with_defaults(stored, BTreeMap::from([(Job::CheckpointWal, T0)]))
+}
+
+#[tokio::test]
+async fn a_database_with_no_stored_time_is_checkpointed_at_the_start_by_its_default() {
+    let real = Real::new();
+    real.settle_log().await;
+    let wired = Wired::new(&real, BTreeMap::new());
+    let recorded = Recorded::default();
+    let _guard = tracing::subscriber::set_default(recorded.clone());
+    let started = real.clock.now_ms();
+    wired
+        .run(starting(BTreeMap::new()), async {
+            until("a confirmed call", || {
+                wired.due.stored(Job::CheckpointWal).is_some()
+            })
+            .await;
+        })
+        .await;
+    assert_eq!(recorded.triggers(), ["timer"]);
+    assert_eq!(real.frames(), 0);
+    assert_next_timer(&wired, started);
+
+    // The next start has the stored time, which the default does not replace.
+    let stored = lock(&wired.due.stored).clone();
+    let next = Wired::new(&real, stored.clone());
+    let stopped = next
+        .run(starting(stored.clone()), async {
+            until("three looks", || next.log.sampled() >= 3).await;
+        })
+        .await;
+    assert!(lock(&next.log.calls).is_empty());
+    assert!(next.due.of(Job::CheckpointWal).is_empty());
+    assert_eq!(stopped.due, stored);
+}
+
+#[tokio::test]
+async fn a_stop_during_a_call_lets_it_end_and_saves_no_time() {
+    let real = Real::new();
+    real.settle_log().await;
+    let wired = Wired::new(&real, BTreeMap::new());
+    let release = Arc::new(Notify::new());
+    *lock(&wired.log.hold) = Some(release.clone());
+    let stopped = wired
+        .run(starting(BTreeMap::new()), async {
+            until("the call", || lock(&wired.log.calls).len() == 1).await;
+            wired.stop.cancel();
+            // Two look periods after the stop, and the call has still to end.
+            tokio::time::sleep(2 * RETRY).await;
+            release.notify_one();
+        })
+        .await;
+
+    let calls = lock(&wired.log.calls).clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        matches!(calls[0].result, Some(CheckpointCall::Succeeded(_))),
+        "{calls:?}"
+    );
+    assert_eq!(real.frames(), 0);
+    assert!(wired.due.of(Job::CheckpointWal).is_empty());
+    assert_eq!(stopped.interrupted, BTreeSet::new());
+    // The next start is given the time this one had.
+    assert_eq!(stopped.due, BTreeMap::from([(Job::CheckpointWal, T0)]));
 }
 
 #[tokio::test]
