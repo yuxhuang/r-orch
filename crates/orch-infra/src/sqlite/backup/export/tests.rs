@@ -282,7 +282,7 @@ fn a_notice_that_cannot_be_given_starts_no_work() {
 fn a_durable_export_removes_only_its_own_temporary_backup() {
     let f = Fixture::new();
     let hash = f.seed();
-    let prior = copy(&f.data, &f.exclusion, 6).unwrap();
+    let prior = copy(&f.data, &f.exclusion, GENERATION).unwrap();
     let before = tree(&f.backups);
     let released = format!("{:?}", DeletionExclusion::default());
     let measured = Cell::new(0);
@@ -794,7 +794,7 @@ fn a_failure_before_publication_removes_the_backup_and_publishes_nothing() {
     for case in ["taken", "write", "name", "source"] {
         let f = Fixture::new();
         let hash = f.seed();
-        let prior = copy(&f.data, &f.exclusion, 6).unwrap();
+        let prior = copy(&f.data, &f.exclusion, GENERATION).unwrap();
         let before = tree(&f.backups);
         if case == "taken" {
             fs::write(f.output(), b"original").unwrap();
@@ -1234,6 +1234,35 @@ fn the_backup_is_named_by_the_stored_id_and_ends_in_export() {
     assert_eq!(time.len(), 26, "{directory}");
     assert_eq!(rest, format!("{GENERATION}-export"));
     assert!(directory.len() <= 96);
+}
+
+/// The suffix is added whatever the id ends with, so it alone tells no route.
+#[test]
+fn an_id_that_ends_in_export_still_gets_the_exports_suffix() {
+    const ID: &str = "Ab_cD-eF012345-export";
+    let f = Fixture::new();
+    f.seed();
+    let destination =
+        Destination::admitted(ConfinedDir::open(&f.destination).unwrap(), NAME, false);
+    let exported = export_with(
+        &Export {
+            data: &f.data,
+            state: &f.state,
+            exclusion: &f.exclusion,
+            generation: ID,
+            workspaces: &f.workspaces,
+            destination: &destination,
+        },
+        |_| Ok(()),
+        |_, dir| ample(dir),
+    )
+    .unwrap();
+    let Settlement::Unproven { directory } = exported.settlement else {
+        panic!("{:?}", exported.settlement)
+    };
+    let (time, rest) = directory.split_once("-g").unwrap();
+    assert_eq!(time.len(), 26, "{directory}");
+    assert_eq!(rest, format!("{ID}-export"));
 }
 
 #[test]
