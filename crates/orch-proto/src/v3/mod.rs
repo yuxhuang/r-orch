@@ -27,6 +27,7 @@
 
 pub mod attention;
 pub mod db_export;
+pub mod db_query;
 pub mod db_status;
 pub mod db_verify;
 pub mod key;
