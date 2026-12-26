@@ -12,7 +12,7 @@ use rusqlite::params;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 
 use super::super::text::{self, Stored};
-use super::{Raw, RetryReader, raw};
+use super::{RetryReader, raw};
 use crate::blob::BlobHash;
 use crate::sqlite::connection::verify::{IntegrityFailure, IntegrityMode, check_integrity};
 use crate::sqlite::{Result, SqliteError};
@@ -149,9 +149,10 @@ impl RetryReader<'_> {
 
     /// The walk of [`verify_retries`](Self::verify_retries) without its check.
     /// The caller must have had `Ok` from [`check_integrity`] on this same
-    /// transaction. `admit_row` is asked for each row the walk reads, and its
-    /// error ends the walk. A chunk row is asked for each time it is read: when
-    /// its header is checked and again in the last pass, covered or not.
+    /// transaction. `admit_row` is asked for each row the walk reads, before
+    /// any of it is read, and its error ends the walk. A chunk row is asked for
+    /// each time it is read: when its header is checked and again in the last
+    /// pass, covered or not.
     pub(in crate::sqlite) fn walk_checked_pin(
         &self,
         max_findings: usize,
@@ -190,9 +191,9 @@ impl RetryReader<'_> {
             }
             // Bind back as stored, so a key that is not UTF-8 still matches.
             let key = row.get_ref(0)?;
-            let outcome = raw(row)
-                .map_err(SqliteError::from)
-                .and_then(|row| self.check_admitted_row(&row, &mut admit_row));
+            let outcome = raw(row).map_err(SqliteError::from).and_then(|row| {
+                Self::check_row_on(self.conn, self.project, self.split, &row, &mut admit_row)
+            });
             let mut task = None;
             let has_header = match outcome {
                 Ok(has_header) => has_header,
@@ -263,26 +264,6 @@ impl RetryReader<'_> {
         } else {
             Ok(ControlFlow::Continue(checked))
         }
-    }
-
-    /// [`check_row`](Self::check_row), asking for each chunk row it reads.
-    fn check_admitted_row(
-        &self,
-        row: &Raw,
-        admit_row: &mut impl FnMut() -> Result<()>,
-    ) -> Result<bool> {
-        let (_, Stored::Blob(blob)) = Self::parse_document(row)? else {
-            return Ok(false);
-        };
-        Self::walk_chunks(
-            self.conn,
-            self.project,
-            self.split,
-            &row.task,
-            blob.bytes,
-            |_| admit_row(),
-        )?;
-        Ok(true)
     }
 }
 

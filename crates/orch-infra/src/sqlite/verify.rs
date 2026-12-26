@@ -131,6 +131,9 @@ struct Request<'a> {
     failure: &'a FailureState,
     /// The storage's own registry, so that its checkpoints see this pin.
     active: &'a ActiveReads,
+    /// Runs between the last bounds check and the end of the registration.
+    #[cfg(test)]
+    before_finish: Option<&'a dyn Fn()>,
 }
 
 /// The serving layer must still check owner-local session authority before
@@ -173,6 +176,10 @@ fn verify_with(
         request.bounds.check()?;
         if tx.is_autocommit() {
             return Err(Stop::SnapshotUnavailable);
+        }
+        #[cfg(test)]
+        if let Some(hook) = request.before_finish {
+            hook();
         }
         // A checkpoint may have expired the pin since the last bounds check. An
         // earlier error keeps its own reason, a fatal result's included (R140).

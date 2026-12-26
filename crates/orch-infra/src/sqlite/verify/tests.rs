@@ -50,6 +50,7 @@ fn request<'a>(
         },
         failure,
         active,
+        before_finish: None,
     }
 }
 
@@ -352,6 +353,150 @@ fn every_chunk_row_spends_the_retry_row_budget_covered_or_not() {
             }]
         );
         assert_eq!(report.pending.contains(&Check::Retries), pending, "{rows}");
+    }
+}
+
+/// Each fault is met by the header check of "big", which reads `read` chunk rows
+/// behind two queue rows. The last pass reads the same rows again. A budget that
+/// ends on the faulty row reports nothing of "big".
+#[test]
+fn a_malformed_or_surplus_chunk_row_spends_the_budget_before_it_is_read() {
+    let cases = [
+        ("UPDATE retry_blob_refs SET ordinal=1", "chunk order", 1),
+        (
+            "INSERT INTO retry_blob_refs
+             SELECT project_id,task_id,1,sha256,size FROM retry_blob_refs",
+            "chunk count",
+            2,
+        ),
+        // A column that does not convert, not a value that fails a check.
+        (
+            "UPDATE blobs SET storage_location=CAST(X'ff' AS TEXT)",
+            "column value",
+            1,
+        ),
+    ];
+    for (fault, label, read) in cases {
+        for mode in [IntegrityMode::Quick, IntegrityMode::Full] {
+            let (_temp, data) = database();
+            let mut conn =
+                open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            let blobs = DiskBlobStore::open(data.root()).unwrap();
+            let tx = conn.transaction().unwrap();
+            Retries::new(&tx, &owner(), &blobs)
+                .put_retry(
+                    &Retry {
+                        task: "big".into(),
+                        attempt: 1,
+                        due_at: 0,
+                        error: "e".repeat(70_000),
+                    },
+                    0,
+                )
+                .unwrap();
+            tx.commit().unwrap();
+            let writer = writer(&data.database_path());
+            writer.execute_batch(fault).unwrap();
+            // The reader with no budget names the same fault.
+            let unbounded = RetryReader::check_copy_complete(&writer, "p");
+            assert!(
+                matches!(
+                    &unbounded,
+                    Err(SqliteError::BackupRetryNaming { task: Some(task), check })
+                        if task == "big" && *check == label
+                ),
+                "{label}: {unbounded:?}"
+            );
+            retry_row(&writer, "a-bad", 0);
+            let damaged = || Finding::InvalidRetryRow {
+                task: Name::Id("big".into()),
+                check: findings::RetryCheck::from(label),
+                key_bytes: None,
+            };
+            let failure = FailureState::new();
+            let active = ActiveReads::default();
+            let caller = owner();
+            for (rows, found, stop, pending) in [
+                (read + 1, false, Stop::RowLimit, true),
+                (read + 2, true, Stop::RowLimit, true),
+                (2 * read + 2, true, Stop::ChecksMissing, false),
+            ] {
+                let mut options = request(&caller, &failure, &active, mode);
+                options.bounds.rows_per_walk = rows;
+                let report = verify(&data, &options);
+                let mut expected = vec![bad_attempt("a-bad")];
+                if found {
+                    expected.push(damaged());
+                }
+                assert_eq!(report.stop, Some(stop), "{label} {rows}");
+                assert_eq!(report.findings.items, expected, "{label} {rows}");
+                assert_eq!(
+                    report.pending.contains(&Check::Retries),
+                    pending,
+                    "{label} {rows}"
+                );
+                assert!(active.oldest().is_none(), "{label} {rows}");
+            }
+            // A repair committed at the walk's entry is not seen by the pinned read.
+            let mut late = Some(writer);
+            let report = verify_with(&data, &request(&caller, &failure, &active, mode), || {
+                observed_reader(&data, move |action| {
+                    if retry_walk_entry(action)
+                        && let Some(late) = late.take()
+                    {
+                        late.execute_batch("DELETE FROM retry_blob_refs; DELETE FROM retry_queue")
+                            .unwrap();
+                    }
+                })
+            });
+            assert_eq!(
+                report.findings.items,
+                [bad_attempt("a-bad"), damaged()],
+                "{label}"
+            );
+            assert!(
+                verify(&data, &request(&caller, &failure, &active, mode))
+                    .findings
+                    .items
+                    .is_empty(),
+                "{label}"
+            );
+            assert!(active.oldest().is_none(), "{label}");
+            assert!(failure.failure().is_none(), "{label}");
+        }
+    }
+}
+
+/// The flag is what a checkpoint sets when it expires a pin. It is set here
+/// after the last bounds check, where only the end of the registration sees it.
+#[test]
+fn an_expiry_after_the_last_bounds_check_is_seen_when_the_registration_ends() {
+    for mode in [IntegrityMode::Quick, IntegrityMode::Full] {
+        for (expire, stop) in [(false, Stop::ChecksMissing), (true, Stop::SnapshotExpired)] {
+            let (_temp, data) = database();
+            retry_row(&writer(&data.database_path()), "a-bad", 0);
+            let failure = FailureState::new();
+            let active = ActiveReads::default();
+            let caller = owner();
+            let mut options = request(&caller, &failure, &active, mode);
+            let expired = options.bounds.expired.clone();
+            let reached = AtomicBool::new(false);
+            let hook = || {
+                assert!(active.oldest().is_some(), "the pin is still registered");
+                reached.store(true, Ordering::SeqCst);
+                if expire {
+                    expired.store(true, Ordering::SeqCst);
+                }
+            };
+            options.before_finish = Some(&hook);
+            let report = verify(&data, &options);
+            assert!(reached.load(Ordering::SeqCst));
+            assert_eq!(report.stop, Some(stop));
+            assert_eq!(report.findings.items, [bad_attempt("a-bad")]);
+            assert!(!report.pending.contains(&Check::Retries));
+            assert!(active.oldest().is_none());
+            assert!(failure.failure().is_none());
+        }
     }
 }
 
