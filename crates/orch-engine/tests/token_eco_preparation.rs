@@ -406,52 +406,218 @@ fn production_part(source: &str) -> &str {
     &source[..cut]
 }
 
-/// `source` with each `#[cfg(test)]` module blanked, so that production code
-/// after one stays in the scan. Line numbers are unchanged. This relies on the
-/// rustfmt layout that CI checks: a module's closing brace starts a line at the
-/// module's own indentation. Test-only items that are not modules are kept:
-/// they can fail the audit but cannot hide a call from it.
-fn without_test_modules(source: &str) -> String {
-    let lines: Vec<&str> = source.split('\n').collect();
-    let mut kept = lines.clone();
-    let mut next = 0;
-    for (start, line) in lines.iter().enumerate() {
-        if start < next || line.trim_start() != "#[cfg(test)]" {
+// Mask comments and literals without changing byte offsets or line numbers.
+// This structural scan is local to container.rs. The caller audit still uses
+// its existing method spelling and SQL argument checks.
+fn source_code(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut code = bytes.to_vec();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        let len = if rest.starts_with(b"//") {
+            rest.iter()
+                .position(|&byte| byte == b'\n')
+                .unwrap_or(rest.len())
+        } else if rest.starts_with(b"/*") {
+            block_comment_len(rest)
+        } else if let Some(len) = raw_string_len(rest) {
+            len
+        } else if rest[0] == b'"' {
+            cooked_string_len(rest)
+        } else if rest[0] == b'\'' {
+            // A lifetime or label has no closing quote after a character.
+            char_literal_len(&source[at..]).unwrap_or(0)
+        } else {
+            0
+        };
+        if len == 0 {
+            at += 1;
             continue;
         }
-        let indent = &line[..line.len() - line.trim_start().len()];
-        // Further attributes and comments may sit between this one and its item.
-        let (item, head) = (start + 1..lines.len())
-            .find_map(|at| {
-                let head = lines[at].strip_prefix(indent)?;
-                let is_item = !head.is_empty() && !head.starts_with([' ', '#', ')', ']', '/']);
-                is_item.then_some((at, head))
-            })
-            .expect("an item follows #[cfg(test)]");
+        for byte in &mut code[at..at + len] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        at += len;
+    }
+    String::from_utf8(code).expect("masking leaves valid UTF-8")
+}
+
+fn block_comment_len(rest: &[u8]) -> usize {
+    let mut depth = 1;
+    let mut at = 2;
+    while at < rest.len() {
+        if rest[at..].starts_with(b"/*") {
+            depth += 1;
+            at += 2;
+        } else if rest[at..].starts_with(b"*/") {
+            depth -= 1;
+            at += 2;
+            if depth == 0 {
+                return at;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    panic!("block comment does not close")
+}
+
+fn raw_string_len(rest: &[u8]) -> Option<usize> {
+    // The byte and C string prefixes leave their leading b/c in the mask.
+    // They carry no structural punctuation, and the r delimiter is identical.
+    let delimiter = rest.strip_prefix(b"r")?;
+    let hashes = delimiter.iter().take_while(|&&byte| byte == b'#').count();
+    let opener = hashes + 1;
+    if delimiter.get(hashes) != Some(&b'"') {
+        return None;
+    }
+    let closing = delimiter[opener..]
+        .iter()
+        .enumerate()
+        .find(|&(at, &byte)| {
+            byte == b'"' && delimiter[opener + at + 1..].starts_with(&delimiter[..hashes])
+        })
+        .expect("raw string does not close");
+    Some(1 + opener + closing.0 + 1 + hashes)
+}
+
+fn cooked_string_len(rest: &[u8]) -> usize {
+    let mut at = 1;
+    while at < rest.len() {
+        match rest[at] {
+            b'"' => return at + 1,
+            b'\\' => at += 2,
+            _ => at += 1,
+        }
+    }
+    panic!("string does not close")
+}
+
+fn char_literal_len(rest: &str) -> Option<usize> {
+    let value = &rest[1..];
+    let len = match value.as_bytes() {
+        [b'\\', b'x', ..] => 4,
+        [b'\\', b'u', b'{', ..] => value.find('}')? + 1,
+        [b'\\', _, ..] => 2,
+        [b'\'', ..] => return None,
+        _ => value.chars().next()?.len_utf8(),
+    };
+    (value.as_bytes().get(len) == Some(&b'\'')).then_some(len + 2)
+}
+
+fn closing_delimiter(block: &str, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0;
+    for (at, byte) in block.bytes().enumerate() {
+        match byte {
+            byte if byte == open => depth += 1,
+            byte if byte == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Blank each rustfmt-style `#[cfg(test)]` module in container.rs while
+/// keeping its line numbers and all nonmodule items. Find the end of each
+/// body by balancing braces in code, with comments and literals masked.
+/// Return both the filtered source and its mask. Filtering a line can remove
+/// the start of a trailing block comment, so masking must happen first.
+fn without_test_modules(source: &str) -> (String, String) {
+    let code = source_code(source);
+    let mut kept: Vec<&str> = source.split('\n').collect();
+    let mut kept_code: Vec<&str> = code.split('\n').collect();
+    let mut next = 0;
+    let mut offset = 0;
+    for (start, line) in code.split_inclusive('\n').enumerate() {
+        offset += line.len();
+        if start < next || line.trim() != "#[cfg(test)]" {
+            continue;
+        }
+        let mut item = code[offset..].trim_start();
+        while let Some(attribute) = item.strip_prefix("#[") {
+            let close = closing_delimiter(&item[1..], b'[', b']')
+                .expect("attribute after #[cfg(test)] does not close");
+            item = attribute[close..].trim_start();
+        }
+        assert!(!item.is_empty(), "an item follows #[cfg(test)]");
         let bare = ["pub(crate) ", "pub(super) ", "pub "]
             .iter()
-            .find_map(|visibility| head.strip_prefix(visibility))
-            .unwrap_or(head);
+            .find_map(|visibility| item.strip_prefix(visibility))
+            .unwrap_or(item);
         if !bare.starts_with("mod ") {
             continue;
         }
-        let end = if head.ends_with(';') || head.ends_with("{}") {
-            item
+        let opener = bare
+            .find(['{', ';'])
+            .expect("test module has a body or is external");
+        let end = if bare.as_bytes()[opener] == b'{' {
+            let close = closing_delimiter(&bare[opener..], b'{', b'}').unwrap_or_else(|| {
+                panic!("the test module after line {} does not close", start + 1)
+            });
+            &bare[opener + close + 1..]
         } else {
-            assert!(
-                head.ends_with('{'),
-                "unread test module opener at line {}: {head}",
-                item + 1
-            );
-            let close = format!("{indent}}}");
-            (item + 1..lines.len())
-                .find(|&at| lines[at].starts_with(close.as_str()))
-                .unwrap_or_else(|| panic!("the test module at line {} does not close", item + 1))
+            &bare[opener + 1..]
         };
-        kept[start..=end].fill("");
-        next = end + 1;
+        assert!(
+            end.split('\n').next().unwrap().trim().is_empty(),
+            "a test module must end on its own line"
+        );
+        // These are suffixes of the same byte-aligned mask, so the distance
+        // from the cfg line through the closing delimiter preserves newlines.
+        let end_offset = code.len() - end.len();
+        let end_line = start
+            + 1
+            + code[offset..end_offset]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+        kept[start..=end_line].fill("");
+        kept_code[start..=end_line].fill("");
+        next = end_line + 1;
     }
-    kept.join("\n")
+    // If an unclosed nested module consumed its parent's brace, the kept
+    // parent will now be unbalanced. Fail the audit instead of hiding code.
+    let mut depth = 0;
+    for line in &kept_code {
+        for byte in line.bytes() {
+            match byte {
+                b'{' => depth += 1,
+                b'}' => {
+                    assert!(depth > 0, "unexpected closing brace in the filtered source");
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(depth, 0, "a block in the filtered source does not close");
+    (kept.join("\n"), kept_code.join("\n"))
+}
+
+const ITEM_METHOD: &str = ".execute_observing_items(";
+const HELD_ITEM_CALL: &str = "adapter.execute_observing_items(";
+
+fn held_launch_item_call_lines(code: &str) -> Vec<usize> {
+    let (start, declaration) = code
+        .match_indices("pub(crate) mod held_launch {")
+        .find(|&(start, _)| start == 0 || code.as_bytes()[start - 1] == b'\n')
+        .expect("held launch module");
+    let open = start + declaration.len() - 1;
+    let block = &code[open..];
+    let close = closing_delimiter(block, b'{', b'}').expect("held launch module does not close");
+    let first_line = 1 + code[..open].bytes().filter(|&byte| byte == b'\n').count();
+    block[..close]
+        .match_indices(HELD_ITEM_CALL)
+        .map(|(at, _)| first_line + block[..at].bytes().filter(|&byte| byte == b'\n').count())
+        .collect()
 }
 
 #[test]
@@ -473,7 +639,10 @@ pub(crate) mod held {
 }
 "#;
     assert_eq!(
-        without_test_modules(source).split('\n').collect::<Vec<_>>(),
+        without_test_modules(source)
+            .0
+            .split('\n')
+            .collect::<Vec<_>>(),
         [
             "fn before() {}",
             "",
@@ -510,7 +679,7 @@ mod tests {
 } // mod tests
 fn after() {}
 "#;
-    let scanned = without_test_modules(source);
+    let (scanned, _) = without_test_modules(source);
     let kept: Vec<&str> = scanned.lines().filter(|line| !line.is_empty()).collect();
     assert_eq!(kept, ["fn between() {}", "fn after() {}"]);
 }
@@ -518,13 +687,98 @@ fn after() {}
 #[test]
 fn a_test_only_item_that_is_not_a_module_stays_in_the_scan() {
     let source = "fn launch() {\n    #[cfg(test)]\n    probe.execute(params);\n}\n";
-    assert_eq!(without_test_modules(source), source);
+    assert_eq!(without_test_modules(source).0, source);
 }
 
 #[test]
 #[should_panic(expected = "does not close")]
 fn a_test_module_that_does_not_close_fails_the_audit() {
     without_test_modules("#[cfg(test)]\nmod tests {\n    fn call() {}\n");
+}
+
+#[test]
+fn test_module_ends_at_its_code_brace_after_multiline_literals_and_nested_comments() {
+    let source = r####"#[cfg(test)]
+/* attributes can contain a bracket in a string */
+#[allow(dead_code, reason = "]")]
+mod tests {
+    const RAW: &str = r##"
+} "# still in the raw string
+#[cfg(test)]
+mod fake {
+"##;
+    const COOKED: &str = "escaped quote: \"
+} and another line";
+    const RAW_BYTES: &[u8] = br"}";
+    const RAW_C: &CStr = cr#"}"#;
+    const COOKED_BYTES: &[u8] = b"}";
+    const COOKED_C: &CStr = c"}";
+    const CHAR: char = '}';
+    const ESCAPED_CHAR: char = '\'';
+    const UNICODE_CHAR: char = '🦀';
+    const UNICODE_ESCAPE: char = '\u{7D}';
+    const BYTE: u8 = b'\x7d';
+    /* comment with a nested /* comment */
+} still in the outer comment */
+    // }
+    fn hidden<'a>() { probe.execute(params); }
+}
+fn kept() {}
+"####;
+    let (scanned, _) = without_test_modules(source);
+    let kept: Vec<_> = scanned
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty())
+        .collect();
+    assert_eq!(kept, [(source.lines().count() - 1, "fn kept() {}")]);
+}
+
+#[test]
+#[should_panic(expected = "does not close")]
+fn a_missing_nested_test_module_close_cannot_consume_the_parent_close() {
+    without_test_modules(
+        "mod parent {\n    #[cfg(test)]\n    mod tests {\n        fn hidden() {}\n}\n",
+    );
+}
+
+#[test]
+fn held_launch_locator_ignores_comments_literals_excluded_tests_and_later_modules() {
+    let source = r##"/* pub(crate) mod held_launch { adapter.execute_observing_items() } */
+pub(crate) mod held_launch {
+    // adapter.execute_observing_items()
+    const SPELLING: &str = r#"adapter.execute_observing_items( }"#;
+    /*
+}
+adapter.execute_observing_items();
+    */
+    #[cfg(test)]
+    mod tests { fn ignored() { adapter.execute_observing_items(); } } /*
+}
+*/
+    fn launch() { adapter.execute_observing_items(); }
+}
+mod later { fn moved() { adapter.execute_observing_items(); } }
+"##;
+    assert_eq!(
+        held_launch_item_call_lines(&without_test_modules(source).1),
+        [13]
+    );
+}
+
+#[test]
+fn calls_in_sibling_modules_do_not_match_held_launch() {
+    let source = r"mod sibling {
+    pub(crate) mod held_launch {
+        fn moved() { adapter.execute_observing_items(); }
+    }
+}
+pub(crate) mod held_launch {
+    // adapter.execute_observing_items()
+}
+mod later { fn moved() { adapter.execute_observing_items(); } }
+";
+    assert!(held_launch_item_call_lines(&without_test_modules(source).1).is_empty());
 }
 
 // Recognise only a borrowed format! with one complete cooked string literal,
@@ -641,6 +895,7 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
     let mut observing_callers = Vec::new();
     let mut item_callers = Vec::new();
     let mut version_fills = Vec::new();
+    let mut held_item_call_lines = Vec::new();
     for file in &files {
         // A whole file that is test support (e.g. core/test_support, tests/ modules).
         let rel = file
@@ -655,10 +910,11 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
         // container.rs keeps production code, the held launch among it, after
         // its test modules.
         let in_container = rel == "orch-engine/src/container.rs";
-        let prod = if in_container {
-            Cow::Owned(without_test_modules(&text))
+        let (prod, code) = if in_container {
+            let (prod, code) = without_test_modules(&text);
+            (Cow::Owned(prod), Some(code))
         } else {
-            Cow::Borrowed(production_part(&text))
+            (Cow::Borrowed(production_part(&text)), None)
         };
         if rel == "orch-engine/src/orchestrator/collect.rs" {
             assert!(
@@ -666,8 +922,13 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
                 "the test-module cut must leave the inactive collector in the scan"
             );
         }
+        if let Some(code) = &code {
+            held_item_call_lines = held_launch_item_call_lines(code);
+        }
+        let mut code_lines = code.as_deref().unwrap_or(&prod).split_inclusive('\n');
         let mut offset = 0;
         for (n, line) in prod.split_inclusive('\n').enumerate() {
+            let code_line = code_lines.next().expect("mask preserves lines");
             let remaining = &prod[offset..];
             offset += line.len();
             let t = line.trim_start();
@@ -691,8 +952,11 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             if line.contains(".execute_observing(") {
                 observing_callers.push((rel.clone(), n + 1, line.trim().to_owned()));
             }
-            if line.contains(".execute_observing_items(") {
+            for _ in code_line.match_indices(ITEM_METHOD) {
                 item_callers.push((rel.clone(), n + 1, line.trim().to_owned()));
+                if !in_container {
+                    break; // Keep the existing line heuristic in the other files.
+                }
             }
             if line.contains(".fill_adapter_version(") {
                 version_fills.push((rel.clone(), n + 1, line.trim().to_owned()));
@@ -734,12 +998,12 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
     assert_eq!(wrapper_callers.len(), 1, "{wrapper_callers:#?}");
     assert_eq!(item_callers.len(), 1, "{item_callers:#?}");
     assert_eq!(item_callers[0].0, "orch-engine/src/container.rs");
-    // The one item call belongs to the inactive held launch.
-    let container = std::fs::read_to_string(crates.join("orch-engine/src/container.rs")).unwrap();
-    let held = &container[container
-        .find("pub(crate) mod held_launch {")
-        .expect("held launch module")..];
-    assert_eq!(held.matches("adapter.execute_observing_items(").count(), 1);
+    // Bind the counted occurrence to the same line in the filtered module.
+    assert_eq!(
+        held_item_call_lines,
+        [item_callers[0].1],
+        "the sole item call belongs to the inactive held launch"
+    );
     // E401: no run is given a probed CLI version in 1.1.
     assert!(version_fills.is_empty(), "{version_fills:#?}");
 
