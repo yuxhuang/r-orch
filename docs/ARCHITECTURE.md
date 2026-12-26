@@ -1281,8 +1281,8 @@ loop {
 `orch_core::usage::RunUsage` holds the nullable usage fields of storage v2 (SQLite spec R86/R87): five token
 counts, the model and the CLI version. It lives in `orch-core` because the orchestrator's collector, which may
 not name `orch_infra` (`cargo xtask crate-graph`), observes through it. The model is seeded from the prepared
-configuration and replaced by the one the CLI reports; the version comes from a cached `AdapterTestResult`
-(`Orchestrator::record_adapter_probe`), including a failed probe that supplied one. Omitted counters remain
+configuration and replaced by the one the CLI reports; the version stays unknown, because 1.1 probes no CLI
+for accounting and a diagnostic's result never reaches a run. Omitted counters remain
 unknown, explicit zero stays zero, and repeated snapshots are not summed. Invalid counts (fractional, negative
 or outside SQLite's signed INTEGER range) are ignored. Blank or over-64-KiB model/version strings are ignored
 without truncation. The helper performs no I/O and does not infer counts from the lossy legacy `TokenUsage`,
@@ -1295,8 +1295,8 @@ shutdown. Only what survives the adapter's own event conversion is observable: a
 drops (OpenCode `tool-calls` step finishes, Pi's passive `message_end`/`turn_end` running reports, so a Pi run
 that dies before `agent_end` reports nothing, and Codex lifecycle records) stays unknown. The
 observation is in memory and storage-independent; the 1.0 token record, run events and run finish are
-unchanged, and the durable finish (R36) will read the same value. Nothing probes a CLI version on the dispatch
-path, so a version is known only after `record_adapter_probe`; remote runs are not observed.
+unchanged, and the durable finish (R36) will read the same value. Nothing probes a CLI version, so a run's
+version is unknown; remote runs are not observed.
 
 #### Planned for T28: local Codex lifecycle usage
 
@@ -1327,6 +1327,8 @@ It pairs a valid wrapper model with the same event when the event's original `pa
 model. The order is valid part, valid wrapper, then the prior model or unknown.
 
 The inactive collector folds the event and applies its companion once, when it consumes that item.
+The SQLite coordinator's held launch reads the same companion and drains OpenCode's feed; it leaves
+Codex's feed unread until T28.
 Cutoff discards the event and companion together, including during final drain. `UsageFeed` remains
 reserved for suppressed records, including any that precede a discarded item. The companion affects
 only model attribution. Diagnostic bytes, event counts, nullable counters, legacy totals,
