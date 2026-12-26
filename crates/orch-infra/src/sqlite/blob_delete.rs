@@ -1,5 +1,4 @@
-//! The guard around a `blob.delete` intent (issue 135). Inactive: nothing calls it; the sweep that
-//! adds the intent and the loop that performs it are T15.
+//! Inactive T15 blob maintenance: age registrations and guard the later `blob.delete` intent.
 //!
 //! The registration check, the unlink and the intent's completion are one writer unit. A publisher
 //! writes its bytes and its `blobs` row while it holds that same write reservation, so it comes
@@ -12,6 +11,12 @@
 //! whatever its `unreferenced_since`, so the seven days of R60 are for the sweep to apply before it
 //! removes the last one. The check reads rows, not the columns that name a hash: the sweep owns
 //! reachability.
+
+#[allow(
+    dead_code,
+    reason = "T15 selection stays inactive until retirement and intent wiring"
+)]
+pub(super) mod sweep;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
