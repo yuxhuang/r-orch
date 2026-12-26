@@ -1,0 +1,1 @@
+Add an inactive attention item for a retry deleted without its diagnostic being proved readable, written with the deletion and resolved by acknowledgement; the table-neutral SQLite schema-12 gate is test-only pending separate admission.

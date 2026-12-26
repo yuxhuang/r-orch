@@ -10873,8 +10873,11 @@ whole retry rows, native local start still walks diagnostics, and the attention 
   Reject invalid, repeated, out-of-order or incomplete pages and shared read failures before any decision or
   new sample. Preserve the last good sample. Evaluate waits by task in candidate order, preserve agent rotation
   (R55–R56), and record only the initial decision for R57. Obtain the claim-phase result before replanning.
-- **Writer.** Require a same-unit, project/task point read on `RetryWrite` that distinguishes absence from
-  validated deadline and diagnostic class. Add explicit implementations in all adapters and test views.
+- **Writer.** `RetryWrite::retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>>`
+  is the sole new frozen trait method. It reads within the same unit, scoped to the project and task.
+  Outer `None` means no retry. A present row returns its validated UTC millisecond deadline and either
+  inner `None` for a proved-readable diagnostic or its unproved or damaged class. Add explicit
+  implementations in all adapters and test views.
   Remove the local pre-claim diagnostic walk. Local and remote claims open no retry object and have no
   whole-value fallback or allocation exception. Shared store failure, invalid scheduling metadata or an
   uncertain commit fails closed under the existing refusal and latch rules. Retain diagnostic and first-wins
@@ -10886,8 +10889,9 @@ whole retry rows, native local start still walks diagnostics, and the attention 
   Ordinary standalone claim and explicit rerun leave stray retry rows alone. For each actual delete in the
   admitted claim, exhaustion or finish routes, reuse point metadata only if the unit has left the row
   unchanged since reading it. Otherwise classify directly before deletion. A mismatch between presence and
-  the row-deletion boolean aborts the unit. Exhaustion settlement uses a separate metadata-only presence
-  check, including when damaged diagnostic backing survives.
+  the row-deletion boolean aborts the unit. For exhaustion settlement, compare the exact staged task
+  after-row in the same snapshot before checking retry absence. Only read behind matching own writes
+  whose unit also deleted the retry. On rollback do not open a surviving diagnostic.
 - **Bounded classification.** On SQLite return diagnostic bytes to the live typed inline decoder only up to
   393,280 encoded bytes. Prove its allocation and query cost, including the byte-length check. Classify every
   inline value accepted by that decoder at or below 65,536 decoded UTF-8 bytes as proved readable. The file
@@ -10901,12 +10905,13 @@ whole retry rows, native local start still walks diagnostics, and the attention 
   local and outbound lifecycle claims, exhaustion root and cascade, and live and recovered finish separately.
   The fact has a stable project-scoped attention ID and a recorded operation. Its closed fields, capped at
   512 encoded bytes, identify the deleted task, route, deadline and gate context, diagnostic class and operation.
-  Claim identity uses the Run, attempt and lease epoch. Exhaustion uses the root, consumed revision and
-  removal intent with group position and count. Finish uses the closed Run and epoch when present.
+  Claim identity uses the Run, attempt and lease epoch. Exhaustion identifies the root and consumed revision
+  within one continuous generation. Record affected members in traversal order with position and count
+  excluded from the subject. Permanent failure and its cascade retain the workspace directory, Git worktree
+  registration and branch and create no removal intent (E464). Finish uses the closed Run and epoch when present.
   Use checked IDs or bounded ID digests, and recheck inline IDs at display. Keep diagnostic text and object details, backend text, tokens,
   request keys and caller fields out. Use a deterministic subject derived from the route, task and operation,
-  excluding group position and count. Exhaustion records affected members in traversal order and groups them
-  by root, consumed revision and removal intent within one continuous generation. A resolved equal-subject
+  excluding group position and count. A resolved equal-subject
   fact permits a distinct event. An open equal-subject insert fails the entire later unit, retaining
   the earlier fact and the later unit's retry and leaving no Run, lease, task update or deletion from that unit.
   A unit with no affected deletion may still succeed. Fact capacity or write failure rolls back the entire unit.
@@ -10944,9 +10949,19 @@ whole retry rows, native local start still walks diagnostics, and the attention 
   evidence, preserve recorded attribution and group count alongside any separately confirmed unit.
   Unresolved request linkage is allowed. Keys keep their existing lifetime, with no secret-derived correlation.
 
-A future numbered forward-only migration must make older SQLite readers refuse at open before any new-kind
-write. Older file references refuse an unknown kind on document load. Import from 1.0 supplies no historical
-facts. Compatible export and import preserve recorded facts without carrying attribution across generations.
+The inactive forward-only migration `012_retry_deletion_facts.sql` is a version gate for the new kind. It
+advances `user_version` and records the migration in the ledger. It changes no table, column or index,
+preserves existing attention rows and backfills none. Once admitted and applied, a schema-11 SQLite binary
+must refuse at open with `NewerSchema` before any new-kind write is possible. Older file references refuse
+an unknown kind on document load. Keep the schema-12 step out of the production `SHIPPED_STEPS` pending
+separate admission, as ordered in the plan.
+
+Keep the ordinary checked pre-migration backup for a populated database. Qualify schema-12 backup and
+restore with the matching schema version and retained facts. Import from 1.0 supplies no historical facts.
+A fresh import admitted at schema 12 creates version 12 with ledger entries 1–12. Under E83, import,
+including dry run and resume, refuses an existing destination at a different schema before writes or
+pointer publication. Compatible export and import preserve recorded facts without carrying attribution
+across generations.
 
 ## Maintenance jobs
 
@@ -11015,7 +11030,7 @@ member plus completion. Respect R26 claim priority and R27 yield and writer budg
 #### Due time and evidence (OD-2 and OD-3)
 
 One forward-only migration creates an empty STRICT `maintenance_jobs` table with no backfill.
-Use the next free migration number (currently 012). The key is `(project_id, job)`; the only job in
+Use migration 013, after the inactive retry deletion facts migration 012. The key is `(project_id, job)`; the only job in
 this table is `leases.expire`. Store the checked lineage (32 characters), nullable `due_at`,
 positive submission, step (`row` or `complete`), nullable `pass_due` and writer UTC ms
 (`at`). Row evidence requires non-null Task, Run and Agent IDs, an explicitly non-null positive

@@ -427,6 +427,11 @@ impl RetryWrite for Unit<'_, '_> {
         let result = self.router.get_retry(task);
         self.observed(result)
     }
+    fn retry_point(&self, task: &str) -> store::Result<Option<(i64, Option<DiagnosticClass>)>> {
+        port(self.ensure_committable())?;
+        let result = self.router.retry_point(task);
+        self.observed(result)
+    }
     fn due_retries(&self, now_ms: i64, limit: usize) -> store::Result<Vec<Retry>> {
         port(self.ensure_committable())?;
         let result = self.router.due_retries(now_ms, limit);

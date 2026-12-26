@@ -2,9 +2,9 @@ use orch_proto::bounded::BoundedVec;
 use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES, RequestFrame};
 use orch_proto::ops::{CATALOGUE, OpClass};
 use orch_proto::v3::attention::{
-    Admission, AdmissionReason, AttentionError, AttentionFrame, AttentionGetArgs, AttentionId,
-    AttentionItem, AttentionListArgs, AttentionListResult, AttentionRequest, Filter, GET_OP,
-    LIST_OP, continuation,
+    Admission, AdmissionReason, AttentionError, AttentionFacts, AttentionFrame, AttentionGetArgs,
+    AttentionId, AttentionItem, AttentionListArgs, AttentionListResult, AttentionRequest, Filter,
+    GET_OP, LIST_OP, RetryOperation, continuation,
 };
 use orch_proto::v3::page::{Cursor, Sort};
 use orch_proto::v3::request::{RequestError, RequestFrame3};
@@ -741,4 +741,251 @@ fn attention_page_and_diagnostic_ids_enforce_bounds_in_both_directions() {
     let item = AttentionItem::decode(STRANDED.as_bytes(), PROJECT, get(1)).unwrap();
     assert!(BoundedVec::<_, 1000>::new(vec![item; 1001]).is_err());
     assert!(decoded.encode(PROJECT, &list()).is_err());
+}
+
+const DELETED: &str = r#"{"id":1,"facts":{"kind":"retry_diagnostic_deleted","task":"tsk_test","route":"local_claim","due_at":4,"gate":"elapsed","class":"damaged","operation":{"kind":"claim","run":"run_test","attempt":2,"epoch":7}},"opened_at":5,"acknowledgement":null,"resolution":null,"revision":1}"#;
+
+/// `DELETED` with its route, gate and operation replaced.
+fn deleted(route: &str, gate: &str, operation: Value) -> Value {
+    let mut item = row(DELETED, 1);
+    item["facts"]["route"] = json!(route);
+    item["facts"]["gate"] = json!(gate);
+    item["facts"]["operation"] = operation;
+    item
+}
+
+fn claim() -> Value {
+    json!({"kind":"claim","run":"run_test","attempt":1,"epoch":1})
+}
+
+fn exhaustion(root: &str, position: u32, count: u32) -> Value {
+    json!({"kind":"exhaustion","root":root,"root_revision":3,"position":position,"count":count})
+}
+
+#[test]
+fn a_retry_deletion_round_trips_for_each_route() {
+    let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let mut digested = deleted(
+        "live_finish",
+        "not_applicable",
+        json!({"kind":"finish","run":digest}),
+    );
+    digested["facts"]["task"] = json!(digest);
+    for item in [
+        deleted("standalone_due", "elapsed", claim()),
+        deleted("local_claim", "bypassed", claim()),
+        deleted("outbound_claim", "elapsed", claim()),
+        deleted(
+            "exhaustion_root",
+            "not_applicable",
+            exhaustion("tsk_test", 1, 2),
+        ),
+        deleted(
+            "exhaustion_cascade",
+            "not_applicable",
+            exhaustion("tsk_root", 2, 2),
+        ),
+        deleted(
+            "recovered_finish",
+            "not_applicable",
+            json!({"kind":"finish","run":"run_test","epoch":1}),
+        ),
+        digested,
+    ] {
+        let body = item.to_string();
+        let read = AttentionItem::decode(body.as_bytes(), PROJECT, get(1)).unwrap();
+        let written = read.encode(PROJECT, get(1)).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&written).unwrap(), item);
+        assert!(AttentionItem::decode(body.as_bytes(), "", get(1)).is_err());
+    }
+    for class in [
+        "damaged",
+        "unverified_external",
+        "unverified_budget",
+        "unverified_representation",
+    ] {
+        let mut item = row(DELETED, 1);
+        item["facts"]["class"] = json!(class);
+        assert!(AttentionItem::decode(item.to_string().as_bytes(), PROJECT, get(1)).is_ok());
+    }
+}
+
+#[test]
+fn a_retry_deletion_refuses_inconsistent_routes_and_unchecked_references() {
+    let finish = json!({"kind":"finish","run":"run_test","epoch":1});
+    let mut items = vec![
+        deleted("standalone_due", "bypassed", claim()),
+        deleted("local_claim", "not_applicable", claim()),
+        deleted("local_claim", "elapsed", finish.clone()),
+        deleted("live_finish", "bypassed", finish.clone()),
+        deleted("live_finish", "not_applicable", claim()),
+        deleted(
+            "exhaustion_root",
+            "not_applicable",
+            exhaustion("tsk_root", 1, 1),
+        ),
+        deleted(
+            "exhaustion_cascade",
+            "not_applicable",
+            exhaustion("tsk_test", 1, 1),
+        ),
+        deleted(
+            "exhaustion_cascade",
+            "not_applicable",
+            exhaustion("tsk_root", 0, 1),
+        ),
+        deleted(
+            "exhaustion_cascade",
+            "not_applicable",
+            exhaustion("tsk_root", 2, 1),
+        ),
+        deleted("cancel", "not_applicable", finish.clone()),
+        deleted(
+            "local_claim",
+            "elapsed",
+            json!({"kind":"claim","run":"run_test","attempt":0,"epoch":1}),
+        ),
+        deleted(
+            "local_claim",
+            "elapsed",
+            json!({"kind":"claim","run":"run_test","attempt":1,"epoch":0}),
+        ),
+        deleted(
+            "local_claim",
+            "elapsed",
+            json!({"kind":"claim","run":"run_test","attempt":1,"epoch":1,"token":"x"}),
+        ),
+        deleted("local_claim", "elapsed", json!(["claim", "run_test", 1, 1])),
+        deleted(
+            "live_finish",
+            "not_applicable",
+            json!({"kind":"finish","run":"run_test","epoch":null}),
+        ),
+        deleted(
+            "live_finish",
+            "not_applicable",
+            json!({"kind":"finish","run":"run_test","epoch":0}),
+        ),
+        deleted(
+            "local_claim",
+            "elapsed",
+            json!({"kind":"claim","run":"../run","attempt":1,"epoch":1}),
+        ),
+        deleted(
+            "exhaustion_cascade",
+            "not_applicable",
+            exhaustion("../root", 1, 1),
+        ),
+        deleted(
+            "live_finish",
+            "not_applicable",
+            json!({"kind":"finish","run":"t".repeat(65)}),
+        ),
+    ];
+    for (field, value) in [
+        ("task", json!("t".repeat(65))),
+        ("task", json!("../tsk")),
+        ("task", json!(format!("sha256:{}", "A".repeat(64)))),
+        ("task", json!(format!("sha256:{}", "a".repeat(63)))),
+        ("due_at", json!(-1)),
+        // Later than the write that says it had passed.
+        ("due_at", json!(6)),
+        ("class", json!("readable")),
+        ("class", json!({"damaged":null})),
+        ("route", json!({"local_claim":null})),
+        ("gate", json!({"elapsed":null})),
+        ("diagnostic", json!("private text")),
+    ] {
+        let mut item = row(DELETED, 1);
+        item["facts"][field] = value;
+        items.push(item);
+    }
+    for item in items {
+        assert!(
+            AttentionItem::decode(item.to_string().as_bytes(), PROJECT, get(1)).is_err(),
+            "{item}"
+        );
+    }
+    // A plain read of the facts checks every reference too.
+    for operation in [
+        json!({"kind":"claim","run":"../run","attempt":1,"epoch":1}),
+        exhaustion("../root", 1, 1),
+        json!({"kind":"finish","run":"../run"}),
+    ] {
+        assert!(serde_json::from_value::<RetryOperation>(operation).is_err());
+    }
+    // A value built in the daemon is checked again before it is sent.
+    let read = AttentionItem::decode(DELETED.as_bytes(), PROJECT, get(1)).unwrap();
+    for (bad_task, bad_run) in [("../tsk", "run_test"), ("tsk_test", "../run")] {
+        let mut item = read.clone();
+        let AttentionFacts::RetryDiagnosticDeleted {
+            task, operation, ..
+        } = &mut item.facts
+        else {
+            unreachable!("a retry deletion report");
+        };
+        let RetryOperation::Claim { run, .. } = operation else {
+            unreachable!("a claim");
+        };
+        *task = bad_task.into();
+        *run = bad_run.into();
+        assert!(
+            item.encode(PROJECT, get(1)).is_err(),
+            "{bad_task} {bad_run}"
+        );
+    }
+}
+
+#[test]
+fn only_an_acknowledgement_at_the_same_time_resolves_a_retry_deletion() {
+    let acknowledged = |at: i64| json!({"identity":"owner_test","at":at});
+    let resolved = |reason: &str, at: i64| json!({"reason":reason,"at":at});
+    for (acknowledgement, resolution, accepted) in [
+        (Value::Null, Value::Null, true),
+        (acknowledged(6), resolved("acknowledged", 6), true),
+        (acknowledged(6), Value::Null, false),
+        (Value::Null, resolved("acknowledged", 6), false),
+        (acknowledged(6), resolved("acknowledged", 7), false),
+        (acknowledged(6), resolved("dispatch_enabled", 6), false),
+    ] {
+        let mut item = row(DELETED, 1);
+        item["acknowledgement"] = acknowledgement;
+        item["resolution"] = resolution;
+        assert_eq!(
+            AttentionItem::decode(item.to_string().as_bytes(), PROJECT, get(1)).is_ok(),
+            accepted,
+            "{item}"
+        );
+    }
+    for (base, scope) in [(DISK, ""), (WAITING, PROJECT), (STRANDED, PROJECT)] {
+        let mut item = row(base, 1);
+        item["acknowledgement"] = acknowledged(6);
+        item["resolution"] = resolved("acknowledged", 6);
+        assert!(
+            AttentionItem::decode(item.to_string().as_bytes(), scope, get(1)).is_err(),
+            "{item}"
+        );
+    }
+}
+
+#[test]
+fn the_largest_retry_deletions_fit_their_column_and_a_full_page() {
+    let max = i64::MAX as u64;
+    let reference = |digit: &str| format!("sha256:{}", digit.repeat(64));
+    let facts = json!({"kind":"retry_diagnostic_deleted","task":reference("a"),"route":"exhaustion_cascade","due_at":max,"gate":"not_applicable","class":"unverified_representation","operation":{"kind":"exhaustion","root":reference("b"),"root_revision":max,"position":u32::MAX,"count":u32::MAX}});
+    let items: Vec<Value> = (max - 999..=max)
+        .map(|id| {
+            json!({"id":id,"facts":facts,"opened_at":max,"acknowledgement":{"identity":"a".repeat(128),"at":max},"resolution":{"reason":"acknowledged","at":max},"revision":max})
+        })
+        .collect();
+    let args = AttentionListArgs {
+        filter: Filter::All,
+        limit: Some(1000),
+        ..list()
+    };
+    let body = json!({ "items": items }).to_string();
+    let page = AttentionListResult::decode(body.as_bytes(), PROJECT, &args).unwrap();
+    assert_eq!(page.items.len(), 1000);
+    assert_eq!(serde_json::to_vec(&page.items[0].facts).unwrap().len(), 426);
+    assert!(page.encode(PROJECT, &args).unwrap().len() <= MAX_FRAME_BYTES);
 }

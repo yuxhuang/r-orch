@@ -47,6 +47,7 @@
 use async_trait::async_trait;
 
 use super::Result;
+use super::attention::DiagnosticClass;
 
 pub mod stream;
 
@@ -162,6 +163,13 @@ pub trait RetryWrite {
     /// error, so a start and a cancel may both call it.
     fn delete_retry(&mut self, task: &str) -> Result<bool>;
     fn get_retry(&self, task: &str) -> Result<Option<Retry>>;
+    /// The row's deadline, as [`Retry::due_at`], and what is proved about its
+    /// diagnostic, without opening an object. The inner `None` is a diagnostic
+    /// proved readable: an inline value of at most [`MAX_RETRY_ERROR_BYTES`]
+    /// that the reader accepts. Otherwise it is the class a report of the row's
+    /// deletion carries. The outer `None` is no row. An invalid attempt or
+    /// deadline is an error, not a class.
+    fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>>;
     /// As [`RetryRead::read_due_retries`], within this transaction's own writes.
     fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>>;
     /// As [`RetryRead::read_retries`], within this transaction's own writes.

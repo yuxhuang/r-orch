@@ -29,6 +29,7 @@ use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::scheduler::{
     Assignment, LeaseView, Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView,
 };
+use orch_core::store::attention::{DeadlineGate, RetryDeletionRoute, RetryOperation};
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Revision, Sort,
@@ -38,6 +39,7 @@ use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context};
 use super::{PageSource, StoredInputError, sched_agent, slots, snapshot_view, walk};
+use crate::orchestrator::retry_deletion;
 use crate::run_cap;
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
@@ -273,7 +275,28 @@ fn attempt<S: Scheduler>(
         ClaimedRunOutcome::Granted { lease, record } => (lease, record),
         ClaimedRunOutcome::Held(lease) => return Ok(ClaimAttempt::Held(lease)),
     };
-    unit.delete_retry(task_id)?;
+    if let Some(lost) = retry_deletion::delete_retry(unit, task_id)? {
+        // A todo task never waited. A retrying one was chosen once due.
+        let gate = if task.status == TaskStatus::Retrying && lost.due_at <= now_ms {
+            DeadlineGate::Elapsed
+        } else {
+            DeadlineGate::Bypassed
+        };
+        let operation = RetryOperation::Claim {
+            run: lease.run.clone(),
+            attempt: attempts,
+            epoch: lease.epoch,
+        };
+        retry_deletion::record(
+            unit,
+            task_id,
+            lost,
+            RetryDeletionRoute::LocalClaim,
+            gate,
+            operation,
+            now_ms,
+        )?;
+    }
     task.status = TaskStatus::InProgress;
     task.assignee = Some(agent_id.clone());
     task.attempts = attempts;
@@ -388,10 +411,14 @@ fn recheck_view<S>(
             tasks.insert(id, task);
         }
     }
+    // The point read opens no diagnostic, so a damaged one cannot hold a task.
     let retries = unit
-        .get_retry(&task_id)?
-        .iter()
-        .map(RetryWait::from)
+        .retry_point(&task_id)?
+        .map(|(due_at, _)| RetryWait {
+            task_id: task_id.clone(),
+            due_at_ms: due_at,
+        })
+        .into_iter()
         .collect();
     Ok(SchedulerView {
         request: selection.request.clone(),

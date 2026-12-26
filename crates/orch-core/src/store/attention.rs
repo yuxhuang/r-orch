@@ -2,9 +2,10 @@
 //!
 //! A session with the reserved empty project names the daemon-wide table:
 //! only `disk_floor` belongs there. A nonempty project names its local table:
-//! `dispatch_off_with_work` and `stranded_lease` belong there. Project reads do not implicitly
-//! include daemon records. A consumer showing daemon health must read the
-//! daemon scope explicitly as well; two sessions are two snapshots.
+//! `dispatch_off_with_work`, `stranded_lease` and `retry_diagnostic_deleted`
+//! belong there. Project reads do not implicitly include daemon records. A
+//! consumer showing daemon health must read the daemon scope explicitly as well;
+//! two sessions are two snapshots.
 //!
 //! Like the other operational ports, this does not authorize. The dispatcher
 //! permits only daemon opens/resolutions/expiry and local owner acknowledgements
@@ -31,6 +32,9 @@ pub enum AttentionKind {
     /// A released lease left a task or agent behind. No [`ResolutionReason`]
     /// applies: acknowledgement consumes the finding and it stays open.
     StrandedLease,
+    /// A retry row was deleted before its diagnostic was proved readable. The
+    /// owner's acknowledgement resolves it in the same write.
+    RetryDiagnosticDeleted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,118 @@ pub enum Severity {
 pub enum DiskSubject {
     DataDirectory,
     ProjectWorkspaces { project: String },
+}
+
+/// A retry deletion fact names a task or a run by the id itself when it passes
+/// [`check_id`] and is at most this many bytes long, otherwise by `sha256:` and
+/// the lowercase hex digest of its bytes. So every fact fits its 512 bytes,
+/// whatever ids were imported, and a reader that holds the id can still match it.
+const MAX_REFERENCE_ID_BYTES: usize = 64;
+
+/// Accepts exactly those two forms. A checked id has no `:`, so they never
+/// collide. Displayed facts are checked again with this.
+fn check_reference(reference: &str) -> Result<()> {
+    let digest = reference.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    if digest || (reference.len() <= MAX_REFERENCE_ID_BYTES && check_id(reference).is_ok()) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidAttention(
+            "invalid retry deletion reference".into(),
+        ))
+    }
+}
+
+/// The admitted write that deleted the retry row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryDeletionRoute {
+    StandaloneDue,
+    LocalClaim,
+    OutboundClaim,
+    ExhaustionRoot,
+    ExhaustionCascade,
+    LiveFinish,
+    RecoveredFinish,
+}
+
+impl RetryDeletionRoute {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::StandaloneDue => "standalone_due",
+            Self::LocalClaim => "local_claim",
+            Self::OutboundClaim => "outbound_claim",
+            Self::ExhaustionRoot => "exhaustion_root",
+            Self::ExhaustionCascade => "exhaustion_cascade",
+            Self::LiveFinish => "live_finish",
+            Self::RecoveredFinish => "recovered_finish",
+        }
+    }
+}
+
+/// How the retry wait bore on the deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadlineGate {
+    /// The claim applied the wait and the deadline had passed.
+    Elapsed,
+    /// A claim that does not wait: an automatic `todo` or an explicit override.
+    Bypassed,
+    /// Exhaustion and finish have no wait.
+    NotApplicable,
+}
+
+/// Why a deleted diagnostic was not proved readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticClass {
+    /// A demonstrated defect in the stored value.
+    Damaged,
+    /// The text is in blob objects, which classification never opens.
+    UnverifiedExternal,
+    /// The stored value is past the inline proof's bound.
+    UnverifiedBudget,
+    /// The value names a format version this binary does not read.
+    UnverifiedRepresentation,
+}
+
+impl DiagnosticClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Damaged => "damaged",
+            Self::UnverifiedExternal => "unverified_external",
+            Self::UnverifiedBudget => "unverified_budget",
+            Self::UnverifiedRepresentation => "unverified_representation",
+        }
+    }
+}
+
+/// The unit that deleted the row. Ids are references: a short checked id or its
+/// digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RetryOperation {
+    /// The reservation that took the task.
+    Claim {
+        run: String,
+        attempt: u32,
+        epoch: u64,
+    },
+    /// `root_revision` is the revision the failing write consumed. `position`
+    /// and `count` number this unit's reports, from 1, in traversal order.
+    Exhaustion {
+        root: String,
+        root_revision: u64,
+        position: u32,
+        count: u32,
+    },
+    /// The Run the finish closed, and its lease epoch when it held one.
+    Finish {
+        run: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
 }
 
 /// The only variable item content admitted in 1.1.
@@ -70,6 +186,77 @@ pub enum AttentionFacts {
         task_in_progress: bool,
         agent_busy: bool,
     },
+    /// `task` and the ids in `operation` are references, as [`RetryOperation`].
+    /// `due_at` is the deleted row's deadline. No diagnostic text, object name,
+    /// backend text, token, request key or caller field is ever stored.
+    RetryDiagnosticDeleted {
+        task: String,
+        route: RetryDeletionRoute,
+        due_at: i64,
+        gate: DeadlineGate,
+        class: DiagnosticClass,
+        operation: RetryOperation,
+    },
+}
+
+/// Route, gate and operation must describe one write.
+fn check_deletion(
+    route: RetryDeletionRoute,
+    due_at: i64,
+    gate: DeadlineGate,
+    task: &str,
+    operation: &RetryOperation,
+    at: i64,
+) -> Result<()> {
+    use RetryDeletionRoute as Route;
+    let positive = |n: u64| (1..=i64::MAX as u64).contains(&n);
+    let gate_fits = match route {
+        Route::StandaloneDue => gate == DeadlineGate::Elapsed,
+        Route::LocalClaim | Route::OutboundClaim => gate != DeadlineGate::NotApplicable,
+        Route::ExhaustionRoot
+        | Route::ExhaustionCascade
+        | Route::LiveFinish
+        | Route::RecoveredFinish => gate == DeadlineGate::NotApplicable,
+    };
+    let operation_fits = match (route, operation) {
+        (
+            Route::StandaloneDue | Route::LocalClaim | Route::OutboundClaim,
+            RetryOperation::Claim {
+                run,
+                attempt,
+                epoch,
+            },
+        ) => {
+            check_reference(run)?;
+            *attempt > 0 && positive(*epoch)
+        }
+        (
+            Route::ExhaustionRoot | Route::ExhaustionCascade,
+            RetryOperation::Exhaustion {
+                root,
+                root_revision,
+                position,
+                count,
+            },
+        ) => {
+            check_reference(root)?;
+            (root == task) == (route == Route::ExhaustionRoot)
+                && positive(*root_revision)
+                && (1..=*count).contains(position)
+        }
+        (Route::LiveFinish | Route::RecoveredFinish, RetryOperation::Finish { run, epoch }) => {
+            check_reference(run)?;
+            epoch.is_none_or(positive)
+        }
+        _ => false,
+    };
+    if due_at < 0 || (gate == DeadlineGate::Elapsed && due_at > at) || !gate_fits || !operation_fits
+    {
+        return Err(StoreError::InvalidAttention(
+            "invalid retry deletion route, gate or operation".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn check_id(id: &str) -> Result<()> {
@@ -100,6 +287,7 @@ impl AttentionFacts {
             Self::DiskFloor { .. } => AttentionKind::DiskFloor,
             Self::DispatchOffWithWork { .. } => AttentionKind::DispatchOffWithWork,
             Self::StrandedLease { .. } => AttentionKind::StrandedLease,
+            Self::RetryDiagnosticDeleted { .. } => AttentionKind::RetryDiagnosticDeleted,
         }
     }
 
@@ -164,6 +352,22 @@ impl AttentionFacts {
                     ));
                 }
             }
+            Self::RetryDiagnosticDeleted {
+                task,
+                route,
+                due_at,
+                gate,
+                class: _,
+                operation,
+            } => {
+                if project.is_empty() {
+                    return Err(StoreError::InvalidAttention(
+                        "invalid retry deletion scope".into(),
+                    ));
+                }
+                check_reference(task)?;
+                check_deletion(*route, *due_at, *gate, task, operation, at)?;
+            }
         }
         Ok(())
     }
@@ -181,13 +385,42 @@ impl AttentionFacts {
             } => format!("workspaces_{project}"),
             Self::DispatchOffWithWork { .. } => "dispatch".into(),
             Self::StrandedLease { run, .. } => run.clone(),
+            // Route, task and operation. An exhaustion group's position and
+            // count are left out. No part holds a `:` except a digest, whose
+            // form is fixed, so different operations never meet.
+            Self::RetryDiagnosticDeleted {
+                task,
+                route,
+                operation,
+                ..
+            } => {
+                let route = route.as_str();
+                match operation {
+                    RetryOperation::Claim {
+                        run,
+                        attempt,
+                        epoch,
+                    } => format!("{route}:{task}:{run}:{attempt}:{epoch}"),
+                    RetryOperation::Exhaustion {
+                        root,
+                        root_revision,
+                        ..
+                    } => format!("{route}:{task}:{root}:{root_revision}"),
+                    RetryOperation::Finish { run, epoch } => match epoch {
+                        Some(epoch) => format!("{route}:{task}:{run}:{epoch}"),
+                        None => format!("{route}:{task}:{run}"),
+                    },
+                }
+            }
         }
     }
 
     pub fn severity(&self) -> Severity {
         match self {
             Self::DiskFloor { .. } => Severity::Blocking,
-            Self::DispatchOffWithWork { .. } | Self::StrandedLease { .. } => Severity::Warning,
+            Self::DispatchOffWithWork { .. }
+            | Self::StrandedLease { .. }
+            | Self::RetryDiagnosticDeleted { .. } => Severity::Warning,
         }
     }
 
@@ -196,6 +429,7 @@ impl AttentionFacts {
             Self::DiskFloor { .. } => "Free disk space is below the floor",
             Self::DispatchOffWithWork { .. } => "Dispatch is off with work waiting",
             Self::StrandedLease { .. } => "A released lease left stranded work",
+            Self::RetryDiagnosticDeleted { .. } => "A retry diagnostic was deleted unverified",
         }
     }
 
@@ -239,6 +473,13 @@ impl AttentionFacts {
                 };
                 format!("Releasing lease epoch {epoch} of run {run} on task {task} left {left}.")
             }
+            Self::RetryDiagnosticDeleted {
+                task, route, class, ..
+            } => format!(
+                "Route {} deleted the retry of task {task} with diagnostic class {}.",
+                route.as_str(),
+                class.as_str()
+            ),
         })
     }
 
@@ -255,11 +496,24 @@ impl AttentionFacts {
             check_id(run)?;
             check_id(task)?;
         }
+        if let Self::RetryDiagnosticDeleted {
+            task, operation, ..
+        } = self
+        {
+            check_reference(task)?;
+            check_reference(match operation {
+                RetryOperation::Claim { run, .. } | RetryOperation::Finish { run, .. } => run,
+                RetryOperation::Exhaustion { root, .. } => root,
+            })?;
+        }
         Ok(match self {
             Self::DiskFloor { .. } => "Free disk space on the affected filesystem.",
             Self::DispatchOffWithWork { .. } => "Enable dispatch or remove the waiting work.",
             Self::StrandedLease { .. } => {
                 "Inspect the run and its task, then acknowledge this item."
+            }
+            Self::RetryDiagnosticDeleted { .. } => {
+                "Check the task's earlier failure in its runs, then acknowledge this item."
             }
         })
     }
@@ -278,9 +532,14 @@ pub enum ResolutionReason {
     DiskSpaceRecovered,
     DispatchEnabled,
     NoDispatchableWork,
+    /// Written only by the owner's acknowledgement of a retry deletion.
+    Acknowledged,
 }
 
 impl ResolutionReason {
+    /// The check for a resolution the daemon asks for. It refuses
+    /// `Acknowledged` for every kind: only the owner's acknowledgement writes
+    /// that reason, and each backend checks a stored one against it.
     pub fn validate(self, kind: AttentionKind) -> Result<()> {
         if matches!(
             (self, kind),
@@ -413,8 +672,12 @@ pub trait AttentionWrite {
         limit: usize,
     ) -> Result<AttentionPage>;
     /// Returns an existing open row unchanged (including its facts and revision).
+    /// A retry deletion is the exception: an open row with its subject refuses
+    /// the insert, so the unit that would lose a report fails whole.
     fn open_attention(&mut self, facts: &AttentionFacts, at: i64) -> Result<Attention>;
-    /// First acknowledgement wins; a current-revision repeat is a no-op.
+    /// First acknowledgement wins; a current-revision repeat is a no-op. For a
+    /// retry deletion the same write resolves it as
+    /// [`ResolutionReason::Acknowledged`].
     fn ack_attention(&mut self, id: u64, expected: Revision, at: i64) -> Result<Attention>;
     /// A current-revision repeat on a resolved row is a no-op.
     fn resolve_attention(
@@ -539,6 +802,233 @@ mod tests {
             ResolutionReason::NoDispatchableWork,
         ] {
             assert!(reason.validate(AttentionKind::StrandedLease).is_err());
+        }
+    }
+
+    use DeadlineGate::{Bypassed, Elapsed, NotApplicable};
+    use RetryDeletionRoute as Route;
+
+    fn claim(attempt: u32, epoch: u64) -> RetryOperation {
+        RetryOperation::Claim {
+            run: "run_1".into(),
+            attempt,
+            epoch,
+        }
+    }
+
+    fn exhaustion(root: &str, position: u32, count: u32) -> RetryOperation {
+        RetryOperation::Exhaustion {
+            root: root.into(),
+            root_revision: 3,
+            position,
+            count,
+        }
+    }
+
+    fn finish(epoch: Option<u64>) -> RetryOperation {
+        RetryOperation::Finish {
+            run: "run_1".into(),
+            epoch,
+        }
+    }
+
+    /// A deletion of `tsk_1`'s retry, due at 5.
+    fn deleted(route: Route, gate: DeadlineGate, operation: RetryOperation) -> AttentionFacts {
+        AttentionFacts::RetryDiagnosticDeleted {
+            task: "tsk_1".into(),
+            route,
+            due_at: 5,
+            gate,
+            class: DiagnosticClass::Damaged,
+            operation,
+        }
+    }
+
+    #[test]
+    fn a_retry_reference_is_a_short_checked_id_or_its_digest() {
+        let named = |task: &str, run: &str| AttentionFacts::RetryDiagnosticDeleted {
+            task: task.into(),
+            route: Route::LocalClaim,
+            due_at: 5,
+            gate: Bypassed,
+            class: DiagnosticClass::Damaged,
+            operation: RetryOperation::Claim {
+                run: run.into(),
+                attempt: 1,
+                epoch: 1,
+            },
+        };
+        let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        for reference in ["tsk_1".to_owned(), "t".repeat(64), digest] {
+            named(&reference, "run_1").validate("p1", 5).unwrap();
+            named("tsk_1", &reference).validate("p1", 5).unwrap();
+        }
+        for reference in [
+            String::new(),
+            "t".repeat(65),
+            "tsk:1".into(),
+            "../tsk".into(),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "A".repeat(64)),
+        ] {
+            for facts in [named(&reference, "run_1"), named("tsk_1", &reference)] {
+                assert!(facts.validate("p1", 5).is_err(), "{reference:?}");
+                assert!(facts.remedy().is_err(), "{reference:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_retry_deletion_facts_fit_512_bytes() {
+        let digest = |byte: &str| format!("sha256:{}", byte.repeat(64));
+        let facts = AttentionFacts::RetryDiagnosticDeleted {
+            task: digest("a"),
+            route: Route::ExhaustionCascade,
+            due_at: i64::MAX,
+            gate: NotApplicable,
+            class: DiagnosticClass::UnverifiedRepresentation,
+            operation: RetryOperation::Exhaustion {
+                root: digest("b"),
+                root_revision: i64::MAX as u64,
+                position: u32::MAX,
+                count: u32::MAX,
+            },
+        };
+        facts.validate("p1", 0).unwrap();
+        let encoded = serde_json::to_vec(&facts).unwrap();
+        assert!(encoded.len() <= 512, "{}", encoded.len());
+    }
+
+    #[test]
+    fn a_retry_deletion_is_a_project_warning_with_fixed_text() {
+        let facts = deleted(Route::LocalClaim, Elapsed, claim(2, 7));
+        facts.validate("p1", 5).unwrap();
+        assert_eq!(facts.kind(), AttentionKind::RetryDiagnosticDeleted);
+        assert_eq!(facts.severity(), Severity::Warning);
+        assert_eq!(facts.subject_id(), "local_claim:tsk_1:run_1:2:7");
+        assert_eq!(
+            facts.detail().unwrap(),
+            "Route local_claim deleted the retry of task tsk_1 with diagnostic class damaged."
+        );
+        assert_eq!(
+            serde_json::to_value(&facts).unwrap(),
+            json!({
+                "kind": "retry_diagnostic_deleted",
+                "task": "tsk_1",
+                "route": "local_claim",
+                "due_at": 5,
+                "gate": "elapsed",
+                "class": "damaged",
+                "operation": {"kind": "claim", "run": "run_1", "attempt": 2, "epoch": 7},
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(finish(None)).unwrap(),
+            json!({"kind": "finish", "run": "run_1"})
+        );
+    }
+
+    #[test]
+    fn an_exhaustion_subject_leaves_out_the_position_and_count() {
+        let subject = |position, count| {
+            deleted(
+                Route::ExhaustionCascade,
+                NotApplicable,
+                exhaustion("tsk_0", position, count),
+            )
+            .subject_id()
+        };
+        assert_eq!(subject(1, 1), "exhaustion_cascade:tsk_1:tsk_0:3");
+        assert_eq!(subject(1, 1), subject(2, 9));
+        let finished = |route, epoch| deleted(route, NotApplicable, finish(epoch)).subject_id();
+        assert_eq!(finished(Route::LiveFinish, None), "live_finish:tsk_1:run_1");
+        assert_eq!(
+            finished(Route::RecoveredFinish, Some(4)),
+            "recovered_finish:tsk_1:run_1:4"
+        );
+    }
+
+    #[test]
+    fn a_retry_deletion_route_fixes_its_gate_and_operation() {
+        let allowed = [
+            deleted(Route::StandaloneDue, Elapsed, claim(1, 1)),
+            deleted(Route::LocalClaim, Bypassed, claim(1, 1)),
+            deleted(Route::OutboundClaim, Elapsed, claim(1, 1)),
+            deleted(
+                Route::ExhaustionRoot,
+                NotApplicable,
+                exhaustion("tsk_1", 1, 2),
+            ),
+            deleted(
+                Route::ExhaustionCascade,
+                NotApplicable,
+                exhaustion("tsk_0", 2, 2),
+            ),
+            deleted(Route::LiveFinish, NotApplicable, finish(Some(1))),
+            deleted(Route::RecoveredFinish, NotApplicable, finish(None)),
+        ];
+        for facts in &allowed {
+            facts.validate("p1", 5).unwrap();
+            assert!(facts.validate("", 5).is_err(), "{facts:?}");
+        }
+        // An elapsed deadline cannot be later than the write that applied it.
+        assert!(allowed[0].validate("p1", 4).is_err());
+        allowed[1].validate("p1", 4).unwrap();
+        for facts in [
+            deleted(Route::StandaloneDue, Bypassed, claim(1, 1)),
+            deleted(Route::LocalClaim, NotApplicable, claim(1, 1)),
+            deleted(Route::LocalClaim, Elapsed, claim(0, 1)),
+            deleted(Route::LocalClaim, Elapsed, claim(1, 0)),
+            deleted(Route::LocalClaim, Elapsed, claim(1, i64::MAX as u64 + 1)),
+            deleted(Route::LocalClaim, Elapsed, finish(Some(1))),
+            deleted(Route::LiveFinish, Bypassed, finish(Some(1))),
+            deleted(Route::LiveFinish, NotApplicable, finish(Some(0))),
+            deleted(
+                Route::ExhaustionRoot,
+                NotApplicable,
+                exhaustion("tsk_0", 1, 1),
+            ),
+            deleted(
+                Route::ExhaustionCascade,
+                NotApplicable,
+                exhaustion("tsk_1", 1, 1),
+            ),
+            deleted(
+                Route::ExhaustionCascade,
+                NotApplicable,
+                exhaustion("tsk_0", 0, 1),
+            ),
+            deleted(
+                Route::ExhaustionCascade,
+                NotApplicable,
+                exhaustion("tsk_0", 2, 1),
+            ),
+            deleted(Route::ExhaustionCascade, NotApplicable, claim(1, 1)),
+        ] {
+            assert!(facts.validate("p1", 5).is_err(), "{facts:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_acknowledgement_resolves_a_retry_deletion() {
+        for kind in [
+            AttentionKind::DiskFloor,
+            AttentionKind::DispatchOffWithWork,
+            AttentionKind::StrandedLease,
+            AttentionKind::RetryDiagnosticDeleted,
+        ] {
+            assert!(ResolutionReason::Acknowledged.validate(kind).is_err());
+        }
+        for reason in [
+            ResolutionReason::DiskSpaceRecovered,
+            ResolutionReason::DispatchEnabled,
+            ResolutionReason::NoDispatchableWork,
+        ] {
+            assert!(
+                reason
+                    .validate(AttentionKind::RetryDiagnosticDeleted)
+                    .is_err()
+            );
         }
     }
 }

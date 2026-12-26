@@ -30,6 +30,7 @@ fn subject_kind(facts: &AttentionFacts) -> &'static str {
         } => "project_workspaces",
         AttentionFacts::DispatchOffWithWork { .. } => "dispatch",
         AttentionFacts::StrandedLease { .. } => "run",
+        AttentionFacts::RetryDiagnosticDeleted { .. } => "retry_deletion",
     }
 }
 fn severity(facts: &AttentionFacts) -> &'static str {
@@ -78,7 +79,11 @@ fn decode(r: &Row<'_>, project: &str) -> Result<Attention> {
         (None, None, None) => None,
         (Some(at), Some(reason), Some(by)) if at >= opened_at && by == "daemon" => {
             let reason: ResolutionReason = decode_json(&json(&reason)?)?;
-            reason.validate(facts.kind())?;
+            if facts.kind() != AttentionKind::RetryDiagnosticDeleted
+                || reason != ResolutionReason::Acknowledged
+            {
+                reason.validate(facts.kind())?;
+            }
             Some(Resolution { reason, at })
         }
         _ => return Err(damaged("invalid resolution")),
@@ -86,6 +91,13 @@ fn decode(r: &Row<'_>, project: &str) -> Result<Attention> {
     let revision: i64 = r.get(7)?;
     let revision: Revision =
         serde_json::from_value(revision.into()).map_err(|_| damaged("invalid revision"))?;
+    // A retry deletion is acknowledged and resolved together, at one time, or
+    // neither.
+    if facts.kind() == AttentionKind::RetryDiagnosticDeleted
+        && acknowledgement.as_ref().map(|ack| ack.at) != resolution.as_ref().map(|r| r.at)
+    {
+        return Err(damaged("acknowledgement and resolution differ"));
+    }
     Ok(Attention {
         id,
         facts,
@@ -156,6 +168,12 @@ pub(super) fn open(
     let subject = facts.subject_id();
     let existing: Option<String> = tx.query_row("SELECT id FROM attention WHERE project_id=?1 AND kind=?2 AND subject_id=?3 AND resolved_at IS NULL", params![project, kind, subject], |r| r.get(0)).optional()?;
     if let Some(id) = existing {
+        if facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+            return Err(StoreError::InvalidAttention(
+                "an open retry deletion already has this subject".into(),
+            )
+            .into());
+        }
         return get(tx, project, id.parse().map_err(|_| damaged("invalid id"))?)?
             .ok_or_else(|| damaged("missing duplicate"));
     }
@@ -226,7 +244,16 @@ pub(super) fn ack(
     let mut row = current(tx, &caller.project, id, expected, at)?;
     if row.acknowledgement.is_none() {
         row.revision = next_revision(&row)?;
-        tx.execute("UPDATE attention SET acked_at=?3,acked_by=?4,revision=?5 WHERE project_id=?1 AND id=?2", params![caller.project,id.to_string(),at,identity,row.revision.get() as i64])?;
+        if row.facts.kind() == AttentionKind::RetryDiagnosticDeleted {
+            // One statement, so no failure can leave one half without the other.
+            tx.execute("UPDATE attention SET acked_at=?3,acked_by=?4,resolved_at=?3,resolved_by='daemon',resolved_reason=?6,revision=?5 WHERE project_id=?1 AND id=?2", params![caller.project,id.to_string(),at,identity,row.revision.get() as i64,label(&ResolutionReason::Acknowledged)?])?;
+            row.resolution = Some(Resolution {
+                reason: ResolutionReason::Acknowledged,
+                at,
+            });
+        } else {
+            tx.execute("UPDATE attention SET acked_at=?3,acked_by=?4,revision=?5 WHERE project_id=?1 AND id=?2", params![caller.project,id.to_string(),at,identity,row.revision.get() as i64])?;
+        }
         row.acknowledgement = Some(Acknowledgement {
             identity: identity.clone(),
             at,

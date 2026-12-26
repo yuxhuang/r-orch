@@ -144,6 +144,35 @@ fn damaged_or_resolved_stored_stranded_lease_is_refused() {
 }
 
 #[test]
+fn a_retry_deletion_stored_half_settled_is_refused() {
+    let facts = AttentionFacts::RetryDiagnosticDeleted {
+        task: "tsk_1".into(),
+        route: RetryDeletionRoute::LiveFinish,
+        due_at: 10,
+        gate: DeadlineGate::NotApplicable,
+        class: DiagnosticClass::Damaged,
+        operation: RetryOperation::Finish {
+            run: "run_1".into(),
+            epoch: Some(1),
+        },
+    };
+    for update in [
+        "UPDATE attention SET acked_at=30,acked_by='owner_1'",
+        "UPDATE attention SET resolved_at=30,resolved_by='daemon',resolved_reason='acknowledged'",
+        "UPDATE attention SET acked_at=30,acked_by='owner_1',resolved_at=31,resolved_by='daemon',resolved_reason='acknowledged'",
+        "UPDATE attention SET acked_at=30,acked_by='owner_1',resolved_at=30,resolved_by='daemon',resolved_reason='dispatch_enabled'",
+        "UPDATE attention SET subject_kind='run'",
+    ] {
+        let mut conn = db();
+        let tx = conn.transaction().unwrap();
+        let row = open(&tx, "p1", &facts, 20).unwrap();
+        assert_eq!(get(&tx, "p1", row.id).unwrap(), Some(row));
+        assert_eq!(tx.execute(update, []).unwrap(), 1);
+        assert!(get(&tx, "p1", 1).is_err(), "{update}");
+    }
+}
+
+#[test]
 fn numeric_pages_and_bounded_strict_expiry_cross_nine_ten_eleven() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("synthetic.db");

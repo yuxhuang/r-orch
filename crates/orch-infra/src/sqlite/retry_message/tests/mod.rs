@@ -15,6 +15,7 @@ mod damage;
 mod large;
 mod occurrences;
 mod order;
+mod point;
 mod verify;
 
 pub(super) struct Rig {

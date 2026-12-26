@@ -28,12 +28,15 @@
 //! or a durable intent to start work. No production dispatcher calls it.
 
 use orch_core::clock::iso_from_epoch_ms;
+use orch_core::store::attention::{DeadlineGate, RetryDeletionRoute, RetryOperation};
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Record, Result, Revision, Storage, StorageExt, StoreError,
     UnitOfWork,
 };
 use orch_domain::{Run, RunStatus, TaskStatus};
+
+use super::retry_deletion;
 
 /// Scheduler decision plus the revisions of the records it observed. This
 /// helper validates that selection; it never chooses a different task or agent.
@@ -225,12 +228,10 @@ pub(super) fn reserve_remote(
     }
     if mode == Mode::Automatic
         && task_data.status == TaskStatus::Retrying
-        && let Some(retry) = unit.get_retry(&request.task_id)?
-        && retry.due_at > request.now_ms
+        && let Some((due_at, _)) = unit.retry_point(&request.task_id)?
+        && due_at > request.now_ms
     {
-        return Ok(ClaimResult::Refused(Refusal::RetryNotDue {
-            due_at: retry.due_at,
-        }));
+        return Ok(ClaimResult::Refused(Refusal::RetryNotDue { due_at }));
     }
     if crate::agent_service::AgentService::find_best_in(&task_data, vec![projection.clone()])
         .is_none()
@@ -270,7 +271,21 @@ pub(super) fn reserve_remote(
         ClaimedRunOutcome::Granted { lease, record } => (lease, record),
         ClaimedRunOutcome::Held(lease) => return Ok(ClaimResult::Refused(Refusal::Held(lease))),
     };
-    unit.delete_retry(&request.task_id)?;
+    // Only an automatic claim of a retrying task applied the wait above.
+    let gate = if mode == Mode::Automatic && task_data.status == TaskStatus::Retrying {
+        DeadlineGate::Elapsed
+    } else {
+        DeadlineGate::Bypassed
+    };
+    delete_claimed_retry(
+        unit,
+        &request.task_id,
+        RetryDeletionRoute::OutboundClaim,
+        gate,
+        &lease,
+        attempt,
+        request.now_ms,
+    )?;
     task_data.status = TaskStatus::InProgress;
     task_data.assignee = Some(request.agent_id);
     task_data.attempts = attempt;
@@ -281,6 +296,27 @@ pub(super) fn reserve_remote(
         run: Box::new(run),
         lease,
     })
+}
+
+/// Delete the claimed task's retry row and report it under this claim.
+fn delete_claimed_retry(
+    unit: &mut dyn UnitOfWork,
+    task: &str,
+    route: RetryDeletionRoute,
+    gate: DeadlineGate,
+    lease: &Lease,
+    attempt: u32,
+    at: i64,
+) -> Result<()> {
+    if let Some(lost) = retry_deletion::delete_retry(unit, task)? {
+        let operation = RetryOperation::Claim {
+            run: lease.run.clone(),
+            attempt,
+            epoch: lease.epoch,
+        };
+        retry_deletion::record(unit, task, lost, route, gate, operation, at)?;
+    }
+    Ok(())
 }
 
 pub(super) fn selected(
@@ -327,23 +363,19 @@ pub(super) fn reserve(
         return Ok(ClaimResult::Refused(Refusal::TaskUnavailable));
     }
     if mode == Mode::DueRetry {
-        let Some(retry) = unit.get_retry(&request.task_id)? else {
+        let Some((due_at, _)) = unit.retry_point(&request.task_id)? else {
             return Ok(ClaimResult::Refused(Refusal::NoRetry));
         };
-        if retry.due_at > request.now_ms {
-            return Ok(ClaimResult::Refused(Refusal::RetryNotDue {
-                due_at: retry.due_at,
-            }));
+        if due_at > request.now_ms {
+            return Ok(ClaimResult::Refused(Refusal::RetryNotDue { due_at }));
         }
     }
     if mode == Mode::Automatic
         && task_data.status == TaskStatus::Retrying
-        && let Some(retry) = unit.get_retry(&request.task_id)?
-        && retry.due_at > request.now_ms
+        && let Some((due_at, _)) = unit.retry_point(&request.task_id)?
+        && due_at > request.now_ms
     {
-        return Ok(ClaimResult::Refused(Refusal::RetryNotDue {
-            due_at: retry.due_at,
-        }));
+        return Ok(ClaimResult::Refused(Refusal::RetryNotDue { due_at }));
     }
     if crate::agent_service::AgentService::find_best_in(&task_data, vec![*agent_data]).is_none() {
         return Ok(ClaimResult::Refused(Refusal::AgentUnavailable));
@@ -387,7 +419,26 @@ pub(super) fn reserve(
         ClaimedRunOutcome::Held(lease) => return Ok(ClaimResult::Refused(Refusal::Held(lease))),
     };
     if matches!(mode, Mode::DueRetry | Mode::Automatic | Mode::Explicit) {
-        unit.delete_retry(&request.task_id)?;
+        let route = if mode == Mode::DueRetry {
+            RetryDeletionRoute::StandaloneDue
+        } else {
+            RetryDeletionRoute::LocalClaim
+        };
+        // An explicit claim and a todo task never applied the wait.
+        let gate = if mode != Mode::Explicit && task_data.status == TaskStatus::Retrying {
+            DeadlineGate::Elapsed
+        } else {
+            DeadlineGate::Bypassed
+        };
+        delete_claimed_retry(
+            unit,
+            &request.task_id,
+            route,
+            gate,
+            &lease,
+            attempt,
+            request.now_ms,
+        )?;
     }
     task_data.status = TaskStatus::InProgress;
     task_data.assignee = Some(request.agent_id);

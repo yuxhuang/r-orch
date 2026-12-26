@@ -3,6 +3,10 @@ mod retention;
 use super::*;
 use crate::container::diagnostic_fixture::Fixture;
 use crate::container::finish_spool::port::{DecisionContext, FinishPolicy, RetryObservation};
+use orch_core::store::attention::{
+    AttentionFacts, AttentionFilter, DeadlineGate, DiagnosticClass, RetryDeletionRoute,
+    RetryOperation,
+};
 use orch_core::{
     RunUsage,
     store::{leases::ClaimedRunOutcome, *},
@@ -724,4 +728,178 @@ async fn sqlite_permanent_failure_finish_preserves_previously_observed_usage() {
     drop(view);
     owner.shutdown().await.unwrap();
     fixture.sqlite.as_ref().unwrap().close().await.unwrap();
+}
+
+// ── Retry deletion reports ──
+
+/// The plain fake keeps every text inline, so length alone decides there.
+const REPORT_STORES: [(&str, DiagnosticClass); 3] = [
+    ("memory", DiagnosticClass::UnverifiedBudget),
+    ("file", DiagnosticClass::UnverifiedExternal),
+    ("sqlite", DiagnosticClass::UnverifiedExternal),
+];
+
+async fn put_long_retry(storage: &dyn Storage, task: &'static str) {
+    storage
+        .transaction(caller(), Lane::Entities, move |u| {
+            u.put_retry(&orch_core::store::retries::Retry {
+                task: task.into(),
+                attempt: 2,
+                due_at: 5000,
+                error: "x".repeat(65_537),
+            })
+        })
+        .await
+        .unwrap();
+}
+
+async fn reports(storage: &dyn Storage) -> Vec<(i64, AttentionFacts)> {
+    storage
+        .read(caller())
+        .await
+        .unwrap()
+        .read_attention_page(AttentionFilter::All, None, 1000)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|row| (row.opened_at, row.facts))
+        .collect()
+}
+
+fn report(
+    task: &str,
+    route: RetryDeletionRoute,
+    class: DiagnosticClass,
+    record: &FinishRecord,
+) -> AttentionFacts {
+    AttentionFacts::RetryDiagnosticDeleted {
+        task: task.into(),
+        route,
+        due_at: 5000,
+        gate: DeadlineGate::NotApplicable,
+        class,
+        operation: RetryOperation::Finish {
+            run: record.run.clone(),
+            epoch: Some(record.epoch),
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_live_closure_reports_the_unproved_retry_it_deletes_once() {
+    for (kind, class) in REPORT_STORES {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        put_long_retry(s, "task").await;
+        close_ended(s, caller(), r.clone()).await.unwrap();
+        let expected = vec![(
+            r.policy.now_ms,
+            report("task", RetryDeletionRoute::LiveFinish, class, &r),
+        )];
+        assert_eq!(reports(s).await, expected, "{kind}");
+        close_ended(s, caller(), r).await.unwrap();
+        assert_eq!(reports(s).await, expected, "{kind}: replay");
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recovered_closure_reports_under_its_own_route_and_rolls_back_whole() {
+    for (kind, class) in REPORT_STORES {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        put_long_retry(s, "task").await;
+        let close = |fail: bool| {
+            s.transaction(caller(), Lane::Entities, move |u| {
+                let Some(Record {
+                    entity: Entity::Run(run),
+                    ..
+                }) = u.get(EntityKind::Run, "run")?
+                else {
+                    panic!("run")
+                };
+                let lease = u.get_lease("task")?;
+                close_recovered(u, &run, lease.as_ref(), "1970-01-01T00:00:02.000Z")?;
+                if fail {
+                    Err(StoreError::CounterExhausted)
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        assert!(close(true).await.is_err());
+        assert_eq!(reports(s).await, vec![], "{kind}");
+        let view = s.read(caller()).await.unwrap();
+        assert!(view.read_retry("task").await.unwrap().is_some(), "{kind}");
+        drop(view);
+        close(false).await.unwrap();
+        assert_eq!(
+            reports(s).await,
+            vec![(
+                2000,
+                report("task", RetryDeletionRoute::RecoveredFinish, class, &r),
+            )],
+            "{kind}"
+        );
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finish_that_fails_dependents_reports_their_unproved_retries() {
+    for (kind, class) in REPORT_STORES {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let mut r = seed(s).await;
+        r.policy.max_attempts = 1;
+        r.policy.retry = None;
+        s.transaction(caller(), Lane::Entities, |u| {
+            let row = u.get(EntityKind::Task, "task")?.expect("task");
+            let Entity::Task(mut task) = row.entity else {
+                panic!("task")
+            };
+            task.max_attempts = 1;
+            u.update(Entity::Task(task), row.revision)?;
+            let mut dependent = orch_core::test_support::make_task();
+            dependent.id = "dependent".into();
+            dependent.status = TaskStatus::Todo;
+            dependent.depends_on = vec!["task".into()];
+            u.create(Entity::Task(Box::new(dependent)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        put_long_retry(s, "dependent").await;
+        let out = finish_once(s, caller(), r.clone()).await.unwrap();
+        assert!(matches!(out, FinishOutcome::Finished(_)), "{kind}");
+        assert_eq!(
+            reports(s).await,
+            vec![(
+                r.policy.now_ms,
+                report("dependent", RetryDeletionRoute::LiveFinish, class, &r),
+            )],
+            "{kind}"
+        );
+        assert_eq!(
+            s.read(caller())
+                .await
+                .unwrap()
+                .read_retry("dependent")
+                .await
+                .unwrap(),
+            None,
+            "{kind}"
+        );
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
 }
