@@ -1,0 +1,1 @@
+The inactive protocol 3 reply code also answers `task.definition.get` and `agent.definition.get` over stored rows, with the authored fields and digest of protocol 2 and within the same 96 MiB bound as the other reads. Protocol 2 is unchanged.

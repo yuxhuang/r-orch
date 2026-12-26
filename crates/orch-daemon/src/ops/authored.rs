@@ -554,10 +554,10 @@ fn invalid(message: &str) -> ErrorBody {
     ErrorBody::new(ErrorCode::InvalidArguments, message, Execution::NotExecuted)
 }
 
-fn task_authored(task: &Task) -> Value {
+pub(super) fn task_authored(task: &Task) -> Value {
     json!({"title":task.title,"description":task.description,"priority":task.priority,"labels":task.labels})
 }
-fn agent_authored(agent: &orch_domain::Agent) -> Value {
+pub(super) fn agent_authored(agent: &orch_domain::Agent) -> Value {
     let mut value = json!({"name":agent.name,"adapter":agent.adapter,"config":agent.config});
     if let Some(role) = &agent.role {
         value["role"] = json!(role);
