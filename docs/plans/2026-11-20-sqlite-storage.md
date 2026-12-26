@@ -1169,6 +1169,45 @@ external rows need the new reference reader. This reference-only encoding does
 not migrate production files. R97's SQLite blob integration remains with its
 adapter; the shared round trip alone does not prove that backing.
 
+### T17 project config reads (E576)
+
+The [spec's Q1–Q5 contract](../specs/2026-11-20-sqlite-storage.md#project-config-reads-and-edits)
+accompanies the first inactive project config reader for #1091. Rows 27 and 28 are `config.get`
+and `config.definition.get`. Row 33 (`ui.bootstrap`) remains separate.
+
+The frozen rows 27–28 call authorization before opening one project snapshot. The typed projection
+covers 20 known leaves and their seven parents. Both reads use the same cap resolver as admission.
+The leaf, its parent and the definition expose effective six for omission and explicit six alike.
+The frozen reply shapes have no default marker. For an explicitly uncapped project, the config
+reply carries a present null. Row 33 still needs the agreed representation of uncapped and default.
+
+The synthetic cases in `crates/orch-daemon/tests/config_reply.rs` cover typed values and defaults,
+parent shapes, omitted values, legacy and native key refusals, stored damage, authorization before
+read, project isolation and one snapshot. `the_agent_limit_is_the_one_admission_applies` checks
+absence, explicit values and stored null through all three config views. The definition assertions
+compare the SHA-256 digest with the exact decoded document bytes. The lower-size framing case
+compares the reassembled payload. The exact-ceiling cases check framing and named refusal above
+the ceiling. Inspect their hosted admission and duration. These references describe the assertions
+in the freeze.
+
+Before first use:
+
+1. Prove the served T18/T24 caller and project binding, stale and cross-project refusals, Outbox
+   and socket delivery, the CLI text and JSON paths and full reassembly through flush. Retain the
+   named test for unknown keys and the digest check over the decoded document. Complete the
+   independent ceiling payload comparison and establish a pre-encoding memory bound or obtain
+   an explicit SR-2 disposition. Final encoded size alone leaves the earlier allocation unbounded
+   by the reply ceiling.
+2. Mark the effective default where the client supports it. Keep the shared resolver and the agreed
+   uncapped representation in the separate row 33 work.
+3. Before enabling apply, prove provenance, explicit write intent and compare-and-set behavior
+   for unchanged reads, unrelated edits, explicitly setting six, clearing to the default and
+   round-tripping an explicitly uncapped project. Check that unknown keys and direct parent
+   assignments are refused by name and that legacy data and the original file survive.
+
+Keep #1091, #1377 and the served-route, activation and first-use holds open. Renew independent
+review for the combined change before config readiness and qualify the actual merge.
+
 ### T22 prune qualification
 
 The spec and plan are the first commit of this slice. The subsequent storage changes qualify the dormant
@@ -4086,7 +4125,7 @@ format), CHANGELOG, ADR 0017, ADR 0023, `docs/decisions/README.md`.
   what each answer does not settle. An answer is not a proof, a review or a delivery.
 - Four importer points from 2026-11-22 still use their drafted defaults: T21-C1, T21-C2, T21-X1 and
   T21-X2 (spec record J). PR 158 supplied the text for the initial caller. The owner answered T21-O1 on
-  2026-12-26. Its implementation and proof are tracked below.
+  2026-12-26. PR 1373 implemented it on `main`. The evidence and open first-use work are tracked below.
 - Permission to use the live copy for T4c (AP8) remains a separate owner decision.
 - The owner deferred the numbers and results of AP13 (T4b) with the measurement on 2026-11-21
   (the spec's record I). They are outside the 1.1 gate.
@@ -4188,8 +4227,8 @@ each. It also corrects three statements of the spec and one of ADR 0017 decision
 for an empty `config.yml` (the spec's fact F18).
 
 The first four points from 2026-11-22 (T21-C1, T21-C2, T21-X1 and T21-X2) still use the drafted
-defaults, which keep their existing stops. The fifth, T21-O1, was decided on 2026-12-26. Its amendment
-is recorded in R65, R70 and record J before implementation and ships with the corresponding code.
+defaults, which keep their existing stops. The fifth, T21-O1, was decided on 2026-12-26. PR 1373
+landed the amendment to R65, R70 and record J with the corresponding implementation.
 
 What follows for T21, and nothing here is built by this text:
 
@@ -4222,37 +4261,53 @@ The spec describes the reachable offline command under "Offline importer first c
 
 ### T21-O1 effective agent limit
 
-The owner set the 1.1 default at six for any project without a stored cap. The current reachable
-`orch import` writes `run_cap = 6` for a missing source key. With T21-O1, the same input will leave
-the row absent and the report will say in `run_cap_default` that six is the default. Explicit valid
-settings are copied exactly. The limit is on runs on this machine, as in 1.0: a run on a peer machine
-takes no place under it and is never refused by it. An unfinished import that already stored the
-synthesized row is refused on resume and in a dry run, before any write; the owner starts again into
-a new destination.
-The private docs parent and implementation ship in one PR with independent code and defensive importer
-reviews. The PR must call out the reachable behavior change, record rollback and verification limits,
-and use "not run locally" for the affected tests. A code rollback restores the old import behavior for
-subsequent invocations. It leaves retained destination rows as they are, and the untouched source
-remains the 1.0 rollback path (R136).
+The owner's 2026-12-26 ruling is implemented on `main` by
+[PR 1373](https://github.com/yuxhuang/r-orch/pull/1373) (`af5c46ae`). Before that change,
+`orch import` stored `run_cap = 6` when the source omitted `scheduling.max_concurrent_agents`.
+The importer now leaves the row absent and reports `run_cap: 6` with `run_cap_default: true` as
+dedicated fields, with no problem class for the omission. An explicit valid setting, including six,
+is copied exactly and reports `run_cap_default: false`. When an unfinished destination holds a cap
+that the source leaves unset, resume and its dry run refuse before writing. The
+[recovery runbook](../RUNBOOK.md#resume-refuses-a-stored-agent-limit-that-the-source-does-not-set)
+describes how to start again into a new destination. Rolling back the code restores the old import
+behavior for subsequent invocations. Retained destination rows keep their values, and the original
+source remains the 1.0 rollback path (R136).
 
-Implementation and Linux evidence due:
+The shared `orch-engine::run_cap` resolver supplies six for an absent row in both imported and new
+1.1 projects, honors a stored cap and refuses a damaged value. The inactive stored scheduler reads
+the cap in its selection snapshot and rechecks it on the writer. Local lifecycle admission,
+including retry starts, checks the cap on the claiming writer. The coordinator's worker bound uses
+the same resolver, and the inactive assembly no longer sizes launch permits from the 1.0 setting.
+The cap counts local runs only. The scheduler checks the reservation for a held peer claim before
+looking up its agent row, and the outbound claim admits peer runs independently of the local cap.
+The 1.0 file daemon keeps its existing limit.
 
-1. Trace the effective limit through stored scheduler admission and claim, lifecycle start, coordinator,
-   retry and outbound paths, including any other path that can start work. Use one resolver at authoritative
-   admission. Check for any earlier scheduling or worker limit that would silently cap a stored 12 at six.
-   Preserve 1.0 behavior and existing refusals for damaged settings.
-2. For the C-V14 inputs, prove absent storage and the `run_cap_default` report field without a
-   problem class. Compare with explicit 2, 6 and 12, including explicit six versus an absent row. Check report
-   parity, retained hashes and positions, ledger accounting, unchanged-source resume and completed replay.
-   Protect previously imported rows and source bytes. Keep unrelated settings and refusal expectations.
-3. At the admission boundary, prove room at five and refusal at six when unset, room at eleven and
-   refusal at twelve for an explicit twelve, and equivalent behavior at an explicit lower limit. Include
-   malformed settings and project isolation. Count local runs only: a held peer run uses no place, and
-   a full limit refuses no peer run, the outbound claim included. Use storage-level evidence or inspection for the
-   nothing-given-out assertion. Hosted CI is the first counted execution. No dispatch execution.
-4. T17 rows 27, 28 and 33 follow T21-O1. Config reads of `scheduling.max_concurrent_agents` and
-   `ui.bootstrap.max_concurrent` use the same resolved number and identify the default where supported.
-   Separate T17 work owns those handlers and their proofs. Prior partial B evidence does not qualify the rows.
+The tests on `main` cover the following behavior.
+
+1. `import_reader_full_caller::c_v1_v7_v8_v14_defaults_and_explicit_caps_are_persisted` covers the
+   C-V14 missing-key inputs and explicit 2, 6 and 12, including dry-run report parity, the stored
+   row and preservation of the source. `import_offline::written_agent_limit_recovery_finishes_after_an_early_and_a_late_stop`
+   covers retained-cap refusal and new-destination recovery at early and late stops. The
+   [first offline caller evidence](#t21-first-offline-caller-slice) records the separate retained
+   hash, ordering and replay checks.
+2. `start_holds_six_when_no_limit_is_stored_and_the_stored_limit_otherwise` checks room one below
+   each limit and refusal at the limit, with another project's setting present. Resolver tests
+   cover malformed values. The stored scheduler tests cover snapshot selection and writer recount,
+   and the lifecycle tests cover outbound admission under a full local cap.
+   `a_held_peers_run_leaves_the_stored_scheduler_its_local_place` covers the collision case: a
+   matching peer reservation takes precedence over a local agent row with the same ID. The test
+   inserts that row before its first snapshot.
+
+[Issue 1377](https://github.com/yuxhuang/r-orch/issues/1377) remains open. Before enabling this path,
+add a storage-only case with the peer reservation held and no matching agent row. Exercise snapshot selection
+and writer recheck, show that the peer leaves the local place free, and retain the collision case.
+Use storage or inspection for the nothing-given-out assertion. Hosted CI is the first counted
+execution. No dispatch execution. Also clarify the local-only wording in
+[the import reader compatibility notes](../internal/import-reader-compatibility.md).
+
+T17 rows 27, 28 and 33 retain their own read proofs and first-use gates. Their handlers must use
+the shared resolver for `scheduling.max_concurrent_agents` and `ui.bootstrap.max_concurrent` and
+identify the default where supported. Prior partial B evidence does not qualify the rows.
 
 T21-O1 grants no credit for activation, cutover or first use.
 
@@ -4328,8 +4383,9 @@ its tests calls it, and there is still no `orch import` command.
   documents are refused under `documents` without that statement; the mapping is merged over a private copy
   of 1.0's defaults that no later default changes. A key the defaults do not hold is noted as `unknown_config`
   by its bounded dotted path, its value never reported, and the compact JSON of those keys above 65,536 bytes
-  is refused under `legacy_config_bytes`. Before T21-O1, the report carries the merged `run_cap` (6 when
-  the file omits it, with a `config_default` note about the 1.0 default). The report also carries
+  is refused under `legacy_config_bytes`. The pre-T21-O1 report carried the merged `run_cap` and used a
+  `config_default` note for omission. The current report uses the dedicated fields described under
+  [T21-O1 effective agent limit](#t21-o1-effective-agent-limit). The report also carries
   `preapproval_requires_confirmation`, true when an
   agent is `auto` or inherits an `auto` project default. That flag, with its note, is a preview: input never
   grants trust (R93, R133), and nothing sets a policy.
@@ -4382,7 +4438,7 @@ This is documentation reconciliation, not full T21 acceptance, cutover or releas
 | Surface | As built | Source / focused verification target |
 |---|---|---|
 | CLI and facade | Container-less, owner-only, no daemon startup; `--yes` confirms implicit trust; `--memory-limit-bytes` selects an invocation-local limit, default 1 GiB | `orch-cli/src/commands/import.rs`, `orch-daemon/src/import.rs`; `import_offline`, `import_full_family` |
-| Native settings | Compact JSON dotted leaves; only `run_cap` represents the legacy concurrent-agent setting. At the pre-T21-O1 baseline the importer materializes six for an omitted limit. Unknown keys remain inert in `legacy.config`. An absent prompt is a null parent row, and a present object has only present known child rows | `orch-infra/src/import/preflight/compatibility.rs`; `import_reader_full_caller::known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert` |
+| Native settings | Compact JSON dotted leaves; only `run_cap` represents the legacy concurrent-agent setting. Since PR 1373, an omitted limit leaves no row (the pre-T21-O1 baseline stored six). Unknown keys remain inert in `legacy.config`. An absent prompt is a null parent row, and a present object has only present known child rows | `orch-infra/src/import/preflight/compatibility.rs`; `import_reader_full_caller::known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert` |
 | Source order and resume | Five indexed families retain dense source ranks; additions must preserve retained hashes, values and ranks. Adding an unlisted identity before a retained unlisted identity refuses rather than reorders it. Baseline and prefix checks impose additional conditions | `orch-infra/src/import/mod.rs` (`ImportInventory`), `preflight/check.rs`, `sqlite/storage/import_batch.rs`; `import_reader_full_caller` |
 | Remaining source families | Teams, Runs, staged Tasks, state recovery, events and attachments have bounded checkpoint paths and final validation | `orch-cli/tests/import_full_family/`, `import_native_teams.rs` |
 | Completion and replay | Final transaction validates its own writes; writer drain, durability and full destination verification precede pointer publication. A healthy replay repairs only a missing pointer; it does not reimport added source rows or reset policy | `orch-daemon/src/import.rs`, `orch-infra/src/import/completion.rs`; `import_full_family::completion` |
