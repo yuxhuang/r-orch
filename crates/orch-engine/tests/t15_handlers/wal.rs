@@ -3,18 +3,22 @@
 //! between: 64 MiB less one byte is answered in the adapter's place.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use orch_core::clock::Clock;
 use orch_core::store::wal::{CheckpointCall, WalStore};
-use orch_core::store::{Lane, StorageExt};
+use orch_core::store::{self, Lane, StorageExt, StoreError};
 use orch_engine::maintenance::driver::Driver;
+use orch_engine::maintenance::handlers::DueTimes;
 use orch_engine::maintenance::jobs::wal::SIZE_TRIGGER_BYTES;
 use orch_engine::maintenance::timer::Job;
-use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+use orch_infra::sqlite::test_support::CommitFault;
+use orch_infra::sqlite::{ConnectionRole, DueJob, DueTimeStore, Synchronous, open_connection};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use super::support::*;
 
@@ -180,37 +184,275 @@ fn starting(stored: BTreeMap<Job, i64>) -> Driver {
     Driver::with_defaults(stored, BTreeMap::from([(Job::CheckpointWal, T0)]))
 }
 
+/// The real SQLite deadline store, with observation at the handler boundary.
+struct SqliteWalDue {
+    observed: Arc<Due>,
+    database: DueTimeStore,
+    stop_on_error: Option<CancellationToken>,
+    /// Model a lost reply to the handler after SQLite settles the write.
+    lose_next_ack: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl DueTimes for SqliteWalDue {
+    async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+        assert_eq!(job, Job::CheckpointWal);
+        self.observed.attempt(job, due_at).await?;
+        let result = self.database.save(DueJob::CheckpointWal, due_at).await;
+        let result = if result.is_ok() && self.lose_next_ack.swap(false, Ordering::SeqCst) {
+            Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic lost WAL save acknowledgement",
+            )))
+        } else {
+            result
+        };
+        if let Err(error) = &result {
+            *lock(&self.error) = Some(error.to_string());
+            if let Some(stop) = &self.stop_on_error {
+                stop.cancel();
+            }
+        } else {
+            self.observed.confirm(job, due_at);
+        }
+        result
+    }
+}
+
+/// Load successfully before constructing a driver. Only a missing WAL row
+/// lets the driver's default supply its first deadline.
+async fn loaded_wal_driver(real: &Real) -> (Wired, Driver) {
+    let (wired, driver, _) = wal_driver(real, false, false).await;
+    (wired, driver)
+}
+
+async fn wal_driver(
+    real: &Real,
+    stop_on_error: bool,
+    lose_ack: bool,
+) -> (Wired, Driver, Arc<SqliteWalDue>) {
+    let database = real.storage.due_times(owner()).unwrap();
+    let stored: BTreeMap<_, _> = database
+        .load()
+        .await
+        .unwrap()
+        .get(&DueJob::CheckpointWal)
+        .map(|&due| (Job::CheckpointWal, due))
+        .into_iter()
+        .collect();
+    let driver = starting(stored.clone());
+    let mut wired = Wired::new(real, stored);
+    let due = Arc::new(SqliteWalDue {
+        observed: wired.due.clone(),
+        database,
+        stop_on_error: stop_on_error.then(|| wired.stop.clone()),
+        lose_next_ack: AtomicBool::new(lose_ack),
+        error: Mutex::default(),
+    });
+    wired.handlers.due = due.clone();
+    (wired, driver, due)
+}
+
+fn wal_row(due: i64, revision: i64) -> String {
+    format!("[Text(\"maintenance/wal.checkpoint\"), Text(\"{due}\"), Integer({revision})]")
+}
+
 #[tokio::test]
-async fn a_database_with_no_stored_time_is_checkpointed_at_the_start_by_its_default() {
-    let real = Real::new();
+async fn wal_deadline_survives_reopen_without_skipping_or_repeating_a_checkpoint() {
+    let real = Real::with_manual_clock();
     real.settle_log().await;
-    let wired = Wired::new(&real, BTreeMap::new());
+    let job = Job::CheckpointWal;
     let recorded = Recorded::default();
     let _guard = tracing::subscriber::set_default(recorded.clone());
-    let started = real.clock.now_ms();
-    wired
-        .run(starting(BTreeMap::new()), async {
-            until("a confirmed call", || {
-                wired.due.stored(Job::CheckpointWal).is_some()
+    let first_due = T0 + PERIOD;
+    let second_due = first_due + PERIOD;
+    let third_due = second_due + PERIOD;
+
+    {
+        let (wired, driver) = loaded_wal_driver(&real).await;
+        assert_eq!(wired.due.stored(job), None);
+        let stopped = wired
+            .run(driver, async {
+                assert_eq!(wired.due.wait_for_save(job, None).await, first_due);
             })
             .await;
-        })
-        .await;
-    assert_eq!(recorded.triggers(), ["timer"]);
-    assert_eq!(real.frames(), 0);
-    assert_next_timer(&wired, started);
+        assert_eq!(stopped.due[&job], first_due);
+        assert_eq!(wired.log.answered(), 1);
+    }
+    real.clock.advance(PERIOD - 1);
 
-    // The next start has the stored time, which the default does not replace.
-    let stored = lock(&wired.due.stored).clone();
-    let next = Wired::new(&real, stored.clone());
-    let stopped = next
-        .run(starting(stored.clone()), async {
-            until("three looks", || next.log.sampled() >= 3).await;
-        })
-        .await;
-    assert!(lock(&next.log.calls).is_empty());
-    assert!(next.due.of(Job::CheckpointWal).is_empty());
-    assert_eq!(stopped.due, stored);
+    let (real, rows) = real.reopen_reading_due().await;
+    assert_eq!(rows, [wal_row(first_due, 1)]);
+    {
+        let (wired, driver) = loaded_wal_driver(&real).await;
+        assert_eq!(wired.due.stored(job), Some(first_due));
+        let stopped = wired
+            .run(driver, async {
+                until("a pre-deadline look", || wired.log.sampled() >= 2).await;
+            })
+            .await;
+        assert!(lock(&wired.log.calls).is_empty());
+        assert!(wired.due.of(job).is_empty());
+        assert_eq!(stopped.due[&job], first_due);
+    }
+    real.clock.advance(1);
+
+    let real = real.reopen().await;
+    {
+        let (wired, driver) = loaded_wal_driver(&real).await;
+        let stopped = wired
+            .run(driver, async {
+                assert_eq!(
+                    wired.due.wait_for_save(job, Some(first_due)).await,
+                    second_due
+                );
+            })
+            .await;
+        assert_eq!(wired.log.answered(), 1);
+        assert_eq!(wired.due.of(job), [(first_due, second_due)]);
+        assert_eq!(stopped.due[&job], second_due);
+    }
+
+    let (real, rows) = real.reopen_reading_due().await;
+    assert_eq!(rows, [wal_row(second_due, 2)]);
+    {
+        let (wired, driver) = loaded_wal_driver(&real).await;
+        let stopped = wired
+            .run(driver, async {
+                until("a look after the deadline was advanced", || {
+                    wired.log.sampled() >= 2
+                })
+                .await;
+            })
+            .await;
+        assert!(lock(&wired.log.calls).is_empty());
+        assert!(wired.due.of(job).is_empty());
+        assert_eq!(stopped.due[&job], second_due);
+    }
+
+    real.settle_log().await;
+    real.fill_to(TRIGGER_FRAMES).await;
+    real.clock.advance(PERIOD);
+    {
+        let (wired, driver) = loaded_wal_driver(&real).await;
+        let stopped = wired
+            .run(driver, async {
+                assert_eq!(
+                    wired.due.wait_for_save(job, Some(second_due)).await,
+                    third_due
+                );
+            })
+            .await;
+        assert_eq!(stopped.due[&job], third_due);
+        assert_eq!(wired.log.answered(), 1);
+        assert_eq!(lock(&wired.log.samples)[0].1, Some(SIZE_TRIGGER_BYTES));
+    }
+    let real = real.reopen().await;
+    let (wired, _) = loaded_wal_driver(&real).await;
+    assert_eq!(wired.due.stored(job), Some(third_due));
+    assert_eq!(recorded.triggers(), ["timer", "timer", "size"]);
+}
+
+#[tokio::test]
+async fn wal_save_with_hidden_commit_outcome_requires_acknowledgement_and_allows_exact_retry() {
+    let next_due = T0 + PERIOD;
+    for (fault, committed, expected_error) in [
+        (
+            CommitFault::RolledBackUnknown,
+            false,
+            "daemon write did not commit",
+        ),
+        (
+            CommitFault::CommittedUnknown,
+            true,
+            "synthetic lost WAL save acknowledgement",
+        ),
+    ] {
+        let real = Real::with_manual_clock();
+        real.settle_log().await;
+        {
+            let (wired, driver, due) = wal_driver(&real, true, committed).await;
+            real.control.arm(fault).unwrap();
+            let stopped = wired
+                .run(driver, async {
+                    until("the save error", || lock(&due.error).is_some()).await;
+                })
+                .await;
+            assert!(lock(&due.error).as_ref().unwrap().contains(expected_error));
+            assert_eq!(wired.due.of(Job::CheckpointWal), [(T0, next_due)]);
+            assert_eq!(wired.due.stored(Job::CheckpointWal), None);
+            assert_eq!(stopped.due[&Job::CheckpointWal], T0);
+            assert_eq!(wired.log.answered(), 1);
+        }
+
+        let (real, rows) = real.reopen_reading_due().await;
+        assert_eq!(
+            rows,
+            committed
+                .then(|| wal_row(next_due, 1))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        {
+            let (wired, _, _) = wal_driver(&real, false, false).await;
+            assert_eq!(
+                wired.due.stored(Job::CheckpointWal),
+                committed.then_some(next_due)
+            );
+            wired
+                .handlers
+                .due
+                .save(Job::CheckpointWal, next_due)
+                .await
+                .unwrap();
+            assert_eq!(wired.due.of(Job::CheckpointWal), [(T0, next_due)]);
+            assert_eq!(wired.due.stored(Job::CheckpointWal), Some(next_due));
+        }
+        let (real, rows) = real.reopen_reading_due().await;
+        assert_eq!(rows, [wal_row(next_due, 1)]);
+        let (wired, driver) = loaded_wal_driver(&real).await;
+        let stopped = wired
+            .run(driver, async {
+                until("a look after the acknowledged retry", || {
+                    wired.log.sampled() >= 2
+                })
+                .await;
+            })
+            .await;
+        assert!(lock(&wired.log.calls).is_empty());
+        assert!(wired.due.of(Job::CheckpointWal).is_empty());
+        assert_eq!(stopped.due[&Job::CheckpointWal], next_due);
+    }
+}
+
+#[tokio::test]
+async fn wal_driver_retries_a_refused_save_at_the_same_timestamp_without_another_checkpoint() {
+    let real = Real::with_manual_clock();
+    real.settle_log().await;
+    let next_due = T0 + PERIOD;
+    {
+        let (wired, driver, due) = wal_driver(&real, false, false).await;
+        real.control.arm(CommitFault::RolledBackUnknown).unwrap();
+        let stopped = wired
+            .run(driver, async {
+                assert_eq!(
+                    wired.due.wait_for_save(Job::CheckpointWal, None).await,
+                    next_due
+                );
+            })
+            .await;
+        assert!(
+            lock(&due.error)
+                .as_ref()
+                .unwrap()
+                .contains("daemon write did not commit")
+        );
+        assert_eq!(wired.due.of(Job::CheckpointWal), [(T0, next_due); 2]);
+        assert_eq!(stopped.due[&Job::CheckpointWal], next_due);
+        assert_eq!(wired.log.answered(), 1);
+    }
+    let (_, rows) = real.reopen_reading_due().await;
+    assert_eq!(rows, [wal_row(next_due, 1)]);
 }
 
 #[tokio::test]
