@@ -271,10 +271,17 @@ impl RetryReader<'_> {
         row: &Raw,
         admit_row: &mut impl FnMut() -> Result<()>,
     ) -> Result<bool> {
-        let (_, Stored::Blob(blob)) = self.parse_document(row)? else {
+        let (_, Stored::Blob(blob)) = Self::parse_document(row)? else {
             return Ok(false);
         };
-        self.walk_chunks(&row.task, blob.bytes, |_| admit_row())?;
+        Self::walk_chunks(
+            self.conn,
+            self.project,
+            self.split,
+            &row.task,
+            blob.bytes,
+            |_| admit_row(),
+        )?;
         Ok(true)
     }
 }
