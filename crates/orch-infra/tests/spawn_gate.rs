@@ -848,6 +848,17 @@ fn assert_held_left_runs(crates: &Path) {
     );
 }
 
+const JOINED_IMPORT: &str = "orch-cli/tests/import_full_family/consumer.rs";
+const JOINED_IMPORT_TEST: &str = concat!(
+    "#[tokio::test] async fn ",
+    "a_resumed_import_is_read_by_the_joined_owner_with_dispatch_still_off()",
+);
+const LEGACY_RUNS: &str = "orch-cli/tests/import_full_family/legacy_runs.rs";
+const UNFINISHED_AT: &str = concat!(
+    "pub(super) fn unfinished_at(",
+    "root: &Path, destination: &Path, import: impl FnOnce() -> Value,) -> Value",
+);
+
 // Observation paths through the real SQLite assembly. These grant no
 // constructor exception and are independent of BORROWERS.
 const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
@@ -998,6 +1009,48 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
         "start(",
         1,
         1,
+    ),
+    // The resume fixture reaches the importer and Python through shared helpers.
+    (
+        JOINED_IMPORT,
+        JOINED_IMPORT_TEST,
+        "NativeRuntime::build(",
+        1,
+        1,
+    ),
+    (JOINED_IMPORT, JOINED_IMPORT_TEST, "unfinished(", 1, 1),
+    (JOINED_IMPORT, JOINED_IMPORT_TEST, "run(", 2, 2),
+    (JOINED_IMPORT, JOINED_IMPORT_TEST, "all_rows(", 4, 4),
+    (
+        LEGACY_RUNS,
+        "pub(super) fn unfinished(root: &Path, args: &[&str]) -> Value",
+        "unfinished_at(root, &destination, ||",
+        1,
+        1,
+    ),
+    (
+        LEGACY_RUNS,
+        "pub(super) fn unfinished(root: &Path, args: &[&str]) -> Value",
+        "run(root, &arguments, 1)",
+        1,
+        1,
+    ),
+    (
+        LEGACY_RUNS,
+        "pub(super) fn run(root: &Path, args: &[&str], exit: i32) -> Value",
+        "Command::new(",
+        1,
+        2,
+    ),
+    (LEGACY_RUNS, UNFINISHED_AT, "Command::new(", 1, 2),
+    (LEGACY_RUNS, UNFINISHED_AT, "sql(", 2, 2),
+    (LEGACY_RUNS, UNFINISHED_AT, "import()", 1, 1),
+    (
+        "orch-cli/tests/import_full_family/completion.rs",
+        "pub(super) fn all_rows(db: &Path) -> Value",
+        "Command::new(",
+        1,
+        10,
     ),
 ];
 
