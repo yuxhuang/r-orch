@@ -403,62 +403,15 @@ async fn terminal_outcomes_and_diagnostics_survive_consumption_and_discard() {
 }
 
 #[cfg(test)]
-mod parser_tests {
+mod suppressed_usage_tests {
     use super::*;
-    use orch_core::adapter::{Adapter, ExecuteParams};
-    use orch_core::process::{EnvInheritance, ExitOutcome};
-    use orch_core::test_support::{FakeProcessManager, FixedClock};
-    use orch_domain::RunEventType;
-    use orch_infra::adapters::OpenCodeAdapter;
+    use orch_domain::{RunEventType, TokenUsage};
 
-    async fn open_code(entry: Entry, code: i32, records: &[Value], cutoff: bool) -> Ran {
-        let lines: Vec<_> = records.iter().map(Value::to_string).collect();
-        run_stream(entry, Some(PRIOR), false, |h, feed| {
-            let processes = FakeProcessManager::new()
-                .with_pid(4242)
-                .with_stdout_lines(&lines)
-                .with_exit(ExitOutcome {
-                    code: Some(code),
-                    signal: None,
-                });
-            let adapter =
-                OpenCodeAdapter::new(Arc::new(processes)).with_clock(Arc::new(FixedClock::new()));
-            let params = ExecuteParams {
-                prompt: "synthetic usage".into(),
-                system_prompt: None,
-                workspace: "/synthetic/workspace".into(),
-                env: Default::default(),
-                inherit_env: EnvInheritance::WithoutSecrets,
-                config: Default::default(),
-                cancel: Default::default(),
-            };
-            let stream = match entry {
-                Entry::Items => {
-                    adapter
-                        .execute_observing_items(params, feed.clone())
-                        .unwrap()
-                        .1
-                }
-                Entry::Events => adapter
-                    .execute_observing(params, feed.clone())
-                    .unwrap()
-                    .events
-                    .map(|item| item.map(|event| (event, None)))
-                    .boxed(),
-            };
-            let orchestrator = h.orchestrator.clone();
-            stream
-                .inspect(move |_| {
-                    if cutoff {
-                        orchestrator
-                            .inner
-                            .shutting_down
-                            .store(true, Ordering::SeqCst);
-                    }
-                })
-                .boxed()
-        })
-        .await
+    fn exit_failure(code: i32) -> Step {
+        Step::Fail(AdapterError::new(
+            format!("OpenCode process exited with code {code}"),
+            Some(code),
+        ))
     }
 
     #[tokio::test]
@@ -471,9 +424,14 @@ mod parser_tests {
         });
 
         for (code, task_status) in [(0, TaskStatus::Done), (1, TaskStatus::Retrying)] {
-            let records = [step.clone()];
-            let before = open_code(Entry::Events, code, &records, false).await;
-            let after = open_code(Entry::Items, code, &records, false).await;
+            let ending: Vec<_> = (code != 0)
+                .then(|| exit_failure(code))
+                .into_iter()
+                .collect();
+            let before = run(Entry::Events, Some(PRIOR), ending.clone(), false).await;
+            let mut steps = vec![Step::Dropped(step.clone())];
+            steps.extend(ending);
+            let after = run(Entry::Items, Some(PRIOR), steps, false).await;
             assert_eq!(before.records, after.records, "exit {code}");
             assert!(after.events.is_empty());
             assert_eq!(after.applied, 0);
@@ -497,42 +455,65 @@ mod parser_tests {
         for code in [0, 1] {
             for diagnostic in [None, Some("HTTP 401 unauthorized")] {
                 for recovered in [false, true] {
-                    let mut failure = json!({
-                        "type": "step_finish",
-                        "model": "synthetic/failed-wrapper",
-                        "part": {
-                            "reason": "error", "detail": "first provider diagnostic",
-                            "tokens": {"input": 3, "output": 0}
-                        }
+                    let mut part = json!({
+                        "reason": "error", "detail": "first provider diagnostic",
+                        "tokens": {"input": 3, "output": 0}
                     });
                     if let Some(message) = diagnostic {
-                        failure["part"]["message"] = json!(message);
-                        failure["part"]["error"] = json!(message);
+                        part["message"] = json!(message);
+                        part["error"] = json!(message);
                     }
-                    let mut records = vec![
-                        json!({"type": "step_start", "part": {
+                    let kind = if diagnostic.is_some() {
+                        AdapterErrorKind::AuthFailed
+                    } else {
+                        AdapterErrorKind::Unknown
+                    };
+                    let failure = AgentEvent::new(AgentEventKind::Error, NOW_ISO, part.clone())
+                        .with_error_kind(kind)
+                        .with_tokens(TokenUsage {
+                            input: 3,
+                            total: 3,
+                            ..TokenUsage::default()
+                        });
+                    let mut outcome = vec![Step::Item(failure, Some("synthetic/failed-wrapper"))];
+                    if recovered {
+                        let done = AgentEvent::new(
+                            AgentEventKind::Done,
+                            NOW_ISO,
+                            json!({
+                                "reason": "stop", "model": "synthetic/recovered",
+                                "tokens": {"input": 7, "output": 0}
+                            }),
+                        )
+                        .with_tokens(TokenUsage {
+                            input: 7,
+                            total: 7,
+                            ..TokenUsage::default()
+                        });
+                        outcome.push(Step::Item(done, None));
+                    } else if code == 0 {
+                        outcome.push(Step::Fail(AdapterError::with_kind(
+                            "OpenCode reported a failed step",
+                            kind,
+                            Some(0),
+                        )));
+                    } else {
+                        outcome.push(exit_failure(code));
+                    }
+                    let before = run(Entry::Events, Some(PRIOR), outcome.clone(), false).await;
+                    let mut steps = vec![Step::Dropped(json!({
+                        "type": "step_start", "part": {
                             "model": "synthetic/earlier",
                             "tokens": {"input": 9, "reasoning": 0, "cache": {"write": 4}}
-                        }}),
-                        failure.clone(),
-                    ];
-                    if recovered {
-                        records.push(json!({
-                            "type": "step_finish", "model": "synthetic/unused-wrapper",
-                            "part": {"reason": "stop", "model": "synthetic/recovered",
-                                     "tokens": {"input": 7, "output": 0}}
-                        }));
-                    }
-                    let before = open_code(Entry::Events, code, &records, false).await;
-                    let after = open_code(Entry::Items, code, &records, false).await;
+                        }
+                    }))];
+                    steps.extend(outcome);
+                    let after = run(Entry::Items, Some(PRIOR), steps, false).await;
                     assert_eq!(before.records, after.records);
                     assert_eq!(after.stored, 1 + usize::from(recovered));
                     assert_eq!(after.applied, 1);
                     assert_eq!(after.events[0].event_type, RunEventType::Error);
-                    assert_eq!(
-                        after.events[0].data.as_str().unwrap(),
-                        failure["part"].to_string()
-                    );
+                    assert_eq!(after.events[0].data.as_str().unwrap(), part.to_string());
 
                     let (status, task, model, input, summary) = if recovered {
                         (
@@ -583,18 +564,26 @@ mod parser_tests {
 
     #[tokio::test]
     async fn opencode_cutoff_drains_only_suppressed_usage_before_the_item() {
-        for reason in ["stop", "error"] {
-            let records = [
-                json!({"type": "step_start", "model": "synthetic/quiet", "part": {
-                    "tokens": {"input": 0, "cache": {"read": 2}}
-                }}),
-                json!({"type": "step_finish", "model": "synthetic/discarded", "part": {
-                    "reason": reason, "tokens": {"input": 9, "output": 8}
-                }}),
-                json!({"type": "step_start", "part": {"tokens": {"reasoning": 3}}}),
+        for kind in KINDS {
+            let item = AgentEvent::new(
+                kind,
+                NOW_ISO,
+                json!({
+                    "reason": if kind == AgentEventKind::Done { "stop" } else { "error" },
+                    "tokens": {"input": 9, "output": 8}
+                }),
+            );
+            let steps = vec![
+                Step::Dropped(
+                    json!({"type": "step_start", "model": "synthetic/quiet", "part": {
+                        "tokens": {"input": 0, "cache": {"read": 2}}
+                    }}),
+                ),
+                Step::Shutdown,
+                Step::Item(item, Some("synthetic/discarded")),
+                Step::Dropped(json!({"type": "step_start", "part": {"tokens": {"reasoning": 3}}})),
             ];
-
-            let after = open_code(Entry::Items, 0, &records, true).await;
+            let after = run(Entry::Items, Some(PRIOR), steps, false).await;
             assert!(after.events.is_empty());
             assert_eq!(after.applied, 0);
             assert_eq!(

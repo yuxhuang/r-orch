@@ -965,6 +965,19 @@ mod item_tests {
         code: i32,
         expected_suppressed_model: Option<&str>,
     ) -> Vec<Item> {
+        items_matching_execute_with_feed(
+            lines,
+            code,
+            RunUsage::new(expected_suppressed_model, None),
+        )
+        .await
+    }
+
+    async fn items_matching_execute_with_feed(
+        lines: &[String],
+        code: i32,
+        expected: RunUsage,
+    ) -> Vec<Item> {
         let legacy_feed = UsageFeed::new("opencode");
         let before = adapter(lines, code)
             .execute_observing(params(), legacy_feed.clone())
@@ -998,11 +1011,7 @@ mod item_tests {
             "legacy observation stays unchanged"
         );
         feed.drain_into(&mut fed);
-        assert_eq!(
-            fed,
-            RunUsage::new(expected_suppressed_model, None),
-            "only suppressed usage goes through the feed"
-        );
+        assert_eq!(fed, expected, "only suppressed usage goes through the feed");
         items
     }
 
@@ -1304,6 +1313,153 @@ mod item_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn suppressed_usage_is_available_at_eof_and_after_nonzero_exit() {
+        let lines = [json!({
+            "type": "step_start", "model": "synthetic/quiet",
+            "part": {"tokens": {"input": 0, "output": -1, "reasoning": 3,
+                                "cache": {"read": 5, "write": null}}}
+        })
+        .to_string()];
+        for code in [0, 1] {
+            let items = items_matching_execute_with_feed(
+                &lines,
+                code,
+                RunUsage {
+                    model: Some("synthetic/quiet".into()),
+                    tokens_input: Some(0),
+                    tokens_reasoning: Some(3),
+                    tokens_cache_read: Some(5),
+                    ..RunUsage::default()
+                },
+            )
+            .await;
+            if code == 0 {
+                assert!(items.is_empty());
+            } else {
+                let [failure] = items.as_slice() else {
+                    panic!("expected only a stream error, got {items:?}");
+                };
+                assert_eq!(failure.as_ref().unwrap_err().exit_code, Some(code));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn suppressed_prefix_preserves_terminal_and_recovered_streams() {
+        use orch_domain::AdapterErrorKind::{AuthFailed, ProcessCrash, Unknown};
+
+        let prefix = json!({"type": "step_start", "part": {
+            "model": "synthetic/earlier",
+            "tokens": {"input": 9, "reasoning": 0, "cache": {"write": 4}}
+        }});
+        for code in [0, 1] {
+            for diagnostic in [None, Some("HTTP 401 unauthorized")] {
+                for recovered in [false, true] {
+                    let mut failed = json!({
+                        "type": "step_finish", "model": "synthetic/failed-wrapper",
+                        "part": {"reason": "error", "detail": "first provider diagnostic",
+                                 "tokens": {"input": 3, "output": 0}}
+                    });
+                    if let Some(message) = diagnostic {
+                        failed["part"]["message"] = json!(message);
+                        failed["part"]["error"] = json!(message);
+                    }
+                    let done = json!({
+                        "type": "step_finish", "model": "synthetic/unused-wrapper",
+                        "part": {"reason": "stop", "model": "synthetic/recovered",
+                                 "tokens": {"input": 7, "output": 0}}
+                    });
+                    let mut lines = vec![prefix.to_string(), failed.to_string()];
+                    if recovered {
+                        lines.push(done.to_string());
+                    }
+                    let items = items_matching_execute_with_feed(
+                        &lines,
+                        code,
+                        RunUsage {
+                            model: Some("synthetic/earlier".into()),
+                            tokens_input: Some(9),
+                            tokens_reasoning: Some(0),
+                            tokens_cache_write: Some(4),
+                            ..RunUsage::default()
+                        },
+                    )
+                    .await;
+                    let [first, second] = items.as_slice() else {
+                        panic!("expected a provider error and its outcome, got {items:?}");
+                    };
+                    let (event, model) = first.as_ref().unwrap();
+                    let diagnostic_kind = if diagnostic.is_some() {
+                        AuthFailed
+                    } else {
+                        Unknown
+                    };
+                    assert_eq!(event.kind, AgentEventKind::Error);
+                    assert_eq!(event.error_kind, Some(diagnostic_kind));
+                    assert_eq!(event.data.to_string(), failed["part"].to_string());
+                    assert_eq!(event.tokens.unwrap().total, 3);
+                    assert_eq!(model.as_deref(), Some("synthetic/failed-wrapper"));
+
+                    if recovered {
+                        let (event, model) = second.as_ref().unwrap();
+                        assert_eq!(event.kind, AgentEventKind::Done);
+                        assert_eq!(event.data.to_string(), done["part"].to_string());
+                        assert_eq!(event.tokens.unwrap().total, 7);
+                        assert_eq!(model, &None);
+                    } else {
+                        let error = second.as_ref().unwrap_err();
+                        assert_eq!(error.exit_code, Some(code));
+                        if code == 0 {
+                            assert_eq!(error.kind, diagnostic_kind);
+                            assert_eq!(error.message, "OpenCode reported a failed step");
+                        } else {
+                            assert_eq!(error.kind, ProcessCrash);
+                            assert_eq!(error.message, "OpenCode process exited with code 1");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_terminal_item_yields_before_the_next_suppressed_record() {
+        for (reason, kind) in [
+            ("stop", AgentEventKind::Done),
+            ("error", AgentEventKind::Error),
+        ] {
+            let lines = [
+                json!({"type": "step_start", "model": "synthetic/quiet",
+                    "part": {"tokens": {"input": 0, "cache": {"read": 2}}}})
+                .to_string(),
+                json!({"type": "step_finish", "model": "synthetic/discarded",
+                    "part": {"reason": reason, "tokens": {"input": 9, "output": 8}}})
+                .to_string(),
+                json!({"type": "step_start", "part": {"tokens": {"reasoning": 3}}}).to_string(),
+            ];
+            let feed = UsageFeed::new("opencode");
+            let (_, mut items) = adapter(&lines, 0)
+                .execute_observing_items(params(), feed.clone())
+                .unwrap();
+            let (event, model) = items.next().await.unwrap().unwrap();
+            assert_eq!(event.kind, kind);
+            assert_eq!(model.as_deref(), Some("synthetic/discarded"));
+            drop(items);
+            let mut usage = RunUsage::default();
+            feed.drain_into(&mut usage);
+            assert_eq!(
+                usage,
+                RunUsage {
+                    model: Some("synthetic/quiet".into()),
+                    tokens_input: Some(0),
+                    tokens_cache_read: Some(2),
+                    ..RunUsage::default()
+                }
+            );
         }
     }
 
