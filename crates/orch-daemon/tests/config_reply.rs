@@ -45,8 +45,13 @@ fn me() -> Caller {
 
 /// Store the prompt mode row of `caller`'s project.
 async fn set(storage: &SqliteStorage, caller: Caller, value: &str) {
+    set_key(storage, caller, PROMPT_MODE, value).await;
+}
+
+/// Store the config row `key` of `caller`'s project.
+async fn set_key(storage: &SqliteStorage, caller: Caller, key: &str, value: &str) {
     let row = Entity::Config(ConfigEntry {
-        key: PROMPT_MODE.into(),
+        key: key.into(),
         value: value.into(),
     });
     storage
@@ -175,6 +180,40 @@ async fn prompt_mode_get_sees_only_the_row_of_the_callers_project() {
         answered("eco")
     );
     storage.close().await.unwrap();
+}
+
+/// Protocol 2 validates the whole configuration. This read takes one row, so
+/// damage under another key of the same project does not refuse it, while the
+/// same text under its own key does.
+#[tokio::test]
+async fn prompt_mode_get_is_refused_for_damage_of_its_own_row_only() {
+    // Not JSON, so damaged under any key.
+    const DAMAGED: &str = "eco";
+    // One key that sorts before the prompt mode row and one that sorts after.
+    const OTHERS: [&str; 2] = [
+        "defaults.agent.approval_policy",
+        "scheduling.poll_interval_ms",
+    ];
+    for (own, expected) in [
+        (None, Ok(answered("normal"))),
+        (Some(r#""eco""#), Ok(answered("eco"))),
+        (
+            Some(DAMAGED),
+            Err("the stored project prompt mode is not valid"),
+        ),
+    ] {
+        let (_root, storage) = db(own).await;
+        for key in OTHERS {
+            set_key(&storage, me(), key, DAMAGED).await;
+        }
+        let reply = get_as(&storage, &me(), None).await;
+        assert_eq!(
+            reply.as_ref().map_err(|error| error.message.as_str()),
+            expected.as_ref().map_err(|message| *message),
+            "{own:?}"
+        );
+        storage.close().await.unwrap();
+    }
 }
 
 /// Permission is decided before storage is read. The task that holds its lease

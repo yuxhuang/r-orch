@@ -829,6 +829,67 @@ mod tests {
         assert_eq!(asked, [None, Some(cursor("test-cursor-1"))]);
     }
 
+    fn nonmatching_team_page(next: &str) -> Page<Record> {
+        let entity = rows()
+            .into_iter()
+            .find(|entity| matches!(entity, Entity::Team(_)))
+            .expect("a nonmatching team fixture");
+        Page {
+            items: vec![Record {
+                entity,
+                revision: Revision::ONE,
+                position: 1,
+            }],
+            next_cursor: Some(cursor(next)),
+            total: None,
+        }
+    }
+
+    async fn walk_teams(script: Vec<Page<Record>>) -> Result<Option<Versioned<Value>>, ErrorBody> {
+        let mut script = VecDeque::from(script);
+        let mut expected_cursor = None;
+        let result = team_of("test-agent", |request| {
+            assert_eq!(request.cursor, expected_cursor);
+            let found = script.pop_front().expect("an unexpected team page fetch");
+            expected_cursor = found.next_cursor.clone();
+            std::future::ready(Ok(found))
+        })
+        .await;
+        assert!(script.is_empty(), "every scripted team page is read");
+        result
+    }
+
+    #[tokio::test]
+    async fn team_lookup_refuses_an_empty_continued_page() {
+        for script in [
+            vec![page(&[], Some("test-cursor-1"))],
+            vec![
+                nonmatching_team_page("test-cursor-1"),
+                page(&[], Some("test-cursor-2")),
+            ],
+        ] {
+            let error = walk_teams(script).await.unwrap_err();
+            assert_eq!(
+                error,
+                ErrorBody::new(
+                    ErrorCode::General,
+                    "the team list returned an empty page with a cursor",
+                    Execution::NotExecuted,
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn team_lookup_returns_absence_at_an_empty_terminal_page() {
+        for script in [
+            vec![page(&[], None)],
+            vec![nonmatching_team_page("test-cursor-1"), page(&[], None)],
+        ] {
+            assert!(walk_teams(script).await.unwrap().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn continuing_pages_are_walked_in_order_from_each_cursor() {
         let (result, asked) = walk(vec![
@@ -950,6 +1011,11 @@ mod tests {
             let edge = PROBE + MAX_FRAME_BYTES - read("a".repeat(PROBE)).unwrap();
             assert_eq!(read("a".repeat(edge)), Some(MAX_FRAME_BYTES));
             assert_eq!(read("a".repeat(edge + 1)), None, "{}", request.name());
+            // The bound counts encoded bytes: with a last character that takes
+            // two, one character fewer fills the frame.
+            let quoted = |plain: usize| format!("{}\"", "a".repeat(plain));
+            assert_eq!(read(quoted(edge - 2)), Some(MAX_FRAME_BYTES));
+            assert_eq!(read(quoted(edge - 1)), None, "{}", request.name());
             // Short as stored, six times as long on the wire.
             assert_eq!(read("\u{1}".repeat(MAX_FRAME_BYTES / 6 + 1)), None);
         }
