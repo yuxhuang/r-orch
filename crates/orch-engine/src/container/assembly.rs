@@ -2743,6 +2743,7 @@ defaults:
     }
 }
 
+mod retention;
 mod saved_off;
 
 #[cfg(test)]
