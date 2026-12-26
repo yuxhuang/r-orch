@@ -11,30 +11,60 @@ pub(in crate::sqlite::restore) mod binding;
 pub(in crate::sqlite::restore) mod record;
 pub(in crate::sqlite::restore) mod resume;
 mod retained;
+pub(in crate::sqlite::restore) mod transfer;
 pub(in crate::sqlite::restore) mod writer;
 
-use super::{Command, Route, observe, refused, standing};
+use super::{Command, Inventory, Route, mount_refusal, observe, refused, standing};
 use crate::{
-    data_dir::confined::ConfinedDir,
+    data_dir::confined::{ConfinedDir, ConfinedError, FileAccess},
     sqlite::{
         Result,
         restore::{
             layout::classify_archive,
             marker::{
-                Direction,
+                Direction, Member,
                 archive::{ArchiveDirection, ArchiveMarker},
             },
         },
     },
 };
 
+use std::io;
+
+fn member_present(parent: &ConfinedDir, member: &Member) -> Result<bool> {
+    let opened = if member.directory {
+        parent.open_dir_no_mount(member.name).map(drop)
+    } else {
+        parent
+            .open_file_no_mount(member.name, FileAccess::Untrusted)
+            .map(drop)
+    };
+    // Treat only a missing name as absence. A mount, link or wrong type refuses
+    // even if this member will not supply the incoming payload.
+    match opened {
+        Ok(()) => Ok(true),
+        Err(ConfinedError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(ConfinedError::Io(error))
+            if member.directory && error.kind() == io::ErrorKind::NotADirectory =>
+        {
+            Err(ConfinedError::WrongType(member.name.into()).into())
+        }
+        Err(error) => Err(mount_refusal(
+            member.name,
+            error,
+            "remove the mount crossing while stopped",
+        )),
+    }
+}
+
 /// What one read found. It holds no temporary file to remove and no lock, and
 /// [`super::clear_at`] does not take it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(in crate::sqlite::restore) struct LayoutRead {
     pub(in crate::sqlite::restore) marker: ArchiveMarker,
     /// Where the layout leads `command`. It is no permission to go there.
     pub(in crate::sqlite::restore) route: Route,
+    inventory: Option<Inventory>,
 }
 
 /// None means nothing has the standing marker's name. A plain marker is refused
@@ -54,11 +84,12 @@ pub(in crate::sqlite::restore) fn read_layout(
         ArchiveDirection::Forward | ArchiveDirection::Discovery => Direction::Forward,
         ArchiveDirection::Back => Direction::Back,
     };
-    let route = observe(
+    let (route, inventory) = observe(
         root,
         command,
         direction,
         marker.common(),
+        member_present,
         &|read, observed| classify_archive(&marker, read, observed),
     )?;
     // `discovery` is published only after the final layout check.
@@ -67,7 +98,11 @@ pub(in crate::sqlite::restore) fn read_layout(
             "discovery publication has begun but members are still to be moved",
         ));
     }
-    Ok(Some(LayoutRead { marker, route }))
+    Ok(Some(LayoutRead {
+        marker,
+        route,
+        inventory,
+    }))
 }
 
 #[cfg(test)]

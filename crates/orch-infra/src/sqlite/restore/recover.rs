@@ -4,7 +4,7 @@
 use super::{
     Result, SqliteError,
     layout::{Classification, MemberState, Observed, RecoveryRead, classify},
-    marker::{CommonFields, Direction, MAX_BYTES, MEMBERS, Marker, NAME},
+    marker::{CommonFields, Direction, MAX_BYTES, MEMBERS, Marker, Member, NAME},
     swap::present,
     sweep::{is_temporary, open_backups, own_file},
 };
@@ -60,11 +60,12 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         return Ok(None);
     };
     let marker = Marker::decode(&bytes)?;
-    let route = observe(
+    let (route, _) = observe(
         root,
         command,
         marker.direction,
         marker.common(),
+        present,
         &|read, observed| classify(&marker, read, observed),
     )?;
 
@@ -108,6 +109,13 @@ fn standing(root: &ConfinedDir) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Inventory {
+    live: Vec<OsString>,
+    staging: Option<Vec<OsString>>,
+    pre_restore: Option<Vec<OsString>>,
+}
+
 /// R138's reads for either kind of marker: where the members lie and the route
 /// that follows. `fields` and `classify` are those of one checked marker, and
 /// `direction` is `back` once its abandonment has begun.
@@ -116,8 +124,9 @@ fn observe(
     command: Command,
     direction: Direction,
     fields: CommonFields<'_>,
+    member_present: fn(&ConfinedDir, &Member) -> Result<bool>,
     classify: &dyn Fn(RecoveryRead, Observed<'_>) -> Result<Classification>,
-) -> Result<Route> {
+) -> Result<(Route, Option<Inventory>)> {
     if command == Command::Continue && direction == Direction::Back {
         return Err(refused("abandonment has begun; use --abandon"));
     }
@@ -135,19 +144,19 @@ fn observe(
         None => None,
     };
 
-    let live = observed_members(root)?;
+    let live = observed_members(root, member_present)?;
     let pre_restore = replaced.as_ref().map(ConfinedDir::list).transpose()?;
     if direction == Direction::Back
         && ended(fields, &live, staging.as_ref(), pre_restore.as_deref())?
     {
-        return Ok(Route::CleanUpBack);
+        return Ok((Route::CleanUpBack, None));
     }
     let staging_names = staging.as_ref().map(ConfinedDir::list).transpose()?;
     if command == Command::Abandon && direction == Direction::Forward && staging.is_none() {
         return Err(refused("staging is gone; use --continue"));
     }
     for dir in [&staging, &replaced].into_iter().flatten() {
-        observed_members(dir)?;
+        observed_members(dir, member_present)?;
     }
     // With staging gone, validate the final placements as if it were
     // empty. The table's missing-staging result alone validates nothing.
@@ -170,14 +179,22 @@ fn observe(
     else {
         return Err(refused("final placements were not checked"));
     };
-    Ok(match (command, direction) {
+    let route = match (command, direction) {
         (Command::Continue, _) if staging.is_some_and(|names| names.is_empty()) => {
             Route::FinalCheck
         }
         (Command::Continue, _) => Route::MoveForward(states),
         (Command::Abandon, Direction::Forward) => Route::TurnBack(states),
         (Command::Abandon, Direction::Back) => Route::MoveBack(states),
-    })
+    };
+    Ok((
+        route,
+        Some(Inventory {
+            live,
+            staging: staging_names,
+            pre_restore,
+        }),
+    ))
 }
 
 /// The first restore change. An interrupted cleanup must be admitted again.
@@ -247,10 +264,13 @@ fn scratch(parent: &ConfinedDir, name: &str) -> Result<Option<ConfinedDir>> {
     }
 }
 
-fn observed_members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
+fn observed_members(
+    dir: &ConfinedDir,
+    member_present: fn(&ConfinedDir, &Member) -> Result<bool>,
+) -> Result<Vec<OsString>> {
     let mut names = Vec::new();
     for member in &MEMBERS {
-        if present(dir, member)? {
+        if member_present(dir, member)? {
             names.push(member.name.into());
         }
     }

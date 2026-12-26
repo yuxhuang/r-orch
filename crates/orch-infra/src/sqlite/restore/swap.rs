@@ -170,7 +170,7 @@ fn publish(root: &ConfinedDir, marker: &Marker, gate: Gate<'_>) -> Result<()> {
     sync(root.as_fd(), gate)
 }
 
-fn move_member(
+pub(super) fn move_member(
     phase: Phase,
     member: &Member,
     from: &ConfinedDir,
@@ -194,7 +194,7 @@ fn move_member(
     sync(to.as_fd(), gate)
 }
 
-fn sync(fd: BorrowedFd<'_>, gate: Gate<'_>) -> Result<()> {
+pub(super) fn sync(fd: BorrowedFd<'_>, gate: Gate<'_>) -> Result<()> {
     gate(Step::Sync(fd))?;
     Ok(nix::unistd::fsync(fd).map_err(io::Error::from)?)
 }

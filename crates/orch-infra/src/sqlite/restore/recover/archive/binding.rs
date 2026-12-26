@@ -16,10 +16,8 @@ use crate::{
     sqlite::{
         Result,
         restore::{
-            hash_database,
             layout::MemberState,
             marker::archive::{ArchiveDirection, ArchiveMarker},
-            read_generation,
             recover::{Route, refused},
         },
     },
@@ -103,6 +101,14 @@ pub(super) fn verify_with_boot(
     command: Command,
     boot: impl FnOnce() -> Result<BootId>,
 ) -> Result<Option<Verified>> {
+    Ok(verify_with_manifest(selection, command, boot)?.map(|(verified, _)| verified))
+}
+
+pub(super) fn verify_with_manifest(
+    selection: &Selection<'_>,
+    command: Command,
+    boot: impl FnOnce() -> Result<BootId>,
+) -> Result<Option<(Verified, retained::Manifest)>> {
     let root = selection.data.root();
     let Some(layout) = read_layout(root, command)? else {
         return Ok(None);
@@ -119,8 +125,11 @@ pub(super) fn verify_with_boot(
     // Validate even a prospective mapping, independently of RD-4.
     let mapping = record_mapping(&record.data_dir.path)?;
     let (project, home, projects) = destination(selection, &record, same_boot)?;
-    retained::verify_input(&scratch, marker)?;
+    let manifest = retained::verify_input(&scratch, marker)?;
     installed(root, marker, &layout.route)?;
+    if layout.route == Route::FinalCheck {
+        retained::verify_swap_directories(|_| Ok(root), marker, &manifest)?;
+    }
     let actual = adoptions(&project, &record.task_ids)?;
     if actual.len() != record.adoptions.len()
         || actual.iter().any(|(name, current)| {
@@ -169,13 +178,16 @@ pub(super) fn verify_with_boot(
         pointer,
         adoptions: actual,
     };
-    Ok(Some(Verified {
-        layout,
-        observed,
-        scratch,
-        record,
-        drift,
-    }))
+    Ok(Some((
+        Verified {
+            layout,
+            observed,
+            scratch,
+            record,
+            drift,
+        },
+        manifest,
+    )))
 }
 
 /// Hold the selected directories to what was confirmed.
@@ -250,10 +262,10 @@ fn installed(root: &ConfinedDir, marker: &ArchiveMarker, route: &Route) -> Resul
         ),
         Route::CleanUpBack => (false, false),
     };
-    if database && hash_database(root)? != marker.common().database_sha256 {
+    if database && retained::hash_member_database(root)? != marker.common().database_sha256 {
         return Err(refused("the installed database is not the staged one"));
     }
-    if generation && read_generation(root)? != marker.common().generation {
+    if generation && retained::read_member_generation(root)? != marker.common().generation {
         return Err(refused("the installed generation is not the marker's"));
     }
     Ok(())
