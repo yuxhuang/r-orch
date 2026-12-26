@@ -16,9 +16,11 @@ use std::sync::Arc;
 
 use orch_core::clock::Clock;
 use orch_core::scheduler::{Request, Scheduler};
+use orch_core::store::attention::DiskSubject;
 use orch_core::store::{Caller, Principal, Storage, StoreError};
 
 use super::{Admission, AdmissionPolicy, ClaimAttempt, Selection, StoredInputError, select};
+use crate::disk_floor::{FilesystemSpace, below_disk_floor};
 
 /// What a refresh came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +101,255 @@ where
             .await
     }
 
+    /// [`Provider::claim`] after a new observation of both filesystems (R85):
+    /// the data directory, then the bound project's workspaces. `sample` is the
+    /// daemon's trusted measurement of the subject it is given.
+    ///
+    /// A caller other than the bound one is refused before anything is sampled.
+    /// Nothing is written when a sample fails, which returns its error, or when
+    /// either filesystem is under its floor, which is [`ClaimAttempt::Stale`] as
+    /// for any start check. The observations can only refuse: an admitted
+    /// [`AdmissionPolicy::below_disk_floor`] still holds over a healthy pair,
+    /// and a [`Provider::refresh`] made while they are taken leaves the
+    /// selection stale.
+    pub async fn claim_above_floor<S: Scheduler + 'static>(
+        &self,
+        selection: Selection<S>,
+        caller: Caller,
+        run_id: String,
+        clock: Arc<dyn Clock>,
+        mut sample: impl AsyncFnMut(DiskSubject) -> Result<FilesystemSpace, StoreError>,
+    ) -> Result<ClaimAttempt, StoreError> {
+        if caller != self.owner {
+            return Ok(ClaimAttempt::Unauthorized);
+        }
+        let data = sample(DiskSubject::DataDirectory).await?;
+        let workspaces = sample(DiskSubject::ProjectWorkspaces {
+            project: self.owner.project.clone(),
+        })
+        .await?;
+        if below_disk_floor(data, workspaces) {
+            return Ok(ClaimAttempt::Stale);
+        }
+        self.claim(selection, caller, run_id, clock).await
+    }
+
     /// [`Admission::retire`], for a store that is being closed or replaced.
     pub async fn retire(&self) -> Result<(), StoreError> {
         self.admission.retire().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_core::store::fake::FakeStorage;
+    use orch_core::store::leases::Lease;
+    use orch_core::store::{Entity, EntityKind, Lane, Record, StorageExt};
+    use orch_core::test_support::{FixedClock, make_agent, make_task};
+
+    use super::*;
+    use crate::scheduler::LegacyScheduler;
+
+    /// The floor of a filesystem too small for its 5% to matter.
+    const FLOOR: u64 = 5 * 1024 * 1024 * 1024;
+    const HEALTHY: FilesystemSpace = FilesystemSpace {
+        available_bytes: FLOOR,
+        total_bytes: FLOOR,
+    };
+    const LOW: FilesystemSpace = FilesystemSpace {
+        available_bytes: FLOOR - 1,
+        total_bytes: FLOOR,
+    };
+    const NOW: i64 = 5_000;
+
+    type Bound<'a> = Provider<&'a FakeStorage>;
+
+    fn owner() -> Caller {
+        Caller {
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+            project: "synthetic".into(),
+        }
+    }
+
+    fn subjects() -> [DiskSubject; 2] {
+        [
+            DiskSubject::DataDirectory,
+            DiskSubject::ProjectWorkspaces {
+                project: "synthetic".into(),
+            },
+        ]
+    }
+
+    /// One todo task and one agent that can take it.
+    async fn seeded() -> FakeStorage {
+        let store = FakeStorage::default();
+        store
+            .transaction(owner(), Lane::Entities, |unit| {
+                unit.create(Entity::Task(Box::new(make_task())))?;
+                unit.create(Entity::Agent(Box::new(make_agent())))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    fn bound(store: &FakeStorage) -> Bound<'_> {
+        Provider::bind(store, owner(), AdmissionPolicy::new()).expect("an owner")
+    }
+
+    async fn pair(provider: &Bound<'_>) -> Selection<LegacyScheduler> {
+        provider
+            .select(LegacyScheduler, 10, Request::Tick, NOW)
+            .await
+            .unwrap()
+            .expect("a pair")
+    }
+
+    async fn claim(
+        provider: &Bound<'_>,
+        selection: Selection<LegacyScheduler>,
+        caller: Caller,
+        sample: impl AsyncFnMut(DiskSubject) -> Result<FilesystemSpace, StoreError>,
+    ) -> Result<ClaimAttempt, StoreError> {
+        let clock = Arc::new(FixedClock::at(NOW));
+        provider
+            .claim_above_floor(selection, caller, "run-1".into(), clock, sample)
+            .await
+    }
+
+    /// The task, the agent, the claim's run and every lease.
+    async fn stored(store: &FakeStorage) -> (Vec<Option<Record>>, Vec<Lease>) {
+        let snapshot = store.read(owner()).await.unwrap();
+        let mut rows = Vec::new();
+        for (kind, id) in [
+            (EntityKind::Task, make_task().id),
+            (EntityKind::Agent, make_agent().id),
+            (EntityKind::Run, "run-1".into()),
+        ] {
+            rows.push(snapshot.get(kind, &id).await.unwrap());
+        }
+        (rows, snapshot.read_leases().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn both_filesystems_at_the_floor_grant_the_claim() {
+        let store = seeded().await;
+        let provider = bound(&store);
+        let selection = pair(&provider).await;
+        let before = stored(&store).await;
+        let mut sampled = Vec::new();
+        let outcome = claim(&provider, selection, owner(), async |subject| {
+            sampled.push(subject);
+            Ok(HEALTHY)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, ClaimAttempt::Claimed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(sampled, subjects());
+        let after = stored(&store).await;
+        assert_ne!(after, before, "a grant is seen by the rows read here");
+        assert_eq!(after.1.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn either_filesystem_under_the_floor_refuses_without_writing() {
+        for low in subjects() {
+            let store = seeded().await;
+            let provider = bound(&store);
+            let selection = pair(&provider).await;
+            let before = stored(&store).await;
+            let outcome = claim(&provider, selection, owner(), async |subject| {
+                Ok(if subject == low { LOW } else { HEALTHY })
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(outcome, ClaimAttempt::Stale),
+                "{low:?} {outcome:?}"
+            );
+            assert_eq!(stored(&store).await, before, "{low:?}");
+            // The refusal keeps the admission as it was: space can come back.
+            let again = pair(&provider).await;
+            let outcome = claim(&provider, again, owner(), async |_| Ok(HEALTHY))
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, ClaimAttempt::Claimed { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_sample_refuses_without_writing() {
+        for failed in subjects() {
+            let store = seeded().await;
+            let provider = bound(&store);
+            let selection = pair(&provider).await;
+            let before = stored(&store).await;
+            let outcome = claim(&provider, selection, owner(), async |subject| {
+                if subject == failed {
+                    Err(StoreError::InvalidCursor)
+                } else {
+                    Ok(HEALTHY)
+                }
+            })
+            .await;
+            assert!(
+                matches!(outcome, Err(StoreError::InvalidCursor)),
+                "{failed:?} {outcome:?}"
+            );
+            assert_eq!(stored(&store).await, before, "{failed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn another_caller_is_refused_before_any_sample() {
+        let store = seeded().await;
+        let provider = bound(&store);
+        let mut other_project = owner();
+        other_project.project = "other".into();
+        let mut other_owner = owner();
+        other_owner.principal = Principal::Owner {
+            identity: "other".into(),
+        };
+        for stranger in [other_project, other_owner] {
+            let selection = pair(&provider).await;
+            let before = stored(&store).await;
+            let outcome = claim(&provider, selection, stranger, async |subject| {
+                panic!("sampled {subject:?} for a stranger")
+            })
+            .await
+            .unwrap();
+            assert!(matches!(outcome, ClaimAttempt::Unauthorized), "{outcome:?}");
+            assert_eq!(stored(&store).await, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_during_the_sample_still_refuses_the_selection() {
+        let mut full = AdmissionPolicy::new();
+        full.below_disk_floor = true;
+        // Equal facts fence too, and a healthy pair overrides neither.
+        for facts in [full, AdmissionPolicy::new()] {
+            let store = seeded().await;
+            let provider = bound(&store);
+            let selection = pair(&provider).await;
+            let before = stored(&store).await;
+            let outcome = claim(&provider, selection, owner(), async |_| {
+                provider.refresh(&owner(), facts.clone()).await?;
+                Ok(HEALTHY)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(outcome, ClaimAttempt::Stale), "{outcome:?}");
+            assert_eq!(stored(&store).await, before);
+        }
     }
 }
