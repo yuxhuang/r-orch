@@ -728,7 +728,7 @@ fn no_offset_count_tuple_reaches_spool() {
         let mut collector = CustodyCollector::new(buffer, seed());
         (exit.drive)(&mut collector, &mut numbers);
         let mut record = record();
-        collector.end_stream(None, &mut record);
+        collector.end_stream(&mut record);
         assert_eq!(record.last_event_number, Some(exit.high), "{}", exit.name);
         assert_eq!(record.event_gaps, [], "{}", exit.name);
         // The publication neither settles nor takes what the owner settles.
@@ -750,7 +750,7 @@ fn no_offset_count_tuple_reaches_spool() {
     // A run that numbered nothing claims no high.
     let buffer = ClaimBuffer::new(claim("proj", "run_1"), Budget::new(0), 1_000);
     let mut record = record();
-    CustodyCollector::new(buffer, seed()).end_stream(None, &mut record);
+    CustodyCollector::new(buffer, seed()).end_stream(&mut record);
     assert_eq!(record.last_event_number, None);
 }
 
@@ -769,7 +769,7 @@ fn custody_usage_freezes_at_stream_end() {
         .line(&usage(5, 0), numbers.handover(event("late".into())))
         .unwrap();
     let mut at_end = record();
-    collector.end_stream(None, &mut at_end);
+    collector.end_stream(&mut at_end);
     assert_eq!(at_end.usage.tokens_input, Some(5));
     assert_eq!(at_end.usage.tokens_output, Some(0));
     assert_eq!(at_end.usage.tokens_cache_read, None);
@@ -778,7 +778,7 @@ fn custody_usage_freezes_at_stream_end() {
         .line(&usage(9, 9), numbers.handover(event("after end".into())))
         .unwrap();
     let mut replay = record();
-    collector.end_stream(None, &mut replay);
+    collector.end_stream(&mut replay);
     assert_eq!(replay.usage, at_end.usage);
 }
 

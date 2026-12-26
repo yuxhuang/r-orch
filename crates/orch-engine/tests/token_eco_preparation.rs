@@ -517,6 +517,7 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
     let mut callers = Vec::new();
     let mut observing_callers = Vec::new();
     let mut item_callers = Vec::new();
+    let mut version_fills = Vec::new();
     for file in &files {
         // A whole file that is test support (e.g. core/test_support, tests/ modules).
         let rel = file
@@ -556,13 +557,16 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
             if line.contains(".execute_observing_items(") {
                 item_callers.push((rel.clone(), n + 1, line.trim().to_owned()));
             }
+            if line.contains(".fill_adapter_version(") {
+                version_fills.push((rel.clone(), n + 1, line.trim().to_owned()));
+            }
         }
     }
 
     // Amendment 6: the launch calls the provided `execute_observing`, whose
     // default is the only remaining `execute` call. Amendment 7: the provided
-    // `execute_observing_items` delegates to it by default, and no launch
-    // calls the item method yet.
+    // `execute_observing_items` delegates to it by default, and no launch in
+    // the scanned code calls the item method.
     assert_eq!(
         callers.len(),
         1,
@@ -591,6 +595,15 @@ fn dispatch_is_the_only_production_caller_of_adapter_execute_and_awaits_preparat
         );
     }
     assert!(item_callers.is_empty(), "{item_callers:#?}");
+    // The scan stops at container.rs's first test module, above the inactive
+    // held launch, so that launch's one item call is read here.
+    let container = std::fs::read_to_string(crates.join("orch-engine/src/container.rs")).unwrap();
+    let held = &container[container
+        .find("pub(crate) mod held_launch {")
+        .expect("held launch module")..];
+    assert_eq!(held.matches("adapter.execute_observing_items(").count(), 1);
+    // E401: no run is given a probed CLI version in 1.1.
+    assert!(version_fills.is_empty(), "{version_fills:#?}");
 
     // The only execute call stays shared. Both launch paths must await the
     // hook and install its checked config before handing off to that helper.

@@ -43,7 +43,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use orch_core::adapter::{AdapterTestResult, AgentEvent};
+use orch_core::adapter::AgentEvent;
 use orch_core::store::events::SequencedEvent;
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, StoreError};
@@ -105,11 +105,10 @@ impl CustodyCollector {
     /// The stream ended: the usage freezes, and the finish record takes it and
     /// the final high. The record gets no `(after, dropped)` tuple (R129):
     /// lost numbers are settled from the buffer's intervals.
-    fn end_stream(&mut self, probe: Option<&AdapterTestResult>, record: &mut FinishRecord) {
+    fn end_stream(&mut self, record: &mut FinishRecord) {
         if !self.ended {
             self.ended = true;
             self.observed.feed.drain_into(&mut self.observed.usage);
-            self.observed.usage.fill_adapter_version(probe);
         }
         record.usage = self.observed.usage.clone();
         let high = self.buffer.last();

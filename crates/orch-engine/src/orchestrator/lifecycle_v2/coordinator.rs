@@ -2028,6 +2028,8 @@ async fn execute(
     let prepared_capability = capability.clone();
     let mail = Arc::new(std::sync::Mutex::new(Vec::new()));
     let prepared_mail = mail.clone();
+    let launched = Arc::new(std::sync::Mutex::new(None));
+    let prepared_launched = launched.clone();
     let collector = Arc::new(std::sync::Mutex::new(Collector::default()));
     let prepared_collector = collector.clone();
     // Every write of the start (claim, Running publication, the readback that
@@ -2181,6 +2183,8 @@ async fn execute(
                 #[cfg(test)]
                 control.observe_launch(&record, &token);
                 prepared.retain_launch(record);
+                *prepared_launched.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(pending.launch_usage());
                 let launch = pending
                     .hold_evidenced(entry)
                     .await
@@ -2380,6 +2384,11 @@ async fn execute(
         }
     }
     let mut usage = requested_usage(&agent);
+    let launched = launched
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .expect("a started run was launched");
     let mut error = None;
     let mut reported_completion = false;
     let mut ordinary_eof = false;
@@ -2564,7 +2573,7 @@ async fn execute(
                 stalled
                     .as_mut()
                     .reset(tokio::time::Instant::now() + stall_duration);
-                usage.observe_event(&agent.adapter, &event);
+                launched.observe(&event, &mut usage);
                 if event.error_kind.is_some() {
                     error_kind = event.error_kind;
                 }
@@ -2602,6 +2611,9 @@ async fn execute(
             }
         }
     }
+    // However the loop ended: what the adapter read after the last consumed
+    // event is part of this run's usage (ADR 0033).
+    launched.drain(&mut usage);
     // Even an empty or dropped advisory must go through the original reaper.
     // Keep its bounded wait running through deadline or cancellation.
     #[cfg(test)]
@@ -3744,9 +3756,9 @@ fn reap_failure(
 }
 
 /// What a run's usage holds before any adapter event: the model the agent
-/// requests and nothing else. Counters stay unknown (never zero) and the CLI
-/// version stays unknown until a cached probe supplies one. Every finish of a
-/// run starts from this, so a failure or cancellation before the spawn still
+/// requests and nothing else. Counters stay unknown (never zero), and so does
+/// the CLI version: 1.1 probes for none (owner decision E401). Every finish of
+/// a run starts from this, so a failure or cancellation before the spawn still
 /// records the requested model.
 fn requested_usage(agent: &Agent) -> orch_core::RunUsage {
     orch_core::RunUsage::new(agent.config.model.as_deref(), None)

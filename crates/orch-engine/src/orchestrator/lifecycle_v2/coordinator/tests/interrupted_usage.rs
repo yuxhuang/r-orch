@@ -27,6 +27,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
+mod reported_model;
 mod routes;
 
 const TASK: &str = "tsk_usage001";
@@ -327,6 +328,28 @@ async fn run_with_attempts(
     max_attempts: u32,
     interrupt: Interrupt,
 ) -> Seen {
+    run_requesting(
+        Some(REQUESTED),
+        kind,
+        adapter,
+        command,
+        body,
+        max_attempts,
+        interrupt,
+    )
+    .await
+}
+
+/// [`run_with_attempts`] for an agent that asks for `requested`, or for none.
+async fn run_requesting(
+    requested: Option<&'static str>,
+    kind: &str,
+    adapter: &str,
+    command: &str,
+    body: &str,
+    max_attempts: u32,
+    interrupt: Interrupt,
+) -> Seen {
     let root = tempfile::tempdir().unwrap();
     orch_core::test_support::assert_hermetic(root.path());
     std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -382,7 +405,7 @@ async fn run_with_attempts(
         agent.adapter = adapter;
         agent.status = orch_domain::AgentStatus::Idle;
         agent.current_task = None;
-        agent.config.model = Some(REQUESTED.into());
+        agent.config.model = requested.map(str::to_owned);
         agent.config.env = Some(env);
         agent.config.stall_timeout_ms = Some(stall_ms);
         agent.config.timeout_ms = Some(timeout_ms);
