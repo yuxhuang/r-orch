@@ -141,7 +141,7 @@ fn stands(dir: &ConfinedDir, name: &str) -> Result<bool> {
 
 /// Whether the member is at its name, refusing what is no such member: a link,
 /// another type, or a file that has a second name. No file is opened.
-fn present(dir: &ConfinedDir, member: &Member) -> Result<bool> {
+pub(super) fn present(dir: &ConfinedDir, member: &Member) -> Result<bool> {
     let found = if member.directory {
         dir.open_dir(member.name).map(drop)
     } else {

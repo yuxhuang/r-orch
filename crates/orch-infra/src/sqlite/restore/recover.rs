@@ -1,0 +1,246 @@
+//! Switched-off R138 recovery admission. The caller must hold the stopped
+//! restore lock across admission and cleanup, with no other writer of the tree.
+use super::{
+    Result, SqliteError,
+    layout::{Classification, MemberState, Observed, RecoveryRead, classify},
+    marker::{Direction, MAX_BYTES, MEMBERS, Marker, NAME},
+    swap::present,
+    sweep::{is_temporary, open_backups, own_file},
+};
+use crate::data_dir::{
+    DataDir,
+    confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess},
+};
+use std::{
+    ffi::{OsStr, OsString},
+    io::{self, Read},
+    os::fd::{AsFd, BorrowedFd},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Continue,
+    Abandon,
+}
+
+type States = [MemberState; MEMBERS.len()];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    MoveForward(States),
+    FinalCheck,
+    TurnBack(States),
+    MoveBack(States),
+    CleanUpBack,
+}
+
+#[derive(Debug)]
+pub(super) struct Admitted<'a> {
+    root: &'a ConfinedDir,
+    command: Command,
+    pub(super) marker: Marker,
+    pub(super) route: Route,
+    temporaries: Vec<(OsString, EntryIdentity)>,
+}
+
+#[derive(Debug)]
+pub(super) enum Step<'a> {
+    Remove(&'a OsStr),
+    Sync(BorrowedFd<'a>),
+}
+
+type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
+
+/// Reads only. None means nothing has the standing marker's name.
+pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admitted<'_>>> {
+    match root.check_file(NAME, FileAccess::Modify) {
+        Ok(()) => {}
+        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    root.open_file_no_mount(NAME, FileAccess::Untrusted)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let marker = Marker::decode(&bytes)?;
+    if command == Command::Continue && marker.direction == Direction::Back {
+        return Err(refused("abandonment has begun; use --abandon"));
+    }
+
+    let staging = scratch(root, &marker.staging_directory())?;
+    let backups = open_backups(root, "backups", &mut |_| Ok(())).map_err(|error| {
+        mount_refusal(
+            "backups",
+            error,
+            "relocate backups/ onto the data directory's mount while stopped; use an export archive for a copy on another mount",
+        )
+    })?;
+    let replaced = match backups {
+        Some(backups) => scratch(&backups, &marker.pre_restore_directory())?,
+        None => None,
+    };
+
+    let live = observed_members(root)?;
+    let pre_restore = replaced.as_ref().map(ConfinedDir::list).transpose()?;
+    let route = if marker.direction == Direction::Back
+        && ended(&marker, &live, staging.as_ref(), pre_restore.as_deref())?
+    {
+        Route::CleanUpBack
+    } else {
+        let staging_names = staging.as_ref().map(ConfinedDir::list).transpose()?;
+        if command == Command::Abandon
+            && marker.direction == Direction::Forward
+            && staging.is_none()
+        {
+            return Err(refused("staging is gone; use --continue"));
+        }
+        for dir in [&staging, &replaced].into_iter().flatten() {
+            observed_members(dir)?;
+        }
+        // With staging gone, validate the final placements as if it were
+        // empty. The table's missing-staging result alone validates nothing.
+        let read = match marker.direction {
+            Direction::Forward => RecoveryRead::Forward,
+            Direction::Back => RecoveryRead::BackBeforeEnd,
+        };
+        let staging = match read {
+            RecoveryRead::Forward => Some(staging_names.as_deref().unwrap_or_default()),
+            RecoveryRead::BackBeforeEnd => staging_names.as_deref(),
+        };
+        let Classification::Ordinary(states) = classify(
+            &marker,
+            read,
+            Observed {
+                live: &live,
+                staging,
+                pre_restore: pre_restore.as_deref(),
+            },
+        )?
+        else {
+            return Err(refused("final placements were not checked"));
+        };
+        match (command, marker.direction) {
+            (Command::Continue, _) if staging.is_some_and(|names| names.is_empty()) => {
+                Route::FinalCheck
+            }
+            (Command::Continue, _) => Route::MoveForward(states),
+            (Command::Abandon, Direction::Forward) => Route::TurnBack(states),
+            (Command::Abandon, Direction::Back) => Route::MoveBack(states),
+        }
+    };
+
+    // Check every eligible name before removing any. Never read their bytes.
+    let mut temporaries = Vec::new();
+    for name in root.list()? {
+        if name.to_str().is_some_and(is_temporary)
+            && let Some(file) = own_file(root, &name)?
+        {
+            temporaries.push((name, EntryIdentity::of(&file)?));
+        }
+    }
+    Ok(Some(Admitted {
+        root,
+        command,
+        marker,
+        route,
+        temporaries,
+    }))
+}
+
+/// The first restore change. An interrupted cleanup must be admitted again.
+pub(super) fn clear_at(data: &DataDir, admitted: Admitted<'_>, gate: Gate<'_>) -> Result<usize> {
+    let root = data.root();
+    if !std::ptr::eq(root, admitted.root) {
+        return Err(refused(
+            "cleanup requires the same locked root as admission",
+        ));
+    }
+    if admitted.route == Route::FinalCheck {
+        return Err(refused(
+            "the final database and generation check must pass first",
+        ));
+    }
+    let current = admit(root, admitted.command)?
+        .ok_or_else(|| refused("the standing marker disappeared after admission"))?;
+    if current.marker != admitted.marker
+        || current.route != admitted.route
+        || current.temporaries != admitted.temporaries
+    {
+        return Err(refused("recovery observations changed after admission"));
+    }
+
+    let count = admitted.temporaries.len();
+    for (name, identity) in admitted.temporaries {
+        let file = own_file(root, &name)?
+            .ok_or_else(|| refused(format_args!("temporary marker changed: {name:?}")))?;
+        if EntryIdentity::of(&file)? != identity {
+            return Err(refused(format_args!("temporary marker changed: {name:?}")));
+        }
+        gate(Step::Remove(&name))?;
+        if !root.remove_recorded_file(&name, identity)? {
+            return Err(refused(format_args!("temporary marker changed: {name:?}")));
+        }
+    }
+    // A previous attempt may have stopped after unlink and before sync.
+    gate(Step::Sync(root.as_fd()))?;
+    root.sync()?;
+    Ok(count)
+}
+
+fn scratch(parent: &ConfinedDir, name: &str) -> Result<Option<ConfinedDir>> {
+    match parent.open_dir_no_mount(name) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(mount_refusal(
+            name,
+            error,
+            "remove the mount crossing while stopped",
+        )),
+    }
+}
+
+fn observed_members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for member in &MEMBERS {
+        if present(dir, member)? {
+            names.push(member.name.into());
+        }
+    }
+    Ok(names)
+}
+
+fn ended(
+    marker: &Marker,
+    live: &[OsString],
+    staging: Option<&ConfinedDir>,
+    pre_restore: Option<&[OsString]>,
+) -> Result<bool> {
+    if pre_restore.is_some_and(|names| !names.is_empty()) {
+        return Ok(false);
+    }
+    let full = marker.staged[3];
+    for (member, replaced) in MEMBERS.iter().zip(marker.replaced) {
+        let kept = !full && matches!(member.name, "blobs" | "repos");
+        if kept {
+            if let Some(staging) = staging
+                && staging.has_entry(OsStr::new(member.name))?
+            {
+                return Ok(false);
+            }
+        } else if live.iter().any(|name| name == member.name) != replaced {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn mount_refusal(name: &str, error: ConfinedError, remedy: &str) -> SqliteError {
+    if matches!(&error, ConfinedError::Io(e) if e.raw_os_error() == Some(nix::libc::EXDEV)) {
+        return refused(format_args!("mount crossing at {name:?}; {remedy}"));
+    }
+    error.into()
+}
+
+fn refused(reason: impl std::fmt::Display) -> SqliteError {
+    io::Error::other(format!("restore recovery refused: {reason}")).into()
+}

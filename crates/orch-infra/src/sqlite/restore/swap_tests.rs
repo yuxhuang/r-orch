@@ -10,6 +10,9 @@ use crate::data_dir::{
 };
 use crate::sqlite::entity_router::{EntityRead, Family};
 
+#[path = "recover_tests.rs"]
+mod recover_tests;
+
 /// A scratch name of the form the marker holds, unlike the staging tests' one.
 const STAGING: &str = "restore-staging-0123456789abcdef0123456789abcdef";
 const MEMBERS: [&str; 7] = [

@@ -5,7 +5,8 @@
 //! It writes no marker, moves nothing and opens no database at a live name. A
 //! failure leaves what was built: R138 has the next command or start remove it
 //! unread, which [`sweep`] does. [`swap`] publishes the marker and moves the
-//! members; R138's end step is not built.
+//! members; [`recover`] admits recovery of a marked restore and clears eligible
+//! temporary marker files. R138's end step is not built.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -36,6 +37,7 @@ use std::{
 mod close;
 mod layout;
 mod marker;
+mod recover;
 mod swap;
 mod sweep;
 
