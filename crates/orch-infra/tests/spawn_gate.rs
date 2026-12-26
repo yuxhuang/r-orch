@@ -931,14 +931,21 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
         "#[test] fn seeded_event_reads_survive_a_joined_drain_and_prune_only_the_eligible_run()",
         "open(root.path()).await",
         1,
-        7,
+        8,
     ),
     (
         "orch-engine/src/container/assembly/stop_tests.rs",
         "#[test] fn a_live_joined_owner_exports_its_snapshot_and_leaves_the_seeded_records_unchanged()",
         "open(root.path()).await",
         1,
-        7,
+        8,
+    ),
+    (
+        "orch-engine/src/container/assembly/stop_tests.rs",
+        "#[test] fn a_joined_export_refuses_live_check_damage_and_keeps_seeded_evidence()",
+        "open(root.path()).await",
+        1,
+        8,
     ),
     (
         "orch-engine/src/container/assembly/stop_tests.rs",
