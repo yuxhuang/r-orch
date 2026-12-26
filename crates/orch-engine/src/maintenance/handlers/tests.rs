@@ -26,6 +26,7 @@ use super::super::prune::Pruned;
 use super::*;
 
 mod attention;
+mod optimize;
 
 const GRACE: Duration = Duration::from_secs(5);
 const SEC: Duration = Duration::from_secs(1);
