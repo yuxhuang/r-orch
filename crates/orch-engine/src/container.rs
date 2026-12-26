@@ -3336,7 +3336,8 @@ pub(crate) mod held_launch {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use orch_core::adapter::{ExecuteHandle, ExecuteParams};
+    use futures::StreamExt as _;
+    use orch_core::adapter::{Adapter, AgentEvent, ExecuteHandle, ExecuteParams};
     use orch_core::error::{Error, Result};
     #[cfg(test)]
     use orch_core::process::HeldProcessManager;
@@ -3344,6 +3345,7 @@ pub(crate) mod held_launch {
         HeldChild, HeldEntry, HeldSpawn, ProcessManager, Signal, SpawnOptions, SpawnReservation,
         SpawnedChild,
     };
+    use orch_core::usage::{RunUsage, UsageFeed};
     use orch_infra::adapters::registry::AdapterRegistryFactory;
     pub(crate) use orch_infra::adapters::shell::exit_failure as classify_shell_exit;
     use orch_infra::process::held::{
@@ -3377,6 +3379,64 @@ pub(crate) mod held_launch {
                 Some(typed) => typed.clone().after(&error),
                 None => unresolved,
             },
+        }
+    }
+
+    /// What a launch reports about its run beside its events: the usage its
+    /// adapter reads from records it emits no event for (ADR 0033), and the
+    /// model it pairs with one event (ADR 0040). Only the run's collector
+    /// reads it, and nothing here is an event or activity.
+    #[derive(Clone)]
+    pub(crate) struct LaunchUsage {
+        kind: &'static str,
+        feed: UsageFeed,
+        /// The model paired with the event last yielded.
+        beside: Arc<Mutex<Option<String>>>,
+    }
+    impl LaunchUsage {
+        fn new(kind: &'static str) -> Self {
+            Self {
+                kind,
+                feed: UsageFeed::new(kind),
+                beside: Arc::default(),
+            }
+        }
+
+        /// Launch through [`Adapter::execute_observing_items`]. The paired
+        /// model is set aside as its event is yielded, never read ahead, so a
+        /// discarded event takes its model with it.
+        fn execute(&self, adapter: &dyn Adapter, params: ExecuteParams) -> Result<ExecuteHandle> {
+            let (pid, items) = adapter.execute_observing_items(params, self.feed.clone())?;
+            let beside = self.beside.clone();
+            let events = items
+                .map(move |item| {
+                    item.map(|(event, model)| {
+                        *beside.lock().unwrap_or_else(|e| e.into_inner()) = model;
+                        event
+                    })
+                })
+                .boxed();
+            Ok(ExecuteHandle { pid, events })
+        }
+
+        /// Fold what the adapter supplied up to and including `event`, in
+        /// stream order. Call once for each event as it is consumed.
+        pub(crate) fn observe(&self, event: &AgentEvent, usage: &mut RunUsage) {
+            self.drain(usage);
+            usage.observe_event(self.kind, event);
+            let beside = self.beside.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(model) = beside {
+                usage.model = Some(model);
+            }
+        }
+
+        /// Take what was read from dropped records, also the last time, after
+        /// the last consumed event. Codex's stay unread: counts and a model it
+        /// reports only on its start records are left out of a run (#887).
+        pub(crate) fn drain(&self, usage: &mut RunUsage) {
+            if self.kind != "codex" {
+                self.feed.drain_into(usage);
+            }
         }
     }
 
@@ -3859,6 +3919,8 @@ pub(crate) mod held_launch {
             });
             let registry = self.registries.build(manager.clone());
             let adapter = registry.require(kind)?.clone();
+            let usage = LaunchUsage::new(adapter.kind());
+            let launched = usage.clone();
             let cancel = params.cancel.clone();
             let context = tokio::runtime::Handle::current();
             #[cfg(test)]
@@ -3873,7 +3935,7 @@ pub(crate) mod held_launch {
                 // Keep the complete registry alive through execute, including
                 // adapter-owned prompt files and the one-shot request sender.
                 let _registry = registry;
-                adapter.execute(params).map_err(Error::from)
+                launched.execute(adapter.as_ref(), params)
             });
             Ok(Pending {
                 request,
@@ -3883,6 +3945,7 @@ pub(crate) mod held_launch {
                 manager: self.manager.clone(),
                 rendezvous: manager,
                 record: LaunchRecord::new(),
+                usage,
                 #[cfg(test)]
                 gate: self.gate.clone(),
                 #[cfg(test)]
@@ -3900,12 +3963,19 @@ pub(crate) mod held_launch {
         rendezvous: Arc<Rendezvous>,
         /// What the native launch learns, kept outside the launch future.
         record: LaunchRecord,
+        usage: LaunchUsage,
         #[cfg(test)]
         gate: Option<Arc<HoldGate>>,
         #[cfg(test)]
         probe: Option<Arc<AdapterProbe>>,
     }
     impl Pending {
+        /// What the adapter of this launch reports beside its events. Take it
+        /// before holding the child, like [`Self::launch_record`].
+        pub(crate) fn launch_usage(&self) -> LaunchUsage {
+            self.usage.clone()
+        }
+
         /// The record of this launch, armed by the first poll of the native
         /// launch and resolved by the native launch thread. Take it before
         /// [`Self::hold_evidenced`]: it outlives the future, so a launch that is

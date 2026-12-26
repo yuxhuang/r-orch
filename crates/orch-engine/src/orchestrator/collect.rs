@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use orch_core::adapter::{AdapterError, AdapterTestResult, AgentEvent, AgentEventKind};
+use orch_core::adapter::{AdapterError, AgentEvent, AgentEventKind};
 use orch_core::error::Result;
 use orch_core::storage::TaskStore;
 use orch_core::usage::{RunUsage, RunUsageObserver, UsageFeed};
@@ -172,25 +172,14 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }
 
-    /// Cache the latest version probe of an adapter kind for this daemon
-    /// generation. A run reads it when it ends, so a probe that lands during
-    /// the run still counts. Failure to probe is never an error here.
-    pub fn record_adapter_probe(&self, kind: &str, probe: AdapterTestResult) {
-        self.inner
-            .adapter_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(kind.to_owned(), probe);
-    }
-
     /// Hand the run's usage to the observer. Called once per stream, after
     /// the last event and before any success or failure handling, so a run
     /// that ended in error, cancellation or shutdown reports what it had.
+    /// The CLI version stays unknown: 1.1 probes for none (owner decision
+    /// E401), and a diagnostic's result never reaches a run.
     fn publish_usage(&self, run_id: &str, observed: Option<ObservedUsage>) {
         let Some(ObservedUsage {
-            adapter,
-            mut usage,
-            feed,
+            mut usage, feed, ..
         }) = observed
         else {
             return;
@@ -199,14 +188,6 @@ impl Orchestrator {
         // dropped since the last event, including those before an event that
         // shutdown discarded. Nothing is parsed ahead of the item in hand.
         feed.drain_into(&mut usage);
-        let probe = self
-            .inner
-            .adapter_probes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(adapter)
-            .cloned();
-        usage.fill_adapter_version(probe.as_ref());
         let observer = self
             .inner
             .usage_observer
