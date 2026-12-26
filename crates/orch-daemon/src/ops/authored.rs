@@ -900,7 +900,7 @@ async fn validate_prompt_candidate(handler: &ServiceHandler, candidate: &Value) 
         .map_err(service_error)
 }
 
-fn global_value(config: &GlobalConfig, key: &str) -> Option<Value> {
+pub(super) fn global_value(config: &GlobalConfig, key: &str) -> Option<Value> {
     match key {
         "activity_filter" => Some(json!(config.tui.activity_filter)),
         "palette" => Some(json!(config.tui.palette.as_str())),
