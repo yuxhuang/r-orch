@@ -1,8 +1,9 @@
 //! Attention decisions over caller-supplied observations (R82, R83), and in
 //! [`persist`] the transactions that apply them.
 //!
-//! Inactive: nothing calls them. No probe, timer or clock read.
+//! Inactive. [`inputs`] owns observation tasks for a caller-supplied disk probe.
 
+pub mod inputs;
 pub mod persist;
 
 use std::num::NonZeroU64;

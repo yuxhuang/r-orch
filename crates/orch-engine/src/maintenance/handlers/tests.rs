@@ -27,6 +27,7 @@ use super::*;
 
 mod attention;
 mod optimize;
+mod row_expiry;
 
 const GRACE: Duration = Duration::from_secs(5);
 const SEC: Duration = Duration::from_secs(1);
