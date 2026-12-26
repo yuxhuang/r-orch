@@ -3,6 +3,8 @@ mod agent_list;
 mod context_list;
 mod goal_list;
 mod goal_tasks;
+mod message_inbox;
+mod message_list;
 #[cfg(target_os = "linux")]
 mod prune_served;
 
