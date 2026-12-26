@@ -1,5 +1,11 @@
 //! S2 custody through the assembled pause entry on the two native stores.
-use std::time::Duration;
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use orch_core::{
     store::{
@@ -999,6 +1005,174 @@ async fn p6_lost_reply_and_refused_readback_keep_the_cut_for_replay() {
     let view = reopened.read(caller()).await.unwrap();
     assert!(view.read_leases().await.unwrap().is_empty());
     stored_line(view.as_ref(), THIRD_RUN, "before lost reply").await;
+}
+
+/// A release of two selected runs answers nothing and its confirmation is
+/// refused too, so both stay cut until the same request is sent again. Each run
+/// counts a different number of lines, so a gap that covered more than its own
+/// run lost would show.
+async fn unconfirmed_pause(sqlite: bool, committed: bool) {
+    // (task, run, lines printed between the settlement and the release sample)
+    const MEMBERS: [(&str, &str, u64); 2] =
+        [(FIRST, "run_unheard_a", 1), (SECOND, "run_unheard_b", 2)];
+    let case = format!("sqlite: {sqlite}, committed: {committed}");
+    let fixture = Fixture::new(sqlite).await;
+    let leases = fixture
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            MEMBERS
+                .iter()
+                .map(|&(task, run, _)| {
+                    let lease = unregistered(unit, task, run)?;
+                    select(unit, task)?;
+                    Ok(lease)
+                })
+                .collect::<orch_core::store::Result<Vec<_>>>()
+        })
+        .await
+        .unwrap();
+
+    let samples = Arc::new(AtomicUsize::new(0));
+    let mut collectors = Vec::new();
+    for (lease, &(_, _, early)) in leases.iter().zip(&MEMBERS) {
+        let mut collector = retained(&fixture, lease);
+        assert_eq!(line(&mut collector, "kept line"), Some(1));
+        let faults = fixture.faults.clone();
+        let samples = samples.clone();
+        collector.on_sample(Box::new(move |collector, sampled| {
+            let mut collector = collector.share();
+            if !sampled {
+                for _ in 0..early {
+                    assert_eq!(line(&mut collector, "before the sample"), None);
+                }
+                return Ok(());
+            }
+            assert_eq!(line(&mut collector, "after the sample"), None);
+            // The second sample decides the unit, with both gaps staged.
+            if samples.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(());
+            }
+            match &faults {
+                Some(faults) => faults
+                    .arm(if committed {
+                        CommitFault::CommittedUnknown
+                    } else {
+                        CommitFault::RolledBackUnknown
+                    })
+                    .unwrap(),
+                // The file store has no unheard commit: it refuses instead.
+                None => return Err(refused()),
+            }
+            Ok(())
+        }));
+        collectors.push(collector);
+    }
+
+    let pause = Transaction::new(
+        fixture.authority.clone(),
+        caller(),
+        Arc::new(FixedClock::new()),
+    );
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let attempt = || {
+        let roster = leases
+            .iter()
+            .cloned()
+            .zip(collectors.iter().map(Collector::share))
+            .collect();
+        let retired = retired.clone();
+        pause.apply_owned((), request(), roster, move |lease| {
+            retired.lock().unwrap().push(lease.run.clone());
+        })
+    };
+    let hooks = PauseHooks {
+        before_readback: Some(Box::new(|| Err(refused()))),
+        ..Default::default()
+    };
+    let first = PAUSE_HOOKS
+        .scope(std::cell::RefCell::new(hooks), attempt())
+        .await;
+    assert!(first.is_err(), "{case}: {first:?}");
+    assert_eq!(samples.load(Ordering::SeqCst), 2, "{case}");
+    assert!(retired.lock().unwrap().is_empty(), "{case}");
+
+    let view = fixture.storage.read(caller()).await.unwrap();
+    let standing = view.read_leases().await.unwrap();
+    let goal = view.get(EntityKind::Goal, GOAL).await.unwrap().unwrap();
+    let Entity::Goal(goal) = goal.entity else {
+        panic!("fixture goal")
+    };
+    if committed {
+        assert!(standing.is_empty(), "{case}: {standing:?}");
+        assert_eq!(goal.status, GoalStatus::Paused, "{case}");
+    } else {
+        assert_eq!(standing.len(), 2, "{case}");
+        assert!(leases.iter().all(|lease| standing.contains(lease)));
+        assert_eq!(goal.status, GoalStatus::Active, "{case}");
+        for (_, run, _) in MEMBERS {
+            assert!(view.read_event_gaps(run).await.unwrap().is_empty());
+        }
+    }
+    drop(view);
+    for mut probe in collectors.iter().map(Collector::share) {
+        assert!(!probe.released(), "{case}");
+        assert_eq!(line(&mut probe, "between the attempts"), None, "{case}");
+    }
+
+    let outcome = attempt().await.unwrap();
+    assert_eq!(
+        outcome,
+        if committed {
+            Outcome::Replay
+        } else {
+            Outcome::Paused
+        },
+        "{case}"
+    );
+    assert!(collectors.iter().all(Collector::released), "{case}");
+    let mut ended = retired.lock().unwrap().clone();
+    ended.sort();
+    assert_eq!(ended, MEMBERS.map(|(_, run, _)| run), "{case}");
+
+    drop((pause, collectors));
+    let (_root, reopened) = fixture.reopen().await;
+    let view = reopened.read(caller()).await.unwrap();
+    assert!(view.read_leases().await.unwrap().is_empty(), "{case}");
+    for (_, run, early) in MEMBERS {
+        let rows = view.read_events(run, 0, 10).await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.seq, row.event.data.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, Some("kept line"))],
+            "{case} {run}"
+        );
+        // A committed release owns the lines up to its sample. A rolled-back
+        // one leaves the run, so the line after the sample and the line
+        // between the attempts are its losses too.
+        let lost = if committed { early } else { early + 2 };
+        let gaps = view.read_event_gaps(run).await.unwrap();
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| (gap.after_seq, gap.dropped))
+                .collect::<Vec<_>>(),
+            [(1, lost)],
+            "{case} {run}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p6b_rolled_back_pause_without_readback_counts_each_line_once() {
+    for sqlite in [false, true] {
+        unconfirmed_pause(sqlite, false).await;
+    }
+}
+
+/// SQLite only: the native file store answers every commit it publishes.
+#[tokio::test]
+async fn p6c_committed_pause_without_readback_keeps_each_runs_own_gap() {
+    unconfirmed_pause(true, true).await;
 }
 
 #[tokio::test]
