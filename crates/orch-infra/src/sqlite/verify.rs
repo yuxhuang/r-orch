@@ -9,6 +9,8 @@ mod findings;
 #[cfg(test)]
 mod tests;
 
+pub use findings::{Finding, Name, RetryCheck, Source};
+
 use std::{
     cell::Cell,
     ops::ControlFlow,
@@ -33,10 +35,11 @@ use super::{
     task_sql::verify as tasks,
 };
 use crate::{blob::DiskBlobStore, data_dir::DataDir, import::completion::open_integrity_reader};
-use findings::{Finding, Findings, Name};
+use findings::Findings;
 
+/// Why a verification did not establish every check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stop {
+pub enum Stop {
     Refused,
     SnapshotUnavailable,
     SnapshotExpired,
@@ -50,8 +53,9 @@ enum Stop {
     ChecksMissing,
 }
 
+/// One check of R73, as far as this walk tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Check {
+pub enum Check {
     Integrity,
     ForeignKeys,
     Leases,
@@ -66,13 +70,30 @@ enum Check {
     BlobBytes,
 }
 
-struct Report {
+/// What one walk established. It is never clean while a check is pending.
+#[derive(Debug)]
+pub struct Report {
     pending: Vec<Check>,
     findings: Findings,
     stop: Option<Stop>,
 }
 
 impl Report {
+    /// The checks that did not finish, those that are not built included.
+    pub fn pending(&self) -> &[Check] {
+        &self.pending
+    }
+
+    /// The first faults in walk order: at most 100 and 64 KiB as JSON.
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings.items
+    }
+
+    /// `None` only where no check is pending and nothing ended the walk early.
+    pub fn stop(&self) -> Option<Stop> {
+        self.stop
+    }
+
     fn new(blobs: bool) -> Self {
         use Check::*;
         let mut pending = vec![
@@ -103,11 +124,11 @@ impl Report {
 }
 
 #[derive(Clone)]
-struct Bounds {
-    deadline: Instant,
-    expired: Arc<AtomicBool>,
-    cancel: CancellationToken,
-    rows_per_walk: u64,
+pub(super) struct Bounds {
+    pub(super) deadline: Instant,
+    pub(super) expired: Arc<AtomicBool>,
+    pub(super) cancel: CancellationToken,
+    pub(super) rows_per_walk: u64,
 }
 
 impl Bounds {
@@ -122,18 +143,18 @@ impl Bounds {
     }
 }
 
-struct Request<'a> {
-    caller: &'a Caller,
-    admitted_project: &'a str,
-    mode: IntegrityMode,
-    blobs: bool,
-    bounds: Bounds,
-    failure: &'a FailureState,
+pub(super) struct Request<'a> {
+    pub(super) caller: &'a Caller,
+    pub(super) admitted_project: &'a str,
+    pub(super) mode: IntegrityMode,
+    pub(super) blobs: bool,
+    pub(super) bounds: Bounds,
+    pub(super) failure: &'a FailureState,
     /// The storage's own registry, so that its checkpoints see this pin.
-    active: &'a ActiveReads,
+    pub(super) active: &'a ActiveReads,
     /// Runs between the last bounds check and the end of the registration.
     #[cfg(test)]
-    before_finish: Option<&'a dyn Fn()>,
+    pub(super) before_finish: Option<&'a dyn Fn()>,
 }
 
 /// The serving layer must still check owner-local session authority before
@@ -142,12 +163,35 @@ fn verify(data: &DataDir, request: &Request<'_>) -> Report {
     verify_with(data, request, || open_reader(data))
 }
 
+/// [`verify`], then `read` on the same pinned transaction before it ends, so
+/// that no second snapshot is opened. `read` does not run for a refused caller,
+/// after found damage or a fatal result (R140), or where the pin is already
+/// lost. Its value is `Ok` only if the pin held until after its last statement
+/// and nothing fatal was seen since the call began.
+pub(super) fn verify_then<T>(
+    data: &DataDir,
+    request: &Request<'_>,
+    read: impl FnOnce(&Transaction<'_>) -> T,
+) -> (Report, Option<Result<T, Stop>>) {
+    run(data, request, || open_reader(data), read)
+}
+
 fn verify_with(
     data: &DataDir,
     request: &Request<'_>,
     open: impl FnOnce() -> super::Result<Connection>,
 ) -> Report {
+    run(data, request, open, |_| ()).0
+}
+
+fn run<T>(
+    data: &DataDir,
+    request: &Request<'_>,
+    open: impl FnOnce() -> super::Result<Connection>,
+    read: impl FnOnce(&Transaction<'_>) -> T,
+) -> (Report, Option<Result<T, Stop>>) {
     let mut report = Report::new(request.blobs);
+    let mut value = None;
     let result = (|| {
         if !matches!(request.caller.principal, Principal::Owner { .. })
             || request.caller.project != request.admitted_project
@@ -155,6 +199,7 @@ fn verify_with(
             return Err(Stop::Refused);
         }
         request.bounds.check()?;
+        let fatal = request.failure.fatal_observations();
         let mut reader =
             open().map_err(|error| request.observe(&error, Stop::SnapshotUnavailable))?;
         let bounds = request.bounds.clone();
@@ -172,26 +217,50 @@ fn verify_with(
         if usize::try_from(version).ok() != Some(super::migrations::SCHEMA_VERSION) {
             return Err(Stop::SnapshotUnavailable);
         }
-        scan(&tx, data, request, &mut report)?;
-        request.bounds.check()?;
-        if tx.is_autocommit() {
-            return Err(Stop::SnapshotUnavailable);
-        }
-        #[cfg(test)]
-        if let Some(hook) = request.before_finish {
-            hook();
-        }
-        // A checkpoint may have expired the pin since the last bounds check. An
-        // earlier error keeps its own reason, a fatal result's included (R140).
-        if registration.finish() {
-            return Err(Stop::SnapshotExpired);
-        }
-        tx.rollback().map_err(|error| request.sql(error))
+        let walked = scan(&tx, data, request, &mut report);
+        // A walk that ended at one of its limits leaves the pin sound. In
+        // autocommit a statement would read a second snapshot.
+        let sound = !matches!(
+            walked,
+            Err(Stop::IntegrityDamage | Stop::SnapshotUnavailable)
+        ) && request.bounds.check().is_ok()
+            && request.failure.fatal_observations() == fatal
+            && !tx.is_autocommit();
+        let read = sound.then(|| read(&tx));
+        let held = request.bounds.check().and_then(|()| {
+            if tx.is_autocommit() {
+                return Err(Stop::SnapshotUnavailable);
+            }
+            #[cfg(test)]
+            if let Some(hook) = request.before_finish {
+                hook();
+            }
+            Ok(())
+        });
+        // A checkpoint may have expired the pin since the last bounds check.
+        let expired = registration.finish();
+        let ended = held.and_then(|()| {
+            if expired {
+                return Err(Stop::SnapshotExpired);
+            }
+            tx.rollback().map_err(|error| request.sql(error))
+        });
+        value = read.map(|read| {
+            ended?;
+            if request.failure.fatal_observations() == fatal {
+                Ok(read)
+            } else {
+                Err(Stop::ReadFailed)
+            }
+        });
+        // An earlier error keeps its own reason, a fatal result's included
+        // (R140).
+        walked.and(ended)
     })();
     report.stop = result
         .err()
         .or_else(|| (!report.pending.is_empty()).then_some(Stop::ChecksMissing));
-    report
+    (report, value)
 }
 
 fn open_reader(data: &DataDir) -> super::Result<Connection> {
