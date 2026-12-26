@@ -117,7 +117,47 @@ fn table(
         }
     }
 
+    // R138 also fixes the order inside each phase. `--abandon` moves back in the
+    // reverse order, so this holds for the forward reads alone.
+    if matches!(read, RecoveryRead::Forward) {
+        if let Some((later, earlier)) = moved_ahead(fields.replaced, &states, |state| {
+            state != MemberState::ReplacedLive
+        }) {
+            return Err(refused(format_args!(
+                "{later} is moved out while {earlier} before it is still live"
+            )));
+        }
+        if let Some((later, earlier)) = moved_ahead(fields.staged, &states, |state| {
+            state == MemberState::Installed
+        }) {
+            return Err(refused(format_args!(
+                "{later} is installed while {earlier} before it is still in staging"
+            )));
+        }
+    }
+
     Ok(Classification::Ordinary(states))
+}
+
+/// Of the members that one phase moves, the first that is moved although an
+/// earlier one is not, and that earlier one.
+fn moved_ahead(
+    moves: [bool; MEMBERS.len()],
+    states: &[MemberState; MEMBERS.len()],
+    moved: fn(MemberState) -> bool,
+) -> Option<(&'static str, &'static str)> {
+    let mut waiting = None;
+    for ((member, moves), &state) in MEMBERS.iter().zip(moves).zip(states) {
+        if !moves {
+            continue;
+        }
+        if !moved(state) {
+            waiting.get_or_insert(member.name);
+        } else if let Some(earlier) = waiting {
+            return Some((member.name, earlier));
+        }
+    }
+    None
 }
 
 /// The tuple is presence at the live name, in staging and in pre-restore.

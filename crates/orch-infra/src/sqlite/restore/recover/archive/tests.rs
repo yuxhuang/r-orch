@@ -694,7 +694,11 @@ fn only_an_installed_member_is_held_to_the_marker() {
     file(&database, b"synthetic other database", 0o600);
     import.refuses_both("the installed database is not the staged one");
 
-    // Still in staging, it is not the installed database.
+    // Still in staging, it is not the installed database. The members that move
+    // in after it are back in staging too, as R138's order has it.
+    for name in ["blobs", "repos", "spool"] {
+        fs::rename(import.root().join(name), staged.join(name)).unwrap();
+    }
     fs::rename(&database, staged.join("orch.db")).unwrap();
     import.passes(Command::Continue);
     import.passes(Command::Abandon);
