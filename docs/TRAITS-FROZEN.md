@@ -895,6 +895,8 @@ production caller exists.
 ## 3. `orch_core::adapter`
 
 [Amendment 6](#amendment-6--usage-from-silent-codex-records-t28) proposes a provided method for T28.
+[Amendment 7](#amendment-7--model-attribution-for-opencode-terminal-items) adds one provided
+method for inactive OpenCode terminal model attribution.
 
 ```rust
 pub enum AgentEventKind { Output, FileChange, Command, ToolCall, Error, Done }
@@ -1598,6 +1600,46 @@ fn execute_observing(
   inputs, event sequence, output bookkeeping and terminal outcome follow
   the existing stream. The [T28 plan](plans/2026-11-20-sqlite-storage.md#t28-codex-lifecycle-usage-accounting-887)
   binds the separate legacy and v2 proof obligations.
+
+### Amendment 7 — model attribution for OpenCode terminal items
+
+[ADR 0040](decisions/0040-opencode-item-model.md) records the approved
+inactive contract for [Adapter §3](#3-orch_coreadapter) before implementation.
+
+```rust
+// Provided on Adapter. The tuple contains the PID and the event stream.
+fn execute_observing_items(
+    &self,
+    params: ExecuteParams,
+    usage: UsageFeed,
+) -> std::result::Result<
+    (u32, BoxStream<'static, std::result::Result<(AgentEvent, Option<String>), AdapterError>>),
+    AdapterError,
+>;
+```
+
+- The synchronous default delegates once to `execute_observing` with the
+  supplied feed and returns the original PID. It maps successful stream
+  items lazily to `(event, None)`, preserving order, end of stream, launch
+  errors and stream error items. Existing implementors, handles and event
+  types keep their contracts. The installed file path keeps calling
+  `execute_observing`.
+- Only OpenCode attaches an owned model string to a successful item for a
+  terminal `step_finish` (`Done` or reported `Error`) whose part lacks a
+  valid model. Apply existing OpenCode validation to both sources and keep
+  valid bytes intact. The valid part wins, then the valid wrapper, then the
+  prior model or unknown.
+- The inactive collector applies the companion once when it consumes the
+  event, with the existing event fold. Cutoff discards both together,
+  including at final drain. `UsageFeed` continues to carry only suppressed
+  records, including records parsed before a discarded item. An
+  `AdapterError` stream item has no companion.
+- The companion updates only the model. The original diagnostic bytes,
+  event count, five nullable counters, legacy totals, classification and
+  recovery keep their existing semantics. Installed records and formats
+  stay unchanged. The amendment supplies no activation authority or 1.1
+  release dependency. [#123](https://github.com/yuxhuang/r-orch/issues/123)
+  remains open.
 
 ---
 
