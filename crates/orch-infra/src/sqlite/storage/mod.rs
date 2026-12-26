@@ -38,6 +38,7 @@ mod restart;
 #[cfg(test)]
 pub(in crate::sqlite) mod restart_tests;
 mod retained;
+mod sampled;
 mod status;
 pub use status::{DatabaseRecords, DatabaseStatus, LeaseExpiry};
 pub use status::{VerifiedFacts, VerifiedStatus, VerifyOptions};
