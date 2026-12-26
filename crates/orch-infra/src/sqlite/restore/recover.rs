@@ -1,9 +1,10 @@
 //! Switched-off R138 recovery admission. The caller must hold the stopped
 //! restore lock across admission and cleanup, with no other writer of the tree.
+//! [`archive`] reads an archive import's layout and admits nothing.
 use super::{
     Result, SqliteError,
     layout::{Classification, MemberState, Observed, RecoveryRead, classify},
-    marker::{Direction, MAX_BYTES, MEMBERS, Marker, NAME},
+    marker::{CommonFields, Direction, MAX_BYTES, MEMBERS, Marker, NAME},
     swap::present,
     sweep::{is_temporary, open_backups, own_file},
 };
@@ -16,6 +17,8 @@ use std::{
     io::{self, Read},
     os::fd::{AsFd, BorrowedFd},
 };
+
+pub(super) mod archive;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Command {
@@ -53,81 +56,17 @@ type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
 /// Reads only. None means nothing has the standing marker's name.
 pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admitted<'_>>> {
-    match root.check_file(NAME, FileAccess::Modify) {
-        Ok(()) => {}
-        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    let mut bytes = Vec::new();
-    root.open_file_no_mount(NAME, FileAccess::Untrusted)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let Some(bytes) = standing(root)? else {
+        return Ok(None);
+    };
     let marker = Marker::decode(&bytes)?;
-    if command == Command::Continue && marker.direction == Direction::Back {
-        return Err(refused("abandonment has begun; use --abandon"));
-    }
-
-    let staging = scratch(root, &marker.staging_directory())?;
-    let backups = open_backups(root, "backups", &mut |_| Ok(())).map_err(|error| {
-        mount_refusal(
-            "backups",
-            error,
-            "relocate backups/ onto the data directory's mount while stopped; use an export archive for a copy on another mount",
-        )
-    })?;
-    let replaced = match backups {
-        Some(backups) => scratch(&backups, &marker.pre_restore_directory())?,
-        None => None,
-    };
-
-    let live = observed_members(root)?;
-    let pre_restore = replaced.as_ref().map(ConfinedDir::list).transpose()?;
-    let route = if marker.direction == Direction::Back
-        && ended(&marker, &live, staging.as_ref(), pre_restore.as_deref())?
-    {
-        Route::CleanUpBack
-    } else {
-        let staging_names = staging.as_ref().map(ConfinedDir::list).transpose()?;
-        if command == Command::Abandon
-            && marker.direction == Direction::Forward
-            && staging.is_none()
-        {
-            return Err(refused("staging is gone; use --continue"));
-        }
-        for dir in [&staging, &replaced].into_iter().flatten() {
-            observed_members(dir)?;
-        }
-        // With staging gone, validate the final placements as if it were
-        // empty. The table's missing-staging result alone validates nothing.
-        let read = match marker.direction {
-            Direction::Forward => RecoveryRead::Forward,
-            Direction::Back => RecoveryRead::BackBeforeEnd,
-        };
-        let staging = match read {
-            RecoveryRead::Forward => Some(staging_names.as_deref().unwrap_or_default()),
-            RecoveryRead::BackBeforeEnd => staging_names.as_deref(),
-        };
-        let Classification::Ordinary(states) = classify(
-            &marker,
-            read,
-            Observed {
-                live: &live,
-                staging,
-                pre_restore: pre_restore.as_deref(),
-            },
-        )?
-        else {
-            return Err(refused("final placements were not checked"));
-        };
-        match (command, marker.direction) {
-            (Command::Continue, _) if staging.is_some_and(|names| names.is_empty()) => {
-                Route::FinalCheck
-            }
-            (Command::Continue, _) => Route::MoveForward(states),
-            (Command::Abandon, Direction::Forward) => Route::TurnBack(states),
-            (Command::Abandon, Direction::Back) => Route::MoveBack(states),
-        }
-    };
+    let route = observe(
+        root,
+        command,
+        marker.direction,
+        marker.common(),
+        &|read, observed| classify(&marker, read, observed),
+    )?;
 
     // Check every eligible name before removing any. Never read their bytes.
     let mut temporaries = Vec::new();
@@ -145,6 +84,92 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         route,
         temporaries,
     }))
+}
+
+/// The bytes at the standing marker's name, one more than the bound at most.
+fn standing(root: &ConfinedDir) -> Result<Option<Vec<u8>>> {
+    match root.check_file(NAME, FileAccess::Modify) {
+        Ok(()) => {}
+        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut bytes = Vec::new();
+    root.open_file_no_mount(NAME, FileAccess::Untrusted)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// R138's reads for either kind of marker: where the members lie and the route
+/// that follows. `fields` and `classify` are those of one checked marker, and
+/// `direction` is `back` once its abandonment has begun.
+fn observe(
+    root: &ConfinedDir,
+    command: Command,
+    direction: Direction,
+    fields: CommonFields<'_>,
+    classify: &dyn Fn(RecoveryRead, Observed<'_>) -> Result<Classification>,
+) -> Result<Route> {
+    if command == Command::Continue && direction == Direction::Back {
+        return Err(refused("abandonment has begun; use --abandon"));
+    }
+
+    let staging = scratch(root, &fields.staging_directory())?;
+    let backups = open_backups(root, "backups", &mut |_| Ok(())).map_err(|error| {
+        mount_refusal(
+            "backups",
+            error,
+            "relocate backups/ onto the data directory's mount while stopped; use an export archive for a copy on another mount",
+        )
+    })?;
+    let replaced = match backups {
+        Some(backups) => scratch(&backups, &fields.pre_restore_directory())?,
+        None => None,
+    };
+
+    let live = observed_members(root)?;
+    let pre_restore = replaced.as_ref().map(ConfinedDir::list).transpose()?;
+    if direction == Direction::Back
+        && ended(fields, &live, staging.as_ref(), pre_restore.as_deref())?
+    {
+        return Ok(Route::CleanUpBack);
+    }
+    let staging_names = staging.as_ref().map(ConfinedDir::list).transpose()?;
+    if command == Command::Abandon && direction == Direction::Forward && staging.is_none() {
+        return Err(refused("staging is gone; use --continue"));
+    }
+    for dir in [&staging, &replaced].into_iter().flatten() {
+        observed_members(dir)?;
+    }
+    // With staging gone, validate the final placements as if it were
+    // empty. The table's missing-staging result alone validates nothing.
+    let read = match direction {
+        Direction::Forward => RecoveryRead::Forward,
+        Direction::Back => RecoveryRead::BackBeforeEnd,
+    };
+    let staging = match read {
+        RecoveryRead::Forward => Some(staging_names.as_deref().unwrap_or_default()),
+        RecoveryRead::BackBeforeEnd => staging_names.as_deref(),
+    };
+    let Classification::Ordinary(states) = classify(
+        read,
+        Observed {
+            live: &live,
+            staging,
+            pre_restore: pre_restore.as_deref(),
+        },
+    )?
+    else {
+        return Err(refused("final placements were not checked"));
+    };
+    Ok(match (command, direction) {
+        (Command::Continue, _) if staging.is_some_and(|names| names.is_empty()) => {
+            Route::FinalCheck
+        }
+        (Command::Continue, _) => Route::MoveForward(states),
+        (Command::Abandon, Direction::Forward) => Route::TurnBack(states),
+        (Command::Abandon, Direction::Back) => Route::MoveBack(states),
+    })
 }
 
 /// The first restore change. An interrupted cleanup must be admitted again.
@@ -210,7 +235,7 @@ fn observed_members(dir: &ConfinedDir) -> Result<Vec<OsString>> {
 }
 
 fn ended(
-    marker: &Marker,
+    fields: CommonFields<'_>,
     live: &[OsString],
     staging: Option<&ConfinedDir>,
     pre_restore: Option<&[OsString]>,
@@ -218,8 +243,8 @@ fn ended(
     if pre_restore.is_some_and(|names| !names.is_empty()) {
         return Ok(false);
     }
-    let full = marker.staged[3];
-    for (member, replaced) in MEMBERS.iter().zip(marker.replaced) {
+    let full = fields.staged[3];
+    for (member, replaced) in MEMBERS.iter().zip(fields.replaced) {
         let kept = !full && matches!(member.name, "blobs" | "repos");
         if kept {
             if let Some(staging) = staging
