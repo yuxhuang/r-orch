@@ -1,0 +1,1 @@
+Add an inactive library step that rebuilds the SQLite database of a stopped data directory and refuses without the database's size free above the disk floor; nothing calls it yet, so `orch db vacuum` is not available.
