@@ -322,18 +322,7 @@ impl ServiceHandler {
         _ctx: &OpContext,
         _args: CatalogAgentsArgs,
     ) -> OpResult<Vec<AgentShopTemplate>> {
-        Ok(orch_domain::AGENT_SHOP_TEMPLATES
-            .iter()
-            .map(|entry| AgentShopTemplate {
-                key: entry.key.into(),
-                name: entry.name.into(),
-                description: entry.description.into(),
-                tier: entry.tier,
-                approval_policy: entry.approval_policy,
-                skills: entry.skills.iter().map(|value| (*value).into()).collect(),
-                role: entry.role.into(),
-            })
-            .collect())
+        Ok(agent_catalog())
     }
 
     pub(super) async fn catalog_templates(
@@ -556,10 +545,7 @@ impl ServiceHandler {
         _ctx: &OpContext,
         _args: UpdateCheckArgs,
     ) -> OpResult<UpdateInfo> {
-        Ok(UpdateInfo {
-            current_version: orch_proto::BINARY_VERSION.into(),
-            instructions: "This build does not update itself.\nTo install the latest version:\n  Homebrew: brew upgrade r-orch\n  Source: git pull && cargo install --path crates/orch-cli\n--check: no registry query is made.".into(),
-        })
+        Ok(update_info())
     }
 
     async fn template_apply(
@@ -777,7 +763,29 @@ fn source(source: Source) -> OpResult<TemplateSource> {
     })
 }
 
-async fn org_catalog() -> OpResult<Vec<OrgTemplate>> {
+pub(super) fn agent_catalog() -> Vec<AgentShopTemplate> {
+    orch_domain::AGENT_SHOP_TEMPLATES
+        .iter()
+        .map(|entry| AgentShopTemplate {
+            key: entry.key.into(),
+            name: entry.name.into(),
+            description: entry.description.into(),
+            tier: entry.tier,
+            approval_policy: entry.approval_policy,
+            skills: entry.skills.iter().map(|value| (*value).into()).collect(),
+            role: entry.role.into(),
+        })
+        .collect()
+}
+
+pub(super) fn update_info() -> UpdateInfo {
+    UpdateInfo {
+        current_version: orch_proto::BINARY_VERSION.into(),
+        instructions: "This build does not update itself.\nTo install the latest version:\n  Homebrew: brew upgrade r-orch\n  Source: git pull && cargo install --path crates/orch-cli\n--check: no registry query is made.".into(),
+    }
+}
+
+pub(super) async fn org_catalog() -> OpResult<Vec<OrgTemplate>> {
     let mut entries: Vec<_> = orch_domain::ORG_TEMPLATES
         .iter()
         .map(|entry| OrgTemplate {

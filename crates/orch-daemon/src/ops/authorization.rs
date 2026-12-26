@@ -22,6 +22,7 @@ pub(crate) mod db_status;
 mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
+mod read_catalog_reply;
 #[allow(dead_code, reason = "the dispatcher entry is inactive until T24")]
 mod session;
 
