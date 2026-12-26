@@ -1,8 +1,66 @@
 use super::super::read_goal_list::read_goal_list;
 use super::*;
 use orch_core::clock::iso_from_epoch_ms;
+use orch_core::store::UnitOfWork;
 use orch_proto::frame::MAX_FRAME_BYTES;
 use orch_proto::v3::page::{Positioned, is_invalid_cursor};
+
+/// A port on which another writer commits just after a reader's snapshot opens.
+pub(super) struct Overtaken<'a> {
+    inner: &'a dyn Storage,
+    change: Mutex<Option<WriteWork>>,
+}
+
+impl<'a> Overtaken<'a> {
+    pub(super) fn new(inner: &'a dyn Storage) -> Self {
+        Self {
+            inner,
+            change: Mutex::default(),
+        }
+    }
+
+    /// The next snapshot is opened, then `change` commits, then the reader gets
+    /// the snapshot.
+    pub(super) fn overtake(
+        &self,
+        change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<()> + Send + 'static,
+    ) {
+        *self.change.lock().unwrap() = Some(Box::new(change));
+    }
+}
+
+#[async_trait::async_trait]
+impl Storage for Overtaken<'_> {
+    async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+        let snapshot = self.inner.read(caller.clone()).await?;
+        let change = self.change.lock().unwrap().take();
+        if let Some(change) = change {
+            self.inner.write(caller, Lane::Entities, change).await?;
+        }
+        Ok(snapshot)
+    }
+
+    async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> store::Result<()> {
+        panic!("a list reader writes nothing");
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        _: Caller,
+        _: Lane,
+        _: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> store::Result<()> {
+        panic!("a list reader writes nothing");
+    }
+}
+
+/// Replaces the stored row at whatever revision it has now.
+pub(super) fn rewrite(unit: &mut dyn UnitOfWork, entity: Entity) -> store::Result<()> {
+    let row = unit.get(entity.kind(), entity.id())?.expect("a seeded row");
+    unit.update(entity, row.revision)?;
+    Ok(())
+}
 
 fn list(
     status: Option<&str>,
@@ -204,4 +262,123 @@ async fn goal_list_refuses_before_opening_a_snapshot() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidArguments);
     assert_eq!(error.execution, Execution::NotExecuted);
+}
+
+#[tokio::test]
+async fn goal_list_stale_cursor_resumes_at_the_current_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    let served = served(None);
+    let connection = cli();
+    let caller = owner(PROJECT);
+    let record = authenticated(&connection, caller.clone(), None);
+
+    for storage in storages(&root) {
+        let positions = storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                let c = unit.create(goal("goal_c", "paused", NOW + 2, "before"))?;
+                let b = unit.create(goal("goal_b", "paused", NOW + 1, "before"))?;
+                let a = unit.create(goal("goal_a", "paused", NOW, "before"))?;
+                Ok([c.position, b.position, a.position])
+            })
+            .await
+            .unwrap();
+        let port = Counted::new(storage.as_ref());
+
+        let first = list(Some("paused"), None, 1, true);
+        let reply = read_goal_list(&served, &connection, Some(&record), &port, &first, 30)
+            .await
+            .unwrap();
+        let found = page(reply, 30);
+        assert_eq!(found.items[0].entity.entity["id"], "goal_c");
+        assert_eq!(found.items[0].revision.get(), 1);
+        let mut cursor = found.next_cursor;
+
+        // The returned row moves on in the order. The other two keep their sort
+        // values, so the walk still owes each of them exactly once.
+        storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                rewrite(unit, goal("goal_c", "paused", NOW + 10, "after"))?;
+                rewrite(unit, goal("goal_b", "paused", NOW + 1, "after"))?;
+                rewrite(unit, goal("goal_a", "paused", NOW, "between"))?;
+                rewrite(unit, goal("goal_a", "paused", NOW, "after"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+
+        for (id, revision, position) in [("goal_b", 2, positions[1]), ("goal_a", 3, positions[2])] {
+            let next = list(Some("paused"), cursor.as_ref(), 1, true);
+            let reply = read_goal_list(&served, &connection, Some(&record), &port, &next, 31)
+                .await
+                .unwrap();
+            assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+            let found = page(reply, 31);
+            assert_eq!(found.total, Some(3));
+            assert_eq!(found.items.len(), 1);
+            let row = &found.items[0];
+            assert_eq!(row.entity.entity["id"], id);
+            assert_eq!(row.entity.entity["description"], "after");
+            assert_eq!(row.revision.get(), revision);
+            assert_eq!(row.entity.position.unwrap().get(), position);
+            cursor = found.next_cursor;
+        }
+        assert!(cursor.is_none());
+    }
+}
+
+#[tokio::test]
+async fn goal_list_revisions_are_those_of_the_snapshot_an_update_overtakes() {
+    let root = tempfile::tempdir().unwrap();
+    let served = served(None);
+    let connection = cli();
+    let caller = owner(PROJECT);
+    let record = authenticated(&connection, caller.clone(), None);
+    // Three of these do not fit a frame, so each reply lists its snapshot again.
+    let wide = |letter: &str| letter.repeat(300_000);
+    let rows = |description: String| {
+        [("goal_c", 2), ("goal_b", 1), ("goal_a", 0)]
+            .map(|(id, after)| goal(id, "paused", NOW + after, &description))
+    };
+
+    for storage in storages(&root) {
+        let seed = rows(wide("é"));
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                for row in seed {
+                    unit.create(row)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let overtaken = Overtaken::new(storage.as_ref());
+        let port = Counted::new(&overtaken);
+
+        let mut cursor = None;
+        for (id, revision, seen, committed) in [
+            ("goal_c", 1, "é", Some("ü")),
+            ("goal_b", 2, "ü", Some("ö")),
+            ("goal_a", 3, "ö", None),
+        ] {
+            if let Some(letter) = committed {
+                let next = rows(wide(letter));
+                overtaken
+                    .overtake(move |unit| next.into_iter().try_for_each(|row| rewrite(unit, row)));
+            }
+            let read = list(Some("paused"), cursor.as_ref(), 100, true);
+            let reply = read_goal_list(&served, &connection, Some(&record), &port, &read, 32)
+                .await
+                .unwrap();
+            assert_eq!(port.opens(), (vec![caller.clone()], vec![]));
+            let found = page(reply, 32);
+            assert_eq!(found.total, Some(3));
+            assert_eq!(found.items.len(), 1);
+            let row = &found.items[0];
+            assert_eq!(row.entity.entity["id"], id);
+            assert_eq!(row.entity.entity["description"], wide(seen));
+            assert_eq!(row.revision.get(), revision);
+            cursor = found.next_cursor;
+        }
+        assert!(cursor.is_none());
+    }
 }
