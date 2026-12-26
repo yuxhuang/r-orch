@@ -83,6 +83,9 @@ pub(super) fn enter<'a, T>(
     Ok(open(authority))
 }
 
+// Keep the record-based entry points for the existing synthetic callers. The
+// inactive intent route takes the connection's binding instead.
+#[cfg(test)]
 pub(super) async fn read_intent(
     served: &Served<'_>,
     connection: &OpContext,
@@ -90,16 +93,12 @@ pub(super) async fn read_intent(
     storage: &dyn Storage,
     id: u64,
 ) -> Result<Option<Intent>, ErrorBody> {
-    enter(
-        served,
-        connection,
-        authenticated,
-        Subject::Daemon(DaemonOperation::ReadIntents),
-        |authority| async move { intents::read_intent(storage, &authority, id).await },
-    )?
-    .await
+    fixture_binding(connection, authenticated)?
+        .read_intent(served, connection, storage, id)
+        .await
 }
 
+#[cfg(test)]
 pub(super) async fn read_pending_intents(
     served: &Served<'_>,
     connection: &OpContext,
@@ -108,16 +107,19 @@ pub(super) async fn read_pending_intents(
     after: u64,
     limit: usize,
 ) -> Result<Vec<Intent>, ErrorBody> {
-    enter(
-        served,
-        connection,
-        authenticated,
-        Subject::Daemon(DaemonOperation::ReadIntents),
-        |authority| async move {
-            intents::read_pending_intents(storage, &authority, after, limit).await
-        },
-    )?
-    .await
+    fixture_binding(connection, authenticated)?
+        .read_pending_intents(served, connection, storage, after, limit)
+        .await
+}
+
+#[cfg(test)]
+fn fixture_binding(
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+) -> Result<ReadBinding, ErrorBody> {
+    let mut binding = ReadBinding::new(connection);
+    binding.bind(authenticated.cloned().ok_or_else(refusal)?)?;
+    Ok(binding)
 }
 
 pub(super) async fn renew_lease(
@@ -153,21 +155,19 @@ pub(super) async fn release_lease(
     .await
 }
 
-/// Metrics authority owned by one connection. Creation and binding are for the
-/// daemon's connection owner, using its context and authenticated record.
-///
-/// The caller and served facts still have to come from the daemon. The session
-/// metadata can narrow the read through the matrix, but cannot grant it.
-/// The owner must retire this handle before processing any further work for
-/// a disconnected connection. The synchronous read borrows the handle until
-/// it has finished, so retirement takes effect between reads.
-pub(super) struct MetricsBinding {
+/// Read authority owned by one connection. The daemon supplies its recorded
+/// identity and served facts. Session metadata only narrows the matrix decision.
+/// The connection owner retires this handle before accepting more reads on
+/// disconnect. Each read borrows it through completion.
+pub(super) struct ReadBinding {
     session_id: u64,
     authenticated: Option<Authenticated>,
     retired: bool,
 }
 
-impl MetricsBinding {
+pub(super) type MetricsBinding = ReadBinding;
+
+impl ReadBinding {
     pub(super) fn new(connection: &OpContext) -> Self {
         Self {
             session_id: connection.session_id,
@@ -190,6 +190,43 @@ impl MetricsBinding {
     pub(super) fn retire(&mut self) {
         self.authenticated = None;
         self.retired = true;
+    }
+
+    pub(super) async fn read_intent(
+        &self,
+        served: &Served<'_>,
+        connection: &OpContext,
+        storage: &dyn Storage,
+        id: u64,
+    ) -> Result<Option<Intent>, ErrorBody> {
+        enter(
+            served,
+            connection,
+            self.authenticated.as_ref(),
+            Subject::Daemon(DaemonOperation::ReadIntents),
+            |authority| async move { intents::read_intent(storage, &authority, id).await },
+        )?
+        .await
+    }
+
+    pub(super) async fn read_pending_intents(
+        &self,
+        served: &Served<'_>,
+        connection: &OpContext,
+        storage: &dyn Storage,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Intent>, ErrorBody> {
+        enter(
+            served,
+            connection,
+            self.authenticated.as_ref(),
+            Subject::Daemon(DaemonOperation::ReadIntents),
+            |authority| async move {
+                intents::read_pending_intents(storage, &authority, after, limit).await
+            },
+        )?
+        .await
     }
 
     /// `last` reads the tick recorder, once and only for an admitted call.
@@ -235,3 +272,6 @@ impl MetricsBinding {
 
 #[cfg(test)]
 mod metrics_tests;
+
+#[cfg(test)]
+mod retirement;
