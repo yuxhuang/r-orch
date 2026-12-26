@@ -950,6 +950,11 @@ mod tests {
             let edge = PROBE + MAX_FRAME_BYTES - read("a".repeat(PROBE)).unwrap();
             assert_eq!(read("a".repeat(edge)), Some(MAX_FRAME_BYTES));
             assert_eq!(read("a".repeat(edge + 1)), None, "{}", request.name());
+            // The bound counts encoded bytes: with a last character that takes
+            // two, one character fewer fills the frame.
+            let quoted = |plain: usize| format!("{}\"", "a".repeat(plain));
+            assert_eq!(read(quoted(edge - 2)), Some(MAX_FRAME_BYTES));
+            assert_eq!(read(quoted(edge - 1)), None, "{}", request.name());
             // Short as stored, six times as long on the wire.
             assert_eq!(read("\u{1}".repeat(MAX_FRAME_BYTES / 6 + 1)), None);
         }
