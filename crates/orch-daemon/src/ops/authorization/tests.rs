@@ -1,4 +1,6 @@
 mod context_list;
+mod goal_list;
+mod goal_tasks;
 
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
