@@ -125,7 +125,7 @@ fn attention(raw: &Connection, project: &str, id: &str) {
 /// The expiry job's table is not in the shipped schema, so a test installs it.
 fn install_jobs(raw: &Connection) {
     raw.execute_batch(include_str!(
-        "../src/sqlite/migrations/012_maintenance_jobs.sql"
+        "../src/sqlite/migrations/013_maintenance_jobs.sql"
     ))
     .unwrap();
 }

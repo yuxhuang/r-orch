@@ -168,13 +168,13 @@ async fn distinct_agents_contending_for_one_task_have_one_winner() {
 }
 
 #[tokio::test]
-async fn a_corrupt_retry_error_chunk_prevents_reservation_without_partial_writes() {
+async fn a_corrupt_retry_error_chunk_is_reported_and_does_not_hold_the_claim() {
     use orch_infra::blob::{BlobHash, MAX_BLOB_BYTES};
     let f = fixture();
     let revision = seed_retrying(&f.storage, 2, DUE).await;
     let mut retry = row("task-selected", 3, DUE);
-    // Two objects, with a distinct tail: damaging a later chunk must not let
-    // the helper act on the already verified prefix.
+    // Two objects, with a distinct tail: the intact first chunk must not pass
+    // as proof that the whole diagnostic was readable.
     retry.error = "a".repeat(MAX_BLOB_BYTES as usize);
     retry.error.push('z');
     f.storage
@@ -192,16 +192,23 @@ async fn a_corrupt_retry_error_chunk_prevents_reservation_without_partial_writes
         .join(&hash);
     assert_eq!(std::fs::read(&path).unwrap(), b"z");
     std::fs::write(&path, b"x").unwrap();
-    assert!(
-        claim_due_retry(&f.storage, caller(), rerun_request(revision))
-            .await
-            .is_err()
-    );
+    // A claim opens no retry object, so the damage does not stop the
+    // reservation. A unit that fails after reserving still writes nothing.
+    let failed: Result<()> = f
+        .storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            let claimed = reserve(unit, rerun_request(revision), Mode::DueRetry)?;
+            assert!(matches!(claimed, ClaimResult::Reserved { .. }));
+            Err(StoreError::CounterExhausted)
+        })
+        .await;
+    assert!(failed.is_err());
     // Reopen also detects a partial commit or an epoch spent on failure.
     f.storage.close().await.unwrap();
     std::fs::write(&path, b"z").unwrap();
-    let storage = SqliteStorage::open(f.data, StorageOptions::default()).unwrap();
+    let storage = open_storage(f.data);
     assert_eq!(state(&storage).await, before);
+    assert_eq!(attention(&storage).await, vec![]);
     let stored = storage
         .read(caller())
         .await
@@ -212,14 +219,36 @@ async fn a_corrupt_retry_error_chunk_prevents_reservation_without_partial_writes
         .unwrap();
     assert_eq!(stored.error.len(), MAX_BLOB_BYTES as usize + 1);
     assert!(stored.error.starts_with('a') && stored.error.ends_with('z'));
+
+    std::fs::write(&path, b"x").unwrap();
     let ClaimResult::Reserved { lease, .. } =
         claim_due_retry(&storage, caller(), rerun_request(revision))
             .await
             .unwrap()
     else {
-        panic!("repaired retry")
+        panic!("claim over a damaged diagnostic")
     };
     assert_eq!(lease.epoch, 1);
+    assert_eq!(
+        storage
+            .read(caller())
+            .await
+            .unwrap()
+            .read_retry("task-selected")
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(matches!(
+        attention(&storage).await.as_slice(),
+        [Attention {
+            facts: AttentionFacts::RetryDiagnosticDeleted {
+                class: DiagnosticClass::UnverifiedExternal,
+                ..
+            },
+            ..
+        }]
+    ));
 }
 
 // This child exits without unwinding the writer or closing its connections.
@@ -501,4 +530,22 @@ fn claims_loser_accepts_only_a_stale_task_revision_or_the_exact_overload_error()
     ] {
         assert!(!RaceLoser::SqliteClaims.accepts(&outcome), "{outcome:?}");
     }
+}
+
+#[tokio::test]
+async fn an_unproved_retry_is_reported_with_its_claim() {
+    for mode in [Mode::DueRetry, Mode::Automatic, Mode::Explicit] {
+        let f = fixture();
+        unproved_retry_claim(&f.storage, mode, DiagnosticClass::UnverifiedExternal).await;
+        let reported = attention(&f.storage).await;
+        f.storage.close().await.unwrap();
+        let storage = open_storage(f.data);
+        assert_eq!(attention(&storage).await, reported);
+    }
+    let f = fixture();
+    unproved_retry_remote_claim(&f.storage, DiagnosticClass::UnverifiedExternal).await;
+    let f = fixture();
+    readable_retry_claim(&f.storage).await;
+    let f = fixture();
+    missing_object_does_not_hold_the_claim(&f.storage, f._root.path()).await;
 }

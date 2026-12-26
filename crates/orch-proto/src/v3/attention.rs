@@ -1,5 +1,4 @@
-//! Inactive T19 reads for the three kinds in the attention store.
-//! Before serving either read, admit retry-deletion facts. The caller must
+//! Inactive T19 reads for the kinds in the attention store. The caller must
 //! authorize the session and use its storage scope, and evaluate restart debt
 //! for the header of every list reply. The empty scope selects daemon-wide
 //! disk findings.
@@ -265,6 +264,151 @@ impl TryFrom<String> for Lineage {
     }
 }
 
+/// The form a retry deletion fact names a task or a run in: a diagnostic id of
+/// at most 64 bytes, or `sha256:` and 64 lowercase hex digits.
+fn is_retry_reference(text: &str) -> bool {
+    let digest = text.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    digest || (text.len() <= 64 && is_diagnostic_id(text))
+}
+
+fn retry_reference<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    if is_retry_reference(&text) {
+        Ok(text)
+    } else {
+        Err(de::Error::custom("invalid retry deletion reference"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryDeletionRoute {
+    StandaloneDue,
+    LocalClaim,
+    OutboundClaim,
+    ExhaustionRoot,
+    ExhaustionCascade,
+    LiveFinish,
+    RecoveredFinish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadlineGate {
+    Elapsed,
+    Bypassed,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticClass {
+    Damaged,
+    UnverifiedExternal,
+    UnverifiedBudget,
+    UnverifiedRepresentation,
+}
+
+/// The unit that deleted the retry row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RetryOperation {
+    Claim {
+        #[serde(deserialize_with = "retry_reference")]
+        run: String,
+        attempt: u32,
+        epoch: u64,
+    },
+    Exhaustion {
+        #[serde(deserialize_with = "retry_reference")]
+        root: String,
+        root_revision: u64,
+        position: u32,
+        count: u32,
+    },
+    Finish {
+        #[serde(deserialize_with = "retry_reference")]
+        run: String,
+        /// Omitted when the closed Run held no lease.
+        #[serde(
+            default,
+            deserialize_with = "present_epoch",
+            skip_serializing_if = "Option::is_none"
+        )]
+        epoch: Option<u64>,
+    },
+}
+
+fn present_epoch<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
+}
+
+// A derived unit variant would also read `{"name":null}`.
+fn deserialize_name<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    T::deserialize(de::value::StringDeserializer::<D::Error>::new(name))
+}
+
+/// The route fixes which gates and which operation it can carry. `task` and the
+/// ids in `operation` share one reference form, so the root is recognized by
+/// equality.
+fn deletion_fits(
+    task: &str,
+    route: RetryDeletionRoute,
+    due_at: i64,
+    gate: DeadlineGate,
+    operation: &RetryOperation,
+    opened_at: i64,
+) -> bool {
+    use RetryDeletionRoute as Route;
+    let positive = |n: u64| (1..=i64::MAX as u64).contains(&n);
+    let gate_fits = match route {
+        Route::StandaloneDue => gate == DeadlineGate::Elapsed,
+        Route::LocalClaim | Route::OutboundClaim => gate != DeadlineGate::NotApplicable,
+        Route::ExhaustionRoot
+        | Route::ExhaustionCascade
+        | Route::LiveFinish
+        | Route::RecoveredFinish => gate == DeadlineGate::NotApplicable,
+    };
+    let operation_fits = match (route, operation) {
+        (
+            Route::StandaloneDue | Route::LocalClaim | Route::OutboundClaim,
+            RetryOperation::Claim {
+                run,
+                attempt,
+                epoch,
+            },
+        ) => is_retry_reference(run) && *attempt > 0 && positive(*epoch),
+        (
+            Route::ExhaustionRoot | Route::ExhaustionCascade,
+            RetryOperation::Exhaustion {
+                root,
+                root_revision,
+                position,
+                count,
+            },
+        ) => {
+            is_retry_reference(root)
+                && (root == task) == (route == Route::ExhaustionRoot)
+                && positive(*root_revision)
+                && (1..=*count).contains(position)
+        }
+        (Route::LiveFinish | Route::RecoveredFinish, RetryOperation::Finish { run, epoch }) => {
+            is_retry_reference(run) && epoch.is_none_or(positive)
+        }
+        _ => false,
+    };
+    is_retry_reference(task)
+        && due_at >= 0
+        && (gate != DeadlineGate::Elapsed || due_at <= opened_at)
+        && gate_fits
+        && operation_fits
+}
+
 /// Only daemon-derived facts cross the wire. Presentation prose is fixed by
 /// kind and is supplied by the consumer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,6 +432,19 @@ pub enum AttentionFacts {
         task_in_progress: bool,
         agent_busy: bool,
     },
+    RetryDiagnosticDeleted {
+        #[serde(deserialize_with = "retry_reference")]
+        task: String,
+        #[serde(deserialize_with = "deserialize_name")]
+        route: RetryDeletionRoute,
+        due_at: i64,
+        #[serde(deserialize_with = "deserialize_name")]
+        gate: DeadlineGate,
+        #[serde(deserialize_with = "deserialize_name")]
+        class: DiagnosticClass,
+        #[serde(deserialize_with = "deserialize_object")]
+        operation: RetryOperation,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +460,8 @@ pub enum ResolutionReason {
     DiskSpaceRecovered,
     DispatchEnabled,
     NoDispatchableWork,
+    /// Only a retry deletion report resolves this way, by its acknowledgement.
+    Acknowledged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,6 +561,17 @@ impl AttentionItem {
                     && (1..=i64::MAX as u64).contains(epoch)
                     && (*task_in_progress || *agent_busy)
             }
+            AttentionFacts::RetryDiagnosticDeleted {
+                task,
+                route,
+                due_at,
+                gate,
+                operation,
+                ..
+            } => {
+                !project.is_empty()
+                    && deletion_fits(task, *route, *due_at, *gate, operation, self.opened_at)
+            }
         };
         if !facts_match_scope
             || self.opened_at < 0
@@ -410,6 +580,13 @@ impl AttentionItem {
                 .acknowledgement
                 .as_ref()
                 .is_some_and(|ack| ack.at < self.opened_at)
+        {
+            return Err(AttentionError::Result);
+        }
+        // Its acknowledgement resolves a retry deletion report in the same write.
+        if matches!(self.facts, AttentionFacts::RetryDiagnosticDeleted { .. })
+            && self.acknowledgement.as_ref().map(|ack| ack.at)
+                != self.resolution.as_ref().map(|resolution| resolution.at)
         {
             return Err(AttentionError::Result);
         }
@@ -422,6 +599,7 @@ impl AttentionItem {
                             AttentionFacts::DispatchOffWithWork { .. },
                             DispatchEnabled | NoDispatchableWork
                         )
+                        | (AttentionFacts::RetryDiagnosticDeleted { .. }, Acknowledged)
                 ))
         {
             return Err(AttentionError::Result);

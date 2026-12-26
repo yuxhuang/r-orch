@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::RunUsage;
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::attention::{
     Attention, AttentionCursor, AttentionFacts, AttentionFilter, AttentionPage, AttentionRead,
     AttentionWrite, MAX_ATTENTION_PAGE, Resolution, ResolutionReason,
@@ -767,6 +768,9 @@ impl RetryWrite for Scripted<'_> {
     }
     fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
         self.unit.get_retry(task)
+    }
+    fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.unit.retry_point(task)
     }
     fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>> {
         self.unit.due_retries(now_ms, limit)

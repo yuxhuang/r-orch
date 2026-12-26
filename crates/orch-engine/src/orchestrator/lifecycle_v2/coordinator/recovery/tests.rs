@@ -1255,7 +1255,7 @@ async fn kept_run_expiry(case: ExpiryCase) {
     open_connection(&holder, ConnectionRole::Writer, Synchronous::Normal)
         .unwrap()
         .execute_batch(include_str!(
-            "../../../../../../orch-infra/src/sqlite/migrations/012_maintenance_jobs.sql"
+            "../../../../../../orch-infra/src/sqlite/migrations/013_maintenance_jobs.sql"
         ))
         .unwrap();
 
@@ -1946,7 +1946,7 @@ pub(in crate::orchestrator::lifecycle_v2::coordinator) mod expiry_storage {
         open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
             .expect("open fixture migration connection")
             .execute_batch(include_str!(
-                "../../../../../../orch-infra/src/sqlite/migrations/012_maintenance_jobs.sql"
+                "../../../../../../orch-infra/src/sqlite/migrations/013_maintenance_jobs.sql"
             ))
             .expect("apply inactive expiry migration to the fixture");
         (data, store)

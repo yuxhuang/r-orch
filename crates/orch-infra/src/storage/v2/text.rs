@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use orch_core::Error;
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::{Record, Result, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,6 +110,28 @@ pub(super) enum StoredText {
     Inline(String),
     Chunked { sha256: String, chunks: Vec<String> },
     Blob { sha256: String },
+}
+
+impl StoredText {
+    /// What the stored form alone proves, within the SQLite reader's inline
+    /// bound. No object is opened and no chunk list is walked.
+    pub(super) fn unproved(&self) -> Option<DiagnosticClass> {
+        match self {
+            Self::Inline(text) if text.len() <= INLINE_TEXT_MAX_BYTES => None,
+            // Only a document edited by hand holds this, and the reader takes it.
+            Self::Inline(_) => Some(DiagnosticClass::UnverifiedBudget),
+            Self::Blob { sha256 } => Some(external(sha256, true)),
+            Self::Chunked { sha256, chunks } => Some(external(sha256, !chunks.is_empty())),
+        }
+    }
+}
+
+fn external(sha256: &str, shaped: bool) -> DiagnosticClass {
+    if shaped && sha256.parse::<BlobHash>().is_ok() {
+        DiagnosticClass::UnverifiedExternal
+    } else {
+        DiagnosticClass::Damaged
+    }
 }
 
 pub(super) type RetryBlobStore =

@@ -6,9 +6,12 @@ pub(super) mod owner;
 mod replay;
 use super::permanent_failure;
 use crate::container::finish_spool::port::FinishRecord;
+use crate::orchestrator::retry_deletion;
 use evidence::{Evidence, Staged};
 use orch_core::store::{
-    Caller, Entity, EntityKind, Lane, Principal, Storage, StoreError, UnitOfWork, finish::*,
+    Caller, Entity, EntityKind, Lane, Principal, Storage, StoreError, UnitOfWork,
+    attention::{DeadlineGate, RetryDeletionRoute, RetryOperation},
+    finish::*,
     retries::Retry,
 };
 use orch_domain::{
@@ -145,7 +148,13 @@ async fn finish_unit(
                     && let Some(root) = &finished.task
                     && matches!(&root.entity, Entity::Task(task) if task.status == TaskStatus::Failed)
                 {
-                    match permanent_failure::dependents(unit, root, record.policy.now_ms) {
+                    match permanent_failure::dependents(
+                        unit,
+                        root,
+                        record.policy.now_ms,
+                        &record.run,
+                        record.epoch,
+                    ) {
                         Ok(failed) => events = failed,
                         Err(permanent_failure::CascadeError::Failed(error)) => return Err(error),
                         Err(permanent_failure::CascadeError::Refused(error)) => {
@@ -505,6 +514,8 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
                         fence: Some((&record.lineage, record.epoch)),
                         finished_at: &record.outcome.finished_at,
                         event_gaps: &record.event_gaps,
+                        route: RetryDeletionRoute::LiveFinish,
+                        now_ms: record.policy.now_ms,
                     },
                 )?;
                 *staged
@@ -524,6 +535,9 @@ struct CloseRun<'a> {
     fence: Option<(&'a str, u64)>,
     finished_at: &'a str,
     event_gaps: &'a [(u64, u64)],
+    /// How a deleted retry is reported, and when.
+    route: RetryDeletionRoute,
+    now_ms: i64,
 }
 
 /// Startup has already verified the generation, run revision and observed lease
@@ -535,6 +549,7 @@ pub(super) fn close_recovered(
     lease: Option<&orch_core::store::leases::Lease>,
     finished_at: &str,
 ) -> Result<()> {
+    let now_ms = orch_core::clock::epoch_ms_from_iso(finished_at).ok_or_else(invalid)?;
     close_unit(
         u,
         CloseRun {
@@ -544,6 +559,8 @@ pub(super) fn close_recovered(
             fence: lease.map(|l| (l.lineage.as_str(), l.epoch)),
             finished_at,
             event_gaps: &[],
+            route: RetryDeletionRoute::RecoveredFinish,
+            now_ms,
         },
     )?;
     Ok(())
@@ -614,7 +631,21 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
                 agent.status = AgentStatus::Idle;
                 agent.current_task = None;
                 u.update(Entity::Task(task), tr.revision)?;
-                u.delete_retry(r.task)?;
+                if let Some(lost) = retry_deletion::delete_retry(u, r.task)? {
+                    let operation = RetryOperation::Finish {
+                        run: r.run.into(),
+                        epoch: r.fence.map(|(_, epoch)| epoch),
+                    };
+                    retry_deletion::record(
+                        u,
+                        r.task,
+                        lost,
+                        r.route,
+                        DeadlineGate::NotApplicable,
+                        operation,
+                        r.now_ms,
+                    )?;
+                }
                 u.update(Entity::Agent(agent), ar.revision)?;
             }
         }

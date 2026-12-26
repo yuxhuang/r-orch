@@ -1,6 +1,7 @@
 //! R39 permanent failure: prelaunch exhaustion, and the dependents of a task a
 //! running finish fails. No process, new claim or extra attempt is made. The
 //! returned notifications are published only after the owned write settles.
+use orch_core::store::attention::{DeadlineGate, RetryDeletionRoute, RetryOperation};
 use orch_core::store::{
     Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot,
     Record, Storage, StoreError, UnitOfWork,
@@ -10,6 +11,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
+
+use super::super::retry_deletion;
+
 type Result<T> = orch_core::store::Result<T>;
 #[derive(Default)]
 struct Staged {
@@ -39,7 +43,11 @@ impl CommitEvidence for Evidence {
             let actual = view.get(EntityKind::Task, new.entity.id()).await?;
             applied &= actual.as_ref() == Some(new);
             unchanged &= actual.as_ref() == Some(old);
-            applied &= view.read_retry(new.entity.id()).await?.is_none()
+            // Read the retry only behind a row this unit wrote. Its retry row
+            // then went with it, so no diagnostic is opened, and a damaged one
+            // that survives a rollback cannot hide that outcome.
+            applied = applied
+                && view.read_retry(new.entity.id()).await?.is_none()
                 && view.read_lease(new.entity.id()).await?.is_none();
         }
         if applied {
@@ -114,6 +122,8 @@ struct Fallen {
     id: String,
     from: TaskStatus,
     row: Record,
+    /// The retry diagnostic this failure deleted unproved, still to record.
+    lost: Option<retry_deletion::Lost>,
 }
 /// Fails one row of a cascade and drops its retry. Its workspace is kept: a
 /// permanent failure asks for no removal (E464).
@@ -126,8 +136,13 @@ fn fail(unit: &mut dyn UnitOfWork, row: &Record, now_ms: i64) -> Result<Fallen> 
     task.updated_at = orch_core::clock::iso_from_epoch_ms(now_ms);
     let id = task.id.clone();
     let row = unit.update(Entity::Task(task), row.revision)?;
-    unit.delete_retry(&id)?;
-    Ok(Fallen { id, from, row })
+    let lost = retry_deletion::delete_retry(unit, &id)?;
+    Ok(Fallen {
+        id,
+        from,
+        row,
+        lost,
+    })
 }
 /// 1.0's pair for a cascaded task; the root has no dependency to name.
 fn announce(
@@ -177,10 +192,14 @@ impl CascadeError {
 /// good, in that finish's unit. A leased one is walked through and not written:
 /// its run keeps its own authority over it, and the tasks behind it fail all the
 /// same. No lease refuses the finish (E386).
+/// `run` and `epoch` are the finishing Run's: a dependent's deleted retry is
+/// reported under that finish.
 pub(super) fn dependents(
     unit: &mut dyn UnitOfWork,
     root: &Record,
     now_ms: i64,
+    run: &str,
+    epoch: u64,
 ) -> std::result::Result<Vec<OrchestratorEvent>, CascadeError> {
     let rows = tasks(unit)?;
     let mut events = Vec::new();
@@ -189,6 +208,21 @@ pub(super) fn dependents(
             continue;
         }
         let fallen = fail(unit, row, now_ms).map_err(CascadeError::writing)?;
+        if let Some(lost) = fallen.lost {
+            let operation = RetryOperation::Finish {
+                run: run.into(),
+                epoch: Some(epoch),
+            };
+            retry_deletion::record(
+                unit,
+                &fallen.id,
+                lost,
+                RetryDeletionRoute::LiveFinish,
+                DeadlineGate::NotApplicable,
+                operation,
+                now_ms,
+            )?;
+        }
         // Daemon-owned text: the run's error is unbounded and may hold anything.
         announce(
             &mut events,
@@ -265,11 +299,41 @@ pub(super) async fn exhausted(
                 }
                 let mut stage = Staged::default();
                 let mut events = Vec::new();
+                // In traversal order. A report carries the group's size, so
+                // none is written before every member has been failed.
+                let mut reports = Vec::new();
                 for row in changed {
                     let fallen = fail(unit, row, now_ms)?;
                     stage.before.push(row.clone());
                     stage.after.push(fallen.row);
+                    if let Some(lost) = fallen.lost {
+                        reports.push((fallen.id.clone(), lost));
+                    }
                     announce(&mut events, fallen.id, fallen.from, &id, &reason);
+                }
+                let count =
+                    u32::try_from(reports.len()).map_err(|_| StoreError::CounterExhausted)?;
+                for (position, (task, lost)) in (1..=count).zip(reports) {
+                    let route = if task == id {
+                        RetryDeletionRoute::ExhaustionRoot
+                    } else {
+                        RetryDeletionRoute::ExhaustionCascade
+                    };
+                    let operation = RetryOperation::Exhaustion {
+                        root: id.clone(),
+                        root_revision: expected.revision.get(),
+                        position,
+                        count,
+                    };
+                    retry_deletion::record(
+                        unit,
+                        &task,
+                        lost,
+                        route,
+                        DeadlineGate::NotApplicable,
+                        operation,
+                        now_ms,
+                    )?;
                 }
                 // The original final-attempt path leaves the goal and
                 // unrelated siblings unchanged.

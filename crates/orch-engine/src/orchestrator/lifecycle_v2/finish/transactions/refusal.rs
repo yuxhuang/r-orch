@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::{
     Page, Revision,
     attention::{
@@ -262,6 +263,9 @@ impl RetryWrite for Controlled<'_> {
     }
     fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
         self.unit.get_retry(task)
+    }
+    fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.unit.retry_point(task)
     }
     fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>> {
         self.unit.due_retries(now_ms, limit)

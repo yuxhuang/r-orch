@@ -942,6 +942,9 @@ impl retries::RetryWrite for View {
     fn get_retry(&self, task: &str) -> Result<Option<retries::Retry>> {
         self.project.retries.get(task)
     }
+    fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        Ok(self.project.retries.point(task))
+    }
     fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<retries::Retry>> {
         self.project.retries.due(now_ms, limit)
     }

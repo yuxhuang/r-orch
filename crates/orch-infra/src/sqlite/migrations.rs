@@ -21,7 +21,7 @@ mod retry_occurrences;
 
 #[cfg(test)]
 pub(super) const MAINTENANCE_JOBS_FIXTURE: &str =
-    include_str!("migrations/012_maintenance_jobs.sql");
+    include_str!("migrations/013_maintenance_jobs.sql");
 
 pub const SCHEMA_VERSION: usize = 11;
 pub const OUTBOUND_IDENTITY: &str = include_str!("migrations/011_outbound_identity.sql");

@@ -992,6 +992,9 @@ impl RetryWrite for Session {
     fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
         self.project.retries.get(&self.retry_text, task)
     }
+    fn retry_point(&self, task: &str) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.project.retries.point(task)
+    }
     fn due_retries(&self, now_ms: i64, limit: usize) -> Result<Vec<Retry>> {
         self.project.retries.due(&self.retry_text, now_ms, limit)
     }

@@ -5,6 +5,7 @@ use super::*;
 use crate::sqlite::events::retention::{self, EventRetention, Retained};
 use crate::sqlite::retry_message::{Retries, RetryReader};
 use crate::sqlite::{attention, events, intents::Intents, leases, request_keys::RequestKeys};
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::attention::{
     Attention, AttentionCursor, AttentionFacts, AttentionFilter, AttentionPage, ResolutionReason,
 };
@@ -98,6 +99,14 @@ impl EntityRead<'_, '_> {
             RetryReader::new(self.tx, &self.caller.project, self.disk).read_retry(task)
         })
     }
+    pub(in crate::sqlite) fn retry_point(
+        &self,
+        task: &str,
+    ) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.operation(|| {
+            RetryReader::new(self.tx, &self.caller.project, self.disk).retry_point(task)
+        })
+    }
     pub(in crate::sqlite) fn due_retries(&self, now: i64, limit: usize) -> Result<Vec<Retry>> {
         self.operation(|| {
             RetryReader::new(self.tx, &self.caller.project, self.disk).read_due_retries(now, limit)
@@ -181,6 +190,13 @@ impl EntityWrite<'_, '_> {
     pub(in crate::sqlite) fn get_retry(&self, task: &str) -> Result<Option<Retry>> {
         self.ensure_committable()?;
         self.read.get_retry(task)
+    }
+    pub(in crate::sqlite) fn retry_point(
+        &self,
+        task: &str,
+    ) -> Result<Option<(i64, Option<DiagnosticClass>)>> {
+        self.ensure_committable()?;
+        self.read.retry_point(task)
     }
     pub(in crate::sqlite) fn due_retries(&self, now: i64, limit: usize) -> Result<Vec<Retry>> {
         self.ensure_committable()?;

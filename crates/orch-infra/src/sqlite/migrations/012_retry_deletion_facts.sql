@@ -1,0 +1,5 @@
+-- Version gate only: this step changes no table, column, index or row.
+-- From this step the `attention` table may hold `retry_diagnostic_deleted`
+-- rows, a kind an older reader cannot decode. Raising `user_version` makes
+-- such a reader refuse the database at open, before it meets one. Attention
+-- rows already there are untouched and none is backfilled.

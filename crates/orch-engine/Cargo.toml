@@ -26,6 +26,7 @@ indexmap.workspace = true
 # `orch_core::clock` owns the formatter; there is no shared parser yet.
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
     "rt-multi-thread",

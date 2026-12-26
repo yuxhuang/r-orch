@@ -1894,3 +1894,49 @@ fn outbound_identity_upgrade_leaves_existing_messages_without_invented_commitmen
         );
     }
 }
+
+#[test]
+fn the_retry_deletion_step_only_gates_binaries_that_cannot_read_its_rows() {
+    use orch_infra::sqlite::migrations::SHIPPED_STEPS;
+    assert_eq!(SHIPPED_STEPS.len(), 11);
+    let mut fixture_steps = SHIPPED_STEPS.to_vec();
+    fixture_steps.push(include_str!(
+        "../src/sqlite/migrations/012_retry_deletion_facts.sql"
+    ));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    apply_migrations(&dir, &mut conn, &SHIPPED_STEPS, plenty()).unwrap();
+    project(&conn);
+    conn.execute(r#"INSERT INTO attention(id,project_id,kind,subject_kind,subject_id,severity,title,opened_at,revision,facts_json) VALUES('1','p','dispatch_off_with_work','dispatch','dispatch','warning','synthetic',20,1,'{"kind":"dispatch_off_with_work","waiting_tasks":1,"oldest_waiting_at":10}')"#, []).unwrap();
+    let state = |conn: &rusqlite::Connection| -> (String, String, i64) {
+        conn.query_row("SELECT (SELECT group_concat(sql) FROM (SELECT sql FROM sqlite_schema ORDER BY name)), (SELECT group_concat(id||kind||title||revision||facts_json) FROM attention), (SELECT user_version FROM pragma_user_version)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
+    };
+    let before = state(&conn);
+    apply_migrations(&dir, &mut conn, &fixture_steps, plenty()).unwrap();
+    let after = state(&conn);
+    assert_eq!((&after.0, &after.1, after.2), (&before.0, &before.1, 12));
+    let mut ledger = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .unwrap();
+    let versions = ledger
+        .query_map([], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(versions, (1..=12).collect::<Vec<_>>());
+    drop(ledger);
+
+    let refused = migrate(&dir, &mut conn).unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SqliteError::NewerSchema {
+                database: 12,
+                binary: 11,
+            }
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(state(&conn), after);
+}

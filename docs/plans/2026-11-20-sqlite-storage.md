@@ -119,7 +119,8 @@ be listed. Process-stop simulations supply no power-loss proof.
 The [expiry contract](../specs/2026-11-20-sqlite-storage.md#lease-expiry-contract) requires OD-1–5
 together and separate implementation and execution approval.
 E413 confirms OD-6. Lease generation means `(lineage, epoch)`, distinct from daemon generation.
-E348 is closed and reserves no migration number. After authorization, qualify the actual scheduled T15
+E348 is closed and reserves no migration number. The empty `maintenance_jobs` migration is 013,
+after the inactive retry deletion facts migration 012. After authorization, qualify the actual scheduled T15
 entry with exact caller, snapshot bounds, admission order, callback counts, writer clocks,
 commit/readback and persisted due and attention state. Run the paired protected and ordinary
 controls with independent work. Observing progress does not establish claim or launch authority.
@@ -1705,8 +1706,21 @@ and the T17 and T18 obligation above. N5 is met: a negative time is refused on t
 
 **Contract only.** The [spec](../specs/2026-11-20-sqlite-storage.md#paged-retry-dispatch-and-deletion-reporting)
 defines the required behavior and [ADR 0020](../decisions/0020-storage-consumer-contracts.md#decision) decision 13
-records the choice. Separately admit the frozen port declarations and the migration before adapters and both-store
-conformance, then qualify T12 start before the T14 consumer.
+records the choice. Admit the frozen declarations and the table-neutral migration separately before granting
+adapter or both-store conformance credit. Keep each step compilable. The frozen declaration is
+`RetryWrite::retry_point`, after `get_retry` and before `due_retries`, with the existing signatures and order
+preserved. The only other declarations in this scope are the approved attention kind, bounded facts and
+acknowledgment reason. Keep schema 12 private and out of production `SHIPPED_STEPS` pending separate
+admission. An inactive replay supplies evidence for these steps. Qualify T12 start before the T14 consumer.
+
+- **Schema and portability.** On synthetic inputs verify migration 012 advances `user_version` and its
+  ledger entry with unchanged tables, indexes and existing attention rows and no backfill. Verify a schema-11
+  binary refuses a version-12 database on open before any new-kind write. Check the ordinary checked
+  pre-migration backup for a populated database and schema-12 backup and restore with the recorded schema
+  version and retained facts. Check that an admitted fresh 1.0 import creates version 12 with ledger
+  entries 1–12 and no historical facts. Check E83 refusal before writes or pointer publication for a
+  different-schema destination, including dry run and resume. Compatible export and import keep the facts
+  and break attribution continuity. Maintenance takes migration 013.
 
 - **Reads and progress.** On file and SQLite prove healthy projected ordering and parity, cursor boundaries after
   replacement and deletion, exact page ends, snapshot isolation and project scope. Test selected corrupt metadata,
@@ -1720,7 +1734,12 @@ conformance, then qualify T12 start before the T14 consumer.
   Exercise budget exhaustion and otherwise unproved inputs as classification controls. Account separately for file document load and writeback.
 - **Atomicity and delivery.** Both stores must prove every admitted claim route, exhaustion root and cascade,
   live and recovered finish, and their no-delete controls. Include deadline equality, future refusal, overrides,
-  exhaustion precedence, stale closure and a surviving damaged retry in metadata-only exhaustion settlement.
+  exhaustion precedence and stale closure. For exhaustion settlement, compare the exact staged task after-row
+  in the same snapshot before checking retry absence, and only read behind matching own writes whose unit also
+  deleted the retry. On rollback prove the surviving damaged diagnostic is never opened. Prove both stores
+  keep the workspace directory, Git worktree registration and branch of the root and its failed dependents,
+  with no removal intent (E464). Check grouping by root and consumed revision within one continuous generation,
+  with affected members in traversal order and position and count excluded from the subject.
   Check operation state, actual starts, fact count and group membership through rollback, capacity failure,
   cancellation, commit loss and replay. Kill before commit and after commit before delivery, restart and read
   late on a fresh authorized connection under default settings. Prove lifecycle, retention, paging, denial,
