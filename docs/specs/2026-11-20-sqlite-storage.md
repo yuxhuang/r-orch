@@ -2568,6 +2568,19 @@ commit reconciliation use the same key. Each value is canonical decimal text for
 millisecond timestamp, with a positive row revision. The existing `daemon_config` schema admits both
 forms. Request-key expiry and intent maintenance keep their daemon-wide keys.
 
+The inactive SQLite adapter stores one daemon-wide `wal.checkpoint` deadline in
+`daemon_config` at `maintenance/wal.checkpoint`. It follows the same storage rules as
+`maintenance/db.optimize`: canonical decimal text for a signed 64-bit UTC millisecond
+timestamp, a revision starting at 1 and increasing only when the timestamp changes, and
+no row or revision change on an equal save. A damaged WAL row refuses the load and any
+attempt to replace it.
+
+On reopen the stored deadline takes precedence. Only an absent WAL row permits the
+unconfirmed first-deadline fallback. A successful checkpoint advances the live timer.
+The driver confirms the new restart deadline once the settled save is acknowledged.
+If acknowledgement is missing, the driver retains its previous confirmed deadline
+and can retry the same timestamp. The checkpoint triggers follow R126 and R137.
+
 ### What the stored format does not version (issue 485)
 
 Two things that a reader might expect to carry a version do not. They are different things, and this section keeps them

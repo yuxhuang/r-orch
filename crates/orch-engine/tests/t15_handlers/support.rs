@@ -72,16 +72,16 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A UTC clock that runs from [`T0`] and can be moved on.
+/// A UTC clock that starts at [`T0`] and can be moved on by the test.
 pub struct Utc {
-    started: Instant,
+    started: Option<Instant>,
     ahead_ms: AtomicI64,
 }
 
 impl Utc {
-    fn new() -> Self {
+    fn new(started: Option<Instant>) -> Self {
         Self {
-            started: Instant::now(),
+            started,
             ahead_ms: AtomicI64::new(0),
         }
     }
@@ -93,8 +93,8 @@ impl Utc {
 
 impl Clock for Utc {
     fn now_ms(&self) -> i64 {
-        T0 + i64::try_from(self.started.elapsed().as_millis()).unwrap()
-            + self.ahead_ms.load(Ordering::SeqCst)
+        let elapsed = self.started.map_or(0, |start| start.elapsed().as_millis());
+        T0 + i64::try_from(elapsed).unwrap() + self.ahead_ms.load(Ordering::SeqCst)
     }
     fn now_iso(&self) -> String {
         iso_from_epoch_ms(self.now_ms())
@@ -156,9 +156,17 @@ fn open(
 
 impl Real {
     pub fn new() -> Self {
+        Self::with_clock(true)
+    }
+
+    pub fn with_manual_clock() -> Self {
+        Self::with_clock(false)
+    }
+
+    fn with_clock(running: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         assert_hermetic(root.path());
-        let clock = Arc::new(Utc::new());
+        let clock = Arc::new(Utc::new(running.then(Instant::now)));
         let (data, storage, control) = open(&root, &clock);
         Self {
             root,
