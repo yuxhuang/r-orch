@@ -1,0 +1,1 @@
+The inactive recovery for SQLite archive import can now check, without changing anything, that its destination, retained backup, workspace adoptions, installed database and discovery files are still what the import recorded. Archive import remains unavailable.

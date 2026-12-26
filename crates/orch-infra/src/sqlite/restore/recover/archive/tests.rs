@@ -1,0 +1,688 @@
+//! Invented data only. No process is started and no database is opened by
+//! SQLite: the files that stand for databases are a few synthetic bytes.
+use super::{
+    binding::{Selection, Verified, verify},
+    record::{Expected, Identity, Place, Record},
+};
+use crate::{
+    blob::BlobHash,
+    data_dir::{DataDir, Holder, LockKind, stopped::tests::snapshot},
+    sqlite::{
+        migrations::SCHEMA_VERSION,
+        restore::{
+            marker::{Confirmation, Direction, Marker, NAME, archive::ArchiveMarker},
+            recover::{Command, Route},
+        },
+    },
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+};
+
+const PROJECT: &str = "prj_test1";
+const DATABASE: &[u8] = b"synthetic installed database";
+const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+const STAGING: &str = "restore-staging-0123456789abcdef0123456789abcdef";
+const REPLACED: &str = "backups/pre-restore-20260101T000000.000000000Z";
+const ALL: &[&str] = &["project record", "project pointer"];
+
+fn digest(bytes: &[u8]) -> String {
+    BlobHash::of(bytes).to_string()
+}
+
+fn file(path: &Path, bytes: &[u8], mode: u32) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn directory(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+
+fn identity(path: &Path) -> Identity {
+    Identity::of(&nix::sys::stat::lstat(path).unwrap())
+}
+
+fn place(path: &Path) -> Place {
+    Place {
+        path: path.to_str().unwrap().to_owned(),
+        identity: identity(path),
+    }
+}
+
+/// An archive import that stopped with every member installed and nothing
+/// published, on a destination that had neither discovery entry.
+struct Import {
+    _temp: tempfile::TempDir,
+    base: PathBuf,
+    data: DataDir,
+    data_home: PathBuf,
+    project: PathBuf,
+    marker: ArchiveMarker,
+    record: Record,
+}
+
+impl Import {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let holder = Holder {
+            kind: LockKind::Restore,
+            pid: 1,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            binary_version: "test".into(),
+            executable: "synthetic".into(),
+        };
+        let root = base.join("data");
+        let data = DataDir::acquire(&root, &holder).unwrap();
+        file(&root.join("orch.db"), DATABASE, 0o600);
+        file(&root.join("generation"), GENERATION.as_bytes(), 0o600);
+        directory(&root.join(STAGING));
+        directory(&root.join(REPLACED));
+        for name in ["blobs", "repos", "spool"] {
+            directory(&root.join(REPLACED).join(name));
+        }
+
+        let scratch = root.join("archive-recovery");
+        let input = scratch.join("input");
+        for path in [
+            scratch.clone(),
+            input.clone(),
+            input.join("blobs"),
+            input.join("blobs/sha256"),
+            input.join("repos"),
+        ] {
+            directory(&path);
+        }
+        let mut header = vec![0; 100];
+        header[..16].copy_from_slice(b"SQLite format 3\0");
+        header[60..64].copy_from_slice(&u32::try_from(SCHEMA_VERSION).unwrap().to_be_bytes());
+        file(&input.join("orch.db"), &header, 0o600);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "kind": "full",
+            "schema_version": SCHEMA_VERSION,
+            "files": [{"name": "orch.db", "size": header.len(), "sha256": digest(&header)}],
+        }))
+        .unwrap();
+        file(&input.join("manifest.json"), &manifest, 0o600);
+
+        let project = base.join("project");
+        for path in [
+            project.clone(),
+            project.join(".orchestry"),
+            project.join(".orchestry/workspaces"),
+            project.join(".orchestry/workspaces/tsk_a"),
+            project.join(".orchestry/workspaces/unrelated"),
+        ] {
+            directory(&path);
+        }
+        let data_home = base.join("home");
+        directory(&data_home);
+        directory(&data_home.join("projects"));
+
+        let restore = Marker {
+            format: 1,
+            staging: "0123456789abcdef".repeat(2),
+            replaced_at: "20260101T000000.000000000Z".into(),
+            backup: "synthetic-archive".into(),
+            manifest_sha256: digest(&manifest),
+            lineage: "cd".repeat(16),
+            generation: GENERATION.into(),
+            confirmation: Confirmation::Typed,
+            direction: Direction::Forward,
+            database_sha256: digest(DATABASE),
+            // The destination had no database.
+            replaced: [false, false, false, true, true, true, false],
+            staged: [true, false, false, true, true, true, true],
+        };
+        let marker = ArchiveMarker::new(restore, PROJECT, &"9a".repeat(32)).unwrap();
+        let record = Record {
+            format: 1,
+            project_id: PROJECT.into(),
+            archive_sha256: "9a".repeat(32),
+            data_dir: place(&root),
+            project_dir: place(&project),
+            data_home: place(&data_home),
+            projects: identity(&data_home.join("projects")),
+            project_record: Expected::Absent,
+            pointer: Expected::Absent,
+            task_ids: vec!["tsk_a".into(), "tsk_b".into()],
+            adoptions: BTreeMap::from([(
+                "tsk_a".into(),
+                identity(&project.join(".orchestry/workspaces/tsk_a")),
+            )]),
+        };
+        let import = Self {
+            _temp: temp,
+            base,
+            data,
+            data_home,
+            project,
+            marker,
+            record,
+        };
+        import.stand(&import.marker);
+        import.save();
+        import
+    }
+
+    fn root(&self) -> PathBuf {
+        self.base.join("data")
+    }
+
+    fn scratch(&self) -> PathBuf {
+        self.root().join("archive-recovery")
+    }
+
+    fn workspaces(&self) -> PathBuf {
+        self.project.join(".orchestry/workspaces")
+    }
+
+    fn record_entry(&self) -> PathBuf {
+        let name = format!("{:x}", Sha256::digest(PROJECT.as_bytes()));
+        self.data_home.join("projects").join(name)
+    }
+
+    fn pointer_entry(&self) -> PathBuf {
+        self.project.join(".orch-project")
+    }
+
+    /// Both discovery files as publication writes them.
+    fn publish(&self) {
+        let mapping = format!("{}\n", self.root().to_str().unwrap());
+        file(&self.record_entry(), mapping.as_bytes(), 0o600);
+        file(
+            &self.pointer_entry(),
+            format!("{PROJECT}\n").as_bytes(),
+            0o644,
+        );
+    }
+
+    fn stand(&self, marker: &ArchiveMarker) {
+        file(&self.root().join(NAME), &marker.encode().unwrap(), 0o600);
+    }
+
+    fn save(&self) {
+        let bytes = serde_json::to_vec(&self.record).unwrap();
+        file(&self.scratch().join("record.json"), &bytes, 0o600);
+    }
+
+    /// What verification gives, having changed nothing below the fixture.
+    #[track_caller]
+    fn run(&self, command: Command) -> std::result::Result<Verified, String> {
+        let selection = Selection {
+            data: &self.data,
+            data_home: &self.data_home,
+            project_dir: &self.project,
+        };
+        let before = snapshot(&self.base);
+        let result = verify(&selection, command);
+        assert_eq!(snapshot(&self.base), before, "{command:?}");
+        result
+            .map(|verified| verified.expect("a standing marker"))
+            .map_err(|error| error.to_string())
+    }
+
+    #[track_caller]
+    fn passes(&self, command: Command) -> Verified {
+        self.run(command).unwrap()
+    }
+
+    #[track_caller]
+    fn refuses(&self, command: Command, reason: &str) {
+        let error = self.run(command).unwrap_err();
+        assert!(error.contains(reason), "{command:?}: {error}");
+    }
+
+    #[track_caller]
+    fn refuses_both(&self, reason: &str) {
+        self.refuses(Command::Continue, reason);
+        self.refuses(Command::Abandon, reason);
+    }
+}
+
+#[test]
+fn a_bound_import_is_verified_for_either_command_and_changes_nothing() {
+    let import = Import::new();
+    let onward = import.passes(Command::Continue);
+    assert_eq!(onward.layout.route, Route::FinalCheck);
+    assert_eq!(onward.layout.marker, import.marker);
+    assert_eq!(onward.record, import.record);
+    assert!(onward.drift.is_empty());
+    let back = import.passes(Command::Abandon);
+    assert!(matches!(back.layout.route, Route::TurnBack(_)));
+    assert!(back.drift.is_empty());
+}
+
+#[test]
+fn without_a_standing_marker_nothing_is_verified() {
+    let import = Import::new();
+    fs::remove_file(import.root().join(NAME)).unwrap();
+    // No record is needed, or read, where no import is unfinished.
+    fs::remove_dir_all(import.scratch()).unwrap();
+    let selection = Selection {
+        data: &import.data,
+        data_home: &import.data_home,
+        project_dir: &import.project,
+    };
+    let before = snapshot(&import.base);
+    for command in [Command::Continue, Command::Abandon] {
+        assert!(verify(&selection, command).unwrap().is_none());
+    }
+    assert_eq!(snapshot(&import.base), before);
+}
+
+#[test]
+fn a_record_bound_to_another_project_or_archive_is_refused() {
+    let mut import = Import::new();
+    import.record.project_id = "prj_test2".into();
+    import.save();
+    import.refuses_both("the recovery record names another project");
+
+    let mut import = Import::new();
+    import.record.archive_sha256 = "0".repeat(64);
+    import.save();
+    import.refuses_both("the recovery record names another archive");
+}
+
+#[test]
+fn a_missing_unsafe_or_unreadable_recovery_record_is_refused() {
+    let import = Import::new();
+    let path = import.scratch().join("record.json");
+    let whole: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut newer = whole.clone();
+    newer["format"] = 2.into();
+    let mut unknown = whole.clone();
+    unknown["synthetic"] = true.into();
+    let mut unbound = whole;
+    unbound.as_object_mut().unwrap().remove("adoptions");
+    for (bytes, reason) in [
+        (b"{".to_vec(), "it is not one recovery record"),
+        (
+            serde_json::to_vec(&unknown).unwrap(),
+            "it is not one recovery record",
+        ),
+        (
+            serde_json::to_vec(&unbound).unwrap(),
+            "it is not one recovery record",
+        ),
+        (
+            serde_json::to_vec(&newer).unwrap(),
+            "the recovery record's format is not known",
+        ),
+    ] {
+        file(&path, &bytes, 0o600);
+        import.refuses_both(reason);
+    }
+
+    import.save();
+    fs::set_permissions(import.scratch(), fs::Permissions::from_mode(0o750)).unwrap();
+    import.refuses_both("archive-recovery is not this user's private directory");
+    fs::set_permissions(import.scratch(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let aside = import.base.join("aside");
+    fs::rename(&path, &aside).unwrap();
+    import.refuses_both("the recovery record is missing");
+    symlink(&aside, &path).unwrap();
+    assert!(import.run(Command::Continue).is_err());
+    fs::remove_file(&path).unwrap();
+    fs::rename(&aside, &path).unwrap();
+
+    fs::rename(import.scratch(), &aside).unwrap();
+    import.refuses_both("the recovery record is missing");
+    symlink(&aside, import.scratch()).unwrap();
+    assert!(import.run(Command::Continue).is_err());
+}
+
+#[test]
+fn another_destination_than_the_recorded_one_is_refused() {
+    let mut import = Import::new();
+    let other = import.base.join("other");
+    directory(&other);
+    let recorded = std::mem::replace(&mut import.project, other);
+    import.refuses_both("the project directory is not the recorded one");
+    import.project = recorded;
+
+    let home = std::mem::replace(&mut import.data_home, import.base.join("other"));
+    import.refuses_both("the data home is not the recorded one");
+    import.data_home = home;
+
+    let data = import.record.data_dir.clone();
+    import.record.data_dir.path = import.base.join("other").to_str().unwrap().to_owned();
+    import.save();
+    import.refuses_both("the data directory is not the recorded one");
+    import.record.data_dir = data.clone();
+    import.record.data_dir.identity = identity(&import.base);
+    import.save();
+    import.refuses_both("the data directory is not the recorded one");
+
+    // The record names what the path holds now, but the lock is on another.
+    let mut import = Import::new();
+    let locked = import.base.join("locked");
+    fs::rename(import.root(), &locked).unwrap();
+    directory(&import.root());
+    import.record.data_dir = place(&import.root());
+    let bytes = serde_json::to_vec(&import.record).unwrap();
+    file(&locked.join("archive-recovery/record.json"), &bytes, 0o600);
+    import.refuses_both("the data directory is not the recorded one");
+}
+
+#[test]
+fn a_replaced_or_exposed_parent_is_refused() {
+    for (path, reason) in [
+        ("project", "the project directory is not the recorded one"),
+        ("home", "the data home is not the recorded one"),
+        ("home/projects", "the record parent is not the recorded one"),
+    ] {
+        let import = Import::new();
+        let parent = import.base.join(path);
+        fs::rename(&parent, import.base.join("aside")).unwrap();
+        directory(&parent);
+        if path == "home" {
+            directory(&parent.join("projects"));
+        }
+        import.refuses_both(reason);
+    }
+    for (path, reason) in [
+        ("home", "the data home is not private"),
+        ("home/projects", "the record parent is not private"),
+    ] {
+        let import = Import::new();
+        fs::set_permissions(import.base.join(path), fs::Permissions::from_mode(0o750)).unwrap();
+        import.refuses_both(reason);
+    }
+}
+
+#[test]
+fn a_retained_input_other_than_the_verified_one_is_refused() {
+    type Change = fn(&Path);
+    let cases: [(Change, &str); 4] = [
+        (
+            |input| fs::remove_dir_all(input).unwrap(),
+            "the retained input is missing",
+        ),
+        (
+            |input| {
+                let path = input.join("manifest.json");
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.push(b' ');
+                fs::write(path, bytes).unwrap();
+            },
+            "the retained input's manifest is not the marker's",
+        ),
+        (
+            |input| {
+                let path = input.join("orch.db");
+                let mut bytes = fs::read(&path).unwrap();
+                bytes[99] = 1;
+                fs::write(path, bytes).unwrap();
+            },
+            "the retained input does not match its manifest",
+        ),
+        (
+            |input| file(&input.join("unknown"), b"", 0o600),
+            "the retained input does not match its manifest",
+        ),
+    ];
+    for (change, reason) in cases {
+        let import = Import::new();
+        change(&import.scratch().join("input"));
+        import.refuses_both(reason);
+    }
+}
+
+#[test]
+fn an_installed_database_or_generation_other_than_the_markers_is_refused() {
+    let import = Import::new();
+    let database = import.root().join("orch.db");
+    let generation = import.root().join("generation");
+    file(&database, b"synthetic other database", 0o600);
+    import.refuses_both("the installed database is not the staged one");
+    file(&database, DATABASE, 0o600);
+    file(&generation, "z".repeat(21).as_bytes(), 0o600);
+    import.refuses_both("the installed generation is not the marker's");
+}
+
+#[test]
+fn only_an_installed_member_is_held_to_the_marker() {
+    let import = Import::new();
+    let staged = import.root().join(STAGING);
+    let database = import.root().join("orch.db");
+    let generation = import.root().join("generation");
+    fs::rename(&generation, staged.join("generation")).unwrap();
+    assert!(matches!(
+        import.passes(Command::Continue).layout.route,
+        Route::MoveForward(_)
+    ));
+    file(&database, b"synthetic other database", 0o600);
+    import.refuses_both("the installed database is not the staged one");
+
+    // Still in staging, it is not the installed database.
+    fs::rename(&database, staged.join("orch.db")).unwrap();
+    import.passes(Command::Continue);
+    import.passes(Command::Abandon);
+}
+
+#[test]
+fn an_ended_abandonment_has_no_installed_member_to_check() {
+    let import = Import::new();
+    for name in ["orch.db", "generation"] {
+        fs::remove_file(import.root().join(name)).unwrap();
+    }
+    for name in ["blobs", "repos", "spool"] {
+        fs::remove_dir(import.root().join(REPLACED).join(name)).unwrap();
+    }
+    import.stand(&import.marker.back().unwrap());
+    let verified = import.passes(Command::Abandon);
+    assert_eq!(verified.layout.route, Route::CleanUpBack);
+}
+
+#[test]
+fn workspace_adoptions_must_be_the_confirmed_ones() {
+    const CHANGED: &str = "the workspace adoptions are not the confirmed ones";
+    const ALIAS: &str = "aliases a task id";
+
+    let import = Import::new();
+    let adopted = import.workspaces().join("tsk_a");
+    let other = import.workspaces().join("tsk_b");
+    directory(&import.workspaces().join("another_unrelated"));
+    import.passes(Command::Continue);
+
+    directory(&other);
+    import.refuses_both(CHANGED);
+    fs::remove_dir(&other).unwrap();
+    directory(&import.workspaces().join("TSK_B"));
+    import.refuses_both(ALIAS);
+    fs::remove_dir(import.workspaces().join("TSK_B")).unwrap();
+
+    fs::rename(&adopted, import.base.join("aside")).unwrap();
+    import.refuses_both(CHANGED);
+    // The same name over another directory is not what was confirmed.
+    directory(&adopted);
+    import.refuses_both(CHANGED);
+    fs::rename(&adopted, import.workspaces().join("Tsk_a")).unwrap();
+    import.refuses_both(ALIAS);
+
+    fs::remove_dir_all(import.workspaces()).unwrap();
+    import.refuses_both(CHANGED);
+    symlink(&import.base, import.workspaces()).unwrap();
+    assert!(import.run(Command::Continue).is_err());
+
+    // A project with no `.orchestry/` has no workspace to adopt.
+    let mut import = Import::new();
+    fs::remove_dir_all(import.project.join(".orchestry")).unwrap();
+    import.refuses_both(CHANGED);
+    import.record.adoptions.clear();
+    import.save();
+    import.passes(Command::Continue);
+
+    let mut import = Import::new();
+    import.record.task_ids.push("TSK_A".into());
+    import.save();
+    import.refuses_both("two task ids differ only in ASCII case");
+}
+
+/// `--continue` refuses the drift of `names`; `--abandon` passes it over before
+/// the discovery transition, under `forward` and under `back`.
+#[track_caller]
+fn assert_drift(import: &Import, names: &[&str]) {
+    let reason = format!("the discovery entries drifted: {}", names.join(", "));
+    import.stand(&import.marker);
+    import.refuses(Command::Continue, &reason);
+    assert_eq!(import.passes(Command::Abandon).drift, names);
+    import.stand(&import.marker.back().unwrap());
+    assert_eq!(import.passes(Command::Abandon).drift, names);
+    import.stand(&import.marker.discovery().unwrap());
+    import.refuses(Command::Continue, &reason);
+    import.refuses(Command::Abandon, "use --continue");
+}
+
+#[test]
+fn an_entry_that_was_absent_and_is_not_this_imports_write_is_drift() {
+    type Change = fn(&Path);
+    let changes: [Change; 4] = [
+        |path| file(path, b"prj_other\n", 0o644),
+        |path| symlink("missing", path).unwrap(),
+        directory,
+        |path| file(path, b"", 0o644),
+    ];
+    for change in changes {
+        let import = Import::new();
+        change(&import.pointer_entry());
+        assert_drift(&import, &ALL[1..]);
+    }
+    let import = Import::new();
+    import.publish();
+    assert_drift(&import, ALL);
+}
+
+#[test]
+fn a_preflighted_entry_that_is_gone_or_changed_is_drift() {
+    type Change = fn(&Path);
+    let changes: [Change; 4] = [
+        |path| fs::remove_file(path).unwrap(),
+        // The same file with other bytes.
+        |path| fs::write(path, b"prj_other\n").unwrap(),
+        // Another file with the same bytes.
+        |path| {
+            let bytes = fs::read(path).unwrap();
+            let aside = path.with_extension("aside");
+            fs::rename(path, aside).unwrap();
+            file(path, &bytes, 0o644);
+        },
+        |path| fs::hard_link(path, path.with_extension("linked")).unwrap(),
+    ];
+    for change in changes {
+        let mut import = Import::new();
+        import.publish();
+        import.record.project_record = Expected::Present(identity(&import.record_entry()));
+        import.record.pointer = Expected::Present(identity(&import.pointer_entry()));
+        import.save();
+        for marker in [import.marker.clone(), import.marker.discovery().unwrap()] {
+            import.stand(&marker);
+            assert!(import.passes(Command::Continue).drift.is_empty());
+        }
+        change(&import.pointer_entry());
+        assert_drift(&import, &ALL[1..]);
+    }
+}
+
+#[test]
+fn an_absent_entry_may_stay_absent_only_where_a_step_can_leave_it_so() {
+    let import = Import::new();
+    let discovery = import.marker.discovery().unwrap();
+    import.stand(&discovery);
+    import.passes(Command::Continue);
+
+    // Staging goes only after both entries are published and synced.
+    fs::remove_dir(import.root().join(STAGING)).unwrap();
+    import.refuses(
+        Command::Continue,
+        "the discovery entries drifted: project record, project pointer",
+    );
+    // No other marker has begun to publish.
+    import.stand(&import.marker);
+    import.passes(Command::Continue);
+}
+
+#[test]
+fn this_imports_own_write_is_recognised_under_the_discovery_marker_alone() {
+    let mut import = Import::new();
+    import.publish();
+    import.record.project_record = Expected::Staged(identity(&import.record_entry()));
+    import.record.pointer = Expected::Staged(identity(&import.pointer_entry()));
+    import.save();
+    let discovery = import.marker.discovery().unwrap();
+    import.stand(&discovery);
+    assert!(import.passes(Command::Continue).drift.is_empty());
+    fs::remove_dir(import.root().join(STAGING)).unwrap();
+    assert!(import.passes(Command::Continue).drift.is_empty());
+
+    // The same bytes and mode in another file are not this import's write.
+    for (entry, mode, reason) in [
+        (import.record_entry(), 0o600, "drifted: project record"),
+        (import.pointer_entry(), 0o644, "drifted: project pointer"),
+    ] {
+        let aside = import.base.join("aside");
+        let bytes = fs::read(&entry).unwrap();
+        fs::rename(&entry, &aside).unwrap();
+        file(&entry, &bytes, mode);
+        import.refuses(Command::Continue, reason);
+        fs::rename(&aside, &entry).unwrap();
+    }
+    assert!(import.passes(Command::Continue).drift.is_empty());
+
+    // Nothing was this import's to write before the transition.
+    import.stand(&import.marker);
+    import.refuses(
+        Command::Continue,
+        "the discovery entries drifted: project record, project pointer",
+    );
+
+    import.stand(&discovery);
+    fs::set_permissions(import.record_entry(), fs::Permissions::from_mode(0o640)).unwrap();
+    import.refuses(Command::Continue, "drifted: project record");
+}
+
+#[test]
+fn a_pointer_written_before_its_record_is_drift() {
+    let mut import = Import::new();
+    directory(&import.base.join("aside"));
+    import.publish();
+    import.record.project_record = Expected::Staged(identity(&import.record_entry()));
+    import.record.pointer = Expected::Staged(identity(&import.pointer_entry()));
+    import.save();
+    import.stand(&import.marker.discovery().unwrap());
+    // Publication stopped after the record: a step can leave the pointer absent.
+    let pointer = import.base.join("aside/pointer");
+    fs::rename(import.pointer_entry(), &pointer).unwrap();
+    import.passes(Command::Continue);
+
+    fs::rename(&pointer, import.pointer_entry()).unwrap();
+    fs::remove_file(import.record_entry()).unwrap();
+    import.refuses(Command::Continue, "drifted: project pointer");
+}
+
+#[test]
+fn the_discovery_exception_excuses_no_other_drift() {
+    let import = Import::new();
+    file(&import.pointer_entry(), b"prj_other\n", 0o644);
+    assert_eq!(import.passes(Command::Abandon).drift, &ALL[1..]);
+
+    file(&import.root().join("orch.db"), b"synthetic", 0o600);
+    import.refuses_both("the installed database is not the staged one");
+    file(&import.root().join("orch.db"), DATABASE, 0o600);
+    directory(&import.workspaces().join("tsk_b"));
+    import.refuses_both("the workspace adoptions are not the confirmed ones");
+    fs::remove_dir(import.workspaces().join("tsk_b")).unwrap();
+    fs::set_permissions(
+        import.data_home.join("projects"),
+        fs::Permissions::from_mode(0o750),
+    )
+    .unwrap();
+    import.refuses_both("the record parent is not private");
+}
