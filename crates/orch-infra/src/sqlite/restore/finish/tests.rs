@@ -480,10 +480,10 @@ async fn a_real_backup_is_staged_swapped_finished_and_opened_again() {
     let data = Arc::new(DataDir::acquire(&temp.path().join("data"), &holder()).unwrap());
     let database = data.database_path();
     let writer = || open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-    let project = "INSERT INTO projects VALUES (?1,?1,?1,'active',0,1)";
     let mut conn = writer();
     migrate(&data, &mut conn).unwrap();
-    conn.execute(project, ["p"]).unwrap();
+    conn.execute("INSERT INTO projects VALUES (?1,?1,?1,'active',0,1)", ["p"])
+        .unwrap();
     drop(conn);
     let open = || SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
     open().close().await.unwrap();
@@ -494,7 +494,12 @@ async fn a_real_backup_is_staged_swapped_finished_and_opened_again() {
         "synthetic-generation1",
     )
     .unwrap();
-    writer().execute(project, ["later"]).unwrap();
+    writer()
+        .execute(
+            "INSERT INTO projects VALUES (?1,?1,?1,'active',0,1)",
+            ["later"],
+        )
+        .unwrap();
 
     let directory = database.with_file_name("backups").join(&copy.directory);
     let listed: Vec<_> = copy
