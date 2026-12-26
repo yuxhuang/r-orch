@@ -2,7 +2,7 @@
 //! payload is synced. A directory without a valid manifest is unfinished.
 use super::{
     ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause, Result,
-    SqliteError, Synchronous, classify, open_connection,
+    SqliteError, Synchronous, classify, open_connection, restore::is_generation,
 };
 use crate::{
     blob::{BlobHash, MAX_BLOB_BYTES},
@@ -101,7 +101,9 @@ fn probe(phase: Phase) -> io::Result<()> {
 }
 
 /// Call with the daemon's shared deletion exclusion and the generation of its
-/// locked data directory. Publishers must sync immutable objects before their
+/// locked data directory. `generation` is the stored id: other text is refused
+/// before anything is touched, and only its shape is checked here.
+/// Publishers must sync immutable objects before their
 /// rows commit. Every unlink must respect the exclusion from before the read
 /// snapshot until the copy finishes, including deferred deletion intents.
 /// Daemon operations must also keep the private root and backup hierarchy
@@ -113,7 +115,7 @@ fn probe(phase: Phase) -> io::Result<()> {
 pub(super) fn copy(
     data: &DataDir,
     exclusion: &DeletionExclusion,
-    generation: u64,
+    generation: &str,
 ) -> Result<BackupCopy> {
     copy_at(
         data,
@@ -128,14 +130,18 @@ pub(super) fn copy(
 fn copy_at(
     data: &DataDir,
     exclusion: &DeletionExclusion,
-    generation: u64,
+    generation: &str,
     at: Timestamp,
     #[cfg(test)] after_first_step: impl FnOnce(&StepResult),
 ) -> Result<BackupCopy> {
+    // The id goes into the backup's name, so it is checked before anything.
+    if !is_generation(generation) {
+        return Err(refused("backup refused: the generation is not a stored id"));
+    }
     copy_then(
         data,
         exclusion,
-        &generation.to_string(),
+        generation,
         at,
         #[cfg(test)]
         after_first_step,
