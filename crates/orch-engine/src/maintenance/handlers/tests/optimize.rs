@@ -5,7 +5,7 @@ use crate::maintenance::optimize::{Optimizer, PERIOD_MS};
 const JOB: Job = Job::OptimizeDb;
 
 /// Records each pass, and fails or holds it as scripted.
-struct Statistics {
+pub(super) struct Statistics {
     clock: Arc<Utc>,
     calls: Mutex<Vec<i64>>,
     failures: AtomicUsize,
@@ -13,7 +13,7 @@ struct Statistics {
 }
 
 impl Statistics {
-    fn new(f: &Fixture) -> Self {
+    pub(super) fn new(f: &Fixture) -> Self {
         Self {
             clock: f.clock.clone(),
             calls: Mutex::default(),

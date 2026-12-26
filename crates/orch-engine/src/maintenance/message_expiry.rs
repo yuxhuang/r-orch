@@ -1,7 +1,5 @@
 //! One inactive `messages.expire` step.
 
-#![allow(dead_code, reason = "inactive: no maintenance job calls this yet")]
-
 use orch_core::clock::iso_from_epoch_ms;
 use orch_core::store::{Caller, Entity, Filter, Result, Storage};
 

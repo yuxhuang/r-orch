@@ -1,12 +1,10 @@
 //! One inactive `context.expire` step.
 
-#![allow(dead_code, reason = "inactive: no maintenance job calls this yet")]
-
 use orch_core::store::{
     Caller, Entity, Filter, Lane, PageRequest, Result, Sort, Storage, StorageExt,
 };
 
-const BATCH_SIZE: usize = 100;
+pub(super) const BATCH_SIZE: usize = 100;
 
 /// Delete at most one batch in the caller's project. Expiry is compared as
 /// text, as in 1.0. A missing expiry or one equal to `now` is kept.
