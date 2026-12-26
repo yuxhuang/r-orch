@@ -4065,10 +4065,9 @@ format), CHANGELOG, ADR 0017, ADR 0023, `docs/decisions/README.md`.
 - The owner has answered all 38 ids of the spec (O1 to O10, AP1 to AP20, D1 to D8): 37 as recommended, and
   AP13 in its direction. No id is pending. The spec's "Owner's answers" gives the record for each and
   what each answer does not settle. An answer is not a proof, a review or a delivery.
-- Five points were added to the spec on 2026-11-22 and are not answered: T21-C1, T21-C2, T21-X1, T21-X2
-  and T21-O1 (the spec's record J). The spec drafts the first four from their defaults and the fifth from
-  a proposal, and T21 builds no caller on the `config.yml` path or on the index reconciliation before the
-  owner has merged that text ("T21 config and index contract").
+- Four importer points from 2026-11-22 still use their drafted defaults: T21-C1, T21-C2, T21-X1 and
+  T21-X2 (spec record J). PR 158 supplied the text for the initial caller. The owner answered T21-O1 on
+  2026-12-26. Its implementation and proof are tracked below.
 - Permission to use the live copy for T4c (AP8) remains a separate owner decision.
 - The owner deferred the numbers and results of AP13 (T4b) with the measurement on 2026-11-21
   (the spec's record I). They are outside the 1.1 gate.
@@ -4169,14 +4168,9 @@ document count in "Compatibility with 1.0", and the vectors C-V1 to C-V14 and X-
 each. It also corrects three statements of the spec and one of ADR 0017 decision 21 that were wrong in fact
 for an empty `config.yml` (the spec's fact F18).
 
-The decision is still open in one sense, and this plan does not close it. Five points were put to the owner
-on 2026-11-22 (the spec's T21-C1, T21-C2, T21-X1, T21-X2 and T21-O1) and none is answered. The text is
-drafted from the default that each of the first four carried, which keeps a stop that the spec or the reader
-already had, and from
-a proposal for the fifth, which carried none: what a key that `config.yml` does not set imports as, and so
-whether a project with no such key gets `run_cap` 6 or none. The spec owner recommends another answer than
-the default on three of the four. The owner ratifies the drafted rows by merging the PR that carries them,
-and an explicit answer replaces a default through a new contract PR before T21 builds on it.
+The first four points from 2026-11-22 (T21-C1, T21-C2, T21-X1 and T21-X2) still use the drafted
+defaults, which keep their existing stops. The fifth, T21-O1, was decided on 2026-12-26. Its amendment
+is recorded in R65, R70 and record J before implementation and ships with the corresponding code.
 
 What follows for T21, and nothing here is built by this text:
 
@@ -4204,10 +4198,44 @@ What follows for T21, and nothing here is built by this text:
    1.0's reader. That is so for the test type of one field that the test uses. In a real directory an
    array of identities alone does not decode, and 1.0 rebuilds it (the spec's F19).
 
-Status: the owner merged the contract text (PR 158), which ratifies the drafted rows and the proposal of
-T21-O1 as the plan above says. The read-side wiring slice below gives the `config.yml` path and the index
-reconciliation their first caller, the whole-source check, and the record of point 4 is brought up to date
-there.
+PR 158 supplied the original contract text and the read-side wiring below gave it a whole-source caller.
+The spec describes the reachable offline command under "Offline importer first caller (as built)".
+
+### T21-O1 effective agent limit
+
+The owner set the 1.1 default at six for any project without a stored cap. The current reachable
+`orch import` writes `run_cap = 6` for a missing source key. With T21-O1, the same input will leave
+the row absent and the report will say in `run_cap_default` that six is the default. Explicit valid
+settings are copied exactly. The limit is on runs on this machine, as in 1.0: a run on a peer machine
+takes no place under it and is never refused by it. An unfinished import that already stored the
+synthesized row is refused on resume and in a dry run, before any write; the owner starts again into
+a new destination.
+The private docs parent and implementation ship in one PR with independent code and defensive importer
+reviews. The PR must call out the reachable behavior change, record rollback and verification limits,
+and use "not run locally" for the affected tests. A code rollback restores the old import behavior for
+subsequent invocations. It leaves retained destination rows as they are, and the untouched source
+remains the 1.0 rollback path (R136).
+
+Implementation and Linux evidence due:
+
+1. Trace the effective limit through stored scheduler admission and claim, lifecycle start, coordinator,
+   retry and outbound paths, including any other path that can start work. Use one resolver at authoritative
+   admission. Check for any earlier scheduling or worker limit that would silently cap a stored 12 at six.
+   Preserve 1.0 behavior and existing refusals for damaged settings.
+2. For the C-V14 inputs, prove absent storage and the `run_cap_default` report field without a
+   problem class. Compare with explicit 2, 6 and 12, including explicit six versus an absent row. Check report
+   parity, retained hashes and positions, ledger accounting, unchanged-source resume and completed replay.
+   Protect previously imported rows and source bytes. Keep unrelated settings and refusal expectations.
+3. At the admission boundary, prove room at five and refusal at six when unset, room at eleven and
+   refusal at twelve for an explicit twelve, and equivalent behavior at an explicit lower limit. Include
+   malformed settings and project isolation. Count local runs only: a held peer run uses no place, and
+   a full limit refuses no peer run, the outbound claim included. Use storage-level evidence or inspection for the
+   nothing-given-out assertion. Hosted CI is the first counted execution. No dispatch execution.
+4. T17 rows 27, 28 and 33 follow T21-O1. Config reads of `scheduling.max_concurrent_agents` and
+   `ui.bootstrap.max_concurrent` use the same resolved number and identify the default where supported.
+   Separate T17 work owns those handlers and their proofs. Prior partial B evidence does not qualify the rows.
+
+T21-O1 grants no credit for activation, cutover or first use.
 
 ### T21 bounded reader slice
 
@@ -4281,8 +4309,9 @@ its tests calls it, and there is still no `orch import` command.
   documents are refused under `documents` without that statement; the mapping is merged over a private copy
   of 1.0's defaults that no later default changes. A key the defaults do not hold is noted as `unknown_config`
   by its bounded dotted path, its value never reported, and the compact JSON of those keys above 65,536 bytes
-  is refused under `legacy_config_bytes`. The report carries the effective `run_cap` (6 when the file does not
-  set it, with a `config_default` note that says so) and `preapproval_requires_confirmation`, true when an
+  is refused under `legacy_config_bytes`. Before T21-O1, the report carries the merged `run_cap` (6 when
+  the file omits it, with a `config_default` note about the 1.0 default). The report also carries
+  `preapproval_requires_confirmation`, true when an
   agent is `auto` or inherits an `auto` project default. That flag, with its note, is a preview: input never
   grants trust (R93, R133), and nothing sets a policy.
   A numeric or boolean mapping key reads as the string 1.0 reads (`200` and `true`), at the top and in a nested
@@ -4334,7 +4363,7 @@ This is documentation reconciliation, not full T21 acceptance, cutover or releas
 | Surface | As built | Source / focused verification target |
 |---|---|---|
 | CLI and facade | Container-less, owner-only, no daemon startup; `--yes` confirms implicit trust; `--memory-limit-bytes` selects an invocation-local limit, default 1 GiB | `orch-cli/src/commands/import.rs`, `orch-daemon/src/import.rs`; `import_offline`, `import_full_family` |
-| Native settings | Compact JSON dotted leaves; only `run_cap` represents the legacy concurrent-agent setting; unknown keys remain inert in `legacy.config`; absent prompt is a null parent row, a present object has only present known child rows | `orch-infra/src/import/preflight/compatibility.rs`; `import_reader_full_caller::known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert` |
+| Native settings | Compact JSON dotted leaves; only `run_cap` represents the legacy concurrent-agent setting. At the pre-T21-O1 baseline the importer materializes six for an omitted limit. Unknown keys remain inert in `legacy.config`. An absent prompt is a null parent row, and a present object has only present known child rows | `orch-infra/src/import/preflight/compatibility.rs`; `import_reader_full_caller::known_config_values_keep_json_types_and_unknown_policy_keys_stay_inert` |
 | Source order and resume | Five indexed families retain dense source ranks; additions must preserve retained hashes, values and ranks. Adding an unlisted identity before a retained unlisted identity refuses rather than reorders it. Baseline and prefix checks impose additional conditions | `orch-infra/src/import/mod.rs` (`ImportInventory`), `preflight/check.rs`, `sqlite/storage/import_batch.rs`; `import_reader_full_caller` |
 | Remaining source families | Teams, Runs, staged Tasks, state recovery, events and attachments have bounded checkpoint paths and final validation | `orch-cli/tests/import_full_family/`, `import_native_teams.rs` |
 | Completion and replay | Final transaction validates its own writes; writer drain, durability and full destination verification precede pointer publication. A healthy replay repairs only a missing pointer; it does not reimport added source rows or reset policy | `orch-daemon/src/import.rs`, `orch-infra/src/import/completion.rs`; `import_full_family::completion` |

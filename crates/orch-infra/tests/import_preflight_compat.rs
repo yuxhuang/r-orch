@@ -1,5 +1,5 @@
 //! Synthetic compatibility vectors through the actual read-only source walker.
-use orch_infra::import::preflight::{Options, Report, SystemProbe, preflight};
+use orch_infra::import::preflight::{Options, REPORT_LIMIT, Report, SystemProbe, preflight};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -118,12 +118,16 @@ async fn config_empty_null_and_non_mapping_diagnostics_match_the_contract() {
 }
 
 #[tokio::test]
-async fn omitted_config_run_cap_uses_frozen_legacy_default_and_a_note() {
-    for input in [
-        None,
-        Some("{}\n"),
-        Some("project: {name: p}\n"),
-        Some("scheduling: {max_concurrent_agents: 2}\n"),
+async fn omitted_config_run_cap_is_reported_as_the_default_in_its_own_field() {
+    // The input and the limit it sets, if it sets one (T21-O1).
+    for (input, set) in [
+        (None, None),
+        (Some("{}\n"), None),
+        (Some("project: {name: p}\n"), None),
+        (Some("scheduling: {poll_interval_ms: 1234}\n"), None),
+        (Some("scheduling: {max_concurrent_agents: 2}\n"), Some(2)),
+        (Some("scheduling: {max_concurrent_agents: 6}\n"), Some(6)),
+        (Some("scheduling: {max_concurrent_agents: 12}\n"), Some(12)),
     ] {
         let src = source();
         if let Some(input) = input {
@@ -131,19 +135,33 @@ async fn omitted_config_run_cap_uses_frozen_legacy_default_and_a_note() {
         }
         let report = run(src.path()).await;
         assert!(!report.refused(), "{report:?}");
-        let explicit = input.is_some_and(|s| s.contains("max_concurrent_agents"));
         let value = serde_json::to_value(&report).unwrap();
-        assert_eq!(value["run_cap"], if explicit { json!(2) } else { json!(6) });
-        let notes: Vec<_> = report
-            .notes
-            .listed
-            .iter()
-            .filter(|f| f.rule == "config_default")
-            .collect();
-        assert_eq!(notes.len(), usize::from(!explicit));
-        if !explicit {
-            assert!(notes[0].detail.contains("1.0"));
-        }
+        assert_eq!(value["run_cap"], json!(set.unwrap_or(6)), "{input:?}");
+        assert_eq!(value["run_cap_default"], json!(set.is_none()), "{input:?}");
+    }
+}
+
+/// Unknown keys can fill the note list; the default is still reported, and a
+/// set six is still told from it.
+#[tokio::test]
+async fn a_full_note_list_does_not_drop_the_default_agent_limit() {
+    let unknown: String = (0..REPORT_LIMIT + 1)
+        .map(|n| format!("unknown{n:04}: secret{n:04}\n"))
+        .collect();
+    for (limit, default) in [
+        ("", true),
+        ("scheduling: {max_concurrent_agents: 6}\n", false),
+    ] {
+        let src = source();
+        put(src.path(), "config.yml", format!("{limit}{unknown}"));
+        let report = run(src.path()).await;
+        assert!(!report.refused(), "{report:?}");
+        assert_eq!(report.notes.listed.len(), REPORT_LIMIT);
+        assert!(report.notes.more > 0);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["run_cap"], json!(6));
+        assert_eq!(value["run_cap_default"], json!(default));
+        assert!(!value.to_string().contains("secret"), "a value was copied");
     }
 }
 
@@ -521,7 +539,9 @@ async fn order_and_notes_are_capped_without_changing_counts() {
     assert_eq!(value["order"]["listed"][0]["id"], json!("k0000"));
     assert_eq!(value["order"]["listed"][999]["id"], json!("k0999"));
     assert_eq!(report.notes.listed.len(), 1000);
-    assert_eq!(report.notes.more, 4); // 3 unlisted overflow + default note
+    assert_eq!(report.notes.more, 3);
+    // The default is a field of its own, so a full list does not hold it (T21-O1).
+    assert!(report.run_cap_default);
 }
 
 #[tokio::test]

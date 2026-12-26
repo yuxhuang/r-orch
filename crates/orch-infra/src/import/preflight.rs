@@ -19,7 +19,8 @@
 //!
 //! `config.yml` and the five `_index.json` files are classified on the bytes already
 //! measured, by the contract of C-V1 to C-V14 and X-V1 to X-V14. The report carries the
-//! effective `run_cap`, a bounded preview of the order, the size of the unknown keys, and
+//! effective `run_cap` (stored only when the source sets it), a bounded preview of the
+//! order, the size of the unknown keys, and
 //! whether the owner must confirm preapproval. Each is a preview: input alone never grants
 //! trust (R93, R133), and a durable caller repeats the checked reads under its own lock.
 //!

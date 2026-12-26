@@ -948,7 +948,6 @@ impl Contest {
                     now_ms: NOW,
                 },
                 explicit: false,
-                run_cap: None,
                 key: self.claim_key(),
                 request_sha256: "a".repeat(64),
             },
@@ -1318,6 +1317,19 @@ async fn pause_goal_is_atomic_with_dispatch() {
             let first = total.contests();
             let (f, contests) = timeout_at(deadline, async {
                 let f = Fixture::new(sqlite).await;
+                // Every winning claim keeps its lease, so the project stores room
+                // for all of them; with no stored limit it would hold six (T21-O1).
+                admitted("store the run cap", async || {
+                    f.storage
+                        .transaction(caller(), Lane::Entities, move |unit| {
+                            unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                                key: crate::run_cap::KEY.into(),
+                                value: count.to_string(),
+                            }))
+                        })
+                        .await
+                })
+                .await;
                 let contests = Contest::seed_batch(&f, first..first + count).await;
                 (f, contests)
             })

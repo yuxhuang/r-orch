@@ -6223,22 +6223,21 @@ impl SqliteStorage {
         let memory =
             super::super::SqliteMemory::new(crate::import::memory::Budget::new(Default::default()))
                 .map_err(|_| backend("cannot inspect locked import snapshot"))?;
-        port(Self::check_import_baseline_at_with_memory(
-            destination,
-            project,
-            source,
-            pins,
-            &memory,
-        ))
+        port(
+            Self::check_import_baseline_at_with_memory(destination, project, source, pins, &memory)
+                .map(drop),
+        )
     }
     /// Structured baseline admission using the context retained by the facade.
+    /// `true` when the unfinished import already stored a `run_cap` setting, so
+    /// that the caller can refuse a source that no longer sets one.
     pub fn check_import_baseline_at_with_memory(
         destination: &std::path::Path,
         project: &str,
         source: &str,
         pins: &[crate::import::completion::LegacyPin],
         memory: &super::super::SqliteMemory,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let raw = progress_bounds::raw_limit(source).map_err(|_| {
             memory
                 .budget()
@@ -6255,13 +6254,13 @@ impl SqliteStorage {
         let _working = memory
             .budget()
             .reserve(crate::import::memory::Mechanism::Orch, bytes as u64)?;
-        let check = || -> Result<()> {
+        let check = || -> Result<bool> {
             use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
             let root = ConfinedDir::open(destination)?;
             match root.check_file("orch.db", FileAccess::Untrusted) {
                 Ok(()) => (),
                 Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -6274,7 +6273,7 @@ impl SqliteStorage {
             let connection = snapshot.connection.transaction()?;
             let table: bool = connection.compiled_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='daemon_config')",[],|r|r.get(0))?;
             if !table {
-                return Ok(());
+                return Ok(false);
             }
             let value: Option<String> = connection
                 .compiled_row(
@@ -6283,19 +6282,24 @@ impl SqliteStorage {
                     |r| progress_bounds::row(r, 0, source),
                 )
                 .optional()?;
-            if let Some(value) = value {
-                let progress = ImportProgress::parse(Some(&value), source)?;
-                if progress.legacy_files.as_ref().is_none_or(|stored| {
-                    stored.len() != pins.len()
-                        || !stored
-                            .iter()
-                            .zip(pins)
-                            .all(|(old, current)| old.matches_baseline(current))
-                }) {
-                    return Err(backend("legacy baseline changed or missing").into());
-                }
+            let Some(value) = value else {
+                return Ok(false);
+            };
+            let progress = ImportProgress::parse(Some(&value), source)?;
+            if progress.legacy_files.as_ref().is_none_or(|stored| {
+                stored.len() != pins.len()
+                    || !stored
+                        .iter()
+                        .zip(pins)
+                        .all(|(old, current)| old.matches_baseline(current))
+            }) {
+                return Err(backend("legacy baseline changed or missing").into());
             }
-            Ok(())
+            Ok(connection.compiled_row(
+                "SELECT EXISTS(SELECT 1 FROM import_manifest WHERE project_id=?1 AND entity='config' AND entity_id='run_cap')",
+                [project],
+                |r| r.get(0),
+            )?)
         };
         let result = check();
         if let Err(error) = &result {

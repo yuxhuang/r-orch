@@ -5,11 +5,12 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-// This fixture has no config.yml. Frozen preflight defaults contribute 18
-// settings: project (2), agent (7), task (2), scheduling (4), prompt (1),
-// peer (2), including optional nulls. The run cap replaces its scheduling key;
-// the inert legacy.config row adds one, and the fixture has one template.
-const DEFAULT_CONFIG_ROWS: usize = 19;
+// This fixture has no config.yml. Frozen preflight defaults contribute 17
+// settings: project (2), agent (7), task (2), scheduling (3), prompt (1),
+// peer (2), including optional nulls. No agent limit is set, so there is no
+// run_cap row (T21-O1); the inert legacy.config row adds one, and the fixture
+// has one template.
+const DEFAULT_CONFIG_ROWS: usize = 18;
 const FIXTURE_ROWS: usize = DEFAULT_CONFIG_ROWS + 1;
 // Completion provenance is not an imported source entity. Even an absent
 // state.json has one signed manifest row, hashing the empty source bytes.
@@ -31,7 +32,6 @@ fn assert_fixture_manifest(rows: &serde_json::Value, templates: &[(&str, &str)])
         "defaults.task.max_attempts",
         "defaults.task.priority",
         "scheduling.poll_interval_ms",
-        "run_cap",
         "scheduling.retry_base_delay_ms",
         "scheduling.retry_max_delay_ms",
         "prompt",
@@ -107,6 +107,23 @@ fn unfinished(root: &Path, args: &[&str]) -> Value {
 }
 
 fn unfinished_at(root: &Path, destination: &Path, import: impl FnOnce() -> Value) -> Value {
+    // The final transaction, after the project record is published.
+    stopped_at(
+        root,
+        destination,
+        "BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%'",
+        "completion transaction did not confirm success; retry with --resume",
+        import,
+    )
+}
+
+fn stopped_at(
+    root: &Path,
+    destination: &Path,
+    event: &str,
+    detail: &str,
+    import: impl FnOnce() -> Value,
+) -> Value {
     let destination = destination.to_owned();
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -134,11 +151,11 @@ fn unfinished_at(root: &Path, destination: &Path, import: impl FnOnce() -> Value
                 .arg(&database).arg(statement).output().unwrap();
             assert!(output.status.success(), "{output:?}");
         };
-        sql("CREATE TRIGGER hold_import_completion BEFORE DELETE ON daemon_config WHEN OLD.key LIKE 'import:%' BEGIN SELECT RAISE(ABORT,'synthetic completion interruption'); END");
+        sql(&format!("CREATE TRIGGER hold_import {event} BEGIN SELECT RAISE(ABORT,'synthetic interruption'); END"));
         let result = import();
         assert_eq!(result["unfinished"], true, "{result}");
-        assert_eq!(result["detail"], "completion transaction did not confirm success; retry with --resume", "fixture must reach the final transaction");
-        sql("DROP TRIGGER hold_import_completion");
+        assert_eq!(result["detail"], detail, "fixture must reach its stop");
+        sql("DROP TRIGGER hold_import");
         result
     }).unwrap()
 }
@@ -205,6 +222,84 @@ fn native_template_import_completes_and_replay_preserves_rows() {
         fs::read(root.path().join("source/.orchestry/templates/.md")).unwrap(),
         b"synthetic body"
     );
+}
+
+// T21-O1: the steps of the RUNBOOK and of the refusal, followed after a stop before
+// the project record is published and after one that left it behind.
+#[test]
+fn written_agent_limit_recovery_finishes_after_an_early_and_a_late_stop() {
+    use std::os::unix::fs::PermissionsExt;
+    for late in [false, true] {
+        let root = fixture();
+        let config = root.path().join("source/.orchestry/config.yml");
+        fs::write(&config, "scheduling: {max_concurrent_agents: 2}\n").unwrap();
+        let data_home = root.path().join("data");
+        let name = orch_infra::data_dir::paths::default_name(&root.path().join("source")).unwrap();
+        let old = data_home.join(&name);
+        let record = data_home
+            .join("projects")
+            .join(format!("{:x}", Sha256::digest(name.as_bytes())));
+        if late {
+            unfinished(root.path(), &[]);
+        } else {
+            stopped_at(
+                root.path(),
+                &old,
+                // The first setting after the agent limit is stored.
+                "BEFORE INSERT ON project_config WHEN EXISTS(SELECT 1 FROM project_config WHERE key='run_cap')",
+                "native batch did not confirm success; import unfinished, no automatic retry",
+                || serde_json::from_slice(&run(root.path(), &["--resume"]).stdout).unwrap(),
+            );
+        }
+        assert_eq!(record.exists(), late);
+        // The trigger of the refusal: the limit leaves the source after the stop.
+        fs::remove_file(&config).unwrap();
+
+        for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
+            let output = run(root.path(), args);
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let detail = value["detail"].as_str().unwrap();
+            assert!(detail.contains("without --resume"), "{detail}");
+            assert!(detail.contains("ORCH_DATA_DIR"), "{detail}");
+            assert_eq!(detail.contains("ORCH_DATA_HOME"), late, "{detail}");
+            assert!(!detail.contains("--data-dir"), "{detail}");
+        }
+
+        let new = root.path().join("new");
+        fs::create_dir(&new).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o700)).unwrap();
+        let destination = new.join("destination");
+        let home = if late {
+            // The record names the old destination, so a new one alone is refused.
+            let output = command_at_home(root.path(), &[], &data_home)
+                .env("ORCH_DATA_DIR", &destination)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                value["detail"],
+                "project record conflicts with the import destination"
+            );
+            assert!(!destination.exists());
+            new.join("home")
+        } else {
+            data_home.clone()
+        };
+        // Dry run, import, and a later replay with the same two settings.
+        for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
+            let output = command_at_home(root.path(), args, &home)
+                .env("ORCH_DATA_DIR", &destination)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{late} {args:?}: {output:?}");
+            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["unfinished"], false, "{value}");
+        }
+        assert!(root.path().join("source/.orch-project").exists());
+        assert!(old.join("orch.db").is_file(), "the old destination is kept");
+    }
 }
 
 #[test]
@@ -1098,12 +1193,12 @@ sys.stdin.readline();c.rollback();c.close()"#,
     let mut expected_counters = rows["counters"].clone();
     for counter in expected_counters.as_array_mut().unwrap() {
         if counter[1] == "position:config" {
-            counter[2] = serde_json::json!(21);
+            counter[2] = serde_json::json!(20);
         }
     }
     assert_eq!(completed["counters"], expected_counters);
     let mut expected_config = rows["config"].as_array().unwrap().clone();
-    expected_config.push(serde_json::json!(["preapproval", "false", 21, 1]));
+    expected_config.push(serde_json::json!(["preapproval", "false", 20, 1]));
     expected_config.sort_by(|left, right| left[0].as_str().cmp(&right[0].as_str()));
     assert_eq!(completed["config"], serde_json::json!(expected_config));
     assert_eq!(run(root.path(), &["--resume"]).status.code(), Some(0));

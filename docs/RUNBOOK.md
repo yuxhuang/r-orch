@@ -32,6 +32,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | Planning an upgrade that migrates a SQLite database, or a sweep, backup or export that names a damaged retry diagnostic (the migration is built; the commands are specified, not built) | [Retry diagnostics and the pre-upgrade backup](#retry-diagnostics-and-the-pre-upgrade-backup) |
 | An older importer refuses an unfinished 1.0 directory import with `native source/manifest check refused resume; import unfinished` after a binary change | [An older importer refuses an unfinished R119 import](#an-older-importer-refuses-an-unfinished-r119-import) |
 | `orch import` exits 1 with `cannot start native writer: …` | [An offline import stops while starting the SQLite writer](#an-offline-import-stops-while-starting-the-sqlite-writer) |
+| `orch import --resume` or `--dry-run` exits 2 with `stored an agent limit that the source does not set` | [Resume refuses a stored agent limit](#resume-refuses-a-stored-agent-limit-that-the-source-does-not-set) |
 | Need to see what r-orch is doing internally | [Debugging](#debugging) |
 | A provider reports failure even though its process exits 0 | [An adapter reports a terminal failure](#an-adapter-reports-a-terminal-failure) |
 | `Claude reported a failed result` in a run log | [Claude reports a failed result](#claude-reports-a-failed-result) |
@@ -2251,6 +2252,51 @@ family is `unsupported retained import family`. The import result does not expos
    a fresh destination. The fresh import starts from the source and carries over none
    of the unfinished destination's progress. If returning to 1.0, use its legacy
    directory with the 1.0 binary.
+
+## Resume refuses a stored agent limit that the source does not set
+
+`orch import --resume`, and a dry run over the same destination, exit 2 with
+`the unfinished import in "<destination>" stored an agent limit that the source does not set; resume refused before writing, nothing changed; start the import again into a new destination, without --resume: set ORCH_DATA_DIR to a directory that does not exist yet`.
+When the stopped import had already published its project record, the same detail goes on with
+`, and ORCH_DATA_HOME to a new private directory, because the project record "<record>" names this destination`.
+The JSON result has `imported: 0` and `unfinished: true`.
+
+The trigger is an unfinished destination that already holds the imported `run_cap` setting while the
+source's `config.yml` sets no `scheduling.max_concurrent_agents`. Either of these leaves one:
+
+- A development build stored six for a source that set no limit. No release contains `orch import`,
+  so no released binary did this. The current importer stores no limit for such a source and applies
+  six at run time.
+- The limit was removed from `config.yml` after the import stopped. If you meant to keep it, restore
+  the line and resume instead.
+
+1. Leave the unfinished destination and any project record as they are. The refusal changes nothing
+   in them or in the 1.0 `.orchestry/` source.
+2. Make a new directory that only you can read, outside the project: `mkdir -m 700 <new>`.
+3. If the detail names only `ORCH_DATA_DIR`, import into the new directory. `orch import` has no
+   option for the destination, only this variable. Leave out `--resume`, and give an absolute path:
+
+   ```
+   ORCH_DATA_DIR=<new>/destination orch import --from <project> --dry-run
+   ORCH_DATA_DIR=<new>/destination orch import --from <project>
+   ```
+
+4. If the detail also names `ORCH_DATA_HOME`, set both. The old project record stays in the old data
+   home and names the old destination, so a new destination alone is refused with
+   `project record conflicts with the import destination`.
+
+   ```
+   ORCH_DATA_HOME=<new>/home ORCH_DATA_DIR=<new>/destination orch import --from <project> --dry-run
+   ORCH_DATA_HOME=<new>/home ORCH_DATA_DIR=<new>/destination orch import --from <project>
+   ```
+
+   The new import publishes the project record under `<new>/home`. Set the same `ORCH_DATA_HOME`
+   for every later `orch import` of this project, including a rerun that repairs the pointer.
+
+The new import reads the source from the start and carries over none of the unfinished destination's
+progress. Give again any `--yes`, `--assume-stopped` and `--memory-limit-bytes` that the source
+needed. Delete the unfinished destination only after the new import has completed, if you no longer
+need it.
 
 ## Completed R119 replay fails its integrity check
 

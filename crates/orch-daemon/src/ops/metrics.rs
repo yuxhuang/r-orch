@@ -208,7 +208,7 @@ mod tests {
 
         let snapshot = storage.read(me.clone()).await.unwrap();
         measured
-            .tick_snapshot(snapshot.as_ref(), 0, TickSettings::new(1))
+            .tick_snapshot(snapshot.as_ref(), 0, TickSettings::default())
             .await
             .unwrap();
 

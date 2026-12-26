@@ -47,6 +47,12 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+/// Permits of the held process manager and launch factory of an inactive
+/// runtime. The project's limit on local runs ([`crate::run_cap`]) is enforced
+/// on the claiming writer and can change after assembly, so a pool sized here
+/// would be a second limit.
+const HELD_LAUNCH_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+
 /// The authenticated session source supplied by the command dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PruneSession {
@@ -718,12 +724,6 @@ async fn build_gated(
     paths.require_init().await?;
     let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
     let config = source.read().await?;
-    let capacity = config.scheduling.max_concurrent_agents;
-    if capacity == 0 {
-        return Err(Error::invalid_arguments(
-            "inactive runtime requires positive capacity",
-        ));
-    }
     let domain = SpawnDomain::default();
     let work = Arc::new(SpawnWork::default());
     let process: Arc<dyn ProcessManager> =
@@ -732,7 +732,7 @@ async fn build_gated(
         &image,
         Some(environment),
         work.clone(),
-        capacity,
+        HELD_LAUNCH_PERMITS,
     )?);
     let registries = AdapterRegistryFactory::new(
         seams.clock.clone(),
@@ -740,8 +740,12 @@ async fn build_gated(
         seams.claude_prompt_directory,
     );
     let adapters = Arc::new(registries.build(process.clone()));
-    let factory =
-        super::held_launch::Factory::new(process.clone(), registries, held.clone(), capacity)?;
+    let factory = super::held_launch::Factory::new(
+        process.clone(),
+        registries,
+        held.clone(),
+        HELD_LAUNCH_PERMITS,
+    )?;
     #[cfg(test)]
     let factory = match seam.gate {
         Some(gate) => factory.with_hold_gate(gate),
@@ -945,17 +949,11 @@ pub(crate) async fn build_file_native(
             "inactive runtime requires owner authority",
         ));
     }
-    // build_gated:470–479 (configuration and capacity).
+    // build_gated:470–479 (configuration).
     let paths = Paths::new(&project_root);
     paths.require_init().await?;
     let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
     let config = source.read().await?;
-    let capacity = config.scheduling.max_concurrent_agents;
-    if capacity == 0 {
-        return Err(Error::invalid_arguments(
-            "inactive runtime requires positive capacity",
-        ));
-    }
     // build_gated:480–489 (tracked process and held-image managers).
     let domain = SpawnDomain::default();
     let work = Arc::new(SpawnWork::default());
@@ -965,7 +963,7 @@ pub(crate) async fn build_file_native(
         &image,
         Some(environment),
         work.clone(),
-        capacity,
+        HELD_LAUNCH_PERMITS,
     )?);
     // build_gated:490–503 (registries, launch factory and hold gate).
     let registries = AdapterRegistryFactory::new(
@@ -974,8 +972,12 @@ pub(crate) async fn build_file_native(
         seams.claude_prompt_directory,
     );
     let _adapters = Arc::new(registries.build(process.clone()));
-    let factory =
-        super::held_launch::Factory::new(process.clone(), registries, held.clone(), capacity)?;
+    let factory = super::held_launch::Factory::new(
+        process.clone(),
+        registries,
+        held.clone(),
+        HELD_LAUNCH_PERMITS,
+    )?;
     let factory = match gate {
         Some(gate) => factory.with_hold_gate(gate),
         None => factory,
@@ -1130,6 +1132,10 @@ mod tests {
         assert!(!tokio::fs::try_exists(&document).await.unwrap());
 
         let runtime = build_file_fixture(root.path(), data).await.unwrap();
+        assert_eq!(
+            runtime.lifecycle.launch_permits(),
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
         assert!(
             tokio::fs::metadata(&document)
                 .await
@@ -2210,7 +2216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn normal_assembly_refuses_non_owner_and_invalid_capacity() {
+    async fn normal_assembly_refuses_non_owner_and_ignores_the_file_agent_limit() {
         let root = fixture_root();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
         let data = Arc::new(DataDir::acquire(&root.path().join("data"), &holder()).unwrap());
@@ -2230,23 +2236,34 @@ mod tests {
             .await
             .is_err()
         );
-        std::fs::write(
-            root.path().join(".orchestry/config.yml"),
-            "scheduling:\n  max_concurrent_agents: 0\n",
-        )
-        .unwrap();
-        assert!(
-            build_inactive_sqlite(
+        drop(data);
+        // The file daemon reads 0 as "start nothing" and 2 as its limit. Neither
+        // bounds this runtime: each claim reads the project's stored limit, which
+        // may be higher and may change after assembly.
+        for value in [0, 2] {
+            std::fs::write(
+                root.path().join(".orchestry/config.yml"),
+                format!("scheduling:\n  max_concurrent_agents: {value}\n"),
+            )
+            .unwrap();
+            let data = root.path().join(format!("data-{value}"));
+            let runtime = build_inactive_sqlite(
                 root.path().into(),
-                data,
+                Arc::new(DataDir::acquire(&data, &holder()).unwrap()),
                 caller(),
                 image(root.path()),
                 environment(root.path()),
-                seams(root.path())
+                seams(root.path()),
             )
             .await
-            .is_err()
-        );
+            .unwrap();
+            assert_eq!(
+                runtime.lifecycle.launch_permits(),
+                tokio::sync::Semaphore::MAX_PERMITS,
+                "{value}"
+            );
+            runtime.shutdown().await;
+        }
     }
     #[tokio::test]
     async fn normal_assembly_consumes_trusted_context_goal_mailbox_and_retry() {

@@ -6445,7 +6445,6 @@ mod rq {
                         now_ms: 1_000,
                     },
                     explicit: false,
-                    run_cap: Some(2),
                     key: "synthetic-rq-request-1".into(),
                     request_sha256: "a".repeat(64),
                 },

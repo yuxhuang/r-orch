@@ -141,6 +141,10 @@ impl Lifecycle {
     pub(super) fn runtime(&self) -> &coordinator::Runtime {
         &self.inner
     }
+
+    pub(crate) fn launch_permits(&self) -> usize {
+        self.inner.launch_permits()
+    }
 }
 
 /// The live original child of one task, as this lifecycle holds it. It exists

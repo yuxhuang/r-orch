@@ -108,7 +108,7 @@ pub(crate) fn reserve_with_readback(
     let retry = unit.get_retry(task.entity.id())?;
     let leases = unit.list_leases()?;
     let result = reserve_remote_start(unit, session, input)?;
-    if matches!(result, Claimed::Refused(_) | Claimed::AtCapacity) {
+    if matches!(result, Claimed::Refused(_)) {
         assert_eq!(
             unit.get(EntityKind::Task, task.entity.id())?.as_ref(),
             Some(task)
@@ -920,22 +920,21 @@ async fn scope_dependency_goal_and_run_cap_are_decided_in_the_claim() {
         refused(&f.claim(f.input(&paused, "run_4", "k4")).await),
         &Refusal::TaskUnavailable
     );
-    // An owner run cap counts the remote lease like any other.
+    // The owner's run cap is on local runs (T21-O1). At zero a remote claim still
+    // gets as far as the one lease a remote agent holds, and once that agent is
+    // free the claim is made.
     f.storage
         .transaction(caller(), Lane::Entities, |u| {
             u.create(Entity::Config(orch_core::store::ConfigEntry {
                 key: "run_cap".into(),
-                value: "1".into(),
+                value: "0".into(),
             }))
         })
         .await
         .unwrap();
     let capped = f.seed("tsk_5", |_| {}).await;
     let phase = f.claim(f.input(&capped, "run_5", "k5")).await;
-    assert!(matches!(
-        phase.as_ref(),
-        Ok(Phase::Claimed(Claimed::AtCapacity))
-    ));
+    assert!(matches!(refused(&phase), Refusal::Held(_)));
     let after = f.durable().await;
     assert_eq!(after.leases, before.leases);
     assert_eq!(after.runs, before.runs);
@@ -944,7 +943,91 @@ async fn scope_dependency_goal_and_run_cap_are_decided_in_the_claim() {
     for key in ["k2", "k3", "k4", "k5"] {
         assert!(matches!(f.key(key).await, KeyCheck::New), "{key}");
     }
+    f.storage
+        .transaction(caller(), Lane::Entities, |u| {
+            let lease = u.get_lease("tsk_1")?.unwrap();
+            u.release_lease("tsk_1", &lease.lineage, lease.epoch)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    created(&f.claim(f.input(&capped, "run_5", "k5")).await);
+    assert_eq!(f.link.count("submit"), 2);
     assert_eq!(f.agents().await, 0);
+}
+
+/// A held peer's run takes no local place in the stored scheduler either
+/// (T21-O1). No agent row names the peer's agent: the claim's own peer
+/// association does, also after a local row is stored under that ID.
+#[tokio::test]
+async fn a_held_peers_run_leaves_the_stored_scheduler_its_local_place() {
+    use crate::scheduler::{
+        LegacyScheduler,
+        stored::{AdmissionPolicy, ClaimAttempt, Provider},
+    };
+    use orch_core::{scheduler::Request as Asked, test_support::FixedClock};
+
+    let f = fixture().await;
+    let sent = f.seed("tsk_remote", |_| {}).await;
+    created(&f.claim(f.input(&sent, "run_remote", "k-remote")).await);
+    f.storage
+        .transaction(caller(), Lane::Entities, |u| {
+            for id in [REMOTE, "local-1", "local-2"] {
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = id.into();
+                agent.name = format!("row-{id}");
+                agent.adapter = "shell".into();
+                agent.status = orch_domain::AgentStatus::Idle;
+                agent.current_task = None;
+                u.create(Entity::Agent(Box::new(agent)))?;
+            }
+            u.create(Entity::Config(orch_core::store::ConfigEntry {
+                key: "run_cap".into(),
+                value: "1".into(),
+            }))
+        })
+        .await
+        .unwrap();
+    f.seed("tsk_local", |_| {}).await;
+    f.seed("tsk_next", |_| {}).await;
+    let desk = Provider::bind(f.storage.as_ref(), caller(), AdmissionPolicy::new()).expect("owner");
+    let choose = || desk.select(LegacyScheduler, 2, Asked::Tick, 1_000);
+    let selection = choose()
+        .await
+        .unwrap()
+        .expect("the one local place is free");
+    let claimed = desk
+        .claim(
+            selection,
+            caller(),
+            "run_local".into(),
+            Arc::new(FixedClock::at(1_000)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(claimed, ClaimAttempt::Claimed { .. }),
+        "{claimed:?}"
+    );
+    assert!(
+        choose().await.unwrap().is_none(),
+        "the local place is taken"
+    );
+    // Both leases, read from storage. Not through `durable()`: it also reads
+    // peer discovery, which refuses while the local run's lease is preparing.
+    let mut held: Vec<String> = f
+        .storage
+        .read(caller())
+        .await
+        .unwrap()
+        .read_leases()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|lease| lease.run)
+        .collect();
+    held.sort();
+    assert_eq!(held, ["run_local", "run_remote"]);
 }
 
 #[tokio::test]

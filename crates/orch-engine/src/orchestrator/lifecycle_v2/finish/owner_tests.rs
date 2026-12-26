@@ -3753,7 +3753,7 @@ async fn native_adapter_start_records_the_real_child_before_release_and_finishes
                         agent_id: "agent".into(), agent_revision: Revision::ONE,
                         run_id: "run".into(), now_ms: 1000,
                     },
-                    explicit: false, run_cap: Some(2), key: "synthetic-native-start-1".into(),
+                    explicit: false, key: "synthetic-native-start-1".into(),
                     request_sha256: "a".repeat(64),
                 },
                 NoopSpawnAdmission.reserve().await,

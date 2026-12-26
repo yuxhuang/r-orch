@@ -9,8 +9,9 @@
 //! ones, unchanged, and the same scheduler, asked again about the pair, still
 //! gives it at the writer's current time. The unit reads the task and its
 //! dependencies, its goal, the agent, the leases with their runs, agents and
-//! tasks, and the task's retry. It counts those leases against the project
-//! limits, and for a scoped task it looks for overlapping work in progress.
+//! tasks, and the task's retry. It counts the local ones against the project
+//! limit ([`crate::run_cap`]), which never refuses a peer's agent, and for a
+//! scoped task it looks for overlapping work in progress.
 //! Order among candidates is not asked again.
 //!
 //! The grant is what the reservation of
@@ -36,7 +37,8 @@ use orch_core::store::{
 use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context};
-use super::{PageSource, StoredInputError, sched_agent, snapshot_view, walk};
+use super::{PageSource, StoredInputError, sched_agent, slots, snapshot_view, walk};
+use crate::run_cap;
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
 /// one attempt.
@@ -104,8 +106,13 @@ where
     let settings = admitted.policy.tick.clone();
     let (mut view, revisions) =
         snapshot_view(snapshot.as_ref(), page_limit, now_ms, settings).await?;
-    if !admitted.policy.admits(&request, view.leases.len()) {
+    if !admitted.policy.admits(&request) {
         return Ok(None);
+    }
+    // Every local lease counts against the limit on the writer, whatever its
+    // phase. With no place left only a peer's agent may be chosen.
+    if local_leases(&view) >= view.max_local_runs {
+        view.max_local_runs = 0;
     }
     view.request = request.clone();
     view.paused_goals
@@ -229,11 +236,10 @@ fn attempt<S: Scheduler>(
         ordinal: position,
         task: (*task).clone(),
     };
+    let local = agent.agent.remote.is_none();
     let view = recheck_view(selection, unit, chosen, agent, clock)?;
-    let held = view.leases.len();
-    let policy = &selection.admitted.policy;
-    if !policy.admits(&selection.request, held)
-        || stored_run_cap(unit)?.is_some_and(|cap| held >= cap)
+    if !selection.admitted.policy.admits(&selection.request)
+        || (local && local_leases(&view) >= view.max_local_runs)
     {
         return Ok(ClaimAttempt::Stale);
     }
@@ -278,6 +284,11 @@ fn attempt<S: Scheduler>(
         run: Box::new(run),
         lease,
     })
+}
+
+/// The leases that hold a place under the project's limit.
+fn local_leases(view: &SchedulerView) -> usize {
+    view.leases.iter().filter(|lease| !lease.remote).count()
 }
 
 /// A stored row as a selection saw it: its revision and its position, which a
@@ -327,18 +338,6 @@ fn overlaps_work_in_progress(unit: &dyn UnitOfWork, task: &Task) -> Result<bool,
     }
 }
 
-/// The owner's stored project run cap, read on the claiming writer as the start
-/// transaction reads it.
-fn stored_run_cap(unit: &dyn UnitOfWork) -> Result<Option<usize>, StoreError> {
-    match unit.get(EntityKind::Config, "run_cap")? {
-        Some(Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => serde_json::from_str(&entry.value).map_err(|_| StoreError::Unrepresentable),
-        _ => Ok(None),
-    }
-}
-
 /// The agent of that id with its row mark.
 fn agent_row(unit: &dyn UnitOfWork, id: &str) -> Result<Option<(SchedAgent, RowMark)>, StoreError> {
     Ok(unit.get(EntityKind::Agent, id)?.and_then(|row| {
@@ -348,8 +347,8 @@ fn agent_row(unit: &dyn UnitOfWork, id: &str) -> Result<Option<(SchedAgent, RowM
 }
 
 /// The view that asks the scheduler about the chosen pair alone. A lease whose
-/// agent is gone has no known locality, so the pair cannot be judged and the
-/// view holds no agent.
+/// agent is gone and that no peer association names has no known locality, so
+/// the pair cannot be judged and the view holds no agent.
 fn recheck_view<S>(
     selection: &Selection<S>,
     unit: &dyn UnitOfWork,
@@ -362,7 +361,11 @@ fn recheck_view<S>(
     let mut agents = vec![agent];
     let mut leases = Vec::new();
     for lease in unit.list_leases()? {
-        let Some((holder, _)) = agent_row(unit, &lease.agent)? else {
+        let remote = if run_cap::sent_to_peer_on_writer(unit, &lease)? {
+            true
+        } else if let Some((holder, _)) = agent_row(unit, &lease.agent)? {
+            holder.agent.remote.is_some()
+        } else {
             agents.clear();
             break;
         };
@@ -374,11 +377,7 @@ fn recheck_view<S>(
             _ => None,
         };
         named.push(lease.task.clone());
-        leases.push(LeaseView::from_lease(
-            &lease,
-            run,
-            holder.agent.remote.is_some(),
-        ));
+        leases.push(LeaseView::from_lease(&lease, run, remote));
     }
     let mut tasks = BTreeMap::from([(task_id.clone(), chosen)]);
     for id in named {
@@ -403,6 +402,6 @@ fn recheck_view<S>(
         retries,
         paused_goals: selection.admitted.policy.tick.paused_goals.clone(),
         controller: selection.admitted.policy.tick.controller.clone(),
-        max_local_runs: selection.admitted.policy.tick.max_local_runs,
+        max_local_runs: slots(run_cap::on_writer(unit)?),
     })
 }
