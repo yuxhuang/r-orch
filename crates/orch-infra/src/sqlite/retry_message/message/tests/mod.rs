@@ -14,6 +14,7 @@ mod damage;
 mod keys;
 mod large;
 mod pages;
+mod retention;
 
 pub(super) struct Rig {
     pub(super) temp: tempfile::TempDir,
