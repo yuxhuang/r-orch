@@ -25,8 +25,9 @@ fn named(root: &Path, source: &Path, resume: bool, confirmed: bool) -> ImportReq
 }
 
 /// The first pass: refused for the live run alone, with nothing made.
-async fn ask(root: &Path, source: &Path) {
-    let asked = run(named(root, source, false, false)).await;
+async fn ask(request: ImportRequest) -> Arc<AtomicBool> {
+    let attempt = Arc::new(AtomicBool::new(false));
+    let asked = import_offline(request, attempt.clone()).await;
     assert_eq!(
         (asked.exit_code, asked.detail.as_str()),
         (2, "source refused; no import batches admitted"),
@@ -35,7 +36,16 @@ async fn ask(root: &Path, source: &Path) {
     );
     let report: serde_json::Value = serde_json::from_str(&asked.report_json).unwrap();
     assert_eq!(report["confirmations"][0]["run_id"], "run_0", "{report}");
-    assert!(!root.join("destination").exists());
+    attempt
+}
+
+async fn confirm(
+    root: &Path,
+    source: &Path,
+    resume: bool,
+    attempt: Arc<AtomicBool>,
+) -> ImportOutcome {
+    import_offline(named(root, source, resume, true), attempt).await
 }
 
 /// Move what `source` names to `aside`, then put `replacement` at `source`.
@@ -73,7 +83,7 @@ async fn a_replaced_source_is_refused_with_nothing_written() {
         let root = temporary.path();
         let source = live_source(root);
         let other = live_source(&root.join("other"));
-        ask(root, &source).await;
+        let attempt = ask(named(root, &source, false, false)).await;
 
         let shown = root.join("shown");
         std::fs::rename(&source, &shown).unwrap();
@@ -85,20 +95,21 @@ async fn a_replaced_source_is_refused_with_nothing_written() {
             source.clone()
         };
         let before = snapshot(&replacement);
-        let refused = run(named(root, &source, false, true)).await;
+        let refused = confirm(root, &source, false, attempt).await;
         assert_refused(&refused);
         assert!(!root.join("destination").exists(), "linked={linked}");
         assert!(!root.join("unused").exists(), "linked={linked}");
         assert_untouched(&snapshot(&replacement), &before, "replacement");
 
-        // The directory that was asked about, back at its path, is imported.
+        // A fresh question about the original directory can still be answered.
         if linked {
             std::fs::remove_file(&source).unwrap();
         } else {
             std::fs::rename(&source, &other).unwrap();
         }
         std::fs::rename(&shown, &source).unwrap();
-        let done = run(named(root, &source, false, true)).await;
+        let attempt = ask(named(root, &source, false, false)).await;
+        let done = confirm(root, &source, false, attempt).await;
         assert_eq!(done.exit_code, 0, "{}", done.detail);
         assert!(done.imported > 0 && source.join(".orch-project").exists());
     }
@@ -111,7 +122,7 @@ async fn a_replaced_source_is_refused_before_a_retained_destination_is_read() {
     let root = temporary.path();
     let source = live_source(root);
     let other = live_source(&root.join("other"));
-    ask(root, &source).await;
+    let attempt = ask(named(root, &source, false, false)).await;
     let dest = root.join("destination");
     retain_destination(&dest).await;
     replace(&source, &root.join("shown"), &other);
@@ -125,7 +136,7 @@ async fn a_replaced_source_is_refused_before_a_retained_destination_is_read() {
             Vec::new()
         }),
     );
-    assert_refused(&run(named(root, &source, true, true)).await);
+    assert_refused(&confirm(root, &source, true, attempt).await);
     assert_eq!(*reached.lock().unwrap(), Vec::<String>::new());
 }
 
@@ -138,7 +149,7 @@ async fn a_source_replaced_during_the_confirmed_pass_is_not_imported() {
     let root = temporary.path();
     let source = live_source(root);
     let other = live_source(&root.join("other"));
-    ask(root, &source).await;
+    let attempt = ask(named(root, &source, false, false)).await;
     let dest = root.join("destination");
     retain_destination(&dest).await;
 
@@ -152,7 +163,7 @@ async fn a_source_replaced_during_the_confirmed_pass_is_not_imported() {
             Vec::new()
         }),
     );
-    assert_refused(&run(named(root, &source, true, true)).await);
+    assert_refused(&confirm(root, &source, true, attempt).await);
     assert!(root.join("shown").is_dir(), "the source was replaced");
     assert!(!source.join(".orch-project").exists());
     assert!(!root.join("unused").exists());
@@ -166,7 +177,7 @@ async fn a_completed_import_publishes_no_pointer_into_a_replacement() {
     let root = temporary.path();
     let source = live_source(root);
     let (other, _) = recoverable_source(&root.join("other"), 1);
-    ask(root, &source).await;
+    let attempt = ask(named(root, &source, false, false)).await;
 
     // The destination is completed from another directory at the same path, which
     // then lacks its pointer.
@@ -187,7 +198,64 @@ async fn a_completed_import_publishes_no_pointer_into_a_replacement() {
             Vec::new()
         }),
     );
-    assert_refused(&run(named(root, &source, false, true)).await);
+    assert_refused(&confirm(root, &source, false, attempt).await);
     assert!(shown.is_dir(), "the source was replaced");
     assert!(!source.join(".orch-project").exists());
+}
+
+#[tokio::test]
+async fn a_new_canonical_path_to_the_same_directory_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let source = live_source(root);
+    let alias = root.join("selected");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let request = |confirmed| ImportRequest {
+        data_dir: None,
+        confirm_preapproval: confirmed,
+        ..named(root, &alias, false, confirmed)
+    };
+    let attempt = ask(request(false)).await;
+
+    let moved = root.join("moved");
+    std::fs::rename(&source, &moved).unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&moved, &alias).unwrap();
+    let before = snapshot(&moved);
+    assert_refused(&import_offline(request(true), attempt).await);
+    assert_untouched(&snapshot(&moved), &before, "moved source");
+    assert!(!request(true).data_home.exists());
+}
+
+#[tokio::test]
+async fn consent_through_an_alias_uses_the_canonical_default_destination() {
+    let _serial = SERIAL.lock().await;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let source = live_source(root);
+    let alias = root.join("selected");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let request = |confirmed| ImportRequest {
+        data_dir: None,
+        ..named(root, &alias, false, confirmed)
+    };
+    let home = request(false).data_home;
+    let id = paths::default_name(&source).unwrap();
+    let attempt = ask(request(false)).await;
+    assert!(!home.exists());
+    let done = import_offline(request(true), attempt).await;
+    assert_eq!(done.exit_code, 0, "{}", done.detail);
+    assert!(done.imported > 0);
+    assert!(home.join(&id).join("orch.db").is_file());
+    assert_eq!(
+        paths::read_project_record(&home, &id).unwrap(),
+        home.join(&id)
+    );
+    assert_eq!(
+        std::fs::read_to_string(source.join(".orch-project"))
+            .unwrap()
+            .trim(),
+        id
+    );
 }
