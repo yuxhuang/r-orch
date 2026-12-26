@@ -1,12 +1,12 @@
 //! R102: one component per descriptor-relative operation; never follow a link.
 use nix::dir::Dir;
-use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
+use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, open, openat, renameat};
 use nix::sys::stat::{Mode, SFlag, fchmod, fstat, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -1083,6 +1083,26 @@ impl ConfinedDir {
         )
         .map_err(io::Error::from)?;
         Dir::from_fd(fd).map_err(|e| io::Error::from(e).into())
+    }
+
+    /// An advisory lock on this directory, on an open description of its own, so
+    /// that each holder counts by itself, in this process and in others. The
+    /// kernel releases it when its process ends. A refused `Nonblock` request is
+    /// an error of kind `WouldBlock`.
+    pub(crate) fn lock(&self, how: FlockArg) -> io::Result<Flock<OwnedFd>> {
+        let mut fd = openat(
+            &self.file,
+            ".",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        loop {
+            match Flock::lock(fd, how) {
+                Ok(lock) => return Ok(lock),
+                Err((held, nix::errno::Errno::EINTR)) => fd = held,
+                Err((_, errno)) => return Err(errno.into()),
+            }
+        }
     }
 
     /// Names are listing results, not paths or evidence of an entry's type.

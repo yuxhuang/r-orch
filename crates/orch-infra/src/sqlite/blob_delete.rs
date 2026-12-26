@@ -62,6 +62,13 @@ impl DeletionExclusion {
         DeletionHold(self.clone())
     }
 
+    /// Runs `unlinks` while no hold is out, keeping a new holder waiting until it returns.
+    /// `None`: a hold is out and nothing ran.
+    pub(crate) fn unless_held<T>(&self, unlinks: impl FnOnce() -> T) -> Option<T> {
+        let holders = self.count();
+        (*holders == 0).then(unlinks)
+    }
+
     // A count is valid whatever unwound while the lock was held.
     fn count(&self) -> MutexGuard<'_, usize> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
