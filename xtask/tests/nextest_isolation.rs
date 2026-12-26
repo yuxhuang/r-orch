@@ -116,6 +116,15 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-daemon/src/import/confirmed.rs",
+        Verdict::Production(
+            "PENDING holds each source binding between an offline import's reporting and \
+             confirmed passes, keyed by the identity of that attempt's cancellation Arc. The \
+             mutex and the directory descriptors it keeps belong to one process and take no \
+             file lock, so test processes share no host resource through it",
+        ),
+    ),
+    (
         IMPORTED_R39,
         Verdict::Scoped(
             "the offline CLI and Git use a cleared environment and fixture-owned directories. \
