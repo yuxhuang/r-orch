@@ -1,0 +1,1 @@
+An inactive `db.prune` handler lets only the local owner preview or prune old run events, keeping results and every class set to `never`; no command reaches it and the daemon continues to use file storage.

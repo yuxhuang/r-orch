@@ -22,6 +22,8 @@ mod read_context_reply;
 
 #[allow(dead_code, reason = "db.export is inactive until it is registered")]
 pub(crate) mod db_export;
+#[allow(dead_code, reason = "db.prune is inactive until it is registered")]
+pub(crate) mod db_prune;
 #[allow(dead_code, reason = "db.query is inactive until it is registered")]
 pub(crate) mod db_query;
 #[allow(dead_code, reason = "db.status is inactive until it is registered")]
