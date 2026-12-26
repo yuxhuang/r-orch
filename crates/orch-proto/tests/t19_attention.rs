@@ -284,12 +284,120 @@ fn attention_rows_refuse_unknown_positional_and_inconsistent_fields() {
             r#""kind":"data_directory""#,
             r#""kind":"data_directory","kind":"data_directory""#,
         ),
+        // A prose row from before typed facts has none to recover.
+        r#"{"id":1,"title":"test","detail":"test","opened_at":0,"acknowledgement":null,"resolution":null,"revision":1}"#.to_owned(),
     ] {
         assert!(
             AttentionItem::decode(body.as_bytes(), "", get(1)).is_err(),
             "{body}"
         );
     }
+}
+
+#[test]
+fn attention_resolved_rows_stay_readable_by_get_and_the_all_and_resolved_lists() {
+    for (base, scope, reason) in [
+        (DISK, "", "disk_space_recovered"),
+        (WAITING, PROJECT, "dispatch_enabled"),
+        (WAITING, PROJECT, "no_dispatchable_work"),
+    ] {
+        let mut item = row(base, 1);
+        // The opening instant is the earliest time a row can resolve.
+        let at = item["opened_at"].clone();
+        item["resolution"] = json!({"reason":reason,"at":at});
+        assert!(
+            AttentionItem::decode(item.to_string().as_bytes(), scope, get(1)).is_ok(),
+            "{item}"
+        );
+        let body = json!({"items":[item]}).to_string();
+        for (filter, listed) in [
+            (Filter::All, true),
+            (Filter::Resolved, true),
+            (Filter::Open, false),
+        ] {
+            let args = AttentionListArgs { filter, ..list() };
+            assert_eq!(
+                AttentionListResult::decode(body.as_bytes(), scope, &args).is_ok(),
+                listed,
+                "{filter:?} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn attention_results_hold_their_numeric_and_text_boundaries() {
+    let max = i64::MAX as u64;
+    for (base, scope, pointer, value, accepted) in [
+        (DISK, "", "/revision", json!(max), true),
+        (DISK, "", "/facts/floor_bytes", json!(max), true),
+        (WAITING, PROJECT, "/facts/waiting_tasks", json!(max), true),
+        (
+            WAITING,
+            PROJECT,
+            "/facts/waiting_tasks",
+            json!(max + 1),
+            false,
+        ),
+        (WAITING, PROJECT, "/facts/oldest_waiting_at", json!(5), true),
+        (STRANDED, PROJECT, "/facts/epoch", json!(max + 1), false),
+        (
+            STRANDED,
+            PROJECT,
+            "/facts/lineage",
+            json!("a".repeat(31)),
+            false,
+        ),
+        (
+            STRANDED,
+            PROJECT,
+            "/facts/lineage",
+            json!("a".repeat(33)),
+            false,
+        ),
+        (STRANDED, PROJECT, "/facts/task", json!(""), false),
+        (STRANDED, PROJECT, "/acknowledgement/at", json!(5), true),
+    ] {
+        let mut item = row(base, 1);
+        *item.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(
+            AttentionItem::decode(item.to_string().as_bytes(), scope, get(1)).is_ok(),
+            accepted,
+            "{item}"
+        );
+    }
+
+    let args = AttentionListArgs {
+        limit: Some(1),
+        with_count: true,
+        ..list()
+    };
+    let cursor = continuation(PROJECT, Filter::Open, id(1)).unwrap();
+    for (total, accepted) in [(max, true), (max + 1, false)] {
+        let body = json!({"items":[row(STRANDED, 1)],"next_cursor":cursor,"total":total});
+        assert_eq!(
+            AttentionListResult::decode(body.to_string().as_bytes(), PROJECT, &args).is_ok(),
+            accepted,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn attention_facts_fit_the_signed_512_bytes_at_their_largest() {
+    let max = i64::MAX as u64;
+    let long = "a".repeat(128);
+    let disk = json!({"kind":"disk_floor","subject":{"kind":"project_workspaces","project":long},"free_bytes":max - 1,"floor_bytes":max});
+    let waiting =
+        json!({"kind":"dispatch_off_with_work","waiting_tasks":max,"oldest_waiting_at":max});
+    let stranded = json!({"kind":"stranded_lease","run":long,"task":long,"lineage":"a".repeat(32),"epoch":max,"task_in_progress":true,"agent_busy":false});
+    let sizes = [("", disk), (PROJECT, waiting), (PROJECT, stranded)].map(|(scope, facts)| {
+        let body = json!({"id":1,"facts":facts,"opened_at":max,"acknowledgement":null,"resolution":null,"revision":1});
+        let item = AttentionItem::decode(body.to_string().as_bytes(), scope, get(1)).unwrap();
+        serde_json::to_vec(&item.facts).unwrap().len()
+    });
+    // The plan's witness for the largest facts, inside the 512-byte column.
+    assert_eq!(sizes.into_iter().max(), Some(416));
 }
 
 #[test]

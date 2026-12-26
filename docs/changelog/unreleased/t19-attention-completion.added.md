@@ -1,0 +1,1 @@
+The unserved attention read formats now read rows and pages only through their scope and query checks; retry-deletion reports and the restart notice are still missing, so no command offers these reads.

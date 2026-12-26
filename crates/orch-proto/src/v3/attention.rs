@@ -322,20 +322,55 @@ fn nullable_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     Option::<Object<T>>::deserialize(deserializer).map(|object| object.map(|Object(value)| value))
 }
 
-/// A stored row projected into the inactive read format. Use the checked get
-/// or list codec to bind it to the original query and session scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A stored row projected into the inactive read format. Read one through the
+/// checked get or list decoder, which binds it to the original query and the
+/// session scope. A plain serde read would skip those checks, so there is none.
+///
+/// ```
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::AttentionFacts>();
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::AttentionItem>();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttentionItem {
     pub id: AttentionId,
-    #[serde(deserialize_with = "deserialize_object")]
     pub facts: AttentionFacts,
     pub opened_at: i64,
-    #[serde(deserialize_with = "nullable_object")]
     pub acknowledgement: Option<Acknowledgement>,
-    #[serde(deserialize_with = "nullable_object")]
     pub resolution: Option<Resolution>,
     pub revision: Revision,
+}
+
+/// An [`AttentionItem`] as read, before any check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ItemWire {
+    id: AttentionId,
+    #[serde(deserialize_with = "deserialize_object")]
+    facts: AttentionFacts,
+    opened_at: i64,
+    #[serde(deserialize_with = "nullable_object")]
+    acknowledgement: Option<Acknowledgement>,
+    #[serde(deserialize_with = "nullable_object")]
+    resolution: Option<Resolution>,
+    revision: Revision,
+}
+
+impl From<ItemWire> for AttentionItem {
+    fn from(wire: ItemWire) -> Self {
+        Self {
+            id: wire.id,
+            facts: wire.facts,
+            opened_at: wire.opened_at,
+            acknowledgement: wire.acknowledgement,
+            resolution: wire.resolution,
+            revision: wire.revision,
+        }
+    }
 }
 
 impl AttentionItem {
@@ -399,7 +434,7 @@ impl AttentionItem {
         project: &str,
         args: AttentionGetArgs,
     ) -> Result<Self, AttentionError> {
-        let item: Self = decode_result(line)?;
+        let item = Self::from(decode_result::<ItemWire>(line)?);
         item.check_get(project, args)?;
         Ok(item)
     }
@@ -420,26 +455,42 @@ impl AttentionItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One page of rows. [`AttentionListResult::decode`] is the only way to read
+/// one, as for [`AttentionItem`].
+///
+/// ```compile_fail,E0277
+/// fn reads<T: serde::de::DeserializeOwned>() {}
+/// reads::<orch_proto::v3::attention::AttentionListResult>();
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttentionListResult {
-    #[serde(deserialize_with = "deserialize_items")]
     pub items: BoundedVec<AttentionItem, { MAX_LIMIT as usize }>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<Cursor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+}
+
+/// An [`AttentionListResult`] as read, before any check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListWire {
+    #[serde(deserialize_with = "deserialize_items")]
+    items: BoundedVec<AttentionItem, { MAX_LIMIT as usize }>,
+    #[serde(default)]
+    next_cursor: Option<Cursor>,
+    #[serde(default)]
+    total: Option<u64>,
 }
 
 fn deserialize_items<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BoundedVec<AttentionItem, { MAX_LIMIT as usize }>, D::Error> {
-    let items =
-        BoundedVec::<Object<AttentionItem>, { MAX_LIMIT as usize }>::deserialize(deserializer)?;
+    let items = BoundedVec::<Object<ItemWire>, { MAX_LIMIT as usize }>::deserialize(deserializer)?;
     let items = items
         .into_inner()
         .into_iter()
-        .map(|Object(item)| item)
+        .map(|Object(item)| AttentionItem::from(item))
         .collect();
     BoundedVec::new(items).map_err(de::Error::custom)
 }
@@ -450,7 +501,12 @@ impl AttentionListResult {
         project: &str,
         args: &AttentionListArgs,
     ) -> Result<Self, AttentionError> {
-        let page: Self = decode_result(line)?;
+        let wire: ListWire = decode_result(line)?;
+        let page = Self {
+            items: wire.items,
+            next_cursor: wire.next_cursor,
+            total: wire.total,
+        };
         page.check(project, args)?;
         Ok(page)
     }
