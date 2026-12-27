@@ -41,6 +41,7 @@ impl StartRefusal {
 /// Takes both locks or keeps neither. `legacy_daemon_answers` is asked only
 /// where there is no 1.0 lock file to decide (R31), and an error from it
 /// refuses as well: not knowing is not the same as nobody answering.
+/// The data lock also guards the restore marker check before SQLite open.
 pub(crate) fn take(
     legacy_root: &Path,
     data_dir: &Path,
@@ -51,7 +52,7 @@ pub(crate) fn take(
     if legacy.is_none() && legacy_daemon_answers().map_err(DataDirError::from)? {
         return Err(StartRefusal::LegacyAnswers);
     }
-    let data = DataDir::acquire_existing(data_dir, holder).map_err(|error| match error {
+    let data = DataDir::acquire_for_start(data_dir, holder).map_err(|error| match error {
         DataDirError::Confined(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
             StartRefusal::NoDataDirectory(data_dir.to_path_buf())
         }
@@ -65,6 +66,8 @@ mod tests {
     use super::*;
     use nix::fcntl::{Flock, FlockArg};
     use orch_infra::data_dir::LockKind;
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+    use std::cell::Cell;
     use std::fs::File;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -167,6 +170,76 @@ mod tests {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
+    }
+
+    fn try_start(project: &Project, opens: &Cell<usize>) -> Result<(), StartRefusal> {
+        let locks = project.take(not_asked)?;
+        opens.set(opens.get() + 1);
+        let _connection = open_connection(&locks.data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open a database in the synthetic startup directory");
+        Ok(())
+    }
+
+    #[test]
+    fn standing_restore_marker_refuses_before_sqlite_open_or_layout_changes() {
+        for with_data_lock in [false, true] {
+            let project = Project::with_legacy_lock_file();
+            let data_lock = project.data.join("orch.lock");
+            if with_data_lock {
+                std::fs::write(&data_lock, b"previous holder\n").expect("seed the data lock");
+                set_mode(&data_lock, 0o600);
+            }
+            std::fs::write(project.data.join("restore-in-progress"), b"interrupted")
+                .expect("seed an unfinished restore");
+            let before = (tree(&project.legacy), tree(&project.data));
+            let opens = Cell::new(0);
+
+            let error = try_start(&project, &opens).expect_err("start must refuse the marker");
+
+            assert!(matches!(
+                error,
+                StartRefusal::Lock(DataDirError::UnfinishedRestore)
+            ));
+            assert_eq!(error.exit_code(), 1);
+            let message = error.to_string();
+            assert!(message.contains("restore-in-progress"), "{message}");
+            assert!(message.contains("orch db restore --continue"), "{message}");
+            assert!(message.contains("orch db restore --abandon"), "{message}");
+            assert_eq!(opens.get(), 0);
+            assert_eq!((tree(&project.legacy), tree(&project.data)), before);
+            assert!(is_free(&project.lock_file()));
+            if with_data_lock {
+                assert!(is_free(&data_lock));
+            }
+        }
+    }
+
+    #[test]
+    fn marker_free_start_reaches_sqlite_open() {
+        let project = Project::with_legacy_lock_file();
+        let opens = Cell::new(0);
+
+        try_start(&project, &opens).expect("a marker-free start should open SQLite");
+
+        assert_eq!(opens.get(), 1);
+        assert!(project.data.join("orch.db").is_file());
+    }
+
+    #[test]
+    fn dangling_restore_marker_link_is_refused_without_following_it() {
+        let project = Project::with_legacy_lock_file();
+        std::os::unix::fs::symlink("absent", project.data.join("restore-in-progress"))
+            .expect("seed a dangling restore marker");
+        let opens = Cell::new(0);
+
+        let error = try_start(&project, &opens).expect_err("any marker entry must stop startup");
+
+        assert!(matches!(
+            error,
+            StartRefusal::Lock(DataDirError::UnfinishedRestore)
+        ));
+        assert_eq!(opens.get(), 0);
+        assert!(!project.data.join("orch.lock").exists());
     }
 
     #[test]
