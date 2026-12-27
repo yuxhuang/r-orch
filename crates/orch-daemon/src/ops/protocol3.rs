@@ -790,7 +790,7 @@ pub async fn list_page_at<S: Storage + ?Sized>(
 }
 
 /// What one list request asks a snapshot for.
-struct ListQuery {
+pub(super) struct ListQuery {
     filter: Filter,
     page: PageRequest,
     /// The walk's captured instant; only a timed walk seals it in its cursor.
@@ -800,7 +800,8 @@ struct ListQuery {
     positioned: bool,
 }
 
-fn list_query(request: &RequestFrame3, now_ms: i64) -> Result<ListQuery, ErrorBody> {
+/// Read the paging fields and the cursor of a list request. It reads no storage.
+pub(super) fn list_query(request: &RequestFrame3, now_ms: i64) -> Result<ListQuery, ErrorBody> {
     let args = request.page.clone().unwrap_or_default();
     let timed = is_timed(&request.req);
     let (as_of, token) = match &args.cursor {
@@ -1069,15 +1070,26 @@ pub(super) async fn admitted_list_reply_at<S: Storage + ?Sized>(
     commit_seq: u64,
     now_ms: i64,
 ) -> Result<ReadReply, ErrorBody> {
-    let mut query = list_query(request, now_ms)?;
+    let query = list_query(request, now_ms)?;
     let snapshot = storage
         .read(authority.caller.clone())
         .await
         .map_err(|e| read_error(&e))?;
+    let reader = &authority.caller.principal;
+    list_reply_in(snapshot.as_ref(), reader, request, query, commit_seq).await
+}
+
+/// The bounded reply to `query`, every page of it from the one `snapshot`, as
+/// `reader` may read it. The caller has authorized `request`.
+pub(super) async fn list_reply_in(
+    snapshot: &dyn ReadSnapshot,
+    reader: &Principal,
+    request: &RequestFrame3,
+    mut query: ListQuery,
+    commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
     loop {
-        let page = query
-            .page_of(snapshot.as_ref(), &authority.caller.principal)
-            .await?;
+        let page = query.page_of(snapshot, reader).await?;
         let body = serde_json::value::to_raw_value(&page).map_err(|_| encoding_refusal())?;
         let frame = OkFrame3::applied(request.id, body, commit_seq);
         if page.items.len() <= 1 || read_reply::fits(&frame) {

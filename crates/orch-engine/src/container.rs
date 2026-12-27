@@ -24,9 +24,9 @@ mod tracked;
 #[cfg(target_os = "linux")]
 pub use assembly::{
     NativeCompletion, NativeDispatch, NativeDispatchError, NativeFacade as NativePeerOwner,
-    NativeJob, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
-    NativeShutdown, NativeStop, NativeStopError, PrunePreview, PrunePreviewError, PruneSession,
-    preview_event_prune,
+    NativeJob, NativeReadError, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome,
+    NativeRuntime, NativeShutdown, NativeStop, NativeStopError, PrunePreview, PrunePreviewError,
+    PruneSession, SnapshotWork, preview_event_prune,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 

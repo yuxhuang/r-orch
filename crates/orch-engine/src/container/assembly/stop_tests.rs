@@ -298,8 +298,92 @@ fn native_db_status_refuses_before_reading_and_returns_the_served_count() {
         let status = runtime.db_status(caller(), Origin::Local).await.unwrap();
         assert_eq!(status.tasks, 1);
         assert_eq!(status.journal_mode, "wal");
+
+        // A joined read of another project opens no snapshot.
+        storage.fail_next_read();
+        let other = Caller {
+            project: "other-synthetic-project".into(),
+            ..caller()
+        };
+        assert!(matches!(
+            runtime.read(other, |_| Box::pin(async {})).await,
+            Err(NativeReadError::NotPermitted)
+        ));
+        assert!(storage.read_fault_pending());
+        assert!(matches!(
+            runtime.read(caller(), |_| Box::pin(async {})).await,
+            Err(NativeReadError::Store(StoreError::Backend(_)))
+        ));
+        assert!(!storage.read_fault_pending());
+        runtime
+            .read(caller(), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+
+        // One read keeps one snapshot: an update it overtakes is not in it.
+        let (entered, entry) = oneshot::channel();
+        let (release, held) = oneshot::channel::<()>();
+        let parked = runtime.read(caller(), |snapshot| {
+            Box::pin(async move {
+                let before = revision(snapshot).await;
+                entered.send(()).unwrap();
+                held.await.unwrap();
+                (before, revision(snapshot).await)
+            })
+        });
+        entry.await.unwrap();
+        let record = storage
+            .read(caller())
+            .await
+            .unwrap()
+            .get(EntityKind::Task, TASK)
+            .await
+            .unwrap()
+            .unwrap();
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.update(record.entity, record.revision).map(|_| ())
+            })
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(parked.await.unwrap(), (1, 1));
+        let later = runtime
+            .read(caller(), |snapshot| Box::pin(revision(snapshot)))
+            .await
+            .unwrap();
+        assert_eq!(later, 2);
+
+        // A panic in the work loses that read and no later one.
+        let lost: std::result::Result<(), _> = runtime
+            .read(caller(), |_| {
+                Box::pin(async { panic!("synthetic read work failure") })
+            })
+            .await;
+        assert!(matches!(
+            lost,
+            Err(NativeReadError::Store(StoreError::Backend(_)))
+        ));
+        assert_eq!(
+            runtime
+                .read(caller(), |snapshot| Box::pin(revision(snapshot)))
+                .await
+                .unwrap(),
+            2
+        );
         runtime.stop().wait().await.as_ref().unwrap();
     });
+}
+
+/// The revision of [`TASK`] as `snapshot` holds it.
+async fn revision(snapshot: &dyn ReadSnapshot) -> u64 {
+    snapshot
+        .get(EntityKind::Task, TASK)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision
+        .get()
 }
 
 #[test]
@@ -315,6 +399,18 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
         }
         let snapshot = storage.read(caller()).await.unwrap();
         let status = runtime.db_status(caller(), Origin::Local);
+
+        // A joined read parked while it holds its snapshot.
+        let (entered, entry) = oneshot::channel();
+        let (resume, parked) = oneshot::channel::<()>();
+        let joined = runtime.read(caller(), |snapshot| {
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                parked.await.unwrap();
+                snapshot.get(EntityKind::Task, TASK).await.is_err()
+            })
+        });
+        entry.await.unwrap();
 
         // The engine has no parked db_status snapshot hook. Put a held reader
         // task into the same set to observe the actual join after SQLite closes.
@@ -338,9 +434,23 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
             "stop returned before its read task ended"
         );
         release.send(()).unwrap();
+        // The parked joined read alone still holds the stop.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stop.wait())
+                .await
+                .is_err(),
+            "stop returned before its joined read ended"
+        );
+        resume.send(()).unwrap();
         assert!(stop.wait().await.is_ok());
         done.try_recv()
             .expect("owned reader ended before stop succeeded");
+        assert!(
+            joined.await.unwrap(),
+            "the closed database answered a parked read"
+        );
+        DataDir::acquire(&root.path().join("data"), &tests::holder())
+            .expect("the stop released the directory");
         match status.await {
             Ok(status) => assert_eq!(status.tasks, 0),
             Err(DbStatusError::Store(_)) => {}

@@ -1232,6 +1232,13 @@ immediately. The wait can be interrupted and resumed with the same receipt.
 A stuck write keeps the stop pending. A retained directory owner is reported
 as an error. The runtime's narrow database status read admits only a local
 owner of the served project and gives the caller a reply without exposing storage.
+`NativeRuntime::read` is the one other read: it lends a single snapshot, opened
+for one caller of the served project, to one piece of work and returns only what
+that work owns, so neither storage nor the snapshot leaves the runtime. It
+decides no authorization. The daemon's matrix does, before it asks, and the
+joined `context.get` and `context.list` replies are built this way, with no
+production caller and no file-store fallback. Stop interrupts such a read and
+joins it like a status read.
 
 ### 6.2 Tick loop
 

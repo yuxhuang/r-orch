@@ -3,6 +3,7 @@
 use std::{
     future::Future,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex, Weak},
 };
 
@@ -12,7 +13,7 @@ use orch_core::{
     process::ProcessManager,
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
     storage::ConfigStore,
-    store::{Caller, Principal, Storage, StoreError, leases::restart::PeerAuthority},
+    store::{Caller, Principal, ReadSnapshot, Storage, StoreError, leases::restart::PeerAuthority},
 };
 #[cfg(test)]
 use orch_infra::data_dir::DataDirError;
@@ -268,6 +269,21 @@ impl From<Report> for NativeShutdown {
     }
 }
 
+/// Work lent one snapshot by [`NativeRuntime::read`]. It may borrow the
+/// snapshot, and only until it completes.
+pub type SnapshotWork<'s, T> = Pin<Box<dyn Future<Output = T> + Send + 's>>;
+
+/// Why [`NativeRuntime::read`] returned nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum NativeReadError {
+    #[error("read is not permitted for this project")]
+    NotPermitted,
+    #[error("the native runtime is stopping")]
+    Stopping,
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 /// The facts known when a joined native stop could not report success.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
@@ -414,6 +430,78 @@ impl NativeRuntime {
             read.ok_or(DbStatusError::NotPermitted)?
                 .await
                 .map_err(|_| StoreError::Backend(Error::other("native status read lost")))?
+        }
+    }
+
+    /// Lend one snapshot of the served project, opened for `caller`, to `work`,
+    /// and return what it owns. The caller is already authorized: this checks
+    /// only that it names the served project and that the runtime is not sealed.
+    ///
+    /// The runtime owns the read even if the response future is dropped, and
+    /// drops the snapshot before it replies. `work` must await nothing but that
+    /// snapshot: stop interrupts the snapshot's reads and then waits for `work`.
+    ///
+    /// The snapshot cannot be kept past the work:
+    ///
+    /// ```compile_fail
+    /// use orch_core::store::Caller;
+    /// use orch_engine::container::NativeRuntime;
+    ///
+    /// fn keep(runtime: &NativeRuntime, caller: Caller) {
+    ///     drop(runtime.read(caller, |snapshot| Box::pin(async move { snapshot })));
+    /// }
+    /// ```
+    ///
+    /// What the work copies out of it can:
+    ///
+    /// ```no_run
+    /// use orch_core::store::Caller;
+    /// use orch_engine::container::NativeRuntime;
+    ///
+    /// fn keep(runtime: &NativeRuntime, caller: Caller) {
+    ///     drop(runtime.read(caller, |snapshot| {
+    ///         Box::pin(async move { snapshot.caller().project.clone() })
+    ///     }));
+    /// }
+    /// ```
+    pub fn read<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = std::result::Result<T, NativeReadError>> + Send + use<T, W>
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
+    {
+        let admitted = if caller.project != self.inner.caller.project {
+            Err(NativeReadError::NotPermitted)
+        } else {
+            let mut reads = self.inner.reads.lock().expect("native status reads");
+            if self.inner.work.is_sealed() {
+                Err(NativeReadError::Stopping)
+            } else {
+                let (reply, read) = oneshot::channel();
+                let storage = self.inner.storage.clone();
+                while reads.try_join_next().is_some() {}
+                reads.spawn(async move {
+                    let result = match storage.read(caller).await {
+                        Ok(snapshot) => {
+                            let value = work(snapshot.as_ref()).await;
+                            // A slow receiver must not keep a reader slot.
+                            drop(snapshot);
+                            Ok(value)
+                        }
+                        Err(error) => Err(NativeReadError::Store(error)),
+                    };
+                    let _ = reply.send(result);
+                });
+                Ok(read)
+            }
+        };
+        async move {
+            admitted?
+                .await
+                .map_err(|_| StoreError::Backend(Error::other("native read lost")))?
         }
     }
 
