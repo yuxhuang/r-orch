@@ -19,6 +19,11 @@ mod connection;
 mod expiry;
 mod finish;
 pub mod import_integrity;
+#[allow(
+    dead_code,
+    reason = "T24 init stays switched off pending first-use admission"
+)]
+pub(crate) mod init;
 mod memory;
 #[allow(
     dead_code,

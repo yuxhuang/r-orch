@@ -1,0 +1,1 @@
+The inactive SQLite start now takes the 1.0 owner lock, then the data directory lock. It refuses a missing data directory without creating it, and refuses when a 1.0 daemon answers for a project that has no owner lock file. The installed daemon does not use this path.

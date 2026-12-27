@@ -1,6 +1,6 @@
 //! R33/R107: only a daemon-computed SHA-256 selects a project record.
 use super::confined::{ConfinedDir, ConfinedError, FileAccess};
-use super::{DataDirError, private_dir};
+use super::{DataDirError, private_dir, same_inode};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -129,6 +129,207 @@ fn read_project_record_with(
     read().map_err(|e| invalid(format!("project record projects/{name}: {e}")))
 }
 
+/// A record as one open file held it: that file, and the directory it names.
+struct Record {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+fn record_in(projects: &ConfinedDir, name: &str) -> Result<Option<Record>, DataDirError> {
+    let read = || -> Result<Option<Record>, DataDirError> {
+        let Some(file) = projects.open_file_if_present(name, FileAccess::Untrusted)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        (&file).take(4097).read_to_end(&mut bytes)?;
+        Ok(Some(Record {
+            file,
+            path: parse_record_path(&bytes)?,
+        }))
+    };
+    read().map_err(|e| invalid(format!("project record projects/{name}: {e}")))
+}
+
+/// `name` below `home`, private, or `None` when there is definitely none.
+fn present_private_dir(
+    home: &ConfinedDir,
+    name: &str,
+) -> Result<Option<ConfinedDir>, DataDirError> {
+    let dir = match home.open_dir(name) {
+        Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        dir => dir?,
+    };
+    private_dir(&dir)?;
+    Ok(Some(dir))
+}
+
+/// R107's record directory for one project, as `init` first found it. What
+/// existed then is held from that first read through publication, and the
+/// record stays what was read until this publishes it.
+pub(crate) struct RecordParent {
+    /// The data home.
+    path: PathBuf,
+    name: String,
+    /// The deepest directory of `path` and its ancestors that existed.
+    anchor_path: PathBuf,
+    anchor: ConfinedDir,
+    projects: Option<ConfinedDir>,
+    record: Option<Record>,
+}
+
+impl RecordParent {
+    /// Only reads. Neither the data home nor the record has to exist; what is
+    /// there must be private, and what cannot be read is not absent.
+    pub(crate) fn admit(data_home: &Path, id: &str) -> Result<Self, DataDirError> {
+        let name = record_name(id)?;
+        let mut anchor_path = data_home;
+        let anchor = loop {
+            match ConfinedDir::open(anchor_path) {
+                Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    anchor_path = anchor_path
+                        .parent()
+                        .ok_or_else(|| invalid("no part of the data home exists"))?;
+                }
+                opened => break opened?,
+            }
+        };
+        let mut projects = None;
+        let mut record = None;
+        if anchor_path == data_home {
+            private_dir(&anchor)?;
+            projects = present_private_dir(&anchor, "projects")?;
+            if let Some(projects) = &projects {
+                record = record_in(projects, &name)?;
+            }
+        }
+        Ok(Self {
+            path: data_home.to_owned(),
+            name,
+            anchor_path: anchor_path.to_owned(),
+            anchor,
+            projects,
+            record,
+        })
+    }
+
+    /// The directory the record names.
+    pub(crate) fn recorded(&self) -> Option<&Path> {
+        self.record.as_ref().map(|record| record.path.as_path())
+    }
+
+    /// The data home, when it is held.
+    pub(crate) fn home(&self) -> Option<&ConfinedDir> {
+        (self.anchor_path == self.path).then_some(&self.anchor)
+    }
+
+    /// The deepest held directory on the way to the data home.
+    pub(crate) fn anchor(&self) -> &ConfinedDir {
+        &self.anchor
+    }
+
+    pub(crate) fn projects(&self) -> Option<&ConfinedDir> {
+        self.projects.as_ref()
+    }
+
+    /// The names still lead to the directories held, and the record is the one
+    /// read: not gone, not replaced and, where there was none, still absent.
+    pub(crate) fn check(&mut self) -> Result<(), DataDirError> {
+        same_inode(&self.anchor, &ConfinedDir::open(&self.anchor_path)?)?;
+        // Another project may have created part of the shared home since
+        // admission. Verify it now and pin the descriptors used from here on.
+        let missing = self
+            .path
+            .strip_prefix(&self.anchor_path)
+            .map_err(|_| invalid("the data home moved"))?
+            .to_owned();
+        for part in missing.components() {
+            match self.anchor.open_dir(part) {
+                Ok(dir) => {
+                    self.anchor = dir;
+                    self.anchor_path.push(part);
+                }
+                Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if let Some(home) = self.home() {
+            private_dir(home)?;
+            if let Some(projects) = &self.projects {
+                home.check_child_dir("projects", projects)?;
+                private_dir(projects)?;
+            } else {
+                self.projects = present_private_dir(home, "projects")?;
+            }
+        }
+        let now = match &self.projects {
+            Some(projects) => record_in(projects, &self.name)?,
+            None => None,
+        };
+        match (&self.record, now) {
+            (None, None) => Ok(()),
+            (Some(before), Some(now))
+                if before.path == now.path && same_inode(&before.file, &now.file).is_ok() =>
+            {
+                Ok(())
+            }
+            _ => Err(invalid("the project record is not the one that was read")),
+        }
+    }
+
+    /// Make what was missing of `home/projects/`, below what is held.
+    pub(crate) fn create(&mut self) -> Result<(), DataDirError> {
+        let missing = self
+            .path
+            .strip_prefix(&self.anchor_path)
+            .map_err(|_| invalid("the data home moved"))?
+            .to_owned();
+        for part in missing.components() {
+            self.anchor = self.anchor.ensure_dir(part)?;
+            self.anchor_path.push(part);
+        }
+        private_dir(&self.anchor)?;
+        if self.projects.is_none() {
+            let projects = self.anchor.ensure_dir("projects")?;
+            private_dir(&projects)?;
+            self.projects = Some(projects);
+        }
+        self.check()
+    }
+
+    /// As `write_project_record`, through the held directory and without the
+    /// barriers above it, which the caller owes. From here [`Self::check`]
+    /// requires the file this call left.
+    pub(crate) fn publish(&mut self, data_dir: &Path) -> Result<(), DataDirError> {
+        let projects = self
+            .projects
+            .as_ref()
+            .ok_or_else(|| invalid("the record directory is not held"))?;
+        let text = record_text(data_dir)?;
+        let file = projects.publish_new_file(
+            self.name.as_ref(),
+            text.as_bytes(),
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )?;
+        self.record = Some(Record {
+            file,
+            path: data_dir.to_owned(),
+        });
+        Ok(())
+    }
+}
+
+/// The bytes of the record, for a directory it may name.
+fn record_text(data_dir: &Path) -> Result<String, DataDirError> {
+    let text = format!(
+        "{}\n",
+        data_dir
+            .to_str()
+            .ok_or_else(|| invalid("data directory is not UTF-8"))?
+    );
+    parse_record(text.as_bytes())?;
+    Ok(text)
+}
+
 /// Publish once. A record already at the hash is accepted only for the same
 /// directory; it is never truncated, chmodded or followed through a link.
 pub fn write_project_record(
@@ -137,13 +338,7 @@ pub fn write_project_record(
     data_dir: &Path,
 ) -> Result<(), DataDirError> {
     let name = record_name(id)?;
-    let text = format!(
-        "{}\n",
-        data_dir
-            .to_str()
-            .ok_or_else(|| invalid("data directory is not UTF-8"))?
-    );
-    parse_record(text.as_bytes())?;
+    let text = record_text(data_dir)?;
     let home = match ConfinedDir::create(data_home) {
         Ok(root) => root,
         Err(ConfinedError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -154,9 +349,28 @@ pub fn write_project_record(
     private_dir(&home)?;
     let projects = home.ensure_dir("projects")?;
     private_dir(&projects)?;
+    publish_record(&projects, &name, &text, data_dir)?;
+    home.sync()?;
+    // Retry the parent barrier too, including when a previous call linked the
+    // record but failed before the newly created home became durable.
+    ConfinedDir::open(
+        data_home
+            .parent()
+            .ok_or_else(|| invalid("data home has no parent"))?,
+    )?
+    .sync()?;
+    Ok(())
+}
+
+fn publish_record(
+    projects: &ConfinedDir,
+    name: &str,
+    text: &str,
+    data_dir: &Path,
+) -> Result<(), DataDirError> {
     let mut invalid_record = None;
     let publication = projects.publish_file(
-        std::ffi::OsStr::new(&name),
+        std::ffi::OsStr::new(name),
         text.as_bytes(),
         nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
         |bytes| {
@@ -179,17 +393,7 @@ pub fn write_project_record(
     if let Some(error) = invalid_record {
         return Err(error);
     }
-    publication?;
-    home.sync()?;
-    // Retry the parent barrier too, including when a previous call linked the
-    // record but failed before the newly created home became durable.
-    ConfinedDir::open(
-        data_home
-            .parent()
-            .ok_or_else(|| invalid("data home has no parent"))?,
-    )?
-    .sync()?;
-    Ok(())
+    Ok(publication?)
 }
 
 /// The caller supplies environment choices. This module never reads a home or
