@@ -1,4 +1,7 @@
 //! Offline bounded import. No daemon, protocol operation or storage handle escapes.
+mod confirmed;
+
+use confirmed::SourceBinding;
 #[cfg(test)]
 use native_tests::stage;
 use orch_core::store::{Caller, Principal};
@@ -87,7 +90,8 @@ pub struct ImportOutcome {
 /// blocking work, admitted writes and storage shutdown if its waiter is dropped.
 pub async fn import_offline(request: ImportRequest, cancel: Arc<AtomicBool>) -> ImportOutcome {
     let scratch_candidates = preflight::planning_scratch_candidates(request.tmp_dir.clone());
-    match tokio::spawn(execute(request, cancel, scratch_candidates)).await {
+    let approved = confirmed::take(&cancel, request.confirm_preapproval);
+    match tokio::spawn(execute(request, cancel, scratch_candidates, approved)).await {
         Ok(outcome) => outcome,
         Err(_) => {
             let mut result = outcome(1, "offline import worker failed; write outcome unknown");
@@ -150,6 +154,8 @@ fn outcome(exit_code: u8, detail: &str) -> ImportOutcome {
         detail: detail.into(),
     }
 }
+
+const SOURCE_CHANGED: &str = "source project changed while awaiting confirmation";
 
 const PRE_WRITE_MEMORY: &str =
     "memory budget exhausted before any write; nothing was changed; raise --memory-limit-bytes";
@@ -886,6 +892,7 @@ async fn execute(
     request: ImportRequest,
     cancel: Arc<AtomicBool>,
     scratch_candidates: [PathBuf; 3],
+    approved: Option<SourceBinding>,
 ) -> ImportOutcome {
     if std::env::var_os("ORCH_TASK_ID").is_some() || std::env::var_os("ORCH_AGENT_ID").is_some() {
         return outcome(2, "import is an owner-only offline operation");
@@ -911,12 +918,24 @@ async fn execute(
     let mut sqlite = None;
     let source = match request.source.canonicalize() {
         Ok(p) => p,
+        Err(_) if approved.is_some() => return outcome(2, SOURCE_CHANGED),
         Err(_) => return outcome(2, "cannot resolve source project"),
     };
-    let project = match paths::default_name(&source) {
-        Ok(id) => id,
-        Err(_) => return outcome(2, "cannot derive project identity"),
-    };
+    let mut binding = approved;
+    if let Some(bound) = &binding {
+        if !bound.matches_path(&source) || !bound.is_current(&request.source) {
+            return outcome(2, SOURCE_CHANGED);
+        }
+    } else if !request.dry_run && !request.confirm_preapproval && !request.assume_stopped.is_empty()
+    {
+        // Bind the selection before inspecting the destination. Every source
+        // open that contributes to the question must reach this directory.
+        binding = SourceBinding::open(&request.source, &source);
+        if binding.is_none() {
+            return outcome(2, "cannot bind source project directory");
+        }
+    }
+    let project = paths::default_name_from_canonical(&source);
     if !request.data_home.is_absolute()
         || request.data_dir.as_ref().is_some_and(|p| !p.is_absolute())
     {
@@ -1043,6 +1062,13 @@ async fn execute(
             })) => {
                 let guard = match preflight::RepairGuard::acquire(source.clone()) {
                     Ok(guard) => guard,
+                    Err(_)
+                        if binding
+                            .as_ref()
+                            .is_some_and(|bound| !bound.is_current(&request.source)) =>
+                    {
+                        return outcome(2, SOURCE_CHANGED);
+                    }
                     Err(_) => return outcome(2, "cannot acquire completed source owner guard"),
                 };
                 let repair_outcome = |code, detail: &str| {
@@ -1051,6 +1077,12 @@ async fn execute(
                     result
                 };
                 let root = guard.root();
+                if binding
+                    .as_ref()
+                    .is_some_and(|bound| !bound.admits(&request.source, root))
+                {
+                    return repair_outcome(2, SOURCE_CHANGED);
+                }
                 let identity = match nix::sys::stat::fstat(root) {
                     Ok(meta) => (meta.st_dev, meta.st_ino),
                     Err(_) => {
@@ -1145,6 +1177,12 @@ async fn execute(
                 if cancelled(&cancel) {
                     return repair_outcome(1, "cancelled before completed pointer repair");
                 }
+                if binding
+                    .as_ref()
+                    .is_some_and(|bound| !bound.is_current(&request.source))
+                {
+                    return repair_outcome(2, SOURCE_CHANGED);
+                }
                 if guard.verify().is_err() {
                     return repair_outcome(
                         1,
@@ -1186,8 +1224,22 @@ async fn execute(
     }
     let project_root = match ConfinedDir::open(&source) {
         Ok(root) => root,
+        Err(_)
+            if binding
+                .as_ref()
+                .is_some_and(|bound| !bound.is_current(&request.source)) =>
+        {
+            return outcome(2, SOURCE_CHANGED);
+        }
         Err(_) => return outcome(2, "cannot open source directory"),
     };
+    // Preflight must report this same directory, so this binds what it reads too.
+    if binding
+        .as_ref()
+        .is_some_and(|bound| !bound.admits(&request.source, &project_root))
+    {
+        return outcome(2, SOURCE_CHANGED);
+    }
     match read_pointer(&project_root) {
         Ok(None) => (),
         _ => {
@@ -1249,6 +1301,12 @@ async fn execute(
     if prepared.verify_source().is_err() {
         return outcome(2, "source owner guard or directory changed");
     }
+    if binding
+        .as_ref()
+        .is_some_and(|bound| !bound.is_current(&request.source))
+    {
+        return outcome(2, SOURCE_CHANGED);
+    }
     let _rendered;
     result.report_json = match render_report_charged(&prepared.report, &budget) {
         Ok((text, held)) => {
@@ -1284,6 +1342,12 @@ async fn execute(
             result.detail = PRE_WRITE_MEMORY.into();
             result.unfinished = existing.is_some();
             attach_refusal(&mut result, &refusal);
+        }
+        // Only a confirmation can lift this one: hold what it reports on (#1239).
+        if !prepared.report.refused()
+            && let Some(bound) = binding.take()
+        {
+            confirmed::keep(&cancel, bound);
         }
         drop(stage(&dest, "refused", &budget));
         return result;
@@ -1508,6 +1572,12 @@ async fn execute(
     // the source's own refusals, which keep their precedence and their report.
     if let Some(detail) = data_home_refusal(&request.data_home) {
         return outcome(2, &detail);
+    }
+    if binding
+        .as_ref()
+        .is_some_and(|bound| !bound.is_current(&request.source))
+    {
+        return outcome(2, SOURCE_CHANGED);
     }
     let fresh = existing.is_none();
     let (data, created_home) = {
@@ -2225,6 +2295,12 @@ async fn execute(
             result.detail =
                 "completion durable; cancelled before pointer publication, rerun import to repair"
                     .into();
+        } else if binding
+            .as_ref()
+            .is_some_and(|bound| !bound.is_current(&request.source))
+        {
+            result.detail =
+                "completion durable; source project changed, pointer not published".into();
         } else if publish_pointer(&project_root, &caller.project).is_err() {
             result.detail =
                 "completion durable; pointer publication failed, rerun import to repair".into();
@@ -2448,6 +2524,7 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 
 #[cfg(test)]
 mod native_tests {
+    mod confirmed;
     mod r39;
 
     use super::*;
@@ -2714,6 +2791,7 @@ mod native_tests {
             },
             cancel.clone(),
             std::array::from_fn(|_| tmp.clone()),
+            None,
         ));
         let codec = tokio::time::timeout(FRESH_COMPLETION_HOOK_TIMEOUT, codec)
             .await
@@ -3046,6 +3124,7 @@ mod native_tests {
             replay,
             Arc::new(AtomicBool::new(false)),
             candidates,
+            None,
         ));
         tokio::time::timeout(std::time::Duration::from_secs(5), observed)
             .await
@@ -3143,7 +3222,7 @@ mod native_tests {
                 root.path().join("also-missing"),
                 root.path().join("tmp"),
             ];
-            let result = execute(request, Arc::new(AtomicBool::new(false)), candidates).await;
+            let result = execute(request, Arc::new(AtomicBool::new(false)), candidates, None).await;
             assert_eq!(result.exit_code, 0, "{}", result.detail);
             assert_eq!(
                 std::fs::read_dir(root.path().join("tmp")).unwrap().count(),
@@ -3172,7 +3251,7 @@ mod native_tests {
             let mut request = ledger_request(root.path(), &source, None, dry_run, false);
             request.tmp_dir = file.clone();
             let candidates = [file.clone(), source.clone(), home_alias.clone()];
-            let result = execute(request, Arc::new(AtomicBool::new(false)), candidates).await;
+            let result = execute(request, Arc::new(AtomicBool::new(false)), candidates, None).await;
 
             assert_eq!(result.exit_code, 2);
             assert_eq!(

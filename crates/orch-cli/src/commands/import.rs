@@ -2,8 +2,6 @@
 use clap::Args;
 use std::io::Write;
 use std::os::fd::AsFd;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{
@@ -69,27 +67,6 @@ fn single_selection(values: &[String]) -> Result<Option<String>, ()> {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[derive(PartialEq, Eq)]
-struct SourceIdentity {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl SourceIdentity {
-    fn read(source: &Path) -> Option<Self> {
-        let path = source.canonicalize().ok()?;
-        let metadata = path.symlink_metadata().ok()?;
-        metadata.is_dir().then_some(Self {
-            path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-}
-
 pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode {
     // A usage error, so it comes first, as the clap refusal it replaces did.
     let Ok(memory_limit) = single_selection(&args.memory_limit_bytes) else {
@@ -111,7 +88,7 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
     let tmp_dir = std::env::temp_dir();
     let socket = std::env::var_os("ORCH_SOCKET").map(PathBuf::from);
     let source = args.from.as_deref().unwrap_or(cwd);
-    let request = |source: &Path, confirmed| orch_daemon::ImportRequest {
+    let request = |confirmed| orch_daemon::ImportRequest {
         source: source.to_owned(),
         data_home: data_home.clone(),
         data_dir: data_dir.clone(),
@@ -131,33 +108,11 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
         return ExitCode::from(2);
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    let outcome = import(request(args.yes), &cancel, &mut interrupt, &mut terminate).await;
     #[cfg(target_os = "linux")]
-    let binding = if !args.dry_run
+    let outcome = if !args.dry_run
         && !args.yes
         && !args.assume_stopped.is_empty()
-        // Keep the facade's owner refusal ahead of any source inspection.
-        && std::env::var_os("ORCH_TASK_ID").is_none()
-        && std::env::var_os("ORCH_AGENT_ID").is_none()
-    {
-        SourceIdentity::read(source)
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
-    let first_source = binding
-        .as_ref()
-        .map_or(source, |bound| bound.path.as_path());
-    #[cfg(not(target_os = "linux"))]
-    let first_source = source;
-    let outcome = import(
-        request(first_source, args.yes),
-        &cancel,
-        &mut interrupt,
-        &mut terminate,
-    )
-    .await;
-    #[cfg(target_os = "linux")]
-    let outcome = if let Some(bound) = binding
         && !cancel.load(Ordering::Relaxed)
         && outcome.exit_code == 2
         && outcome.imported == 0
@@ -172,17 +127,11 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
         };
         if !accepted {
             outcome
-        } else if SourceIdentity::read(source).as_ref() == Some(&bound) {
-            drop(outcome);
-            import(
-                request(&bound.path, true),
-                &cancel,
-                &mut interrupt,
-                &mut terminate,
-            )
-            .await
         } else {
-            refusal("source project changed while awaiting confirmation")
+            drop(outcome);
+            // Both passes pass the original selection and the same attempt token.
+            // The importer alone resolves it and retains the reported identity.
+            import(request(true), &cancel, &mut interrupt, &mut terminate).await
         }
     } else {
         outcome

@@ -24,8 +24,12 @@ pub fn validate_project_id(id: &str) -> Result<(), DataDirError> {
 }
 
 pub fn default_name(project: &Path) -> Result<String, DataDirError> {
+    Ok(default_name_from_canonical(&project.canonicalize()?))
+}
+
+/// Derive the name from a path the caller has already resolved and verified.
+pub fn default_name_from_canonical(canonical: &Path) -> String {
     use std::os::unix::ffi::OsStrExt;
-    let canonical = project.canonicalize()?;
     let base = canonical.file_name().unwrap_or_default().to_string_lossy();
     let slug: String = base
         .chars()
@@ -40,7 +44,7 @@ pub fn default_name(project: &Path) -> Result<String, DataDirError> {
         .take(32)
         .collect();
     let hash = format!("{:x}", Sha256::digest(canonical.as_os_str().as_bytes()));
-    Ok(format!("{slug}-{}", &hash[..12]))
+    format!("{slug}-{}", &hash[..12])
 }
 
 fn record_name(id: &str) -> Result<String, DataDirError> {
