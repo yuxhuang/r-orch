@@ -95,11 +95,6 @@ async fn a_writer_that_commits_during_the_read_changes_no_part_of_it() {
     )
     .unwrap();
     task(&storage, "first").await;
-    // The shipped schema lacks the expiry job's table.
-    rusqlite::Connection::open(data.database_path())
-        .unwrap()
-        .execute_batch(crate::sqlite::migrations::MAINTENANCE_JOBS_FIXTURE)
-        .unwrap();
 
     armed.store(true, Ordering::SeqCst);
     let during = storage.database_records(owner()).await.unwrap();
@@ -294,11 +289,6 @@ async fn a_commit_between_the_walk_and_the_status_is_in_neither() {
 async fn the_facts_are_the_status_records() {
     let (_temp, data, storage) = database();
     create(&storage, "p", "first").await;
-    // The shipped schema lacks the expiry job's table.
-    rusqlite::Connection::open(data.database_path())
-        .unwrap()
-        .execute_batch(crate::sqlite::migrations::MAINTENANCE_JOBS_FIXTURE)
-        .unwrap();
     change_every_record(&data.database_path());
     let VerifiedFacts::Read(records) = verified(&storage, "p").await.facts else {
         panic!("the facts were not read");

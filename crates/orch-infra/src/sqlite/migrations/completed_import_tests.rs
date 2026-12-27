@@ -176,6 +176,7 @@ async fn pending_migration_protects_a_completed_import_without_projects_rows() {
     assert_eq!(checkpoint, 0);
     let predecessor = snapshot(&conn);
     assert_eq!(predecessor.version as usize, SCHEMA_VERSION);
+    assert_eq!(predecessor.version, 13);
     assert_eq!(
         predecessor
             .ledger

@@ -1,6 +1,6 @@
 use super::*;
 use crate::data_dir::DataDir;
-use crate::sqlite::{FatalCause, StorageOptions, migrations::MAINTENANCE_JOBS_FIXTURE};
+use crate::sqlite::{FatalCause, StorageOptions};
 use orch_core::store::expiry::ExpiryEffect;
 use orch_core::store::{ConfigEntry, Entity, EntityKind, Principal};
 use orch_core::test_support::FixedClock;
@@ -50,8 +50,6 @@ impl Fixture {
         }
     }
 
-    /// Opens the storage and, once, adds the unregistered table from a second
-    /// connection: the writer's hooks refuse any commit that is not its own.
     fn open(
         &self,
         mut options: StorageOptions,
@@ -77,19 +75,7 @@ impl Fixture {
                 )))
             }));
         }
-        let storage = SqliteStorage::open(self.data.clone(), options).unwrap();
-        let conn = rusqlite::Connection::open(self.data.database_path()).unwrap();
-        let present: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_schema WHERE name = 'maintenance_jobs'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        if present == 0 {
-            conn.execute_batch(MAINTENANCE_JOBS_FIXTURE).unwrap();
-        }
-        storage
+        SqliteStorage::open(self.data.clone(), options).unwrap()
     }
 
     fn plain(&self) -> SqliteStorage {

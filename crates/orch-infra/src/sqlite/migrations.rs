@@ -19,11 +19,10 @@ mod completed_import_tests;
 mod position_indexes;
 mod retry_occurrences;
 
-#[cfg(test)]
-pub(super) const MAINTENANCE_JOBS_FIXTURE: &str =
-    include_str!("migrations/013_maintenance_jobs.sql");
-
-pub const SCHEMA_VERSION: usize = 11;
+pub const SCHEMA_VERSION: usize = 13;
+pub(super) const MAINTENANCE_JOBS: &str = include_str!("migrations/013_maintenance_jobs.sql");
+pub(super) const RETRY_DELETION_FACTS: &str =
+    include_str!("migrations/012_retry_deletion_facts.sql");
 pub const OUTBOUND_IDENTITY: &str = include_str!("migrations/011_outbound_identity.sql");
 pub const IMPORT_POSITION_INDEXES: &str =
     include_str!("migrations/010_import_position_indexes.sql");
@@ -73,6 +72,8 @@ pub const SHIPPED_STEPS: [&str; SCHEMA_VERSION] = [
     PEER_RESERVATIONS,
     IMPORT_POSITION_INDEXES,
     OUTBOUND_IDENTITY,
+    RETRY_DELETION_FACTS,
+    MAINTENANCE_JOBS,
 ];
 
 /// Bytes `apply_migrations` holds while it runs `steps`, or `None` when the
@@ -1372,8 +1373,15 @@ mod startup_accounting_tests {
     fn the_shipped_list_is_every_numbered_step_in_order() {
         assert_eq!(SHIPPED_STEPS.len(), SCHEMA_VERSION);
         assert_eq!(SHIPPED_STEPS[0], INITIAL_SCHEMA);
-        assert_eq!(SHIPPED_STEPS[SCHEMA_VERSION - 2], IMPORT_POSITION_INDEXES);
-        assert_eq!(SHIPPED_STEPS[SCHEMA_VERSION - 1], OUTBOUND_IDENTITY);
+        assert_eq!(
+            &SHIPPED_STEPS[9..],
+            &[
+                IMPORT_POSITION_INDEXES,
+                OUTBOUND_IDENTITY,
+                RETRY_DELETION_FACTS,
+                MAINTENANCE_JOBS
+            ]
+        );
         assert_eq!(SHIPPED_STEPS[2], TASK_FORMAT);
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::sqlite::{SqliteError, migrations::MAINTENANCE_JOBS_FIXTURE};
+use crate::sqlite::{SqliteError, migrations::MAINTENANCE_JOBS};
 use rusqlite::{Connection, Error, ErrorCode, TransactionBehavior};
 
 const PROJECT: &str = "project";
@@ -13,7 +13,7 @@ fn install_fixture(conn: &Connection) {
     .unwrap();
     conn.execute("INSERT INTO daemon_config VALUES ('lineage', ?1)", [OLD])
         .unwrap();
-    conn.execute_batch(MAINTENANCE_JOBS_FIXTURE).unwrap();
+    conn.execute_batch(MAINTENANCE_JOBS).unwrap();
 }
 
 fn row_step() -> ExpiryStepKind {
