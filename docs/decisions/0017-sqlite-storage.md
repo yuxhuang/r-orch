@@ -236,17 +236,26 @@ across a crash, lists that do not load everything, and a retried request that ru
     `id`. If any row lacks the field, the whole walk keeps its received order. See the
     [protocol 3 list position reference](../reference/protocol-3-list-position.md).
 
-16. **A restore starts a new generation and a new lineage; no pair of lineage and epoch is issued twice.** The
-    owner decided this on 2026-11-20 (the spec's AP11) and amended gate line 9 to match. The lineage is a
+16. **A restore installs a new copy ID and restore lineage. Each lineage and epoch pair is issued at most once.**
+    The owner's decision of 2026-11-20 (the spec's AP11) sets the lease-fencing rule in gate line 9. The lineage is a
     random 128-bit id made with the database, replaced by every restore, kept by every other start, stored in
     `daemon_config` and held by every lease beside its epoch. Every lease-bound call carries both and is
     refused unless both equal the lease's (R77, R132). A call refused for an earlier lineage changes no row:
     a finish of an earlier lineage does not update even its own run, and a run that a restore brought back
-    is closed by the daemon's recovery under the new lineage (R36). A task's next epoch comes from `task_epochs` alone. The
-    generation is a counter of starts, one more than the highest that the database and the file `generation`
-    record; it orders the starts of one lineage and promises nothing about numbers. An epoch's number may
-    repeat under another lineage, and nothing compares epochs across lineages. The first draft of this
-    decision took a floor for epochs from the clock (`generation * 2^20`, with the generation at least the
+    is closed by the daemon's recovery under the new lineage (R36). A task's next epoch comes from
+    `task_epochs` alone. An epoch's number may repeat under another lineage, and nothing compares epochs
+    across lineages.
+
+    The [durable copy ID](../specs/2026-11-20-sqlite-storage.md#durable-copy-id) is the same 21-character
+    value in the `generation` file and the `daemon_config` row keyed by `generation`. On a checked
+    startup with neither record present, the daemon publishes and syncs the file before inserting the
+    row. With a valid file alone, it re-syncs the file and directory and inserts the same ID. Ordinary
+    starts keep a matching pair, and restore installs a fresh pair. A mismatch leaves both records
+    intact and warns that backup and export are unavailable and that restoring an older backup repairs
+    the problem. Other operations can proceed subject to their own checks. R41 startup recovery and
+    in-memory cursor freshness use separate generation checks. R77 lease fencing uses lineage and epoch.
+
+    The first draft of this decision took a floor for epochs from the clock (`generation * 2^20`, with the generation at least the
     UTC second) and concluded that a number was never issued twice. That does not hold: a backup restored
     onto a directory with no earlier state, while the clock is behind an earlier start, issues the same
     number again. The floor is withdrawn. The lease prototype (deliverable E) is still to confirm the
@@ -272,6 +281,7 @@ across a crash, lists that do not load everything, and a retried request that ru
     the database at its live name are compared with that hash, and a layout that the steps cannot have
     left keeps the marker and is refused. Nothing opens the live database with SQLite while the marker
     exists, so the last check leaves no file and a stop inside it is recovered by running it again.
+    R138 also requires the daemon to refuse startup before opening SQLite while the marker stands.
     Recovery use depends on P1. After acquiring the existing lock without creating any entries and
     verifying the lock and directory identities, publish the holder immediately on the same inode,
     before further checks or hashing. R30 governs contention. Recovery checks the standing marker

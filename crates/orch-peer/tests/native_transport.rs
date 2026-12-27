@@ -2112,9 +2112,9 @@ async fn an_oversized_dispatch_changes_no_durable_row_and_a_fitting_one_beside_i
     // identity, whole and still closed.
     owner::assert_closed(data.clone(), &closed).await;
     // So is every declared column of every application table, closed
-    // reservations included, typed and byte for byte, except the restart
-    // session that the owner's own startup issued, which is not the refusal's:
-    // one new session row, the head moved to it, nothing else.
+    // reservations included, typed and byte for byte, except what the owner's
+    // own startup wrote, which is not the refusal's: the copy ID row, and one
+    // new restart session row with the head moved to it, nothing else.
     let inventory_after = owner::inventory(&data);
     assert_eq!(
         inventory_after["peer_reservations"], inventory_before["peer_reservations"],
@@ -2123,10 +2123,23 @@ async fn an_oversized_dispatch_changes_no_durable_row_and_a_fitting_one_beside_i
     let changed = owner::difference(&inventory_before, &inventory_after);
     assert_eq!(
         changed.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["restart_head", "restart_sessions"],
+        ["daemon_config", "restart_head", "restart_sessions"],
         "{changed:#?}"
     );
-    use owner::Cell::Integer;
+    use owner::Cell::{Integer, Text};
+    let (removed, added) = &changed["daemon_config"];
+    assert!(removed.is_empty(), "{removed:?}");
+    let [copy] = &added[..] else {
+        panic!("exactly one setting was written: {added:?}")
+    };
+    assert!(
+        matches!(
+            &copy[..],
+            [key, Text(id), Integer(1)]
+                if *key == owner::Cell::text("generation") && id.len() == 21
+        ),
+        "the copy ID the start recorded: {copy:?}"
+    );
     let (removed, added) = &changed["restart_head"];
     assert_eq!(
         (removed.as_slice(), added.as_slice()),

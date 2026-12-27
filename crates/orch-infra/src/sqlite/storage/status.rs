@@ -39,8 +39,8 @@ pub struct DatabaseStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseRecords {
     pub status: DatabaseStatus,
-    /// The stored generation. Only a restore writes one, so `None` is a database
-    /// no restore has written, not a generation of zero.
+    /// The stored copy generation, initialized at start and rotated by restore.
+    /// `None` means no copy generation is recorded in the database.
     pub generation: Option<String>,
     /// Rows of each table with a project, those of the caller's project.
     pub project_rows: Vec<(&'static str, u64)>,

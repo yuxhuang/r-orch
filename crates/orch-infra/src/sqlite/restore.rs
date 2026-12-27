@@ -361,7 +361,7 @@ fn read_generation(dir: &ConfinedDir) -> Result<String> {
     read_generation_file(dir.open_file(GENERATION, FileAccess::Untrusted)?)
 }
 
-fn read_generation_file(file: impl Read) -> Result<String> {
+pub(super) fn read_generation_file(file: impl Read) -> Result<String> {
     let mut bytes = Vec::new();
     file.take(GENERATION_BYTES + 1).read_to_end(&mut bytes)?;
     String::from_utf8(bytes)
