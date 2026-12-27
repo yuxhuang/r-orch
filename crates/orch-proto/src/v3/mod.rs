@@ -26,6 +26,7 @@
 //! [`FUTURE_OPERATIONS`]. Some have standalone message formats for later use.
 
 pub mod attention;
+pub mod bootstrap;
 pub mod db_export;
 pub mod db_prune;
 pub mod db_query;

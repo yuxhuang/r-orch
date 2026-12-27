@@ -273,10 +273,23 @@ pub use orch_domain::effort::{AgentDiagnostic, agent_effort_diagnostics};
 /// conflict dispatch will refuse.
 pub fn startup_diagnostics(config: &OrchestratorConfig, agents: &[Agent]) -> Vec<AgentDiagnostic> {
     let mut out = agent_effort_diagnostics(agents);
+    out.extend(eco_template_diagnostics(config, agents));
+    out
+}
+
+/// The template warnings, so a paged reader can keep them after all effort warnings.
+pub fn eco_template_diagnostics(
+    config: &OrchestratorConfig,
+    agents: &[Agent],
+) -> Vec<AgentDiagnostic> {
     let offenders = eco_template_offenders(config, agents);
-    if !offenders.is_empty() {
-        let fields = custom_template_fields(config.prompt.as_ref()).join(", ");
-        out.extend(offenders.into_iter().map(|offender| AgentDiagnostic {
+    if offenders.is_empty() {
+        return Vec::new();
+    }
+    let fields = custom_template_fields(config.prompt.as_ref()).join(", ");
+    offenders
+        .into_iter()
+        .map(|offender| AgentDiagnostic {
             message: format!(
                 "configuration error: eco prompt mode is incompatible with custom templates \
                  ({fields}); set this agent to `--prompt-mode normal` or remove the custom \
@@ -284,9 +297,8 @@ pub fn startup_diagnostics(config: &OrchestratorConfig, agents: &[Agent]) -> Vec
             ),
             agent_id: offender.agent_id,
             agent_name: offender.agent_name,
-        }));
-    }
-    out
+        })
+        .collect()
 }
 
 #[cfg(test)]

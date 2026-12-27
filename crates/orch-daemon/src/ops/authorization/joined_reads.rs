@@ -20,6 +20,8 @@
 
 mod attachments;
 
+pub(super) mod bootstrap;
+
 pub(super) mod logs;
 
 mod registry;
