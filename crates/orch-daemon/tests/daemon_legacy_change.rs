@@ -368,7 +368,7 @@ async fn an_import_records_the_six_files_and_the_unchanged_state_has_no_differen
     assert_eq!(complete.project_id, project.pointer());
     assert!(complete.completed_at > 0);
     let mut paths: Vec<_> = recorded.iter().map(|file| file.path.as_str()).collect();
-    paths.sort_unstable();
+    paths.sort();
     assert_eq!(paths, LEGACY_PATHS);
     for file in &recorded {
         let bytes = fs::read(project.file(&file.path)).unwrap();
