@@ -6,15 +6,15 @@
 use super::confined::{ConfinedDir, ConfinedError, FileAccess};
 use super::paths::{RecordParent, default_name_from_canonical, parse_record_path};
 use super::{
-    DataDirError, Holder, ImportGuard, RESTORE_MARKER, check_existing_entries, holder_record,
-    local_filesystem, private_dir, same_inode,
+    DataDir, DataDirError, FIXED_DIRS, Holder, ImportGuard, RESTORE_MARKER, check_existing_entries,
+    holder_record, local_filesystem, private_dir, private_file, read_holder, same_inode,
 };
 use crate::sqlite::SqliteError;
 use crate::sqlite::init::{Claim, Ownership, inspect, seed};
-use nix::fcntl::FlockArg;
+use nix::fcntl::{Flock, FlockArg};
 use nix::sys::stat::Mode;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +22,79 @@ use std::path::{Component, Path, PathBuf};
 const POINTER: &str = ".orch-project";
 const STATE: &str = ".orchestry";
 const LOCK: &str = "orch.lock";
+
+impl DataDir {
+    /// Acquire an existing startup directory. Refuse interrupted restores
+    /// under the same lock the caller will keep through SQLite open (R138).
+    pub fn acquire_for_start(path: &Path, holder: &Holder) -> Result<Self, DataDirError> {
+        if !path.is_absolute() {
+            return Err(invalid("data directory must be absolute"));
+        }
+        let root = ConfinedDir::open(path)?;
+        private_dir(&root)?;
+        if !local_filesystem(&root)? {
+            return Err(DataDirError::NetworkFilesystem);
+        }
+
+        let file = match root.open_file_if_present(LOCK, FileAccess::Modify)? {
+            Some(file) => file,
+            None => {
+                // With no lock inode there is no restore to wait for. Keep a
+                // damaged layout with a standing marker intact as well.
+                refuse_restore_marker(&root)?;
+                match root.create_file(LOCK) {
+                    Ok(file) => file,
+                    Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        root.open_file(LOCK, FileAccess::Modify)?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        private_file(&file)?;
+        let mut lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(lock) => lock,
+            Err((file, nix::errno::Errno::EWOULDBLOCK)) => {
+                return Err(DataDirError::Held(read_holder(file)?));
+            }
+            Err((_, e)) => return Err(io::Error::from(e).into()),
+        };
+        let path = path.canonicalize()?;
+        same_inode(&root, &ConfinedDir::open(&path)?)?;
+        let named = root.open_file(LOCK, FileAccess::Untrusted)?;
+        same_inode(&*lock, &named)?;
+        // A restore may have taken and released the lock before this start.
+        // Check before publishing the holder or recreating any moved member.
+        refuse_restore_marker(&root)?;
+
+        let record = holder_record(holder)?;
+        lock.set_len(0)?;
+        lock.rewind()?;
+        lock.write_all(&record)?;
+        lock.sync_all()?;
+        for name in FIXED_DIRS {
+            private_dir(&root.ensure_dir(name)?)?;
+        }
+        let blobs = root.open_dir("blobs")?;
+        for name in ["sha256", "tmp"] {
+            private_dir(&blobs.ensure_dir(name)?)?;
+        }
+        private_dir(&root.open_dir("spool")?.ensure_dir("finish")?)?;
+        root.sync()?;
+        Ok(Self {
+            path,
+            root,
+            _lock: lock,
+        })
+    }
+}
+
+fn refuse_restore_marker(root: &ConfinedDir) -> Result<(), DataDirError> {
+    if root.has_entry(RESTORE_MARKER.as_ref())? {
+        return Err(DataDirError::UnfinishedRestore);
+    }
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum InitError {
@@ -198,9 +271,7 @@ pub(crate) fn initialize(
         if whole {
             same_inode(anchor, &current_dir).map_err(changed)?;
             private_dir(anchor)?;
-            if anchor.has_entry(RESTORE_MARKER.as_ref())? {
-                return Err(DataDirError::UnfinishedRestore);
-            }
+            refuse_restore_marker(anchor)?;
         }
         verify(
             records,
