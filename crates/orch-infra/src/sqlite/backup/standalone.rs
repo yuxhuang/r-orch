@@ -105,7 +105,7 @@ pub(in crate::sqlite) fn run(job: &Standalone<'_>) -> Produced {
     run_with(job, || measure_space(job.data.root()))
 }
 
-pub(super) fn run_with(
+pub(in crate::sqlite) fn run_with(
     job: &Standalone<'_>,
     mut measure: impl FnMut() -> io::Result<DiskSpace>,
 ) -> Produced {
