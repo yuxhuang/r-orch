@@ -7,11 +7,13 @@ use super::{
 };
 use crate::ops::OpContext;
 use crate::ops::authorization::session::{Authenticated, Served};
+use crate::ops::protocol3::read_error;
 use crate::ops::read_reply::ReadReply;
 use crate::session::MAX_STREAMED_RESULT_BYTES;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use orch_core::store::{Caller, Lane, StorageExt, events::SequencedEvent, leases::Lease};
 use orch_domain::{RunEvent, RunEventType};
+use orch_engine::NativeReadError;
 use orch_engine::container::NativeRuntime;
 use orch_infra::data_dir::DataDir;
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
@@ -466,7 +468,8 @@ fn joined_events_refuse_small_budget_and_never_return_a_partial_damaged_array() 
         .await
         .expect_err("damage fails the entire read");
         assert_eq!(error.code, ErrorCode::General);
-        assert_eq!(error.execution, Execution::NotExecuted);
+        // A storage failure of a read is reported as the other event replies do.
+        assert_eq!(error.execution, Execution::Unknown);
         assert_eq!(error.message.as_str(), "storage operation failed");
         assert_eq!(asked.get(), 1);
         fixture.finish(runtime).await;
@@ -481,8 +484,9 @@ fn joined_stop_settles_an_event_read_waiting_for_a_reader_and_releases_the_direc
         let project = &fixture.served.key;
         // Lend all the snapshots to admitted jobs until released. The next
         // read is a real event read which cannot yet get a snapshot.
+        let readers = orch_infra::sqlite::StorageOptions::default().read_connections;
         let mut held = Vec::new();
-        for _ in 0..orch_infra::sqlite::StorageOptions::default().read_connections {
+        for _ in 0..readers {
             let (entered, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = tokio::sync::oneshot::channel();
             let read = runtime.read(owner(project), move |_| {
@@ -518,6 +522,20 @@ fn joined_stop_settles_an_event_read_waiting_for_a_reader_and_releases_the_direc
             );
             job
         }));
+        // Stop's drain opens a snapshot of its own before it closes storage. In
+        // a queue with room it would wait behind the event read, and a snapshot
+        // released for being idle would then serve that read. So fill the queue:
+        // the drain is refused at once and Stop closes storage while the event
+        // read still waits.
+        let waiting: Vec<_> = (1..readers)
+            .map(|_| runtime.read(owner(project), |_| Box::pin(async {})))
+            .collect();
+        let Err(NativeReadError::Store(full)) =
+            runtime.read(owner(project), |_| Box::pin(async {})).await
+        else {
+            panic!("the queue holds one waiting read for each reader");
+        };
+        assert_eq!(read_error(&full).code, ErrorCode::Overloaded);
         std::future::poll_fn(|cx| {
             assert!(
                 std::future::Future::poll(event_read.as_mut(), cx).is_pending(),
@@ -530,7 +548,12 @@ fn joined_stop_settles_an_event_read_waiting_for_a_reader_and_releases_the_direc
         let error = event_read
             .await
             .expect_err("Stop interrupts the waiting event read");
-        assert_eq!(error.execution, Execution::NotExecuted);
+        assert_eq!(error.code, ErrorCode::General);
+        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(error.message.as_str(), "storage operation failed");
+        for read in waiting {
+            assert!(read.await.is_err(), "Stop serves no waiting read");
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(20), stop.wait())
                 .await
