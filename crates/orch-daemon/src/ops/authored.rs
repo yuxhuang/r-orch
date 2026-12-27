@@ -773,7 +773,11 @@ fn task_candidate(current: &Value, input: &Value, kind: MutationKind) -> OpResul
     Ok(candidate)
 }
 
-fn agent_candidate(current: &Value, input: &Value, kind: MutationKind) -> OpResult<Value> {
+pub(super) fn agent_candidate(
+    current: &Value,
+    input: &Value,
+    kind: MutationKind,
+) -> OpResult<Value> {
     let writable = &["name", "adapter", "role", "config"];
     let input = writable_input(
         input,

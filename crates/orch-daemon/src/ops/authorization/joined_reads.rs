@@ -1,5 +1,5 @@
 //! Reads answered by the joined owner while it runs, **inactive** (T24): the
-//! context, task and goal point reads and lists.
+//! context, task, goal and agent point reads and lists.
 //!
 //! The daemon decides here, once, and the owner of the storage only lends a
 //! snapshot. [`AdmittedRead::admit`] makes the decision and reads the request
@@ -54,10 +54,13 @@ impl AdmittedRead {
             Request::ContextGet(_)
             | Request::TaskGet(_)
             | Request::TaskDefinitionGet(_)
+            | Request::AgentGet(_)
+            | Request::AgentDefinitionGet(_)
             | Request::GoalGet(_)
             | Request::GoalProgress(_) => false,
             Request::ContextList(_)
             | Request::TaskList(_)
+            | Request::AgentList(_)
             | Request::GoalList(_)
             | Request::GoalTasks(_) => true,
             _ => return Err(refuse("this operation has no joined read")),

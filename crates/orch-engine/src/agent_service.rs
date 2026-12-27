@@ -646,7 +646,7 @@ fn reject_remote_id(id: &str) -> Result<()> {
 ///
 /// `stored` is the effort of the stored definition when it already is a
 /// shell agent, else `None`.
-fn check_shell_effort(
+pub fn check_shell_effort(
     id: &str,
     effort: Option<ReasoningEffort>,
     stored: Option<ReasoningEffort>,
@@ -663,7 +663,7 @@ fn check_shell_effort(
 
 /// Normalize an explicit `role_summary` for storage, or reject it with the
 /// field name and limit. Explicit prose is never silently shortened.
-fn normalize_summary(raw: &str) -> Result<String> {
+pub fn normalize_summary(raw: &str) -> Result<String> {
     normalize_role_summary(raw)
         .map_err(|err| Error::invalid_arguments(format!("config.role_summary: {err}")))
 }
