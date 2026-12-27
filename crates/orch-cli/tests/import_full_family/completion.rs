@@ -918,7 +918,7 @@ fn following_the_guidance_imports_again_and_the_current_schema_still_resumes_and
         assert!(root.path().join("source/.orch-project").exists());
         assert_eq!(
             sql(root.path(), "PRAGMA user_version", false),
-            json!([[11]])
+            json!([[orch_infra::sqlite::migrations::SCHEMA_VERSION]])
         );
         assert_eq!(
             sql(
