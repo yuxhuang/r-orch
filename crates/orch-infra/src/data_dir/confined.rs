@@ -1031,6 +1031,14 @@ impl ConfinedDir {
         }
     }
 
+    /// Publish a new name exclusively, with no recovery of an existing entry.
+    pub(crate) fn publish_new_file(&self, name: &OsStr, bytes: &[u8], mode: Mode) -> Result<File> {
+        let staged = self.stage_publication(bytes, mode)?;
+        self.link_publication(&staged, name)?;
+        self.sync_publication(bytes)?;
+        Ok(staged)
+    }
+
     pub(crate) fn stage_publication(&self, bytes: &[u8], mode: Mode) -> Result<File> {
         #[cfg(not(target_os = "linux"))]
         {

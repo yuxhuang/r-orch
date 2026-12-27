@@ -36,11 +36,16 @@ mod guard;
 mod hub;
 mod import;
 pub use import::{ImportOutcome, ImportRequest, import_offline};
+// Public only so an integration test can hand the check to the joined build.
+#[doc(hidden)]
+pub mod legacy_change;
 pub mod lifecycle;
 mod listener;
 pub mod ops;
 mod peer;
 mod session;
+#[allow(dead_code, reason = "inactive until T24 wires the daemon start")]
+mod start_locks;
 #[cfg(all(test, not(feature = "testing")))]
 #[path = "testing/output.rs"]
 mod test_output;

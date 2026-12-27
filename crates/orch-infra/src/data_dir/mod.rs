@@ -2,6 +2,11 @@
 pub mod backup;
 pub mod confined;
 pub mod destination;
+#[allow(
+    dead_code,
+    reason = "T24 init stays switched off pending first-use admission"
+)]
+pub(crate) mod init;
 pub mod paths;
 pub mod spool;
 pub mod stop_record;
@@ -18,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const RESTORE_MARKER: &str = "restore-in-progress";
 const FIXED_DIRS: [&str; 5] = ["blobs", "repos", "spool", "backups", "run"];
+const HOLDER_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,12 +150,7 @@ impl ImportGuard {
     /// Publication uses a writable descriptor to the still-locked inode.
     pub fn into_data_dir(self, holder: &Holder) -> Result<DataDir, ImportTransitionError> {
         let (record, mut writable) = (|| -> Result<(Vec<u8>, File), DataDirError> {
-            let record = serde_json::to_vec(holder).map_err(io::Error::other)?;
-            if record.len() > 4096 {
-                return Err(DataDirError::InvalidLocation(
-                    "holder record exceeds 4096 bytes".into(),
-                ));
-            }
+            let record = holder_record(holder)?;
             self.check_identity()?;
             check_existing_entries(&self.root)?;
             let writable = self.root.open_file("orch.lock", FileAccess::Modify)?;
@@ -187,6 +188,17 @@ impl ImportGuard {
             may_have_written: true,
         })
     }
+}
+
+/// The bytes of a holder record, within the bound its readers apply.
+fn holder_record(holder: &Holder) -> Result<Vec<u8>, DataDirError> {
+    let record = serde_json::to_vec(holder).map_err(io::Error::other)?;
+    if record.len() > HOLDER_BYTES {
+        return Err(DataDirError::InvalidLocation(
+            "holder record exceeds 4096 bytes".into(),
+        ));
+    }
+    Ok(record)
 }
 
 /// Check existing layout entries by name and report whether the database exists.
@@ -276,6 +288,18 @@ impl DataDir {
         Self::acquire_with_probe(path, holder, local_filesystem)
     }
 
+    /// [`DataDir::acquire`] for a directory that must already be there. A
+    /// missing one is refused and never created: the name is opened once, and
+    /// everything after works below that descriptor.
+    pub fn acquire_existing(path: &Path, holder: &Holder) -> Result<Self, DataDirError> {
+        if !path.is_absolute() {
+            return Err(DataDirError::InvalidLocation(
+                "data directory must be absolute".into(),
+            ));
+        }
+        Self::lock_opened(ConfinedDir::open(path)?, path, holder, local_filesystem)
+    }
+
     /// A filesystem probe is a seam, so refusal can be tested without mounting
     /// a real network filesystem or reaching the owner's data.
     pub fn acquire_with_probe(
@@ -295,6 +319,16 @@ impl DataDir {
             }
             Err(e) => return Err(e.into()),
         };
+        Self::lock_opened(root, path, holder, probe)
+    }
+
+    /// The acquisition proper, below a root the caller has opened.
+    fn lock_opened(
+        root: ConfinedDir,
+        path: &Path,
+        holder: &Holder,
+        probe: impl FnOnce(&ConfinedDir) -> io::Result<bool>,
+    ) -> Result<Self, DataDirError> {
         private_dir(&root)?;
         if !probe(&root)? {
             return Err(DataDirError::NetworkFilesystem);
@@ -315,12 +349,7 @@ impl DataDir {
             }
             Err((_, e)) => return Err(io::Error::from(e).into()),
         };
-        let record = serde_json::to_vec(holder).map_err(io::Error::other)?;
-        if record.len() > 4096 {
-            return Err(DataDirError::InvalidLocation(
-                "holder record exceeds 4096 bytes".into(),
-            ));
-        }
+        let record = holder_record(holder)?;
         lock.set_len(0)?;
         lock.rewind()?;
         lock.write_all(&record)?;
@@ -343,6 +372,16 @@ impl DataDir {
 
     pub fn root(&self) -> &ConfinedDir {
         &self.root
+    }
+
+    /// The held root and lock are still what their names lead to, and still
+    /// private.
+    pub(crate) fn check_identity(&self) -> Result<(), DataDirError> {
+        private_dir(&self.root)?;
+        same_inode(&self.root, &ConfinedDir::open(&self.path)?)?;
+        let named = self.root.open_file("orch.lock", FileAccess::Untrusted)?;
+        private_file(&named)?;
+        same_inode(&*self._lock, &named)
     }
 
     /// SQLite's fixed-path exception to R102. The root remains locked and private.
@@ -572,5 +611,86 @@ mod import_guard_tests {
         assert!(!contender(&path));
         drop(data);
         assert!(contender(&path));
+    }
+}
+
+#[cfg(test)]
+mod existing_only_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn holder() -> Holder {
+        Holder {
+            kind: LockKind::Daemon,
+            pid: 11,
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "test".into(),
+        }
+    }
+
+    fn private(path: &Path) {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_missing_directory_is_refused_and_not_created() {
+        let temp = tempfile::tempdir().unwrap();
+        for missing in [temp.path().join("data"), temp.path().join("home/data")] {
+            let error = DataDir::acquire_existing(&missing, &holder()).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    DataDirError::Confined(ConfinedError::Io(e))
+                        if e.kind() == io::ErrorKind::NotFound
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_existing_directory_is_locked_and_laid_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data");
+        private(&path);
+        let data = DataDir::acquire_existing(&path, &holder()).unwrap();
+        for name in FIXED_DIRS {
+            assert!(path.join(name).is_dir(), "{name}");
+        }
+        let error = DataDir::acquire_existing(&path, &holder()).unwrap_err();
+        assert!(matches!(error, DataDirError::Held(_)), "{error:?}");
+        drop(data);
+        drop(DataDir::acquire_existing(&path, &holder()).unwrap());
+    }
+
+    #[test]
+    fn a_directory_removed_once_opened_is_not_created_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data");
+        private(&path);
+        let root = ConfinedDir::open(&path).unwrap();
+        DataDir::lock_opened(root, &path, &holder(), |_| {
+            std::fs::remove_dir(&path)?;
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_existing_directory_on_a_network_filesystem_is_left_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data");
+        private(&path);
+        let root = ConfinedDir::open(&path).unwrap();
+        let error = DataDir::lock_opened(root, &path, &holder(), |_| Ok(false)).unwrap_err();
+        assert!(
+            matches!(error, DataDirError::NetworkFilesystem),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
     }
 }

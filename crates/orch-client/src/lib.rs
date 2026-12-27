@@ -48,7 +48,7 @@ mod subscription;
 #[cfg(any(test, debug_assertions))]
 pub mod testing;
 pub use call::{Call, MAX_STREAMED_RESULT_BYTES, Progress};
-pub use discovery::Project;
+pub use discovery::{Project, scan_legacy_state};
 pub use orch_proto::error::ConnectFailure as NoDaemon;
 pub use subscription::{
     Subscription, SubscriptionError, SubscriptionEvent, SubscriptionResyncReason,

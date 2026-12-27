@@ -136,6 +136,16 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          and workspace managers; cfg(test) fixtures acquire data locks and observe native children",
     ),
     (
+        "container/assembly/start_check.rs",
+        "the check point of the inactive composition root reads the recorded import from the \
+         concrete storage and closes that storage when the check refuses",
+    ),
+    (
+        "container/assembly/start_check_tests.rs",
+        "cfg(test) start-check fixtures open the concrete SQLite backend under a data lock and \
+         write an invented import record through a raw connection",
+    ),
+    (
         "orchestrator/lifecycle_v2/assembly.rs",
         "inactive lifecycle composition constructs template and skill implementations and prepares \
          prompts with BuildPromptOptions, build_prompt_context, build_eco_prompt_context and \
