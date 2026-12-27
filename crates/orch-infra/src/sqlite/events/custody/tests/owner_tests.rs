@@ -507,7 +507,7 @@ fn one_event(fx: &Fixture, seq: u64) -> EventBatch {
         run: fx.claim.lease.run.clone(),
         lineage: fx.claim.lease.lineage.clone(),
         epoch: fx.claim.lease.epoch,
-        events: vec![numbered(seq, output())],
+        events: vec![MaskedEvent::mask(numbered(seq, output()))],
     }
 }
 
