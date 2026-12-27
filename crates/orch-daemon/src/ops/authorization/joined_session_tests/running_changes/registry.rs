@@ -5,9 +5,13 @@ use std::sync::atomic::Ordering;
 use super::*;
 use crate::ops::ServiceHandler;
 use crate::ops::authorization::joined_changes::controls::with_write_hints;
+use crate::ops::authorization::joined_reads::AdmittedRead;
 use crate::ops::authorization::tests::worker;
+use crate::ops::get_reply::config;
+use orch_core::store::ConfigEntry;
 use orch_engine::container::OperationBoundary;
 use orch_infra::storage::remote::FileRemoteStore;
+use orch_proto::ops::{Request, results::RemoteStatusReport};
 
 pub(in crate::ops::authorization::joined_session_tests) async fn legacy_handler(
     root: &Path,
@@ -70,6 +74,29 @@ pub(in crate::ops::authorization::joined_session_tests) fn assert_registry_histo
     }
 }
 
+/// These small fixture values have one inline detail and no blob references.
+pub(super) fn assert_config_detail(data: &Path, project: &str, key: &str, present: bool) {
+    let directory = DataDir::acquire(data, &holder()).expect("reopen the stopped fixture");
+    let db = open_connection(&directory, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("inspect the fixture details read-only");
+    let counts: (i64, i64, i64) = db
+        .query_row(
+            "SELECT
+                (SELECT count(*) FROM entity_details
+                 WHERE project_id=?1 AND family='config' AND key_form=0 AND entity_key=?2),
+                (SELECT count(*) FROM entity_details
+                 WHERE project_id=?1 AND family='config' AND key_form=0 AND entity_key=?2
+                   AND format=1 AND detail IS NOT NULL
+                   AND length(CAST(detail AS BLOB))=detail_bytes),
+                (SELECT count(*) FROM entity_blob_refs
+                 WHERE project_id=?1 AND family='config' AND key_form=0 AND entity_key=?2)",
+            [project, key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("inspect the entity and detail identity");
+    assert_eq!(counts, (i64::from(present), i64::from(present), 0), "{key}");
+}
+
 fn remove(alias: &str) -> RequestFrame3 {
     registry_frame("remote.remove", json!({"alias": alias}), true)
 }
@@ -126,6 +153,324 @@ impl<'a> RegistryCall<'a> {
             .run_remote_add(|| self.files.clone())
             .await
     }
+
+    async fn listen(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
+        self.admit(frame)?
+            .run_remote_listen(|caller, work| self.runtime.write(caller, work))
+            .await
+    }
+
+    async fn listen_status(&self, configured: Option<&str>) {
+        let served = Served {
+            project: self.project,
+            lease: None,
+            now_ms: NOW,
+        };
+        let frame = registry_frame("remote.status", json!({}), false);
+        let result = AdmittedRead::admit(&served, &self.connection, Some(&self.record), &frame, 0)
+            .expect("the owner may read remote.status")
+            .run_remote_status(
+                |caller, work| self.runtime.read(caller, work),
+                || self.files.clone(),
+                |_| false,
+            )
+            .await
+            .expect("read remote.status");
+        let mut lines = result.lines();
+        let terminal: orch_proto::v3::response::OkFrame3 =
+            serde_json::from_slice(&lines.next().expect("remote.status terminal frame"))
+                .expect("decode the remote.status frame");
+        assert!(lines.next().is_none(), "the fixture fits in one frame");
+        let status: RemoteStatusReport =
+            serde_json::from_str(terminal.ok.get()).expect("decode remote.status");
+        assert_eq!(status.listen_configured.as_deref(), configured);
+        assert!(
+            status.listen.is_none(),
+            "the preference has no live listener"
+        );
+    }
+}
+
+fn listen(args: Value) -> RequestFrame3 {
+    registry_frame("remote.listen", args, false)
+}
+
+async fn assert_listen_row(view: &dyn ReadSnapshot, value: Option<&str>, revision: u64) {
+    let stored = view
+        .get(EntityKind::Config, "peer.listen")
+        .await
+        .expect("hydrate peer.listen and its detail");
+    let row = stored.expect("peer.listen is stored");
+    let Entity::Config(entry) = row.entity else {
+        panic!("expected a configuration row");
+    };
+    assert_eq!(
+        entry.value,
+        value.map_or(Value::Null, |addr| json!(addr)).to_string()
+    );
+    assert_eq!(row.revision.get(), revision);
+    let reply = config::value(view, "peer.listen")
+        .await
+        .expect("config.get peer.listen");
+    assert_eq!(reply.value, value.map(|addr| json!(addr)));
+    assert_eq!(
+        reply.revision.map(|revision| revision.get()),
+        Some(revision)
+    );
+}
+
+async fn listen_round_trip() {
+    let root = tempfile::tempdir().expect("a fresh project for remote.listen");
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the invented project");
+    let decoy = b"peer:\n  listen: '127.0.0.1:27690'\n";
+    std::fs::write(paths.config_path(), decoy).expect("save the 1.0 config decoy");
+    let served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let storage = open_storage(&data);
+    for (project, key, value) in [
+        (OTHER, "peer.listen", r#""[::1]:27690""#),
+        (served.key.as_str(), "legacy.config", r#"{"sentinel":1}"#),
+    ] {
+        storage
+            .transaction(owner(project), Lane::Entities, move |unit| {
+                unit.create(Entity::Config(ConfigEntry {
+                    key: key.into(),
+                    value: value.into(),
+                }))
+            })
+            .await
+            .expect("commit an invented config row");
+    }
+    storage.close().await.expect("the seeding writer closes");
+    drop(storage);
+    let runtime = start(root.path(), &data, &served).await;
+    let files = FileRemoteStore::new(paths.clone());
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+    let row = |value: Option<&'static str>, revision| {
+        runtime.read(owner(&served.key), move |view| {
+            Box::pin(assert_listen_row(view, value, revision))
+        })
+    };
+    let off = listen(json!({"enabled":false, "addr":null}));
+    let rollback = call
+        .admit(&off)
+        .expect("admit the preference edit")
+        .run_remote_listen(|caller, work| {
+            runtime.write(
+                caller,
+                Box::new(|unit| {
+                    work(unit)?;
+                    assert!(unit.get(EntityKind::Config, "peer.listen")?.is_some());
+                    Err(store::StoreError::Unrepresentable)
+                }),
+            )
+        })
+        .await;
+    assert_error(rollback, ErrorCode::InvalidArguments);
+    runtime
+        .read(owner(&served.key), |view| {
+            Box::pin(async move {
+                assert!(
+                    view.get(EntityKind::Config, "peer.listen")
+                        .await
+                        .expect("read after rollback")
+                        .is_none()
+                );
+            })
+        })
+        .await
+        .expect("inspect after rollback");
+
+    assert_eq!(
+        call.listen(&off).await.expect("off from absence"),
+        Executed::Applied("null".into())
+    );
+    row(None, 1).await.expect("read off from absence");
+    let on = listen(json!({"enabled":true}));
+    assert_eq!(
+        call.listen(&on).await.expect("enable the default"),
+        Executed::Applied("null".into())
+    );
+    row(Some("127.0.0.1:7690"), 2).await.expect("read default");
+    let ipv6 = listen(json!({"enabled":true, "addr":"[0:0:0:0:0:0:0:1]:7691"}));
+    assert_eq!(
+        call.listen(&ipv6).await.expect("enable IPv6"),
+        Executed::Applied("null".into())
+    );
+    row(Some("[::1]:7691"), 3)
+        .await
+        .expect("read canonical IPv6");
+
+    {
+        // Keep the port reserved through the write and status read so parallel
+        // tests cannot claim it between selecting the address and checking it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a fixture port");
+        let address = listener.local_addr().expect("read the fixture address");
+        let configured = address.to_string();
+        let request = listen(json!({"enabled":true, "addr":configured}));
+        assert_eq!(
+            call.listen(&request)
+                .await
+                .expect("configure the address held by the fixture"),
+            Executed::Applied("null".into())
+        );
+        call.listen_status(Some(&configured)).await;
+        assert_eq!(
+            listener
+                .local_addr()
+                .expect("the fixture still owns the port"),
+            address
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            call.listen(&off).await.expect("disable the preference"),
+            Executed::Applied("null".into())
+        );
+        row(None, 5)
+            .await
+            .expect("read off without a revision bump on the second edit");
+    }
+    call.listen_status(None).await;
+
+    stop_and_reopen(runtime, &data).await;
+    let storage = open_storage(&data);
+    let view = storage
+        .read(owner(&served.key))
+        .await
+        .expect("reopen served config.get");
+    assert_listen_row(view.as_ref(), None, 5).await;
+    let legacy = view
+        .get(EntityKind::Config, "legacy.config")
+        .await
+        .expect("read the legacy row")
+        .expect("stored legacy row");
+    assert_eq!(legacy.revision.get(), 1);
+    assert_eq!(
+        legacy.entity,
+        Entity::Config(ConfigEntry {
+            key: "legacy.config".into(),
+            value: r#"{"sentinel":1}"#.into()
+        })
+    );
+    drop(view);
+    let other = storage
+        .read(owner(OTHER))
+        .await
+        .expect("reopen foreign config.get");
+    assert_listen_row(other.as_ref(), Some("[::1]:27690"), 1).await;
+    drop(other);
+    storage.close().await.expect("close the reopened storage");
+    assert_eq!(
+        std::fs::read(paths.config_path()).expect("read the 1.0 config"),
+        decoy
+    );
+    assert!(!paths.remotes_path().exists());
+    assert!(!paths.remotes_path().with_extension("lock").exists());
+    assert!(!paths.remotes_dir().exists());
+    assert_registry_history(&data, [(&served.key, 0), (OTHER, 0)]);
+    assert_config_detail(&data, &served.key, "peer.listen", true);
+    assert_config_detail(&data, OTHER, "peer.listen", true);
+}
+
+#[test]
+fn joined_remote_listen_only_changes_the_preference() {
+    within(|| Box::pin(listen_round_trip()));
+}
+
+async fn invalid_listen() {
+    let root = tempfile::tempdir().expect("a new project for invalid listen requests");
+    let standalone_root = tempfile::tempdir().expect("an equivalent invented standalone project");
+    let paths = Paths::new(root.path());
+    let standalone_paths = Paths::new(standalone_root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the invented joined project");
+    std::fs::create_dir(standalone_paths.root())
+        .expect("initialize the invented standalone project");
+    std::fs::write(
+        standalone_paths.config_path(),
+        b"peer:\n  name: invented-standalone\n",
+    )
+    .expect("write the standalone peer name without invoking hostname detection");
+    let served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let legacy = legacy_handler(standalone_root.path()).await;
+    let storage = open_storage(&data);
+    storage
+        .transaction(owner(&served.key), Lane::Entities, |unit| {
+            unit.create(Entity::Config(ConfigEntry {
+                key: "defaults.task.priority".into(),
+                value: r#""damaged""#.into(),
+            }))
+        })
+        .await
+        .expect("store a decodable row with a damaged value");
+    storage.close().await.expect("settle the seeding writes");
+    drop(storage);
+    let runtime = start(root.path(), &data, &served).await;
+    let files = FileRemoteStore::new(paths);
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+    for request in [
+        listen(json!({"enabled":false, "addr":"127.0.0.1:7690"})),
+        listen(json!({"enabled":true, "addr":"example.invalid:7690"})),
+        listen(json!({"enabled":true, "addr":"127.0.0.1"})),
+        listen(json!({"enabled":true, "addr":""})),
+    ] {
+        let Request::RemoteListen(args) = request.req.clone() else {
+            panic!("expected the standalone listen request");
+        };
+        let expected = legacy
+            .remote_listen(&call.connection, args)
+            .await
+            .expect_err("the standalone operation also refuses these arguments");
+        let actual = call
+            .listen(&request)
+            .await
+            .expect_err("invalid listen does not commit");
+        assert_eq!(actual.code, expected.code);
+        assert_eq!(actual.message, expected.message);
+        assert_eq!(actual.execution, Execution::NotExecuted);
+    }
+    let damaged = runtime
+        .read(owner(&served.key), |view| {
+            Box::pin(config::value(view, "defaults.task.priority"))
+        })
+        .await
+        .expect("read standalone config.get")
+        .expect_err("the unrelated setting has invalid stored JSON type");
+    assert_eq!(
+        call.listen(&listen(json!({"enabled": true})))
+            .await
+            .expect_err("the candidate cannot keep a damaged setting"),
+        damaged
+    );
+    assert!(matches!(
+        RequestFrame3::parse(&json!({
+            "id": 8, "req": {"op":"remote.listen", "args":{"enabled":true, "expected_revision":1}}
+        }).to_string()),
+        Err(RequestError::ExpectedRevisionNotAccepted)
+    ));
+    stop_and_reopen(runtime, &data).await;
+    let storage = open_storage(&data);
+    let view = storage
+        .read(owner(&served.key))
+        .await
+        .expect("read reopened preferences");
+    assert!(
+        view.get(EntityKind::Config, "peer.listen")
+            .await
+            .expect("inspect peer.listen")
+            .is_none()
+    );
+    drop(view);
+    storage.close().await.expect("close the reopened storage");
+    assert_registry_history(&data, [(&served.key, 0), (OTHER, 0)]);
+    assert_config_detail(&data, &served.key, "peer.listen", false);
+}
+
+#[test]
+fn joined_remote_listen_matches_standalone_validation() {
+    within(|| Box::pin(invalid_listen()));
 }
 
 async fn round_trip() {
@@ -362,6 +707,8 @@ async fn refused_writes() {
         ),
     ];
     let asked = Cell::new(0);
+    let listen = registry_frame("remote.listen", json!({"enabled":true}), true);
+    let onboarding = registry_frame("state.complete_onboarding", json!({}), true);
     for (ctx, session_id, caller, bound, current) in cases {
         let record = Authenticated {
             session_id,
@@ -397,6 +744,26 @@ async fn refused_writes() {
         }
         .await;
         assert_error(reply, ErrorCode::NotPermitted);
+        for (frame, authenticated) in [
+            (&listen, Some(&record)),
+            (&onboarding, Some(&record)),
+            (&listen, None),
+            (&onboarding, None),
+        ] {
+            let reply = async {
+                let admitted = AdmittedChange::admit(&served, ctx, authenticated, frame)?;
+                let write = |_, _| async { panic!("refused authority must not reach the writer") };
+                match frame.req {
+                    Request::RemoteListen(_) => admitted.run_remote_listen(write).await,
+                    Request::StateCompleteOnboarding(_) => {
+                        admitted.run_complete_onboarding(write).await
+                    }
+                    _ => panic!("expected an onboarding or listen request"),
+                }
+            }
+            .await;
+            assert_error(reply, ErrorCode::NotPermitted);
+        }
     }
     assert_eq!(asked.get(), 0);
     assert!(!paths.remotes_path().exists());

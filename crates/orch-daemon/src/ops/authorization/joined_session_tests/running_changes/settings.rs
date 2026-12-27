@@ -13,7 +13,9 @@ use super::*;
 use crate::ops::authorization::joined_changes::settings::change_settings;
 use crate::ops::authorization::tests::worker;
 use crate::ops::get_reply::config;
+use crate::ops::state_projection::{DaemonProcess, state};
 
+const ONBOARDING: &str = "onboarding_completed";
 const CAP: &str = "scheduling.max_concurrent_agents";
 const MODE: &str = "defaults.agent.prompt_mode";
 const AGENT: &str = "agt_inherits";
@@ -283,11 +285,12 @@ impl Fixture {
     }
 }
 
-fn other_rows() -> [(&'static str, &'static str); 3] {
+fn other_rows() -> [(&'static str, &'static str); 4] {
     [
         ("project.name", r#""other""#),
         ("run_cap", "2"),
         (MODE, r#""normal""#),
+        (ONBOARDING, "false"),
     ]
 }
 
@@ -888,4 +891,167 @@ async fn fresh_source() {
 #[test]
 fn joined_settings_source_reads_each_update_and_no_file() {
     within(fresh_source);
+}
+
+async fn projected_onboarding(view: &dyn ReadSnapshot) -> Result<bool, ErrorBody> {
+    state(
+        view,
+        &[],
+        &DaemonProcess {
+            pid: 1,
+            started_at: orch_core::clock::iso_from_epoch_ms(NOW),
+        },
+    )
+    .await
+    .map(|state| {
+        state
+            .onboarding_completed
+            .expect("state.get projects onboarding")
+    })
+}
+
+async fn onboarding_case(
+    seed: Option<&'static str>,
+    expected: Result<(&'static str, u64), ErrorCode>,
+) {
+    let rows: Vec<_> = [
+        ("legacy.config", r#"{"sentinel":1}"#),
+        ("preapproval", "false"),
+    ]
+    .into_iter()
+    .chain(seed.map(|value| (ONBOARDING, value)))
+    .collect();
+    let (fixture, runtime) = Fixture::start(&rows, &[]).await;
+    let paths = Paths::new(fixture.root.path());
+    let legacy_state = br#"{"onboarding_completed":false}"#;
+    std::fs::write(paths.state_path(), legacy_state).expect("write the invented 1.0 state");
+    let request = frame("state.complete_onboarding", json!({}));
+    let admit = || {
+        AdmittedChange::admit(
+            &fixture.facts(),
+            &fixture.connection,
+            Some(&fixture.owner),
+            &request,
+        )
+        .expect("the owner can complete onboarding")
+    };
+    let projection = || {
+        runtime.read(owner(&fixture.served.key), |snapshot| {
+            Box::pin(projected_onboarding(snapshot))
+        })
+    };
+    let before = projection()
+        .await
+        .expect("read state.get before completing");
+    let served_row = || async { fixture.rows(&runtime, &[ONBOARDING]).await };
+    let old = served_row().await;
+    let decoys = fixture
+        .rows(&runtime, &["legacy.config", "preapproval"])
+        .await;
+    let stored = match expected {
+        Ok((value, revision)) => {
+            assert_eq!(before.expect("valid prior state"), seed == Some("true"));
+            if seed == Some("false") {
+                let discarded = admit()
+                    .run_complete_onboarding(|caller, work| {
+                        runtime.write(
+                            caller,
+                            Box::new(move |unit| {
+                                work(unit)?;
+                                let row = unit.get(EntityKind::Config, ONBOARDING)?;
+                                assert_eq!(row_of(&row), ("true", revision));
+                                Err(store::StoreError::Unrepresentable)
+                            }),
+                        )
+                    })
+                    .await;
+                assert_error(discarded, ErrorCode::InvalidArguments);
+                assert_eq!(served_row().await, old, "the rolled back row is unchanged");
+            }
+            assert_eq!(
+                admit()
+                    .run_complete_onboarding(|caller, work| runtime.write(caller, work))
+                    .await
+                    .expect("complete onboarding"),
+                Executed::Applied("null".into())
+            );
+            assert!(
+                projection()
+                    .await
+                    .expect("read state.get")
+                    .expect("valid state.get")
+            );
+            let committed = served_row().await;
+            assert_eq!(row_of(&committed[0]), (value, revision));
+            if seed == Some("true") {
+                assert_eq!(committed, old);
+            }
+            assert_eq!(
+                admit()
+                    .run_complete_onboarding(|caller, work| runtime.write(caller, work))
+                    .await
+                    .expect("complete onboarding again"),
+                Executed::Applied("null".into())
+            );
+            assert_eq!(served_row().await, committed);
+            committed
+        }
+        Err(code) => {
+            let expected = before.expect_err("state.get refuses the equivalent damaged row");
+            assert_eq!(expected.code, code);
+            let error = admit()
+                .run_complete_onboarding(|caller, work| runtime.write(caller, work))
+                .await
+                .expect_err("completing onboarding refuses damaged state");
+            assert_eq!(error, expected);
+            assert_eq!(served_row().await, old);
+            old
+        }
+    };
+    let rows = fixture
+        .stopped(runtime, &[ONBOARDING, "legacy.config", "preapproval"])
+        .await;
+    assert_eq!(&rows[..1], stored.as_slice());
+    assert_eq!(&rows[1..], decoys.as_slice());
+    let data = fixture.root.path().join("data");
+    let storage = open_storage(&data);
+    let view = storage
+        .read(owner(&fixture.served.key))
+        .await
+        .expect("reopen state.get");
+    let reopened = projected_onboarding(view.as_ref()).await;
+    match expected {
+        Ok(_) => assert!(reopened.expect("onboarding remains complete")),
+        Err(code) => assert_error(reopened, code),
+    }
+    drop(view);
+    storage
+        .close()
+        .await
+        .expect("close the reopened state view");
+    assert_eq!(
+        std::fs::read(paths.state_path()).expect("read the 1.0 state"),
+        legacy_state
+    );
+    super::registry::assert_registry_history(&data, [(&fixture.served.key, 0), (OTHER, 0)]);
+    super::registry::assert_config_detail(&data, &fixture.served.key, ONBOARDING, true);
+    super::registry::assert_config_detail(&data, OTHER, ONBOARDING, true);
+}
+
+#[test]
+fn joined_onboarding_creates_updates_and_preserves_true() {
+    within(|| async {
+        for (seed, revision) in [(None, 1), (Some("false"), 2), (Some("true"), 1)] {
+            Box::pin(onboarding_case(seed, Ok(("true", revision)))).await;
+        }
+    });
+}
+
+#[test]
+fn joined_onboarding_refuses_non_boolean_state() {
+    within(|| async {
+        for seed in [r#""yes""#, "null"] {
+            Box::pin(onboarding_case(Some(seed), Err(ErrorCode::General))).await;
+        }
+    });
 }
