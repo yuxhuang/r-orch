@@ -1,0 +1,1 @@
+Prepare task creation, approval, review completion, rejection, retry, deletion and cancellation for the SQLite daemon switch: a held or leased task is refused every change but cancellation, and a cancellation stores a stop request rather than waiting for the process to end.

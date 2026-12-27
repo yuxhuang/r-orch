@@ -639,7 +639,7 @@ impl Lifecycle {
     /// and share the serial gate with dispatch through the writer's reply.
     pub(crate) async fn cancel_unleased(
         &self,
-        request: cancel::Request,
+        request: impl Into<cancel::Order>,
     ) -> Result<cancel::Outcome, cancel::Error> {
         let gate = match self.inner.admit_transition().await {
             Ok(Ok(gate)) => gate,
@@ -650,6 +650,14 @@ impl Lifecycle {
             .inner
             .cancel_retained(gate, self.cancellation.clone(), request)
             .await?)
+    }
+    /// The stored answer for `order`'s key, asked before `cancel_unleased` so
+    /// that a replay needs no gate.
+    pub(crate) fn cancel_answered<'a>(
+        &'a self,
+        order: &cancel::Order,
+    ) -> impl Future<Output = orch_core::store::Result<Option<cancel::Outcome>>> + Send + 'a {
+        self.cancellation.answered(order)
     }
     /// Compose the storage's one retained writer into the runs that start from
     /// here on (T16). Inactive: nothing in production calls it.

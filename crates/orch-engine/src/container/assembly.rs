@@ -5,7 +5,7 @@ use std::{
     ops::ControlFlow,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use orch_core::{
@@ -52,6 +52,7 @@ use crate::{
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
     events::{EventBus, EventSubscription},
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource},
+    scheduler::metrics::TickSample,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, oneshot},
@@ -61,7 +62,10 @@ use tokio::{
 mod attachment_read;
 mod database;
 mod settings;
+mod task_cancel;
 mod write;
+
+pub use task_cancel::{CancelTask, TaskCancelled};
 
 type DatabaseOwner = NativeRuntime;
 
@@ -144,6 +148,8 @@ pub(crate) struct Inactive {
     pub(crate) outbound: Arc<crate::orchestrator::lifecycle_v2::outbound::Outbound>,
     pub(crate) facade: Arc<native_facade::NativeFacade>,
     events: Arc<EventBus>,
+    /// The last scheduler tick this owner recorded. Empty until its first.
+    last_tick: Mutex<Option<TickSample>>,
     adapters: Arc<AdapterRegistry>,
     caller: Caller,
     config: orch_domain::OrchestratorConfig,
@@ -596,6 +602,29 @@ impl NativeRuntime {
             events,
             work: self.inner.work.clone(),
         })
+    }
+
+    /// The last scheduler tick this owner recorded, or `None` before its first.
+    /// From memory: no snapshot is opened. The caller is already authorized; as
+    /// for [`Self::follow_events`], this checks its project and that the runtime
+    /// is not sealed.
+    pub fn last_tick(
+        &self,
+        caller: &Caller,
+    ) -> std::result::Result<Option<TickSample>, NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        let sample = self
+            .inner
+            .last_tick
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        Ok(sample)
     }
 
     /// Lend one snapshot of the served project, opened for `caller`, to `work`,
@@ -1345,6 +1374,7 @@ async fn build_gated(
     Ok(Inactive {
         facade,
         events,
+        last_tick: Default::default(),
         peer,
         outbound,
         lifecycle,
@@ -2345,6 +2375,253 @@ mod tests {
         drop(view);
         assert_eq!(engine.shutdown().await.failed(), 0);
         assert!(!root.path().join("forbidden-marker").exists());
+    }
+
+    mod cancel_receipt {
+        use super::*;
+        use crate::orchestrator::lifecycle_v2::cancel::{self, Order, Outcome, Request, Seen};
+        use orch_core::store::{
+            Record, Revision,
+            intents::{Intent, IntentPayload},
+            leases::{ClaimOutcome, NewLease},
+            retries::Retry,
+        };
+        use orch_core::test_support::{clock::FixedClock, make_agent, make_run, make_task};
+        use orch_domain::RunStatus;
+        use orch_infra::sqlite::WriteOutcome;
+
+        const TASK: &str = "tsk_cancel";
+        const AGENT: &str = "agt_cancel";
+        const RUN: &str = "run_cancel";
+        const KEY: &str = "synthetic-assembly-cancel-receipt";
+        const NOW: i64 = 1_000;
+
+        async fn fixture() -> (tempfile::TempDir, NativeRuntime, CommitControl) {
+            let root = fixture_root();
+            std::fs::create_dir(root.path().join(".orchestry")).expect("create the fixture marker");
+            let data = Arc::new(
+                DataDir::acquire(&root.path().join("data"), &holder()).expect("open fixture data"),
+            );
+            let (send, faults) = std::sync::mpsc::channel();
+            let engine = Box::pin(build_with_seam(
+                root.path().into(),
+                data,
+                caller(),
+                image(root.path()),
+                environment(root.path()),
+                super::super::super::EngineSeams {
+                    clock: Arc::new(FixedClock::at(NOW)),
+                    ..seams(root.path())
+                },
+                ElapsedSeam::default(),
+                TestSeam {
+                    faults: Some(send),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("assemble an invented owner");
+            let control = faults
+                .try_recv()
+                .expect("assembly supplied a fault control");
+            engine
+                .storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let mut task = make_task();
+                    task.id = TASK.into();
+                    task.status = TaskStatus::InProgress;
+                    unit.create(Entity::Task(Box::new(task)))?;
+
+                    let mut agent = make_agent();
+                    agent.id = AGENT.into();
+                    agent.status = AgentStatus::Running;
+                    agent.current_task = Some(TASK.into());
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+
+                    let mut run = make_run();
+                    run.id = RUN.into();
+                    run.task_id = TASK.into();
+                    run.agent_id = AGENT.into();
+                    run.status = RunStatus::Running;
+                    // Outside Linux's PID range. The test only inspects the stop intent.
+                    run.pid = Some(4_194_305);
+                    run.workspace_path = "invented-workspace".into();
+                    unit.create(Entity::Run(Box::new(run)))?;
+                    let claim = unit.claim_lease(
+                        &NewLease {
+                            task: TASK.into(),
+                            agent: AGENT.into(),
+                            run: RUN.into(),
+                        },
+                        NOW,
+                    )?;
+                    assert!(matches!(claim, ClaimOutcome::Granted(_)));
+                    unit.put_retry(&Retry {
+                        task: TASK.into(),
+                        attempt: 2,
+                        due_at: NOW,
+                        error: "invented retry".into(),
+                    })?;
+                    Ok(())
+                })
+                .await
+                .expect("seed one leased cancellation and its retry");
+            (root, NativeRuntime::over(engine), control)
+        }
+
+        fn standalone_request() -> Request {
+            Request {
+                task: TASK.into(),
+                revision: Revision::ONE,
+                key: KEY.into(),
+            }
+        }
+
+        async fn standalone(
+            runtime: &NativeRuntime,
+            fault: CommitControl,
+        ) -> std::result::Result<Outcome, cancel::Error> {
+            let mut order = Order::from(standalone_request());
+            let encode = order.result;
+            order.result = Box::new(move |task, revision| {
+                fault
+                    .arm(CommitFault::CommittedUnknown)
+                    .expect("arm the settling COMMIT");
+                encode(task, revision)
+            });
+            runtime.inner.lifecycle.cancel_unleased(order).await
+        }
+
+        async fn joined(runtime: &NativeRuntime, fault: Option<CommitControl>) -> TaskCancelled {
+            let body =
+                serde_json::to_vec(&(TASK, Some(Revision::ONE))).expect("encode the R37 key input");
+            runtime
+                .cancel_task(
+                    caller(),
+                    CancelTask {
+                        task: TASK.into(),
+                        expected: Some(Revision::ONE),
+                        key: Some(KEY.into()),
+                        hash: crate::container::held_launch::request_hash(&body),
+                        encode: Box::new(move |_, _| {
+                            if let Some(control) = fault {
+                                control
+                                    .arm(CommitFault::CommittedUnknown)
+                                    .expect("arm the settling COMMIT");
+                            }
+                            Ok("cancelled".into())
+                        }),
+                        watch: Box::new(|work| work),
+                    },
+                )
+                .await
+                .expect("the owner admits cancellation")
+        }
+
+        async fn cancelled(storage: &SqliteStorage) -> (Record, Record, Record, Intent) {
+            let view = storage.read(caller()).await.expect("read the fixture");
+            let task = view
+                .get(EntityKind::Task, TASK)
+                .await
+                .expect("read task")
+                .expect("task remains");
+            let agent = view
+                .get(EntityKind::Agent, AGENT)
+                .await
+                .expect("read agent")
+                .expect("agent remains");
+            let run = view
+                .get(EntityKind::Run, RUN)
+                .await
+                .expect("read run")
+                .expect("run remains");
+            assert_eq!(task.revision.get(), 2);
+            assert_eq!(agent.revision.get(), 2);
+            assert_eq!(run.revision.get(), 2);
+            assert!(
+                matches!(&task.entity, Entity::Task(task) if task.status == TaskStatus::Cancelled)
+            );
+            assert!(matches!(&agent.entity, Entity::Agent(agent)
+                if agent.status == AgentStatus::Idle && agent.current_task.is_none()));
+            assert!(matches!(&run.entity, Entity::Run(run)
+                if run.status == RunStatus::Cancelled && run.finished_at.is_some()));
+            assert!(view.read_retry(TASK).await.expect("read retry").is_none());
+            assert!(view.read_leases().await.expect("read leases").is_empty());
+            let intents = view
+                .read_pending_intents(0, 10)
+                .await
+                .expect("read stop intents");
+            let [intent] = intents.as_slice() else {
+                panic!("cancellation must store exactly one pending stop: {intents:?}");
+            };
+            assert_eq!(
+                intent.payload,
+                IntentPayload::ProcessStop { run: RUN.into() }
+            );
+            (task, agent, run, intent.clone())
+        }
+
+        #[tokio::test]
+        async fn r37_joined_and_standalone_cancel_agree_after_an_uncertain_commit() {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                compare_uncertain_cancellation(),
+            )
+            .await
+            .expect("R37 cancellation comparison did not finish within 60 seconds");
+        }
+
+        async fn compare_uncertain_cancellation() {
+            let (direct_root, direct, direct_fault) = Box::pin(fixture()).await;
+            let (joined_root, owner, joined_fault) = Box::pin(fixture()).await;
+            let Err(cancel::Error::Store(expected)) =
+                Box::pin(standalone(&direct, direct_fault)).await
+            else {
+                panic!("the standalone R37 writer must lose certainty");
+            };
+            let TaskCancelled::Failed {
+                error,
+                outcome: Some(WriteOutcome::Unknown),
+            } = Box::pin(joined(&owner, Some(joined_fault))).await
+            else {
+                panic!("the joined R37 writer must report an unknown commit");
+            };
+            assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+            let committed = Box::pin(cancelled(&direct.inner.storage)).await;
+            assert_eq!(Box::pin(cancelled(&owner.inner.storage)).await, committed);
+
+            // The legacy and joined keys both retain the real cancellation's answer.
+            let mut replay = Order::from(standalone_request());
+            let seen = Arc::new(Seen::default());
+            replay.seen = Arc::clone(&seen);
+            assert_eq!(
+                Box::pin(direct.inner.lifecycle.cancel_unleased(replay))
+                    .await
+                    .expect("standalone replay settles"),
+                Outcome::Replay
+            );
+            let TaskCancelled::Replayed(reply) = Box::pin(joined(&owner, None)).await else {
+                panic!("the joined key must replay");
+            };
+            assert_eq!(reply.as_deref(), Some("cancelled"));
+            assert_eq!(seen.stored.get(), Some(&reply));
+
+            for (root, runtime) in [(direct_root, direct), (joined_root, owner)] {
+                let mut stop = runtime.stop();
+                assert_eq!(
+                    stop.wait().await.as_ref().expect("the owner stops").failed,
+                    0
+                );
+                let data = Arc::new(
+                    DataDir::acquire(&root.path().join("data"), &holder())
+                        .expect("reopen the stopped fixture"),
+                );
+                let storage = SqliteStorage::open(data, StorageOptions::default())
+                    .expect("open the same SQLite database");
+                assert_eq!(Box::pin(cancelled(&storage)).await, committed);
+                storage.close().await.expect("close the reopened fixture");
+            }
+        }
     }
 
     #[tokio::test]

@@ -1,19 +1,23 @@
 //! Inactive R37 cancellation of a task, with or without a run lease. It signals
 //! nothing: a recorded process is stopped by the `process.stop` intent that the
 //! same transaction writes, which R28 replays after the commit.
-use std::sync::Arc;
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+};
 
 use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
     store::{
         Caller, Entity, EntityKind, Lane, Record, Revision, Storage, StorageExt, StoreError,
-        UnitOfWork,
+        UnitOfWork, WriteWork,
         intents::IntentPayload,
         leases::Lease,
         request_keys::{KeyCheck, RequestScope},
     },
 };
-use orch_domain::{AgentStatus, RunStatus, TaskStatus, can_transition};
+use orch_domain::{AgentStatus, RunStatus, Task, TaskStatus, can_transition};
 
 use super::super::claim_v2;
 use super::{
@@ -38,7 +42,70 @@ pub(crate) enum Outcome {
     KeyConflict,
     ActiveExecution,
     NotCancellable,
+    /// Only an order without a revision finds this: with one, a missing row is
+    /// stale.
+    Missing,
     RecoveryPending,
+}
+
+/// A cancellation as the transaction applies it. An inactive entry hands over
+/// its [`Request`]; the joined route adds what a wire caller brings: maybe no
+/// revision, its own key and reply, and a writer that receipts the unit.
+pub(crate) struct Order {
+    pub(crate) task: String,
+    /// `None` applies to the stored revision, as 1.0 did.
+    pub(crate) revision: Option<Revision>,
+    /// `None` stores no key and replays nothing.
+    pub(crate) key: Option<String>,
+    /// What the key is bound to; `None` takes it over the task and revision.
+    pub(crate) hash: Option<String>,
+    /// `None` is the transaction's own caller.
+    pub(crate) caller: Option<Caller>,
+    /// Words the cancelled task; the key stores it for a replay.
+    pub(crate) result: Encode,
+    /// Commits the unit; `None` is the authority's storage.
+    pub(crate) writer: Option<Writer>,
+    pub(crate) seen: Arc<Seen>,
+}
+
+pub(crate) type Encode = Box<dyn FnOnce(&Task, Revision) -> Result<String, StoreError> + Send>;
+
+pub(crate) type Writer = Arc<
+    dyn Fn(Caller, WriteWork) -> Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a unit read beside its outcome, for a caller that words a reply.
+#[derive(Debug, Default)]
+pub(crate) struct Seen {
+    /// Behind [`Outcome::NotCancellable`].
+    pub(crate) status: OnceLock<TaskStatus>,
+    /// Behind [`Outcome::Replay`].
+    pub(crate) stored: OnceLock<Option<String>>,
+}
+
+impl From<Request> for Order {
+    fn from(request: Request) -> Self {
+        Self {
+            task: request.task,
+            revision: Some(request.revision),
+            key: Some(request.key),
+            hash: None,
+            caller: None,
+            result: Box::new(|_: &Task, _| Ok("cancelled".to_owned())),
+            writer: None,
+            seen: Arc::default(),
+        }
+    }
+}
+
+/// How a unit knows an order: whose it is and which key it answers.
+struct Bound {
+    task: String,
+    revision: Option<Revision>,
+    caller: Caller,
+    key: Option<(RequestScope, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -87,10 +154,70 @@ impl Transaction {
         }
     }
 
-    pub(super) async fn apply(&self, request: Request) -> Result<Outcome, StoreError> {
+    fn bound(&self, order: &Order) -> Result<Bound, StoreError> {
+        let caller = order.caller.clone().unwrap_or_else(|| self.caller.clone());
+        let key = match &order.key {
+            None => None,
+            Some(key) => {
+                let hash = match &order.hash {
+                    Some(hash) => hash.clone(),
+                    None => hash_of(&order.task, order.revision)?,
+                };
+                Some((RequestScope::of(&caller, key)?, hash))
+            }
+        };
+        Ok(Bound {
+            task: order.task.clone(),
+            revision: order.revision,
+            caller,
+            key,
+        })
+    }
+
+    pub(super) async fn apply(&self, request: impl Into<Order>) -> Result<Outcome, StoreError> {
+        let order = request.into();
         self.authority.sample()?;
         let storage = self.authority.storage(&self.caller)?;
-        self.commit_retained(storage.as_ref(), request, None).await
+        self.commit_retained(storage.as_ref(), order, None).await
+    }
+
+    /// What `order`'s key already answers, read in a unit of its own before any
+    /// gate, so that a stored reply outlives the gate's refusals.
+    pub(super) fn answered<'a>(
+        &'a self,
+        order: &Order,
+    ) -> impl Future<Output = Result<Option<Outcome>, StoreError>> + Send + 'a {
+        let bound = self.bound(order);
+        let writer = order.writer.clone();
+        let seen = order.seen.clone();
+        async move {
+            let Bound { caller, key, .. } = bound?;
+            let Some((scope, hash)) = key else {
+                return Ok(None);
+            };
+            self.authority.sample()?;
+            let storage = self.authority.storage(&self.caller)?;
+            let now = self.clock.now_ms();
+            let session = self.authority.session.clone();
+            transact(storage.as_ref(), writer, caller, move |unit| {
+                if unit.get_restart_session()?.as_ref() != Some(&session) {
+                    return Err(StoreError::StaleEpoch);
+                }
+                Ok(match unit.check_request_key(&scope, OP, &hash, now)? {
+                    KeyCheck::Replay(stored) => {
+                        let _ = seen.stored.set(Some(stored));
+                        Some(Outcome::Replay)
+                    }
+                    KeyCheck::ReplayWithoutResult => {
+                        let _ = seen.stored.set(None);
+                        Some(Outcome::Replay)
+                    }
+                    KeyCheck::Mismatch => Some(Outcome::KeyConflict),
+                    KeyCheck::New => None,
+                })
+            })
+            .await
+        }
     }
 
     /// [`Self::apply_retained`] in a task of its own, which keeps `hold` until
@@ -99,12 +226,13 @@ impl Transaction {
     pub(super) async fn apply_owned(
         self: Arc<Self>,
         hold: impl Send + 'static,
-        request: Request,
+        request: impl Into<Order>,
         retained: Option<(Lease, Collector)>,
     ) -> Result<Outcome, StoreError> {
+        let order = request.into();
         joined(tokio::spawn(async move {
             let _hold = hold;
-            self.apply_retained(request, retained).await
+            self.apply_retained(order, retained).await
         }))
         .await
     }
@@ -114,21 +242,23 @@ impl Transaction {
     /// confirm fails the cancel and releases nothing.
     pub(super) async fn apply_retained(
         &self,
-        request: Request,
+        request: impl Into<Order>,
         retained: Option<(Lease, Collector)>,
     ) -> Result<Outcome, StoreError> {
+        let order = request.into();
         let Some((lease, collector)) = retained else {
-            return self.apply(request).await;
+            return self.apply(order).await;
         };
         self.authority.sample()?;
         let storage = self.authority.storage(&self.caller)?;
         // Only a request that would end exactly this run may cut it.
+        let bound = self.bound(&order)?;
         if !self
-            .would_end(storage.as_ref(), &request, lease.clone())
+            .would_end(storage.as_ref(), bound, lease.clone())
             .await?
         {
             let outcome = self
-                .commit_retained(storage.as_ref(), request, Some((lease.clone(), None)))
+                .commit_retained(storage.as_ref(), order, Some((lease.clone(), None)))
                 .await;
             if let Some(cut) = collector.pending_cut() {
                 self.end_cut(storage.as_ref(), lease, cut, &outcome).await;
@@ -151,7 +281,7 @@ impl Transaction {
             }
             self.commit_retained(
                 storage.as_ref(),
-                request,
+                order,
                 Some((lease.clone(), Some(collector.share()))),
             )
             .await
@@ -191,26 +321,30 @@ impl Transaction {
     async fn would_end(
         &self,
         storage: &dyn Storage,
-        request: &Request,
+        bound: Bound,
         lease: Lease,
     ) -> Result<bool, StoreError> {
-        let scope = RequestScope::of(&self.caller, &request.key)?;
-        let hash = hash_of(request)?;
+        let Bound {
+            task: id,
+            revision,
+            caller,
+            key,
+        } = bound;
         let now = self.clock.now_ms();
         let session = self.authority.session.clone();
-        let request = request.clone();
         storage
-            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
-                if unit.get_restart_session()?.as_ref() != Some(&session)
-                    || !matches!(
-                        unit.check_request_key(&scope, OP, &hash, now)?,
-                        KeyCheck::New
-                    )
+            .transaction(caller, Lane::Entities, move |unit| {
+                if unit.get_restart_session()?.as_ref() != Some(&session) {
+                    return Ok(false);
+                }
+                if let Some((scope, hash)) = &key
+                    && !matches!(unit.check_request_key(scope, OP, hash, now)?, KeyCheck::New)
                 {
                     return Ok(false);
                 }
-                let row =
-                    claim_v2::selected(unit, EntityKind::Task, &request.task, request.revision)?;
+                let Some(row) = selected(unit, &id, revision)? else {
+                    return Ok(false);
+                };
                 let Entity::Task(task) = row.entity else {
                     return Err(StoreError::Unrepresentable);
                 };
@@ -219,7 +353,7 @@ impl Transaction {
                 {
                     return Ok(false);
                 }
-                let Some(current) = unit.get_lease(&request.task)? else {
+                let Some(current) = unit.get_lease(&id)? else {
                     return Ok(false);
                 };
                 Ok(same_lease(&current, &lease) && Execution::of(unit, current)?.is_some())
@@ -228,92 +362,163 @@ impl Transaction {
     }
 
     #[cfg(test)]
-    async fn commit(&self, storage: &dyn Storage, request: Request) -> Result<Outcome, StoreError> {
+    async fn commit(
+        &self,
+        storage: &dyn Storage,
+        request: impl Into<Order>,
+    ) -> Result<Outcome, StoreError> {
         self.commit_retained(storage, request, None).await
     }
 
     async fn commit_retained(
         &self,
         storage: &dyn Storage,
-        request: Request,
+        request: impl Into<Order>,
         retained: Option<(Lease, Option<Collector>)>,
     ) -> Result<Outcome, StoreError> {
-        let scope = RequestScope::of(&self.caller, &request.key)?;
-        let hash = hash_of(&request)?;
+        let order = request.into();
+        let Bound {
+            task: id,
+            revision,
+            caller,
+            key,
+        } = self.bound(&order)?;
+        let Order {
+            result,
+            writer,
+            seen,
+            ..
+        } = order;
         let now = self.clock.now_ms();
         let session = self.authority.session.clone();
         #[cfg(test)]
         let admitted = self.admitted.lock().unwrap().take();
-        storage
-            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
-                #[cfg(test)]
-                if let Some((reached, proceed)) = admitted {
-                    let _ = reached.send(());
-                    let _ = proceed.recv_timeout(std::time::Duration::from_secs(10));
-                }
-                if unit.get_restart_session()?.as_ref() != Some(&session) {
-                    return Err(StoreError::StaleEpoch);
-                }
-                match unit.check_request_key(&scope, OP, &hash, now)? {
-                    KeyCheck::Replay(_) | KeyCheck::ReplayWithoutResult => {
+        transact(storage, writer, caller, move |unit| {
+            #[cfg(test)]
+            if let Some((reached, proceed)) = admitted {
+                let _ = reached.send(());
+                let _ = proceed.recv_timeout(std::time::Duration::from_secs(10));
+            }
+            if unit.get_restart_session()?.as_ref() != Some(&session) {
+                return Err(StoreError::StaleEpoch);
+            }
+            if let Some((scope, hash)) = &key {
+                match unit.check_request_key(scope, OP, hash, now)? {
+                    KeyCheck::Replay(stored) => {
+                        let _ = seen.stored.set(Some(stored));
+                        return Ok(Outcome::Replay);
+                    }
+                    KeyCheck::ReplayWithoutResult => {
+                        let _ = seen.stored.set(None);
                         return Ok(Outcome::Replay);
                     }
                     KeyCheck::Mismatch => return Ok(Outcome::KeyConflict),
                     KeyCheck::New => {}
                 }
+            }
 
-                let row =
-                    claim_v2::selected(unit, EntityKind::Task, &request.task, request.revision)?;
-                let Entity::Task(mut task) = row.entity else {
-                    return Err(StoreError::Unrepresentable);
-                };
-                // Expiry does not end a lease, so an expired one still names
-                // the run to end. A running task without a lease, a lease
-                // without a running task, and rows that disagree are custody
-                // that recovery or the run's supervisor settles.
-                let running = task.status == TaskStatus::InProgress;
-                let current = unit.get_lease(&request.task)?;
-                if let Some((expected, collector)) = &retained
-                    && (current
-                        .as_ref()
-                        .is_some_and(|lease| !same_lease(lease, expected))
-                        || (collector.is_some() && current.is_none()))
-                {
-                    return Err(StoreError::StaleEpoch);
-                }
-                let execution = match current {
-                    Some(lease) if running => match Execution::of(unit, lease)? {
-                        Some(execution) => Some(execution),
-                        None => return Ok(Outcome::ActiveExecution),
-                    },
-                    None if !running => None,
-                    _ => return Ok(Outcome::ActiveExecution),
-                };
-                if !can_transition(task.status, TaskStatus::Cancelled) {
-                    return Ok(Outcome::NotCancellable);
-                }
+            let Some(row) = selected(unit, &id, revision)? else {
+                return Ok(Outcome::Missing);
+            };
+            let Entity::Task(mut task) = row.entity else {
+                return Err(StoreError::Unrepresentable);
+            };
+            // Expiry does not end a lease, so an expired one still names
+            // the run to end. A running task without a lease, a lease
+            // without a running task, and rows that disagree are custody
+            // that recovery or the run's supervisor settles.
+            let running = task.status == TaskStatus::InProgress;
+            let current = unit.get_lease(&id)?;
+            if let Some((expected, collector)) = &retained
+                && (current
+                    .as_ref()
+                    .is_some_and(|lease| !same_lease(lease, expected))
+                    || (collector.is_some() && current.is_none()))
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            let execution = match current {
+                Some(lease) if running => match Execution::of(unit, lease)? {
+                    Some(execution) => Some(execution),
+                    None => return Ok(Outcome::ActiveExecution),
+                },
+                None if !running => None,
+                _ => return Ok(Outcome::ActiveExecution),
+            };
+            if !can_transition(task.status, TaskStatus::Cancelled) {
+                let _ = seen.status.set(task.status);
+                return Ok(Outcome::NotCancellable);
+            }
 
-                if let (Some(execution), Some((_, collector))) = (&execution, retained) {
-                    let collector = collector.ok_or(StoreError::StaleEpoch)?;
-                    collector.sample_release(unit, &execution.lease.run)?;
-                }
-                task.status = TaskStatus::Cancelled;
-                task.updated_at = iso_from_epoch_ms(now);
-                unit.update(Entity::Task(task), row.revision)?;
-                unit.delete_retry(&request.task)?;
-                if let Some(execution) = execution {
-                    execution.end(unit, now)?;
-                }
-                unit.store_request_key(&scope, OP, &hash, "cancelled", now)?;
-                Ok(Outcome::Cancelled)
-            })
-            .await
+            if let (Some(execution), Some((_, collector))) = (&execution, retained) {
+                let collector = collector.ok_or(StoreError::StaleEpoch)?;
+                collector.sample_release(unit, &execution.lease.run)?;
+            }
+            task.status = TaskStatus::Cancelled;
+            task.updated_at = iso_from_epoch_ms(now);
+            let written = unit.update(Entity::Task(task), row.revision)?;
+            unit.delete_retry(&id)?;
+            if let Some(execution) = execution {
+                execution.end(unit, now)?;
+            }
+            let Entity::Task(task) = &written.entity else {
+                return Err(StoreError::Unrepresentable);
+            };
+            let reply = result(task, written.revision)?;
+            if let Some((scope, hash)) = &key {
+                unit.store_request_key(scope, OP, hash, &reply, now)?;
+            }
+            Ok(Outcome::Cancelled)
+        })
+        .await
     }
 }
 
-fn hash_of(request: &Request) -> Result<String, StoreError> {
-    let body = serde_json::to_vec(&(&request.task, request.revision))
-        .map_err(|_| StoreError::Unrepresentable)?;
+/// One unit, committed by the order's writer if it brought one.
+async fn transact<T: Send + 'static>(
+    storage: &dyn Storage,
+    writer: Option<Writer>,
+    caller: Caller,
+    work: impl FnOnce(&mut dyn UnitOfWork) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let Some(writer) = writer else {
+        return storage.transaction(caller, Lane::Entities, work).await;
+    };
+    let (reply, value) = tokio::sync::oneshot::channel();
+    writer(
+        caller,
+        Box::new(move |unit| {
+            let _ = reply.send(work(unit)?);
+            Ok(())
+        }),
+    )
+    .await?;
+    value.await.map_err(|_| {
+        StoreError::Backend(orch_core::Error::other(
+            "the cancel writer ran no work".to_owned(),
+        ))
+    })
+}
+
+/// The task row an order names: at its revision, or as stored.
+fn selected(
+    unit: &dyn UnitOfWork,
+    task: &str,
+    revision: Option<Revision>,
+) -> Result<Option<Record>, StoreError> {
+    match revision {
+        Some(revision) => Ok(Some(claim_v2::selected(
+            unit,
+            EntityKind::Task,
+            task,
+            revision,
+        )?)),
+        None => unit.get(EntityKind::Task, task),
+    }
+}
+
+fn hash_of(task: &str, revision: Option<Revision>) -> Result<String, StoreError> {
+    let body = serde_json::to_vec(&(task, revision)).map_err(|_| StoreError::Unrepresentable)?;
     Ok(request_hash(&body))
 }
 

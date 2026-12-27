@@ -1,4 +1,5 @@
 use super::*;
+use crate::scheduler::metrics::OpenTasks;
 use orch_core::{
     RunUsage,
     clock::{Clock, iso_from_epoch_ms},
@@ -173,9 +174,15 @@ fn native_stop_reports_a_retained_owner() {
     with_stop_test_runtime(|| async {
         let root = tempfile::tempdir().unwrap();
         let runtime = open(root.path()).await;
+        assert_last_tick_reads_the_held_sample(&runtime);
         let drain = runtime.shutdown().await;
         assert!(matches!(
             runtime.follow_events(&caller()),
+            Err(NativeReadError::Stopping)
+        ));
+        // With a sample held, the seal is still an error and never `None`.
+        assert!(matches!(
+            runtime.last_tick(&caller()),
             Err(NativeReadError::Stopping)
         ));
         let owner = runtime.owner();
@@ -1558,6 +1565,36 @@ async fn stop_with_parked_verification(
     let report = stop.wait().await.as_ref().unwrap().clone();
     DataDir::acquire(&root.join("data"), &tests::holder()).unwrap();
     report
+}
+
+/// A running owner answers `None` until a tick is held, then a copy of it, to
+/// its own project alone. Nothing records a tick yet, so the private field is
+/// written here, and it stays written.
+fn assert_last_tick_reads_the_held_sample(runtime: &NativeRuntime) {
+    let read = runtime.last_tick(&caller()).expect("the owner is running");
+    assert_eq!(read, None);
+
+    let sample = TickSample {
+        duration: Duration::from_millis(25),
+        open_tasks: OpenTasks::count(&[]),
+    };
+    *runtime
+        .inner
+        .last_tick
+        .lock()
+        .expect("nothing else holds the sample") = Some(sample.clone());
+    for _ in 0..2 {
+        let read = runtime.last_tick(&caller()).expect("the owner is running");
+        assert_eq!(read, Some(sample.clone()));
+    }
+    let other = Caller {
+        project: "other-synthetic-project".into(),
+        ..caller()
+    };
+    assert!(matches!(
+        runtime.last_tick(&other),
+        Err(NativeReadError::NotPermitted)
+    ));
 }
 
 async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
