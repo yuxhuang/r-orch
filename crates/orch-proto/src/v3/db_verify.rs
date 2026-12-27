@@ -381,6 +381,11 @@ impl DbVerifyResult {
         })
     }
 
+    /// The options echoed by the verifier for the report's request.
+    pub fn requested(&self) -> DbVerifyArgs {
+        self.requested
+    }
+
     pub fn checks(&self) -> Checks {
         self.checks
     }

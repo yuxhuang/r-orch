@@ -5,6 +5,8 @@ use orch_proto::v3::db_prune::DbPruneFrame;
 use orch_proto::v3::db_query::{DbQueryFrame, DbQueryRequest, MAX_STATEMENT_BYTES};
 use std::num::NonZeroU64;
 
+mod status_verify;
+
 /// The group as registration would mount it, without registering it.
 #[derive(Debug, Parser)]
 struct Harness {
@@ -33,6 +35,7 @@ fn human(args: &[&str], result: &str) -> Result<String, ErrorBody> {
     parse(args)
         .unwrap()
         .render(&raw(result), &Styles::plain(), None)
+        .map(|output| output.stdout)
 }
 
 #[test]
@@ -229,7 +232,8 @@ fn structured_output_is_the_typed_result() {
             let output = command
                 .render(&raw(result), &Styles::plain(), Some(format))
                 .unwrap();
-            let back: serde_json::Value = serde_yaml_ng::from_str(&output).unwrap();
+            assert_eq!(output.exit_code, 0);
+            let back: serde_json::Value = serde_yaml_ng::from_str(&output.stdout).unwrap();
             assert_eq!(
                 back,
                 serde_json::from_str::<serde_json::Value>(result).unwrap(),
@@ -285,6 +289,7 @@ fn no_format_writes_a_control_of_outside_text_to_the_terminal() {
                 command
                     .render(&raw(&result.to_string()), &Styles::plain(), format)
                     .unwrap()
+                    .stdout
             };
             let output = render(expected.clone());
             // A newline is the layout's own, so the text must add no line.
