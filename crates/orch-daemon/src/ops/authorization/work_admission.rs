@@ -13,7 +13,7 @@
 
 use orch_core::store::StoreError;
 use orch_core::store::attention::DiskSubject;
-use orch_engine::disk_floor::{FilesystemSpace, below_disk_floor};
+use orch_engine::disk_floor::{FilesystemSpace, floor_bytes};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
 
@@ -26,26 +26,40 @@ pub(crate) fn adds_work(request: &Request) -> bool {
 }
 
 /// Why new work is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Shortage {
     /// A filesystem is under its floor.
+    #[error("free disk space is below the floor")]
     BelowFloor,
     /// A filesystem could not be measured, so nothing is known to be free.
+    #[error("free disk space cannot be measured")]
     Unmeasured,
 }
 
 impl Shortage {
-    /// The public refusal, with no path, size or measurement error in it.
-    /// `execution` is what the caller can prove.
-    pub(crate) fn error(self, execution: Execution) -> ErrorBody {
-        let (code, message) = match self {
-            Self::BelowFloor => (
-                ErrorCode::QuotaExceeded,
-                "free disk space is below the floor",
-            ),
-            Self::Unmeasured => (ErrorCode::General, "free disk space cannot be measured"),
+    /// The public refusal after absence of effects or rollback is proven.
+    pub(crate) fn error(self) -> ErrorBody {
+        let code = match self {
+            Self::BelowFloor => ErrorCode::QuotaExceeded,
+            Self::Unmeasured => ErrorCode::General,
         };
-        ErrorBody::new(code, message, execution)
+        ErrorBody::new(code, &self.to_string(), Execution::NotExecuted)
+    }
+
+    /// Carry the typed refusal through the storage port's error channel.
+    pub(crate) fn into_store_error(self) -> StoreError {
+        StoreError::Backend(orch_core::Error::Io {
+            context: self.to_string(),
+            path: None,
+            source: std::io::Error::other(self),
+        })
+    }
+
+    pub(crate) fn from_store_error(error: &StoreError) -> Option<Self> {
+        let StoreError::Backend(orch_core::Error::Io { source, .. }) = error else {
+            return None;
+        };
+        source.get_ref()?.downcast_ref::<Self>().copied()
     }
 }
 
@@ -55,18 +69,22 @@ pub(crate) async fn measure(
     project: &str,
     mut sample: impl AsyncFnMut(DiskSubject) -> Result<FilesystemSpace, StoreError>,
 ) -> Result<(), Shortage> {
-    let data = sample(DiskSubject::DataDirectory)
-        .await
-        .map_err(|_| Shortage::Unmeasured)?;
+    let data = sample(DiskSubject::DataDirectory).await;
     let workspaces = sample(DiskSubject::ProjectWorkspaces {
         project: project.to_owned(),
     })
-    .await
-    .map_err(|_| Shortage::Unmeasured)?;
-    if below_disk_floor(data, workspaces) {
+    .await;
+    let classifications = [data, workspaces].map(|observation| match observation {
+        Ok(space) if space.available_bytes < floor_bytes(space.total_bytes) => {
+            Err(Shortage::BelowFloor)
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(Shortage::Unmeasured),
+    });
+    if classifications.contains(&Err(Shortage::BelowFloor)) {
         return Err(Shortage::BelowFloor);
     }
-    Ok(())
+    classifications.into_iter().collect()
 }
 
 #[cfg(test)]

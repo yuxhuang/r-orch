@@ -191,6 +191,45 @@ fn assert_unmeasured<T: std::fmt::Debug>(result: Result<T, ErrorBody>, what: &st
     );
 }
 
+fn low_and_unmeasured(short: FilesystemSpace) -> [Disks; 2] {
+    [
+        Disks {
+            data: Some(short),
+            workspaces: None,
+        },
+        Disks {
+            data: None,
+            workspaces: Some(short),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn a_proven_shortage_wins_over_a_failed_measurement_for_fresh_keys() {
+    let (storage, _root) = sqlite();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut case = 0;
+    for (op, args) in &NEW_WORK[..2] {
+        for short in [low(), space(LARGE_FLOOR - 1, LARGE_TOTAL)] {
+            for disks in low_and_unmeasured(short) {
+                case += 1;
+                let tag = format!("{case:04}");
+                let request = frame(op, args, &tag);
+
+                assert_below_floor(change(&storage, &request, disks, &runs, &tag).await, op);
+                assert_eq!(runs.load(Ordering::SeqCst), 0);
+                assert!(!stored(&storage, &tag).await);
+
+                let retried = change(&storage, &request, Disks::both(healthy()), &runs, &tag)
+                    .await
+                    .unwrap();
+                assert_eq!(retried, Executed::Applied(format!(r#""{tag}""#)));
+                assert_eq!(runs.swap(0, Ordering::SeqCst), 1);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn new_work_under_either_floor_is_refused_before_any_effect() {
     let (storage, _root) = sqlite();
@@ -263,6 +302,7 @@ async fn new_work_is_refused_when_a_filesystem_cannot_be_measured() {
     let (storage, _root) = sqlite();
     let runs = Arc::new(AtomicUsize::new(0));
     let both = Disks::both(healthy());
+    let request = frame("task.create", r#"{"title":"synthetic"}"#, "0001");
     for (which, disks) in [
         ("data", Disks { data: None, ..both }),
         (
@@ -273,7 +313,6 @@ async fn new_work_is_refused_when_a_filesystem_cannot_be_measured() {
             },
         ),
     ] {
-        let request = frame("task.create", r#"{"title":"synthetic"}"#, "0001");
         // The whole body is compared, so no probe text or path is in it.
         assert_unmeasured(
             change(&storage, &request, disks, &runs, "effect").await,
@@ -282,6 +321,9 @@ async fn new_work_is_refused_when_a_filesystem_cannot_be_measured() {
     }
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert!(!stored(&storage, "effect").await);
+    let retried = change(&storage, &request, both, &runs, "effect").await;
+    assert_eq!(retried, Ok(Executed::Applied(r#""effect""#.into())));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -438,6 +480,12 @@ async fn attachment_staging_opens_only_above_both_floors() {
         ] {
             let refused = stage(owner(PROJECT), &request, disks.sample(), &opened).await;
             assert_below_floor(refused, "staging");
+        }
+    }
+    for short in [low(), space(LARGE_FLOOR - 1, LARGE_TOTAL)] {
+        for disks in low_and_unmeasured(short) {
+            let refused = stage(owner(PROJECT), &request, disks.sample(), &opened).await;
+            assert_below_floor(refused, "staging with one failed measurement");
         }
     }
     let unknown = Disks {
