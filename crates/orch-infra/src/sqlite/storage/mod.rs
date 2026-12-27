@@ -28,6 +28,7 @@ mod page_tests;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
+mod project_source;
 mod prune;
 #[cfg(test)]
 mod prune_tests;

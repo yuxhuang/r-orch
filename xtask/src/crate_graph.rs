@@ -185,6 +185,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
         "cfg(test) daily event prune fixtures use a locked data directory and SQLite commit faults",
     ),
     (
+        "container/assembly/saved_dispatch.rs",
+        "inactive assembly binds the saved dispatch port to SQLite; cfg(test) fixtures open \
+         separate locked databases and verify refusal on a damaged row",
+    ),
+    (
         "container/assembly/sweep.rs",
         "inactive assembly binds the blob sweep job to SqliteStorage",
     ),

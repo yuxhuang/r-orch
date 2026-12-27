@@ -3288,6 +3288,7 @@ mod restart_debt_tests {
 }
 
 mod retention;
+mod saved_dispatch;
 mod saved_off;
 mod start_check;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]

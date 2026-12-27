@@ -230,8 +230,27 @@ impl ConfinedDir {
 
     pub fn open_dir(&self, name: impl AsRef<OsStr>) -> Result<Self> {
         let name = name.as_ref();
+        self.open_dir_if_present(name)?
+            .ok_or_else(|| error(name, nix::errno::Errno::ENOENT))
+    }
+
+    /// Open one directory without following links. Only a missing name at
+    /// open is `Ok(None)`; failures checking the opened descriptor are errors.
+    pub fn open_dir_if_present(&self, name: impl AsRef<OsStr>) -> Result<Option<Self>> {
+        self.open_dir_if_present_with(
+            name.as_ref(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_dir_if_present_with(
+        &self,
+        name: &OsStr,
+        #[cfg(test)] metadata_failure: Option<nix::errno::Errno>,
+    ) -> Result<Option<Self>> {
         component(name)?;
-        let fd = openat(
+        let fd = match openat(
             &self.file,
             name,
             OFlag::O_RDONLY
@@ -240,15 +259,24 @@ impl ConfinedDir {
                 | OFlag::O_CLOEXEC
                 | OFlag::O_NOCTTY,
             Mode::empty(),
-        )
-        .map_err(|e| error(name, e))?;
-        let stat = fstat(&fd).map_err(io::Error::from)?;
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(e) => return Err(error(name, e)),
+        };
+        let stat = fstat(&fd);
+        #[cfg(test)]
+        let stat = match metadata_failure {
+            Some(e) => Err(e),
+            None => stat,
+        };
+        let stat = stat.map_err(io::Error::from)?;
         if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFDIR {
             return Err(ConfinedError::WrongType(name.to_owned()));
         }
-        Ok(Self {
+        Ok(Some(Self {
             file: File::from(fd),
-        })
+        }))
     }
 
     /// Check that this held parent lists the exact name and that its no-follow
@@ -2191,6 +2219,27 @@ mod tests {
             ),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn optional_directory_open_distinguishes_missing_name_from_metadata_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        std::fs::create_dir(root.path().join("child")).unwrap();
+        let fault = Some(nix::errno::Errno::ENOENT);
+        assert!(matches!(
+            parent.open_dir_if_present_with(OsStr::new("absent"), fault),
+            Ok(None)
+        ));
+        assert!(matches!(
+            parent.open_dir("absent"),
+            Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(nix::errno::Errno::ENOENT as i32)
+        ));
+        assert!(matches!(
+            parent.open_dir_if_present_with(OsStr::new("child"), fault),
+            Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(nix::errno::Errno::ENOENT as i32)
+        ));
+        assert!(parent.open_dir_if_present("child").unwrap().is_some());
     }
 
     #[cfg(target_os = "linux")]

@@ -42,7 +42,7 @@ pub struct StartupDispatch {
     pub reason: DispatchReason,
 }
 
-/// Where the effective dispatch setting is kept. Nothing implements it yet.
+/// Where the effective dispatch setting is kept.
 #[async_trait]
 pub trait SavedDispatch: Send + Sync {
     /// `None` when no setting was ever saved.

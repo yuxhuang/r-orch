@@ -1,12 +1,14 @@
 //! Whether a project directory other than the recorded one is a move or a copy
-//! (spec R34). The caller supplies the confined recorded directory and records
-//! an adopted path.
+//! (spec R34). The inactive start helper records an adopted path in SQLite.
 
+use orch_core::store::{Caller, StoreError};
 use orch_infra::data_dir::confined::{self, ConfinedDir, ConfinedError, FileAccess};
 use orch_infra::data_dir::paths::validate_project_id;
+use orch_infra::sqlite::SqliteStorage;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// What the caller found at `.orch-project` in the recorded directory, read as
 /// spec R107 says.
@@ -115,14 +117,253 @@ pub(crate) fn classify_relocation(
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RecordRelocationError {
+    #[error(transparent)]
+    Refused(#[from] RelocationRefused),
+    #[error(transparent)]
+    Storage(#[from] StoreError),
+}
+
+/// The caller holds the project and data ownership locks and has verified the
+/// current canonical directory and its pointer for `caller.project`.
+pub(crate) async fn record_relocation(
+    storage: &SqliteStorage,
+    caller: Caller,
+    current: &Path,
+) -> Result<Relocation, RecordRelocationError> {
+    record_relocation_with(storage, caller, current, |dir, name| {
+        dir.open_dir_if_present(name)
+    })
+    .await
+}
+
+async fn record_relocation_with(
+    storage: &SqliteStorage,
+    caller: Caller,
+    current: &Path,
+    open_dir: impl Fn(&ConfinedDir, &OsStr) -> confined::Result<Option<ConfinedDir>>,
+) -> Result<Relocation, RecordRelocationError> {
+    let (recorded, revision) = storage.recorded_project_directory(caller.clone()).await?;
+    if recorded == current {
+        return Ok(Relocation::Unchanged);
+    }
+    let pointer = observe_at_recorded_path(&recorded, open_dir);
+    let decision = classify_relocation(&caller.project, &recorded, current, pointer)?;
+    if decision == Relocation::Moved {
+        storage
+            .record_project_move(caller, &recorded, revision, current)
+            .await?;
+    }
+    Ok(decision)
+}
+
+fn observe_at_recorded_path(
+    path: &Path,
+    open_dir: impl Fn(&ConfinedDir, &OsStr) -> confined::Result<Option<ConfinedDir>>,
+) -> RecordedPointer {
+    let open = || {
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir) {
+            return Err(ConfinedError::InvalidName(path.as_os_str().to_owned()));
+        }
+        // Walk from a held root without following a replacement symlink in
+        // any component of the previously canonical path.
+        let mut dir = ConfinedDir::open(Path::new("/"))?;
+        for part in parts {
+            let Some(child) = open_dir(&dir, part.as_os_str())? else {
+                return Ok(None);
+            };
+            dir = child;
+        }
+        Ok(Some(dir))
+    };
+    match open() {
+        Ok(Some(dir)) => observe_recorded_pointer(&dir),
+        Ok(None) => RecordedPointer::Absent,
+        Err(ConfinedError::Io(error)) => RecordedPointer::Indeterminate(error.kind()),
+        Err(_) => RecordedPointer::Indeterminate(io::ErrorKind::InvalidData),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_core::store::Principal;
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::StorageOptions;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Arc;
 
     const RECORDED: &str = "/synthetic/recorded";
     const CURRENT: &str = "/synthetic/current";
+
+    struct InitFixture {
+        _root: tempfile::TempDir,
+        data: Arc<DataDir>,
+        recorded: PathBuf,
+        current: PathBuf,
+        caller: Caller,
+    }
+
+    impl InitFixture {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let canonical = root.path().canonicalize().unwrap();
+            let recorded = canonical.join("recorded");
+            let current = canonical.join("current");
+            fs::create_dir(&recorded).unwrap();
+            fs::write(recorded.join(".orch-project"), b"prj_one\n").unwrap();
+            let caller = Caller {
+                project: "prj_one".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            };
+            let data = DataDir::acquire(
+                &canonical.join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .unwrap();
+            SqliteStorage::seed_relocation_fixture(&data, &caller.project, &recorded).unwrap();
+            Self {
+                _root: root,
+                data: Arc::new(data),
+                recorded,
+                current,
+                caller,
+            }
+        }
+
+        fn open(&self) -> SqliteStorage {
+            SqliteStorage::open(self.data.clone(), StorageOptions::default()).unwrap()
+        }
+
+        async fn assert_record(&self, storage: &SqliteStorage, path: &Path, revision: i64) {
+            let stored = storage
+                .recorded_project_directory(self.caller.clone())
+                .await
+                .unwrap();
+            assert_eq!(stored, (path.to_path_buf(), revision));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_move_survives_reopen_and_is_recorded_once() {
+        let f = InitFixture::new();
+        let storage = f.open();
+        f.assert_record(&storage, &f.recorded, 1).await;
+        fs::rename(&f.recorded, &f.current).unwrap();
+        assert_eq!(
+            record_relocation(&storage, f.caller.clone(), &f.current)
+                .await
+                .unwrap(),
+            Relocation::Moved
+        );
+        f.assert_record(&storage, &f.current, 2).await;
+        storage.close().await.unwrap();
+        let reopened = f.open();
+        assert_eq!(
+            record_relocation(&reopened, f.caller.clone(), &f.current)
+                .await
+                .unwrap(),
+            Relocation::Unchanged
+        );
+        f.assert_record(&reopened, &f.current, 2).await;
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_metadata_not_found_refuses_and_preserves_the_init_record() {
+        let f = InitFixture::new();
+        let storage = f.open();
+        f.assert_record(&storage, &f.recorded, 1).await;
+        fs::create_dir(&f.current).unwrap();
+        fs::write(f.current.join(".orch-project"), b"prj_one\n").unwrap();
+        let error = record_relocation_with(&storage, f.caller.clone(), &f.current, |dir, name| {
+            let child = dir.open_dir_if_present(name)?;
+            if name == f.recorded.file_name().unwrap() {
+                assert!(child.is_some());
+                // Model the error the confined opener returns after a successful name open.
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
+            Ok(child)
+        })
+        .await
+        .unwrap_err();
+        let expected = RelocationRefused::Indeterminate {
+            recorded: f.recorded.clone(),
+            current: f.current.clone(),
+            kind: io::ErrorKind::NotFound,
+        };
+        assert!(matches!(error, RecordRelocationError::Refused(actual) if actual == expected));
+        f.assert_record(&storage, &f.recorded, 1).await;
+        storage.close().await.unwrap();
+        let reopened = f.open();
+        f.assert_record(&reopened, &f.recorded, 1).await;
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_and_indeterminate_refusals_preserve_the_init_record() {
+        for copy in [true, false] {
+            let f = InitFixture::new();
+            let storage = f.open();
+            f.assert_record(&storage, &f.recorded, 1).await;
+            fs::create_dir(&f.current).unwrap();
+            fs::write(f.current.join(".orch-project"), b"prj_one\n").unwrap();
+            if !copy {
+                fs::write(f.recorded.join(".orch-project"), b"malformed pointer\n").unwrap();
+            }
+            let error = record_relocation(&storage, f.caller.clone(), &f.current)
+                .await
+                .unwrap_err();
+            let expected = if copy {
+                RelocationRefused::Copied {
+                    recorded: f.recorded.clone(),
+                    current: f.current.clone(),
+                }
+            } else {
+                RelocationRefused::Indeterminate {
+                    recorded: f.recorded.clone(),
+                    current: f.current.clone(),
+                    kind: io::ErrorKind::InvalidData,
+                }
+            };
+            assert!(matches!(error, RecordRelocationError::Refused(actual) if actual == expected));
+            f.assert_record(&storage, &f.recorded, 1).await;
+            storage.close().await.unwrap();
+            let reopened = f.open();
+            f.assert_record(&reopened, &f.recorded, 1).await;
+            reopened.close().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missing_recorded_directory_and_a_linked_ancestor_are_distinct() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let target = root.join("target");
+        let linked = root.join("linked");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &linked).unwrap();
+        let open_dir = |dir: &ConfinedDir, name: &OsStr| dir.open_dir_if_present(name);
+        assert_eq!(
+            observe_at_recorded_path(&root.join("absent"), open_dir),
+            RecordedPointer::Absent
+        );
+        assert!(matches!(
+            observe_at_recorded_path(&linked.join("absent"), open_dir),
+            RecordedPointer::Indeterminate(_)
+        ));
+    }
 
     fn classify(pointer: RecordedPointer) -> Result<Relocation, RelocationRefused> {
         classify_relocation("prj_one", Path::new(RECORDED), Path::new(CURRENT), pointer)
