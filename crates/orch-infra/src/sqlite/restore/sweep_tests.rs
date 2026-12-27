@@ -100,6 +100,27 @@ impl Lived {
     }
 }
 
+#[test]
+fn ordinary_sweep_leaves_archive_recovery_even_when_it_removes_restore_staging() {
+    let fixture = Lived::new();
+    let root = fixture.root();
+    let archive = root.join("archive-recovery");
+    directories(&[archive.join("input"), root.join(STAGED[0])]);
+    file(archive.join("input/orch.db"), "invented extracted bytes");
+    file(archive.join("record.json"), "invented recovery record");
+    let before = snapshot(&archive);
+
+    assert_eq!(
+        sweep(&fixture.data).expect("sweep unmarked restore staging"),
+        Swept {
+            staging: 1,
+            ..Swept::default()
+        }
+    );
+    assert!(!root.join(STAGED[0]).exists());
+    assert_eq!(snapshot(&archive), before);
+}
+
 /// R138's two rows before the marker: whatever staging and the swap leave when
 /// they stop there, one sweep gives back the data directory they started from.
 #[tokio::test]

@@ -30,8 +30,6 @@ use std::io;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
     Backup,
-    /// An export carries no workspace, so it owns none that already stands.
-    Export,
 }
 
 /// How the owner can agree to a restore (R78).
@@ -91,10 +89,10 @@ fn is_task_id(id: &str) -> bool {
 ///
 /// R117's fold key (`A` to `Z` read as `a` to `z`) is only ever compared. Two
 /// ids of one key are refused, and so is a name with a task's key that the task
-/// may not own: for a backup any spelling but the id itself, for an export any.
+/// may not own: any spelling other than the id itself.
 pub(super) fn owned_workspaces(
     orchestry: &ConfinedDir,
-    source: Source,
+    Source::Backup: Source,
     task_ids: &[String],
 ) -> Result<Vec<String>, Refusal> {
     let mut tasks = BTreeMap::new();
@@ -118,7 +116,7 @@ pub(super) fn owned_workspaces(
         let Some(&id) = tasks.get(&name.to_ascii_lowercase()) else {
             continue;
         };
-        if source == Source::Export || name != id {
+        if name != id {
             return Err(Refusal::WorkspaceAlias {
                 task: id.clone(),
                 entry: name.to_owned(),
@@ -419,10 +417,6 @@ mod tests {
             };
             assert_eq!([first.as_str(), second.as_str()], pair);
             assert!(steps.is_empty());
-            assert!(matches!(
-                owned_workspaces(&project.orchestry, Source::Export, &ids(&pair)),
-                Err(Refusal::IdAlias(..))
-            ));
             assert_eq!(project.snapshot(), before);
         }
     }
@@ -453,24 +447,12 @@ mod tests {
     }
 
     #[test]
-    fn an_export_owns_no_directory_that_already_stands() {
-        for present in ["tsk_case", "tsk_Case"] {
-            let project = Project::new();
-            project.sealed(present);
-            let before = project.snapshot();
-            let result = owned_workspaces(&project.orchestry, Source::Export, &ids(&["tsk_case"]));
-            assert!(
-                matches!(result, Err(Refusal::WorkspaceAlias { ref entry, .. }) if entry == present),
-                "{present}"
-            );
-            assert_eq!(project.snapshot(), before);
-            project.unseal(present);
-        }
+    fn backup_ignores_a_workspace_that_no_task_owns() {
         let project = Project::new();
         project.sealed("tsk_gone");
         let before = project.snapshot();
-        let owned = owned_workspaces(&project.orchestry, Source::Export, &ids(&["tsk_case"]));
-        assert!(owned.unwrap().is_empty());
+        let owned = owned_workspaces(&project.orchestry, Source::Backup, &ids(&["tsk_case"]));
+        assert!(owned.expect("unowned workspaces are ignored").is_empty());
         assert_eq!(project.snapshot(), before);
         project.unseal("tsk_gone");
     }
