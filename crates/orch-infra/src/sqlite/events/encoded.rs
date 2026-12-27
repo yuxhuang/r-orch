@@ -1,5 +1,52 @@
 use super::*;
+use std::borrow::Cow;
 use std::io::Write;
+
+/// One numbered event with its secret values masked in `data`
+/// (`storage::redact`): the form that custody and the producer hold.
+///
+/// [`MaskedEvent::mask`] is the only way to make one and it gives no mutable
+/// access, so what holds one never masks it again. The importer does not use
+/// it: it encodes the event as 1.0 wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaskedEvent(SequencedEvent);
+
+impl MaskedEvent {
+    /// Takes the event over. An event without a secret is moved as it is, with
+    /// its allocations; otherwise the masked copy replaces it.
+    pub fn mask(row: SequencedEvent) -> Self {
+        #[cfg(test)]
+        MASKED.with(|n| n.set(n.get() + 1));
+        let SequencedEvent { seq, event } = row;
+        let masked = match redact_event(&event) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(masked) => Some(masked),
+        };
+        Self(SequencedEvent {
+            seq,
+            event: masked.unwrap_or(event),
+        })
+    }
+}
+
+impl std::ops::Deref for MaskedEvent {
+    type Target = SequencedEvent;
+
+    fn deref(&self) -> &SequencedEvent {
+        &self.0
+    }
+}
+
+/// Events masked into a [`MaskedEvent`] on this thread since it started.
+#[cfg(test)]
+pub(super) fn masked_events() -> usize {
+    MASKED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    static MASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug)]
 pub(in crate::sqlite) struct EncodedEvent {

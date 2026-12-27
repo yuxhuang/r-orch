@@ -23,8 +23,10 @@
 //!
 //! Stored form: `payload` is the whole `RunEvent` JSON through 64 KiB, then
 //! a tagged blob reference. A new event has its secret values masked in `data`
-//! (`storage::redact`) before it is encoded and sized; an imported one is kept
-//! as it was. Reads return the original timestamp string and the stored data.
+//! (`storage::redact`) before it is encoded and sized: custody and the producer
+//! hold it as a `MaskedEvent`, and the unit-of-work append masks as it encodes.
+//! An imported event is kept as it was. Reads return the original timestamp
+//! string and the stored data.
 //! `type` repeats the event type for queries and is checked against the payload
 //! on every read.
 //! `at` is the timestamp in UTC milliseconds, or 0 when it is not an RFC 3339
@@ -45,7 +47,6 @@ use orch_core::store::events::{AppendResult, EventGap, PruneResult, SequencedEve
 use orch_core::store::{Caller, Principal, StoreError};
 use orch_domain::{RunEvent, RunEventType};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::borrow::Cow;
 
 /// The most rows a read, a tail or a prune handles in one call (the port's bound).
 pub(super) const MAX_ROWS: usize = 1_000;
@@ -457,24 +458,6 @@ fn encode(event: &RunEvent) -> Result<(i64, &'static str, String)> {
     Ok((at, event.event_type.as_str(), payload))
 }
 
-/// `EncodedEvent::encode` for a new event: secret values are taken out before
-/// it is encoded, so that what is counted against `limit` and by the caller is
-/// what is stored. The event handed over stays as it is, so each encoding starts
-/// from it and none masks an already masked value. The importer does not come
-/// here: it encodes with `EncodedEvent::encode`, which keeps the 1.0 bytes.
-fn encode_masked(row: &SequencedEvent, limit: usize) -> Option<encoded::EncodedEvent> {
-    match redact_event(&row.event) {
-        Cow::Borrowed(_) => encoded::EncodedEvent::encode(row, limit),
-        Cow::Owned(event) => encoded::EncodedEvent::encode(
-            &SequencedEvent {
-                seq: row.seq,
-                event,
-            },
-            limit,
-        ),
-    }
-}
-
 const BLOB_TAG: &str = "orch.event.blob.v1";
 
 fn stored_payload(
@@ -638,6 +621,7 @@ pub(in crate::sqlite) mod tail_bytes;
 
 pub(super) use adapter::execution;
 pub use custody::{CustodyClaim, CustodyOwner, RefusedRows};
+pub use encoded::MaskedEvent;
 pub use producer::{
     EventBatch, EventProducer, EventProducerOptions, ProducerHeld, Rejected, Submission,
     SubmitFailure, TransactionReport,
@@ -648,7 +632,8 @@ mod masking_tests {
     //! Secret values in new run events, on the real storage. Every value here is
     //! invented.
 
-    use super::producer::accounted_bytes;
+    use super::encoded::masked_events;
+    use super::producer::{accounted_bytes, encoded_events};
     use super::*;
     use crate::data_dir::{DataDir, Holder, LockKind};
     use crate::import::{ImportBatch, ImportEvent, ImportEventBatch, ImportRow};
@@ -656,9 +641,10 @@ mod masking_tests {
         ConnectionRole, SqliteStorage, StorageOptions, Synchronous, migrations, open_connection,
     };
     use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
-    use orch_core::store::{ConfigEntry, Entity, Lane, StorageExt};
+    use orch_core::store::{ConfigEntry, Entity, Lane, Storage, StorageExt};
     use serde_json::{Value, json};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const INLINE: usize = crate::blob::INLINE_TEXT_MAX_BYTES;
 
@@ -724,7 +710,7 @@ mod masking_tests {
             run: lease.run.clone(),
             lineage: lease.lineage.clone(),
             epoch: lease.epoch,
-            events,
+            events: events.into_iter().map(MaskedEvent::mask).collect(),
         }
     }
 
@@ -833,10 +819,12 @@ mod masking_tests {
             .unwrap();
         assert_eq!(claim.number(), Some(1));
         let long = "m".repeat(5 * 1024 * 1024);
+        let masked = masked_events();
         claim
             .rows(vec![row(1, json!({ "password": long }))])
             .unwrap();
         claim.settled().await.unwrap();
+        assert_eq!(masked_events() - masked, 1, "sized and submitted as one");
         storage.close().await.unwrap();
         let (rows, blobs) = stored(&data);
         assert_eq!(rows.len(), 1, "the event became a gap");
@@ -941,6 +929,171 @@ mod masking_tests {
         producer.close().await;
         storage.close().await.unwrap();
         assert_eq!(stored(&data), before);
+    }
+
+    #[test]
+    fn a_clean_event_keeps_its_allocations_when_it_is_prepared() {
+        let clean = row(1, json!({"text": "nothing to hide"}));
+        let held = clean.event.data["text"].as_str().unwrap().as_ptr();
+        let prepared = MaskedEvent::mask(clean);
+        assert_eq!(prepared.event.data["text"].as_str().unwrap().as_ptr(), held);
+        let prepared = MaskedEvent::mask(row(2, secret_data()));
+        assert_eq!((prepared.seq, &prepared.event.data), (2, &masked_data()));
+    }
+
+    /// A row that masking shrinks from 1 MiB, then a large one with nothing to
+    /// mask.
+    fn shrinking_then_large(lease: &Lease) -> EventBatch {
+        let long = "m".repeat(1024 * 1024);
+        let pad = "x".repeat(1024 * 1024);
+        batch(
+            lease,
+            vec![
+                row(1, json!({ "password": long })),
+                row(2, json!({ "pad": pad })),
+            ],
+        )
+    }
+
+    /// Where the events of that batch and their strings are.
+    fn allocations(batch: &EventBatch) -> (*const MaskedEvent, *const u8, *const u8) {
+        let text = |index: usize, name: &str| {
+            let data = &batch.events[index].event.data;
+            data[name].as_str().unwrap().as_ptr()
+        };
+        (batch.events.as_ptr(), text(0, "password"), text(1, "pad"))
+    }
+
+    /// The free bytes hold the shrunk row and not the large one beside it. The
+    /// walk ends there, and the batch comes back as it was prepared.
+    #[tokio::test]
+    async fn a_batch_that_can_never_fit_or_finds_intake_closed_comes_back_as_prepared() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let prepared = shrinking_then_large(&lease);
+        let first = serde_json::to_string(&prepared.events[0].event)
+            .unwrap()
+            .len();
+        let producer = EventProducer::new(
+            storage.clone(),
+            EventProducerOptions {
+                byte_limit: prepared.fixed_bytes() + first + 16,
+                ..EventProducerOptions::default()
+            },
+        );
+        let held = allocations(&prepared);
+        let (masked, encoded) = (masked_events(), encoded_events());
+        let Err(Rejected::TooLarge(returned)) = producer.submit(prepared) else {
+            panic!("the large row cannot fit")
+        };
+        assert_eq!(encoded_events() - encoded, 2);
+        assert_eq!(allocations(&returned), held);
+        assert_eq!(producer.retained(), (0, 0, 0));
+
+        assert!(
+            producer
+                .close_by(Instant::now() + Duration::from_secs(20))
+                .await
+        );
+        let Err(Rejected::Closed(returned, _)) = producer.submit(*returned) else {
+            panic!("intake is closed")
+        };
+        assert_eq!(allocations(&returned), held);
+        assert_eq!(masked_events(), masked, "submission does not mask");
+        storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_refusal_comes_back_as_prepared_and_is_admitted_later() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let lead = batch(&lease, vec![]);
+        let prepared = shrinking_then_large(&lease);
+        let producer = EventProducer::new(
+            storage.clone(),
+            EventProducerOptions {
+                byte_limit: accounted_bytes(&lead) + accounted_bytes(&prepared) - 1,
+                ..EventProducerOptions::default()
+            },
+        );
+        let held = allocations(&prepared);
+        let masked = masked_events();
+        // Nothing is awaited between the two, so the lead is still charged.
+        let lead = producer.submit(lead).unwrap();
+        let Err(Rejected::Full(returned)) = producer.submit(prepared) else {
+            panic!("one byte short beside the lead")
+        };
+        assert_eq!(allocations(&returned), held);
+        lead.await.unwrap();
+        let receipt = producer.submit(*returned).unwrap().await.unwrap();
+        assert_eq!(receipt.stored, 2);
+        assert_eq!(masked_events(), masked, "submission does not mask");
+        producer.close().await;
+        storage.close().await.unwrap();
+        let (rows, _) = stored(&data);
+        assert!(!rows[0].1.contains("mmmm"));
+    }
+
+    fn blob_root(data: &DataDir) -> std::path::PathBuf {
+        data.database_path().parent().unwrap().join("blobs")
+    }
+
+    /// The files under the blob store.
+    fn blob_files(data: &DataDir) -> usize {
+        fn count(directory: &std::path::Path) -> usize {
+            std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() { count(&path) } else { 1 }
+                })
+                .sum()
+        }
+        count(&blob_root(data))
+    }
+
+    /// The whole blob is the masked event, and another body under its number
+    /// changes nothing and publishes nothing, through either writer.
+    #[tokio::test]
+    async fn a_changed_replay_keeps_the_masked_blob_and_publishes_no_other() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let body = |password: &str, pad: &str| {
+            row(1, json!({"password": password, "pad": pad.repeat(INLINE)}))
+        };
+        let expected = body("[redacted]", "x");
+        append(&storage, &lease, vec![body("made-up-value-0001", "x")]).await;
+
+        let before = (stored(&data), blob_files(&data));
+        let tag: [String; 2] = serde_json::from_str(&before.0.0[0].1).unwrap();
+        let hash = &tag[1];
+        let blob = blob_root(&data)
+            .join("sha256")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(hash);
+        let bytes = serde_json::to_vec(&expected.event).unwrap();
+        assert_eq!(std::fs::read(&blob).unwrap(), bytes);
+
+        let changed = body("made-up-value-0003", "y");
+        let again = append(&storage, &lease, vec![changed.clone()]).await;
+        assert_eq!((again.stored, again.skipped), (0, 1));
+        let producer = EventProducer::new(storage.clone(), EventProducerOptions::default());
+        let replay = producer
+            .submit(batch(&lease, vec![changed]))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!((replay.stored, replay.skipped), (0, 1));
+        producer.close().await;
+
+        let snapshot = storage.read(caller()).await.unwrap();
+        let read = snapshot.read_events(&lease.run, 0, 10).await.unwrap();
+        assert_eq!(read, [expected]);
+        drop(snapshot);
+        storage.close().await.unwrap();
+        assert_eq!((stored(&data), blob_files(&data)), before);
+        assert_eq!(std::fs::read(&blob).unwrap(), bytes);
     }
 
     /// The importer keeps the 1.0 bytes, and reads them back as equal.

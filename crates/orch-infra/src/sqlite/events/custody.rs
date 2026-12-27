@@ -19,8 +19,9 @@ use orch_core::store::{Caller, StoreError};
 use orch_domain::RunEvent;
 use rusqlite::{Transaction, params};
 
+use super::encoded::EncodedEvent;
 use super::{
-    EventBatch, EventProducer, EventProducerOptions, MAX_STORED, Rejected, Submission,
+    EventBatch, EventProducer, EventProducerOptions, MAX_STORED, MaskedEvent, Rejected, Submission,
     SubmitFailure,
 };
 use crate::sqlite::{Result, SqliteError};
@@ -114,7 +115,7 @@ impl Claim {
         .map_err(super::execution)
     }
 
-    fn batch(&self, events: Vec<SequencedEvent>) -> EventBatch {
+    fn batch(&self, events: Vec<MaskedEvent>) -> EventBatch {
         EventBatch {
             caller: self.caller.clone(),
             run: self.lease.run.clone(),
@@ -146,9 +147,11 @@ impl Envelope {
         let mut bytes = 0;
         // fixed_bytes includes the per-row term and the claim strings.
         for event in events {
+            // Storage owns the row from here: it is masked once, and sizing,
+            // splits, retries and the producer all take this form.
+            let event = MaskedEvent::mask(event);
             let seq = event.seq;
-            // The masked size: the producer stores the masked form.
-            let size = super::encode_masked(&event, BATCH_BYTES).map(|row| row.payload.len());
+            let size = EncodedEvent::encode(&event, BATCH_BYTES).map(|row| row.payload.len());
             batch.events.push(event);
             if let Some(size) = size
                 && batch.events.len() <= self.rows

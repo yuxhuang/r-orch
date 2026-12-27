@@ -77,14 +77,16 @@
 //! gaps, the counters at start and the stop record (R61, R63, R139), and pruning.
 //! Daemon wiring and activation are not part of this slice.
 
-use super::{MAX_ROWS, encoded::EncodedEvent};
+use super::{MAX_ROWS, MaskedEvent, encoded::EncodedEvent};
 #[cfg(test)]
 use crate::blob::INLINE_TEXT_MAX_BYTES;
 use crate::blob::MAX_BLOB_BYTES;
 use crate::sqlite::{RetainedWrite, SqliteStorage, WriteAccounting, WriteAttempt, WriteOutcome};
 #[cfg(test)]
 use orch_core::store::ReadSnapshot;
-use orch_core::store::events::{AppendResult, SequencedEvent};
+use orch_core::store::events::AppendResult;
+#[cfg(test)]
+use orch_core::store::events::SequencedEvent;
 use orch_core::store::{Caller, Lane, Principal, StoreError};
 #[cfg(test)]
 use orch_domain::RunEvent;
@@ -165,14 +167,15 @@ const ADMISSION_WAIT_MAX: Duration = Duration::from_millis(250);
 /// Reads that reconcile an unknown commit are tried this many times.
 const RECONCILE_TRIES: u32 = 5;
 
-/// One run's numbered events, handed over by its collector.
+/// One run's numbered events, handed over by its collector. Each is prepared
+/// with [`MaskedEvent::mask`] before the batch is submitted.
 #[derive(Debug, Clone)]
 pub struct EventBatch {
     pub caller: Caller,
     pub run: String,
     pub lineage: String,
     pub epoch: u64,
-    pub events: Vec<SequencedEvent>,
+    pub events: Vec<MaskedEvent>,
 }
 
 /// Why a batch has no complete receipt. `committed` is what was durably stored
@@ -485,7 +488,8 @@ impl EventProducer {
     }
 
     /// Takes ownership of the batch. It is returned whole, with every
-    /// allocation it had, when it cannot be kept.
+    /// allocation it had, when it cannot be kept. The events arrive masked, so
+    /// nothing here reads them except to encode them.
     ///
     /// Admission goes from the cheap check to the dear one, and a batch that an
     /// earlier check excludes is returned before anything is encoded: the strings
@@ -717,19 +721,17 @@ struct Measure {
 }
 
 impl Measure {
-    /// `None` when the events encode to more than `free` bytes. Secret values
-    /// are masked first, so the size is that of what would be stored. The walk
-    /// stops at the first event that does not fit, so what a refused batch
-    /// costs to refuse is bounded by what was free and by the text of that one
-    /// event, which masking has to read, not by what the batch holds.
-    fn of(events: &[SequencedEvent], free: usize) -> Option<Self> {
+    /// `None` when the events encode to more than `free` bytes. The walk stops
+    /// at the first event that does not fit, so what a refused batch costs to
+    /// refuse is bounded by what was free, not by what it holds.
+    fn of(events: &[MaskedEvent], free: usize) -> Option<Self> {
         let mut costs = Vec::with_capacity(events.len());
         let mut encoded = Vec::with_capacity(events.len());
         let mut bytes = 0usize;
         for event in events {
             #[cfg(test)]
             ENCODED.with(|n| n.set(n.get() + 1));
-            let row = super::encode_masked(event, free.checked_sub(bytes)?)?;
+            let row = EncodedEvent::encode(event, free.checked_sub(bytes)?)?;
             bytes = bytes.checked_add(row.payload.len())?;
             costs.push(row.rows());
             encoded.push(row);
@@ -1398,18 +1400,25 @@ mod tests {
         }
     }
 
-    fn event(seq: u64, bytes: usize) -> SequencedEvent {
-        SequencedEvent {
+    fn event(seq: u64, bytes: usize) -> MaskedEvent {
+        MaskedEvent::mask(SequencedEvent {
             seq,
             event: RunEvent {
                 timestamp: "2026-01-01T00:00:00Z".into(),
                 event_type: RunEventType::AgentOutput,
                 data: serde_json::json!({ "pad": "x".repeat(bytes) }),
             },
-        }
+        })
     }
 
-    fn pending(id: u64, who: Caller, run: &str, events: Vec<SequencedEvent>) -> Pending {
+    /// The event at `index`, changed and prepared again.
+    fn change(batch: &mut EventBatch, index: usize, edit: impl FnOnce(&mut SequencedEvent)) {
+        let mut row = SequencedEvent::clone(&batch.events[index]);
+        edit(&mut row);
+        batch.events[index] = MaskedEvent::mask(row);
+    }
+
+    fn pending(id: u64, who: Caller, run: &str, events: Vec<MaskedEvent>) -> Pending {
         let costs: Arc<[u8]> = events
             .iter()
             .map(|e| row_cost(&e.event, usize::MAX).unwrap().0)
@@ -1448,7 +1457,7 @@ mod tests {
             .collect()
     }
 
-    fn small(n: u64) -> Vec<SequencedEvent> {
+    fn small(n: u64) -> Vec<MaskedEvent> {
         (1..=n).map(|seq| event(seq, 8)).collect()
     }
 
@@ -1587,7 +1596,7 @@ mod tests {
             nested = serde_json::json!([nested]);
         }
         let mut batch = batch_of(caller("p", "o"), "r", "l", 1);
-        batch.events[0].event.data = nested;
+        change(&mut batch, 0, |row| row.event.data = nested);
         let expected = serde_json::to_string(&batch.events[0].event).unwrap();
         let measured = Measure::of(&batch.events, expected.len()).unwrap();
         assert_eq!(measured.bytes, expected.len());
@@ -1695,7 +1704,7 @@ mod tests {
     }
 
     /// An event whose JSON is exactly `total` bytes.
-    fn encoded_to(total: usize) -> SequencedEvent {
+    fn encoded_to(total: usize) -> MaskedEvent {
         let base = serde_json::to_vec(&event(1, 0).event).unwrap().len();
         let at = event(1, total - base);
         assert_eq!(serde_json::to_vec(&at.event).unwrap().len(), total);
@@ -1733,7 +1742,7 @@ mod tests {
 
     #[test]
     fn an_event_is_encoded_only_as_far_as_the_limit_and_the_limit_is_exact() {
-        let e = encoded_to(1000).event;
+        let e = encoded_to(1000).event.clone();
         assert_eq!(row_cost(&e, 1000), Some((1, 1000)));
         assert_eq!(row_cost(&e, 999), None);
         assert_eq!(row_cost(&e, 0), None);

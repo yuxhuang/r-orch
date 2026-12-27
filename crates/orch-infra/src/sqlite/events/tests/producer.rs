@@ -14,6 +14,7 @@ use super::super::producer::{
     SubmitFailure, TransactionReport, accounted_bytes, encoded_events, rows_are_durable,
 };
 use super::{event, owner};
+use crate::sqlite::MaskedEvent;
 use crate::sqlite::{SqliteStorage, StorageOptions};
 use futures::FutureExt;
 use orch_core::store::events::{AppendResult, SequencedEvent};
@@ -119,7 +120,7 @@ impl Fixture {
             run: run.into(),
             lineage,
             epoch,
-            events: seqs.map(event).collect(),
+            events: seqs.map(masked).collect(),
         }
     }
 
@@ -175,15 +176,32 @@ fn counts(stored: usize, skipped: usize) -> AppendResult {
     AppendResult { stored, skipped }
 }
 
-fn big_event(seq: u64, bytes: usize) -> SequencedEvent {
-    SequencedEvent {
+/// `event(seq)` as a batch holds it.
+fn masked(seq: u64) -> MaskedEvent {
+    MaskedEvent::mask(event(seq))
+}
+
+fn big_event(seq: u64, bytes: usize) -> MaskedEvent {
+    MaskedEvent::mask(SequencedEvent {
         seq,
         event: RunEvent {
             timestamp: "2026-01-01T00:00:00Z".into(),
             event_type: RunEventType::AgentOutput,
             data: serde_json::json!({ "pad": "x".repeat(bytes) }),
         },
-    }
+    })
+}
+
+/// The events of a batch as the plain rows that storage reads back.
+fn rows(events: &[MaskedEvent]) -> Vec<SequencedEvent> {
+    events.iter().map(|row| (**row).clone()).collect()
+}
+
+/// The event at `index`, changed and prepared again.
+fn change(batch: &mut EventBatch, index: usize, edit: impl FnOnce(&mut SequencedEvent)) {
+    let mut row = SequencedEvent::clone(&batch.events[index]);
+    edit(&mut row);
+    batch.events[index] = MaskedEvent::mask(row);
 }
 
 fn sql(code: i32) -> rusqlite::Error {
@@ -221,7 +239,7 @@ async fn waiting_event_batches_share_one_transaction() {
         fx.batch("p", "run-3", 1..=5).await,
     ];
     let later = EventBatch {
-        events: (4..=6).map(event).collect(),
+        events: (4..=6).map(masked).collect(),
         ..first.clone()
     };
     let stall = fx.stall().await;
@@ -374,7 +392,7 @@ async fn events_with_a_blob_are_planned_by_the_rows_they_change() {
         run: "run".into(),
         lineage,
         epoch,
-        events: vec![event(1), big_event(2, big), event(3), big_event(4, big)],
+        events: vec![masked(1), big_event(2, big), masked(3), big_event(4, big)],
     };
     let answer = producer.submit(batch).unwrap().await.unwrap();
     assert_eq!(answer, counts(4, 0));
@@ -742,7 +760,7 @@ impl Fixture {
             run: "a".into(),
             lineage: "any".into(),
             epoch: 1,
-            events: vec![event(9)],
+            events: vec![masked(9)],
         }
     }
 }
@@ -933,11 +951,11 @@ async fn batches_of_another_caller_never_share_a_transaction_and_runs_are_not_ov
             },
             ..first.caller.clone()
         },
-        events: (3..=4).map(event).collect(),
+        events: (3..=4).map(masked).collect(),
         ..first.clone()
     };
     let third = EventBatch {
-        events: (5..=6).map(event).collect(),
+        events: (5..=6).map(masked).collect(),
         ..first.clone()
     };
     let stall = fx.stall().await;
@@ -1497,7 +1515,7 @@ async fn the_writer_still_serves(fx: &Fixture) {
     let next = EventProducer::try_new(fx.storage.clone(), EventProducerOptions::default());
     assert_eq!(next.err(), Some(ProducerHeld));
     let batch = fx.batch("p", "after", 1..=2).await;
-    let (lineage, epoch, events) = (batch.lineage, batch.epoch, batch.events);
+    let (lineage, epoch, events) = (batch.lineage, batch.epoch, rows(&batch.events));
     let appended = fx
         .storage
         .transaction(owner("p"), Lane::Events, move |unit| {
@@ -1670,11 +1688,11 @@ async fn an_event_with_a_blob_is_a_statement_of_its_own_and_the_cut_falls_around
     let producer = fx.producer();
     let (lineage, epoch) = fx.lease("p", "run").await;
     let big = 64 * 1024 + 1;
-    let mut events: Vec<_> = (1..=3).map(event).collect();
+    let mut events: Vec<_> = (1..=3).map(masked).collect();
     events.push(big_event(4, big));
-    events.extend((5..=7).map(event));
+    events.extend((5..=7).map(masked));
     events.push(big_event(8, big));
-    events.extend((9..=12).map(event));
+    events.extend((9..=12).map(masked));
     let batch = EventBatch {
         caller: owner("p"),
         run: "run".into(),
@@ -1752,7 +1770,7 @@ async fn metadata_spares_are_refused_and_payload_spares_are_released() {
                         item.event.data = serde_json::Value::Object(object);
                     }
                 }
-                batch.events.push(item);
+                batch.events.push(MaskedEvent::mask(item));
             }
         }
         if kind >= 4 {
@@ -1825,7 +1843,7 @@ async fn principal_spare_fields_are_returned_whole_before_encoding() {
                 epoch: 1,
             }
         };
-        batch.events.push(event(1));
+        batch.events.push(masked(1));
         let pointer = selected(&batch.caller.principal, kind).as_ptr();
         let capacity = selected(&batch.caller.principal, kind).capacity();
         let expected = batch.clone();
@@ -1953,7 +1971,7 @@ async fn concurrent_submissions_never_exceed_the_byte_limit() {
             match answer {
                 Ok(submission) => {
                     assert_eq!(answered(submission).await.unwrap(), counts(1, 0));
-                    assert_eq!(fx.stored("p", &expected.run).await, expected.events);
+                    assert_eq!(fx.stored("p", &expected.run).await, rows(&expected.events));
                 }
                 Err(Rejected::Full(returned)) => {
                     same_batch(&returned, &expected);
@@ -2013,7 +2031,7 @@ async fn encoded_dense_shapes_fit_the_default_producer_and_store() {
         let fx = fixture();
         let producer = fx.producer();
         let mut batch = fx.batch("p", "dense", 1..=1).await;
-        batch.events[0].event.data = if shape == 0 {
+        let data = if shape == 0 {
             serde_json::Value::Array(
                 (0..100_000)
                     .map(|_| serde_json::json!({"a": 1, "b": 2, "c": 3}))
@@ -2022,6 +2040,7 @@ async fn encoded_dense_shapes_fit_the_default_producer_and_store() {
         } else {
             serde_json::Value::Array(vec![serde_json::json!(1); 4_000_000])
         };
+        change(&mut batch, 0, |row| row.event.data = data);
         let expected = serde_json::to_string(&batch.events[0].event).unwrap();
         let submission = producer
             .submit(batch)
@@ -2061,7 +2080,7 @@ async fn encoded_boundaries_store_exact_physical_bytes_and_isolate_plus_one() {
         assert_eq!(bytes.len(), maximum);
         let expected_hash = format!("{:x}", Sha256::digest(bytes.as_bytes()));
         drop(bytes);
-        batch.events[0] = item;
+        batch.events[0] = MaskedEvent::mask(item);
         assert!(accounted_bytes(&batch) < EventProducerOptions::default().byte_limit);
         assert_eq!(
             answered(producer.submit(batch).unwrap()).await.unwrap(),
@@ -2148,12 +2167,14 @@ async fn encoded_unknown_commit_reconciles_escaped_ordered_numbers_and_accepted_
     });
     let producer = fx.producer();
     let mut batch = fx.batch("p", "exact-nested", 1..=2).await;
-    batch.events[0].event.timestamp = "2026-11-27T01:02:03.456-05:00".into();
     let mut data = serde_json::json!({"z": "\n\t\"\\é", "a": [18446744073709551615u64, -0.0, 1.25e100], "m": {"b": 1, "a": 2}});
     for _ in 0..160 {
         data = serde_json::json!([data]);
     }
-    batch.events[0].event.data = data;
+    change(&mut batch, 0, |row| {
+        row.event.timestamp = "2026-11-27T01:02:03.456-05:00".into();
+        row.event.data = data;
+    });
     let expected: Vec<_> = batch
         .events
         .iter()
@@ -2279,7 +2300,7 @@ async fn assert_receipt_follows_refund(refused: bool) {
     let mut batch = fx.batch("p", "run-a", 1..=1).await;
     if refused {
         // An invalid sequence refuses the whole batch and is a known answer.
-        batch.events[0].seq = 0;
+        change(&mut batch, 0, |row| row.seq = 0);
     }
     let next = fx.batch("p", "run-b", 1..=1).await;
     let held = accounted_bytes(&batch);
@@ -2474,10 +2495,10 @@ async fn encoded_unknown_commit_reconciles_the_first_duplicate_bytes() {
     });
     let producer = fx.producer();
     let mut batch = fx.batch("p", "duplicate-bytes", 1..=1).await;
-    let first = batch.events[0].clone();
+    let first = SequencedEvent::clone(&batch.events[0]);
     let mut other = first.clone();
     other.event.data = serde_json::json!({"same sequence": "different bytes"});
-    batch.events.push(other);
+    batch.events.push(MaskedEvent::mask(other));
     armed.store(true, Ordering::SeqCst);
     assert_eq!(
         answered(producer.submit(batch).unwrap()).await.unwrap(),
@@ -2516,9 +2537,10 @@ async fn encoded_unknown_empty_or_duplicate_commit_needs_no_rebuild() {
             batch.events.clear();
         } else {
             let seed = batch.clone();
+            let seeded = rows(&seed.events);
             fx.storage
                 .transaction(owner("p"), Lane::Events, move |unit| {
-                    unit.append_events(&seed.run, &seed.lineage, seed.epoch, &seed.events)
+                    unit.append_events(&seed.run, &seed.lineage, seed.epoch, &seeded)
                 })
                 .await
                 .unwrap();
@@ -2548,7 +2570,7 @@ async fn encoded_invalid_sequences_refuse_the_whole_batch_and_leave_neighbors_co
         let fx = fixture();
         let producer = fx.producer();
         let mut bad = fx.batch("p", "bad-sequence", 1..=2).await;
-        bad.events[1].seq = seq;
+        change(&mut bad, 1, |row| row.seq = seq);
         let good = fx.batch("p", "good-sequence", 1..=2).await;
         let stall = fx.stall().await;
         let bad = producer.submit(bad).unwrap();

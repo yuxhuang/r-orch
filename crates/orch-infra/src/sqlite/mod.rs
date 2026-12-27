@@ -191,8 +191,8 @@ pub(crate) mod events;
 mod read_pool;
 mod writer;
 pub use events::{
-    CustodyClaim, CustodyOwner, EventBatch, EventProducer, EventProducerOptions, ProducerHeld,
-    RefusedRows, Rejected, Submission, SubmitFailure, TransactionReport,
+    CustodyClaim, CustodyOwner, EventBatch, EventProducer, EventProducerOptions, MaskedEvent,
+    ProducerHeld, RefusedRows, Rejected, Submission, SubmitFailure, TransactionReport,
 };
 pub use read_pool::{CheckpointObservation, ReadPool};
 pub use writer::contain::CallbackPanic;
