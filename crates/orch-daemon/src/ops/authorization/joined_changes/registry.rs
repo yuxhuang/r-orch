@@ -1,16 +1,18 @@
-//! Inactive unkeyed edits of the peer registry file.
+//! Inactive writes of peer registry files and the stored listen preference.
 
 use std::future::Future;
 
 use orch_core::clock::iso_from_epoch_ms;
-use orch_core::store::Caller;
+use orch_core::store::{Caller, WriteWork};
 use orch_domain::RemoteConfig;
 use orch_engine::NativeReadError;
+use orch_infra::sqlite::WriteAttempt;
 use orch_infra::storage::remote::{FileRemoteStore, RegistryEditError, validate_alias};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
+use serde_json::Value;
 
-use super::{AdmittedChange, controls};
+use super::{AdmittedChange, controls, settings};
 use crate::ops::authorization::refusal;
 use crate::ops::peripheral::normalize_addr;
 use crate::ops::peripheral_reply::encode;
@@ -18,6 +20,37 @@ use crate::ops::protocol3::{Executed, read_error, refuse};
 use crate::ops::service_error;
 
 impl AdmittedChange {
+    pub(in crate::ops::authorization) async fn run_remote_listen<F>(
+        self,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let Request::RemoteListen(args) = &self.request.req else {
+            return Err(refuse("this operation does not set the listen preference"));
+        };
+        let args = args.clone();
+        settings::run_setting_edit(self, write, move |unit| {
+            let value = if args.enabled {
+                let address = args
+                    .addr
+                    .as_ref()
+                    .map_or("127.0.0.1:7690", |value| value.as_str())
+                    .parse::<std::net::SocketAddr>()
+                    .map_err(|_| refuse("Listen address must be an IP address and port"))?;
+                Value::String(address.to_string())
+            } else if args.addr.is_some() {
+                return Err(refuse("remote listen off does not accept an address").into());
+            } else {
+                Value::Null
+            };
+            settings::write_typed_leaf(unit, "peer.listen", &value)?;
+            Ok("null".to_owned())
+        })
+        .await
+    }
+
     pub(in crate::ops::authorization) async fn run_remote_add(
         self,
         files: impl FnOnce() -> FileRemoteStore,
