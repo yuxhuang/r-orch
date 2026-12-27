@@ -10,8 +10,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::FutureExt;
 use orch_core::Result as CoreResult;
-use orch_core::process::{HeldChild, HeldProcessManager, HeldSpawn, SpawnReservation};
-use orch_core::store::{Entity, EntityKind, Lane, Principal, Storage, StorageExt};
+use orch_core::process::{
+    EnvInheritance, HeldChild, HeldEntry, HeldProcessManager, HeldSpawn, NoopSpawnAdmission,
+    SpawnAdmission, SpawnReservation, StdioMode,
+};
+use orch_core::store::{
+    Entity, EntityKind, Lane, Principal, Storage, StorageExt,
+    intents::{Intent, IntentPayload},
+};
 use orch_core::test_support::clock::FixedClock;
 use orch_domain::{AgentStatus, RunStatus, TaskStatus, WorkspaceMode};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -310,6 +316,22 @@ impl Fixture {
         view.read_pending_intents(0, 10).await.unwrap().len()
     }
 
+    async fn pending_stop(&self, run: &str) -> Intent {
+        let view = self.storage().read(caller()).await.unwrap();
+        let mut pending = view.read_pending_intents(0, 10).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let stop = pending.pop().unwrap();
+        assert_eq!(stop.payload, IntentPayload::ProcessStop { run: run.into() });
+        stop
+    }
+
+    async fn assert_stop_finished(&self, mut pending: Intent) {
+        let view = self.storage().read(caller()).await.unwrap();
+        let done = view.read_intent(pending.id).await.unwrap().unwrap();
+        pending.done_at = Some(self.now());
+        assert_eq!(done, pending);
+    }
+
     /// The child is up and its identity is on the run.
     async fn running(&self, key: &str) -> (Job, Lease, ProcessIdentity) {
         let job = self.dispatch(key).await;
@@ -540,24 +562,28 @@ async fn replay_without_proof_is_unconfirmed() {
             assert_eq!(reply, Reply::NotExecuted);
 
             // Restart: the stored key replays, the new generation holds nothing.
+            let pending = fx.pending_stop(&lease.run).await;
             fx.stop().await;
             fx.start(false).await;
+            fx.assert_stop_finished(pending).await;
             let mut restarted = Proofs::default();
             let (outcome, reply) = fx.cancel(&mut restarted, &request).await;
             assert_eq!(outcome, Some(Outcome::Replay), "{backend:?}");
             assert_eq!(reply, Reply::StopUnconfirmed, "{backend:?}");
-            // A read after the change pins nothing, so later evidence for the
-            // original process cannot attach to this request.
-            let (finished, _, answers) = fx.replay_stops().await;
-            assert_eq!(finished, 1);
-            assert_eq!(answers, [(identity.clone(), IdentifiedStop::NotRunning)]);
-            for (seen, answer) in &answers {
-                restarted.stopped(&Stop::Identified(seen, *answer));
-            }
+            // Startup already consumed the stop. A read after the change pins
+            // nothing, so even later evidence for the original cannot attach.
+            assert_eq!(fx.replay_stops().await, (0, 0, vec![]), "{backend:?}");
+            assert!(!fx.alive(&identity));
+            restarted.stopped(&Stop::Identified(&identity, IdentifiedStop::NotRunning));
             restarted.stopped(&Stop::Reaped(&project, &lease));
             assert_eq!(
                 fx.cancel(&mut restarted, &request).await.1,
                 Reply::StopUnconfirmed,
+                "{backend:?}"
+            );
+            assert_eq!(
+                fx.cancel(&mut restarted, &other_body).await,
+                (Some(Outcome::KeyConflict), Reply::NotExecuted),
                 "{backend:?}"
             );
             fx.stop().await;
@@ -567,12 +593,31 @@ async fn replay_without_proof_is_unconfirmed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_legacy_pid_finishes_its_intent_and_proves_nothing() {
+async fn startup_finishes_a_legacy_stop_without_signalling_its_pid() {
     for backend in [Backend::Sqlite, Backend::File] {
         let mut fx = Fixture::new(backend).await;
         fx.reaping(async |fx| {
             let mut proofs = Proofs::default();
-            let (job, lease, identity) = fx.running("legacy").await;
+            let (job, lease, _) = fx.running("legacy").await;
+            // An unrelated owned helper stays held across the restart. Its
+            // live PID makes signalling the legacy row observable.
+            let processes = fx.processes();
+            let helper = processes
+                .spawn_held(
+                    NoopSpawnAdmission.reserve().await,
+                    HeldSpawn {
+                        command: "/bin/false",
+                        args: &[],
+                        entry: HeldEntry::SharedRoot(fx.root.path()),
+                        env: Default::default(),
+                        stdin: StdioMode::Ignore,
+                        inherit_env: EnvInheritance::WithoutSecrets,
+                    },
+                )
+                .await
+                .unwrap();
+            let identity = helper.identity().clone();
+            let pid = identity.pid;
             let id = lease.run.clone();
             fx.storage()
                 .transaction(caller(), Lane::Entities, move |unit| {
@@ -580,6 +625,7 @@ async fn a_legacy_pid_finishes_its_intent_and_proves_nothing() {
                     let Entity::Run(mut run) = row.entity else {
                         panic!("run row")
                     };
+                    run.pid = Some(pid);
                     run.process_start = None;
                     unit.update(Entity::Run(run), row.revision)?;
                     Ok(())
@@ -595,18 +641,42 @@ async fn a_legacy_pid_finishes_its_intent_and_proves_nothing() {
             assert_eq!(outcome, Some(Outcome::Cancelled), "{backend:?}");
             assert_eq!(reply, Reply::StopUnconfirmed);
 
-            // R28 marks the legacy intent done without asking about any process.
-            let (finished, retained, answers) = fx.replay_stops().await;
-            assert_eq!((finished, retained), (1, 0), "{backend:?}");
-            assert!(answers.is_empty());
-            assert_eq!(fx.pending_intents().await, 0);
-            // A later lookup of the same PID is not the original's identity.
-            proofs.stopped(&Stop::Identified(&identity, IdentifiedStop::NotRunning));
-            proofs.stopped(&Stop::NeverMade(&caller().project, &lease));
-            let (outcome, reply) = fx.cancel(&mut proofs, &request).await;
+            reaped(job).await;
+            let pending = fx.pending_stop(&lease.run).await;
+            fx.stop().await;
+            assert!(
+                fx.alive(&identity),
+                "{backend:?}: helper alive before restart"
+            );
+            fx.start(false).await;
+
+            assert!(
+                fx.alive(&identity),
+                "{backend:?}: startup signalled the helper"
+            );
+            fx.assert_stop_finished(pending).await;
+            let run = fx.run(&lease.run).await;
+            assert_eq!(
+                (run.pid, run.process_start),
+                (Some(pid), None),
+                "{backend:?}"
+            );
+            assert_eq!(fx.replay_stops().await, (0, 0, vec![]), "{backend:?}");
+
+            let mut restarted = Proofs::default();
+            let (outcome, reply) = fx.cancel(&mut restarted, &request).await;
             assert_eq!(outcome, Some(Outcome::Replay));
             assert_eq!(reply, Reply::StopUnconfirmed, "{backend:?}");
-            reaped(job).await;
+            helper.abort().await.unwrap();
+            // Even a confirmed exit for that PID cannot supply a previously
+            // unknown start identity or reconstruct the caller's proof.
+            restarted.stopped(&Stop::Identified(&identity, IdentifiedStop::NotRunning));
+            restarted.stopped(&Stop::NeverMade(&caller().project, &lease));
+            assert_eq!(
+                fx.cancel(&mut restarted, &request).await,
+                (Some(Outcome::Replay), Reply::StopUnconfirmed),
+                "{backend:?}"
+            );
             fx.stop().await;
         })
         .await;

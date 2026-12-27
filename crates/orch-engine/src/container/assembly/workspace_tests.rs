@@ -10,7 +10,11 @@ use crate::orchestrator::lifecycle_v2::assembly::typed::{
     self, Failure, Finish, Phase as Reached, Settled, Start, Store,
 };
 use orch_core::process::{HeldProcessManager, ProcessIdentity};
-use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, StorageExt};
+use orch_core::store::{
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, StorageExt,
+    intents::IntentPayload,
+    leases::{ClaimOutcome, NewLease},
+};
 use orch_domain::{AgentStatus, RunStatus, TaskStatus, WorkspaceMode};
 use std::{
     future::Future,
@@ -3495,11 +3499,9 @@ impl Drop for Parent {
 /// The owner is lost at each of the two writer jobs of a start. The helper it
 /// had launched and announced is the one the controller judged unreleased, on
 /// a publication it refreshed first, and its identity ends; the agent never
-/// ran; and the next owner of the same data directory finds the claim and the
-/// lease, refuses a second launch and releases the lock.
+/// ran; and the next owner settles the start and lease before returning.
 #[tokio::test]
-async fn parent_loss_on_either_side_of_the_receipt_never_runs_the_agent_and_blocks_a_second_launch()
-{
+async fn parent_loss_on_either_side_of_the_receipt_never_runs_the_agent_and_settles_the_start() {
     for (phase, name) in [
         (Phase::BeforeReceiptCommit, "before_receipt_commit"),
         (
@@ -3531,21 +3533,50 @@ async fn parent_loss_on_either_side_of_the_receipt_never_runs_the_agent_and_bloc
             "{name}: the lost parent's helper ran the agent"
         );
 
-        // A new owner takes over the same data directory: the dead parent's
-        // lock is gone, its claim is still durable and refuses a second launch.
+        // The new owner can now settle the dead start under R41.
         let f = Fixture::adopt(&project).await;
         let run = f
             .run("run_0000001")
             .await
             .expect("the claim's run survived");
-        assert_eq!(run.status, published.seen.status, "{name}");
-        assert_eq!(f.leases().await, 1, "{name}: the lease survived");
-        let completion = finished(f.dispatch("after-loss").await).await;
-        assert_eq!(settled(&completion), Settled::Blocked("recovery"), "{name}");
+        assert_eq!(run.status, RunStatus::Cancelled, "{name}");
+        assert!(run.finished_at.is_some(), "{name}");
+        assert_eq!(run.pid, published.seen.run_pid, "{name}");
+        assert_eq!(run.process_start, published.seen.run_start, "{name}");
+        assert_eq!(
+            (run.task_id.as_str(), run.agent_id.as_str()),
+            (TASK, AGENT),
+            "{name}"
+        );
+        let intent = f.fields().await.intent.expect("the original start intent");
+        assert_eq!(
+            intent.payload,
+            IntentPayload::ProcessStart {
+                run: run.id.clone(),
+            },
+            "{name}"
+        );
+        assert!(intent.done_at.is_some(), "{name}");
+        assert_eq!(f.task(TASK).await.status, TaskStatus::Cancelled, "{name}");
+        let agent = f.agent(AGENT).await;
+        assert_eq!(
+            (agent.status, agent.current_task),
+            (AgentStatus::Idle, None),
+            "{name}"
+        );
+        assert_eq!(f.leases().await, 0, "{name}: the exact claim was released");
         assert!(f.runtime.inner.work.is_idle(), "{name}");
-        assert_eq!(marker(&f), None, "{name}: relaunched");
-        let report = f.runtime.shutdown().await;
-        assert_eq!(report.restart_remaining, 1, "{name}: {report:?}");
+        assert_eq!(marker(&f), None, "{name}: startup ran the agent");
+        assert_eq!(
+            f.runtime.shutdown().await,
+            NativeShutdown {
+                completed: 0,
+                failed: 0,
+                restart_remaining: 0,
+                workspace_outstanding: vec![],
+            },
+            "{name}"
+        );
         let data = project.join("data");
         drop(f);
         reacquire(&data).await;
@@ -3558,6 +3589,107 @@ async fn parent_loss_on_either_side_of_the_receipt_never_runs_the_agent_and_bloc
         assert_eq!(closed.status.and_then(|s| s.signal()), Some(9), "{name}");
         assert_eq!(closed.helper, Helper::Gone, "{name}");
     }
+}
+
+/// A matching live identity keeps its own claim across startup. Use the
+/// harness as the observed process and give recovery only a start intent.
+#[tokio::test]
+async fn startup_retains_the_claim_while_the_recorded_helper_is_still_live() {
+    const RUN: &str = "run_live_helper";
+    let first = Fixture::new().await;
+    first.seed(WorkspaceMode::Shared, MARK).await;
+    assert_eq!(first.runtime.shutdown().await.restart_remaining, 0);
+
+    let pid = std::process::id();
+    let observer = Observer::of(first.path());
+    let start = observer
+        .0
+        .observe(pid)
+        .unwrap()
+        .expect("the harness is live");
+    let recorded_start = start.as_str().to_owned();
+    let (lease, intent) = first
+        .runtime
+        .inner
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: AGENT.into(),
+                    run: RUN.into(),
+                },
+                0,
+            )?
+            else {
+                panic!("the seeded lease must be granted");
+            };
+            let mut run = orch_core::test_support::make_run();
+            run.id = RUN.into();
+            run.task_id = TASK.into();
+            run.agent_id = AGENT.into();
+            run.status = RunStatus::Running;
+            run.finished_at = None;
+            run.pid = Some(pid);
+            run.process_start = Some(recorded_start);
+            unit.create(Entity::Run(Box::new(run)))?;
+            let intent = unit.add_intent(&IntentPayload::ProcessStart { run: RUN.into() }, 0)?;
+            Ok((lease, intent))
+        })
+        .await
+        .unwrap();
+
+    first.runtime.inner.storage.close().await.unwrap();
+    let root = first.root.expect("the first owner made the root");
+    drop(first.runtime);
+    let adopted = Fixture::adopt(root.path()).await;
+
+    // Exercise the lease exclusion without dispatching a second start.
+    let competing = adopted
+        .runtime
+        .inner
+        .storage
+        .transaction(caller(), Lane::Claims, |unit| {
+            unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: AGENT.into(),
+                    run: "run_competing".into(),
+                },
+                0,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(competing, ClaimOutcome::Held(lease.clone()));
+    let view = adopted.runtime.inner.storage.read(caller()).await.unwrap();
+    assert_eq!(view.read_leases().await.unwrap(), [lease]);
+    assert_eq!(view.read_pending_intents(0, 10).await.unwrap(), [intent]);
+    let runs = view
+        .list(
+            &Filter::Runs {
+                task: None,
+                agent: None,
+                finished_since: None,
+            },
+            &PageRequest::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs.items.len(), 1, "startup created another run");
+    drop(view);
+    let run = adopted.run(RUN).await.unwrap();
+    assert_eq!(run.status, RunStatus::Running);
+    assert_eq!(recorded(&run), ProcessIdentity { pid, start });
+    assert!(run.finished_at.is_none());
+    assert!(adopted.runtime.inner.work.is_idle());
+    assert_eq!(marker(&adopted), None);
+    let report = adopted.runtime.shutdown().await;
+    assert_eq!(report.restart_remaining, 1, "{report:?}");
+    assert_eq!((report.completed, report.failed), (0, 0), "{report:?}");
+    assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+    drop(adopted);
+    reacquire(&root.path().join("data")).await;
 }
 
 /// The controller judges what the parent publishes on the one path every test
