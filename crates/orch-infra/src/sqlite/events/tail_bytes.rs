@@ -362,7 +362,8 @@ mod tests {
     #[tokio::test]
     async fn writer_utf8_spill_boundary_survives_reopen_with_exact_tail_budget() {
         use crate::sqlite::{
-            EventBatch, EventProducer, EventProducerOptions, SqliteStorage, StorageOptions,
+            EventBatch, EventProducer, EventProducerOptions, MaskedEvent, SqliteStorage,
+            StorageOptions,
         };
         use orch_core::store::events::AppendResult;
         use orch_core::store::leases::{ClaimOutcome, NewLease};
@@ -423,7 +424,12 @@ mod tests {
                     lineage,
                     epoch,
                     // Submission order differs from the persisted tail's sequence order.
-                    events: expected.iter().rev().cloned().collect(),
+                    events: expected
+                        .iter()
+                        .rev()
+                        .cloned()
+                        .map(MaskedEvent::mask)
+                        .collect(),
                 })
                 .unwrap();
             assert_eq!(

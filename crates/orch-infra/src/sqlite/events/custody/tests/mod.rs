@@ -240,7 +240,13 @@ async fn run_refusal_case(before_seal: bool, too_large: bool) {
         other.lease.epoch = 3;
         Some(
             producer
-                .submit(other.batch((1..=4).map(|seq| numbered(seq, output())).collect()))
+                .submit(
+                    other.batch(
+                        (1..=4)
+                            .map(|seq| MaskedEvent::mask(numbered(seq, output())))
+                            .collect(),
+                    ),
+                )
                 .unwrap(),
         )
     };
@@ -424,10 +430,84 @@ fn writer_coverage_ignores_a_snapshot_pinned_before_commit() {
     assert_eq!(fx.coverage(), (vec![1], vec![]));
 }
 
+/// A row is masked when custody takes it and never again: not when the producer
+/// is full, not when its batch is split and not when it is offered again.
+#[test]
+fn a_row_is_masked_once_through_full_split_and_retry() {
+    use crate::sqlite::events::encoded::masked_events;
+
+    /// The pending rows: number, masked text and where that text is.
+    fn pending(claim: &Custody) -> Vec<(u64, String, *const u8)> {
+        claim
+            .pending
+            .iter()
+            .flat_map(|piece| match piece {
+                Piece::Offer(batch, _) => batch.events.iter(),
+                Piece::Missing(_) => panic!("a row was given up"),
+            })
+            .map(|row| {
+                let text = row.event.data["password"].as_str().unwrap();
+                (row.seq, text.to_owned(), text.as_ptr())
+            })
+            .collect()
+    }
+
+    let fx = Fixture::new();
+    let mut claim = fx.custody();
+    let secrets = |claim: &mut Custody| -> Vec<SequencedEvent> {
+        (0..4)
+            .map(|_| {
+                let mut event = output();
+                event.data = serde_json::json!({"password": "made-up-value-0001"});
+                numbered(claim.number().1.unwrap(), event)
+            })
+            .collect()
+    };
+    let rows = secrets(&mut claim);
+    let masked = masked_events();
+    claim
+        .collect(
+            &Envelope::for_producer(&EventProducerOptions::default()),
+            rows,
+        )
+        .unwrap();
+    assert_eq!(masked_events() - masked, 4);
+    let taken = pending(&claim);
+    assert_eq!(
+        taken
+            .iter()
+            .map(|(seq, text, _)| (*seq, text.as_str()))
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4].map(|seq| (seq, "[redacted]"))
+    );
+
+    claim.offer_next(|batch| Err(Rejected::Full(Box::new(batch))));
+    claim.offer_next(|batch| Err(Rejected::TooLarge(Box::new(batch))));
+    claim.offer_next(|batch| Err(Rejected::Full(Box::new(batch))));
+    assert_eq!(claim.pending.len(), 2, "the batch was split");
+    assert_eq!(pending(&claim), taken);
+    assert_eq!(masked_events() - masked, 4);
+
+    // Degraded custody keeps no rows, so it masks none.
+    let mut degraded = fx.custody();
+    degraded.degraded = true;
+    let rows = (1..=4).map(|seq| numbered(seq, output())).collect();
+    degraded.high = 4;
+    degraded
+        .collect(
+            &Envelope::for_producer(&EventProducerOptions::default()),
+            rows,
+        )
+        .unwrap();
+    assert_eq!(masked_events() - masked, 4);
+}
+
 #[test]
 fn prepartition_respects_the_byte_envelope_before_admission() {
     let fx = Fixture::new();
-    let one = fx.claim.batch(vec![numbered(1, output())]);
+    let one = fx
+        .claim
+        .batch(vec![MaskedEvent::mask(numbered(1, output()))]);
     let byte_limit = super::super::producer::accounted_bytes(&one);
     let options = EventProducerOptions {
         byte_limit,
@@ -701,7 +781,7 @@ async fn healthy_database_settlement_ends() {
     other.lease.run = "other-run".into();
     other.lease.epoch = 3;
     let other = producer
-        .submit(other.batch(vec![numbered(1, output())]))
+        .submit(other.batch(vec![MaskedEvent::mask(numbered(1, output()))]))
         .unwrap();
     tokio::time::timeout(WATCHDOG, paused)
         .await

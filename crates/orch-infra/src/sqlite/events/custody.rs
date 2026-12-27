@@ -19,9 +19,8 @@ use orch_core::store::{Caller, StoreError};
 use orch_domain::RunEvent;
 use rusqlite::{Transaction, params};
 
-use super::encoded::EncodedEvent;
 use super::{
-    EventBatch, EventProducer, EventProducerOptions, MAX_STORED, Rejected, Submission,
+    EventBatch, EventProducer, EventProducerOptions, MAX_STORED, MaskedEvent, Rejected, Submission,
     SubmitFailure,
 };
 use crate::sqlite::{Result, SqliteError};
@@ -115,7 +114,7 @@ impl Claim {
         .map_err(super::execution)
     }
 
-    fn batch(&self, events: Vec<SequencedEvent>) -> EventBatch {
+    fn batch(&self, events: Vec<MaskedEvent>) -> EventBatch {
         EventBatch {
             caller: self.caller.clone(),
             run: self.lease.run.clone(),
@@ -147,12 +146,14 @@ impl Envelope {
         let mut bytes = 0;
         // fixed_bytes includes the per-row term and the claim strings.
         for event in events {
+            // Storage owns the row from here: it is masked once, and sizing,
+            // splits, retries and the producer all take this form.
+            let event = MaskedEvent::mask(event);
             let seq = event.seq;
-            let size = EncodedEvent::encode(&event, BATCH_BYTES).map(|row| row.payload.len());
+            let size = event.encoded_len();
             batch.events.push(event);
-            if let Some(size) = size
-                && batch.events.len() <= self.rows
-                && bytes + size <= BATCH_BYTES
+            if batch.events.len() <= self.rows
+                && size <= BATCH_BYTES - bytes
                 && batch.fixed_bytes().saturating_add(bytes + size) <= self.bytes
             {
                 bytes += size;
@@ -163,8 +164,8 @@ impl Envelope {
                 parts.push_back(Piece::Offer(batch, false));
             }
             batch = claim.batch(vec![event]);
-            bytes = size.unwrap_or(0);
-            if size.is_none()
+            bytes = size;
+            if size > BATCH_BYTES
                 || self.rows == 0
                 || batch.fixed_bytes().saturating_add(bytes) > self.bytes
             {

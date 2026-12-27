@@ -9,8 +9,8 @@ use orch_core::store::{Caller, Lane, Principal, Storage, StorageExt};
 use orch_domain::{RunEvent, RunEventType};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{
-    CustodyRefused, EventBatch, EventProducer, EventProducerOptions, ProducerHeld, SqliteStorage,
-    StorageOptions, TransactionReport,
+    CustodyRefused, EventBatch, EventProducer, EventProducerOptions, MaskedEvent, ProducerHeld,
+    SqliteStorage, StorageOptions, TransactionReport,
 };
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
@@ -113,7 +113,7 @@ impl Fixture {
             run: run.into(),
             lineage,
             epoch,
-            events: seqs.map(event).collect(),
+            events: seqs.map(event).map(MaskedEvent::mask).collect(),
         }
     }
 }

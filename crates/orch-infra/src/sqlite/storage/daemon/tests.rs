@@ -870,6 +870,7 @@ async fn sqlite_daemon_write_a_codeless_retained_events_token_gains_no_rebuild()
 
 #[tokio::test]
 async fn sqlite_daemon_write_a_codeless_unknown_of_the_event_producer_is_answered_as_before() {
+    use crate::sqlite::MaskedEvent;
     use crate::sqlite::events::producer::{EventBatch, EventProducer, EventProducerOptions};
     use orch_core::store::{
         StorageExt,
@@ -931,14 +932,14 @@ async fn sqlite_daemon_write_a_codeless_unknown_of_the_event_producer_is_answere
             run: "r".into(),
             lineage: lease.lineage,
             epoch: lease.epoch,
-            events: vec![SequencedEvent {
+            events: vec![MaskedEvent::mask(SequencedEvent {
                 seq: 1,
                 event: orch_domain::RunEvent {
                     timestamp: "2026-01-01T00:00:00Z".into(),
                     event_type: orch_domain::RunEventType::AgentOutput,
                     data: serde_json::json!({"synthetic": true}),
                 },
-            }],
+            })],
         })
         .unwrap();
     bounded(pinned).await.unwrap();
