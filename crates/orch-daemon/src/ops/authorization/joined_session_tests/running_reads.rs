@@ -13,6 +13,7 @@ mod controls;
 mod database;
 mod events;
 mod goals;
+mod import;
 mod logs;
 mod messages;
 mod registry;

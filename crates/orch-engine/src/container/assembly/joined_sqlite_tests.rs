@@ -755,6 +755,7 @@ const SITES: &[(&str, &[&str])] = &[
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/attachments.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/bootstrap.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/events.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/import.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/logs.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/registry.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/settings.rs",
