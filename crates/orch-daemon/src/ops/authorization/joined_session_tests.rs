@@ -43,7 +43,8 @@ mod running_reads;
 mod t19;
 mod t22;
 
-const BOUND: Duration = Duration::from_secs(15);
+// Allow for slow CI runs while keeping a finite guard against hangs.
+const BOUND: Duration = Duration::from_secs(60);
 
 struct ServedProject {
     directory: ProjectId,

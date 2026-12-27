@@ -85,6 +85,8 @@ mod record {
                    'import-complete:v1:synthetic-start-check',
                    '{"version":1,"project_id":"synthetic-start-check","project_dir_dev":7,"project_dir_ino":9,"completed_at":1700000000000,"legacy_files":["state.json"]}',
                    1);
+               INSERT INTO daemon_config(key,value,revision)
+                   VALUES('project-directory','/synthetic/recorded-project',1);
                INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at)
                    VALUES('synthetic-start-check','legacy_file_v1','["state.json",11]',
                           hex(zeroblob(32)),1700000000000);"#,

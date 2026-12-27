@@ -162,6 +162,16 @@ pub(super) fn lease_expiry(tx: &Transaction<'_>, project: &str) -> Result<Option
     }))
 }
 
+/// Presence is sufficient for admission here. The relocation writer owns path
+/// handling and the status reader need not materialize the stored value.
+pub(super) fn has_project_directory(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
+        [crate::sqlite::init::PROJECT_DIRECTORY],
+        |row| row.get(0),
+    )?)
+}
+
 /// This project's completion record and source file manifests. Unlike the
 /// importer's check of its own destination, another project's record is no
 /// fault here.
