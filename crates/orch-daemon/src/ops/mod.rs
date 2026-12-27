@@ -19,6 +19,8 @@ mod peripheral;
 pub mod peripheral_reply;
 pub mod protocol3;
 mod read_reply;
+#[cfg(target_os = "linux")]
+mod task_changes;
 mod timings_reply;
 mod transport;
 mod write_evidence;
