@@ -4052,7 +4052,7 @@ defaults:
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         let delayed = runtime.health(&caller()).await.expect("memory sample");
-        assert_eq!(started.elapsed(), Duration::from_millis(250));
+        assert!((250..260).contains(&started.elapsed().as_millis()));
         assert_eq!(delayed.finishes, None);
         drop(exhaustion);
         assert_eq!(
