@@ -34,7 +34,7 @@ use crate::ops::authorization::db_prune::reply::{PruneArgs, PruneReply, ServedPr
 use crate::ops::authorization::db_query::DbQueryBinding;
 use crate::ops::authorization::db_query::reply::DbQuery;
 use crate::ops::authorization::db_status::DbStatusBinding;
-use crate::ops::authorization::db_status::reply::StatusReply;
+use crate::ops::authorization::db_status::reply::tests::StatusReply;
 use crate::ops::authorization::db_verify::DbVerifyBinding;
 use crate::ops::authorization::db_verify::reply::VerifyLimits;
 use crate::ops::authorization::session::{Authenticated, Served, enter};
@@ -106,7 +106,7 @@ impl Connection {
         tokio::time::timeout(
             BOUND,
             self.status
-                .reply(served, &context, frame, storage, options, || self.ordinal()),
+                .reply_combined(served, &context, frame, storage, options, || self.ordinal()),
         )
         .await
         .expect("db.status ends")
@@ -130,7 +130,7 @@ impl Connection {
         let frame = tokio::time::timeout(
             BOUND,
             self.verify
-                .reply(served, &context, frame, storage, limits, || self.ordinal()),
+                .reply_standalone(served, &context, frame, storage, limits, || self.ordinal()),
         )
         .await
         .expect("db.verify ends")?;

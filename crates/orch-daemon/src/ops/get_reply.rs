@@ -55,7 +55,11 @@ struct AgentView {
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "the joined registry is inactive until T24")]
 pub(super) async fn peer_listen(snapshot: &dyn ReadSnapshot) -> Result<ConfigValue, ErrorBody> {
-    config::value(snapshot, "peer.listen").await
+    let stored = config::value(snapshot, "peer.listen").await?;
+    Ok(ConfigValue {
+        key: stored.key,
+        value: stored.value,
+    })
 }
 
 /// Answer a stored read using the caller and commit ordinal observed by the
@@ -760,6 +764,62 @@ mod tests {
         .unwrap();
         let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
         (root, storage)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn peer_listen_keeps_the_registry_shape_when_config_get_has_a_revision() {
+        use orch_core::store::ConfigEntry;
+
+        const KEY: &str = "peer.listen";
+        for (stored, expected) in [
+            (None, Some(json!({ "key": KEY }))),
+            (Some("null"), Some(json!({ "key": KEY }))),
+            (
+                Some(r#""127.0.0.1:1""#),
+                Some(json!({ "key": KEY, "value": "127.0.0.1:1" })),
+            ),
+            (Some("42"), None),
+        ] {
+            let (_root, storage) = sqlite();
+            if let Some(stored) = stored {
+                storage
+                    .transaction(owner(), Lane::Entities, move |unit| {
+                        unit.create(Entity::Config(ConfigEntry {
+                            key: KEY.into(),
+                            value: stored.into(),
+                        }))
+                    })
+                    .await
+                    .expect("seed the invented listen row");
+            }
+            let snapshot = storage.read(owner()).await.expect("read invented settings");
+            let registry = peer_listen(snapshot.as_ref()).await;
+            let config = config::value(snapshot.as_ref(), KEY).await;
+            if let Some(expected) = expected {
+                assert_eq!(
+                    serde_json::to_value(registry.expect("valid registry setting"))
+                        .expect("encode the registry setting"),
+                    expected
+                );
+                assert_eq!(
+                    config
+                        .expect("valid stored setting")
+                        .revision
+                        .map(orch_proto::v3::revision::Revision::get),
+                    stored.map(|_| 1)
+                );
+            } else {
+                let error = config.expect_err("the standalone reader rejects the same row");
+                assert_eq!(error.execution, Execution::NotExecuted);
+                assert_eq!(
+                    registry.expect_err("the registry rejects damaged settings"),
+                    error
+                );
+            }
+            drop(snapshot);
+            storage.close().await.expect("close the invented storage");
+        }
     }
 
     // Admit only the storage access the reply can legitimately make.

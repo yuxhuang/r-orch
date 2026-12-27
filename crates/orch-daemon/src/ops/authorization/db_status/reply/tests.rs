@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use orch_core::store::wal::WalStore;
-use orch_core::store::{Caller, Entity, Lane, Principal, Storage, StorageExt};
+use orch_core::store::{Caller, Entity, Lane, Principal, Storage, StorageExt, StoreError};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{
-    SqliteStorage, StorageOptions, VerifyFinding, VerifyOptions, VerifyStop,
-    migrations::SCHEMA_VERSION,
+    SqliteStorage, StorageOptions, VerifiedFacts, VerifyFinding, VerifyOptions, VerifyReport,
+    VerifyStop, migrations::SCHEMA_VERSION,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
@@ -20,10 +20,85 @@ use orch_proto::v3::response::OkFrame3;
 use serde_json::{Value, json};
 
 use super::super::DbStatusBinding;
-use super::{StatusReply, not_read};
+use super::frame;
 use crate::ops::OpContext;
+use crate::ops::authorization::Authority;
 use crate::ops::authorization::session::Authenticated;
 use crate::ops::authorization::tests::{PROJECT, session, task, worker};
+use crate::ops::protocol3::read_error;
+
+/// What one admitted call made of its one read.
+#[derive(Debug)]
+pub(crate) struct StatusReply {
+    /// The `db.status` frame, or why there is no status.
+    pub(crate) status: Result<OkFrame3, ErrorBody>,
+    /// What the walk established on the transaction of the status.
+    /// `db.status` has no member for it, and a status says nothing about health.
+    pub(crate) verification: VerifyReport,
+}
+
+impl DbStatusBinding {
+    /// Answers `request` for the served `project`. A refused call takes no commit
+    /// ordinal and reaches no storage. `options` are the daemon's own: the
+    /// request has no argument.
+    ///
+    /// An `Err` is a call that was refused or made no verification. A status that
+    /// could not be read is in [`StatusReply::status`], so that it does not
+    /// discard what the walk found.
+    pub(crate) async fn reply_combined(
+        &self,
+        project: &str,
+        connection: &OpContext,
+        request: DbStatusFrame,
+        storage: &SqliteStorage,
+        options: VerifyOptions,
+        commit_seq: impl FnOnce() -> u64,
+    ) -> Result<StatusReply, ErrorBody> {
+        self.admit(project, connection, |authority| {
+            read(authority, request.id, storage, options, commit_seq)
+        })?
+        .await
+    }
+}
+
+async fn read(
+    authority: Authority<'_>,
+    id: RequestId,
+    storage: &SqliteStorage,
+    options: VerifyOptions,
+    commit_seq: impl FnOnce() -> u64,
+) -> Result<StatusReply, ErrorBody> {
+    // Both before the pin: the ordinal so that it is not newer than the records,
+    // the log so that this read is not reported as its own oldest.
+    let commit_seq = commit_seq();
+    let log = storage
+        .wal_backlog(authority.caller.clone())
+        .map_err(|error| read_error(&error))?;
+    let read = storage
+        .verified_status(authority.caller.clone(), authority.project, options)
+        .await
+        .map_err(|error| read_error(&error))?;
+    let status = match read.facts {
+        VerifiedFacts::Read(records) => frame(id, commit_seq, &records.status, log),
+        VerifiedFacts::Failed(error) => Err(read_error(&error)),
+        VerifiedFacts::NotRead => Err(not_read(read.verification.stop())),
+    };
+    Ok(StatusReply {
+        status,
+        verification: read.verification,
+    })
+}
+
+/// The verification gave no records: the public category of what ended it, in the
+/// words storage errors have.
+fn not_read(stop: Option<VerifyStop>) -> ErrorBody {
+    let category = match stop {
+        Some(VerifyStop::IntegrityDamage) => "storage_unavailable",
+        Some(VerifyStop::SnapshotExpired) => "snapshot_expired",
+        _ => "verification",
+    };
+    read_error(&StoreError::Backend(orch_core::Error::other(category)))
+}
 
 const BOUND: Duration = Duration::from_secs(30);
 
@@ -111,7 +186,7 @@ async fn ask(
 ) -> Result<StatusReply, ErrorBody> {
     tokio::time::timeout(
         BOUND,
-        binding.reply(PROJECT, connection, request(), storage, options, || {
+        binding.reply_combined(PROJECT, connection, request(), storage, options, || {
             ordinal.load(Ordering::SeqCst)
         }),
     )
@@ -253,7 +328,7 @@ async fn a_refused_call_takes_no_ordinal_and_reaches_no_storage() {
     };
     for (what, binding, project, connection) in calls {
         let error = binding
-            .reply(
+            .reply_combined(
                 project,
                 connection,
                 request(),
@@ -269,7 +344,7 @@ async fn a_refused_call_takes_no_ordinal_and_reaches_no_storage() {
     }
 
     let error = bound
-        .reply(
+        .reply_combined(
             PROJECT,
             &cli,
             request(),

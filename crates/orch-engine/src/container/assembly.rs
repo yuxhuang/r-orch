@@ -32,7 +32,8 @@ use orch_infra::{
         held::LinuxHeldProcessManager,
     },
     sqlite::{
-        ActiveClaim, AttachmentRead, SqliteStorage, StorageOptions, Synchronous, WriteAttempt,
+        ActiveClaim, AttachmentRead, DatabaseRecords, SqliteStorage, StorageOptions, Synchronous,
+        VerifiedStatus, VerifyOptions, WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -56,7 +57,11 @@ use tokio::{
 };
 
 mod attachment_read;
+mod database;
+mod settings;
 mod write;
+
+type DatabaseOwner = NativeRuntime;
 
 /// Permits of the held process manager and launch factory of an inactive
 /// runtime. The project's limit on local runs ([`crate::run_cap`]) is enforced
@@ -147,6 +152,7 @@ pub(crate) struct Inactive {
     directory: Weak<DataDir>,
     reads: Mutex<JoinSet<()>>,
     writes: write::Writes,
+    database_walk: Arc<tokio::sync::Semaphore>,
     authority: Arc<super::restart_authority::Authority>,
 }
 
@@ -1209,6 +1215,7 @@ async fn build_gated(
         directory: Arc::downgrade(&data),
         reads: Default::default(),
         writes: Default::default(),
+        database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
         authority,
     })
 }

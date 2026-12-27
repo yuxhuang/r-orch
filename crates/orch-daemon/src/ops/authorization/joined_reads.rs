@@ -244,7 +244,7 @@ impl AdmittedRead {
     }
 }
 
-fn native_error(error: NativeReadError) -> ErrorBody {
+pub(super) fn native_error(error: NativeReadError) -> ErrorBody {
     match error {
         NativeReadError::NotPermitted => refusal(),
         NativeReadError::Stopping => ErrorBody::new(

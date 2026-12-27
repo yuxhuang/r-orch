@@ -110,11 +110,20 @@ impl SqliteStorage {
     /// feature in its dev-dependencies; product builds do not have it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn before_next_verified_facts(&self, hook: impl FnOnce() + Send + 'static) {
+        self.before_next_verified_facts_cancellable(move |_| hook());
+    }
+
+    /// As [`Self::before_next_verified_facts`], with the walk's cancellation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn before_next_verified_facts_cancellable(
+        &self,
+        hook: impl FnOnce(&CancellationToken) + Send + 'static,
+    ) {
         *self
             .owner
             .before_facts
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |_| hook()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
     }
 
     /// Verifies the database (R73) and reads the records of
@@ -144,6 +153,20 @@ impl SqliteStorage {
         admitted_project: &str,
         options: VerifyOptions,
     ) -> store::Result<VerifiedStatus> {
+        self.verified_status_cancellable(caller, admitted_project, options, std::future::pending())
+            .await
+    }
+
+    /// The combined verification with cancellation from its runtime owner.
+    /// A cancellation interrupts the walk and still waits for the worker, so
+    /// the connection and directory stay owned until the report has settled.
+    pub async fn verified_status_cancellable(
+        &self,
+        caller: Caller,
+        admitted_project: &str,
+        options: VerifyOptions,
+        cancelled: impl Future<Output = ()> + Send,
+    ) -> store::Result<VerifiedStatus> {
         outbound::owner(&caller)?;
         if caller.project != admitted_project {
             return Err(StoreError::Unrepresentable);
@@ -153,9 +176,25 @@ impl SqliteStorage {
         let admitted = admitted_project.to_owned();
         let cancel = owner.shared.closing.child_token();
         let _abandoned = cancel.clone().drop_guard();
-        tokio::task::spawn_blocking(move || on_one_pin(&owner, &caller, &admitted, options, cancel))
-            .await
-            .map_err(|_| backend("SQLite verification worker failed"))?
+        let worker = {
+            let cancel = cancel.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    on_one_pin(&owner, &caller, &admitted, options, cancel)
+                })
+                .await
+            }
+        };
+        tokio::pin!(worker);
+        let result = tokio::select! {
+            biased;
+            () = cancelled => {
+                cancel.cancel();
+                worker.await
+            }
+            result = &mut worker => result,
+        };
+        result.map_err(|_| backend("SQLite verification worker failed"))?
     }
 
     /// Reads the status from one snapshot. Anyone but the owner is refused before

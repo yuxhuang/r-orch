@@ -212,12 +212,8 @@ fn native_stop_joins_the_retained_drain_and_uses_its_report() {
             Report::workspace_pending(vec!["synthetic retained report".into()])
         }));
         drop(drain);
-        let mut stop = runtime.stop();
         entry.await.unwrap();
-        tokio::task::yield_now().await;
-        assert!(futures::poll!(Box::pin(stop.wait()).as_mut()).is_pending());
-        release.send(()).unwrap();
-        let report = stop.wait().await.as_ref().unwrap();
+        let report = stop_with_parked_verification(runtime, root.path(), release).await;
         assert_eq!(report.workspace_outstanding, ["synthetic retained report"]);
     });
 }
@@ -375,6 +371,8 @@ fn native_db_status_refuses_before_reading_and_returns_the_served_count() {
                 .unwrap(),
             2
         );
+        assert_dropped_verify_reply_keeps_the_slot(&runtime).await;
+        assert_closed_store_error_parity(&runtime).await;
         runtime.stop().wait().await.as_ref().unwrap();
     });
 }
@@ -1434,4 +1432,164 @@ fn native_idle_log_observation_ends_when_its_bus_is_dropped_without_a_seal() {
         assert!(follower.next().await.is_none());
         assert!(!work.is_sealed());
     });
+}
+
+fn verify_options() -> orch_infra::sqlite::VerifyOptions {
+    orch_infra::sqlite::VerifyOptions {
+        quick: true,
+        blobs: false,
+        deadline: std::time::Instant::now() + BOUND,
+        rows_per_walk: 1_000_000,
+    }
+}
+
+async fn assert_dropped_verify_reply_keeps_the_slot(runtime: &NativeRuntime) {
+    let (entered, entry) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (settled, cancellation) = oneshot::channel();
+    runtime
+        .inner
+        .storage
+        .before_next_verified_facts_cancellable(move |cancel| {
+            entered.send(()).unwrap();
+            held.recv_timeout(BOUND).unwrap();
+            settled.send(cancel.is_cancelled()).unwrap();
+        });
+    let first = runtime.verify_database(caller(), verify_options());
+    entry.await.unwrap();
+    drop(first);
+    let (entered, later_entry) = oneshot::channel();
+    runtime.inner.storage.before_next_verified_facts(move || {
+        entered.send(()).unwrap();
+    });
+    let overloaded = runtime
+        .verify_database(caller(), verify_options())
+        .await
+        .expect_err("the dropped reply still owns the verification slot");
+    let NativeReadError::Store(StoreError::Backend(error)) = overloaded else {
+        panic!("unexpected verification refusal: {overloaded:?}");
+    };
+    assert_eq!(error.to_string(), "overloaded");
+    release.send(()).unwrap();
+    assert!(
+        !cancellation.await.unwrap(),
+        "a dropped reply does not cancel the worker"
+    );
+
+    // Wait for the retained job to release the slot before asking again.
+    drop(runtime.inner.database_walk.acquire().await.unwrap());
+    runtime
+        .verify_database(caller(), verify_options())
+        .await
+        .unwrap();
+    later_entry
+        .await
+        .expect("only the recovered call reached the worker");
+}
+
+async fn stop_with_parked_verification(
+    runtime: NativeRuntime,
+    root: &Path,
+    allow_drain: oneshot::Sender<()>,
+) -> NativeShutdown {
+    use orch_core::store::wal::WalStore;
+
+    let storage = runtime.inner.storage.clone();
+    let handle = tokio::runtime::Handle::current();
+    let (entered, entry) = oneshot::channel();
+    let (signalled, cancelled) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    storage.before_next_verified_facts_cancellable(move |cancel| {
+        entered.send(()).unwrap();
+        handle.block_on(async {
+            tokio::time::timeout(BOUND, cancel.cancelled())
+                .await
+                .unwrap();
+        });
+        signalled.send(()).unwrap();
+        held.recv_timeout(BOUND).unwrap();
+    });
+
+    let read = runtime.verify_database(caller(), verify_options());
+    entry.await.unwrap();
+    let owner = Arc::downgrade(&runtime.inner);
+    let mut stop = runtime.stop();
+    cancelled
+        .await
+        .expect("seal cancels a verification before storage close");
+    storage
+        .wal_backlog(caller())
+        .expect("the drain is still parked before close");
+    assert!(futures::poll!(Box::pin(stop.wait()).as_mut()).is_pending());
+    allow_drain.send(()).unwrap();
+    // The current-thread driver takes the read set only after close returns.
+    // The held worker is still in that set until the driver takes ownership.
+    loop {
+        let reads_taken = owner
+            .upgrade()
+            .expect("Stop released its owner while the verification worker was held")
+            .reads
+            .lock()
+            .expect("the read set is available")
+            .is_empty();
+        if reads_taken {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    {
+        let wait = stop.wait();
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+    }
+    assert!(matches!(
+        DataDir::acquire(&root.join("data"), &tests::holder()),
+        Err(DataDirError::Held(_))
+    ));
+
+    release.send(()).unwrap();
+    let verified = read.await.unwrap();
+    assert_eq!(
+        verified.verification.stop(),
+        Some(orch_infra::sqlite::VerifyStop::Cancelled)
+    );
+    assert!(!verified.verification.pending().is_empty());
+    drop(storage);
+    let report = stop.wait().await.as_ref().unwrap().clone();
+    DataDir::acquire(&root.join("data"), &tests::holder()).unwrap();
+    report
+}
+
+async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
+    use orch_core::store::wal::WalStore;
+
+    let storage = &runtime.inner.storage;
+    storage.close().await.unwrap();
+    let options = verify_options();
+    let status = storage.wal_backlog(caller()).unwrap_err();
+    let verify = storage
+        .verified_status(caller(), &caller().project, options)
+        .await
+        .unwrap_err();
+
+    for (joined, standalone) in [
+        (
+            runtime.database_records(caller()).await.unwrap_err(),
+            status,
+        ),
+        (
+            runtime
+                .verify_database(caller(), options)
+                .await
+                .unwrap_err(),
+            verify,
+        ),
+    ] {
+        let (NativeReadError::Store(StoreError::Backend(joined)), StoreError::Backend(standalone)) =
+            (joined, standalone)
+        else {
+            panic!("closure of storage must remain a backend error");
+        };
+        assert_eq!(joined.to_string(), standalone.to_string());
+    }
 }

@@ -313,11 +313,13 @@ fn defaults() -> Vec<(&'static str, Option<Value>)> {
         ("prompt.user_template", None),
         ("peer.name", None),
         ("peer.listen", None),
+        ("retention.events.success_days", Some(json!(90))),
+        ("retention.events.failed_days", Some(json!(365))),
     ]
 }
 
 /// A row for every setting, none of them the default.
-const STORED: [(&str, &str); 20] = [
+const STORED: [(&str, &str); 22] = [
     ("project.name", r#""p""#),
     ("project.description", r#""d""#),
     ("defaults.agent.adapter", r#""codex""#),
@@ -338,6 +340,8 @@ const STORED: [(&str, &str); 20] = [
     ("prompt.user_template", r#""u""#),
     ("peer.name", r#""n""#),
     ("peer.listen", r#""127.0.0.1:1""#),
+    ("retention.events.success_days", "7"),
+    ("retention.events.failed_days", r#""never""#),
 ];
 
 const DEFAULT_DOCUMENT: &str = concat!(
@@ -346,7 +350,8 @@ const DEFAULT_DOCUMENT: &str = concat!(
     r#""timeout_ms":3600000,"stall_timeout_ms":600000,"workspace_mode":"worktree","#,
     r#""prompt_mode":"normal"},"task":{"max_attempts":3,"priority":3}},"#,
     r#""scheduling":{"poll_interval_ms":10000,"max_concurrent_agents":6,"#,
-    r#""retry_base_delay_ms":10000,"retry_max_delay_ms":300000}}"#,
+    r#""retry_base_delay_ms":10000,"retry_max_delay_ms":300000},"#,
+    r#""retention":{"events":{"success_days":90,"failed_days":365}}}"#,
 );
 
 const STORED_DOCUMENT: &str = concat!(
@@ -357,10 +362,11 @@ const STORED_DOCUMENT: &str = concat!(
     r#""scheduling":{"poll_interval_ms":11,"max_concurrent_agents":12,"#,
     r#""retry_base_delay_ms":13,"retry_max_delay_ms":14},"#,
     r#""prompt":{"template":"t","system_template":"s","user_template":"u"},"#,
-    r#""peer":{"name":"n","listen":"127.0.0.1:1"}}"#,
+    r#""peer":{"name":"n","listen":"127.0.0.1:1"},"#,
+    r#""retention":{"events":{"success_days":7,"failed_days":"never"}}}"#,
 );
 
-const PARENTS: [&str; 7] = [
+const PARENTS: [&str; 9] = [
     "project",
     "defaults",
     "defaults.agent",
@@ -368,6 +374,8 @@ const PARENTS: [&str; 7] = [
     "scheduling",
     "prompt",
     "peer",
+    "retention",
+    "retention.events",
 ];
 
 async fn db_with(rows: &[(&str, &str)]) -> (tempfile::TempDir, SqliteStorage) {
@@ -449,6 +457,13 @@ fn config_value(key: &str, value: Option<Value>) -> Value {
     }
 }
 
+/// [`config_value`] of a setting read from a row written once.
+fn stored_value(key: &str, value: Option<Value>) -> Value {
+    let mut result = config_value(key, value);
+    result["revision"] = json!(1);
+    result
+}
+
 /// The document of `config.definition.get`, its digest checked over exactly the
 /// returned bytes.
 async fn document<S: Storage + ?Sized>(storage: &S) -> Result<String, ErrorBody> {
@@ -495,7 +510,7 @@ async fn config_reads_answer_every_stored_setting() {
             assert!(value.is_some(), "{key}");
             assert_eq!(
                 get(&storage, key).await.unwrap(),
-                config_value(key, value),
+                stored_value(key, value),
                 "{key}"
             );
         }
@@ -530,18 +545,23 @@ async fn a_null_row_gives_no_value() {
         ("peer.listen", "null"),
     ])
     .await;
+    for key in ["prompt", "prompt.template", "peer"] {
+        assert_eq!(
+            get(&storage, key).await.unwrap(),
+            json!({"key": key}),
+            "{key}"
+        );
+    }
+    // An unset leaf with a row has no value and keeps the row's revision.
     for key in [
         "project.description",
-        "prompt",
-        "prompt.template",
         "prompt.system_template",
-        "peer",
         "peer.name",
         "peer.listen",
     ] {
         assert_eq!(
             get(&storage, key).await.unwrap(),
-            json!({"key": key}),
+            stored_value(key, None),
             "{key}"
         );
     }
@@ -573,11 +593,11 @@ async fn the_agent_limit_is_the_one_admission_applies() {
     ] {
         let rows: Vec<(&str, &str)> = row.map(|value| ("run_cap", value)).into_iter().collect();
         let (_root, storage) = db_with(&rows).await;
-        assert_eq!(
-            get(&storage, LIMIT).await.unwrap(),
-            json!({"key": LIMIT, "value": expected}),
-            "{row:?}"
-        );
+        let reply = match row {
+            None => json!({"key": LIMIT, "value": expected}),
+            Some(_) => json!({"key": LIMIT, "value": expected, "revision": 1}),
+        };
+        assert_eq!(get(&storage, LIMIT).await.unwrap(), reply, "{row:?}");
         let scheduling = get(&storage, "scheduling").await.unwrap();
         assert_eq!(
             scheduling["value"]["max_concurrent_agents"], expected,
@@ -636,7 +656,7 @@ async fn config_reads_show_nothing_of_legacy_or_native_rows() {
     }
     assert_eq!(
         get(&storage, LIMIT).await.unwrap(),
-        json!({"key": LIMIT, "value": 2})
+        stored_value(LIMIT, Some(json!(2)))
     );
     assert_eq!(
         get(&storage, "prompt").await.unwrap(),
@@ -717,6 +737,16 @@ async fn config_reads_refuse_a_damaged_row_by_the_setting_name() {
             "scheduling.poll_interval_ms",
         ),
         ("run_cap", r#""6""#, LIMIT),
+        (
+            "retention.events.success_days",
+            r#""soon""#,
+            "retention.events.success_days",
+        ),
+        (
+            "retention.events.failed_days",
+            "-1",
+            "retention.events.failed_days",
+        ),
         ("prompt.template", "{}", "prompt.template"),
         ("peer.listen", r#"["x"]"#, "peer.listen"),
     ] {
