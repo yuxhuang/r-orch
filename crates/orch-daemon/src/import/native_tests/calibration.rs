@@ -118,6 +118,7 @@ async fn calibrate(case: &str, root: &Path, source: &Path, resume: bool) -> (u64
          largest_total_bytes={largest} additional_bytes={additional} wal_limit_bytes={WAL_LIMIT_BYTES} \
          reference_bytes={reference} minimum_bytes={minimum} estimate_bytes={estimate_bytes}"
     );
+    println!("{line}");
     assert!(additional > 0, "no growth observed: {line}");
     assert!(
         estimate_bytes >= minimum,
@@ -237,7 +238,10 @@ async fn attachments_stay_within_the_estimate() {
         std::fs::write(directory.join(name), bytes).unwrap();
     }
     let (additional, line) = calibrate("attachments", root.path(), &source, false).await;
-    assert!(additional > TEN_TIMES_ABOVE, "large case did not grow: {line}");
+    assert!(
+        additional > TEN_TIMES_ABOVE,
+        "large case did not grow: {line}"
+    );
 }
 
 #[tokio::test]
@@ -300,7 +304,11 @@ fn a_file_under_two_names_or_directories_is_counted_once() {
     }
     std::fs::write(roots[0].join("one"), vec![7u8; 1 << 20]).unwrap();
     std::fs::hard_link(roots[0].join("one"), roots[1].join("again")).unwrap();
-    let first = reading(&[roots[0].clone(), temp.path().join("absent")], [true, false]).unwrap();
+    let first = reading(
+        &[roots[0].clone(), temp.path().join("absent")],
+        [true, false],
+    )
+    .unwrap();
     assert!(first >= 1 << 20);
     let home = std::fs::metadata(&roots[1]).unwrap().blocks() * 512;
     assert_eq!(reading(&roots, [true, true]).unwrap(), first + home);

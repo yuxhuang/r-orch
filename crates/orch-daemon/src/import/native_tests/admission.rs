@@ -117,7 +117,9 @@ async fn the_floor_plus_the_estimate_admits_and_one_byte_less_refuses() {
         assert_eq!(seam::counted(), Some(bytes), "{}", refused.detail);
         assert_eq!(refused.exit_code, 2, "{}", refused.detail);
         assert!(
-            refused.detail.contains(&format!("under the {need} required"))
+            refused
+                .detail
+                .contains(&format!("under the {need} required"))
                 && refused.detail.contains("estimate"),
             "{}",
             refused.detail
@@ -161,7 +163,11 @@ async fn a_refused_resume_preserves_the_unfinished_import() {
     for (data, workspaces) in [(Some(FLOOR - 1), Some(FLOOR)), (Some(AMPLE), None)] {
         let _space = measured(&source, data, workspaces);
         let refused = import(naming(root.path(), &source)).await;
-        assert!(seam::counted().unwrap() > size(&state), "{}", refused.detail);
+        assert!(
+            seam::counted().unwrap() > size(&state),
+            "{}",
+            refused.detail
+        );
         assert_eq!(
             (refused.exit_code, refused.unfinished),
             (2, true),
@@ -272,7 +278,9 @@ async fn a_full_disk_mid_import_leaves_the_source_untouched_and_the_import_unfin
         stopped.detail
     );
     assert!(
-        stopped.detail.contains("native batch did not confirm success"),
+        stopped
+            .detail
+            .contains("native batch did not confirm success"),
         "{}",
         stopped.detail
     );

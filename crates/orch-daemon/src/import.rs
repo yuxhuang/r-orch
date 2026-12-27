@@ -6310,7 +6310,11 @@ mod native_tests {
             ))
             .await;
             assert_eq!(result.exit_code, 0, "{default_layout}: {}", result.detail);
-            assert!(result.detail.starts_with("dry run; no import batches admitted;"));
+            assert!(
+                result
+                    .detail
+                    .starts_with("dry run; no import batches admitted;")
+            );
             assert_untouched(&snapshot(&home), &before, "dry run");
             assert!(!root.path().join("destination").exists());
         }
@@ -6374,7 +6378,10 @@ mod native_tests {
             ))
             .await;
             assert_eq!(dry.exit_code, 0, "{default_layout}: {}", dry.detail);
-            assert!(dry.detail.starts_with("dry run; no import batches admitted;"));
+            assert!(
+                dry.detail
+                    .starts_with("dry run; no import batches admitted;")
+            );
             let retained = watch();
             let refused = run(home_request(
                 root.path(),
