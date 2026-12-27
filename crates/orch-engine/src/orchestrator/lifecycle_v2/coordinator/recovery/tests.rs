@@ -1252,13 +1252,6 @@ async fn kept_run_expiry(case: ExpiryCase) {
     store.close().await.unwrap();
     drop((prior, store, holder));
     let holder = real::data(&fixture.root.path().join("expiry-data"));
-    open_connection(&holder, ConnectionRole::Writer, Synchronous::Normal)
-        .unwrap()
-        .execute_batch(include_str!(
-            "../../../../../../orch-infra/src/sqlite/migrations/013_maintenance_jobs.sql"
-        ))
-        .unwrap();
-
     let store = Arc::new(SqliteStorage::open(holder.clone(), options()).unwrap());
     let authority = Arc::new(Authority::begin(store.clone(), caller()).await.unwrap());
     let generation = authority.session.sequence;
@@ -1943,12 +1936,6 @@ pub(in crate::orchestrator::lifecycle_v2::coordinator) mod expiry_storage {
             )
             .expect("open fixture storage"),
         );
-        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
-            .expect("open fixture migration connection")
-            .execute_batch(include_str!(
-                "../../../../../../orch-infra/src/sqlite/migrations/013_maintenance_jobs.sql"
-            ))
-            .expect("apply inactive expiry migration to the fixture");
         (data, store)
     }
 
