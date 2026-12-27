@@ -47,7 +47,8 @@ pub use export::{
 };
 
 // Keep the inventory tied to the schema whose references it checks.
-const SUPPORTED_SCHEMA: u32 = 11;
+// Migration 012 is a version gate and 013 adds no blob references.
+const SUPPORTED_SCHEMA: u32 = 13;
 const MANIFEST: &str = "manifest.json";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -967,3 +968,70 @@ fn transfer(input: &mut impl Read, output: &mut impl Write) -> io::Result<(u64, 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn backup_refuses_unqualified_schemas_without_publishing() {
+    use crate::data_dir::{Holder, LockKind};
+    use crate::sqlite::migrations::{SHIPPED_STEPS, apply_migrations};
+
+    for version in [12_usize, 14] {
+        let temp = tempfile::tempdir().unwrap();
+        let data = DataDir::acquire(
+            &temp.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "test".into(),
+            },
+        )
+        .unwrap();
+        let mut writer =
+            open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        apply_migrations(
+            &data,
+            &mut writer,
+            &SHIPPED_STEPS[..version.min(SHIPPED_STEPS.len())],
+            DiskSpace::read(&data).unwrap(),
+        )
+        .unwrap();
+        writer
+            .execute(
+                "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+                [],
+            )
+            .unwrap();
+        if version > SHIPPED_STEPS.len() {
+            writer
+                .pragma_update(None, "user_version", version as u32)
+                .unwrap();
+        }
+        drop(writer);
+
+        let error = copy(
+            &data,
+            &DeletionExclusion::default(),
+            "p",
+            "synthetic-generation1",
+        )
+        .unwrap_err();
+        if version == 14 {
+            assert!(matches!(
+                error,
+                SqliteError::NewerSchema {
+                    database: 14,
+                    binary: 13
+                }
+            ));
+        } else {
+            assert!(matches!(
+                error,
+                SqliteError::Io(error) if error.to_string() == "copy has an unsupported schema"
+            ));
+        }
+        let backups = data.database_path().with_file_name("backups");
+        assert_eq!(std::fs::read_dir(backups).unwrap().count(), 0);
+    }
+}
