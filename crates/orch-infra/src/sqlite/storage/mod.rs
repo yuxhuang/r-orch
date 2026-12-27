@@ -1055,8 +1055,9 @@ impl SqliteStorage {
             tokio::time::timeout_at(bound.into(), self.close()).await,
             Ok(Ok(()))
         );
-        if !closed && let Some(step) = self.owner.exports.pending() {
+        if !closed && let Some((operation, step)) = self.owner.exports.pending() {
             tracing::warn!(
+                operation,
                 step,
                 "the stop still waits for an export or a backup, which keeps the data directory locked"
             );
