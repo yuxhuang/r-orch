@@ -265,6 +265,12 @@ mod joined {
         let before = stored(&data).await;
         let names = legacy_names(root.path());
 
+        // One hold of the folder gives one restart session, and the start above
+        // used it. Take the folder again, so the refused start could begin one
+        // and recover if its check did not stop it.
+        drop(data);
+        let data = invented_data(root.path());
+
         let refused = start_checked(root.path(), data.clone(), caller(), |_| async {
             Err(Error::other("synthetic refusal"))
         })
