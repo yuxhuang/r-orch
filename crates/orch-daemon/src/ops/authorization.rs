@@ -36,6 +36,8 @@ pub(crate) mod db_verify;
 mod intents;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
+#[allow(dead_code, reason = "policy.get and policy.set are inactive until T24")]
+mod preapproval;
 #[allow(dead_code, reason = "agent.list session entry is inactive until T24")]
 mod read_agent_list;
 mod read_catalog_reply;
@@ -80,6 +82,10 @@ pub enum DaemonOperation {
     ExportDatabase,
     /// The owner's standalone backup into the data directory (R75).
     BackupDatabase,
+    /// The owner's read of the project's pre-approval policy.
+    ReadPolicy,
+    /// The owner's change of that policy (R93), never the daemon's own work.
+    SetPolicy,
 }
 
 /// What is asked for.
@@ -266,7 +272,9 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::ReadDbVerify
             | Port::ReadDbQuery
             | Port::ExportDatabase
-            | Port::BackupDatabase,
+            | Port::BackupDatabase
+            | Port::ReadPolicy
+            | Port::SetPolicy,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
@@ -351,6 +359,8 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
     match (subject, authority.session) {
         (Subject::Request(request), Some(session)) => transport::authorize(session, request),
         (Subject::Request(_), None) => Err(refusal()),
+        // Only an owner session sets preapproval (R93).
+        (Subject::Daemon(DaemonOperation::SetPolicy), None) => Err(refusal()),
         // The daemon's own work has no session.
         (Subject::Daemon(_), None) => Ok(()),
         // No port operation is in an MCP allowlist or open to an agent's
@@ -364,6 +374,7 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
                     | DaemonOperation::ReadDbStatus
                     | DaemonOperation::ReadDbVerify
                     | DaemonOperation::ReadDbQuery
+                    | DaemonOperation::ReadPolicy
             );
             if matches!(session.caller.kind, CallerKind::Mcp | CallerKind::Agent)
                 || (session.mode == SessionMode::ReadOnly && !reads)
