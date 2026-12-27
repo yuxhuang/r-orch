@@ -2,7 +2,7 @@ use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::import::memory::{Budget, Mechanism};
 use orch_infra::sqlite::{
     ConnectionRole, SqliteError, SqliteMemory, Synchronous,
-    migrations::{DiskSpace, INITIAL_SCHEMA, apply_migrations, migrate},
+    migrations::{DiskSpace, INITIAL_SCHEMA, SHIPPED_STEPS, apply_migrations, migrate},
     open_connection, open_connection_with_memory,
 };
 
@@ -128,20 +128,36 @@ fn newer_schema_is_refused_with_both_versions() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = data(&tmp);
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-    apply_migrations(&dir, &mut conn, &[INITIAL_SCHEMA], plenty()).unwrap();
-    let binary = orch_infra::sqlite::migrations::SCHEMA_VERSION;
-    conn.pragma_update(None, "user_version", (binary + 1) as i64)
-        .unwrap();
-    let err = migrate(&dir, &mut conn).unwrap_err().to_string();
-    assert!(
-        err.contains(&format!("database schema version {}", binary + 1)),
-        "{err}"
+    migrate(&dir, &mut conn).unwrap();
+    project(&conn);
+    conn.pragma_update(None, "user_version", 14).unwrap();
+    let expected = SqliteError::NewerSchema {
+        database: 14,
+        binary: 13,
+    };
+    let error = migrate(&dir, &mut conn).unwrap_err();
+    assert_eq!(error.to_string(), expected.to_string());
+    assert_eq!(
+        conn.query_row::<i64, _, _>("SELECT count(*) FROM projects", [], |r| r.get(0))
+            .unwrap(),
+        1
     );
-    assert!(
-        err.contains(&format!("binary schema version {binary}")),
-        "{err}"
-    );
-    assert!(open_connection(&dir, ConnectionRole::Reader, Synchronous::Normal).is_err());
+    assert_eq!(history(&conn).len(), 13);
+    drop(conn);
+
+    let path = tmp.path().join("data");
+    let before = snapshot(&path);
+    for role in [ConnectionRole::Reader, ConnectionRole::Writer] {
+        let result = open_connection(&dir, role, Synchronous::Normal);
+        assert!(matches!(
+            result,
+            Err(SqliteError::NewerSchema {
+                database: 14,
+                binary: 13
+            })
+        ));
+    }
+    assert_eq!(snapshot(&path), before);
 }
 
 #[test]
@@ -1402,28 +1418,28 @@ fn registry_reaches_ten_and_repeats_without_changes() {
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&dir, &mut conn).unwrap();
     // Keep the historical selector stable for the isolation ledger.
-    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 11);
-    assert_eq!(
-        conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap(),
-        11
-    );
-    let history = |conn: &rusqlite::Connection| -> Vec<(i64, i64)> {
-        conn.prepare("SELECT version,applied_at FROM schema_migrations ORDER BY version")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
+    assert_eq!(orch_infra::sqlite::migrations::SCHEMA_VERSION, 13);
+    assert_eq!(version(&conn), 13);
     let before = history(&conn);
     assert_eq!(
         before.iter().map(|r| r.0).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        (1..=13).collect::<Vec<_>>()
     );
+    assert_eq!(job_count(&conn), 0);
+    assert!(columns(&conn, "messages").contains(&"revision".into()));
+    drop(conn);
+
+    let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
     migrate(&dir, &mut conn).unwrap();
     assert_eq!(history(&conn), before);
-    assert!(columns(&conn, "messages").contains(&"revision".into()));
+    assert_eq!(version(&conn), 13);
+    assert_eq!(job_count(&conn), 0);
+    assert!(
+        std::fs::read_dir(tmp.path().join("data/backups"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1897,23 +1913,17 @@ fn outbound_identity_upgrade_leaves_existing_messages_without_invented_commitmen
 
 #[test]
 fn the_retry_deletion_step_only_gates_binaries_that_cannot_read_its_rows() {
-    use orch_infra::sqlite::migrations::SHIPPED_STEPS;
-    assert_eq!(SHIPPED_STEPS.len(), 11);
-    let mut fixture_steps = SHIPPED_STEPS.to_vec();
-    fixture_steps.push(include_str!(
-        "../src/sqlite/migrations/012_retry_deletion_facts.sql"
-    ));
     let tmp = tempfile::tempdir().unwrap();
     let dir = data(&tmp);
     let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
-    apply_migrations(&dir, &mut conn, &SHIPPED_STEPS, plenty()).unwrap();
+    apply_migrations(&dir, &mut conn, &SHIPPED_STEPS[..11], plenty()).unwrap();
     project(&conn);
     conn.execute(r#"INSERT INTO attention(id,project_id,kind,subject_kind,subject_id,severity,title,opened_at,revision,facts_json) VALUES('1','p','dispatch_off_with_work','dispatch','dispatch','warning','synthetic',20,1,'{"kind":"dispatch_off_with_work","waiting_tasks":1,"oldest_waiting_at":10}')"#, []).unwrap();
     let state = |conn: &rusqlite::Connection| -> (String, String, i64) {
         conn.query_row("SELECT (SELECT group_concat(sql) FROM (SELECT sql FROM sqlite_schema ORDER BY name)), (SELECT group_concat(id||kind||title||revision||facts_json) FROM attention), (SELECT user_version FROM pragma_user_version)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap()
     };
     let before = state(&conn);
-    apply_migrations(&dir, &mut conn, &fixture_steps, plenty()).unwrap();
+    apply_migrations(&dir, &mut conn, &SHIPPED_STEPS[..12], plenty()).unwrap();
     let after = state(&conn);
     assert_eq!((&after.0, &after.1, after.2), (&before.0, &before.1, 12));
     let mut ledger = conn
@@ -1927,7 +1937,7 @@ fn the_retry_deletion_step_only_gates_binaries_that_cannot_read_its_rows() {
     assert_eq!(versions, (1..=12).collect::<Vec<_>>());
     drop(ledger);
 
-    let refused = migrate(&dir, &mut conn).unwrap_err();
+    let refused = apply_migrations(&dir, &mut conn, &SHIPPED_STEPS[..11], plenty()).unwrap_err();
     assert!(
         matches!(
             refused,
@@ -1939,4 +1949,95 @@ fn the_retry_deletion_step_only_gates_binaries_that_cannot_read_its_rows() {
         "{refused:?}"
     );
     assert_eq!(state(&conn), after);
+}
+
+fn history(conn: &rusqlite::Connection) -> Vec<(i64, i64)> {
+    conn.prepare("SELECT version,applied_at FROM schema_migrations ORDER BY version")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn version(conn: &rusqlite::Connection) -> i64 {
+    conn.pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap()
+}
+
+fn job_count(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM maintenance_jobs", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn shipped_upgrade_from_populated_v11_preserves_rows_and_rollback_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data(&tmp);
+    let mut conn = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    apply_migrations(&dir, &mut conn, &SHIPPED_STEPS[..11], plenty()).unwrap();
+    project(&conn);
+    conn.execute(
+        r#"INSERT INTO attention(id,project_id,kind,subject_kind,subject_id,severity,title,opened_at,revision,facts_json)
+           VALUES('1','p','dispatch_off_with_work','dispatch','dispatch','warning','synthetic',20,7,'{"kind":"dispatch_off_with_work","waiting_tasks":1,"oldest_waiting_at":10}')"#,
+        [],
+    ).unwrap();
+    let preserved = |conn: &rusqlite::Connection| {
+        let read = |sql: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let width = stmt.column_count();
+            stmt.query_map([], |r| (0..width).map(|i| r.get(i)).collect())
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        (
+            read("SELECT * FROM projects"),
+            read("SELECT * FROM attention"),
+        )
+    };
+    let old_rows = preserved(&conn);
+    let old_history = history(&conn);
+    assert_eq!((old_rows.0.len(), old_rows.1.len()), (1, 1));
+    assert_eq!(version(&conn), 11);
+
+    apply_migrations(&dir, &mut conn, &SHIPPED_STEPS, plenty()).unwrap();
+    assert_eq!(version(&conn), 13);
+    assert_eq!(preserved(&conn), old_rows);
+    let upgraded_history = history(&conn);
+    assert_eq!(&upgraded_history[..11], old_history);
+    assert_eq!((upgraded_history[11].0, upgraded_history[12].0), (12, 13));
+    assert_eq!(job_count(&conn), 0);
+    assert!(matches!(
+        apply_migrations(&dir, &mut conn, &SHIPPED_STEPS[..11], plenty()),
+        Err(SqliteError::NewerSchema {
+            database: 13,
+            binary: 11
+        })
+    ));
+
+    let mut backups = std::fs::read_dir(tmp.path().join("data/backups")).unwrap();
+    let backup = backups.next().unwrap().unwrap().path();
+    assert!(backups.next().is_none());
+    assert!(
+        backup
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("pre-migration-v11-")
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(backup.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["kind"], "database_only");
+    assert_eq!(manifest["schema_version"], 11);
+    let copy = rusqlite::Connection::open_with_flags(
+        backup.join("orch.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(version(&copy), 11);
+    assert_eq!(history(&copy), old_history);
+    assert_eq!(preserved(&copy), old_rows);
+    assert!(columns(&copy, "maintenance_jobs").is_empty());
 }

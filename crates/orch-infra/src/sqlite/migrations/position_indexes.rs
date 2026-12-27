@@ -1,8 +1,8 @@
 //! Import watermark queries must descend indexes, including after a cold reopen.
 use super::{
     AGENT_TEAM_RUN, ATTENTION_FACTS, CONTEXT_CONFIG_TEMPLATE_GOAL, DiskSpace, INITIAL_SCHEMA,
-    MESSAGE_FORMAT, PEER_RESERVATIONS, RESTART_SESSIONS, RETRY_OCCURRENCES, TASK_FORMAT,
-    apply_migrations, migrate,
+    MESSAGE_FORMAT, PEER_RESERVATIONS, RESTART_SESSIONS, RETRY_OCCURRENCES, SCHEMA_VERSION,
+    TASK_FORMAT, apply_migrations, migrate,
 };
 use crate::data_dir::{DataDir, Holder, LockKind};
 use crate::sqlite::{ConnectionRole, Synchronous, open_connection};
@@ -141,6 +141,7 @@ fn historical_schemas_do_not_install_position_indexes() {
 
 #[test]
 fn fresh_schema_creates_every_position_index_before_any_entity_rows() {
+    let current_version = i64::try_from(SCHEMA_VERSION).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let dir = data(&tmp);
     let mut c = open_connection(&dir, ConnectionRole::Writer, Synchronous::Normal).unwrap();
@@ -148,7 +149,7 @@ fn fresh_schema_creates_every_position_index_before_any_entity_rows() {
     assert_eq!(
         c.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
             .unwrap(),
-        11
+        current_version
     );
     for table in ["projects"]
         .into_iter()
@@ -169,7 +170,7 @@ fn fresh_schema_creates_every_position_index_before_any_entity_rows() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(history, (1..=11).collect::<Vec<_>>());
+    assert_eq!(history, (1..=current_version).collect::<Vec<_>>());
     assert_eq!(
         std::fs::read_dir(tmp.path().join("data/backups"))
             .unwrap()

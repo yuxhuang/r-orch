@@ -682,14 +682,26 @@ fn quiescent(root: &Path) -> std::collections::BTreeMap<PathBuf, (u32, Vec<u8>)>
 fn predecessor(root: &Path, tasks_index: bool, runs_index: bool) {
     let current = orch_infra::sqlite::migrations::SCHEMA_VERSION;
     assert_eq!(
-        current, 11,
+        current, 13,
         "update the predecessor shapes with the migration set"
     );
-    // Migration 011's table (and its trigger) did not exist in a schema-9 binary.
-    sql(root, "DROP TABLE outbound_message_identity", true);
+    // Of the objects added by 010–013, only the two historical position
+    // indexes below could exist in a schema-9 binary.
+    for statement in [
+        "DROP INDEX agents_by_position",
+        "DROP INDEX teams_by_position",
+        "DROP INDEX context_entries_by_position",
+        "DROP INDEX project_config_by_position",
+        "DROP INDEX templates_by_position",
+        "DROP INDEX goals_by_position",
+        "DROP TABLE outbound_message_identity",
+        "DROP TABLE maintenance_jobs",
+    ] {
+        sql(root, statement, true);
+    }
     sql(
         root,
-        "DELETE FROM schema_migrations WHERE version IN (10, 11)",
+        "DELETE FROM schema_migrations WHERE version > 9",
         true,
     );
     sql(root, "PRAGMA user_version=9", true);
@@ -717,8 +729,12 @@ fn predecessor(root: &Path, tasks_index: bool, runs_index: bool) {
     assert_eq!(have, Value::Array(want), "fixture index shape");
     assert_eq!(sql(root, "PRAGMA user_version", false), json!([[9]]));
     assert_eq!(
-        sql(root, "SELECT max(version) FROM schema_migrations", false),
-        json!([[9]])
+        sql(
+            root,
+            "SELECT version FROM schema_migrations ORDER BY version",
+            false
+        ),
+        json!([[1], [2], [3], [4], [5], [6], [7], [8], [9]])
     );
     assert_eq!(sql(root, "PRAGMA quick_check", true), json!([["ok"]]));
 }
@@ -902,7 +918,7 @@ fn following_the_guidance_imports_again_and_the_current_schema_still_resumes_and
         assert!(root.path().join("source/.orch-project").exists());
         assert_eq!(
             sql(root.path(), "PRAGMA user_version", false),
-            json!([[11]])
+            json!([[orch_infra::sqlite::migrations::SCHEMA_VERSION]])
         );
         assert_eq!(
             sql(

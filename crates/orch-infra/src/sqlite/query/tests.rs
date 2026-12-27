@@ -640,17 +640,6 @@ async fn the_query_connection_is_not_the_writer_or_the_pool() {
 #[tokio::test]
 async fn every_view_column_is_listed_and_no_secret_column_is() {
     let fixture = Fixture::new();
-    // As shipped, the job table is not there and neither is its view.
-    fixture
-        .refuses(
-            "SELECT * FROM diag_maintenance_jobs",
-            StatementRefusal::InvalidStatement,
-        )
-        .await;
-    rusqlite::Connection::open(fixture.path())
-        .unwrap()
-        .execute_batch(crate::sqlite::migrations::MAINTENANCE_JOBS_FIXTURE)
-        .unwrap();
 
     let tables = raw(
         &fixture.path(),
@@ -732,9 +721,6 @@ async fn the_value_of_legacy_config_is_in_no_view() {
 
     let mut shown = false;
     for view in VIEWS {
-        if view.table == "maintenance_jobs" {
-            continue;
-        }
         for row in fixture.rows(&format!("SELECT * FROM {}", view.name)).await {
             for cell in row {
                 if let Cell::Text(value) = cell {
