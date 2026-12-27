@@ -15,6 +15,7 @@ use super::{OpContext, Subject, refusal};
 use crate::ops::protocol3::{
     Executed, execute_change_with, refuse, settle_change_attempt, store_error_with_execution,
 };
+use crate::ops::task_changes::{EditError, LocalTaskChange};
 use crate::ops::write_evidence;
 
 pub(super) mod context;
@@ -46,6 +47,45 @@ impl AdmittedChange {
                 now_ms: served.now_ms,
             },
         )
+    }
+
+    /// A result of `None` marks a request outside the private local cut. It
+    /// opens no writer and gives the unfinished peer/attachment routes no authority.
+    pub(super) async fn run_local_task_edit<F>(
+        self,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Option<Executed>, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let Some(change) = LocalTaskChange::prepare(&self.request.req).await else {
+            return Ok(None);
+        };
+        let expected = self.request.expected_revision;
+        let (refused, mut detail) = tokio::sync::oneshot::channel();
+        let outcome = self
+            .run(write, move |unit| match change.apply(unit, expected) {
+                Ok(result) => Ok(result),
+                Err(EditError::Store(error)) => Err(error),
+                Err(EditError::Refused(error)) => {
+                    let _ = refused.send(error);
+                    Err(store::StoreError::Unrepresentable)
+                }
+            })
+            .await;
+        match outcome {
+            // Report the handler's diagnostic only after W0 proves rollback.
+            Err(error)
+                if error.execution == Execution::NotExecuted
+                    && error.code == ErrorCode::InvalidArguments =>
+            {
+                Err(detail.try_recv().map_or(error, |mut detail| {
+                    detail.execution = Execution::NotExecuted;
+                    detail
+                }))
+            }
+            other => other.map(Some),
+        }
     }
 
     /// The trusted handler supplies its one unit of work. The joined owner
