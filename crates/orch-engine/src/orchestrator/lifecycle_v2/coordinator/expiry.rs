@@ -6,7 +6,7 @@ mod binding;
 
 use super::{Runtime, sampled};
 use crate::container::restart_authority::{ExpirySubmitError, ExpiryWriter};
-use crate::maintenance::{expiry, roster};
+use crate::maintenance::{driver::JobError, expiry, handlers::LeaseExpiry, roster};
 use crate::orchestrator::lifecycle_v2::finish::owner::Withheld;
 use orch_core::{
     clock::iso_from_epoch_ms,
@@ -23,8 +23,9 @@ use orch_core::{
 use orch_domain::{AgentStatus, RunStatus, TaskStatus};
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
-use binding::Fence;
+use binding::{Binding, Fence};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -49,7 +50,65 @@ pub(super) struct Pass {
     pub due_at: i64,
 }
 
+/// The maintenance timer's hold on one runtime's expiry: the pass, the close and
+/// the settlement of one binding. The runtime and the binding stay private.
+/// Inactive: nothing in production builds one.
+pub(crate) struct TimerExpiry {
+    binding: Binding,
+    due_at: Option<i64>,
+    #[cfg(test)]
+    writer: Arc<Mutex<ExpiryWriter>>,
+}
+
+impl TimerExpiry {
+    /// The due time the writer held when it was bound. `None` is due at once.
+    pub(crate) fn due_at(&self) -> Option<i64> {
+        self.due_at
+    }
+
+    /// See `Binding::close`: the runtime admits nothing more, and then the
+    /// shared stop is raised.
+    pub(crate) fn close(&self) {
+        self.binding.close();
+    }
+
+    /// Wait out an admitted pass, also one whose waiter is gone.
+    pub(crate) async fn settled(&self) {
+        self.binding.settled().await;
+    }
+
+    /// Hold the writer, so that an admitted pass cannot go on.
+    #[cfg(test)]
+    pub(crate) async fn hold_writer(&self) -> tokio::sync::OwnedMutexGuard<ExpiryWriter> {
+        self.writer.clone().lock_owned().await
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseExpiry for TimerExpiry {
+    async fn pass(&self) -> Result<i64, JobError> {
+        self.binding.pass().await
+    }
+}
+
 impl Runtime {
+    /// Bind this runtime's expiry for the maintenance timer, over the writer that
+    /// its authority opened. `stop` is the one the driver is run with.
+    pub(in crate::orchestrator::lifecycle_v2) fn timer_expiry(
+        self: &Arc<Self>,
+        writer: ExpiryWriter,
+        stop: CancellationToken,
+    ) -> TimerExpiry {
+        let due_at = writer.due_at();
+        let writer = Arc::new(Mutex::new(writer));
+        TimerExpiry {
+            binding: Binding::new(self.clone(), writer.clone(), stop),
+            due_at,
+            #[cfg(test)]
+            writer,
+        }
+    }
+
     /// `expire_fenced` with no stop to observe.
     pub(super) async fn expire(
         self: &Arc<Self>,

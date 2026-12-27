@@ -154,6 +154,7 @@ pub(crate) struct Inactive {
     writes: write::Writes,
     database_walk: Arc<tokio::sync::Semaphore>,
     authority: Arc<super::restart_authority::Authority>,
+    timers: timers::Timers,
 }
 
 impl Inactive {
@@ -211,6 +212,7 @@ impl Inactive {
 
     async fn stop_workspace(&self) -> Vec<String> {
         self.work.seal();
+        self.timers.close();
         // Settle workspace tools while lifecycle jobs can still finish.
         self.workspace.shutdown_custody().await
     }
@@ -243,6 +245,9 @@ impl Inactive {
         self.scratch.shutdown();
         self.work.wait_idle().await;
         self.writes.drain().await;
+        // Storage is closed only after this: what the timer handed over before
+        // its fence has then returned.
+        self.timers.settled().await;
         report
     }
 
@@ -261,6 +266,7 @@ impl Drop for Inactive {
     /// without this an owner dropped with no shutdown keeps its storage, and
     /// the data directory lock, until the process exits.
     fn drop(&mut self) {
+        self.timers.close();
         self.peer.abandon();
     }
 }
@@ -602,6 +608,21 @@ impl NativeRuntime {
         })
     }
 
+    /// Read the daemon-wide saved switch for an already admitted caller of the
+    /// served project. Storage restricts the switch to the runtime's own caller.
+    /// This entry supplies only the saved value; the daemon decides whether it
+    /// still owns dispatch and is running.
+    pub fn saved_dispatch(
+        &self,
+        caller: &Caller,
+    ) -> impl Future<Output = std::result::Result<Option<bool>, NativeReadError>> + Send + use<>
+    {
+        let owner = self.inner.caller.clone();
+        self.admit_read(caller.clone(), move |storage, _| async move {
+            storage.saved_dispatch(owner)?.load().await
+        })
+    }
+
     /// [`Self::read`] for one Team page, whose reply bytes are reserved before
     /// any row is loaded, which a lent snapshot cannot do. `prepare` builds the
     /// reply from the page, or asks for a smaller one. The permit that comes
@@ -818,6 +839,7 @@ impl NativeRuntime {
     /// stop pending. A retained directory owner is reported as an error.
     pub fn stop(self) -> NativeStop {
         self.inner.work.seal();
+        self.inner.timers.close();
         NativeStop {
             driver: tokio::spawn(self.join_stop()),
             outcome: None,
@@ -842,6 +864,7 @@ impl NativeRuntime {
         let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
         // A failed lifecycle drain must still leave admitted writes settled.
         inner.writes.drain().await;
+        inner.timers.settled().await;
         #[cfg(test)]
         inner.writes.report_closing();
         let storage = inner
@@ -1136,6 +1159,7 @@ async fn build_gated(
         events.clone(),
     ));
     let clock = seams.clock.clone();
+    let timers = timers::Timers::new(clock.clone());
     let lifecycle = Arc::new(
         Lifecycle::assemble(
             storage.clone(),
@@ -1217,6 +1241,7 @@ async fn build_gated(
         writes: Default::default(),
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
         authority,
+        timers,
     })
 }
 
@@ -3292,6 +3317,7 @@ mod saved_off;
 mod start_check;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
 mod sweep;
+mod timers;
 
 #[cfg(test)]
 mod start_check_tests;

@@ -19,7 +19,9 @@ use orch_infra::sqlite::{CustodyClaim, RefusedRows, SqliteStorage};
 use orch_infra::template::{
     BuildPromptOptions, build_eco_prompt_context, build_prompt_context, render_prompt,
 };
+use tokio_util::sync::CancellationToken;
 
+pub(crate) use super::coordinator::TimerExpiry;
 use super::coordinator::{self, Dependencies};
 use super::finish::collector::Collector;
 use super::{cancel, pause};
@@ -110,7 +112,7 @@ pub(super) fn retainer(storage: SqliteStorage) -> coordinator::Retainer {
 }
 
 pub(crate) struct Lifecycle {
-    inner: coordinator::Runtime,
+    inner: Arc<coordinator::Runtime>,
     cancellation: Arc<cancel::Transaction>,
     pause: pause::Transaction,
 }
@@ -132,7 +134,7 @@ impl Lifecycle {
         ));
         let pause = pause::Transaction::new(authority, caller, clock);
         Self {
-            inner,
+            inner: Arc::new(inner),
             cancellation,
             pause,
         }
@@ -614,7 +616,7 @@ impl Lifecycle {
             .await
             .map_err(|e| orch_core::Error::other(e.to_string()))?;
         Ok(Self {
-            inner,
+            inner: Arc::new(inner),
             cancellation,
             pause,
         })
@@ -653,6 +655,18 @@ impl Lifecycle {
     /// here on (T16). Inactive: nothing in production calls it.
     pub(in crate::orchestrator) fn retain_in(&self, storage: SqliteStorage) {
         self.inner.retain_through(retainer(storage));
+    }
+    /// The maintenance timer's expiry: this runtime's pass, close and settlement
+    /// over the one expiry writer of its authority, which opens once. Inactive:
+    /// nothing in production calls it.
+    pub(crate) async fn timer_expiry(
+        &self,
+        storage: Arc<SqliteStorage>,
+        stop: CancellationToken,
+    ) -> orch_core::store::Result<TimerExpiry> {
+        let authority = self.inner.authority().ok_or(StoreError::StaleEpoch)?;
+        let writer = authority.open_expiry(storage).await?;
+        Ok(self.inner.timer_expiry(writer, stop))
     }
     /// Inactive R38 entry, admitted as `cancel_unleased` is: parked finishes
     /// settle first and no dispatch is admitted until the writer replies.

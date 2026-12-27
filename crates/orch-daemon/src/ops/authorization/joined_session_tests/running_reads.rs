@@ -8,6 +8,7 @@
 mod agents;
 mod attachments;
 mod attention;
+mod bootstrap;
 mod controls;
 mod database;
 mod events;
