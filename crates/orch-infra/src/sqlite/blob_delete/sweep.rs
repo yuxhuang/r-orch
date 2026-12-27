@@ -34,15 +34,7 @@ pub(in crate::sqlite) enum Retirement {
     },
 }
 
-/// Retires one page of the caller's project on the maintenance lane, after the exclusive
-/// cursor. The caller is the daemon: this does not authorize.
-///
-/// Names and ages are judged by [`select_and_age`] in the unit that acts on them, so no
-/// nomination outlives its writer reservation. Each eligible registration is removed together
-/// with its `blob.delete` intent, or the whole page is left as it was. Only the caller's row
-/// goes: while another project registers the hash, the performer keeps the file.
-///
-/// An object with no registration is never selected, so no intent names it (issue 391).
+/// Submits [`retire`] as its own unit on the maintenance lane.
 pub(in crate::sqlite) fn submit_retirement(
     writer: &WriterHandle,
     disk: Arc<DiskBlobStore>,
@@ -52,30 +44,54 @@ pub(in crate::sqlite) fn submit_retirement(
     now_ms: i64,
 ) -> Result<WriteReceipt<Retirement>> {
     writer.submit(Lane::Maintenance, None, move |tx| {
-        // Held over the recheck and the removals: a running backup defers the whole page.
-        let holders = exclusion.count();
-        if *holders > 0 {
-            return Ok(Retirement::Deferred);
-        }
-        let page = select_and_age(tx, &disk, &caller.project, after.as_ref(), now_ms)?;
-        let mut intents = Intents::new(tx, &caller);
-        let mut issued = Vec::with_capacity(page.eligible.len());
-        for hash in page.eligible {
-            let hash = hash.to_string();
-            tx.execute(
-                "DELETE FROM blobs WHERE project_id=?1 AND sha256=?2",
-                params![caller.project, hash],
-            )?;
-            issued.push(
-                intents
-                    .add_intent(&IntentPayload::BlobDelete { hash }, now_ms)?
-                    .id,
-            );
-        }
-        Ok(Retirement::Page {
-            intents: issued,
-            next: page.next,
-        })
+        retire(tx, &disk, &exclusion, &caller, after.as_ref(), now_ms)
+    })
+}
+
+/// Retires one page of the caller's project inside the writer transaction `tx`, after the
+/// exclusive cursor. The caller is the daemon: this does not authorize.
+///
+/// Names and ages are judged by [`select_and_age`] in the unit that acts on them, so no
+/// nomination outlives its writer reservation. Each eligible registration is removed together
+/// with its `blob.delete` intent. The unit that carries this must commit both or neither.
+/// Only the caller's row goes: while another project registers the hash, the performer keeps
+/// the file.
+///
+/// The exclusion is held until this returns, which is before the commit. That is enough for
+/// a retirement, which unlinks nothing: the performer takes it again over its unlink.
+///
+/// An object with no registration is never selected, so no intent names it (issue 391).
+pub(in crate::sqlite) fn retire(
+    tx: &Transaction<'_>,
+    disk: &DiskBlobStore,
+    exclusion: &DeletionExclusion,
+    caller: &Caller,
+    after: Option<&BlobHash>,
+    now_ms: i64,
+) -> Result<Retirement> {
+    // Held over the recheck and the removals: a running backup defers the whole page.
+    let holders = exclusion.count();
+    if *holders > 0 {
+        return Ok(Retirement::Deferred);
+    }
+    let page = select_and_age(tx, disk, &caller.project, after, now_ms)?;
+    let mut intents = Intents::new(tx, caller);
+    let mut issued = Vec::with_capacity(page.eligible.len());
+    for hash in page.eligible {
+        let hash = hash.to_string();
+        tx.execute(
+            "DELETE FROM blobs WHERE project_id=?1 AND sha256=?2",
+            params![caller.project, hash],
+        )?;
+        issued.push(
+            intents
+                .add_intent(&IntentPayload::BlobDelete { hash }, now_ms)?
+                .id,
+        );
+    }
+    Ok(Retirement::Page {
+        intents: issued,
+        next: page.next,
     })
 }
 
@@ -83,7 +99,7 @@ pub(in crate::sqlite) fn submit_retirement(
 /// database keeps the hash live. Complete validation of the selected project's retry rows
 /// and the naming query run in the same writer transaction, before the first mark changes.
 /// The result nominates registrations only, for the transaction it was computed in.
-/// [`submit_retirement`] is the step that acts on it.
+/// [`retire`] is the step that acts on it.
 /// Every registration must have aged before nomination: a publisher may have re-registered
 /// a shared hash and dropped its name between visits to the selected project.
 pub(in crate::sqlite) fn select_and_age(

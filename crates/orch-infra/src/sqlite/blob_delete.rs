@@ -15,7 +15,7 @@
 
 #[allow(
     dead_code,
-    reason = "T15 retirement stays inactive until the maintenance job is wired"
+    reason = "the storage sweep step calls `retire`; only tests submit it on its own"
 )]
 pub(super) mod sweep;
 
