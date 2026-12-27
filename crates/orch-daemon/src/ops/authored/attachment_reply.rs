@@ -178,6 +178,7 @@ mod tests {
             req,
             expected_revision: None,
             page: None,
+            agent_limit: Default::default(),
         }
     }
 

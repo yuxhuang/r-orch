@@ -202,6 +202,7 @@ impl AdmittedChange {
     }
 }
 
+/// One attempt of the joined owner, classified by its receipt.
 async fn settled_write<F>(
     write: impl FnOnce(Caller, WriteWork) -> F,
     caller: Caller,
@@ -224,6 +225,44 @@ where
             witness.without_receipt(),
         )),
     }
+}
+
+/// An admitted change that no protocol-2 request names, so no request frame
+/// carries it and it takes no key. The receipt and the hint are those of
+/// [`AdmittedChange::run`].
+pub(super) async fn run_unnamed<F>(
+    operation: &str,
+    cancelled: &AtomicBool,
+    caller: Caller,
+    write: impl FnOnce(Caller, WriteWork) -> F,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody>
+where
+    F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+{
+    let admitted = caller.clone();
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let work: WriteWork = Box::new(move |unit| {
+        let outcome = match unit.caller() == &admitted {
+            true => Some(change(unit)?),
+            false => None,
+        };
+        let _ = reply.send(outcome);
+        Ok(())
+    });
+    controls::settle_with_hint(operation, cancelled, async {
+        settled_write(write, caller, work).await?;
+        match result.await {
+            Ok(Some(result)) => Ok(Executed::Applied(result)),
+            Ok(None) => Err(refusal()),
+            Err(_) => Err(ErrorBody::new(
+                ErrorCode::General,
+                "write completed without its result",
+                Execution::Unknown,
+            )),
+        }
+    })
+    .await
 }
 
 /// Carry a handler's refusal beside the port error that rolls its unit back.

@@ -2219,6 +2219,7 @@ mod bounded_replies {
                 req: Request::RunList(args),
                 expected_revision: None,
                 page: Some(page),
+                agent_limit: Default::default(),
             }
         }
 
@@ -2568,6 +2569,7 @@ mod bounded_replies {
                     req,
                     expected_revision: None,
                     page: Some(page),
+                    agent_limit: Default::default(),
                 };
                 let wire = serde_json::to_value(frame).unwrap();
 
@@ -2996,6 +2998,7 @@ mod bounded_replies {
                 req: Request::TeamList(TeamListArgs {}),
                 expected_revision: None,
                 page: Some(page),
+                agent_limit: Default::default(),
             };
             let body = harness.read(serde_json::to_value(request).unwrap()).await?;
             assert!(body.len() < MAX_FRAME_BYTES, "one team page body");

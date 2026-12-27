@@ -65,6 +65,7 @@ pub const EXPECTED_REVISION_OPS: &[&str] = &[
     "context.delete",
     "config.set",
     "attention.ack",
+    "policy.set",
 ];
 
 /// Whether `op` may name `expected_revision`.

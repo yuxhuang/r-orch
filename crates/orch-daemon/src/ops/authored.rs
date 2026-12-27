@@ -53,7 +53,7 @@ impl ServiceHandler {
             .await
             .map_err(service_error)?;
         let authored = task_authored(&current);
-        check_digest(&authored, &args.definition)?;
+        check_digest(&authored, args.definition.base_digest.as_ref())?;
         let full =
             serde_json::to_value(&current).map_err(|_| invalid("task could not be encoded"))?;
         let candidate = task_candidate(&full, &input, args.definition.kind)?;
@@ -193,7 +193,7 @@ impl ServiceHandler {
             .await
             .map_err(service_error)?;
         let authored = agent_authored(&current);
-        check_digest(&authored, &args.definition)?;
+        check_digest(&authored, args.definition.base_digest.as_ref())?;
         let full =
             serde_json::to_value(&current).map_err(|_| invalid("agent could not be encoded"))?;
         let candidate = agent_candidate(&full, &input, args.definition.kind)?;
@@ -575,17 +575,22 @@ pub(super) fn definition_document(value: &Value) -> OpResult<DefinitionDocument>
     Ok(DefinitionDocument { document, digest })
 }
 
-fn check_digest(current: &Value, definition: &DefinitionInput) -> OpResult<()> {
-    if let Some(expected) = &definition.base_digest
+pub(super) fn check_digest(current: &Value, base_digest: Option<&Id>) -> OpResult<()> {
+    if let Some(expected) = base_digest
         && *expected != definition_document(current)?.digest
     {
-        return Err(ErrorBody::new(
-            ErrorCode::Conflict,
-            "authored definition changed; fetch it again before applying",
-            Execution::NotExecuted,
-        ));
+        return Err(changed_definition());
     }
     Ok(())
+}
+
+/// What an apply is told when what it saw is no longer what is stored.
+pub(super) fn changed_definition() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Conflict,
+        "authored definition changed; fetch it again before applying",
+        Execution::NotExecuted,
+    )
 }
 
 pub(super) fn definition_candidate(
@@ -593,7 +598,7 @@ pub(super) fn definition_candidate(
     input: &Value,
     definition: &DefinitionInput,
 ) -> OpResult<Value> {
-    check_digest(current, definition)?;
+    check_digest(current, definition.base_digest.as_ref())?;
     apply_mutation(current, input, definition.kind)
 }
 

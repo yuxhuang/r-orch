@@ -1,7 +1,8 @@
 //! Inactive project settings and onboarding writes. A settings edit checks the
-//! candidate it makes of the project's settings and writes at most one row.
-//! Onboarding checks only its own row. Neither edits the 1.0 files or the
-//! inert `legacy.config` row.
+//! candidate it makes of the project's settings and writes at most one row;
+//! `config.definition.apply`, in [`definition`], writes the rows that differ.
+//! Onboarding checks only its own row. None edits the 1.0 files or the inert
+//! `legacy.config` row.
 //!
 //! A key is stored for an operation only where the retry table says `Keyed`;
 //! until then a toggle that is sent again toggles again.
@@ -27,6 +28,8 @@ use crate::ops::get_reply::config::{self, PROMPT_MODE, Setting};
 use crate::ops::protocol3::{Executed, display_entity_id, refuse};
 use crate::ops::task_changes::EditError;
 
+mod definition;
+
 const ONBOARDING: &str = "onboarding_completed";
 
 /// What one request asks of the settings.
@@ -35,6 +38,8 @@ enum Change {
     Set { key: String, typed: String },
     /// `config.prompt_mode.set`, or `.toggle` for `None`.
     Mode(Option<PromptMode>),
+    /// `config.definition.apply`, its document already read and checked.
+    Definition(Box<definition::Apply>),
 }
 
 pub(in crate::ops::authorization) async fn change_settings<F>(
@@ -55,12 +60,16 @@ where
         },
         Request::ConfigPromptModeSet(args) => Change::Mode(Some(args.mode)),
         Request::ConfigPromptModeToggle(_) => Change::Mode(None),
+        Request::ConfigDefinitionApply(args) => Change::Definition(Box::new(
+            definition::Apply::prepare(&args.definition, admitted.request.agent_limit).await?,
+        )),
         _ => return Err(refuse("this operation does not change a setting")),
     };
     let expected = admitted.request.expected_revision;
     run_setting_edit(admitted, write, move |unit| match change {
         Change::Set { key, typed } => set(unit, &key, &typed, expected),
         Change::Mode(mode) => set_mode(unit, mode),
+        Change::Definition(apply) => apply.run(unit),
     })
     .await
 }
@@ -228,12 +237,11 @@ fn write_row(
     Ok(unit.update(entry(&stored.key), row.revision)?.revision)
 }
 
-/// The check 1.0 makes before it writes its file: the project's settings with
-/// `value` in place of the named one, against every stored agent. Every other
+/// [`check_settings`] with `value` in place of the named setting. Every other
 /// known row must read, also one that the check makes no use of. The row being
 /// replaced is not read, so a damaged one can be set right.
 fn check_candidate(unit: &dyn UnitOfWork, changed: &str, value: &Value) -> Result<(), EditError> {
-    let mut candidate = Value::Object(Map::new());
+    let mut values = Vec::new();
     for (name, setting) in config::settings() {
         let value = if name == changed {
             Some(value.clone())
@@ -241,6 +249,19 @@ fn check_candidate(unit: &dyn UnitOfWork, changed: &str, value: &Value) -> Resul
             let row = unit.get(EntityKind::Config, setting.row_key(name))?;
             config::decode(name, setting, row.as_ref())?
         };
+        values.push((name, setting, value));
+    }
+    check_settings(unit, values)
+}
+
+/// The check 1.0 makes before it writes its file: the project's settings as
+/// they would be, against every stored agent.
+fn check_settings(
+    unit: &dyn UnitOfWork,
+    values: impl IntoIterator<Item = (&'static str, Setting, Option<Value>)>,
+) -> Result<(), EditError> {
+    let mut candidate = Value::Object(Map::new());
+    for (name, setting, value) in values {
         // Neither is part of what the check reads, and no limit has no number.
         if matches!(setting, Setting::AgentLimit | Setting::Days(_)) {
             continue;

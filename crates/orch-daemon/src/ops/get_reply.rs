@@ -107,7 +107,7 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = definition_document(&config::canonical(snapshot.as_ref()).await?)?;
+            let view = config::definition(snapshot.as_ref()).await?;
             let body = encode(&view)?;
             ReadReply::new(
                 OkFrame3::applied(request.id, body, observed_commit_seq),
@@ -700,6 +700,7 @@ mod tests {
             req,
             expected_revision: None,
             page: None,
+            agent_limit: Default::default(),
         }
     }
 

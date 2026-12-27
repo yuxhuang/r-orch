@@ -170,6 +170,7 @@ mod tests {
             req: Request::RunList(runs),
             expected_revision: None,
             page: Some(page),
+            agent_limit: Default::default(),
         };
         let wire = serde_json::to_string(&frame).expect("only PageArgs supplies a wire limit");
         let decoded = RequestFrame3::parse(&wire).unwrap();
