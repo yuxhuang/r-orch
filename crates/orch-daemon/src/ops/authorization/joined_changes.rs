@@ -17,6 +17,9 @@ use crate::ops::protocol3::{
 };
 use crate::ops::write_evidence;
 
+#[path = "../goal_changes.rs"]
+mod goal_changes;
+
 pub(super) struct AdmittedChange {
     caller: Caller,
     request: RequestFrame3,
