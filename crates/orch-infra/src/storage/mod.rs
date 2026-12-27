@@ -17,6 +17,7 @@ pub mod lock;
 pub mod message;
 pub mod org_templates;
 pub mod paths;
+pub(crate) mod redact;
 pub mod remote;
 pub mod run;
 pub mod state;

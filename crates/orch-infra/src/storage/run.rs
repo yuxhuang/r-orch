@@ -18,6 +18,7 @@ use super::fs_utils::{
     read_jsonl_tail, write_json,
 };
 use super::paths::Paths;
+use super::redact::redact_event;
 
 /// How many run files are read at once: macOS defaults to a
 /// 256-descriptor limit and an unbounded concurrent read over a long run
@@ -113,7 +114,8 @@ impl RunStore for FileRunStore {
 
     async fn append_event(&self, run_id: &str, event: &RunEvent) -> Result<()> {
         ensure_dir(&self.paths.runs_dir()).await?;
-        append_jsonl(&self.paths.run_events_path(run_id)?, event).await
+        let stored = redact_event(event);
+        append_jsonl(&self.paths.run_events_path(run_id)?, stored.as_ref()).await
     }
 
     async fn read_events(&self, run_id: &str) -> Result<Vec<RunEvent>> {
@@ -346,6 +348,105 @@ mod tests {
             events.len() < 2_000,
             "read {} records, so the cap did not apply",
             events.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_value_is_redacted_before_it_reaches_the_event_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(temp.path());
+        let text = |value: &str, pad: usize| RunEvent {
+            data: serde_json::json!(format!("API_KEY={value} {}", "x".repeat(pad))),
+            ..event(0)
+        };
+        let structured = |value: &str| RunEvent {
+            data: serde_json::json!({"client_secret": value, "max_tokens": 4096}),
+            ..event(1)
+        };
+        // The long line is cut to the line limit after it is redacted.
+        for appended in [
+            text("made-up-value", 0),
+            structured("made-up-value"),
+            text("made-up-value", 100_000),
+        ] {
+            store.append_event("run_test1", &appended).await.unwrap();
+        }
+
+        let path = store.paths.run_events_path("run_test1").unwrap();
+        let raw = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!raw.contains("made-up-value"), "{raw}");
+        assert_eq!(raw.lines().count(), 3);
+        for line in raw.lines() {
+            serde_json::from_str::<RunEvent>(line).unwrap();
+        }
+        let events = store.read_events("run_test1").await.unwrap();
+        assert_eq!(events[0], text("[redacted]", 0));
+        assert_eq!(events[1], structured("[redacted]"));
+        let long = events[2].data.as_str().unwrap();
+        assert!(long.starts_with("API_KEY=[redacted] xxx"), "{long:.40}");
+    }
+
+    #[tokio::test]
+    async fn no_part_of_a_quoted_or_backslashed_value_reaches_the_event_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(temp.path());
+        let long = "made-up-".repeat(100);
+        for value in [
+            "password='made-up'' made-up' next".to_owned(),
+            r"password=made\nmade-up next".to_owned(),
+            r#"{"x":"password=made\\nmade-up"}"#.to_owned(),
+            format!(r#"token="{long}" next"#),
+        ] {
+            let appended = RunEvent {
+                data: serde_json::json!(value),
+                ..event(0)
+            };
+            store.append_event("run_test1", &appended).await.unwrap();
+        }
+
+        let path = store.paths.run_events_path("run_test1").unwrap();
+        let raw = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!raw.contains("made"), "{raw}");
+        assert_eq!(raw.matches("[redacted]").count(), 4, "{raw}");
+    }
+
+    #[tokio::test]
+    async fn no_ordinary_backslash_shortens_a_value_in_the_event_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(temp.path());
+        let text = |value: &str| RunEvent {
+            data: serde_json::json!(value),
+            ..event(0)
+        };
+        for value in [
+            r"C:\work\reset_password=ab\ncdefghij next",
+            r"password=abcdefg\",
+            r#"{"x":"password=abcdefg\\"}"#,
+            r#"{"x":"password=abcdefg\\\nnext()"}"#,
+            r#"note: "status password=ab\ncdefghij" next"#,
+            r#"{\"note\":\"status password=ab\ncdefghij\"}"#,
+            r#"say \"password=ab12345\" now"#,
+        ] {
+            store.append_event("run_test1", &text(value)).await.unwrap();
+        }
+
+        let path = store.paths.run_events_path("run_test1").unwrap();
+        let raw = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!raw.contains("abcdefg"), "{raw}");
+        assert!(!raw.contains("cdefghij"), "{raw}");
+        assert!(!raw.contains("ab12345"), "{raw}");
+        let events = store.read_events("run_test1").await.unwrap();
+        assert_eq!(
+            events,
+            [
+                text(r"C:\work\reset_password=[redacted] next"),
+                text("password=[redacted]"),
+                text(r#"{"x":"password=[redacted]\\"}"#),
+                text(r#"{"x":"password=[redacted]"}"#),
+                text(r#"note: "status password=[redacted]" next"#),
+                text(r#"{\"note\":\"status password=[redacted]\"}"#),
+                text(r#"say \"password=[redacted]\" now"#),
+            ]
         );
     }
 
