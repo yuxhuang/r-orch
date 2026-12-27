@@ -843,6 +843,17 @@ impl Lifecycle {
     ) -> Vec<orch_core::store::events::SequencedEvent> {
         self.inner.live_events(task, run)
     }
+    /// Read the two finish diagnostics without joining or draining work.
+    pub(crate) async fn finish_report(&self) -> (usize, bool) {
+        let report = self.inner.finish_report().await;
+        (report.unspooled, report.counter_exhausted)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock_finish_exhaustion(&self) -> tokio::sync::MappedMutexGuard<'_, bool> {
+        self.inner.lock_finish_exhaustion().await
+    }
+
     pub(crate) async fn drain(&self) -> Report {
         Report(self.inner.drain().await, vec![], vec![], vec![], vec![])
     }

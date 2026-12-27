@@ -17,10 +17,17 @@
 //! `task.attachment.read` goes through `run_attachment`, because a snapshot does
 //! not carry attachments. Nothing here holds storage, and there is no file
 //! fallback.
+//!
+//! `status.get`, `daemon.status` ([`daemon_status`]) and `doctor.run`
+//! ([`diagnostics`]) also carry storage health for the owner's CLI session.
 
 mod attachments;
 
 pub(super) mod bootstrap;
+
+pub(super) mod daemon_status;
+
+pub(super) mod diagnostics;
 
 pub(super) mod logs;
 
@@ -36,16 +43,19 @@ use std::future::Future;
 use std::ops::ControlFlow;
 
 use orch_core::clock::iso_from_epoch_ms;
-use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record};
+use orch_core::store::{Caller, Page, PageRequest, Principal, ReadSnapshot, Record};
 use orch_engine::{NativeReadError, SnapshotWork};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::handshake::CallerKind;
 use orch_proto::ops::Request;
 use orch_proto::v3::request::RequestFrame3;
+use orch_proto::v3::storage_health::StorageHealth;
+use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::session::{Authenticated, Served, enter};
 use super::settings;
-use super::{OpContext, Subject, refusal};
+use super::{Authority, OpContext, Subject, refusal};
 use crate::ops::event_reply::{event_array_reply, event_query};
 use crate::ops::get_reply::point_reply;
 use crate::ops::protocol3::{
@@ -248,6 +258,41 @@ impl AdmittedRead {
     }
 }
 
+/// Who is told the owner-only parts of a reply: the owner principal on a CLI
+/// session. Neither the session's mode nor a claimed agent id narrows it, and
+/// it admits nothing: ask inside a successful [`enter`].
+fn is_owner_cli_session(authority: &Authority<'_>) -> bool {
+    matches!(authority.caller.principal, Principal::Owner { .. })
+        && authority
+            .session
+            .is_some_and(|context| context.session.caller.kind == CallerKind::Cli)
+}
+
+/// The `health` member of a reply. `owner_cli` is what
+/// [`is_owner_cli_session`] answered at admission: when it is false the
+/// supplier is not asked and the reply has no such member. A sealed runtime or
+/// another project stays a refusal (C-4).
+async fn disclosed_health<H>(
+    owner_cli: bool,
+    caller: Caller,
+    health: impl FnOnce(Caller) -> H,
+) -> Result<Option<StorageHealth>, ErrorBody>
+where
+    H: Future<Output = Result<Value, NativeReadError>>,
+{
+    if !owner_cli {
+        return Ok(None);
+    }
+    let sample = health(caller).await.map_err(native_error)?;
+    serde_json::from_value(sample).map(Some).map_err(|_| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "storage health could not be read",
+            Execution::NotExecuted,
+        )
+    })
+}
+
 pub(super) fn native_error(error: NativeReadError) -> ErrorBody {
     match error {
         NativeReadError::NotPermitted => refusal(),
@@ -258,4 +303,62 @@ pub(super) fn native_error(error: NativeReadError) -> ErrorBody {
         ),
         NativeReadError::Store(error) => read_error(&error),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use orch_proto::handshake::SessionMode;
+
+    use super::*;
+    use crate::ops::authorization::tests::{PROJECT, authority, owner, session, task, worker};
+
+    /// F4: exactly the owner principal on a CLI session, whatever its mode or
+    /// claimed agent id. Whether the call is admitted at all is the matrix's.
+    #[test]
+    fn only_the_owners_cli_session_is_the_owner_audience() {
+        const KINDS: [CallerKind; 5] = [
+            CallerKind::Cli,
+            CallerKind::Tui,
+            CallerKind::Web,
+            CallerKind::Mcp,
+            CallerKind::Agent,
+        ];
+        const MODES: [SessionMode; 3] = [
+            SessionMode::Normal,
+            SessionMode::ReadOnly,
+            SessionMode::AllowDestructive,
+        ];
+        let mut audience = Vec::new();
+        for (name, caller) in [
+            ("owner", owner(PROJECT)),
+            ("worker", worker()),
+            ("task", task()),
+        ] {
+            for kind in KINDS {
+                for mode in MODES {
+                    for claims_agent in [false, true] {
+                        let mut connection = session(kind, mode);
+                        connection.session.caller.agent_id =
+                            claims_agent.then(|| "agt_1".try_into().expect("a bounded id"));
+                        let attached = authority(&caller, &connection);
+                        if is_owner_cli_session(&attached) {
+                            audience.push((name, kind, mode, claims_agent));
+                        }
+                        let detached = Authority {
+                            session: None,
+                            ..attached
+                        };
+                        assert!(!is_owner_cli_session(&detached), "{name} without a session");
+                    }
+                }
+            }
+        }
+        let expected: Vec<_> = MODES
+            .into_iter()
+            .flat_map(|mode| [false, true].map(|claims| ("owner", CallerKind::Cli, mode, claims)))
+            .collect();
+        assert_eq!(audience, expected);
+    }
+
+    mod health;
 }
