@@ -1,6 +1,7 @@
 //! Connection-local transport controls and daemon-side mode enforcement.
-use super::{OpContext, ServiceHandler, invalid};
+use super::{Observations, OpContext, ServiceHandler, invalid};
 use crate::coordinator::OpResult;
+use crate::hub::Hub;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nix::dir::Dir;
 use nix::errno::Errno;
@@ -19,7 +20,8 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 fn validate_private_directory(file: &File) -> OpResult<()> {
@@ -496,32 +498,14 @@ impl ServiceHandler {
         ctx: &OpContext,
         args: SubscribeArgs,
     ) -> OpResult<SubscribeAck> {
-        let id = self
-            .control
-            .next_subscription
-            .fetch_add(1, Ordering::Relaxed);
-        let instance = self.control.instance();
-        let wire_instance = orch_proto::bounded::Id::new(&instance)
-            .map_err(|_| invalid("invalid daemon instance"))?;
-        if !self.hub.register(
-            ctx.session_id,
-            ctx.event_output.clone(),
-            id,
-            wire_instance,
+        register_subscription(
+            &self.hub,
+            ctx,
+            &self.control.next_subscription,
+            &self.control.instance(),
             self.coordinator.current_commit_seq(),
             args,
-        ) {
-            return Err(ErrorBody::new(
-                ErrorCode::Overloaded,
-                "subscription limit reached or session closed",
-                Execution::NotExecuted,
-            ));
-        }
-        Ok(SubscribeAck {
-            subscription: id,
-            instance,
-            seq: 0,
-        })
+        )
     }
     pub(super) async fn unsubscribe(&self, ctx: &OpContext, args: UnsubscribeArgs) -> OpResult<()> {
         self.hub.remove(ctx.session_id, args.subscription);
@@ -532,15 +516,54 @@ impl ServiceHandler {
         ctx: &OpContext,
         a: RequestCancelArgs,
     ) -> OpResult<()> {
-        if let Some(cancelled) = self
-            .observations
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(ctx.session_id, a.id))
-        {
-            cancelled.store(true, Ordering::SeqCst);
-        }
+        cancel_observation(&self.observations, ctx.session_id, a);
         Ok(())
+    }
+}
+
+pub(super) fn register_subscription(
+    hub: &Hub,
+    ctx: &OpContext,
+    next_subscription: &AtomicU64,
+    instance: &str,
+    commit_seq: u64,
+    args: SubscribeArgs,
+) -> OpResult<SubscribeAck> {
+    let id = next_subscription.fetch_add(1, Ordering::Relaxed);
+    let wire_instance =
+        orch_proto::bounded::Id::new(instance).map_err(|_| invalid("invalid daemon instance"))?;
+    if !hub.register(
+        ctx.session_id,
+        ctx.event_output.clone(),
+        id,
+        wire_instance,
+        commit_seq,
+        args,
+    ) {
+        return Err(ErrorBody::new(
+            ErrorCode::Overloaded,
+            "subscription limit reached or session closed",
+            Execution::NotExecuted,
+        ));
+    }
+    Ok(SubscribeAck {
+        subscription: id,
+        instance: instance.into(),
+        seq: 0,
+    })
+}
+
+pub(super) fn cancel_observation(
+    observations: &Mutex<Observations>,
+    session: u64,
+    args: RequestCancelArgs,
+) {
+    if let Some(cancelled) = observations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(session, args.id))
+    {
+        cancelled.store(true, Ordering::SeqCst);
     }
 }
 

@@ -251,6 +251,8 @@ const DAEMON_OPERATIONS: &[(DaemonOperation, bool)] = &[
     (DaemonOperation::ReadDbQuery, false),
     (DaemonOperation::ExportDatabase, false),
     (DaemonOperation::BackupDatabase, false),
+    (DaemonOperation::ReadAttentionList, false),
+    (DaemonOperation::ReadAttentionItem, false),
 ];
 
 fn request(name: &str, args: &str) -> Request {
@@ -602,6 +604,8 @@ fn a_read_only_session_changes_nothing_through_a_port_operation() {
                 | DaemonOperation::ReadDbStatus
                 | DaemonOperation::ReadDbVerify
                 | DaemonOperation::ReadDbQuery
+                | DaemonOperation::ReadAttentionList
+                | DaemonOperation::ReadAttentionItem
         ) {
             result.expect("a read");
         } else {

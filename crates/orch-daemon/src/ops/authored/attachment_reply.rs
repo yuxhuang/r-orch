@@ -12,11 +12,14 @@ use orch_infra::blob::MAX_BLOB_BYTES;
 use orch_infra::sqlite::{AttachmentDamage, AttachmentRead, SqliteStorage};
 use orch_proto::bounded::MAX_ID_BYTES;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::RequestId;
 use orch_proto::ops::Request;
+use orch_proto::ops::args::TaskAttachmentReadArgs;
 use orch_proto::ops::results::AttachmentBytes;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
 use serde_json::value::RawValue;
 use std::path::{Component, Path};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// The longest result there is: the base64 of the largest attachment, a file
 /// name of which every byte takes a JSON escape, and the members around them
@@ -37,19 +40,37 @@ pub async fn attachment_reply(
     observed_commit_seq: u64,
 ) -> Result<ReadReply, ErrorBody> {
     permit(authority, request)?;
+    let args = attachment_asked(request)?;
+    let found = storage
+        .read_attachment(authority.caller.clone(), &args.task_id, &args.filename)
+        .await
+        .map_err(|e| read_error(&e))?;
+    attachment_answer(request.id, args, found, observed_commit_seq)
+}
+
+/// What an admitted request asks for, judged before storage is asked.
+pub(in crate::ops) fn attachment_asked(
+    request: &RequestFrame3,
+) -> Result<&TaskAttachmentReadArgs, ErrorBody> {
     let Request::TaskAttachmentRead(args) = &request.req else {
         return Err(refused(
             ErrorCode::InvalidArguments,
             "this operation does not read an attachment",
         ));
     };
-    let name = args.filename.as_str();
-    single_file_name(name)?;
-    let (read, charge) = storage
-        .read_attachment(authority.caller.clone(), &args.task_id, name)
-        .await
-        .map_err(|e| read_error(&e))?;
-    let ok = OkFrame3::applied(request.id, result(name, read)?, observed_commit_seq);
+    single_file_name(&args.filename)?;
+    Ok(args)
+}
+
+/// The reply to what the store read for `args`, which [`attachment_asked`]
+/// returned. The reply keeps the store's charge until it is dropped.
+pub(in crate::ops) fn attachment_answer(
+    id: RequestId,
+    args: &TaskAttachmentReadArgs,
+    (read, charge): (AttachmentRead, Option<OwnedSemaphorePermit>),
+    observed_commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    let ok = OkFrame3::applied(id, result(&args.filename, read)?, observed_commit_seq);
     ReadReply::new(ok, || {
         format!("attachment of task {}", display_entity_id(&args.task_id))
     })
@@ -120,9 +141,8 @@ mod tests {
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::StorageOptions;
     use orch_proto::bounded::Id;
-    use orch_proto::frame::RequestId;
     use orch_proto::handshake::{self, CallerKind, Session, SessionMode};
-    use orch_proto::ops::args::{TaskAttachmentReadArgs, TaskGetArgs};
+    use orch_proto::ops::args::TaskGetArgs;
     use serde_json::{Value, json};
     use std::sync::Arc;
     use std::time::Duration;

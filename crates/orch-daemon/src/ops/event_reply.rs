@@ -29,11 +29,7 @@ pub async fn events_reply(
     request: &RequestFrame3,
     observed_commit_seq: u64,
 ) -> Result<ReadReply, ErrorBody> {
-    let (run, tail) = match &request.req {
-        Request::RunEvents(args) => (&args.run_id, None),
-        Request::RunEventsTail(args) => (&args.run_id, Some(args.count)),
-        _ => return Err(super::invalid("this operation does not read run events")),
-    };
+    let (run, tail) = event_query(request)?;
     permit(authority, request)?;
     let json = storage
         .read_event_array(
@@ -43,8 +39,27 @@ pub async fn events_reply(
             MAX_STREAMED_RESULT_BYTES,
         )
         .await
-        .map_err(|e| read_error(&e))?
-        .ok_or_else(|| too_large(&entity(run)))?;
+        .map_err(|e| read_error(&e))?;
+    event_array_reply(request, observed_commit_seq, run, json)
+}
+
+/// Read the run and optional tail count from either event operation.
+pub(super) fn event_query(request: &RequestFrame3) -> Result<(&str, Option<u32>), ErrorBody> {
+    match &request.req {
+        Request::RunEvents(args) => Ok((&args.run_id, None)),
+        Request::RunEventsTail(args) => Ok((&args.run_id, Some(args.count))),
+        _ => Err(super::invalid("this operation does not read run events")),
+    }
+}
+
+/// Frame the bounded array, or refuse a selection that exceeded either bound.
+pub(super) fn event_array_reply(
+    request: &RequestFrame3,
+    observed_commit_seq: u64,
+    run: &str,
+    json: Option<Vec<u8>>,
+) -> Result<ReadReply, ErrorBody> {
+    let json = json.ok_or_else(|| too_large(&entity(run)))?;
     let body = String::from_utf8(json)
         .ok()
         .and_then(|json| RawValue::from_string(json).ok())

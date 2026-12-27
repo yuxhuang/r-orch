@@ -34,7 +34,7 @@ const BATCH_ENTRIES: usize = 200;
 
 pub(super) mod host;
 
-const ENTITY: &str = "run history";
+pub(super) const ENTITY: &str = "run history";
 
 /// Answer `run.history` using the caller and commit ordinal observed by the
 /// dispatcher. A failed read fails the reply; no part of a history is sent.
@@ -59,7 +59,7 @@ pub async fn history_reply<S: Storage + ?Sized>(
     )
 }
 
-async fn history(snapshot: &dyn ReadSnapshot) -> Result<RunHistory, ErrorBody> {
+pub(super) async fn history(snapshot: &dyn ReadSnapshot) -> Result<RunHistory, ErrorBody> {
     let runs = finished_runs(|page| async move {
         let all = Filter::Runs {
             task: None,
@@ -143,7 +143,7 @@ where
 }
 
 /// Encode a result, stopping at the ceiling.
-fn encode(result: &impl Serialize, entity: &str) -> Result<Box<RawValue>, ErrorBody> {
+pub(super) fn encode(result: &impl Serialize, entity: &str) -> Result<Box<RawValue>, ErrorBody> {
     let mut out = Bounded(Vec::new());
     serde_json::to_writer(&mut out, result).map_err(|_| too_large(entity))?;
     Ok(String::from_utf8(out.0)

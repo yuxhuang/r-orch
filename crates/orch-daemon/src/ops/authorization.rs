@@ -20,6 +20,11 @@ use orch_proto::ops::Request;
 )]
 mod read_context_reply;
 
+#[allow(
+    dead_code,
+    reason = "attention reads are inactive until they are registered"
+)]
+pub(crate) mod attention;
 #[allow(dead_code, reason = "db.backup is inactive until it is registered")]
 pub(crate) mod db_backup;
 #[allow(dead_code, reason = "db.export is inactive until it is registered")]
@@ -55,6 +60,8 @@ mod read_message_inbox;
 mod read_message_list;
 #[allow(dead_code, reason = "the dispatcher entry is inactive until T24")]
 mod session;
+#[cfg(target_os = "linux")]
+mod settings;
 pub(crate) mod work_admission;
 
 #[cfg(test)]
@@ -93,6 +100,10 @@ pub enum DaemonOperation {
     ReadPolicy,
     /// The owner's change of that policy (R93), never the daemon's own work.
     SetPolicy,
+    /// The owner's page of the attention queue (R81).
+    ReadAttentionList,
+    /// The owner's read of one attention record (R131).
+    ReadAttentionItem,
 }
 
 /// What is asked for.
@@ -281,7 +292,9 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::ExportDatabase
             | Port::BackupDatabase
             | Port::ReadPolicy
-            | Port::SetPolicy,
+            | Port::SetPolicy
+            | Port::ReadAttentionList
+            | Port::ReadAttentionItem,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
@@ -382,6 +395,8 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
                     | DaemonOperation::ReadDbVerify
                     | DaemonOperation::ReadDbQuery
                     | DaemonOperation::ReadPolicy
+                    | DaemonOperation::ReadAttentionList
+                    | DaemonOperation::ReadAttentionItem
             );
             if matches!(session.caller.kind, CallerKind::Mcp | CallerKind::Agent)
                 || (session.mode == SessionMode::ReadOnly && !reads)

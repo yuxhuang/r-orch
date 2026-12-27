@@ -7,7 +7,7 @@
 //! read is answered from one snapshot. The global config is not stored: its two
 //! reads answer from a value the caller supplies.
 
-mod config;
+pub(super) mod config;
 
 use std::borrow::Cow;
 
@@ -269,7 +269,7 @@ async fn team_reply(
     )
 }
 
-fn entity_reply(
+pub(super) fn entity_reply(
     request: RequestId,
     body: Box<RawValue>,
     observed_commit_seq: u64,
@@ -548,7 +548,9 @@ async fn definition(
 }
 
 /// The project's prompt mode: its config row, or the default when it has none.
-async fn project_prompt_mode(snapshot: &dyn ReadSnapshot) -> Result<PromptMode, ErrorBody> {
+pub(super) async fn project_prompt_mode(
+    snapshot: &dyn ReadSnapshot,
+) -> Result<PromptMode, ErrorBody> {
     let Some(row) = snapshot
         .get(EntityKind::Config, "defaults.agent.prompt_mode")
         .await
@@ -597,7 +599,7 @@ fn not_found() -> ErrorBody {
     )
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<Box<RawValue>, ErrorBody> {
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Box<RawValue>, ErrorBody> {
     serde_json::value::to_raw_value(value).map_err(|_| {
         ErrorBody::new(
             ErrorCode::General,

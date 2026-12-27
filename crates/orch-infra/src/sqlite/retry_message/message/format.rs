@@ -6,7 +6,12 @@
 //! rules (thresholds, chunking, hashing) are the shared `task_format::text`
 //! ones; only the typed checks of a message are here. Locators are the fixed
 //! RFC 6901 pointers of the slots, so a locator is never stored data.
-use std::collections::{BTreeMap, BTreeSet};
+//! Two optional attribution members hold inline run IDs only. They do not use
+//! slot locators or add reference rows, even when the detail itself is external.
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use orch_domain::{Message, MessageChannel, MessageStatus};
 use serde_json::{Map, Value};
@@ -40,6 +45,24 @@ const REQUIRED: [&str; 8] = [
     "created_at",
     "status",
 ];
+
+const SENT: &str = "sent_by_run";
+const DELIVERED: &str = "delivered_by_run";
+
+#[derive(Default)]
+pub(super) struct Stamps<'a> {
+    pub sent: Option<Cow<'a, str>>,
+    pub delivered: Option<Cow<'a, str>>,
+}
+
+impl Stamps<'_> {
+    pub(super) fn members(&self) -> [(&'static str, &'static str, Option<&str>); 2] {
+        [
+            (SENT, "/sent_by_run", self.sent.as_deref()),
+            (DELIVERED, "/delivered_by_run", self.delivered.as_deref()),
+        ]
+    }
+}
 
 #[derive(Debug)]
 pub(super) enum FormatError {
@@ -102,7 +125,16 @@ fn slot(
 
 /// Publish every object of a text over 65,536 bytes, then return the detail.
 /// Objects of a failed encoding stay unreferenced for the normal sweep.
-pub(super) fn encode(store: &DiskBlobStore, message: &Message) -> Result<Detail> {
+pub(super) fn encode(
+    store: &DiskBlobStore,
+    message: &Message,
+    stamps: &Stamps<'_>,
+) -> Result<Detail> {
+    for (_, locator, run) in stamps.members() {
+        if run.is_some_and(|run| run.is_empty() || run.len() > INLINE_TEXT_MAX_BYTES) {
+            return Err(invalid("inline run ID", locator));
+        }
+    }
     let mut refs = BTreeMap::new();
     let mut map = Map::new();
     for (name, locator) in SLOTS {
@@ -125,6 +157,11 @@ pub(super) fn encode(store: &DiskBlobStore, message: &Message) -> Result<Detail>
                 map.insert(name.into(), Value::Null);
             }
             (None, _) => {}
+        }
+    }
+    for (name, _, run) in stamps.members() {
+        if let Some(run) = run {
+            map.insert(name.into(), run.into());
         }
     }
     let bytes =
@@ -187,7 +224,7 @@ fn check_slot(
 /// Decode the authoritative detail. The caller has checked, in the selecting
 /// snapshot, the row's format, project, family and key, the `blobs` rows and
 /// the reference rows' own shape.
-pub(super) fn decode(store: &DiskBlobStore, detail: &Detail) -> Result<Message> {
+pub(super) fn decode(store: &DiskBlobStore, detail: &Detail) -> Result<(Message, Stamps<'static>)> {
     let bytes = match &detail.inline {
         Some(text) if text.len() <= INLINE_TEXT_MAX_BYTES && text.len() as u64 == detail.bytes => {
             text.as_bytes().to_vec()
@@ -215,7 +252,8 @@ pub(super) fn decode(store: &DiskBlobStore, detail: &Detail) -> Result<Message> 
         .as_object()
         .ok_or_else(|| invalid("object type", ""))?;
     let known = |key: &str| {
-        key == "channel" || key == "status" || SLOTS.iter().any(|(name, _)| *name == key)
+        matches!(key, "channel" | "status" | SENT | DELIVERED)
+            || SLOTS.iter().any(|(name, _)| *name == key)
     };
     if REQUIRED.iter().any(|key| !object.contains_key(*key))
         || object.keys().any(|key| !known(key))
@@ -225,6 +263,22 @@ pub(super) fn decode(store: &DiskBlobStore, detail: &Detail) -> Result<Message> 
     {
         return Err(invalid("detail keys", ""));
     }
+    let stamp = |name, locator| {
+        object
+            .get(name)
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|run| !run.is_empty() && run.len() <= INLINE_TEXT_MAX_BYTES)
+                    .map(|run| Cow::Owned(run.to_owned()))
+                    .ok_or_else(|| invalid("inline run", locator))
+            })
+            .transpose()
+    };
+    let stamps = Stamps {
+        sent: stamp(SENT, "/sent_by_run")?,
+        delivered: stamp(DELIVERED, "/delivered_by_run")?,
+    };
     let word = |key: &'static str, locator: &'static str| {
         object[key]
             .as_str()
@@ -287,7 +341,7 @@ pub(super) fn decode(store: &DiskBlobStore, detail: &Detail) -> Result<Message> 
         required("body")?,
         required("created_at")?,
     );
-    Ok(Message {
+    let message = Message {
         id,
         channel,
         from_agent_id,
@@ -300,5 +354,6 @@ pub(super) fn decode(store: &DiskBlobStore, detail: &Detail) -> Result<Message> 
         delivered_at: texts.remove("delivered_at"),
         team_id: texts.remove("team_id"),
         reply_to: texts.remove("reply_to"),
-    })
+    };
+    Ok((message, stamps))
 }

@@ -1,12 +1,20 @@
-//! Context, task and goal reads answered while the joined owner runs.
+//! Context, task, goal and run reads answered while the joined owner runs.
 //!
 //! Every row is invented and written through storage before the owner starts.
 //! The connection, its record and the served lease are facts the test makes: no
-//! socket is served and no lease is claimed. Dispatch stays saved off.
+//! socket is served and the served lease is never claimed. Dispatch stays saved
+//! off.
 
 mod agents;
+mod attachments;
+mod attention;
+mod controls;
+mod events;
 mod goals;
+mod logs;
 mod messages;
+mod runs;
+mod settings;
 mod teams;
 
 use std::cell::Cell;

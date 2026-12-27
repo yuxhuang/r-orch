@@ -616,29 +616,11 @@ impl ServiceHandler {
         args: &LogsFollowArgs,
         event: &orch_domain::OrchestratorEvent,
     ) -> OpResult<bool> {
-        let value = serde_json::to_value(event).map_err(|_| invalid("event cannot be encoded"))?;
-        let run_id = value.get("runId").and_then(|v| v.as_str());
-        if args.run_id.as_ref().is_some_and(|id| run_id != Some(&**id)) {
+        let ids = LogEventIds::from_event(event);
+        if !ids.matches_run(args) {
             return Ok(false);
         }
-        let mut task_id = value
-            .get("taskId")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                value
-                    .get("task")
-                    .and_then(|t| t.get("id"))
-                    .and_then(|v| v.as_str())
-            })
-            .map(str::to_owned);
-        let mut agent_id = value
-            .get("agentId")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned);
-        if let Some(run_id) = run_id
-            && (args.task_id.is_some() && task_id.is_none()
-                || args.agent_id.is_some() && agent_id.is_none())
-        {
+        if let Some(run_id) = ids.run_for_lookup(args) {
             let engine = Arc::clone(&self.engine);
             let run_id = run_id.to_owned();
             if let Some(run) = self
@@ -651,18 +633,12 @@ impl ServiceHandler {
                 .await?
                 .value
             {
-                task_id = Some(run.task_id);
-                agent_id = Some(run.agent_id);
+                return Ok(ids
+                    .with_run(&run.task_id, &run.agent_id)
+                    .matches_task_and_agent(args));
             }
         }
-        Ok(args
-            .task_id
-            .as_ref()
-            .is_none_or(|id| task_id.as_deref() == Some(&**id))
-            && args
-                .agent_id
-                .as_ref()
-                .is_none_or(|id| agent_id.as_deref() == Some(&**id)))
+        Ok(ids.matches_task_and_agent(args))
     }
     async fn read_tasks(&self) -> OpResult<Vec<Task>> {
         let engine = Arc::clone(&self.engine);
@@ -772,6 +748,106 @@ impl ServiceHandler {
         Ok(())
     }
 }
+/// The fields used by both log followers. A matching run can fill in an
+/// absent task or agent. Keep the wire names in sync with the event variants.
+pub(super) struct LogEventIds<'a> {
+    run: Option<&'a str>,
+    task: Option<&'a str>,
+    agent: Option<&'a str>,
+}
+
+impl<'a> LogEventIds<'a> {
+    pub(super) fn from_event(event: &'a orch_domain::OrchestratorEvent) -> Self {
+        use orch_domain::OrchestratorEvent::*;
+        let (run, task, agent) = match event {
+            TaskCreated { task } => (None, Some(&task.id), None),
+            TaskAssigned { task_id, agent_id }
+            | TeamTaskClaimed {
+                task_id, agent_id, ..
+            } => (None, Some(task_id), Some(agent_id)),
+            TaskStatusChanged { task_id, .. }
+            | TaskAutoReviewed { task_id, .. }
+            | TaskScopeOverlap { task_id, .. }
+            | TaskCascadeFailed { task_id, .. }
+            | WorkspaceMergeSucceeded { task_id, .. }
+            | WorkspaceMergeConflict { task_id, .. }
+            | TaskOrphaned { task_id }
+            | MessageDelivered { task_id, .. }
+            | TeamTaskAdded { task_id, .. } => (None, Some(task_id), None),
+            AgentStarted {
+                run_id,
+                task_id,
+                agent_id,
+            } => (Some(run_id), Some(task_id), Some(agent_id)),
+            AgentOutput {
+                run_id, agent_id, ..
+            }
+            | AgentFileChanged {
+                run_id, agent_id, ..
+            }
+            | AgentCompleted {
+                run_id, agent_id, ..
+            }
+            | AgentError {
+                run_id, agent_id, ..
+            } => (Some(run_id), None, Some(agent_id)),
+            RunRetry { run_id, .. } | OrchestratorStallDetected { run_id } => {
+                (Some(run_id), None, None)
+            }
+            TeamMemberJoined { agent_id, .. }
+            | TeamMemberLeft { agent_id, .. }
+            | AgentAutonomousToggled { agent_id, .. } => (None, None, Some(agent_id)),
+            OrchestratorTick { .. }
+            | OrchestratorError { .. }
+            | OrchestratorShutdown { .. }
+            | MessageSent { .. }
+            | TeamCreated { .. }
+            | TeamDisbanded { .. }
+            | GoalCreated { .. }
+            | GoalStatusChanged { .. }
+            | GoalUpdated { .. }
+            | GoalDeleted { .. } => (None, None, None),
+        };
+        Self {
+            run: run.map(String::as_str),
+            task: task.map(String::as_str),
+            agent: agent.map(String::as_str),
+        }
+    }
+
+    pub(super) fn matches_run(&self, args: &LogsFollowArgs) -> bool {
+        args.run_id.as_deref().is_none_or(|id| self.run == Some(id))
+    }
+
+    pub(super) fn run_for_lookup(&self, args: &LogsFollowArgs) -> Option<&'a str> {
+        self.run.filter(|_| {
+            (args.task_id.is_some() && self.task.is_none())
+                || (args.agent_id.is_some() && self.agent.is_none())
+        })
+    }
+
+    pub(super) fn with_run<'b>(&self, task: &'b str, agent: &'b str) -> LogEventIds<'b>
+    where
+        'a: 'b,
+    {
+        LogEventIds {
+            run: self.run,
+            task: Some(task),
+            agent: Some(agent),
+        }
+    }
+
+    pub(super) fn matches_task_and_agent(&self, args: &LogsFollowArgs) -> bool {
+        args.task_id
+            .as_deref()
+            .is_none_or(|id| self.task == Some(id))
+            && args
+                .agent_id
+                .as_deref()
+                .is_none_or(|id| self.agent == Some(id))
+    }
+}
+
 fn conflict(message: &str) -> ErrorBody {
     ErrorBody::new(ErrorCode::Conflict, message, Execution::NotExecuted)
 }

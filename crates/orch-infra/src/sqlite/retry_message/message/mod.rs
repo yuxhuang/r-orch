@@ -18,7 +18,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use orch_core::store::{Caller, Entity, EntityKind, Filter, Record, Revision, Sort, StoreError};
+use orch_core::store::{
+    Caller, Entity, EntityKind, Filter, Principal, Record, Revision, Sort, StoreError,
+};
 use orch_domain::{Message, MessageStatus};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, params_from_iter, types::Value as SqlValue,
@@ -31,7 +33,7 @@ use crate::sqlite::time_projection::rfc3339_millis;
 #[cfg(test)]
 use crate::sqlite::time_projection::{MAX_MILLIS, MIN_MILLIS};
 use crate::sqlite::{Result, SqliteError};
-use format::{FormatError, SLOTS};
+use format::{FormatError, SLOTS, Stamps};
 
 mod format;
 /// What this thread's message pages have checked and held. Tests only: the
@@ -427,9 +429,13 @@ impl<'a> MessageReader<'a> {
     }
 
     pub(in crate::sqlite) fn get(&self, id: &str) -> Result<Option<Record>> {
+        Ok(self.get_with_stamps(id)?.map(|(record, _)| record))
+    }
+
+    fn get_with_stamps(&self, id: &str) -> Result<Option<(Record, Stamps<'static>)>> {
         let (form, stored) = key(id);
-        let found = self.read(form, &stored)?;
-        if let Some(record) = &found
+        let found = self.read_with_stamps(form, &stored)?;
+        if let Some((record, _)) = &found
             && record.entity.id() != id
         {
             return Err(corrupt(form, "identity", "/id"));
@@ -440,6 +446,16 @@ impl<'a> MessageReader<'a> {
     /// One hydrated, fully checked message by its stored key, or `None` when
     /// no row has the key.
     pub(in crate::sqlite) fn read(&self, form: i64, stored: &str) -> Result<Option<Record>> {
+        Ok(self
+            .read_with_stamps(form, stored)?
+            .map(|(record, _)| record))
+    }
+
+    fn read_with_stamps(
+        &self,
+        form: i64,
+        stored: &str,
+    ) -> Result<Option<(Record, Stamps<'static>)>> {
         let mut names = columns();
         names.extend(["revision".into(), "position".into()]);
         let rows = self
@@ -464,8 +480,9 @@ impl<'a> MessageReader<'a> {
             return Err(corrupt(form, "counter", "revision"));
         }
         let detail = self.detail(form, stored)?;
-        let message =
+        let (message, stamps) =
             format::decode(self.blobs, &detail).map_err(|e| format_error(form, e, false))?;
+        self.check_runs(form, &stamps)?;
         if key(&message.id) != (form, stored.to_owned()) {
             return Err(corrupt(form, "identity", "/id"));
         }
@@ -475,11 +492,32 @@ impl<'a> MessageReader<'a> {
         }
         let revision = serde_json::from_value::<Revision>((*revision).into())
             .map_err(|_| corrupt(form, "revision", "revision"))?;
-        Ok(Some(Record {
-            entity: Entity::Message(Box::new(message)),
-            revision,
-            position: *position as u64,
-        }))
+        Ok(Some((
+            Record {
+                entity: Entity::Message(Box::new(message)),
+                revision,
+                position: *position as u64,
+            },
+            stamps,
+        )))
+    }
+
+    fn check_runs(&self, form: i64, stamps: &Stamps<'_>) -> Result<()> {
+        for (_, locator, run) in stamps.members() {
+            if let Some(run) = run {
+                // Stamps are inline run IDs. A hash key in another form or
+                // an identical ID in another project does not name that run.
+                let exists: bool = self.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND id_form=0 AND id=?2)",
+                    rusqlite::params![self.project, run],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Err(corrupt(form, "run missing", locator));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The detail and reference rows of one key, with every object's
@@ -747,14 +785,14 @@ impl<'a, 'conn> Messages<'a, 'conn> {
         }
     }
 
-    fn current(&self, id: &str, expected: Revision) -> Result<Record> {
-        match self.reader().get(id)? {
-            Some(record) if record.revision == expected => Ok(record),
+    fn current(&self, id: &str, expected: Revision) -> Result<(Record, Stamps<'static>)> {
+        match self.reader().get_with_stamps(id)? {
+            Some((record, stamps)) if record.revision == expected => Ok((record, stamps)),
             other => Err(StoreError::StaleRevision {
                 kind: EntityKind::Message,
                 id: id.to_owned(),
                 expected,
-                actual: other.map(|record| record.revision),
+                actual: other.map(|(record, _)| record.revision),
             }
             .into()),
         }
@@ -811,8 +849,22 @@ impl<'a, 'conn> Messages<'a, 'conn> {
         Ok(())
     }
 
-    fn encode(&self, message: &Message) -> Result<Detail> {
-        format::encode(self.blobs, message).map_err(|e| format_error(key(&message.id).0, e, true))
+    fn task_run(&self) -> Result<Option<&str>> {
+        let Principal::Task { run, .. } = &self.caller.principal else {
+            return Ok(None);
+        };
+        if run.is_empty() || run.len() > INLINE_TEXT_MAX_BYTES {
+            return Err(SqliteError::Unrepresentable(
+                "message run ID must be nonempty and fit the inline text bound".into(),
+            ));
+        }
+        Ok(Some(run))
+    }
+
+    fn encode(&self, message: &Message, stamps: &Stamps<'_>) -> Result<Detail> {
+        let form = key(&message.id).0;
+        self.reader().check_runs(form, stamps)?;
+        format::encode(self.blobs, message, stamps).map_err(|e| format_error(form, e, true))
     }
 
     /// Replace the detail, its reference rows and their registrations.
@@ -905,7 +957,11 @@ impl<'a, 'conn> Messages<'a, 'conn> {
             }
         }
         let position = self.next_position()?;
-        let detail = self.encode(message)?;
+        let stamps = Stamps {
+            sent: self.task_run()?.map(Cow::Borrowed),
+            delivered: None,
+        };
+        let detail = self.encode(message, &stamps)?;
         let mut names = columns();
         names.extend(["project_id".into(), "revision".into(), "position".into()]);
         let mut values = projection(message);
@@ -941,10 +997,18 @@ impl<'a, 'conn> Messages<'a, 'conn> {
         now_ms: i64,
     ) -> Result<Record> {
         self.active()?;
-        let old = self.current(&message.id, expected)?;
+        let (old, stamps) = self.current(&message.id, expected)?;
         let revision = expected.next()?;
         integer(revision.get())?;
-        let detail = self.encode(message)?;
+        let stamps = if message.status == MessageStatus::Delivered {
+            Stamps {
+                sent: stamps.sent,
+                delivered: self.task_run()?.map(Cow::Borrowed),
+            }
+        } else {
+            stamps
+        };
+        let detail = self.encode(message, &stamps)?;
         let (form, stored) = key(&message.id);
         // The identity quartet is the row's key and is not assigned.
         let names = columns();
@@ -985,7 +1049,7 @@ impl<'a, 'conn> Messages<'a, 'conn> {
         expected: Revision,
     ) -> Result<Record> {
         self.active()?;
-        let old = self.current(id, expected)?;
+        let (old, _) = self.current(id, expected)?;
         let revision = expected.next()?;
         integer(revision.get())?;
         let position = self.next_position()?;
