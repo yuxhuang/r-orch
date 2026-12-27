@@ -28,6 +28,7 @@ mod recovery;
 mod renewal;
 mod retained;
 use disposal::{Disposals, PendingDisposal};
+pub(crate) use expiry::TimerExpiry;
 use futures::StreamExt;
 use orch_core::{
     adapter::{AgentEventKind, ExecuteParams},
@@ -1642,6 +1643,10 @@ impl Runtime {
     /// `retainer`. The first call decides.
     pub(super) fn retain_through(&self, retainer: Retainer) {
         let _ = self.continuations.retainer.set(retainer);
+    }
+    /// The authority of a bound runtime, which opens the timer's expiry writer.
+    pub(super) fn authority(&self) -> Option<&Arc<Authority>> {
+        self.authority.as_ref()
     }
     /// R37 for a task that this runtime may be running: the run's retained
     /// output is settled before the cancel releases its lease. `gate` is the

@@ -177,6 +177,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          inactive composition",
     ),
     (
+        "container/assembly/timers.rs",
+        "inactive assembly binds the maintenance timer's due times and database optimize to \
+         SqliteStorage; its cfg(test) fixtures use a locked data directory",
+    ),
+    (
         "container/assembly/retention.rs",
         "assembly binds the daily event prune to SqliteStorage",
     ),
