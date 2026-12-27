@@ -1,0 +1,1757 @@
+//! Task creation, decisions, retry, deletion and cancellation through the joined
+//! owner, against invented SQLite rows. Nothing here gives out work, starts a
+//! process or signals one.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use orch_core::ids::IdGenerator;
+use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
+use orch_core::store::request_keys::{KeyCheck, RequestScope};
+use orch_core::store::retries::Retry;
+use orch_core::store::{
+    self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage, StorageExt,
+    StoreError, UnitOfWork, WriteWork,
+};
+use orch_domain::{Task, TaskStatus};
+use orch_engine::NativeReadError;
+use orch_engine::container::NativeRuntime;
+use orch_engine::disk_floor::FilesystemSpace;
+use orch_infra::data_dir::DataDir;
+use orch_infra::ids::NanoIdGenerator;
+use orch_infra::sqlite::test_support::{self, CommitFault};
+use orch_infra::sqlite::{
+    ConnectionRole, SqliteStorage, StorageOptions, Synchronous, WriteAttempt, open_connection,
+};
+use orch_infra::storage::Paths;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::handshake::{CallerKind, SessionMode};
+use orch_proto::ops::Request;
+use orch_proto::v3::request::RequestFrame3;
+use orch_proto::v3::revision::Versioned;
+use serde_json::{Value, json};
+
+use super::super::{ServedProject, holder, start, stop_and_reopen, within};
+use super::goal::unexpected_writer;
+use super::{NOW, OTHER, open_storage, owner};
+use crate::ops::OpContext;
+use crate::ops::authorization::joined_changes::AdmittedChange;
+use crate::ops::authorization::session::{Authenticated, Served};
+use crate::ops::authorization::tests::{session, worker};
+use crate::ops::protocol3::{Executed, execute_change, request_hash};
+use crate::ops::task_changes::{EditError, LocalTaskChange, LocalTaskCreate};
+
+const SEEDED: &str = "2025-12-01T00:00:00.000Z";
+/// Above the largest process id Linux hands out, so it can name no process.
+const NO_PROCESS: u32 = 4_194_305;
+const ROOMY: FilesystemSpace = FilesystemSpace {
+    available_bytes: 1 << 40,
+    total_bytes: 1 << 40,
+};
+const FULL: FilesystemSpace = FilesystemSpace {
+    available_bytes: 0,
+    total_bytes: 1 << 40,
+};
+
+fn request(op: &str, key: &str, args: Value) -> RequestFrame3 {
+    // A key holds no dot, and operation names do.
+    let key = format!("joined-task-fixture-{key}").replace('.', "-");
+    RequestFrame3::parse(
+        &json!({"id": 7, "key": key, "req": {
+            "op": op, "args": args
+        }})
+        .to_string(),
+    )
+    .expect("the task request decodes")
+}
+
+fn unkeyed(op: &str, args: Value) -> RequestFrame3 {
+    RequestFrame3::parse(&json!({"id": 7, "req": {"op": op, "args": args}}).to_string())
+        .expect("the task request decodes")
+}
+
+/// A stored task, with `extra` laid over the plain fields.
+fn task_entity(id: &str, status: &str, extra: Value) -> Entity {
+    let mut row = json!({
+        "id": id, "title": "Seeded task", "description": "", "status": status, "priority": 2,
+        "labels": [], "created_at": SEEDED, "updated_at": SEEDED, "attempts": 0,
+        "max_attempts": 3
+    });
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            row[key.as_str()] = value;
+        }
+    }
+    Entity::Task(Box::new(
+        serde_json::from_value(row).expect("the synthetic task is valid"),
+    ))
+}
+
+fn task_row(id: &str, status: &str) -> Entity {
+    task_entity(id, status, json!({}))
+}
+
+fn agent_row(id: &str, current_task: Option<&str>) -> Entity {
+    let mut row = json!({
+        "id": id, "name": format!("name of {id}"), "status": "idle", "adapter": "shell",
+        "config": {},
+        "stats": {"tasks_completed": 0, "tasks_failed": 0, "total_runs": 0, "total_runtime_ms": 0}
+    });
+    if let Some(task) = current_task {
+        row["status"] = json!("running");
+        row["current_task"] = json!(task);
+    }
+    Entity::Agent(Box::new(
+        serde_json::from_value(row).expect("the synthetic agent is valid"),
+    ))
+}
+
+fn run_row(id: &str, task: &str, agent: &str, status: &str, pid: Option<u32>) -> Entity {
+    let mut row = json!({
+        "id": id, "task_id": task, "agent_id": agent, "attempt": 1, "status": status,
+        "started_at": SEEDED, "workspace_path": "invented-workspace", "prompt": "Invented prompt"
+    });
+    if let Some(pid) = pid {
+        row["pid"] = json!(pid);
+    }
+    Entity::Run(Box::new(
+        serde_json::from_value(row).expect("the synthetic run is valid"),
+    ))
+}
+
+fn config_row(key: &str, value: &str) -> Entity {
+    Entity::Config(orch_core::store::ConfigEntry {
+        key: key.into(),
+        value: value.into(),
+    })
+}
+
+fn claim(
+    unit: &mut dyn UnitOfWork,
+    task: &str,
+    agent: &str,
+    run: &str,
+    at: i64,
+) -> store::Result<Lease> {
+    let new = NewLease {
+        task: task.into(),
+        agent: agent.into(),
+        run: run.into(),
+    };
+    let ClaimOutcome::Granted(lease) = unit.claim_lease(&new, at)? else {
+        panic!("an invented run did not receive a lease");
+    };
+    Ok(lease)
+}
+
+fn decoded(result: &str) -> Versioned<Task> {
+    serde_json::from_str(result).expect("the outcome is a versioned task")
+}
+
+fn refused<T: std::fmt::Debug>(reply: Result<T, ErrorBody>, code: ErrorCode) -> ErrorBody {
+    let error = reply.expect_err("the change must be refused");
+    assert_eq!(error.code, code, "{error:?}");
+    assert_eq!(error.execution, Execution::NotExecuted, "{error:?}");
+    error
+}
+
+/// The same invented storage failure, each time it is asked for.
+fn backend() -> StoreError {
+    StoreError::Backend(orch_core::Error::other("synthetic storage failure"))
+}
+
+fn count(data: &Path, sql: &str, project: &str) -> i64 {
+    let directory = DataDir::acquire(data, &holder()).expect("the stopped fixture is free");
+    let connection = open_connection(&directory, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("the fixture database opens for counting");
+    connection
+        .query_row(sql, [project], |row| row.get(0))
+        .expect("the rows are counted")
+}
+
+/// Every run, lease and intent row of `project`, finished ones included.
+fn assert_work(data: &Path, project: &str, runs: i64, leases: i64, intents: i64) {
+    for (table, sql, expected) in [
+        (
+            "runs",
+            "SELECT COUNT(*) FROM runs WHERE project_id=?1",
+            runs,
+        ),
+        (
+            "leases",
+            "SELECT COUNT(*) FROM leases WHERE project_id=?1",
+            leases,
+        ),
+        (
+            "intents",
+            "SELECT COUNT(*) FROM intents WHERE project_id=?1",
+            intents,
+        ),
+    ] {
+        assert_eq!(count(data, sql, project), expected, "{table}");
+    }
+}
+
+/// Ids handed out in the order written down.
+struct Scripted(Mutex<VecDeque<String>>);
+
+impl Scripted {
+    fn new<'a>(ids: impl IntoIterator<Item = &'a str>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(
+            ids.into_iter().map(str::to_owned).collect(),
+        )))
+    }
+
+    fn left(&self) -> usize {
+        self.0.lock().expect("the scripted ids").len()
+    }
+}
+
+impl IdGenerator for Scripted {
+    fn generate(&self, prefix: &str) -> String {
+        assert_eq!(prefix, "tsk");
+        self.0
+            .lock()
+            .expect("the scripted ids")
+            .pop_front()
+            .expect("an id was scripted")
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    data: PathBuf,
+    served: ServedProject,
+    runtime: NativeRuntime,
+    connection: OpContext,
+    authenticated: Authenticated,
+}
+
+impl Fixture {
+    async fn new(rows: Vec<Entity>) -> Self {
+        let root = tempfile::tempdir().expect("an invented project");
+        std::fs::create_dir(root.path().join(".orchestry")).expect("create the project marker");
+        let served = ServedProject::from_root(root.path());
+        let data = root.path().join("data");
+
+        let storage = open_storage(&data);
+        storage
+            .transaction(owner(OTHER), Lane::Entities, |unit| {
+                unit.create(task_row("tsk_shared", "todo"))?;
+                Ok(())
+            })
+            .await
+            .expect("seed the other project");
+        storage
+            .transaction(owner(&served.key), Lane::Entities, move |unit| {
+                for row in rows {
+                    unit.create(row)?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed the served project");
+        storage.close().await.expect("close the seeding storage");
+        drop(storage);
+        let runtime = Box::pin(start(root.path(), &data, &served)).await;
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let authenticated = Authenticated {
+            session_id: connection.session_id,
+            caller: owner(&served.key),
+            lease: None,
+        };
+        Self {
+            root,
+            data,
+            served,
+            runtime,
+            connection,
+            authenticated,
+        }
+    }
+
+    fn admit(&self, request: &RequestFrame3) -> AdmittedChange {
+        let facts = Served {
+            project: &self.served.key,
+            lease: None,
+            now_ms: NOW,
+        };
+        AdmittedChange::admit(&facts, &self.connection, Some(&self.authenticated), request)
+            .expect("the owner is admitted")
+    }
+
+    /// Admission of a task caller bound to `bound`, while the server holds
+    /// `current` for it.
+    fn admit_task(
+        &self,
+        request: &RequestFrame3,
+        bound: &Lease,
+        current: &Lease,
+    ) -> Result<AdmittedChange, ErrorBody> {
+        let facts = Served {
+            project: &self.served.key,
+            lease: Some(current),
+            now_ms: NOW,
+        };
+        let authenticated = Authenticated {
+            session_id: self.connection.session_id,
+            caller: Caller {
+                project: self.served.key.clone(),
+                principal: Principal::Task {
+                    identity: "task".into(),
+                    task: bound.task.clone(),
+                    run: bound.run.clone(),
+                    lineage: bound.lineage.clone(),
+                    epoch: bound.epoch,
+                },
+            },
+            lease: Some(bound.clone()),
+        };
+        AdmittedChange::admit(&facts, &self.connection, Some(&authenticated), request)
+    }
+
+    async fn create(
+        &self,
+        admitted: AdmittedChange,
+        ids: Arc<dyn IdGenerator>,
+        space: FilesystemSpace,
+    ) -> Result<Option<Executed>, ErrorBody> {
+        Box::pin(admitted.run_local_task_create(
+            ids,
+            async move |_| Ok(space),
+            |caller, work| self.runtime.write(caller, work),
+        ))
+        .await
+    }
+
+    async fn run(&self, request: &RequestFrame3) -> Result<Option<Executed>, ErrorBody> {
+        match request.req.name() {
+            "task.create" => {
+                self.create(self.admit(request), Arc::new(NanoIdGenerator::new()), ROOMY)
+                    .await
+            }
+            "task.cancel" => {
+                Box::pin(
+                    self.admit(request)
+                        .run_task_cancel(|caller, cancel| self.runtime.cancel_task(caller, cancel)),
+                )
+                .await
+            }
+            _ => {
+                Box::pin(
+                    self.admit(request)
+                        .run_local_task_edit(|caller, work| self.runtime.write(caller, work)),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn applied(&self, request: &RequestFrame3) -> String {
+        let outcome = self.run(request).await.expect("the task change settles");
+        let Some(Executed::Applied(result)) = outcome else {
+            panic!("the task change must apply: {outcome:?}");
+        };
+        result
+    }
+
+    async fn assert_replay(&self, request: &RequestFrame3, result: &str) {
+        assert_eq!(
+            self.run(request).await.expect("the same key replays"),
+            Some(Executed::Replayed(Some(result.to_owned())))
+        );
+    }
+
+    async fn write<F>(&self, work: F)
+    where
+        F: FnOnce(&mut dyn UnitOfWork) -> store::Result<()> + Send + 'static,
+    {
+        self.runtime
+            .write(owner(&self.served.key), Box::new(work))
+            .await
+            .expect("the seeding write is admitted")
+            .result
+            .expect("the seeding write commits");
+    }
+
+    /// A running task, its agent, its run and its lease, written after the
+    /// owner started so that no recovery holds them.
+    async fn run_task(
+        &self,
+        task: &'static str,
+        agent: &'static str,
+        run: &'static str,
+        status: &'static str,
+        pid: Option<u32>,
+    ) -> Lease {
+        let (sent, lease) = std::sync::mpsc::channel();
+        self.write(move |unit| {
+            unit.create(task_row(task, "in_progress"))?;
+            unit.create(agent_row(agent, Some(task)))?;
+            unit.create(run_row(run, task, agent, status, pid))?;
+            sent.send(claim(unit, task, agent, run, NOW)?)
+                .expect("the test awaits the lease");
+            Ok(())
+        })
+        .await;
+        lease.try_recv().expect("the lease was granted")
+    }
+
+    async fn stored(&self, kind: EntityKind, id: &str) -> Option<(Entity, u64)> {
+        let id = id.to_owned();
+        self.runtime
+            .read(owner(&self.served.key), move |snapshot| {
+                Box::pin(async move {
+                    snapshot
+                        .get(kind, &id)
+                        .await
+                        .expect("the row is readable")
+                        .map(|row| (row.entity, row.revision.get()))
+                })
+            })
+            .await
+            .expect("the joined read settles")
+    }
+
+    async fn task(&self, id: &str) -> Option<(Task, u64)> {
+        self.stored(EntityKind::Task, id)
+            .await
+            .map(|(entity, revision)| {
+                let Entity::Task(task) = entity else {
+                    panic!("the row is a task");
+                };
+                (*task, revision)
+            })
+    }
+
+    async fn task_count(&self) -> usize {
+        self.runtime
+            .read(owner(&self.served.key), |snapshot| {
+                Box::pin(async move {
+                    snapshot
+                        .list(
+                            &Filter::Tasks {
+                                status: None,
+                                goal: None,
+                            },
+                            &PageRequest::default(),
+                        )
+                        .await
+                        .expect("the tasks are readable")
+                        .items
+                        .len()
+                })
+            })
+            .await
+            .expect("the joined read settles")
+    }
+
+    /// Stop, reopen and check that the other project is as it was seeded.
+    async fn finish(self) -> (tempfile::TempDir, PathBuf, String) {
+        Box::pin(stop_and_reopen(self.runtime, &self.data)).await;
+        let storage = open_storage(&self.data);
+        let view = storage
+            .read(owner(OTHER))
+            .await
+            .expect("open the other project");
+        let row = view
+            .get(EntityKind::Task, "tsk_shared")
+            .await
+            .expect("read the other project")
+            .expect("the other project's row exists");
+        assert_eq!(row.revision.get(), 1);
+        assert_eq!(row.entity, task_row("tsk_shared", "todo"));
+        drop(view);
+        storage.close().await.expect("close the reopened fixture");
+        drop(storage);
+        assert_work(&self.data, OTHER, 0, 0, 0);
+        (self.root, self.data, self.served.key)
+    }
+}
+
+async fn exercise_creation() {
+    let fixture = Fixture::new(vec![
+        config_row("defaults.task.priority", "3"),
+        config_row("defaults.task.max_attempts", "7"),
+        agent_row("agt_lead", None),
+        task_row("tsk_first", "todo"),
+    ])
+    .await;
+    // The file configuration disagrees with the stored settings.
+    let decoy = Paths::new(fixture.root.path()).config_path();
+    let decoy_bytes = "defaults:\n  task:\n    priority: 4\n    max_attempts: 9\n";
+    std::fs::write(&decoy, decoy_bytes).expect("write the decoy configuration");
+
+    let create = |key: &str, args| request("task.create", key, args);
+    let first = create("create", json!({"title": "  Ship it "}));
+    let before = fixture.task_count().await;
+    let ids = || -> Arc<dyn IdGenerator> { Arc::new(NanoIdGenerator::new()) };
+    let full = refused(
+        fixture.create(fixture.admit(&first), ids(), FULL).await,
+        ErrorCode::QuotaExceeded,
+    );
+    assert_eq!(full.message.as_str(), "free disk space is below the floor");
+    assert_eq!(fixture.task_count().await, before);
+
+    let result = fixture.applied(&first).await;
+    let made = decoded(&result);
+    assert_eq!(made.revision.get(), 1);
+    assert!(made.entity.id.starts_with("tsk_"));
+    assert_eq!(made.entity.title, "Ship it");
+    assert_eq!(made.entity.description, "");
+    assert_eq!(made.entity.status, TaskStatus::Todo);
+    assert_eq!(made.entity.priority, 3);
+    assert_eq!(made.entity.max_attempts, 7);
+    assert_eq!(made.entity.attempts, 0);
+    assert_eq!(made.entity.assignee, None);
+    assert_eq!(
+        fixture.task(&made.entity.id).await,
+        Some((made.entity.clone(), 1))
+    );
+    fixture.assert_replay(&first, &result).await;
+    // A stored key is answered even under the floor.
+    assert_eq!(
+        fixture
+            .create(fixture.admit(&first), ids(), FULL)
+            .await
+            .expect("a replay"),
+        Some(Executed::Replayed(Some(result.clone())))
+    );
+    refused(
+        fixture
+            .run(&create("create", json!({"title": "Another"})))
+            .await,
+        ErrorCode::Conflict,
+    );
+
+    for (key, args, message) in [
+        ("blank", json!({"title": " \t"}), "Task title is required"),
+        (
+            "low",
+            json!({"title": "t", "priority": 0}),
+            "Priority must be an integer between 1 and 4",
+        ),
+        (
+            "high",
+            json!({"title": "t", "priority": 5}),
+            "Priority must be an integer between 1 and 4",
+        ),
+        (
+            "depends",
+            json!({"title": "t", "depends_on": ["tsk_gone", "tsk_first", "tsk_lost"]}),
+            "Unknown depends_on task ID(s): tsk_gone, tsk_lost",
+        ),
+    ] {
+        let error = refused(
+            fixture.run(&create(key, args)).await,
+            ErrorCode::InvalidArguments,
+        );
+        assert_eq!(error.message.as_str(), message, "{key}");
+    }
+    let unknown = refused(
+        fixture
+            .run(&create("who", json!({"title": "t", "assignee": "nobody"})))
+            .await,
+        ErrorCode::InvalidArguments,
+    );
+    assert!(unknown.message.as_str().starts_with("Unknown agent: "));
+    assert_eq!(fixture.task_count().await, before + 1);
+
+    // A refusal stored no key. The assignee may be a name; an unknown goal is
+    // accepted, as in 1.0.
+    let full_args = json!({
+        "title": "Full", "description": " body ", "priority": 1, "assignee": "name of agt_lead",
+        "labels": ["one", "two"], "depends_on": ["tsk_first"], "max_attempts": 2,
+        "scope": ["src/**"], "goal_id": "goal_unknown", "review_criteria": ["lint"]
+    });
+    let full = decoded(&fixture.applied(&create("blank", full_args)).await).entity;
+    assert_eq!(full.description, "body");
+    assert_eq!(full.priority, 1);
+    assert_eq!(full.max_attempts, 2);
+    assert_eq!(full.assignee.as_deref(), Some("agt_lead"));
+    assert_eq!(full.labels, ["one", "two"]);
+    assert_eq!(full.depends_on, ["tsk_first"]);
+    assert_eq!(full.scope, Some(vec!["src/**".to_owned()]));
+    assert_eq!(full.goal_id.as_deref(), Some("goal_unknown"));
+    assert_eq!(full.created_at, full.updated_at);
+
+    for (key, args) in [
+        (
+            "attached",
+            json!({"title": "t", "attachments": ["/synthetic/file"]}),
+        ),
+        ("peer", json!({"title": "t", "assignee": "builder@offline"})),
+        ("exec", json!({"title": "t", "labels": ["exec:key"]})),
+        ("mirror", json!({"title": "t", "labels": ["remote-ctl:x"]})),
+    ] {
+        assert_eq!(
+            Box::pin(fixture.admit(&create(key, args)).run_local_task_create(
+                ids(),
+                async |_| panic!("a held request is not measured"),
+                unexpected_writer,
+            ))
+            .await
+            .expect("the private cut declines the request"),
+            None,
+            "{key}"
+        );
+    }
+    let facts = Served {
+        project: &fixture.served.key,
+        lease: None,
+        now_ms: NOW,
+    };
+    let as_worker = Authenticated {
+        session_id: fixture.connection.session_id,
+        caller: Caller {
+            project: fixture.served.key.clone(),
+            ..worker()
+        },
+        lease: None,
+    };
+    refused(
+        AdmittedChange::admit(&facts, &fixture.connection, Some(&as_worker), &first).map(|_| ()),
+        ErrorCode::NotPermitted,
+    );
+    assert_eq!(fixture.task_count().await, before + 2);
+    assert_eq!(
+        std::fs::read_to_string(&decoy).expect("read the decoy"),
+        decoy_bytes
+    );
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM tasks WHERE project_id=?1 AND title='Ship it' \
+             AND created_by_kind='owner' AND created_by_run_id IS NULL",
+            &project,
+        ),
+        1
+    );
+}
+
+#[test]
+fn joined_task_creation_reads_stored_settings_and_is_keyed_and_measured() {
+    within(exercise_creation);
+}
+
+async fn exercise_id_collisions() {
+    let fixture = Fixture::new(vec![task_row("tsk_taken01", "todo")]).await;
+    let first = request("task.create", "collide", json!({"title": "Crowded"}));
+    let before = fixture.task_count().await;
+
+    // Nine draws, every one taken, one of them only by case.
+    let crowded =
+        Scripted::new(std::iter::repeat_n("tsk_taken01", 8).chain(["tsk_TAKEN01", "tsk_unused1"]));
+    refused(
+        fixture
+            .create(fixture.admit(&first), crowded.clone(), ROOMY)
+            .await,
+        ErrorCode::Conflict,
+    );
+    assert_eq!(crowded.left(), 1);
+    assert_eq!(fixture.task_count().await, before);
+
+    // The ninth draw is free, and the refused attempt stored no key.
+    let lucky =
+        Scripted::new(std::iter::repeat_n("tsk_taken01", 7).chain(["tsk_TAKEN01", "tsk_free001"]));
+    let outcome = fixture
+        .create(fixture.admit(&first), lucky.clone(), ROOMY)
+        .await
+        .expect("the ninth id is free");
+    let Some(Executed::Applied(result)) = outcome else {
+        panic!("the creation must apply: {outcome:?}");
+    };
+    assert_eq!(decoded(&result).entity.id, "tsk_free001");
+    assert_eq!(lucky.left(), 0);
+    assert_eq!(fixture.task_count().await, before + 1);
+
+    fixture
+        .write(|unit| {
+            unit.create(config_row("defaults.task.priority", "not a number"))?;
+            Ok(())
+        })
+        .await;
+    let invalid = refused(
+        fixture
+            .run(&request("task.create", "setting", json!({"title": "t"})))
+            .await,
+        ErrorCode::General,
+    );
+    assert_eq!(
+        invalid.message.as_str(),
+        "the stored setting defaults.task.priority is not valid"
+    );
+    assert_eq!(fixture.task_count().await, before + 1);
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+}
+
+#[test]
+fn joined_task_creation_draws_another_id_up_to_eight_times() {
+    within(exercise_id_collisions);
+}
+
+async fn exercise_task_caller() {
+    let fixture = Fixture::new(vec![]).await;
+    let lease = fixture
+        .run_task("tsk_lead", "agt_lead", "run_lead", "preparing", None)
+        .await;
+    let ids = || -> Arc<dyn IdGenerator> { Arc::new(NanoIdGenerator::new()) };
+    let create = |key: &str| request("task.create", key, json!({"title": "From a run"}));
+
+    let first = create("task-caller");
+    let admitted = fixture
+        .admit_task(&first, &lease, &lease)
+        .expect("a current task caller may create");
+    let outcome = fixture
+        .create(admitted, ids(), ROOMY)
+        .await
+        .expect("the creation settles");
+    let Some(Executed::Applied(result)) = outcome else {
+        panic!("the creation must apply: {outcome:?}");
+    };
+    let made = decoded(&result).entity;
+
+    // The decisions, deletion and cancellation are the owner's alone, refused
+    // before any key lookup.
+    for op in [
+        "task.approve",
+        "task.review_complete",
+        "task.reject",
+        "task.retry",
+        "task.delete",
+        "task.cancel",
+    ] {
+        let request = request(op, "task-refused", json!({"id": "tsk_lead"}));
+        refused(
+            fixture.admit_task(&request, &lease, &lease).map(|_| ()),
+            ErrorCode::NotPermitted,
+        );
+    }
+
+    // A session bound to an earlier epoch is refused at admission.
+    let mut earlier = lease.clone();
+    earlier.epoch += 1;
+    refused(
+        fixture
+            .admit_task(&create("earlier"), &earlier, &lease)
+            .map(|_| ()),
+        ErrorCode::NotPermitted,
+    );
+    // A lease that ended after admission is refused by the unit.
+    let stale = create("released");
+    let admitted = fixture
+        .admit_task(&stale, &lease, &lease)
+        .expect("the server has not yet seen the release");
+    let ended = lease.clone();
+    fixture
+        .write(move |unit| {
+            unit.release_lease(&ended.task, &ended.lineage, ended.epoch)?;
+            Ok(())
+        })
+        .await;
+    let before = fixture.task_count().await;
+    refused(
+        fixture.create(admitted, ids(), ROOMY).await,
+        ErrorCode::Conflict,
+    );
+    assert_eq!(fixture.task_count().await, before);
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 1, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM tasks WHERE project_id=?1 AND created_by_kind='agent' \
+             AND created_by_run_id='run_lead'",
+            &project,
+        ),
+        1,
+        "{}",
+        made.id
+    );
+}
+
+#[test]
+fn joined_task_creation_by_a_run_is_attributed_and_fenced_by_its_lease() {
+    within(exercise_task_caller);
+}
+
+async fn exercise_decisions() {
+    let fixture = Fixture::new(vec![
+        task_entity(
+            "tsk_held",
+            "todo",
+            json!({"labels": ["first", "awaiting-approval", "last"]}),
+        ),
+        task_entity(
+            "tsk_held_two",
+            "todo",
+            json!({"labels": ["awaiting-approval"]}),
+        ),
+        task_row("tsk_done", "done"),
+        task_row("tsk_failed", "failed"),
+        task_row("tsk_approve", "review"),
+        task_row("tsk_complete", "review"),
+        task_entity(
+            "tsk_reject",
+            "review",
+            json!({"attempts": 2, "feedback": "older"}),
+        ),
+        task_entity(
+            "tsk_reject_bare",
+            "review",
+            json!({"attempts": 2, "feedback": "older"}),
+        ),
+        task_entity(
+            "tsk_retry",
+            "cancelled",
+            json!({"attempts": 3, "feedback": "kept"}),
+        ),
+    ])
+    .await;
+    let on = |op: &str, key: &str, id: &str| request(op, key, json!({"id": id}));
+
+    // A held todo is released; its status and other labels stay.
+    let release = on("task.approve", "release", "tsk_held");
+    let result = fixture.applied(&release).await;
+    let released = decoded(&result);
+    assert_eq!(released.revision.get(), 2);
+    assert_eq!(released.entity.status, TaskStatus::Todo);
+    assert_eq!(released.entity.labels, ["first", "last"]);
+    assert_ne!(released.entity.updated_at, SEEDED);
+    fixture.assert_replay(&release, &result).await;
+    refused(
+        fixture
+            .run(&on("task.approve", "release", "tsk_held_two"))
+            .await,
+        ErrorCode::Conflict,
+    );
+
+    // Anything else follows the transition table.
+    for (op, key, id, from, to) in [
+        ("task.approve", "plain", "tsk_held", "todo", "done"),
+        ("task.approve", "done", "tsk_done", "done", "done"),
+        ("task.approve", "failed", "tsk_failed", "failed", "done"),
+        (
+            "task.review_complete",
+            "held",
+            "tsk_held_two",
+            "todo",
+            "done",
+        ),
+        ("task.reject", "todo", "tsk_held", "todo", "todo"),
+        ("task.retry", "todo", "tsk_held", "todo", "todo"),
+        ("task.retry", "done", "tsk_done", "done", "todo"),
+    ] {
+        let error = refused(fixture.run(&on(op, key, id)).await, ErrorCode::Conflict);
+        assert_eq!(
+            error.message.as_str(),
+            format!("Invalid transition for {id}: {from} → {to}"),
+            "{op} {key}"
+        );
+    }
+
+    for (op, id) in [
+        ("task.approve", "tsk_approve"),
+        ("task.review_complete", "tsk_complete"),
+    ] {
+        let done = decoded(&fixture.applied(&on(op, &format!("finish-{op}"), id)).await);
+        assert_eq!(done.entity.status, TaskStatus::Done, "{op}");
+        refused(
+            fixture.run(&on("task.retry", op, id)).await,
+            ErrorCode::Conflict,
+        );
+    }
+
+    let rejected = fixture
+        .applied(&request(
+            "task.reject",
+            "feedback",
+            json!({"id": "tsk_reject", "feedback": "again", "expected_revision": 1}),
+        ))
+        .await;
+    let rejected = decoded(&rejected);
+    assert_eq!(rejected.revision.get(), 2);
+    assert_eq!(rejected.entity.status, TaskStatus::Todo);
+    assert_eq!(rejected.entity.attempts, 0);
+    assert_eq!(rejected.entity.feedback.as_deref(), Some("again"));
+    let bare = decoded(
+        &fixture
+            .applied(&on("task.reject", "bare", "tsk_reject_bare"))
+            .await,
+    );
+    assert_eq!(bare.entity.feedback, None);
+    assert_eq!(bare.entity.attempts, 0);
+
+    refused(
+        fixture
+            .run(&request(
+                "task.retry",
+                "stale",
+                json!({"id": "tsk_retry", "expected_revision": 2}),
+            ))
+            .await,
+        ErrorCode::StaleRevision,
+    );
+    let retried = decoded(
+        &fixture
+            .applied(&on("task.retry", "cancelled", "tsk_retry"))
+            .await,
+    );
+    assert_eq!(retried.entity.status, TaskStatus::Todo);
+    assert_eq!(retried.entity.attempts, 0);
+    assert_eq!(retried.entity.feedback.as_deref(), Some("kept"));
+    let retried = decoded(
+        &fixture
+            .applied(&on("task.retry", "from-failed", "tsk_failed"))
+            .await,
+    );
+    assert_eq!(retried.entity.status, TaskStatus::Todo);
+
+    let absent = refused(
+        fixture
+            .run(&on("task.approve", "absent", "tsk_absent"))
+            .await,
+        ErrorCode::NotFound,
+    );
+    assert_eq!(absent.message.as_str(), "Task not found: tsk_absent");
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM tasks WHERE project_id=?1 AND status='done' \
+             AND id IN ('tsk_approve','tsk_complete') AND landing_state='skipped'",
+            &project,
+        ),
+        2
+    );
+}
+
+#[test]
+fn joined_task_decisions_follow_the_stored_status() {
+    within(exercise_decisions);
+}
+
+async fn exercise_deletion() {
+    let fixture = Fixture::new(vec![
+        task_row("tsk_retrying", "retrying"),
+        task_row("tsk_running", "in_progress"),
+    ])
+    .await;
+    fixture
+        .write(|unit| {
+            unit.put_retry(&Retry {
+                task: "tsk_retrying".into(),
+                attempt: 2,
+                due_at: 0,
+                error: "synthetic retry".into(),
+            })?;
+            // A finished run of the task that will be deleted.
+            unit.create(agent_row("agt_past", None))?;
+            unit.create(run_row(
+                "run_past",
+                "tsk_retrying",
+                "agt_past",
+                "cancelled",
+                None,
+            ))?;
+            Ok(())
+        })
+        .await;
+
+    let running = refused(
+        fixture
+            .run(&request(
+                "task.delete",
+                "running",
+                json!({"id": "tsk_running"}),
+            ))
+            .await,
+        ErrorCode::InvalidArguments,
+    );
+    assert_eq!(
+        running.message.as_str(),
+        "Cannot delete a running task. Cancel it first."
+    );
+    let delete = request("task.delete", "gone", json!({"id": "tsk_retrying"}));
+    assert_eq!(fixture.applied(&delete).await, "null");
+    assert_eq!(fixture.task("tsk_retrying").await, None);
+    fixture.assert_replay(&delete, "null").await;
+    refused(
+        fixture
+            .run(&request(
+                "task.delete",
+                "again",
+                json!({"id": "tsk_retrying"}),
+            ))
+            .await,
+        ErrorCode::NotFound,
+    );
+    assert!(fixture.stored(EntityKind::Run, "run_past").await.is_some());
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 1, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM retry_queue WHERE project_id=?1",
+            &project,
+        ),
+        0
+    );
+}
+
+#[test]
+fn joined_task_deletion_removes_the_task_and_its_retry_and_keeps_run_history() {
+    within(exercise_deletion);
+}
+
+async fn exercise_leased_tasks() {
+    let fixture = Fixture::new(vec![]).await;
+    // Seeded by status; a lease, live or expired, refuses each of them.
+    let cases = [
+        ("task.approve", "tsk_a", "agt_a", "run_a", "review", NOW),
+        (
+            "task.review_complete",
+            "tsk_b",
+            "agt_b",
+            "run_b",
+            "review",
+            1,
+        ),
+        ("task.reject", "tsk_c", "agt_c", "run_c", "review", NOW),
+        ("task.retry", "tsk_d", "agt_d", "run_d", "failed", 1),
+        ("task.delete", "tsk_e", "agt_e", "run_e", "todo", 1),
+    ];
+    fixture
+        .write(move |unit| {
+            for (_, task, agent, run, status, at) in cases {
+                unit.create(task_row(task, status))?;
+                unit.create(agent_row(agent, None))?;
+                claim(unit, task, agent, run, at)?;
+            }
+            Ok(())
+        })
+        .await;
+    for (op, task, ..) in cases {
+        let request = request(op, "leased", json!({"id": task}));
+        let (code, message) = if op == "task.delete" {
+            (
+                ErrorCode::InvalidArguments,
+                "Cannot delete a running task. Cancel it first.",
+            )
+        } else {
+            (ErrorCode::Conflict, "stop or cancel it first")
+        };
+        let error = refused(fixture.run(&request).await, code);
+        assert_eq!(error.message.as_str(), message, "{op}");
+        assert_eq!(fixture.task(task).await.map(|row| row.1), Some(1), "{op}");
+    }
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 5, 0);
+}
+
+#[test]
+fn joined_task_decisions_and_deletion_refuse_a_leased_task() {
+    within(exercise_leased_tasks);
+}
+
+async fn exercise_unleased_cancel() {
+    let fixture = Fixture::new(vec![
+        task_row("tsk_shared", "todo"),
+        task_row("tsk_retrying", "retrying"),
+        task_row("tsk_review", "review"),
+        task_row("tsk_plain", "todo"),
+        task_row("tsk_done", "done"),
+    ])
+    .await;
+    fixture
+        .write(|unit| {
+            unit.put_retry(&Retry {
+                task: "tsk_retrying".into(),
+                attempt: 2,
+                due_at: 0,
+                error: "synthetic retry".into(),
+            })
+        })
+        .await;
+    let cancel = |key: &str, id: &str| request("task.cancel", key, json!({"id": id}));
+
+    let first = cancel("todo", "tsk_shared");
+    let result = fixture.applied(&first).await;
+    let cancelled = decoded(&result);
+    assert_eq!(cancelled.revision.get(), 2);
+    assert_eq!(cancelled.entity.status, TaskStatus::Cancelled);
+    assert_eq!(
+        fixture.task("tsk_shared").await,
+        Some((cancelled.entity, 2))
+    );
+    fixture.assert_replay(&first, &result).await;
+    refused(
+        fixture.run(&cancel("todo", "tsk_plain")).await,
+        ErrorCode::Conflict,
+    );
+    fixture.applied(&cancel("retrying", "tsk_retrying")).await;
+    fixture.applied(&cancel("review", "tsk_review")).await;
+
+    refused(
+        fixture
+            .run(&request(
+                "task.cancel",
+                "stale",
+                json!({"id": "tsk_plain", "expected_revision": 9}),
+            ))
+            .await,
+        ErrorCode::StaleRevision,
+    );
+    // Without a key nothing is stored, so a repeat meets the terminal status.
+    let plain = unkeyed("task.cancel", json!({"id": "tsk_plain"}));
+    fixture.applied(&plain).await;
+    refused(fixture.run(&plain).await, ErrorCode::Conflict);
+
+    let done = refused(
+        fixture.run(&cancel("done", "tsk_done")).await,
+        ErrorCode::Conflict,
+    );
+    assert_eq!(
+        done.message.as_str(),
+        "Invalid transition for tsk_done: done → cancelled"
+    );
+    let absent = refused(
+        fixture.run(&cancel("absent", "tsk_absent")).await,
+        ErrorCode::NotFound,
+    );
+    assert_eq!(absent.message.as_str(), "Task not found: tsk_absent");
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM retry_queue WHERE project_id=?1",
+            &project,
+        ),
+        0
+    );
+}
+
+#[test]
+fn joined_task_cancel_ends_an_unleased_task_once() {
+    within(exercise_unleased_cancel);
+}
+
+async fn exercise_leased_cancel() {
+    let fixture = Fixture::new(vec![task_row("tsk_lost", "in_progress")]).await;
+    fixture
+        .run_task("tsk_prep", "agt_prep", "run_prep", "preparing", None)
+        .await;
+    fixture
+        .run_task(
+            "tsk_live",
+            "agt_live",
+            "run_live",
+            "running",
+            Some(NO_PROCESS),
+        )
+        .await;
+    fixture
+        .run_task("tsk_blind", "agt_blind", "run_blind", "running", None)
+        .await;
+    let cancel = |key: &str, id: &str| request("task.cancel", key, json!({"id": id}));
+
+    let live = cancel("live", "tsk_live");
+    let mut first = String::new();
+    for (key, task, agent, run) in [
+        ("prep", "tsk_prep", "agt_prep", "run_prep"),
+        ("live", "tsk_live", "agt_live", "run_live"),
+    ] {
+        let result = fixture.applied(&cancel(key, task)).await;
+        assert_eq!(decoded(&result).entity.status, TaskStatus::Cancelled);
+        let Some((Entity::Run(run), _)) = fixture.stored(EntityKind::Run, run).await else {
+            panic!("the run is stored");
+        };
+        assert_eq!(run.status, orch_domain::RunStatus::Cancelled);
+        assert!(run.finished_at.is_some());
+        let Some((Entity::Agent(agent), _)) = fixture.stored(EntityKind::Agent, agent).await else {
+            panic!("the agent is stored");
+        };
+        assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
+        assert_eq!(agent.current_task, None);
+        if key == "live" {
+            first = result;
+        }
+    }
+    fixture.assert_replay(&live, &first).await;
+
+    // Rows that disagree with custody are left for their owner.
+    for (key, task) in [("lost", "tsk_lost"), ("blind", "tsk_blind")] {
+        let held = refused(fixture.run(&cancel(key, task)).await, ErrorCode::Conflict);
+        assert_eq!(held.message.as_str(), "a run or recovery holds this task");
+        assert_eq!(
+            fixture.task(task).await.map(|row| row.0.status),
+            Some(TaskStatus::InProgress)
+        );
+    }
+
+    let (_root, data, project) = fixture.finish().await;
+    // One stop, for the one run that recorded a process; one lease is left.
+    assert_work(&data, &project, 3, 1, 1);
+}
+
+#[test]
+fn joined_task_cancel_ends_a_leased_run_and_stores_one_stop() {
+    within(exercise_leased_cancel);
+}
+
+/// Every operation with a request that would otherwise apply.
+fn each_operation(key: &str) -> [RequestFrame3; 7] {
+    let on = |op: &str, id: &str| request(op, &format!("{key}-{op}"), json!({"id": id}));
+    [
+        request(
+            "task.create",
+            &format!("{key}-task.create"),
+            json!({"title": "Parity"}),
+        ),
+        on("task.approve", "tsk_held"),
+        on("task.review_complete", "tsk_complete"),
+        on("task.reject", "tsk_reject"),
+        on("task.retry", "tsk_failed"),
+        on("task.delete", "tsk_delete"),
+        on("task.cancel", "tsk_cancel"),
+    ]
+}
+
+fn parity_rows() -> Vec<Entity> {
+    vec![
+        task_entity("tsk_held", "todo", json!({"labels": ["awaiting-approval"]})),
+        task_row("tsk_complete", "review"),
+        task_row("tsk_reject", "review"),
+        task_row("tsk_failed", "failed"),
+        task_row("tsk_delete", "todo"),
+        task_row("tsk_cancel", "todo"),
+    ]
+}
+
+impl Fixture {
+    /// Run `request` with its unit failing after the handler ran, so that it
+    /// rolls back.
+    async fn rolled_back(&self, request: &RequestFrame3) -> Result<Option<Executed>, ErrorBody> {
+        let failing = |work: WriteWork| -> WriteWork {
+            Box::new(move |unit: &mut dyn UnitOfWork| {
+                work(unit)?;
+                Err(backend())
+            })
+        };
+        match request.req.name() {
+            "task.create" => {
+                Box::pin(self.admit(request).run_local_task_create(
+                    Arc::new(NanoIdGenerator::new()),
+                    async |_| Ok(ROOMY),
+                    |caller, work| self.runtime.write(caller, failing(work)),
+                ))
+                .await
+            }
+            "task.cancel" => {
+                Box::pin(self.admit(request).run_task_cancel(|caller, mut cancel| {
+                    let watch = cancel.watch;
+                    cancel.watch = Box::new(move |work| watch(failing(work)));
+                    self.runtime.cancel_task(caller, cancel)
+                }))
+                .await
+            }
+            _ => {
+                Box::pin(
+                    self.admit(request).run_local_task_edit(|caller, work| {
+                        self.runtime.write(caller, failing(work))
+                    }),
+                )
+                .await
+            }
+        }
+    }
+
+    /// Run `request` to its commit and then lose the writer's receipt.
+    async fn unreceipted(&self, request: &RequestFrame3) -> Result<Option<Executed>, ErrorBody> {
+        let lost = |caller: Caller, work: WriteWork| async move {
+            self.runtime
+                .write(caller, work)
+                .await
+                .expect("the unit is admitted")
+                .result
+                .expect("the unit commits");
+            Err::<WriteAttempt, _>(NativeReadError::Store(backend()))
+        };
+        match request.req.name() {
+            "task.create" => {
+                Box::pin(self.admit(request).run_local_task_create(
+                    Arc::new(NanoIdGenerator::new()),
+                    async |_| Ok(ROOMY),
+                    lost,
+                ))
+                .await
+            }
+            _ => Box::pin(self.admit(request).run_local_task_edit(lost)).await,
+        }
+    }
+}
+
+async fn exercise_parity() {
+    let fixture = Fixture::new(parity_rows()).await;
+    let beside = tempfile::tempdir().expect("an invented standalone store");
+    let storage = open_storage(&beside.path().join("data"));
+    let project = "synthetic-standalone";
+    storage
+        .transaction(owner(project), Lane::Entities, |unit| {
+            for row in parity_rows() {
+                unit.create(row)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed the standalone store");
+
+    // A storage failure with a proven rollback.
+    for request in each_operation("rolled-back") {
+        let standalone = execute_change(
+            &storage,
+            owner(project),
+            |_| Ok(()),
+            &request,
+            NOW,
+            |_| Err(backend()),
+        )
+        .await
+        .expect_err("the standalone change fails");
+        assert_eq!(standalone.execution, Execution::NotExecuted);
+        let joined = fixture
+            .rolled_back(&request)
+            .await
+            .expect_err("the joined change fails");
+        assert_eq!(joined, standalone, "{}", request.req.name());
+    }
+
+    // A stale revision, which each path words from the same port error.
+    let [_, rest @ ..] = each_operation("stale");
+    for valid in rest {
+        let op = valid.req.name();
+        let encoded = serde_json::to_value(&valid.req).expect("the request encodes");
+        let id = encoded["args"]["id"]
+            .as_str()
+            .expect("a task id")
+            .to_owned();
+        let stale = request(
+            op,
+            &format!("stale-nine-{op}"),
+            json!({"id": id, "expected_revision": 9}),
+        );
+        let standalone = execute_change(
+            &storage,
+            owner(project),
+            |_| Ok(()),
+            &stale,
+            NOW,
+            move |unit| {
+                let row = unit.get(EntityKind::Task, &id)?.expect("a seeded task");
+                let expected = serde_json::from_value(json!(9)).expect("a revision");
+                unit.update(row.entity, expected)?;
+                Ok("unused".into())
+            },
+        )
+        .await
+        .expect_err("the standalone change is stale");
+        let joined = fixture
+            .run(&stale)
+            .await
+            .expect_err("the joined change is stale");
+        assert_eq!(joined, standalone, "{op}");
+    }
+
+    storage.close().await.expect("close the standalone store");
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+}
+
+#[test]
+fn joined_task_operations_answer_a_storage_failure_as_the_standalone_path_does() {
+    within(exercise_parity);
+}
+
+/// A handler's answer, as the standalone executor takes it.
+fn handled(result: Result<String, EditError>) -> store::Result<String> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(EditError::Store(error)) => Err(error),
+        Err(EditError::Refused(_)) => Err(StoreError::Unrepresentable),
+    }
+}
+
+type Handler = Box<dyn FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send>;
+
+/// `request` through the standalone writer, with the handler the joined route
+/// runs. The engine's R37 assembly test compares the cancellation entry points.
+async fn standalone_change(
+    storage: &SqliteStorage,
+    project: &str,
+    request: &RequestFrame3,
+) -> Result<Executed, ErrorBody> {
+    let change: Handler = match &request.req {
+        Request::TaskCreate(_) => {
+            let create = LocalTaskCreate::prepare(&request.req).expect("a local creation");
+            Box::new(move |unit: &mut dyn UnitOfWork| {
+                handled(create.apply(unit, &NanoIdGenerator::new()))
+            })
+        }
+        _ => {
+            let edit = LocalTaskChange::prepare(&request.req)
+                .await
+                .expect("a local edit");
+            let expected = request.expected_revision;
+            Box::new(move |unit: &mut dyn UnitOfWork| handled(edit.apply(unit, expected)))
+        }
+    };
+    execute_change(storage, owner(project), |_| Ok(()), request, NOW, change).await
+}
+
+async fn standalone_task(storage: &SqliteStorage, project: &str, id: &str) -> Option<(Task, u64)> {
+    let view = storage
+        .read(owner(project))
+        .await
+        .expect("open the standalone view");
+    view.get(EntityKind::Task, id)
+        .await
+        .expect("the standalone row is readable")
+        .map(|row| {
+            let Entity::Task(task) = row.entity else {
+                panic!("the row is a task");
+            };
+            (*task, row.revision.get())
+        })
+}
+
+/// A stored task without what two stores cannot share.
+fn effect((mut task, revision): (Task, u64)) -> (Task, u64) {
+    task.id.clear();
+    task.created_at.clear();
+    task.updated_at.clear();
+    (task, revision)
+}
+
+fn replayed(outcome: Executed) -> String {
+    let Executed::Replayed(Some(stored)) = outcome else {
+        panic!("the same key must replay its reply: {outcome:?}");
+    };
+    stored
+}
+
+/// Each path commits for real and then loses the answer to that commit, on a
+/// store of its own. The standalone error is the one its writer gives.
+async fn exercise_lost_receipts() {
+    let fixture = Fixture::new(parity_rows()).await;
+    let beside = tempfile::tempdir().expect("an invented standalone store");
+    let data = beside.path().join("data");
+    let directory = DataDir::acquire(&data, &holder()).expect("the standalone directory is free");
+    let (storage, control) = test_support::open(Arc::new(directory), StorageOptions::default())
+        .expect("the standalone database opens");
+    let project = "synthetic-standalone";
+    storage
+        .transaction(owner(project), Lane::Entities, |unit| {
+            for row in parity_rows() {
+                unit.create(row)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed the standalone store");
+
+    for request in each_operation("lost")
+        .into_iter()
+        .filter(|request| !matches!(request.req, Request::TaskCancel(_)))
+    {
+        let op = request.req.name();
+        control
+            .arm(CommitFault::CommittedUnknown)
+            .expect("no fault is pending");
+        let standalone = Box::pin(standalone_change(&storage, project, &request))
+            .await
+            .expect_err("the standalone writer loses its receipt");
+        let joined = Box::pin(fixture.unreceipted(&request))
+            .await
+            .expect_err("the joined owner loses its receipt");
+        assert_eq!(joined, standalone, "{op}");
+        assert_eq!(joined.execution, Execution::Unknown, "{op}");
+
+        // The same key finds the committed change on both paths.
+        let alone = replayed(
+            Box::pin(standalone_change(&storage, project, &request))
+                .await
+                .expect("the standalone retry settles"),
+        );
+        let ours = replayed(
+            Box::pin(fixture.run(&request))
+                .await
+                .expect("the joined retry settles")
+                .expect("the request is inside the cut"),
+        );
+        if op == "task.delete" {
+            assert_eq!((alone.as_str(), ours.as_str()), ("null", "null"));
+            assert_eq!(standalone_task(&storage, project, "tsk_delete").await, None);
+            assert_eq!(fixture.task("tsk_delete").await, None);
+            continue;
+        }
+        let (alone, ours) = (decoded(&alone), decoded(&ours));
+        let kept_alone = standalone_task(&storage, project, &alone.entity.id)
+            .await
+            .expect("the standalone change is durable");
+        let kept_ours = fixture
+            .task(&ours.entity.id)
+            .await
+            .expect("the joined change is durable");
+        // The retry wrote nothing: the row is still the one the key answers.
+        assert_eq!(kept_alone, (alone.entity, alone.revision.get()), "{op}");
+        assert_eq!(kept_ours, (ours.entity, ours.revision.get()), "{op}");
+        assert_eq!(effect(kept_ours), effect(kept_alone), "{op}");
+    }
+
+    // One creation and one deletion, each applied once. `start` seeds one task
+    // of its own beside the served rows.
+    let listed = storage
+        .read(owner(project))
+        .await
+        .expect("open the standalone view")
+        .list(
+            &Filter::Tasks {
+                status: None,
+                goal: None,
+            },
+            &PageRequest::default(),
+        )
+        .await
+        .expect("the standalone tasks are readable")
+        .items
+        .len();
+    assert_eq!((fixture.task_count().await, listed), (7, 6));
+
+    storage.close().await.expect("close the standalone store");
+    drop(storage);
+    assert_work(&data, project, 0, 0, 0);
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+}
+
+#[test]
+fn joined_task_operations_report_a_lost_receipt_as_the_standalone_writer_does() {
+    within(exercise_lost_receipts);
+}
+
+/// The release runs in a task of its own. Losing that task while the writer
+/// holds its unit leaves the commit open, so the reply must not deny it.
+async fn exercise_lost_release_task() {
+    let fixture = Fixture::new(vec![task_row("tsk_cancel", "todo")]).await;
+    let change = request("task.cancel", "lost-join", json!({"id": "tsk_cancel"}));
+    // A second runtime carries what the caller spawns, so that ending it
+    // cancels the release task while this one still polls the caller.
+    let carrier = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a carrier runtime builds");
+    let spawns_on = carrier.handle().clone();
+    let (entered, entry) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let mut pending = Box::pin(
+        fixture
+            .admit(&change)
+            .run_task_cancel(|caller, mut cancel| {
+                let watch = cancel.watch;
+                cancel.watch = Box::new(move |work| {
+                    watch(Box::new(move |unit: &mut dyn UnitOfWork| {
+                        entered.send(()).expect("the test awaits writer entry");
+                        held.recv_timeout(Duration::from_secs(3))
+                            .expect("the test releases the writer");
+                        work(unit)
+                    }))
+                });
+                fixture.runtime.cancel_task(caller, cancel)
+            }),
+    );
+    let early = tokio::select! {
+        result = std::future::poll_fn(|context| {
+            let _carried = spawns_on.enter();
+            pending.as_mut().poll(context)
+        }) => Some(result),
+        _ = entry => None,
+    };
+    // Never dropped in place: that would block inside this runtime.
+    carrier.shutdown_background();
+    assert!(early.is_none(), "cancel answered before release: {early:?}");
+
+    let error = pending
+        .await
+        .expect_err("the release task is gone with its runtime");
+    assert_eq!(error.execution, Execution::Unknown, "{error:?}");
+    release
+        .send(())
+        .expect("the writer still holds its callback");
+
+    // The unit committed after all, and the same key answers from it.
+    let stored = replayed(
+        Box::pin(fixture.run(&change))
+            .await
+            .expect("the retry settles")
+            .expect("the request is inside the cut"),
+    );
+    assert_eq!(decoded(&stored).entity.status, TaskStatus::Cancelled);
+    assert_eq!(
+        fixture.task("tsk_cancel").await,
+        Some((decoded(&stored).entity, 2))
+    );
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+}
+
+#[test]
+fn joined_cancel_that_loses_its_release_task_reports_unknown() {
+    within(exercise_lost_release_task);
+}
+
+async fn exercise_refused_owners() {
+    let fixture = Fixture::new(parity_rows()).await;
+    for request in each_operation("foreign") {
+        let reply =
+            match request.req.name() {
+                "task.create" => {
+                    Box::pin(fixture.admit(&request).run_local_task_create(
+                        Arc::new(NanoIdGenerator::new()),
+                        async |_| Ok(ROOMY),
+                        |_, work| fixture.runtime.write(owner(OTHER), work),
+                    ))
+                    .await
+                }
+                "task.cancel" => {
+                    Box::pin(fixture.admit(&request).run_task_cancel(|_, cancel| {
+                        fixture.runtime.cancel_task(owner(OTHER), cancel)
+                    }))
+                    .await
+                }
+                _ => {
+                    Box::pin(
+                        fixture.admit(&request).run_local_task_edit(|_, work| {
+                            fixture.runtime.write(owner(OTHER), work)
+                        }),
+                    )
+                    .await
+                }
+            };
+        refused(reply, ErrorCode::NotPermitted);
+    }
+    assert!(
+        fixture
+            .runtime
+            .shutdown()
+            .await
+            .workspace_outstanding
+            .is_empty()
+    );
+    for request in each_operation("sealed") {
+        refused(fixture.run(&request).await, ErrorCode::ShuttingDown);
+    }
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM tasks WHERE project_id=?1 AND revision<>1",
+            &project,
+        ),
+        0
+    );
+}
+
+#[test]
+fn joined_task_operations_refuse_a_foreign_owner_and_a_stopping_runtime() {
+    within(exercise_refused_owners);
+}
+
+async fn exercise_dropped_cancel() {
+    let fixture = Fixture::new(vec![task_row("tsk_cancel", "todo")]).await;
+    let change = request("task.cancel", "lost-reply", json!({"id": "tsk_cancel"}));
+    let (entered, entry) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    {
+        let mut pending = Box::pin(
+            fixture
+                .admit(&change)
+                .run_task_cancel(|caller, mut cancel| {
+                    let watch = cancel.watch;
+                    cancel.watch = Box::new(move |work| {
+                        watch(Box::new(move |unit: &mut dyn UnitOfWork| {
+                            entered.send(()).expect("the test awaits writer entry");
+                            held.recv_timeout(Duration::from_secs(3))
+                                .expect("the test releases the writer");
+                            work(unit)
+                        }))
+                    });
+                    fixture.runtime.cancel_task(caller, cancel)
+                }),
+        );
+        tokio::select! {
+            result = &mut pending => panic!("cancel answered before release: {result:?}"),
+            entry = entry => entry.expect("the writer reached the admitted callback"),
+        }
+    }
+    let Fixture {
+        root: _root,
+        data,
+        served,
+        runtime,
+        ..
+    } = fixture;
+    let mut stop = runtime.stop();
+    assert!(
+        DataDir::acquire(&data, &holder()).is_err(),
+        "the writer is still held"
+    );
+    release
+        .send(())
+        .expect("the admitted writer still holds its callback");
+    let outcome = stop
+        .wait()
+        .await
+        .as_ref()
+        .expect("the joined stop succeeds");
+    assert!(outcome.workspace_outstanding.is_empty());
+
+    let storage = open_storage(&data);
+    let caller = owner(&served.key);
+    let key = change.key.as_ref().expect("the fixture has a key");
+    let scope = RequestScope::of(&caller, key.as_str()).expect("the fixture key has a scope");
+    let hash = request_hash(&change).expect("the fixture request hashes");
+    let stored = storage
+        .transaction(caller, Lane::Entities, move |unit| {
+            unit.check_request_key(&scope, "task.cancel", &hash, NOW)
+        })
+        .await
+        .expect("the reopened key is readable");
+    let KeyCheck::Replay(payload) = stored else {
+        panic!("the lost reply's key was not committed");
+    };
+    assert_eq!(decoded(&payload).entity.status, TaskStatus::Cancelled);
+    assert_eq!(decoded(&payload).revision.get(), 2);
+    storage.close().await.expect("the reopened fixture closes");
+    drop(storage);
+    assert_work(&data, &served.key, 0, 0, 0);
+}
+
+#[test]
+fn stopping_drains_an_admitted_joined_cancel_after_its_reply_is_dropped() {
+    within(exercise_dropped_cancel);
+}

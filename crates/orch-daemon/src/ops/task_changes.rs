@@ -1,21 +1,31 @@
-//! Task field edits for the inactive joined writer.
+//! Task changes for the inactive joined writer: creation, field edits, the
+//! review decisions, retry and deletion. None of them starts, stops or leases
+//! anything. `task.cancel` ends a run and lives in the engine.
 
 use orch_core::clock::Clock;
-use orch_core::store::{self, Entity, EntityKind, Filter, PageRequest, StoreError, UnitOfWork};
-use orch_domain::{Task, TaskStatus};
+use orch_core::ids::IdGenerator;
+use orch_core::store::{
+    self, Entity, EntityKind, Filter, PageRequest, Principal, StoreError, UnitOfWork,
+};
+use orch_domain::{
+    AWAITING_APPROVAL_LABEL, DomainError, Task, TaskStatus, can_transition, default_config,
+};
 use orch_engine::task_service::UpdateTaskFields;
 use orch_infra::{clock::SystemClock, storage::fs_utils::check_definition_write_size};
 use orch_proto::bounded::Id;
-use orch_proto::error::{ErrorBody, Execution};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::{
     Request,
-    args::{DefinitionInput, MutationKind},
+    args::{DefinitionInput, MutationKind, TaskCreateArgs},
 };
 use orch_proto::v3::revision::{Revision, Versioned};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::authored::{definition_candidate, parse_document, task_authored};
 use super::protocol3::refuse;
+
+const LEASED: &str = "stop or cancel it first";
 
 const AUTHORED: &[&str] = &["title", "description", "priority", "labels"];
 const READ_ONLY: &[&str] = &[
@@ -59,6 +69,12 @@ enum Edit {
     Assign(Id),
     Fields(UpdateTaskFields),
     Definition(DefinitionInput, Result<Value, ErrorBody>),
+    /// Release a task held for approval, else `review → done`.
+    Approve,
+    ReviewComplete,
+    Reject(Option<String>),
+    Retry,
+    Delete,
 }
 
 pub(super) struct LocalTaskChange {
@@ -112,6 +128,14 @@ impl LocalTaskChange {
                     Edit::Definition(args.definition.clone(), document),
                 )
             }
+            Request::TaskApprove(args) => (args.id.clone(), Edit::Approve),
+            Request::TaskReviewComplete(args) => (args.id.clone(), Edit::ReviewComplete),
+            Request::TaskReject(args) => (
+                args.id.clone(),
+                Edit::Reject(args.feedback.clone().map(|value| value.into_inner())),
+            ),
+            Request::TaskRetry(args) => (args.id.clone(), Edit::Retry),
+            Request::TaskDelete(args) => (args.id.clone(), Edit::Delete),
             _ => return None,
         };
         Some(Self { id, edit })
@@ -155,9 +179,47 @@ impl LocalTaskChange {
                 let before = task.clone();
                 update_fields(&mut task, fields)?;
                 if task == before {
-                    return reply(&task, row.revision);
+                    return Ok(reply(&task, row.revision)?);
                 }
                 check_definition_write_size(task.as_ref()).map_err(super::service_error)?;
+            }
+            Edit::Approve => {
+                require_unleased(unit, id)?;
+                if task.status == TaskStatus::Todo && task.awaits_approval() {
+                    task.labels.retain(|label| label != AWAITING_APPROVAL_LABEL);
+                } else {
+                    transition(&mut task, TaskStatus::Done)?;
+                }
+            }
+            Edit::ReviewComplete => {
+                require_unleased(unit, id)?;
+                transition(&mut task, TaskStatus::Done)?;
+            }
+            Edit::Reject(feedback) => {
+                require_unleased(unit, id)?;
+                if task.status != TaskStatus::Review {
+                    return Err(invalid_transition(&task, TaskStatus::Todo).into());
+                }
+                task.status = TaskStatus::Todo;
+                task.attempts = 0;
+                task.feedback = feedback;
+            }
+            Edit::Retry => {
+                require_unleased(unit, id)?;
+                if !matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+                    return Err(invalid_transition(&task, TaskStatus::Todo).into());
+                }
+                task.status = TaskStatus::Todo;
+                task.attempts = 0;
+            }
+            Edit::Delete => {
+                // 1.0 refuses a running task; a standing lease is that too.
+                if task.status == TaskStatus::InProgress || unit.get_lease(id)?.is_some() {
+                    return Err(refuse("Cannot delete a running task. Cancel it first.").into());
+                }
+                unit.delete_retry(id)?;
+                unit.delete(EntityKind::Task, id, row.revision)?;
+                return Ok("null".to_owned());
             }
         }
         task.updated_at = SystemClock.now_iso();
@@ -165,17 +227,18 @@ impl LocalTaskChange {
         let Entity::Task(task) = written.entity else {
             return Err(StoreError::Unrepresentable.into());
         };
-        reply(&task, written.revision)
+        Ok(reply(&task, written.revision)?)
     }
 }
 
-fn reply(task: &Task, revision: store::Revision) -> Result<String, EditError> {
+/// The 1.0 entity with its revision.
+pub(super) fn reply(task: &Task, revision: store::Revision) -> Result<String, StoreError> {
     let revision = Revision::new(revision.get()).ok_or(StoreError::Unrepresentable)?;
     serde_json::to_string(&Versioned {
         entity: task,
         revision,
     })
-    .map_err(|_| StoreError::Unrepresentable.into())
+    .map_err(|_| StoreError::Unrepresentable)
 }
 
 fn local_assignee(unit: &dyn UnitOfWork, assignee: &str) -> Result<Option<String>, EditError> {
@@ -212,6 +275,216 @@ fn local_assignee(unit: &dyn UnitOfWork, assignee: &str) -> Result<Option<String
             .into());
         };
         page.cursor = Some(next);
+    }
+}
+
+/// A standing lease, expired or not, refuses the decision: only cancellation
+/// may act on a task some run still holds.
+fn require_unleased(unit: &dyn UnitOfWork, task: &str) -> Result<(), EditError> {
+    if unit.get_lease(task)?.is_some() {
+        return Err(ErrorBody::new(ErrorCode::Conflict, LEASED, Execution::NotExecuted).into());
+    }
+    Ok(())
+}
+
+/// Admission judged the lease the server knew of. A task caller writes only
+/// while that lease is still the stored one.
+fn require_own_lease(unit: &dyn UnitOfWork) -> Result<(), StoreError> {
+    let Principal::Task {
+        task,
+        run,
+        lineage,
+        epoch,
+        ..
+    } = &unit.caller().principal
+    else {
+        return Ok(());
+    };
+    let held = unit.get_lease(task)?.is_some_and(|lease| {
+        lease.run == *run && lease.lineage == *lineage && lease.epoch == *epoch
+    });
+    if held {
+        Ok(())
+    } else {
+        Err(StoreError::StaleEpoch)
+    }
+}
+
+fn invalid_transition(task: &Task, to: TaskStatus) -> ErrorBody {
+    ErrorBody::from_domain(
+        &DomainError::InvalidTransition {
+            task_id: task.id.clone(),
+            from: task.status,
+            to,
+        },
+        Execution::NotExecuted,
+    )
+}
+
+fn transition(task: &mut Task, to: TaskStatus) -> Result<(), ErrorBody> {
+    if !can_transition(task.status, to) {
+        return Err(invalid_transition(task, to));
+    }
+    task.status = to;
+    Ok(())
+}
+
+/// A stored setting, or `default` when the project never set it.
+pub(super) fn setting<T, E>(unit: &dyn UnitOfWork, name: &str, default: T) -> Result<T, E>
+where
+    T: DeserializeOwned,
+    E: From<StoreError> + From<ErrorBody>,
+{
+    let Some(row) = unit.get(EntityKind::Config, name)? else {
+        return Ok(default);
+    };
+    if let Entity::Config(entry) = row.entity
+        && let Ok(value) = serde_json::from_str(&entry.value)
+    {
+        return Ok(value);
+    }
+    Err(ErrorBody::new(
+        ErrorCode::General,
+        &format!("the stored setting {name} is not valid"),
+        Execution::NotExecuted,
+    )
+    .into())
+}
+
+/// Ids drawn before a creation gives up on a colliding generator.
+const ID_ATTEMPTS: usize = 9;
+
+/// `task.create` inside the local cut.
+pub(super) struct LocalTaskCreate(TaskCreateArgs);
+
+impl LocalTaskCreate {
+    /// `None` for a request outside the cut: attachments, a peer assignee and
+    /// the labels reserved for worker mirrors.
+    pub(super) fn prepare(request: &Request) -> Option<Self> {
+        let Request::TaskCreate(args) = request else {
+            return None;
+        };
+        let attached = args
+            .attachments
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty());
+        let peer = args
+            .assignee
+            .as_ref()
+            .is_some_and(|assignee| assignee.as_str().contains('@'));
+        let reserved = args.labels.as_ref().is_some_and(|labels| {
+            labels.iter().any(|label| {
+                label.as_str().starts_with("remote-ctl:") || label.as_str().starts_with("exec:")
+            })
+        });
+        (!attached && !peer && !reserved).then(|| Self(args.clone()))
+    }
+
+    /// The 1.0 rules in 1.0 order, every fact read in this unit.
+    pub(super) fn apply(
+        self,
+        unit: &mut dyn UnitOfWork,
+        ids: &dyn IdGenerator,
+    ) -> Result<String, EditError> {
+        require_own_lease(unit)?;
+        let args = self.0;
+        let title = args.title.as_str().trim().to_owned();
+        if title.is_empty() {
+            return Err(refuse("Task title is required").into());
+        }
+        let defaults = default_config().defaults.task;
+        let priority = match args.priority {
+            Some(priority) => priority,
+            None => setting::<_, EditError>(unit, "defaults.task.priority", defaults.priority)?,
+        };
+        if !(1..=4).contains(&priority) {
+            return Err(refuse("Priority must be an integer between 1 and 4").into());
+        }
+        let depends_on: Vec<String> = args.depends_on.map_or_else(Vec::new, |list| {
+            list.into_inner()
+                .into_iter()
+                .map(|id| id.into_inner())
+                .collect()
+        });
+        let mut missing = Vec::new();
+        for dependency in &depends_on {
+            if unit.get(EntityKind::Task, dependency)?.is_none() {
+                missing.push(dependency.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(refuse(&format!(
+                "Unknown depends_on task ID(s): {}",
+                missing.join(", ")
+            ))
+            .into());
+        }
+        let assignee = match &args.assignee {
+            Some(assignee) => local_assignee(unit, assignee.as_str())?,
+            None => None,
+        };
+        let max_attempts = match args.max_attempts {
+            Some(attempts) => attempts,
+            None => {
+                setting::<_, EditError>(unit, "defaults.task.max_attempts", defaults.max_attempts)?
+            }
+        };
+        let now = SystemClock.now_iso();
+        let mut task = Task {
+            id: String::new(),
+            title,
+            description: args
+                .description
+                .as_ref()
+                .map_or("", |text| text.as_str().trim())
+                .to_owned(),
+            status: TaskStatus::Todo,
+            priority,
+            assignee,
+            labels: args.labels.map_or_else(Vec::new, |labels| {
+                labels
+                    .into_inner()
+                    .into_iter()
+                    .map(|label| label.into_inner())
+                    .collect()
+            }),
+            depends_on,
+            created_at: now.clone(),
+            updated_at: now,
+            attempts: 0,
+            max_attempts,
+            workspace_mode: args.workspace_mode,
+            workspace: None,
+            proof: None,
+            review_criteria: args.review_criteria.map(|criteria| criteria.into_inner()),
+            review_results: None,
+            scope: args.scope.map(|scope| {
+                scope
+                    .into_inner()
+                    .into_iter()
+                    .map(|path| path.into_inner())
+                    .collect()
+            }),
+            feedback: None,
+            goal_id: args.goal_id.map(|id| id.into_inner()),
+            attachments: None,
+        };
+        // The store refuses a taken id before it writes, so the same unit can
+        // try another.
+        let mut drawn = 0;
+        let written = loop {
+            drawn += 1;
+            task.id = ids.generate("tsk");
+            match unit.create(Entity::Task(Box::new(task.clone()))) {
+                Err(StoreError::AlreadyExists { .. } | StoreError::IdAlias { .. })
+                    if drawn < ID_ATTEMPTS => {}
+                other => break other?,
+            }
+        };
+        let Entity::Task(task) = written.entity else {
+            return Err(StoreError::Unrepresentable.into());
+        };
+        Ok(reply(&task, written.revision)?)
     }
 }
 

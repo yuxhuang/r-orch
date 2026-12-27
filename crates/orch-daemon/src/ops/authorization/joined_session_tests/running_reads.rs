@@ -15,6 +15,7 @@ mod events;
 mod goals;
 mod logs;
 mod messages;
+mod metrics;
 mod registry;
 mod runs;
 mod settings;

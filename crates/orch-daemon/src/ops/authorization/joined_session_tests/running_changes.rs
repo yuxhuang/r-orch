@@ -2,6 +2,7 @@
 //! callback is a fixture, with no production operation or transport attached.
 
 mod agent;
+mod agent_lease_changes;
 
 use std::future::Future;
 use std::path::Path;
@@ -48,6 +49,8 @@ mod messages;
 
 pub(super) mod registry;
 mod settings;
+
+mod tasks;
 
 mod teams;
 

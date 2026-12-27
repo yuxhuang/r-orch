@@ -95,6 +95,10 @@ where
             };
             Change::Apply(args.id.into_inner(), args.definition, document)
         }
+        Request::AgentEnable(args) => Change::Status(args.id.into_inner(), AgentStatus::Idle),
+        Request::AgentDisable(args) => Change::Status(args.id.into_inner(), AgentStatus::Disabled),
+        Request::AgentAutonomous(args) => Change::Autonomous(args.id.into_inner(), args.enabled),
+        Request::AgentRemove(args) => Change::Remove(args.id.into_inner()),
         _ => return Err(invalid("this operation is not an agent edit")),
     };
     let (refusal, mut refused) = tokio::sync::oneshot::channel();
@@ -126,6 +130,9 @@ enum Change {
     Create(AgentCreateArgs),
     Update(AgentUpdateFieldsArgs),
     Apply(String, DefinitionInput, Result<Value, ErrorBody>),
+    Status(String, AgentStatus),
+    Autonomous(String, Option<bool>),
+    Remove(String),
 }
 
 impl Change {
@@ -137,7 +144,94 @@ impl Change {
                 reject_remote_id(&id)?;
                 apply_definition(unit, &id, &definition, &document?, expected)
             }
+            Self::Status(id, status) => set_status(unit, &id, expected, status),
+            Self::Autonomous(id, enabled) => set_autonomous(unit, &id, expected, enabled),
+            Self::Remove(id) => remove(unit, &id, expected),
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::ops::authorization) fn standalone_lease_change(
+    request: &RequestFrame3,
+) -> impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static {
+    let expected = request.expected_revision;
+    let change = match request.req.clone() {
+        Request::AgentEnable(args) => Change::Status(args.id.into_inner(), AgentStatus::Idle),
+        Request::AgentDisable(args) => Change::Status(args.id.into_inner(), AgentStatus::Disabled),
+        Request::AgentAutonomous(args) => Change::Autonomous(args.id.into_inner(), args.enabled),
+        Request::AgentRemove(args) => Change::Remove(args.id.into_inner()),
+        _ => panic!("the standalone comparator requires a lease-aware agent operation"),
+    };
+    move |unit| match change.apply(unit, expected) {
+        Ok(reply) => Ok(reply),
+        Err(ChangeError::Storage(error)) => Err(error),
+        Err(ChangeError::Refused(error)) => panic!("the fixture operation was refused: {error:?}"),
+    }
+}
+
+fn set_status(
+    unit: &mut dyn UnitOfWork,
+    id: &str,
+    expected: Option<Revision>,
+    status: AgentStatus,
+) -> ChangeResult<String> {
+    reject_remote_id(id)?;
+    let (mut agent, revision) = current(unit, id, expected)?;
+    if unit.get_agent_lease(id)?.is_some() {
+        return Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "Agent has a standing lease. Stop it first.",
+            Execution::NotExecuted,
+        )
+        .into());
+    }
+    if agent.status == status && agent.current_task.is_none() {
+        return encode_versioned(agent, revision);
+    }
+    agent.current_task = None;
+    agent.status = status;
+    encode_updated(unit.update(Entity::Agent(agent), revision)?)
+}
+
+fn set_autonomous(
+    unit: &mut dyn UnitOfWork,
+    id: &str,
+    expected: Option<Revision>,
+    enabled: Option<bool>,
+) -> ChangeResult<String> {
+    reject_remote_id(id)?;
+    let (mut agent, revision) = current(unit, id, expected)?;
+    agent.autonomous = Some(enabled.unwrap_or(!agent.autonomous.unwrap_or(false)));
+    encode_updated(unit.update(Entity::Agent(agent), revision)?)
+}
+
+fn remove(unit: &mut dyn UnitOfWork, id: &str, expected: Option<Revision>) -> ChangeResult<String> {
+    reject_remote_id(id)?;
+    let (_, revision) = current(unit, id, expected)?;
+    if unit.get_agent_lease(id)?.is_some() {
+        return Err(invalid("Cannot remove a running agent. Stop it first.").into());
+    }
+    unit.delete(EntityKind::Agent, id, revision)?;
+    Ok("null".into())
+}
+
+fn encode_updated(row: Record) -> ChangeResult<String> {
+    let Entity::Agent(agent) = row.entity else {
+        return Err(StoreError::Unrepresentable.into());
+    };
+    encode_versioned(agent, row.revision)
+}
+
+fn encode_versioned(agent: Box<Agent>, revision: store::Revision) -> ChangeResult<String> {
+    serde_json::to_string(&versioned(agent, revision))
+        .map_err(|_| StoreError::Unrepresentable.into())
+}
+
+fn versioned(agent: Box<Agent>, revision: store::Revision) -> Versioned<Box<Agent>> {
+    Versioned {
+        entity: agent,
+        revision: Revision::new(revision.get()).expect("stored revisions are positive"),
     }
 }
 
@@ -500,20 +594,7 @@ fn project_config(unit: &dyn UnitOfWork) -> ChangeResult<OrchestratorConfig> {
 }
 
 fn setting<T: DeserializeOwned>(unit: &dyn UnitOfWork, name: &str, default: T) -> ChangeResult<T> {
-    let Some(row) = unit.get(EntityKind::Config, name)? else {
-        return Ok(default);
-    };
-    if let Entity::Config(entry) = row.entity
-        && let Ok(value) = serde_json::from_str(&entry.value)
-    {
-        return Ok(value);
-    }
-    Err(ErrorBody::new(
-        ErrorCode::General,
-        &format!("the stored setting {name} is not valid"),
-        Execution::NotExecuted,
-    )
-    .into())
+    crate::ops::task_changes::setting(unit, name, default)
 }
 
 #[derive(Serialize)]
@@ -535,10 +616,7 @@ fn encode_reply(
     diagnostics: Vec<AgentDiagnostic>,
 ) -> ChangeResult<String> {
     let reply = AgentReply {
-        agent: Versioned {
-            entity: agent,
-            revision: Revision::new(revision.get()).expect("stored revisions are positive"),
-        },
+        agent: versioned(agent, revision),
         diagnostics: diagnostics
             .into_iter()
             .map(|diagnostic| results::AgentDiagnostic {
