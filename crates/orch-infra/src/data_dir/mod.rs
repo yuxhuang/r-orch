@@ -9,6 +9,7 @@ pub mod destination;
 pub(crate) mod init;
 pub mod paths;
 pub mod spool;
+pub mod staging;
 pub mod stop_record;
 #[allow(dead_code, reason = "T23 stopped command wiring remains held")]
 pub(crate) mod stopped;
