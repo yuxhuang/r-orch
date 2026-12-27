@@ -1,0 +1,1 @@
+Add an inactive client lookup of the 1.1 project pointer `.orch-project`, which reads it without following a link, takes the explicit socket and project root first and tells a 1.0 project that still needs `orch import` from a refused pointer; nothing calls it yet, so clients still find projects as before.
