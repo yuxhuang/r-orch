@@ -3,6 +3,7 @@
 
 mod agent;
 mod agent_lease_changes;
+mod attention;
 
 use std::future::Future;
 use std::path::Path;

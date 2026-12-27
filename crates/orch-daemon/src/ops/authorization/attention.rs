@@ -1,5 +1,5 @@
-//! Inactive `attention.list` and `attention.get` session binding (T19, R52–R54):
-//! neither operation is registered and no connection reaches this.
+//! Inactive attention session binding (T19, R52–R54). The list, get and
+//! acknowledgement operations have no registered transport route.
 //!
 //! It adds no rule of its own. The session entry decides under
 //! [`DaemonOperation::ReadAttentionList`] or
@@ -9,13 +9,23 @@
 
 use std::future::Future;
 
+#[cfg(target_os = "linux")]
+use orch_core::store::WriteWork;
 use orch_core::store::{self, Caller, Principal};
 use orch_engine::NativeReadError;
+#[cfg(target_os = "linux")]
+use orch_infra::sqlite::WriteAttempt;
 use orch_proto::error::ErrorBody;
+#[cfg(target_os = "linux")]
+use orch_proto::v3::attention::AttentionAckFrame;
 use orch_proto::v3::attention::{AttentionFrame, AttentionRequest};
 
+#[cfg(target_os = "linux")]
+use super::joined_changes::attention::acknowledge;
 use super::session::{Authenticated, Served, enter};
 use super::{Authority, DaemonOperation, Subject};
+#[cfg(target_os = "linux")]
+use crate::ops::protocol3::Executed;
 use crate::ops::read_reply::ReadReply;
 use crate::ops::{OpContext, attention};
 
@@ -25,7 +35,7 @@ mod tests;
 /// The owner the schema seeds and the importer writes as.
 const LOCAL_OWNER: &str = "local_owner";
 
-/// The attention read authority of one connection. It is bound when it is made,
+/// The attention authority of one checked local connection. It is bound when it is made,
 /// holds no lease and cannot be bound again.
 pub(crate) struct AttentionBinding {
     authenticated: Option<Authenticated>,
@@ -98,6 +108,35 @@ impl AttentionBinding {
                 .await
             }
         }
+    }
+
+    /// Inactive acknowledgement. The caller supplies the served facts and
+    /// writer only after binding a checked local connection.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn ack<F>(
+        &self,
+        project: &str,
+        connection: &OpContext,
+        request: AttentionAckFrame,
+        now_ms: i64,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let served = Served {
+            project,
+            lease: None,
+            now_ms,
+        };
+        acknowledge(
+            &served,
+            connection,
+            self.authenticated.as_ref(),
+            request,
+            write,
+        )
+        .await
     }
 
     /// `open` runs once for an admitted call, with the authority the matrix
