@@ -2152,7 +2152,8 @@ async fn execute(
                 let collector = match &retainer {
                     Some(retainer) => retainer(&deps.caller, &prepared.lease, numbers.last())?,
                     None => Collector::new(numbers),
-                };
+                }
+                .publish_to(deps.events.clone());
                 *prepared_collector.lock().unwrap_or_else(|e| e.into_inner()) = collector;
                 let workspace = deps
                     .workspace

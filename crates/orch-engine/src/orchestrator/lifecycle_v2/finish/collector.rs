@@ -2,14 +2,20 @@
 //!
 //! R37 reaches the same inventory through [`Collector::share`] and keeps the
 //! order seal, confirmed settlement, release (E534). One flush runs at a time,
-//! and the next one starts at what it confirmed.
+//! and the next one starts at what it confirmed. What the followers are sent
+//! has a position of its own, which moves only as stored rows are read back.
 use super::*;
-use crate::orchestrator::collect::custody::CustodyInventory;
+use crate::events::EventBus;
 use crate::orchestrator::lifecycle_v2::start::same_lease;
+use crate::orchestrator::{
+    MAX_BUS_DATA_LEN,
+    collect::{custody::CustodyInventory, serialize_event_data},
+};
 use crate::run_events::RunEventSequence;
 use orch_core::store::{
     CommitEvidence, ReadSnapshot, StorageExt, events::SequencedEvent, leases::Lease,
 };
+use orch_domain::RunEventType;
 use std::{
     collections::VecDeque,
     sync::{
@@ -20,12 +26,17 @@ use std::{
 };
 
 const CAPACITY: usize = 256;
+/// The longest that one attempt to send output to the followers may take, its
+/// wait for a reader included. It runs under the flush turn, and a finish's
+/// drain under the finish owner's serial lock.
+const PUBLISH_BUDGET: Duration = Duration::from_secs(1);
 /// The greatest number that storage holds.
 const MAX_SEQUENCE: u64 = i64::MAX as u64;
 
 pub(in crate::orchestrator::lifecycle_v2) struct Collector {
     held: Arc<Mutex<Held>>,
-    /// Held by a flush from its first read of `held` to its confirmation.
+    /// Held by a flush from its first read of `held` to its confirmation and
+    /// its attempt to send.
     turn: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     sample_hook: Arc<Mutex<Option<SampleHook>>>,
@@ -39,6 +50,11 @@ struct Held {
     began: u64,
     /// Every number up to here has its row or its gap in storage.
     settled: u64,
+    /// Every number up to here was read back and sent to the followers, or
+    /// left them nothing to read. Never above `settled`.
+    published: u64,
+    /// The followers' bus.
+    output: Option<Arc<EventBus>>,
     intake: Intake,
     /// SQLite's initial inventory, kept through any unconfirmed settlement.
     claim: Option<Claim>,
@@ -124,6 +140,47 @@ impl Held {
             self.offered = None;
         }
         self.rows.retain(|row| row.seq > end);
+    }
+    /// [`Self::confirm`] for a gap alone, which no follower is ever sent.
+    fn confirm_gap(&mut self, end: u64) {
+        let sent = self.published == self.settled;
+        self.confirm(end);
+        if sent {
+            self.published = end;
+        }
+    }
+    /// No attempt follows for the lines not sent yet, so the followers are told
+    /// to read storage themselves.
+    fn hand_over(&mut self) {
+        if let Some(bus) = &self.output
+            && self.published < self.settled
+        {
+            read_again(bus);
+        }
+        self.published = self.settled;
+    }
+}
+/// A release route ends with a settlement and no drain: the last handle that
+/// goes is the last that could have sent.
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.hand_over();
+    }
+}
+/// Tell followers that live output is incomplete, with the marker they already
+/// act on: the daemon answers a commit whose stores are unknown with a
+/// resynchronisation, and its subscribers read again from storage.
+fn read_again(bus: &EventBus) {
+    let boundary = bus.operation_boundary();
+    match tokio::runtime::Handle::try_current() {
+        // Not awaited: the caller may hold the project's operation permit,
+        // which this waits for.
+        Ok(runtime) => {
+            runtime.spawn(async move {
+                boundary.run(true, async {}).await;
+            });
+        }
+        Err(_) => tracing::warn!("followers could not be told to read run output again"),
     }
 }
 /// The cut of one release attempt, ended by what storage holds. Dropped
@@ -281,6 +338,8 @@ impl Collector {
             held: Arc::new(Mutex::new(Held {
                 began: high,
                 settled: high,
+                published: high,
+                output: None,
                 intake: Intake::Open,
                 claim,
                 numbers,
@@ -292,6 +351,12 @@ impl Collector {
             sample_hook: Arc::default(),
         }
     }
+    /// Set before the collector takes its first line.
+    pub(in crate::orchestrator::lifecycle_v2) fn publish_to(self, events: Arc<EventBus>) -> Self {
+        self.held().output = Some(events);
+        self
+    }
+
     /// Another handle on the same inventory, for the release route.
     pub(in crate::orchestrator::lifecycle_v2) fn share(&self) -> Self {
         Self {
@@ -473,16 +538,24 @@ impl Collector {
         let (collector, caller, lease) = (self.share(), caller.clone(), lease.clone());
         joined(tokio::spawn(async move {
             let _turn = collector.turn.lock().await;
-            if !collector
-                .resolve_sample(storage.as_ref(), &caller, &lease)
-                .await?
-            {
-                return Err(StoreError::StaleEpoch);
+            let settled = async {
+                if !collector
+                    .resolve_sample(storage.as_ref(), &caller, &lease)
+                    .await?
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                match collector.account(storage.as_ref(), &caller, &lease).await {
+                    Err(StoreError::StaleEpoch) => {
+                        Err(refused(storage.as_ref(), caller.clone(), lease.clone()).await)
+                    }
+                    settled => settled,
+                }
             }
-            match collector.account(storage.as_ref(), &caller, &lease).await {
-                Err(StoreError::StaleEpoch) => Err(refused(storage.as_ref(), caller, lease).await),
-                settled => settled,
-            }
+            .await;
+            // Also after a failure or a release: earlier rows may still wait.
+            collector.publish(storage.as_ref(), &caller, &lease).await;
+            settled
         }))
         .await
     }
@@ -501,7 +574,7 @@ impl Collector {
             };
             let gap = vec![(after, dropped)];
             put(storage, caller, run, lineage, epoch, Vec::new(), gap).await?;
-            self.held().confirm(after + dropped);
+            self.held().confirm_gap(after + dropped);
         }
         Ok(())
     }
@@ -556,6 +629,71 @@ impl Collector {
         Ok(gaps)
     }
 
+    /// Send the followers what storage holds and they have not had. The caller
+    /// holds `turn`, so shared handles send each line once and in order. A
+    /// refused read or a spent budget leaves the rest for the next attempt, and
+    /// a line is only ever taken from its stored row, never from memory.
+    async fn publish(&self, storage: &dyn Storage, caller: &Caller, lease: &Lease) {
+        let bus = {
+            let held = self.held();
+            if held.published >= held.settled {
+                return;
+            }
+            held.output.clone()
+        };
+        let Some(bus) = bus else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + PUBLISH_BUDGET;
+        // How far it got says what it did, so its own answer adds nothing.
+        let _ =
+            tokio::time::timeout_at(deadline, self.send(&bus, storage, caller, lease, deadline))
+                .await;
+        let held = self.held();
+        if held.published < held.settled {
+            tracing::warn!(run = %lease.run, after = held.published, last = held.settled, "committed run output has not all been read for followers");
+        }
+    }
+
+    /// Storage masks on append and the first stored bytes win. Gaps have no row
+    /// and are never output. Nothing is awaited between sending a line and
+    /// recording it as sent, so a dropped attempt repeats none.
+    async fn send(
+        &self,
+        bus: &EventBus,
+        storage: &dyn Storage,
+        caller: &Caller,
+        lease: &Lease,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let view = storage.read(caller.clone()).await?;
+        // A read that answers at once never yields to the timer above.
+        while tokio::time::Instant::now() < deadline {
+            let (after, last) = {
+                let held = self.held();
+                (held.published, held.settled)
+            };
+            if after >= last {
+                break;
+            }
+            // Materialize one payload at a time, including when it lives in a blob.
+            let row = view.read_events(&lease.run, after, 1).await?.pop();
+            let Some(row) = row.filter(|row| row.seq <= last) else {
+                self.held().published = last;
+                break;
+            };
+            if let Some(data) = output_text(&row.event) {
+                bus.emit(OrchestratorEvent::AgentOutput {
+                    run_id: lease.run.clone(),
+                    agent_id: lease.agent.clone(),
+                    data,
+                });
+            }
+            self.held().published = row.seq;
+        }
+        Ok(())
+    }
+
     /// An earlier release lost its answer. Before another owner accounts for
     /// these lines, find out whether its sample went to storage with the lease.
     async fn resolve_sample(
@@ -598,7 +736,22 @@ impl Collector {
             epoch: record.epoch,
             expires_at: 0, // Only the identity participates in readback.
         };
-        let answer = self.resolve_sample(storage, &caller, &lease).await;
+        let drained = self.account_finish(storage, &caller, &lease, record).await;
+        // The final drain is the last attempt to send.
+        self.publish(storage, &caller, &lease).await;
+        self.held().hand_over();
+        drained
+    }
+
+    /// The accounting of [`Self::drain`], whose caller holds `turn`.
+    async fn account_finish(
+        &self,
+        storage: &dyn Storage,
+        caller: &Caller,
+        lease: &Lease,
+        record: &mut FinishRecord,
+    ) -> bool {
+        let answer = self.resolve_sample(storage, caller, lease).await;
         let (began, last, high, has_tail) = {
             let held = self.held();
             (held.began, held.last(), held.high(), held.claim.is_some())
@@ -620,7 +773,7 @@ impl Collector {
         if let Err(error) = self.write_claim().await {
             return matches!(error, StoreError::StaleEpoch)
                 && matches!(
-                    refused(storage, caller, lease).await,
+                    refused(storage, caller.clone(), lease.clone()).await,
                     StoreError::StaleEpoch
                 );
         }
@@ -628,7 +781,7 @@ impl Collector {
         let mut delay = Duration::from_millis(25);
         let written = loop {
             let result = self
-                .write_port(storage, &caller, &lease.run, &lease.lineage, lease.epoch)
+                .write_port(storage, caller, &lease.run, &lease.lineage, lease.epoch)
                 .await;
             if !has_tail
                 || !result.as_ref().is_err_and(|error| {
@@ -662,6 +815,14 @@ impl Collector {
         true
     }
 }
+fn output_text(event: &orch_domain::RunEvent) -> Option<String> {
+    matches!(
+        event.event_type,
+        RunEventType::AgentOutput | RunEventType::ToolCall
+    )
+    .then(|| serialize_event_data(&event.data, MAX_BUS_DATA_LEN))
+}
+
 /// The answer of a task that owns a write.
 pub(in crate::orchestrator::lifecycle_v2) async fn joined<T>(
     task: tokio::task::JoinHandle<Result<T>>,
@@ -815,3 +976,560 @@ impl CommitEvidence for CollectorEvidence {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod output_tests {
+    use super::super::{owner_tests::synthetic_sqlite, tests::seed};
+    use super::*;
+    use crate::container::commit::Publication;
+
+    fn output(data: serde_json::Value) -> orch_domain::RunEvent {
+        orch_domain::RunEvent {
+            timestamp: "2026-01-01T00:00:00.000Z".into(),
+            event_type: RunEventType::AgentOutput,
+            data,
+        }
+    }
+
+    fn fixture_lease(record: &FinishRecord) -> (Caller, Lease) {
+        (
+            Caller {
+                project: record.project.clone(),
+                principal: Principal::Owner {
+                    identity: "daemon".into(),
+                },
+            },
+            Lease {
+                task: record.task.clone(),
+                agent: record.agent.clone(),
+                run: record.run.clone(),
+                lineage: record.lineage.clone(),
+                epoch: record.epoch,
+                expires_at: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn committed_output_uses_the_existing_character_limit() {
+        let exact = "é".repeat(MAX_BUS_DATA_LEN);
+        let longer = format!("{exact}界");
+        assert_eq!(
+            output_text(&output(serde_json::json!(exact))),
+            Some(exact.clone())
+        );
+        assert_eq!(
+            output_text(&output(serde_json::json!(longer))),
+            Some(format!("{exact}…"))
+        );
+        let mut other = output(serde_json::json!("terminal event"));
+        other.event_type = RunEventType::Done;
+        assert_eq!(output_text(&other), None);
+    }
+
+    /// Take every reader, as a busy daemon would. A test build waits longer
+    /// than production for one, so stop at the first read that does not answer.
+    async fn occupy_readers(storage: &dyn Storage, caller: &Caller) -> Vec<Box<dyn ReadSnapshot>> {
+        let mut held = Vec::new();
+        while let Ok(Ok(view)) =
+            tokio::time::timeout(Duration::from_millis(300), storage.read(caller.clone())).await
+        {
+            held.push(view);
+            assert!(held.len() < 64, "the read pool must fill at some point");
+        }
+        held
+    }
+
+    /// Every commit the bus publishes, as "the changed stores are unknown".
+    /// The daemon answers `true` with its resynchronisation marker.
+    fn commits(bus: &EventBus) -> Arc<Mutex<Vec<bool>>> {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        bus.operation_boundary()
+            .set_publisher(Some(Arc::new(move |publication| {
+                if let Publication::Commit(record) = publication {
+                    sink.lock()
+                        .expect("record a commit")
+                        .push(record.store_set_uncertain);
+                }
+            })));
+        seen
+    }
+
+    /// The signal is not awaited by its sender, so give its task a turn.
+    async fn published_commits(seen: &Mutex<Vec<bool>>) -> Vec<bool> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        seen.lock().expect("read the commits").clone()
+    }
+
+    fn texts(events: &[Arc<OrchestratorEvent>]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match event.as_ref() {
+                OrchestratorEvent::AgentOutput { data, .. } => data.clone(),
+                other => panic!("only output may follow: {other:?}"),
+            })
+            .collect()
+    }
+
+    async fn stored_texts(storage: &dyn Storage, caller: &Caller, run: &str) -> Vec<String> {
+        let view = storage.read(caller.clone()).await.expect("open a snapshot");
+        view.read_events(run, 0, 16)
+            .await
+            .expect("read the stored rows")
+            .iter()
+            .filter_map(|row| output_text(&row.event))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_refused_read_leaves_the_interval_for_the_next_settlement() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let resyncs = commits(&bus);
+        let mut follower = bus.subscribe();
+        let mut collector = Collector::default().publish_to(bus);
+        let shared = collector.share();
+        let storage: Arc<dyn Storage> = Arc::new(sql.clone());
+
+        collector
+            .push(output(
+                serde_json::json!({"api_token": "invented", "text": "first"}),
+            ))
+            .expect("number the first line");
+        sql.fail_next_read();
+        shared
+            .settle(storage.clone(), &caller, &lease)
+            .await
+            .expect("the write does not depend on a reader");
+        assert!(!sql.read_fault_pending(), "the readback was refused");
+        assert!(
+            follower.try_drain().is_empty(),
+            "a line that was not read back is not shown, from memory either"
+        );
+        assert_eq!(stored_texts(&sql, &caller, &lease.run).await.len(), 1);
+
+        collector
+            .push(output(serde_json::json!("second")))
+            .expect("number the second line");
+        collector
+            .settle(storage.clone(), &caller, &lease)
+            .await
+            .expect("settle the second line");
+        let sent = texts(&follower.try_drain());
+        assert_eq!(sent, stored_texts(&sql, &caller, &lease.run).await);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains("[redacted]") && !sent[0].contains("invented"));
+        assert_eq!(sent[1], "second");
+
+        shared
+            .settle(storage, &caller, &lease)
+            .await
+            .expect("repeat the settlement");
+        assert!(follower.try_drain().is_empty());
+        drop((collector, shared));
+        assert!(
+            published_commits(&resyncs).await.is_empty(),
+            "everything was sent, so nobody has to read again"
+        );
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn the_final_drain_sends_from_the_refused_position_across_a_gap() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let mut record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let resyncs = commits(&bus);
+        let mut follower = bus.subscribe();
+        let mut collector = Collector::default().publish_to(bus);
+        let storage: Arc<dyn Storage> = Arc::new(sql.clone());
+
+        collector
+            .push(output(serde_json::json!("before the cut")))
+            .expect("number the first line");
+        sql.fail_next_read();
+        collector
+            .settle(storage.clone(), &caller, &lease)
+            .await
+            .expect("settle the first line");
+        assert!(!sql.read_fault_pending(), "the readback was refused");
+        let cut = collector.cut();
+        assert_eq!(
+            collector
+                .keep(output(serde_json::json!("behind the cut")))
+                .expect("count the line behind the cut"),
+            None
+        );
+        sql.fail_next_read();
+        collector
+            .settle(storage, &caller, &lease)
+            .await
+            .expect("settle the counted gap");
+        assert!(!sql.read_fault_pending(), "the readback was refused again");
+        cut.give_up();
+        collector
+            .push(output(serde_json::json!("after the gap")))
+            .expect("number the third line");
+        assert!(follower.try_drain().is_empty());
+
+        assert!(collector.drain(&sql, caller.clone(), &mut record).await);
+        assert_eq!(
+            texts(&follower.try_drain()),
+            ["before the cut", "after the gap"]
+        );
+        assert!(published_commits(&resyncs).await.is_empty());
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_publication_resumes_with_the_unsent_suffix() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let mut follower = bus.subscribe();
+        // The first line's handler outlasts what one attempt may take.
+        let slow = AtomicBool::new(true);
+        let _listener = bus.on_any(move |_| {
+            if slow.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(PUBLISH_BUDGET + Duration::from_millis(100));
+            }
+        });
+        let mut collector = Collector::default().publish_to(bus);
+        let storage: Arc<dyn Storage> = Arc::new(sql.clone());
+        for line in ["one", "two", "three"] {
+            collector
+                .push(output(serde_json::json!(line)))
+                .expect("number a line");
+        }
+
+        collector
+            .settle(storage.clone(), &caller, &lease)
+            .await
+            .expect("settle the three lines");
+        assert_eq!(texts(&follower.try_drain()), ["one"]);
+        collector
+            .settle(storage.clone(), &caller, &lease)
+            .await
+            .expect("settle again with nothing new");
+        assert_eq!(texts(&follower.try_drain()), ["two", "three"]);
+        collector
+            .settle(storage, &caller, &lease)
+            .await
+            .expect("repeat the settlement");
+        assert!(follower.try_drain().is_empty());
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn a_refused_final_drain_tells_followers_to_read_again() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let mut record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let resyncs = commits(&bus);
+        let mut follower = bus.subscribe();
+        let mut collector = Collector::default().publish_to(bus);
+        let shared = collector.share();
+        collector
+            .push(output(serde_json::json!("never read back")))
+            .expect("number the line");
+
+        sql.fail_next_read();
+        assert!(collector.drain(&sql, caller.clone(), &mut record).await);
+        assert!(!sql.read_fault_pending(), "the readback was refused");
+        assert!(follower.try_drain().is_empty());
+        assert_eq!(published_commits(&resyncs).await, [true]);
+        drop(shared);
+        assert_eq!(
+            published_commits(&resyncs).await,
+            [true],
+            "the followers are told once"
+        );
+        assert_eq!(
+            stored_texts(&sql, &caller, &lease.run).await,
+            ["never read back"]
+        );
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn a_gap_with_nothing_unsent_before_it_asks_for_no_read() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let resyncs = commits(&bus);
+        let mut collector = Collector::default().publish_to(bus);
+
+        let cut = collector.cut();
+        assert_eq!(
+            collector
+                .keep(output(serde_json::json!("behind the cut")))
+                .expect("count the line behind the cut"),
+            None
+        );
+        sql.fail_next_read();
+        collector
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("settle the counted gap");
+        assert!(sql.read_fault_pending(), "no reader was asked for");
+        cut.release();
+        drop(collector);
+        assert!(published_commits(&resyncs).await.is_empty());
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    /// A release route ends with a settlement and no drain.
+    #[tokio::test]
+    async fn a_released_run_with_unsent_lines_tells_followers_when_its_last_handle_goes() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let resyncs = commits(&bus);
+        let mut follower = bus.subscribe();
+        let mut collector = Collector::default().publish_to(bus);
+        collector
+            .push(output(serde_json::json!("never read back")))
+            .expect("number the line");
+
+        sql.fail_next_read();
+        let cut = collector.cut();
+        collector
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("settle before the release");
+        assert!(!sql.read_fault_pending(), "the readback was refused");
+        cut.release();
+        assert!(
+            published_commits(&resyncs).await.is_empty(),
+            "a handle still stands, so a later attempt may send the line"
+        );
+        drop(collector);
+        assert_eq!(published_commits(&resyncs).await, [true]);
+        assert!(follower.try_drain().is_empty());
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn a_released_run_is_still_read_back_by_its_drain() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let mut record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let resyncs = commits(&bus);
+        let mut follower = bus.subscribe();
+        let mut collector = Collector::default().publish_to(bus);
+        collector
+            .push(output(serde_json::json!("sent after the release")))
+            .expect("number the line");
+
+        sql.fail_next_read();
+        let cut = collector.cut();
+        collector
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("settle before the release");
+        assert!(!sql.read_fault_pending(), "the readback was refused");
+        cut.release();
+        assert!(collector.drain(&sql, caller.clone(), &mut record).await);
+        assert_eq!(texts(&follower.try_drain()), ["sent after the release"]);
+        assert!(published_commits(&resyncs).await.is_empty());
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    /// Real admission: every reader is taken. A row above the inline text
+    /// limit, over the retained writer.
+    #[tokio::test]
+    async fn a_large_row_is_still_masked_and_clipped_after_a_refused_read() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let mut follower = bus.subscribe();
+        let make_collector = crate::orchestrator::lifecycle_v2::assembly::retainer(sql.clone());
+        let mut collector = make_collector(&caller, &lease, 0)
+            .expect("claim retained output")
+            .publish_to(bus);
+        let storage: Arc<dyn Storage> = Arc::new(sql.clone());
+        collector
+            .push(output(serde_json::json!({
+                "api_token": "invented",
+                "text": "é".repeat(70_000),
+            })))
+            .expect("number retained output");
+
+        let readers = occupy_readers(&sql, &caller).await;
+        // The attempt gives up after its budget, whatever the pool would wait.
+        tokio::time::timeout(
+            PUBLISH_BUDGET * 3,
+            collector.settle(storage.clone(), &caller, &lease),
+        )
+        .await
+        .expect("a busy read pool does not hold the settlement")
+        .expect("settle retained output");
+        assert!(follower.try_drain().is_empty());
+        drop(readers);
+        collector
+            .settle(storage, &caller, &lease)
+            .await
+            .expect("settle again with nothing new");
+
+        let sent = texts(&follower.try_drain());
+        assert_eq!(sent, stored_texts(&sql, &caller, &lease.run).await);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].chars().count(), MAX_BUS_DATA_LEN + 1);
+        assert!(sent[0].contains("[redacted]") && !sent[0].contains("invented"));
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn hosted_retained_output_follows_the_confirmed_rows_once() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let mut record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let mut follower = bus.subscribe();
+        let make_collector = crate::orchestrator::lifecycle_v2::assembly::retainer(sql.clone());
+        let mut collector = make_collector(&caller, &lease, 0)
+            .expect("claim retained output")
+            .publish_to(bus);
+        let shared = collector.share();
+        let invented = "synthetic".repeat(2);
+        collector
+            .push(output(
+                serde_json::json!({"api_token": invented, "text": "first"}),
+            ))
+            .expect("number retained output");
+        assert!(follower.try_drain().is_empty());
+        shared
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("settle retained output from the release route");
+        let initial = follower.try_drain();
+        let [event] = &initial[..] else {
+            panic!("the follower must see the retained row once");
+        };
+        let view = sql
+            .read(caller.clone())
+            .await
+            .expect("open committed snapshot");
+        let rows = view
+            .read_events(&lease.run, 0, 2)
+            .await
+            .expect("read the committed row");
+        let [row] = &rows[..] else {
+            panic!("one retained row must be committed");
+        };
+        assert_eq!(row.event.data["api_token"], "[redacted]");
+        assert!(matches!(
+            event.as_ref(),
+            OrchestratorEvent::AgentOutput { run_id, agent_id, data }
+                if run_id == &lease.run && agent_id == &lease.agent
+                    && data == &row.event.data.to_string()
+        ));
+        drop(view);
+
+        let cut = shared.cut();
+        assert_eq!(
+            collector
+                .keep(output(serde_json::json!("behind the cut")))
+                .expect("count the line behind the cut"),
+            None
+        );
+        shared
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("settle the counted gap");
+        cut.give_up();
+        let exact = "é".repeat(MAX_BUS_DATA_LEN);
+        collector
+            .push(output(serde_json::json!(format!("{exact}界"))))
+            .expect("number port tail output");
+        assert!(follower.try_drain().is_empty());
+        assert!(collector.drain(&sql, caller.clone(), &mut record).await);
+        let tail = follower.try_drain();
+        let [event] = &tail[..] else {
+            panic!("the follower must see just the new output row");
+        };
+        let view = sql.read(caller.clone()).await.expect("open tail snapshot");
+        let rows = view.read_events(&lease.run, 1, 2).await.expect("read tail");
+        let [row] = &rows[..] else {
+            panic!("the cut must leave a gap and one later row");
+        };
+        assert_eq!(row.seq, 3);
+        assert_eq!(row.event.data, format!("{exact}界"));
+        assert!(matches!(
+            event.as_ref(),
+            OrchestratorEvent::AgentOutput { data, .. } if data == &format!("{exact}…")
+        ));
+        drop(view);
+        shared
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("repeat the settlement after final drain");
+        assert!(follower.try_drain().is_empty());
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    #[tokio::test]
+    async fn hosted_port_publication_distinguishes_unknown_commit_from_rollback() {
+        use super::super::CommitFault;
+
+        for fault in [
+            CommitFault::RolledBackUnknown,
+            CommitFault::CommittedUnknown,
+        ] {
+            let (_root, _data, sql, control) = synthetic_sqlite();
+            let record = seed(&sql).await;
+            let (caller, lease) = fixture_lease(&record);
+            let bus = Arc::new(EventBus::new());
+            let mut follower = bus.subscribe();
+            let mut collector = Collector::default().publish_to(bus);
+            collector
+                .push(output(serde_json::json!("synthetic output")))
+                .expect("number output");
+            control.arm(fault).expect("arm the next writer commit");
+            let settled = collector
+                .settle(Arc::new(sql.clone()), &caller, &lease)
+                .await;
+            let view = sql
+                .read(caller.clone())
+                .await
+                .expect("open committed snapshot");
+            let rows = view
+                .read_events(&lease.run, 0, 1)
+                .await
+                .expect("read output");
+            let observed = follower.try_drain();
+            if fault == CommitFault::RolledBackUnknown {
+                settled.expect_err("the attempted event commit rolled back");
+                assert!(rows.is_empty());
+                assert!(observed.is_empty());
+                drop(view);
+                collector
+                    .settle(Arc::new(sql.clone()), &caller, &lease)
+                    .await
+                    .expect("retry the rolled back event");
+                assert_eq!(follower.try_drain().len(), 1);
+            } else {
+                settled.expect("commit evidence confirms the stored event");
+                assert_eq!(rows.len(), 1);
+                assert_eq!(observed.len(), 1);
+                drop(view);
+            }
+            collector
+                .settle(Arc::new(sql.clone()), &caller, &lease)
+                .await
+                .expect("confirm the already settled interval");
+            assert!(follower.try_drain().is_empty());
+            sql.close().await.expect("close synthetic SQLite");
+        }
+    }
+}
