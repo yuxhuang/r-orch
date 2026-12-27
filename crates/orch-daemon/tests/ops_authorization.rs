@@ -244,6 +244,8 @@ const DAEMON_OPERATIONS: &[(DaemonOperation, bool)] = &[
     (DaemonOperation::RecordEventGap, false),
     (DaemonOperation::PruneEvents, false),
     (DaemonOperation::ReadMetrics, false),
+    (DaemonOperation::ReadPolicy, false),
+    (DaemonOperation::SetPolicy, false),
     (DaemonOperation::ReadDbStatus, false),
     (DaemonOperation::ReadDbVerify, false),
     (DaemonOperation::ReadDbQuery, false),
@@ -524,12 +526,63 @@ fn owner_only_operations_are_refused_to_mcp_and_agent_context() {
                 &what,
             );
         }
-        // The owner's own command line, and the daemon's own work, which has no session.
+        // The owner's own command line, and the daemon's own work, which has no session
+        // and never sets preapproval (R93).
         let mut allowed = authority(&owner, &cli, Some(held(&current)));
         authorize(&allowed, subject).expect(&what);
         allowed.session = None;
-        authorize(&allowed, subject).expect(&what);
+        if *operation == DaemonOperation::SetPolicy {
+            not_permitted(authorize(&allowed, subject), &what);
+        } else {
+            authorize(&allowed, subject).expect(&what);
+        }
     }
+}
+
+/// R93: the change is admitted to the served project's owner at the command line, in a
+/// session that may write, with or without a held lease, and to nobody else.
+#[test]
+fn only_the_owner_sets_preapproval() {
+    let (current, set) = (lease(), Subject::Daemon(DaemonOperation::SetPolicy));
+    for caller in [
+        owner("me", "p"),
+        owner("me", "q"),
+        worker("w", "p"),
+        task_holder(),
+    ] {
+        let local = caller.project == "p" && matches!(caller.principal, Principal::Owner { .. });
+        for kind in [
+            CallerKind::Cli,
+            CallerKind::Tui,
+            CallerKind::Web,
+            CallerKind::Agent,
+            CallerKind::Mcp,
+        ] {
+            for mode in [
+                SessionMode::Normal,
+                SessionMode::ReadOnly,
+                SessionMode::AllowDestructive,
+            ] {
+                let connection = session(kind, mode);
+                for lease in [None, Some(held(&current))] {
+                    let what = format!("{caller:?}, {kind:?}, {mode:?}, lease {}", lease.is_some());
+                    let result = authorize(&authority(&caller, &connection, lease), set);
+                    if local && kind == CallerKind::Cli && mode != SessionMode::ReadOnly {
+                        result.unwrap_or_else(|_| panic!("refused: {what}"));
+                    } else {
+                        not_permitted(result, &what);
+                    }
+                }
+            }
+        }
+    }
+    // The daemon's own work is no owner session.
+    let (owner, cli) = (owner("me", "p"), cli());
+    let own = Authority {
+        session: None,
+        ..authority(&owner, &cli, None)
+    };
+    not_permitted(authorize(&own, set), "the daemon's own work");
 }
 
 #[test]
@@ -545,6 +598,7 @@ fn a_read_only_session_changes_nothing_through_a_port_operation() {
             operation,
             DaemonOperation::ReadIntents
                 | DaemonOperation::ReadMetrics
+                | DaemonOperation::ReadPolicy
                 | DaemonOperation::ReadDbStatus
                 | DaemonOperation::ReadDbVerify
                 | DaemonOperation::ReadDbQuery
