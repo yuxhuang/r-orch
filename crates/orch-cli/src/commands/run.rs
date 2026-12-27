@@ -3,12 +3,18 @@
 pub mod logs;
 
 use super::rpc::{Rpc, client_error};
+use super::status::is_refusal;
 use crate::context::CliContext;
-use crate::output::{Color, Icon, Styles, print_error, print_success};
+use crate::doctor::ProjectLine;
+use crate::doctor::health::Diagnosed;
+use crate::output::{Color, Icon, StructuredFormat, Styles, print_error, print_success};
 use orch_client::Progress;
 use orch_core::error::{Error, Result};
 use orch_domain::OrchestratorEvent;
+use orch_proto::ops::results::StatusSummary;
 use orch_proto::ops::{Op, args};
+use orch_proto::v3::storage_health::StorageHealth;
+use std::future::Future;
 use std::process::ExitCode;
 
 pub async fn report_startup_diagnostics(engine: &Rpc, styles: &Styles) -> Result<()> {
@@ -224,23 +230,64 @@ pub async fn doctor(
     let report = client.request(args::DoctorRunArgs {}).await?;
     let report: orch_domain::DoctorReport = super::rpc::arguments(report)?;
     print!("{}", crate::doctor::render_header(styles));
-    if let Some(format) = cli.output() {
-        format.print(&crate::doctor::DoctorJson::from(&report))?;
-    } else {
-        let status = client.request(args::StatusGetArgs {}).await?;
-        print!(
-            "{}",
-            crate::doctor::render_report(
-                styles,
-                &report,
-                &crate::doctor::ProjectLine::Initialized {
+    // A protocol 2 report carries no storage health.
+    let (body, exit) = doctor_body(cli.output(), styles, &report, None, || {
+        client.request(args::StatusGetArgs {})
+    })
+    .await?;
+    print!("{body}");
+    Ok(exit)
+}
+
+/// What `orch doctor` prints after its header, and how it exits. `health` is
+/// the member only the owner's CLI session is sent (contract 4A): a failure in
+/// it exits 1 in every format. `status` supplies the counts of the project
+/// line, which only the human report has.
+async fn doctor_body<F>(
+    format: Option<StructuredFormat>,
+    styles: &Styles,
+    report: &orch_domain::DoctorReport,
+    health: Option<&StorageHealth>,
+    status: impl FnOnce() -> F,
+) -> Result<(String, ExitCode)>
+where
+    F: Future<Output = Result<StatusSummary>>,
+{
+    let mut failed = crate::doctor::health::reports(health);
+    let json = crate::doctor::DoctorJson::from(report);
+    let body = match (format, health) {
+        (Some(format), None) => format.render(&json)?,
+        (Some(format), Some(health)) => format.render(&Diagnosed { view: json, health })?,
+        (None, _) => {
+            let mut unread = String::new();
+            let project = match status().await {
+                Ok(status) => ProjectLine::Initialized {
                     agents: status.agents.len(),
-                    tasks: status.tasks.len()
+                    tasks: status.tasks.len(),
+                },
+                // What was diagnosed is still printed when the storage cannot
+                // be read. A refusal and a stop stay the command's error.
+                Err(error) if health.is_some() && !is_refusal(&error) => {
+                    failed = true;
+                    unread = format!("  status could not be read: {error}\n\n");
+                    ProjectLine::Omitted
                 }
-            )
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+                Err(error) => return Err(error),
+            };
+            let mut body = crate::doctor::render_report(styles, report, &project);
+            if let Some(health) = health {
+                body.push_str(&crate::doctor::health::block(styles, health));
+            }
+            body.push_str(&unread);
+            body
+        }
+    };
+    let exit = if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    };
+    Ok((body, exit))
 }
 
 fn handle_single(
@@ -438,5 +485,138 @@ mod tests {
             fields("gone (agt_gone): m"),
             vec![("message", Value::from("gone (agt_gone): m"))]
         );
+    }
+
+    fn doctor_report() -> orch_domain::DoctorReport {
+        orch_domain::DoctorReport {
+            checks: Vec::new(),
+            adapters_ready: 1,
+            adapters_total: 2,
+        }
+    }
+
+    fn summary() -> StatusSummary {
+        StatusSummary {
+            project_name: "invented".into(),
+            tasks: Vec::new(),
+            agents: Vec::new(),
+            state: orch_domain::default_state(),
+            open_attention: None,
+        }
+    }
+
+    fn refused(code: orch_proto::error::ErrorCode) -> Error {
+        client_error(orch_client::ClientError::Remote(
+            orch_proto::error::ErrorBody::new(
+                code,
+                "invented failure",
+                orch_proto::error::Execution::NotExecuted,
+            ),
+        ))
+    }
+
+    async fn printed(
+        format: Option<StructuredFormat>,
+        health: Option<&StorageHealth>,
+        status: Result<StatusSummary>,
+    ) -> Result<(String, ExitCode)> {
+        doctor_body(format, &Styles::plain(), &doctor_report(), health, || {
+            std::future::ready(status)
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_doctor_report_without_health_prints_and_exits_as_before() {
+        let report = doctor_report();
+        let (json, exit) = printed(Some(StructuredFormat::Json), None, Ok(summary()))
+            .await
+            .expect("printed");
+        let before = StructuredFormat::Json
+            .render(&crate::doctor::DoctorJson::from(&report))
+            .expect("rendered");
+        assert_eq!((json, exit), (before, ExitCode::SUCCESS));
+
+        let (human, exit) = printed(None, None, Ok(summary())).await.expect("printed");
+        let project = ProjectLine::Initialized {
+            agents: 0,
+            tasks: 0,
+        };
+        let before = crate::doctor::render_report(&Styles::plain(), &report, &project);
+        assert_eq!((human, exit), (before, ExitCode::SUCCESS));
+
+        // A failed status read stays the command's error.
+        let failed = printed(None, None, Err(Error::other("invented failure"))).await;
+        assert!(failed.is_err());
+    }
+
+    #[tokio::test]
+    async fn every_storage_failure_exits_one_in_both_formats() {
+        use crate::doctor::health::tests::{clear, health, with};
+        use serde_json::json;
+
+        let healthy = health(clear());
+        for format in [None, Some(StructuredFormat::Json)] {
+            let (body, exit) = printed(format, Some(&healthy), Ok(summary()))
+                .await
+                .expect("printed");
+            assert_eq!(exit, ExitCode::SUCCESS, "{body}");
+        }
+        for (pointer, value, human) in [
+            (
+                "/finishes/counter_exhausted",
+                json!(true),
+                "finish counter exhausted",
+            ),
+            ("/finishes", json!(null), "finish counts not readable"),
+            (
+                "/pooled_read_failures",
+                json!(3),
+                "3 pooled reads failed in a row",
+            ),
+        ] {
+            let failed = with(pointer, value);
+            let (body, exit) = printed(None, Some(&failed), Ok(summary()))
+                .await
+                .expect("printed");
+            assert_eq!(exit, ExitCode::from(1), "{pointer}");
+            assert!(body.contains(human), "{body}");
+
+            let (body, exit) = printed(Some(StructuredFormat::Json), Some(&failed), Ok(summary()))
+                .await
+                .expect("printed");
+            assert_eq!(exit, ExitCode::from(1), "{pointer}");
+            let value: Value = serde_json::from_str(&body).expect("JSON");
+            assert_eq!(
+                value["health"],
+                serde_json::to_value(&failed).expect("encodes"),
+                "{pointer}"
+            );
+            assert_eq!(value["adaptersTotal"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unread_status_does_not_swallow_the_diagnosis() {
+        use crate::doctor::health::tests::{clear, health};
+        use orch_proto::error::ErrorCode;
+
+        let healthy = health(clear());
+        let (body, exit) = printed(None, Some(&healthy), Err(refused(ErrorCode::General)))
+            .await
+            .expect("printed");
+        assert_eq!(exit, ExitCode::from(1));
+        assert!(body.contains("1 of 2 adapters ready"), "{body}");
+        assert!(body.contains("checkpoint not running"), "{body}");
+        assert!(
+            body.ends_with("  status could not be read: invented failure\n\n"),
+            "{body}"
+        );
+        assert!(!body.contains(".orchestry/"), "{body}");
+
+        for code in [ErrorCode::NotPermitted, ErrorCode::ShuttingDown] {
+            let failed = printed(None, Some(&healthy), Err(refused(code))).await;
+            assert!(failed.is_err(), "{code:?}");
+        }
     }
 }

@@ -8,16 +8,23 @@
 //! counts in first-seen order over the task list, `RUNNING` counted from
 //! `state.running` rather than from the tasks, and no `--quiet` handling.
 
+use std::future::Future;
+
 use indexmap::IndexMap;
-use orch_core::error::Result;
+use orch_client::ClientError;
+use orch_core::error::{Error, Result};
 use orch_domain::{Agent, OrchestratorState, Task, TaskStatus};
+use orch_proto::error::{ErrorCode, Execution};
 use orch_proto::ops::args;
+use orch_proto::ops::results::StatusSummary;
+use orch_proto::v3::storage_health::StorageHealth;
 use serde::Serialize;
 
-use crate::commands::rpc::Rpc;
+use crate::commands::rpc::{Rpc, recover_client_error};
 
 use crate::context::CliContext;
-use crate::output::{Color, Styles, format_duration_since, format_tokens};
+use crate::doctor::health::{self, Diagnosed};
+use crate::output::{Color, StructuredFormat, Styles, format_duration_since, format_tokens};
 
 /// `{ tasks, agents, state }`, with `claimed` as an array.
 ///
@@ -31,26 +38,111 @@ struct StatusJson<'a> {
 }
 
 pub async fn run(engine: &Rpc, ctx: &CliContext, styles: &Styles) -> Result<()> {
-    let orch_proto::ops::results::StatusSummary {
+    let summary = engine.request(args::StatusGetArgs {}).await?;
+    // A protocol 2 reply carries no storage health.
+    print!("{}", summary_text(ctx.output, styles, &summary, None)?);
+    Ok(())
+}
+
+/// What `orch status` prints. `health` is the member only the owner's CLI
+/// session is sent (contract 4A): structured output keeps it whole, and the
+/// human block adds a line for each thing wrong.
+fn summary_text(
+    format: Option<StructuredFormat>,
+    styles: &Styles,
+    summary: &StatusSummary,
+    health: Option<&StorageHealth>,
+) -> Result<String> {
+    let StatusSummary {
         project_name,
         tasks,
         agents,
         state,
         open_attention: _,
-    } = engine.request(args::StatusGetArgs {}).await?;
+    } = summary;
 
-    if let Some(format) = ctx.output {
+    if let Some(format) = format {
         // `OrchestratorState` serializes `claimed` as the `IndexSet` it is,
         // i.e. a JSON array, identical to `state.json`.
-        return format.print(&StatusJson {
-            tasks: &tasks,
-            agents: &agents,
-            state: &state,
-        });
+        let view = StatusJson {
+            tasks,
+            agents,
+            state,
+        };
+        return match health {
+            Some(health) => format.render(&Diagnosed { view, health }),
+            None => format.render(&view),
+        };
     }
 
-    print!("{}", render(styles, &project_name, &tasks, &agents, &state));
-    Ok(())
+    let mut out = render(styles, project_name, tasks, agents, state);
+    let failures = health
+        .map(|health| health::failure_lines(styles, health))
+        .unwrap_or_default();
+    if !failures.is_empty() {
+        out.push_str(&failures);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// `status.get` failed with `error` (contract 4A). `daemon.status` answers from
+/// memory, so `daemon` asks it for the storage health, which is printed before
+/// the command fails with `error` as any command does. A refusal and a stop ask
+/// nothing, and a second failure does not replace the first.
+#[allow(
+    dead_code,
+    reason = "inactive until daemon.status carries storage health"
+)]
+async fn unread_status<F>(
+    format: Option<StructuredFormat>,
+    styles: &Styles,
+    error: Error,
+    daemon: impl FnOnce() -> F,
+) -> (String, Error)
+where
+    F: Future<Output = Result<Option<StorageHealth>>>,
+{
+    #[derive(Serialize)]
+    struct Told<'a> {
+        health: &'a StorageHealth,
+    }
+
+    let printed = match daemon_health(&error, daemon).await {
+        Some(health) => match format {
+            Some(format) => format.render(&Told { health: &health }).unwrap_or_default(),
+            None => health::block(styles, &health),
+        },
+        None => String::new(),
+    };
+    (printed, error)
+}
+
+async fn daemon_health<F>(error: &Error, daemon: impl FnOnce() -> F) -> Option<StorageHealth>
+where
+    F: Future<Output = Result<Option<StorageHealth>>>,
+{
+    match recover_client_error(error) {
+        Some(ClientError::Remote(body))
+            if matches!(
+                body.code,
+                ErrorCode::StorageUnavailable | ErrorCode::SnapshotExpired | ErrorCode::Overloaded
+            ) || (body.code == ErrorCode::General && body.execution == Execution::Unknown) =>
+        {
+            daemon().await.ok().flatten()
+        }
+        _ => None,
+    }
+}
+
+/// Whether `error` is the daemon's refusal or its stop, which no fallback and
+/// no partial report may replace.
+pub(crate) fn is_refusal(error: &Error) -> bool {
+    matches!(
+        recover_client_error(error),
+        Some(ClientError::Remote(body))
+            if matches!(body.code, ErrorCode::NotPermitted | ErrorCode::ShuttingDown)
+    )
 }
 
 /// The human block, as one string so the layout is assertable.
@@ -380,5 +472,118 @@ mod tests {
             ..default_state()
         };
         assert_eq!(footer(&state).as_deref(), Some("up 0s"));
+    }
+
+    fn summary() -> StatusSummary {
+        StatusSummary {
+            project_name: "p".into(),
+            tasks: Vec::new(),
+            agents: Vec::new(),
+            state: default_state(),
+            open_attention: None,
+        }
+    }
+
+    fn refused(code: ErrorCode) -> Error {
+        crate::commands::rpc::client_error(ClientError::Remote(orch_proto::error::ErrorBody::new(
+            code,
+            "invented failure",
+            orch_proto::error::Execution::NotExecuted,
+        )))
+    }
+
+    #[test]
+    fn status_adds_health_lines_only_when_something_is_wrong() {
+        use crate::doctor::health::tests::{clear, health, with};
+
+        let styles = Styles::plain();
+        let summary = summary();
+        let before = summary_text(None, &styles, &summary, None).expect("printed");
+        let healthy = health(clear());
+        assert_eq!(
+            summary_text(None, &styles, &summary, Some(&healthy)).expect("printed"),
+            before
+        );
+        let failed = with("/pooled_read_failures", serde_json::json!(3));
+        assert_eq!(
+            summary_text(None, &styles, &summary, Some(&failed)).expect("printed"),
+            format!("{before}  ✕  storage      3 pooled reads failed in a row\n\n")
+        );
+
+        let json = |health| {
+            let text = summary_text(Some(StructuredFormat::Json), &styles, &summary, health)
+                .expect("printed");
+            serde_json::from_str::<serde_json::Value>(&text).expect("JSON")
+        };
+        let keys = |value: &serde_json::Value| value.as_object().expect("an object").len();
+        assert_eq!(keys(&json(None)), 3);
+        assert_eq!(keys(&json(Some(&failed))), 4);
+        assert_eq!(json(Some(&failed))["health"]["pooled_read_failures"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_status_asks_daemon_status_and_keeps_its_own_failure() {
+        use crate::doctor::health::tests::{clear, health};
+        use std::cell::Cell;
+        use std::future::ready;
+
+        let styles = Styles::plain();
+        let asked = Cell::new(0);
+        let ask = |answer: Result<Option<StorageHealth>>| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                ready(answer)
+            }
+        };
+
+        let failure = || refused(ErrorCode::StorageUnavailable);
+        let told = Ok(Some(health(clear())));
+        let (printed, error) = unread_status(None, &styles, failure(), ask(told)).await;
+        assert_eq!(printed, health::block(&styles, &health(clear())));
+        assert_eq!(error.to_string(), "invented failure");
+
+        let told = Ok(Some(health(clear())));
+        let format = Some(StructuredFormat::Json);
+        let (printed, _) = unread_status(format, &styles, failure(), ask(told)).await;
+        let value: serde_json::Value = serde_json::from_str(&printed).expect("JSON");
+        assert_eq!(value, serde_json::json!({"health": clear()}));
+
+        // Nothing disclosed, or nothing answered: only the failure remains.
+        for answer in [Ok(None), Err(Error::other("invented second failure"))] {
+            let (printed, error) = unread_status(None, &styles, failure(), ask(answer)).await;
+            assert_eq!(printed, "");
+            assert_eq!(error.to_string(), "invented failure");
+        }
+        assert_eq!(asked.get(), 4);
+
+        for code in [
+            ErrorCode::Conflict,
+            ErrorCode::NotPermitted,
+            ErrorCode::ShuttingDown,
+            ErrorCode::InvalidArguments,
+            ErrorCode::General,
+        ] {
+            let told = Ok(Some(health(clear())));
+            let (printed, _) = unread_status(None, &styles, refused(code), ask(told)).await;
+            assert_eq!(printed, "", "{code:?}");
+        }
+        assert_eq!(asked.get(), 4, "a refusal asks nothing");
+
+        for (code, execution) in [
+            (ErrorCode::General, Execution::Unknown),
+            (ErrorCode::SnapshotExpired, Execution::NotExecuted),
+            (ErrorCode::Overloaded, Execution::NotExecuted),
+        ] {
+            let error = crate::commands::rpc::client_error(ClientError::Remote(
+                orch_proto::error::ErrorBody::new(code, "invented read failure", execution),
+            ));
+            assert!(
+                daemon_health(&error, ask(Ok(Some(health(clear())))))
+                    .await
+                    .is_some()
+            );
+        }
+        assert_eq!(asked.get(), 7, "each eligible read failure asks once");
     }
 }

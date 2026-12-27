@@ -28,12 +28,14 @@
 pub mod attention;
 pub mod bootstrap;
 pub mod config_definition;
+pub mod daemon_status;
 pub mod db_backup;
 pub mod db_export;
 pub mod db_prune;
 pub mod db_query;
 pub mod db_status;
 pub mod db_verify;
+pub mod doctor_run;
 pub mod key;
 pub mod metrics_get;
 pub mod page;
@@ -41,6 +43,7 @@ pub mod policy;
 pub mod request;
 pub mod response;
 pub mod revision;
+pub mod storage_health;
 pub mod time;
 
 use crate::ops::OpClass;
