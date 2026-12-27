@@ -1,4 +1,4 @@
-//! Context reads answered while the joined owner runs.
+//! Context and task reads answered while the joined owner runs.
 //!
 //! Every row is invented and written through storage before the owner starts.
 //! The connection, its record and the served lease are facts the test makes: no
@@ -15,6 +15,7 @@ use orch_core::store::leases::Lease;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage, StorageExt,
 };
+use orch_domain::Task;
 use orch_engine::NativeReadError;
 use orch_infra::data_dir::DataDir;
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -25,6 +26,7 @@ use orch_proto::v3::page::{Cursor, invalid_cursor_error};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::time;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{ServedProject, holder, start, stop_and_reopen, within};
 use crate::ops::OpContext;
@@ -332,7 +334,13 @@ async fn exercise_refusals() {
     let others_record = record(&other_connection, owner(project), None);
     let asked = Cell::new(0);
 
-    let requests = [get("k1"), list(1, "id", None)];
+    let requests = [
+        get("k1"),
+        list(1, "id", None),
+        frame("task.get", json!({"id": SEEDED_TASK})),
+        frame("task.definition.get", json!({"id": SEEDED_TASK})),
+        task_list(None),
+    ];
     for request in &requests {
         for (what, served_project, lease, authenticated) in [
             ("a worker", project, None, Some(&worker_record)),
@@ -389,9 +397,6 @@ async fn exercise_refusals() {
         frame("context.set", json!({"key": "k1", "value": "changed"})),
         frame("context.delete", json!({"key": "k1"})),
         frame("task.delete", json!({"id": SEEDED_TASK})),
-        frame("task.get", json!({"id": SEEDED_TASK})),
-        frame("task.definition.get", json!({"id": SEEDED_TASK})),
-        frame("task.list", json!({})),
     ] {
         let reply = answer(
             &served,
@@ -481,8 +486,192 @@ async fn exercise_refusals() {
 }
 
 #[test]
-fn a_running_joined_owner_is_not_asked_for_a_refused_context_read() {
+fn a_running_joined_owner_is_not_asked_for_a_refused_read() {
     within(exercise_refusals);
+}
+
+fn task_list(cursor: Option<&Cursor>) -> RequestFrame3 {
+    let mut args = json!({
+        "status": "todo", "goal_id": "goal_reads", "limit": 1, "sort": "id", "with_count": true
+    });
+    if let Some(cursor) = cursor {
+        args["cursor"] = json!(cursor.as_str());
+    }
+    frame("task.list", args)
+}
+
+fn task_row(id: &str, title: &str, status: &str) -> Task {
+    serde_json::from_value(json!({
+        "id": id, "title": title, "description": "Invented description",
+        "status": status, "priority": 2, "goalId": "goal_reads",
+        "created_at": iso_from_epoch_ms(NOW), "updated_at": iso_from_epoch_ms(NOW),
+        "attempts": 0, "max_attempts": 3
+    }))
+    .expect("the literal fixture row is a valid task")
+}
+
+async fn exercise_task_rows() {
+    let fixture = fixture().await;
+    let project = fixture.served.key.as_str();
+    let caller = owner(project);
+    let one = task_row("tsk_a", "First task", "todo");
+    let two = task_row("tsk_z", "Second task", "todo");
+    let positions = {
+        let storage = open_storage(&fixture.data);
+        let first = one.clone();
+        let second = two.clone();
+        let positions = storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                // Insert in reverse ID order, with a status mismatch between them.
+                let second = unit.create(Entity::Task(Box::new(second)))?;
+                unit.create(Entity::Task(Box::new(task_row(
+                    "tsk_m",
+                    "Finished task",
+                    "done",
+                ))))?;
+                let original = unit.create(Entity::Task(Box::new(task_row(
+                    "tsk_a",
+                    "Before update",
+                    "todo",
+                ))))?;
+                let first = unit.update(Entity::Task(Box::new(first)), original.revision)?;
+                Ok([first.position, second.position])
+            })
+            .await
+            .expect("the served tasks are stored");
+        storage
+            .transaction(owner("synthetic-other"), Lane::Entities, |unit| {
+                unit.create(Entity::Task(Box::new(task_row(
+                    "tsk_a",
+                    "Another project's task",
+                    "todo",
+                ))))
+            })
+            .await
+            .expect("the second project's task is stored");
+        storage.close().await.expect("the seeding storage closes");
+        positions
+    };
+
+    let paths = Paths::new(fixture.root.path());
+    // JSON is valid YAML. A file-only ID catches fallback on a missing SQLite row.
+    let decoy = paths.task_path("tsk_file_only").expect("a valid task path");
+    std::fs::create_dir_all(decoy.parent().expect("a task file has a directory"))
+        .expect("the task directory is created");
+    let decoy_bytes = serde_json::to_vec(&task_row("tsk_file_only", "File-only task", "todo"))
+        .expect("the decoy task serializes");
+    std::fs::write(&decoy, &decoy_bytes).expect("the decoy task is written");
+
+    let runtime = start(fixture.root.path(), &fixture.data, &fixture.served).await;
+    let connection = cli();
+    let owner_record = record(&connection, caller.clone(), None);
+    let held = Lease {
+        task: "tsk_1".into(),
+        agent: "agt_1".into(),
+        run: "run_1".into(),
+        lineage: "lineage".into(),
+        epoch: 1,
+        expires_at: NOW + 100,
+    };
+    let task_record = record(
+        &connection,
+        Caller {
+            project: project.into(),
+            ..task()
+        },
+        Some(held.clone()),
+    );
+    let asked = Cell::new(0);
+    let mut expected_one = serde_json::to_value(one).expect("the first task serializes");
+    expected_one["revision"] = json!(2);
+    let document =
+        r#"{"title":"First task","description":"Invented description","priority":2,"labels":[]}"#;
+    let digest = format!("{:x}", Sha256::digest(document.as_bytes()));
+
+    for (authenticated, lease) in [(&owner_record, None), (&task_record, Some(&held))] {
+        let read = async |request: RequestFrame3, now_ms: i64| {
+            answer(
+                &served_facts(project, lease, now_ms),
+                &connection,
+                Some(authenticated),
+                &request,
+                &asked,
+                |caller, work| runtime.read(caller, work),
+            )
+            .await
+        };
+
+        assert_eq!(
+            result(read(frame("task.get", json!({"id": "tsk_a"})), NOW).await),
+            expected_one
+        );
+        assert_eq!(
+            result(read(frame("task.definition.get", json!({"id": "tsk_a"})), NOW).await),
+            json!({"document": document, "digest": digest})
+        );
+        for op in ["task.get", "task.definition.get"] {
+            let reply = read(frame(op, json!({"id": "tsk_file_only"})), NOW).await;
+            assert_refused(reply, ErrorCode::NotFound, "a file-only task");
+        }
+
+        let first = result(read(task_list(None), NOW).await);
+        let mut first_item = expected_one.clone();
+        first_item["position"] = json!(positions[0]);
+        assert_eq!(first["items"], json!([first_item]));
+        assert_eq!(first["total"], 2);
+        let cursor = Cursor::new(first["next_cursor"].as_str().expect("a second row remains"))
+            .expect("the served cursor is in bounds");
+
+        if lease.is_some() {
+            let before = asked.get();
+            let reply = answer(
+                &served_facts(project, None, NOW + 1),
+                &connection,
+                Some(authenticated),
+                &task_list(Some(&cursor)),
+                &asked,
+                |caller, work| runtime.read(caller, work),
+            )
+            .await;
+            assert_refused(
+                reply,
+                ErrorCode::NotPermitted,
+                "the continuation lost its lease",
+            );
+            assert_eq!(asked.get(), before);
+        }
+
+        let last = result(read(task_list(Some(&cursor)), NOW + 1).await);
+        let mut last_item = serde_json::to_value(&two).expect("the second task serializes");
+        last_item["revision"] = json!(1);
+        last_item["position"] = json!(positions[1]);
+        assert_eq!(last["items"], json!([last_item]));
+        assert_eq!(last["total"], 2);
+        assert!(last["next_cursor"].is_null(), "the walk is complete");
+    }
+    assert_eq!(asked.get(), 12);
+    assert_eq!(
+        std::fs::read(decoy).expect("the decoy is still there"),
+        decoy_bytes
+    );
+    stop_and_reopen(runtime, &fixture.data).await;
+
+    // A claim would change the seeded revisions or leave run or lease state.
+    let mut expected = vec![
+        ("tsk_a".to_owned(), 2),
+        ("tsk_m".to_owned(), 1),
+        ("tsk_z".to_owned(), 1),
+        (SEEDED_TASK.to_owned(), 1),
+    ];
+    let (mut tasks, runs, leases, saved) = work_state(&fixture.data, &caller).await;
+    expected.sort();
+    tasks.sort();
+    assert_eq!((tasks, runs, leases, saved), (expected, 0, 0, Some(false)));
+}
+
+#[test]
+fn a_running_joined_owner_answers_task_reads_from_its_own_rows() {
+    within(exercise_task_rows);
 }
 
 /// What a dispatch would have changed: the task revisions, the runs, the leases
