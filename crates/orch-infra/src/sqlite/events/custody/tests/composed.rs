@@ -445,7 +445,10 @@ async fn joined_resumed_sealed_refusals_do_not_offer_the_same_number_twice() {
             other.lease.run = "other-run".into();
             other.lease.epoch = 3;
             producer
-                .submit(other.batch(vec![numbered(1, output()), numbered(2, output())]))
+                .submit(other.batch(vec![
+                    MaskedEvent::mask(numbered(1, output())),
+                    MaskedEvent::mask(numbered(2, output())),
+                ]))
                 .unwrap()
         });
         let mut claim = Custody::from_stored(fx.claim.clone(), 40);
