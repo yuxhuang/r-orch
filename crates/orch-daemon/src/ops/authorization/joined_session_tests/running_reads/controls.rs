@@ -451,7 +451,7 @@ fn joined_controls_keep_queue_and_byte_caps_with_lag_resync() {
 }
 
 #[test]
-fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_owned() {
+fn joined_context_cancel_leaves_the_admitted_write_owned() {
     within(|| async {
         let fixture = fixture().await;
         let project = &fixture.served.key;
@@ -470,18 +470,24 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
         let (release, resume) = std::sync::mpsc::channel();
         let change = with_write_hints(
             &transport.boundary,
-            change_context(&facts, &observer, Some(&auth), &req, |caller, work| {
-                runtime.write(
-                    caller,
-                    Box::new(move |unit| {
-                        entered.send(()).expect("the connection observes admission");
-                        resume
-                            .recv_timeout(Duration::from_secs(3))
-                            .expect("the transport releases the writer");
-                        work(unit)
-                    }),
-                )
-            }),
+            Box::pin(change_context(
+                &facts,
+                &observer,
+                Some(&auth),
+                &req,
+                |caller, work| {
+                    runtime.write(
+                        caller,
+                        Box::new(move |unit| {
+                            entered.send(()).expect("the connection observes admission");
+                            resume
+                                .recv_timeout(Duration::from_secs(3))
+                                .expect("the transport releases the writer");
+                            work(unit)
+                        }),
+                    )
+                },
+            )),
         );
         let cancel = async {
             at_writer.await.expect("the writer has admitted the change");
@@ -498,7 +504,44 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
                 .expect("allow the admitted change to settle");
         };
         let (first, ()) = tokio::join!(change, cancel);
-        let Executed::Applied(body) = first.value.expect("the admitted change settles") else {
+        let Executed::Applied(_) = first.value.expect("the admitted change settles") else {
+            panic!("the initial change must apply");
+        };
+        assert_eq!(first.commit_seq, 1);
+        assert_hint(&output, subscription, 1, 1);
+        control.retire();
+        stop_and_reopen(runtime, &fixture.data).await;
+        assert_reopened(&fixture, "joined context", 3).await;
+    });
+}
+
+#[test]
+fn joined_context_replay_emits_no_hint() {
+    within(|| async {
+        let fixture = fixture().await;
+        let project = &fixture.served.key;
+        let runtime = start(fixture.root.path(), &fixture.data, &fixture.served).await;
+        let transport = Transport::new();
+        let facts = served_facts(project, None, NOW);
+        let (ctx, output, _) = connection(CallerKind::Cli, SessionMode::Normal);
+        let auth = record(&ctx, owner(project), None);
+        let mut control = transport.bind(&ctx, auth.clone());
+        let subscription = transport.subscribe(&control, &facts);
+        output.activate(subscription);
+
+        let req = change_request("joined context", "control-commit-fixture");
+        let first = with_write_hints(
+            &transport.boundary,
+            Box::pin(change_context(
+                &facts,
+                &ctx,
+                Some(&auth),
+                &req,
+                |caller, work| runtime.write(caller, work),
+            )),
+        )
+        .await;
+        let Executed::Applied(body) = first.value.expect("the initial change settles") else {
             panic!("the initial change must apply");
         };
         assert_eq!(first.commit_seq, 1);
@@ -506,9 +549,13 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
 
         let replay = with_write_hints(
             &transport.boundary,
-            change_context(&facts, &ctx, Some(&auth), &req, |caller, work| {
-                runtime.write(caller, work)
-            }),
+            Box::pin(change_context(
+                &facts,
+                &ctx,
+                Some(&auth),
+                &req,
+                |caller, work| runtime.write(caller, work),
+            )),
         )
         .await;
         assert_eq!(
@@ -517,16 +564,40 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
         );
         assert_eq!(replay.commit_seq, 1);
         assert!(output.pop().is_none());
+        control.retire();
+        stop_and_reopen(runtime, &fixture.data).await;
+        assert_reopened(&fixture, "joined context", 3).await;
+    });
+}
 
+#[test]
+fn joined_context_cancelled_stale_and_foreign_writes_emit_no_hint() {
+    within(|| async {
+        let fixture = fixture().await;
+        let project = &fixture.served.key;
+        let runtime = start(fixture.root.path(), &fixture.data, &fixture.served).await;
+        let transport = Transport::new();
+        let facts = served_facts(project, None, NOW);
+        let (ctx, output, _) = connection(CallerKind::Cli, SessionMode::Normal);
+        let auth = record(&ctx, owner(project), None);
+        let mut control = transport.bind(&ctx, auth.clone());
+        let subscription = transport.subscribe(&control, &facts);
+        output.activate(subscription);
+
+        let req = change_request("joined context", "control-commit-fixture");
         let queued = transport.observation(&ctx, OpClass::Mutate, 43);
         transport
             .call(&control, &facts, "request.cancel", json!({"id": 43}))
             .expect("cancel the queued change");
         let cancelled = with_write_hints(
             &transport.boundary,
-            change_context(&facts, &queued, Some(&auth), &req, |_, _| async {
-                panic!("the cancelled request must not reach the writer")
-            }),
+            Box::pin(change_context(
+                &facts,
+                &queued,
+                Some(&auth),
+                &req,
+                |_, _| async { panic!("the cancelled request must not reach the writer") },
+            )),
         )
         .await;
         let error = cancelled
@@ -542,9 +613,13 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
         );
         let refused = with_write_hints(
             &transport.boundary,
-            change_context(&facts, &ctx, Some(&auth), &bad, |caller, work| {
-                runtime.write(caller, work)
-            }),
+            Box::pin(change_context(
+                &facts,
+                &ctx,
+                Some(&auth),
+                &bad,
+                |caller, work| runtime.write(caller, work),
+            )),
         )
         .await;
         let refused = refused.value.expect_err("stale change rolls back");
@@ -555,9 +630,13 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
         let foreign = record(&ctx, owner(OTHER), None);
         let foreign = with_write_hints(
             &transport.boundary,
-            change_context(&facts, &ctx, Some(&foreign), &req, |_, _| async {
-                panic!("authorization must precede the writer")
-            }),
+            Box::pin(change_context(
+                &facts,
+                &ctx,
+                Some(&foreign),
+                &req,
+                |_, _| async { panic!("authorization must precede the writer") },
+            )),
         )
         .await;
         assert_eq!(
@@ -565,11 +644,30 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
             Execution::NotExecuted
         );
         assert!(output.pop().is_none());
+        control.retire();
+        stop_and_reopen(runtime, &fixture.data).await;
+        assert_reopened(&fixture, "one", 2).await;
+    });
+}
+
+#[test]
+fn joined_context_lost_receipt_is_unknown_and_emits_one_hint() {
+    within(|| async {
+        let fixture = fixture().await;
+        let project = &fixture.served.key;
+        let runtime = start(fixture.root.path(), &fixture.data, &fixture.served).await;
+        let transport = Transport::new();
+        let facts = served_facts(project, None, NOW);
+        let (ctx, output, _) = connection(CallerKind::Cli, SessionMode::Normal);
+        let auth = record(&ctx, owner(project), None);
+        let mut control = transport.bind(&ctx, auth.clone());
+        let subscription = transport.subscribe(&control, &facts);
+        output.activate(subscription);
 
         let uncertain = change_request("settled with lost receipt", "control-unknown-fixture");
         let result = with_write_hints(
             &transport.boundary,
-            change_context(
+            Box::pin(change_context(
                 &facts,
                 &ctx,
                 Some(&auth),
@@ -587,7 +685,7 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
                         )),
                     ))
                 },
-            ),
+            )),
         )
         .await;
         assert_eq!(
@@ -597,9 +695,9 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
                 .execution,
             Execution::Unknown
         );
-        assert_hint(&output, subscription, 2, 2);
+        assert_hint(&output, subscription, 1, 1);
         control.retire();
         stop_and_reopen(runtime, &fixture.data).await;
-        assert_reopened(&fixture, "settled with lost receipt", 4).await;
+        assert_reopened(&fixture, "settled with lost receipt", 3).await;
     });
 }
