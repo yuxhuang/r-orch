@@ -1,7 +1,7 @@
-//! Inactive project settings writes: `config.set` and `config.prompt_mode.set`
-//! and `.toggle`. One unit of work checks the value, the candidate it makes of
-//! the project's settings and writes one row. A 1.0 file and the inert
-//! `legacy.config` row are never read or written.
+//! Inactive project settings and onboarding writes. A settings edit checks the
+//! candidate it makes of the project's settings and writes at most one row.
+//! Onboarding checks only its own row. Neither edits the 1.0 files or the
+//! inert `legacy.config` row.
 //!
 //! A key is stored for an operation only where the retry table says `Keyed`;
 //! until then a toggle that is sent again toggles again.
@@ -26,6 +26,8 @@ use super::{AdmittedChange, Authenticated, OpContext, Served};
 use crate::ops::get_reply::config::{self, PROMPT_MODE, Setting};
 use crate::ops::protocol3::{Executed, display_entity_id, refuse};
 use crate::ops::task_changes::EditError;
+
+const ONBOARDING: &str = "onboarding_completed";
 
 /// What one request asks of the settings.
 enum Change {
@@ -56,14 +58,40 @@ where
         _ => return Err(refuse("this operation does not change a setting")),
     };
     let expected = admitted.request.expected_revision;
+    run_setting_edit(admitted, write, move |unit| match change {
+        Change::Set { key, typed } => set(unit, &key, &typed, expected),
+        Change::Mode(mode) => set_mode(unit, mode),
+    })
+    .await
+}
+
+impl AdmittedChange {
+    pub(in crate::ops::authorization) async fn run_complete_onboarding<F>(
+        self,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        if !matches!(self.request.req, Request::StateCompleteOnboarding(_)) {
+            return Err(refuse("this operation does not complete onboarding"));
+        }
+        run_setting_edit(self, write, complete_onboarding).await
+    }
+}
+
+pub(super) async fn run_setting_edit<F>(
+    admitted: AdmittedChange,
+    write: impl FnOnce(Caller, WriteWork) -> F,
+    edit: impl FnOnce(&mut dyn UnitOfWork) -> Result<String, EditError> + Send + 'static,
+) -> Result<Executed, ErrorBody>
+where
+    F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+{
     let (refused, mut detail) = tokio::sync::oneshot::channel();
     let outcome = admitted
         .run(write, move |unit| {
-            let result = match change {
-                Change::Set { key, typed } => set(unit, &key, &typed, expected),
-                Change::Mode(mode) => set_mode(unit, mode),
-            };
-            result.map_err(|error| match error {
+            edit(unit).map_err(|error| match error {
                 EditError::Store(error) => error,
                 EditError::Refused(error) => {
                     let _ = refused.send(error);
@@ -85,6 +113,51 @@ where
         }
         other => other,
     }
+}
+
+fn complete_onboarding(unit: &mut dyn UnitOfWork) -> Result<String, EditError> {
+    let completed = Entity::Config(ConfigEntry {
+        key: ONBOARDING.to_owned(),
+        value: "true".to_owned(),
+    });
+    match unit.get(EntityKind::Config, ONBOARDING)? {
+        None => {
+            unit.create(completed)?;
+        }
+        Some(row) => {
+            if !decode_onboarding(&row.entity)? {
+                unit.update(completed, row.revision)?;
+            }
+        }
+    }
+    Ok("null".to_owned())
+}
+
+fn decode_onboarding(entity: &Entity) -> Result<bool, ErrorBody> {
+    match entity {
+        Entity::Config(entry) => serde_json::from_str(&entry.value).ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        ErrorBody::new(
+            ErrorCode::General,
+            "the stored onboarding state is not valid",
+            Execution::NotExecuted,
+        )
+    })
+}
+
+/// Write an already parsed setting using the same candidate checks and
+/// revision rules as `config.set`.
+pub(super) fn write_typed_leaf(
+    unit: &mut dyn UnitOfWork,
+    key: &str,
+    value: &Value,
+) -> Result<(), EditError> {
+    let (name, setting) = config::known(key)?;
+    let row = unit.get(EntityKind::Config, setting.row_key(name))?;
+    write_row(unit, name, setting, row, value)?;
+    Ok(())
 }
 
 /// `config.set`: the reply is the setting as it is stored, with its revision.
