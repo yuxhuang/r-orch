@@ -43,6 +43,11 @@ pub mod lifecycle;
 mod listener;
 pub mod ops;
 mod peer;
+#[allow(
+    dead_code,
+    reason = "inactive until T23 wires the restore preconditions"
+)]
+mod restore_listener;
 mod session;
 #[allow(dead_code, reason = "inactive until T24 wires the daemon start")]
 mod start_locks;

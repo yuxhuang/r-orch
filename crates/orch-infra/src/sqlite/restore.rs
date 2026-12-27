@@ -45,6 +45,7 @@ pub(crate) mod continue_restore;
 pub(crate) mod finish;
 mod layout;
 mod marker;
+mod process_check;
 mod recover;
 #[cfg(test)]
 mod stop_intents;

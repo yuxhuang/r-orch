@@ -11,7 +11,10 @@ pub(crate) mod relocation;
 
 use crate::DaemonError;
 use crate::gitignore::{GitignoreError, ensure_runtime_gitignore};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
 use nix::libc;
+use nix::sys::stat::Mode;
 use orch_proto::discovery::{
     DISCOVERY_FILE, DaemonRecord, MAX_DISCOVERY_BYTES, MAX_SOCKET_PATH_BYTES,
 };
@@ -539,7 +542,7 @@ pub(crate) fn write_stage(
 /// a FIFO, regular file owned by the euid with no group/world bits, bounded.
 pub(crate) fn read_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonError> {
     let path = discovery_path(root);
-    let mut file = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
@@ -548,6 +551,12 @@ pub(crate) fn read_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonErr
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(io_error(&format!("open {}", path.display()), source)),
     };
+    Ok(private_record_bytes(file, &path)?.and_then(|bytes| DaemonRecord::decode(&bytes).ok()))
+}
+
+/// The bounded bytes of an opened `daemon.json`, or `None` unless it is a
+/// regular file of the euid with no group/world bits, within the limit.
+fn private_record_bytes(mut file: File, path: &Path) -> Result<Option<Vec<u8>>, DaemonError> {
     let meta = file
         .metadata()
         .map_err(|source| io_error(&format!("stat {}", path.display()), source))?;
@@ -563,7 +572,41 @@ pub(crate) fn read_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonErr
         .take(MAX_DISCOVERY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|source| io_error(&format!("read {}", path.display()), source))?;
-    Ok(DaemonRecord::decode(&bytes).ok())
+    Ok(Some(bytes))
+}
+
+/// [`read_record`] for a stopped restore (R138 step 1), which has to tell an
+/// absent record from one it cannot trust. `root` is the canonical
+/// destination. `None` only where its own `.orchestry/` holds no
+/// `daemon.json`; a record that a client would ignore, or that names another
+/// project, is an error.
+pub(crate) fn read_restore_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonError> {
+    let dir = root.join(STATE_DIR);
+    let state = open_dir_nofollow(&dir)
+        .map_err(|source| io_error(&format!("open {}", dir.display()), source))?;
+    let meta = state
+        .metadata()
+        .map_err(|source| io_error(&format!("stat {}", dir.display()), source))?;
+    check_state_dir_owner(root, &meta)?;
+    let path = discovery_path(root);
+    // Relative to the checked directory: a swapped `.orchestry` redirects nothing.
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(&state, DISCOVERY_FILE, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(errno) => return Err(io_error(&format!("open {}", path.display()), errno.into())),
+    };
+    let destination = ProjectId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    private_record_bytes(file, &path)?
+        .and_then(|bytes| DaemonRecord::decode(&bytes).ok())
+        .filter(|record| record.project_id == destination)
+        .map(Some)
+        .ok_or_else(|| {
+            DaemonError::InvalidArguments(format!("{} cannot be trusted", path.display()))
+        })
 }
 
 /// Remove `daemon.json` only when it is this daemon's generation, so a stop
@@ -1511,5 +1554,133 @@ mod tests {
         staged.publish().unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_record(temp.path()).unwrap().is_none());
+    }
+
+    /// An invented project whose modes do not depend on the umask.
+    fn private_state_dir() -> tempfile::TempDir {
+        let temp = state_dir();
+        let state = temp.path().join(".orchestry");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        temp
+    }
+
+    fn own_record(root: &Path) -> DaemonRecord {
+        let mut own = record(root, "i1");
+        own.project_id = project_identity(root).unwrap().0;
+        own
+    }
+
+    fn put_record(root: &Path, bytes: &[u8]) {
+        let path = discovery_path(root);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn restore_read_tells_an_absent_record_from_a_sound_one() {
+        let temp = private_state_dir();
+        let root = temp.path();
+        assert_eq!(read_restore_record(root).expect("no record stands"), None);
+        let own = own_record(root);
+        put_record(root, &serde_json::to_vec(&own).unwrap());
+        assert_eq!(
+            read_restore_record(root).expect("a sound record"),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn restore_read_refuses_what_a_client_would_ignore() {
+        let mut other_project = record(Path::new("/elsewhere"), "i1");
+        other_project.project_id = ProjectId { dev: 1, ino: 2 };
+        let mut schema = other_project.clone();
+        schema.schema += 1;
+        type Plant = Box<dyn Fn(&Path)>;
+        let bytes = |bytes: Vec<u8>| -> Plant { Box::new(move |root| put_record(root, &bytes)) };
+        let sound_but = |change: fn(&Path)| -> Plant {
+            Box::new(move |root| {
+                put_record(root, &serde_json::to_vec(&own_record(root)).unwrap());
+                change(&discovery_path(root));
+            })
+        };
+        let cases: [(&str, Plant); 6] = [
+            ("malformed", bytes(b"{".to_vec())),
+            ("schema", bytes(serde_json::to_vec(&schema).unwrap())),
+            (
+                "another project",
+                bytes(serde_json::to_vec(&other_project).unwrap()),
+            ),
+            (
+                "oversize",
+                sound_but(|path| {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    bytes.resize(MAX_DISCOVERY_BYTES + 1, b' ');
+                    std::fs::write(path, bytes).unwrap();
+                }),
+            ),
+            (
+                "public",
+                sound_but(|path| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+                }),
+            ),
+            (
+                "fifo",
+                Box::new(|root| {
+                    nix::unistd::mkfifo(
+                        &discovery_path(root),
+                        nix::sys::stat::Mode::from_bits_truncate(0o600),
+                    )
+                    .unwrap();
+                }),
+            ),
+        ];
+        for (name, plant) in cases {
+            let temp = private_state_dir();
+            plant(temp.path());
+            let refused = read_restore_record(temp.path());
+            assert!(
+                matches!(refused, Err(DaemonError::InvalidArguments(_))),
+                "{name}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_read_follows_no_link_and_needs_a_state_dir_of_its_own() {
+        let source = private_state_dir();
+        let sound = serde_json::to_vec(&own_record(source.path())).unwrap();
+        put_record(source.path(), &sound);
+
+        // A linked record.
+        let temp = private_state_dir();
+        std::os::unix::fs::symlink(discovery_path(source.path()), discovery_path(temp.path()))
+            .unwrap();
+        assert!(read_restore_record(temp.path()).is_err(), "a linked record");
+
+        // A linked `.orchestry`, whose record is sound where it lies.
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            source.path().join(".orchestry"),
+            linked.path().join(".orchestry"),
+        )
+        .unwrap();
+        assert!(
+            read_restore_record(linked.path()).is_err(),
+            "a linked state dir"
+        );
+
+        // No `.orchestry` at all, and one that others can write.
+        let bare = tempfile::tempdir().unwrap();
+        assert!(read_restore_record(bare.path()).is_err(), "no state dir");
+        std::fs::set_permissions(
+            source.path().join(".orchestry"),
+            std::fs::Permissions::from_mode(0o770),
+        )
+        .unwrap();
+        assert!(
+            read_restore_record(source.path()).is_err(),
+            "a writable state dir"
+        );
     }
 }
