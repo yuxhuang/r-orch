@@ -115,16 +115,25 @@ where
     .await
 }
 
-/// The one unit of `policy.set`. It reads no stored value, so it also replaces
-/// one that is not a boolean.
+/// The one unit of `policy.set`. A row that already holds the asked boolean is
+/// not written again, unless the request names another revision, which is stale
+/// whatever the value. Any other row is replaced, one that is not a boolean too.
 fn store_policy(unit: &mut dyn UnitOfWork, args: PolicySetArgs) -> store::Result<String> {
     let entity = Entity::Config(ConfigEntry {
         key: KEY.into(),
         value: args.on.to_string(),
     });
-    let record = match args.expected_revision {
-        None if unit.get(EntityKind::Config, KEY)?.is_none() => unit.create(entity)?,
-        expected => update_entity(unit, entity, expected)?,
+    let record = match unit.get(EntityKind::Config, KEY)? {
+        None if args.expected_revision.is_none() => unit.create(entity)?,
+        Some(record)
+            if args
+                .expected_revision
+                .is_none_or(|expected| expected.get() == record.revision.get())
+                && decode(Some(&record)).is_ok_and(|stored| stored.preapproval == args.on) =>
+        {
+            record
+        }
+        _ => update_entity(unit, entity, args.expected_revision)?,
     };
     serde_json::to_string(&PolicyResult {
         preapproval: args.on,
@@ -414,6 +423,14 @@ mod tests {
             .get();
         // The engine lets an `auto` agent's work complete on this exact text.
         assert_eq!(stored(&storage).await, Some(("true".into(), revision)));
+        // The stored value again writes nothing, with its revision or with none.
+        for expected in [None, first.revision] {
+            let again = set(&storage, &connection, true, expected)
+                .await
+                .expect("the owner repeats the policy");
+            assert_eq!(again, first, "{expected:?}");
+        }
+        assert_eq!(stored(&storage).await, Some(("true".into(), revision)));
         assert_eq!(
             read(&storage, &connection)
                 .await
@@ -552,8 +569,11 @@ mod tests {
         let second = set(&storage, &connection, false, first.revision)
             .await
             .expect("the owner sets the policy");
-        let replay = set(&storage, &connection, true, first.revision).await;
-        stale(replay.expect_err("the request is refused"));
+        // A revision the row has left is stale, for the stored value too.
+        for on in [true, false] {
+            let replay = set(&storage, &connection, on, first.revision).await;
+            stale(replay.expect_err("the request is refused"));
+        }
         assert_eq!(
             stored(&storage).await,
             Some((
@@ -629,7 +649,20 @@ mod tests {
                     .expect("the owner sets the policy"),
                 r#"{"preapproval":false,"revision":2}"#
             );
-            assert!(change(true, Revision::new(1)).await.is_err());
+            for expected in [Revision::new(2), None] {
+                assert_eq!(
+                    change(false, expected)
+                        .await
+                        .expect("the owner repeats the policy"),
+                    r#"{"preapproval":false,"revision":2}"#
+                );
+            }
+            for on in [true, false] {
+                assert!(matches!(
+                    change(on, Revision::new(1)).await,
+                    Err(StoreError::StaleRevision { .. })
+                ));
+            }
             assert_eq!(stored(storage.as_ref()).await, Some(("false".into(), 2)));
         }
     }

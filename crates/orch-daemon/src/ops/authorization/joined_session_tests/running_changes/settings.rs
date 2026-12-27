@@ -12,6 +12,7 @@ use orch_proto::v3::policy::{PolicyResult, PolicySetArgs};
 use orch_proto::v3::revision::ConfigValue3;
 
 use super::*;
+use crate::ops::authored::check_digest;
 use crate::ops::authorization::joined_changes::settings::change_settings;
 use crate::ops::authorization::preapproval::{read_preapproval, set_preapproval};
 use crate::ops::authorization::tests::worker;
@@ -94,6 +95,17 @@ impl Fixture {
     /// An invented project with a 1.0 file beside it, `rows` in its own store
     /// and other rows under the same names in a second project.
     async fn start(rows: &[(&str, &str)], agents: &[&str]) -> (Self, NativeRuntime) {
+        Self::start_beside(rows, agents, &[]).await
+    }
+
+    /// [`Self::start`], where the second project also has a policy row: each of
+    /// `policy` is written over the one before, so the last is stored and their
+    /// number is its revision.
+    async fn start_beside(
+        rows: &[(&str, &str)],
+        agents: &[&str],
+        policy: &'static [&'static str],
+    ) -> (Self, NativeRuntime) {
         let root = tempfile::tempdir().expect("an invented project");
         std::fs::create_dir(root.path().join(".orchestry")).expect("the fixture marker");
         std::fs::write(Paths::new(root.path()).config_path(), DECOY).expect("the file decoy");
@@ -124,12 +136,24 @@ impl Fixture {
             .await
             .expect("the served fixture rows commit");
         storage
-            .transaction(owner(OTHER), Lane::Entities, |unit| {
+            .transaction(owner(OTHER), Lane::Entities, move |unit| {
                 for (key, value) in other_rows() {
                     unit.create(Entity::Config(ConfigEntry {
                         key: key.into(),
                         value: value.into(),
                     }))?;
+                }
+                let mut revision = None;
+                for &value in policy {
+                    let row = Entity::Config(ConfigEntry {
+                        key: "preapproval".into(),
+                        value: value.into(),
+                    });
+                    let record = match revision {
+                        None => unit.create(row)?,
+                        Some(revision) => unit.update(row, revision)?,
+                    };
+                    revision = Some(record.revision);
                 }
                 Ok(())
             })
@@ -981,10 +1005,16 @@ async fn definition_applies() {
         serde_json::to_value(&after).expect("the definition is JSON")
     );
     assert_eq!(after.agent_limit_source, AgentLimitSource::Default);
-    // The same request again is stale and writes nothing.
-    fixture
-        .refused(&runtime, &request, ErrorCode::Conflict)
-        .await;
+    // The same request again is stale and writes nothing. It is refused as the
+    // standalone apply refuses a digest that is not that of what is stored.
+    let stored = serde_json::from_str(&after.document).expect("the document is JSON");
+    let expected = check_digest(&stored, Some(&before.digest))
+        .expect_err("the standalone check refuses the old digest");
+    let error = fixture
+        .change(&runtime, &request)
+        .await
+        .expect_err("the stale request is refused");
+    assert_eq!(error, expected);
     let rows = fixture
         .stopped(runtime, &["project.name", "run_cap", "legacy.config"])
         .await;
@@ -998,9 +1028,11 @@ fn joined_definition_apply_writes_the_rows_that_differ_in_one_unit() {
     within(|| async { Box::pin(definition_applies()).await });
 }
 
-/// `policy.get` and `policy.set` through the runtime's reader and writer.
+/// `policy.get` and `policy.set` through the runtime's reader and writer. The
+/// second project's policy is on at revision 3, which the served one, absent at
+/// first and off at revision 2 in the end, is at no time.
 async fn policy_round_trip() {
-    let (fixture, runtime) = Fixture::start(&[], &[]).await;
+    let (fixture, runtime) = Fixture::start_beside(&[], &[], &["false", "false", "true"]).await;
     let unset = fixture.policy(&runtime).await;
     assert!(!unset.preapproval);
     assert_eq!(unset.revision, None);
@@ -1023,6 +1055,15 @@ async fn policy_round_trip() {
         .expect("the policy is changed");
     let rows = fixture.stopped(runtime, &["preapproval"]).await;
     assert_eq!(row_of(&rows[0]), ("false", 2));
+    let storage = open_storage(&fixture.root.path().join("data"));
+    let other = storage.read(owner(OTHER)).await.expect("the other project");
+    let row = other
+        .get(EntityKind::Config, "preapproval")
+        .await
+        .expect("read the other project's policy");
+    assert_eq!(row_of(&row), ("true", 3));
+    drop(other);
+    storage.close().await.expect("the reopened fixture closes");
 }
 
 #[test]
