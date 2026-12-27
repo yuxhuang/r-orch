@@ -1,14 +1,23 @@
 //! Reads answered by the joined owner while it runs, **inactive** (T24): the
 //! context, task, goal and agent point reads and lists, `team.get`,
-//! `team.for_agent`, `team.list`, `message.list` and `message.inbox`.
+//! `team.for_agent`, `team.list`, `message.list`, `message.inbox`, `run.get`,
+//! `run.list`, `run.history`, `run.timings`, `run.events`, `run.events_tail`,
+//! `config.get`, `config.definition.get` and `config.prompt_mode.get`.
+//! `logs.follow` observes the live event bus instead, in [`logs`].
 //!
-//! The daemon decides here, once, and the owner of the storage only lends a
-//! snapshot. [`AdmittedRead::admit`] makes the decision and reads the request
-//! before anything is asked of that owner. [`AdmittedRead::run`] then hands the
-//! caller and one piece of work to whoever supplies the snapshot, and gets back
-//! an owned reply. `team.list` goes through [`AdmittedRead::run_team_list`]
-//! instead, because its page reserves reply bytes before any row is loaded.
+//! The daemon decides here, once. [`AdmittedRead::admit`] makes the decision and
+//! reads the request before anything is asked of the owner of the storage. For
+//! most reads that owner only lends a snapshot: [`AdmittedRead::run`] hands the
+//! caller and one piece of work to whoever supplies it, and gets back an owned
+//! reply. `team.list` goes through [`AdmittedRead::run_team_list`] instead,
+//! because its page reserves reply bytes before any row is loaded. The event
+//! reads go through [`AdmittedRead::run_events`], where the owner reads and
+//! bounds the array itself, and `logs.follow` takes a live subscription.
 //! Nothing here holds storage, and there is no file fallback.
+
+pub(super) mod logs;
+
+mod runs;
 
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -22,12 +31,15 @@ use orch_proto::v3::request::RequestFrame3;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::session::{Authenticated, Served, enter};
+use super::settings;
 use super::{OpContext, Subject, refusal};
+use crate::ops::event_reply::{event_array_reply, event_query};
 use crate::ops::get_reply::point_reply;
 use crate::ops::protocol3::{
     ListQuery, TeamPageReply, list_query, list_reply_in, prepare_team_list_page, read_error, refuse,
 };
 use crate::ops::read_reply::ReadReply;
+use crate::session::MAX_STREAMED_RESULT_BYTES;
 
 /// The work of one admitted read, for whoever can open its snapshot.
 pub(super) type ReadWork = Box<
@@ -45,7 +57,7 @@ pub(super) type TeamPageWork = Box<dyn FnMut(&Page<Record>) -> TeamPageReply + S
 pub(super) struct AdmittedRead {
     caller: Caller,
     request: RequestFrame3,
-    /// The parsed query of a list. A point read has none.
+    /// The parsed query of a list. Other reads have none.
     list: Option<ListQuery>,
     commit_seq: u64,
     now_ms: i64,
@@ -70,7 +82,15 @@ impl AdmittedRead {
             | Request::GoalGet(_)
             | Request::GoalProgress(_)
             | Request::TeamGet(_)
-            | Request::TeamForAgent(_) => false,
+            | Request::TeamForAgent(_)
+            | Request::RunGet(_)
+            | Request::RunHistory(_)
+            | Request::RunTimings(_)
+            | Request::RunEvents(_)
+            | Request::RunEventsTail(_)
+            | Request::ConfigGet(_)
+            | Request::ConfigDefinitionGet(_)
+            | Request::ConfigPromptModeGet(_) => false,
             Request::ContextList(_)
             | Request::TaskList(_)
             | Request::AgentList(_)
@@ -78,7 +98,8 @@ impl AdmittedRead {
             | Request::GoalTasks(_)
             | Request::TeamList(_)
             | Request::MessageList(_)
-            | Request::MessageInbox(_) => true,
+            | Request::MessageInbox(_)
+            | Request::RunList(_) => true,
             _ => return Err(refuse("this operation has no joined read")),
         };
         let caller = enter(
@@ -109,8 +130,12 @@ impl AdmittedRead {
         F: Future<Output = Result<Result<ReadReply, ErrorBody>, NativeReadError>>,
     {
         // A lent snapshot would load a team page before anything reserved it.
-        if matches!(self.request.req, Request::TeamList(_)) {
-            return Err(refuse("a team list is read by its charged page"));
+        match self.request.req {
+            Request::TeamList(_) => return Err(refuse("a team list is read by its charged page")),
+            Request::RunEvents(_) | Request::RunEventsTail(_) => {
+                return Err(refuse("run events are read as a bounded array"));
+            }
+            _ => {}
         }
         let caller = self.caller.clone();
         let work: ReadWork = Box::new(move |snapshot| Box::pin(self.reply(snapshot)));
@@ -143,21 +168,58 @@ impl AdmittedRead {
         reply.map(|reply| reply.with_charge(Some(charge)))
     }
 
+    /// Read the selected events through the owner's bounded array entry.
+    pub(super) async fn run_events<F>(
+        self,
+        read: impl FnOnce(Caller, String, Option<u32>, usize) -> F,
+    ) -> Result<ReadReply, ErrorBody>
+    where
+        F: Future<Output = Result<Option<Vec<u8>>, NativeReadError>>,
+    {
+        let (run, last) = event_query(&self.request)?;
+        let json = read(self.caller, run.to_owned(), last, MAX_STREAMED_RESULT_BYTES)
+            .await
+            .map_err(native_error)?;
+        event_array_reply(&self.request, self.commit_seq, run, json)
+    }
+
     async fn reply(self, snapshot: &dyn ReadSnapshot) -> Result<ReadReply, ErrorBody> {
         // Whoever supplied the snapshot must have opened it for the admitted caller.
         if *snapshot.caller() != self.caller {
             return Err(refusal());
         }
         let reader = &self.caller.principal;
-        match self.list {
-            Some(query) => {
-                list_reply_in(snapshot, reader, &self.request, query, self.commit_seq).await
+        if let Some(query) = self.list {
+            return list_reply_in(snapshot, reader, &self.request, query, self.commit_seq).await;
+        }
+        match self.request.req {
+            Request::RunHistory(_) => {
+                runs::history(snapshot, self.request.id, self.commit_seq).await
+            }
+            Request::RunTimings(_) => {
+                runs::timings(snapshot, self.request.id, self.commit_seq).await
+            }
+            Request::ConfigGet(_)
+            | Request::ConfigDefinitionGet(_)
+            | Request::ConfigPromptModeGet(_) => {
+                settings::reply(snapshot, &self.request, self.commit_seq).await
             }
             // The same instant and rule as the first page of a context list.
-            None => {
+            Request::ContextGet(_)
+            | Request::TaskGet(_)
+            | Request::TaskDefinitionGet(_)
+            | Request::AgentGet(_)
+            | Request::AgentDefinitionGet(_)
+            | Request::GoalGet(_)
+            | Request::GoalProgress(_)
+            | Request::TeamGet(_)
+            | Request::TeamForAgent(_)
+            | Request::RunGet(_) => {
                 let now = iso_from_epoch_ms(self.now_ms);
                 point_reply(snapshot, reader, &self.request, self.commit_seq, &now).await
             }
+            // Refused before any row is read.
+            _ => Err(refuse("this operation has no joined read")),
         }
     }
 }

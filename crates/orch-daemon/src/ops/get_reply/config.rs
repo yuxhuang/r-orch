@@ -69,7 +69,7 @@ const SETTINGS: [(&str, Setting); 20] = [
 /// `config.get`: a known setting, or a known parent as the document of the
 /// settings under it. An unset one has no `value`; an agent limit stored as
 /// `null` is a present `null`. Any other key is refused by name.
-pub(super) async fn value(
+pub(in crate::ops) async fn value(
     snapshot: &dyn ReadSnapshot,
     key: &str,
 ) -> Result<ConfigValue, ErrorBody> {
@@ -92,7 +92,7 @@ pub(super) async fn value(
 /// The canonical document of the known settings, for `config.definition.get`.
 /// It is made from the rows alone, so the comments, the order and the unknown
 /// keys of a 1.0 file are not in it.
-pub(super) async fn canonical(snapshot: &dyn ReadSnapshot) -> Result<Value, ErrorBody> {
+pub(in crate::ops) async fn canonical(snapshot: &dyn ReadSnapshot) -> Result<Value, ErrorBody> {
     // Most settings have a default, so there is always a document.
     Ok(document(snapshot, "").await?.unwrap_or_default())
 }

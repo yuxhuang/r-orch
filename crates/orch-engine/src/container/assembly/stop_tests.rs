@@ -174,6 +174,10 @@ fn native_stop_reports_a_retained_owner() {
         let root = tempfile::tempdir().unwrap();
         let runtime = open(root.path()).await;
         let drain = runtime.shutdown().await;
+        assert!(matches!(
+            runtime.follow_events(&caller()),
+            Err(NativeReadError::Stopping)
+        ));
         let owner = runtime.owner();
         let mut stop = runtime.stop();
         assert_eq!(
@@ -391,6 +395,8 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
     with_stop_test_runtime(|| async {
         let root = tempfile::tempdir().unwrap();
         let runtime = open(root.path()).await;
+        let mut follower = live_log_follower(&runtime).await;
+        let bus = Arc::downgrade(&runtime.inner.events);
         let storage = runtime.inner.storage.clone();
         storage.fail_next_read();
         drop(runtime.db_status(caller(), Origin::Local));
@@ -420,7 +426,12 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
             held.await.unwrap();
             finished.send(()).unwrap();
         });
+        runtime.inner.events.emit(log_event("buffered at Stop"));
         let mut stop = runtime.stop();
+        assert!(
+            follower.next().await.is_none(),
+            "the seal wins over buffered events"
+        );
         while storage.read(caller()).await.is_ok() {
             tokio::task::yield_now().await;
         }
@@ -451,6 +462,8 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
         );
         DataDir::acquire(&root.path().join("data"), &tests::holder())
             .expect("the stop released the directory");
+        assert!(bus.upgrade().is_none(), "the follower holds no bus sender");
+        assert!(follower.next().await.is_none());
         match status.await {
             Ok(status) => assert_eq!(status.tasks, 0),
             Err(DbStatusError::Store(_)) => {}
@@ -1373,5 +1386,52 @@ fn a_joined_export_refuses_live_check_damage_and_keeps_seeded_evidence() {
             "the refused export preserved the damaged source"
         );
         assert_eq!(durable_rows(&reader), durable_before);
+    });
+}
+
+fn log_event(reason: &str) -> orch_domain::OrchestratorEvent {
+    orch_domain::OrchestratorEvent::OrchestratorShutdown {
+        reason: reason.into(),
+    }
+}
+
+/// Observe from the already open Stop fixture, without a second runtime.
+async fn live_log_follower(runtime: &NativeRuntime) -> NativeEvents {
+    let bus = &runtime.inner.events;
+    let before = bus.subscriber_count();
+    let mut other = caller();
+    other.project = "synthetic-other".into();
+    assert!(matches!(
+        runtime.follow_events(&other),
+        Err(NativeReadError::NotPermitted)
+    ));
+    assert_eq!(bus.subscriber_count(), before);
+
+    bus.emit(log_event("before the subscription"));
+    let mut follower = runtime.follow_events(&caller()).expect("follower admitted");
+    assert_eq!(bus.subscriber_count(), before + 1);
+    let first = log_event("first live event");
+    let second = log_event("second live event");
+    bus.emit(first.clone());
+    bus.emit(second.clone());
+    assert_eq!(follower.next().await.as_deref(), Some(&first));
+    assert_eq!(follower.next().await.as_deref(), Some(&second));
+    follower
+}
+
+#[test]
+fn native_idle_log_observation_ends_when_its_bus_is_dropped_without_a_seal() {
+    with_stop_test_runtime(|| async {
+        let root = tests::fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).expect("an invented project");
+        let bus = EventBus::new();
+        let work = Arc::new(SpawnWork::default());
+        let mut follower = NativeEvents {
+            events: bus.subscribe(),
+            work: work.clone(),
+        };
+        drop(bus);
+        assert!(follower.next().await.is_none());
+        assert!(!work.is_sealed());
     });
 }

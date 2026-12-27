@@ -45,6 +45,7 @@ use orch_infra::{
 
 use crate::{
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
+    events::{EventBus, EventSubscription},
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource},
 };
 use tokio::{
@@ -132,6 +133,7 @@ pub(crate) struct Inactive {
     pub(crate) peer: Arc<crate::peer_facade::runtime::PeerRuns>,
     pub(crate) outbound: Arc<crate::orchestrator::lifecycle_v2::outbound::Outbound>,
     pub(crate) facade: Arc<native_facade::NativeFacade>,
+    events: Arc<EventBus>,
     adapters: Arc<AdapterRegistry>,
     caller: Caller,
     config: orch_domain::OrchestratorConfig,
@@ -290,6 +292,23 @@ pub enum NativeReadError {
     Stopping,
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// A live subscription that owns neither a read snapshot nor the runtime.
+pub struct NativeEvents {
+    events: EventSubscription,
+    work: Arc<SpawnWork>,
+}
+
+impl NativeEvents {
+    /// The next event, or `None` once the runtime seals or loses its bus.
+    pub async fn next(&mut self) -> Option<Arc<orch_domain::OrchestratorEvent>> {
+        tokio::select! {
+            biased;
+            () = self.work.cancelled() => None,
+            event = self.events.recv() => event.filter(|_| !self.work.is_sealed()),
+        }
+    }
 }
 
 /// The facts known when a joined native stop could not report success.
@@ -482,6 +501,25 @@ impl NativeRuntime {
         }
     }
 
+    /// Subscribe from now on behalf of an already authorized caller. Another
+    /// project is refused, and a sealed runtime cannot admit a follower.
+    pub fn follow_events(
+        &self,
+        caller: &Caller,
+    ) -> std::result::Result<NativeEvents, NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        let events = self.inner.events.subscribe();
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        Ok(NativeEvents {
+            events,
+            work: self.inner.work.clone(),
+        })
+    }
+
     /// Lend one snapshot of the served project, opened for `caller`, to `work`,
     /// and return what it owns. The caller is already authorized: this checks
     /// only that it names the served project and that the runtime is not sealed.
@@ -552,6 +590,31 @@ impl NativeRuntime {
         self.admit_read(caller, |storage, caller| async move {
             storage.read_team_page_with(caller, page, prepare).await
         })
+    }
+
+    /// Return the run's events from one snapshot, bounded before payload reads
+    /// and again during encoding. Dropping the reply future abandons the read.
+    pub fn read_event_array(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+    ) -> impl Future<Output = std::result::Result<Option<Vec<u8>>, NativeReadError>> + Send + use<>
+    {
+        let abandoned = tokio_util::sync::CancellationToken::new();
+        let abandon_on_drop = abandoned.clone().drop_guard();
+        let read = self.admit_read(caller, move |storage, caller| async move {
+            tokio::select! {
+                biased;
+                () = abandoned.cancelled() => Err(StoreError::Backend(Error::other("event read abandoned"))),
+                result = storage.read_event_array(caller, &run, last, max_bytes) => result,
+            }
+        });
+        async move {
+            let _abandon_on_drop = abandon_on_drop;
+            read.await
+        }
     }
 
     /// Start `job` as one read of the served project that the runtime owns
@@ -995,7 +1058,7 @@ async fn build_gated(
         super::restart_authority::Authority::begin(storage.clone(), caller.clone()).await
     };
     let authority = Arc::new(begun.map_err(store_error)?);
-    let events = Arc::new(crate::events::EventBus::new());
+    let events = Arc::new(EventBus::new());
     // The same inbound owner gates mirror dispatch in the lifecycle and serves
     // the transport's inbound operations; neither can admit a mirror alone.
     let inbound = Arc::new(crate::peer_facade::inbound::Inbound::new(
@@ -1066,11 +1129,12 @@ async fn build_gated(
             .clone()
             .unwrap_or_else(|| config.project.name.clone()),
         clock,
-        events,
+        events.clone(),
         inbound,
     ));
     Ok(Inactive {
         facade,
+        events,
         peer,
         outbound,
         lifecycle,

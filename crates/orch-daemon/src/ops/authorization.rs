@@ -55,6 +55,8 @@ mod read_message_inbox;
 mod read_message_list;
 #[allow(dead_code, reason = "the dispatcher entry is inactive until T24")]
 mod session;
+#[cfg(target_os = "linux")]
+mod settings;
 pub(crate) mod work_admission;
 
 #[cfg(test)]

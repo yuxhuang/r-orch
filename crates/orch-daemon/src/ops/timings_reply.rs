@@ -48,7 +48,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 
-const ENTITY: &str = "run timings";
+pub(super) const ENTITY: &str = "run timings";
 
 /// The shortest value an entry can have: two numbers of one digit.
 const SHORTEST_TIMING: &str = r#"{"started_at_ms":0,"elapsed_ms":0}"#;
@@ -147,7 +147,7 @@ impl Least {
 /// Collect the timings from the lists of one snapshot, as `list` reads them,
 /// refusing once even the shortest result for the rows seen would be over
 /// `ceiling`.
-async fn timings<F>(
+pub(super) async fn timings<F>(
     mut list: impl FnMut(Filter, PageRequest) -> F,
     sampled_at_ms: i64,
     ceiling: usize,
@@ -315,7 +315,7 @@ fn timed(spans: BTreeMap<String, Span>) -> BTreeMap<String, EntityTiming> {
 
 /// Encode a result of at most `ceiling` bytes. It is measured first, so one over
 /// the ceiling is refused before any of it is built.
-fn encode(result: &TimingSnapshot, ceiling: usize) -> Result<Box<RawValue>, ErrorBody> {
+pub(super) fn encode(result: &TimingSnapshot, ceiling: usize) -> Result<Box<RawValue>, ErrorBody> {
     encoded_len(result, ceiling)?;
     Ok(serde_json::value::to_raw_value(result).expect("string keys and integers always encode"))
 }
