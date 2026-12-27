@@ -131,6 +131,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-infra/src/blob/store/temporaries.rs",
+        Verdict::Scoped(
+            "the cfg(test) open-descriptor check reads only this process's own /proc/self/fd and \
+             matches only the canonical path of a file in the test's own temporary directory",
+        ),
+    ),
+    (
         "crates/orch-infra/src/data_dir/confined.rs",
         Verdict::Scoped(
             "publication addresses only its own staging descriptor through /proc/self/fd; \
