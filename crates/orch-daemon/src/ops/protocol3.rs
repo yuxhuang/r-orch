@@ -9,6 +9,8 @@
 //! - [`request_hash`] and [`canonical_json`]: what a request key is bound to;
 //! - [`execute_change`]: authorize, look the key up, run the change and store the
 //!   key in one unit of work, and replay a stored result (R45 to R47, R134);
+//! - [`dispatch_admitted_change`]: the same, refusing new work under the disk
+//!   floor (R85);
 //! - [`store_error`]: how a port error is worded on the wire (R51);
 //! - [`change_reply`]: the terminal line of a change, within the frame bound;
 //! - [`get_versioned`], [`update_entity`], [`ack_attention`]: `revision` and
@@ -20,10 +22,11 @@
 //! - SQLite Team and attachment replies admit before hydration and carry the
 //!   charge through delivery.
 //!
-//! A dispatcher reaches storage through [`dispatch_change`], [`dispatch_get`]
-//! and [`dispatch_list`], which ask the authorization matrix
+//! A dispatcher reaches storage through [`dispatch_admitted_change`],
+//! [`dispatch_get`] and [`dispatch_list`], which ask the authorization matrix
 //! ([`super::authorization`], T18) first. The functions they wrap take their
-//! caller as already authorized.
+//! caller as already authorized. [`dispatch_change`], under the first, asks the
+//! matrix but not the disk floor.
 //!
 //! What activation (plan T24) still has to do is in the receipt of the task that
 //! built this: decode a [`RequestFrame3`], build the principal and the lease scope
@@ -35,15 +38,17 @@ pub use super::event_reply::events_reply as dispatch_events_reply;
 pub use super::get_reply::get_reply as dispatch_get_reply;
 pub use super::read_reply::ReadReply;
 
-use super::authorization::{Authority, Subject, authorize};
+use super::authorization::{Authority, Subject, authorize, work_admission};
 use super::read_reply;
 use super::write_evidence;
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
-use orch_core::store::attention::Attention;
+use orch_core::store::attention::{Attention, DiskSubject};
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{
     self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot, Record,
@@ -51,6 +56,7 @@ use orch_core::store::{
 };
 use orch_domain::{Agent, DomainError};
 use orch_engine::agent_service::project_local_capability;
+use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::clock::SystemClock;
 use orch_infra::sqlite::SqliteStorage;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -943,6 +949,52 @@ pub async fn dispatch_change(
         change,
     )
     .await
+}
+
+/// [`dispatch_change`] with R85's admission: a new change of an operation that
+/// adds work ([`work_admission::adds_work`]) is refused before any effect when a
+/// filesystem is under its floor or cannot be measured. Every other operation
+/// passes unmeasured. `sample` is the daemon's trusted measurement of the
+/// subject it is given.
+///
+/// The refusal takes the change's place inside its unit of work, after the
+/// key's lookup: a stored key is still answered, as a replay or a conflict, and
+/// a refused change stores none.
+pub async fn dispatch_admitted_change(
+    storage: &SqliteStorage,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    now_ms: i64,
+    sample: impl AsyncFnMut(DiskSubject) -> Result<FilesystemSpace, StoreError>,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody> {
+    permit(authority, request)?;
+    let shortage = if work_admission::adds_work(&request.req) {
+        work_admission::measure(authority.project, sample)
+            .await
+            .err()
+    } else {
+        None
+    };
+    // Set only when the refusal stood in for the change, so that any other
+    // failure keeps its own answer.
+    let refused = Arc::new(AtomicBool::new(false));
+    let stood_in = Arc::clone(&refused);
+    let outcome = dispatch_change(storage, authority, request, now_ms, move |unit| {
+        if shortage.is_some() {
+            stood_in.store(true, Ordering::SeqCst);
+            // Any error rolls the unit back. Its text is replaced below.
+            return Err(StoreError::Unrepresentable);
+        }
+        change(unit)
+    })
+    .await;
+    match (outcome, shortage) {
+        (Err(error), Some(shortage)) if refused.load(Ordering::SeqCst) => {
+            Err(shortage.error(error.execution))
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 /// [`dispatch_change`] on the port's reference implementation.
