@@ -1,6 +1,7 @@
 //! Durable original associations, including retired keys. No custody is inferred.
 use super::restart::{self, ExecutionIdentity, Session};
 use super::*;
+use crate::sqlite::storage::PeerRoute;
 use orch_core::store::leases::restart::{PeerDiscovery, PeerReservation, ReservationOutcome};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -305,6 +306,76 @@ pub(crate) fn lookup(
             Ok(PeerReservationRecord { reservation, state })
         })
         .transpose()
+}
+
+/// Where the live claim `live` was sent, for a state view whose caller has
+/// already been checked on this transaction. Only the alias, the key and whether
+/// the acknowledgement is bound leave this function.
+///
+/// The association is found by the claim, never by an alias or key derived from
+/// its agent. A row of an earlier claim of the task names another epoch and run,
+/// so neither read finds it; a row which contradicts this claim fails the read.
+pub(crate) fn displayed(
+    tx: &Transaction<'_>,
+    caller: &Caller,
+    live: &Lease,
+) -> Result<Option<PeerRoute>> {
+    use orch_core::store::leases::restart::PeerReservationState as State;
+
+    // Two statements rather than one `OR`, so that each uses its index.
+    let by_attempt = tx
+        .query_row(
+            "SELECT task_id,agent_id,run_id,lineage,epoch,expires_at,session,controller_id,alias,execution_key,state \
+             FROM peer_reservations \
+             WHERE project_id=?1 AND task_id=?2 AND lineage=?3 AND epoch=?4",
+            params![
+                caller.project,
+                live.task,
+                live.lineage,
+                i64::try_from(live.epoch).map_err(|_| StoreError::StaleEpoch)?
+            ],
+            reservation_row,
+        )
+        .optional()?;
+    let by_run = tx
+        .query_row(
+            "SELECT task_id,agent_id,run_id,lineage,epoch,expires_at,session,controller_id,alias,execution_key,state \
+             FROM peer_reservations WHERE project_id=?1 AND run_id=?2",
+            params![caller.project, live.run],
+            reservation_row,
+        )
+        .optional()?;
+    let mut found = None;
+    for (reservation, state) in [by_attempt, by_run].into_iter().flatten() {
+        let state = validate_record(tx, &reservation, &state)?;
+        if !same_attempt(&reservation.lease, live) {
+            return Err(LeaseError::Corrupt(
+                "peer reservation and live claim differ".into(),
+            ));
+        }
+        found = Some((reservation, state));
+    }
+    let binding = restart::read_binding(tx, caller, &live.task)?
+        .filter(|binding| same_attempt(&binding.lease, live));
+    let route = |alias: &str, execution_key: &str, acknowledged| PeerRoute {
+        alias: alias.to_owned(),
+        execution_key: execution_key.to_owned(),
+        acknowledged,
+    };
+    // The pairs [`discovery`] accepts, for one claim.
+    match (found, binding) {
+        (Some((r, State::Uncertain)), None) => Ok(Some(route(&r.alias, &r.execution_key, false))),
+        (Some((r, State::Bound)), Some(binding)) if correlated(&r, &binding.evidence) => {
+            Ok(Some(route(&r.alias, &r.execution_key, true)))
+        }
+        (Some(_), _) => Err(LeaseError::Corrupt(
+            "peer reservation and binding differ".into(),
+        )),
+        // A binding without a reservation is older than the reservation table.
+        (None, binding) => Ok(binding.and_then(|binding| {
+            key(&binding.evidence).map(|(alias, execution_key)| route(alias, execution_key, true))
+        })),
+    }
 }
 
 #[cfg(test)]

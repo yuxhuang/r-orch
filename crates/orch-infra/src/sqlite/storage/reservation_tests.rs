@@ -1546,3 +1546,75 @@ async fn terminal_proof_instance_and_review_policy_are_fenced() {
     assert!(matches!(task.entity, Entity::Task(task) if task.status == TaskStatus::Review));
     assert!(view.read_pending_intents(0, 64).await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn registry_alias_lookup_uses_project_and_current_attempt() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), tests::without_admission_expiry())
+        .expect("initialize the synthetic storage");
+    storage
+        .close()
+        .await
+        .expect("close before writing the fixture");
+    {
+        let db = crate::sqlite::open_connection(
+            &data,
+            crate::sqlite::ConnectionRole::Writer,
+            crate::sqlite::Synchronous::Normal,
+        )
+        .expect("open the synthetic database for seeding");
+        db.execute_batch(
+            r#"INSERT INTO restart_sessions(sequence,identity,lineage)
+             VALUES(1,'0123456789abcdef0123456789abcdef','lineage');
+             INSERT INTO peer_reservations VALUES
+                 ('project','u','a','u','lineage',1,100,1,'c','uncertain','key','uncertain'),
+                 ('project','b','a','b','lineage',1,100,1,'c','bound','key','bound'),
+                 ('project','c','a','c','lineage',1,100,1,'c','closed','key','closed'),
+                 ('foreign','u','a','u','lineage',1,100,1,'c','other','key','uncertain');
+             INSERT INTO restart_bindings VALUES
+                 ('project','legacy','a','r1','lineage',1,100,1,
+                  '{"kind":"peer","alias":"legacy"}'),
+                 ('project','stale','b','r2','lineage',1,100,1,
+                  '{"kind":"peer_v2","alias":"stale"}'),
+                 ('foreign','foreign','a','r1','lineage',1,100,1,
+                  '{"kind":"peer","alias":"foreign"}');
+             INSERT INTO leases
+                 (project_id,task_id,run_id,agent_id,worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at)
+             VALUES ('project','legacy','r1','a','w',1,'lineage','active',1,1,200),
+                    ('project','stale','r2','b','w',2,'lineage','active',1,1,200),
+                    ('foreign','foreign','r1','a','w',1,'lineage','active',1,1,200);"#,
+        )
+        .expect("seed reservations and bindings without dispatch");
+    }
+    let storage = SqliteStorage::open(data, tests::without_admission_expiry())
+        .expect("reopen the synthetic storage");
+    let mut caller = owner();
+    caller.project = "project".into();
+    for (alias, expected) in [
+        ("uncertain", true),
+        ("bound", true),
+        ("closed", false),
+        ("legacy", true),
+        ("stale", false),
+        ("other", false),
+        ("foreign", false),
+    ] {
+        assert_eq!(
+            storage
+                .peer_alias_in_use(caller.clone(), alias.into())
+                .await
+                .expect("read alias custody"),
+            expected,
+            "{alias}"
+        );
+    }
+    caller.principal = store::Principal::Worker {
+        identity: "worker".into(),
+    };
+    assert!(matches!(
+        storage.peer_alias_in_use(caller, "legacy".into()).await,
+        Err(StoreError::Unrepresentable)
+    ));
+    storage.close().await.expect("close the synthetic storage");
+}

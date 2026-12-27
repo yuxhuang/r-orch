@@ -39,8 +39,11 @@ mod context;
 
 mod goal;
 
+mod maintenance;
+
 mod messages;
 
+pub(super) mod registry;
 mod teams;
 
 const TASK: &str = "tsk_session";

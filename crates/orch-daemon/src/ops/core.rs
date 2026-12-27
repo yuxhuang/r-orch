@@ -36,6 +36,7 @@ impl ServiceHandler {
                 .await
                 .map_err(service_error)?,
             state: self.engine.state.read().await.map_err(service_error)?,
+            open_attention: None,
         })
     }
     pub(super) async fn state_get(

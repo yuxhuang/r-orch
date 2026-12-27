@@ -1,0 +1,589 @@
+//! Registry changes over invented file and storage roots, with no work given out.
+
+use std::sync::atomic::Ordering;
+
+use super::*;
+use crate::ops::ServiceHandler;
+use crate::ops::authorization::joined_changes::controls::with_write_hints;
+use crate::ops::authorization::tests::worker;
+use orch_engine::container::OperationBoundary;
+use orch_infra::storage::remote::FileRemoteStore;
+
+pub(in crate::ops::authorization::joined_session_tests) async fn legacy_handler(
+    root: &Path,
+) -> ServiceHandler {
+    let engine = Arc::new(
+        orch_engine::build_full_with(
+            root,
+            orch_engine::EngineSeams {
+                global_config_path: Some(root.join("global.yml")),
+                claude_prompt_directory: Some(root.join("claude-prompts")),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("build the file-backed handler for this fixture"),
+    );
+    let coordinator = Arc::new(crate::coordinator::ProjectCoordinator::new(
+        engine.events.operation_boundary(),
+    ));
+    ServiceHandler::new(engine, coordinator)
+}
+
+pub(in crate::ops::authorization::joined_session_tests) fn registry_frame(
+    op: &str,
+    args: Value,
+    keyed: bool,
+) -> RequestFrame3 {
+    let mut frame = json!({"id": 7, "req": {"op": op, "args": args}});
+    if keyed {
+        frame["key"] = json!("synthetic-registry-key");
+    }
+    let frame = RequestFrame3::parse(&frame.to_string()).expect("decode a fixture operation");
+    if keyed {
+        assert!(frame.key.is_some());
+        assert!(frame.effective_key().is_none());
+    }
+    frame
+}
+
+/// The counts after reopen include every stored intent, even one marked done.
+pub(in crate::ops::authorization::joined_session_tests) fn assert_registry_history(
+    data: &Path,
+    expected: [(&str, i64); 2],
+) {
+    let directory = DataDir::acquire(data, &holder()).expect("the stopped directory reopens");
+    let db = open_connection(&directory, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open the invented database read-only");
+    for (project, seeded_leases) in expected {
+        let counts: (i64, i64, i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM runs WHERE project_id = ?1),
+                        (SELECT count(*) FROM leases WHERE project_id = ?1),
+                        (SELECT count(*) FROM intents WHERE project_id = ?1),
+                        (SELECT count(*) FROM request_keys WHERE project_id = ?1)",
+                [project],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("inspect the stored history of the invented project");
+        assert_eq!(counts, (0, seeded_leases, 0, 0), "{project}");
+    }
+}
+
+fn remove(alias: &str) -> RequestFrame3 {
+    registry_frame("remote.remove", json!({"alias": alias}), true)
+}
+
+fn add(alias: &str, addr: &str) -> RequestFrame3 {
+    registry_frame("remote.add", json!({"alias": alias, "addr": addr}), true)
+}
+
+struct RegistryCall<'a> {
+    project: &'a str,
+    connection: OpContext,
+    record: Authenticated,
+    runtime: &'a NativeRuntime,
+    files: &'a FileRemoteStore,
+}
+
+impl<'a> RegistryCall<'a> {
+    fn new(project: &'a str, runtime: &'a NativeRuntime, files: &'a FileRemoteStore) -> Self {
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let record = Authenticated {
+            session_id: connection.session_id,
+            caller: owner(project),
+            lease: None,
+        };
+        Self {
+            project,
+            connection,
+            record,
+            runtime,
+            files,
+        }
+    }
+
+    fn admit(&self, frame: &RequestFrame3) -> Result<AdmittedChange, ErrorBody> {
+        let served = Served {
+            project: self.project,
+            lease: None,
+            now_ms: NOW,
+        };
+        AdmittedChange::admit(&served, &self.connection, Some(&self.record), frame)
+    }
+
+    async fn remove(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
+        self.admit(frame)?
+            .run_remote_remove(
+                |caller, alias| self.runtime.peer_alias_in_use(caller, alias),
+                || self.files.clone(),
+            )
+            .await
+    }
+
+    async fn add(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
+        self.admit(frame)?
+            .run_remote_add(|| self.files.clone())
+            .await
+    }
+}
+
+async fn round_trip() {
+    let root = tempfile::tempdir().expect("new served project");
+    let second = tempfile::tempdir().expect("new unrelated project");
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the served project");
+    let served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let runtime = start(root.path(), &data, &served).await;
+    let files = FileRemoteStore::new(paths.clone());
+    let other_files = FileRemoteStore::new(Paths::new(second.path()));
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+
+    assert_error(
+        call.add(&add("UPPER", "node")).await,
+        ErrorCode::InvalidArguments,
+    );
+    assert_error(
+        call.add(&add("peer", "bad/address")).await,
+        ErrorCode::InvalidArguments,
+    );
+    assert!(!paths.remotes_path().with_extension("lock").exists());
+    let first = add("peer", "node");
+    let reply = call
+        .add(&first)
+        .await
+        .expect("the registry accepts a new alias")
+        .into_ok(&first, 0)
+        .expect("the add reply encodes");
+    assert!(!reply.replayed);
+    assert_eq!(
+        serde_json::from_str::<Value>(reply.ok.get()).expect("parse the created entry"),
+        json!({"alias":"peer","addr":"node:7690","added_at":orch_core::clock::iso_from_epoch_ms(NOW)})
+    );
+    let duplicate = call
+        .add(&first)
+        .await
+        .expect_err("an unkeyed retry sees the duplicate");
+    assert_eq!(duplicate.message.as_str(), "Remote peer already exists");
+    assert_eq!(duplicate.execution, Execution::NotExecuted);
+
+    other_files
+        .add_bounded(orch_domain::RemoteConfig {
+            alias: "peer".into(),
+            addr: "other-node:7690".into(),
+            added_at: "synthetic".into(),
+        })
+        .await
+        .expect("same alias in an unrelated project");
+    let removed = remove("peer");
+    assert_eq!(
+        call.remove(&removed).await.expect("remove the alias"),
+        Executed::Applied("null".into())
+    );
+    let again = call
+        .remove(&removed)
+        .await
+        .expect_err("an unkeyed retry sees absence");
+    assert_eq!(again.message.as_str(), "Remote peer not found");
+    assert_eq!(again.execution, Execution::NotExecuted);
+    assert!(
+        files
+            .list_bounded()
+            .await
+            .expect("the served registry remains readable")
+            .is_empty()
+    );
+    assert_eq!(
+        other_files
+            .list_bounded()
+            .await
+            .expect("other registry is independent")[0]
+            .addr,
+        "other-node:7690"
+    );
+    call.add(&add("partial", "node"))
+        .await
+        .expect("seed a partial removal");
+    std::fs::create_dir_all(paths.remotes_dir().join("partial.json"))
+        .expect("status cleanup will find a directory");
+    let partial = call
+        .remove(&remove("partial"))
+        .await
+        .expect_err("status cleanup fails");
+    assert_eq!(partial.execution, Execution::Unknown);
+    let absent = call
+        .remove(&remove("partial"))
+        .await
+        .expect_err("the registry edit landed");
+    assert_eq!(absent.message.as_str(), "Remote partial not found");
+    assert_eq!(absent.execution, Execution::NotExecuted);
+
+    let refused = call
+        .admit(&remove("sealed"))
+        .expect("admit before asking the owner")
+        .run_remote_remove(
+            |_, _| std::future::ready(Err(NativeReadError::Stopping)),
+            || panic!("seal must refuse before a file operation"),
+        )
+        .await;
+    assert_error(refused, ErrorCode::ShuttingDown);
+
+    stop_and_reopen(runtime, &data).await;
+    assert_registry_history(&data, [(&served.key, 0), (OTHER, 0)]);
+}
+
+#[test]
+fn joined_registry_changes_round_trip_with_ignored_keys_and_admission_time() {
+    within(round_trip);
+}
+
+async fn hinted_changes() {
+    let root = tempfile::tempdir().expect("a fresh project");
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the project");
+    let served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let runtime = start(root.path(), &data, &served).await;
+    let files = FileRemoteStore::new(paths.clone());
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+    let boundary = Arc::new(OperationBoundary::new());
+
+    let added = with_write_hints(&boundary, call.add(&add("peer", "node"))).await;
+    added.value.expect("the add applies");
+    assert_eq!(added.commit_seq, 1, "an applied add publishes one hint");
+    let duplicate = with_write_hints(&boundary, call.add(&add("peer", "node"))).await;
+    duplicate.value.expect_err("the alias is taken");
+    assert_eq!(duplicate.commit_seq, 1, "a refused edit publishes none");
+    let removed = with_write_hints(&boundary, call.remove(&remove("peer"))).await;
+    removed.value.expect("the removal applies");
+    assert_eq!(removed.commit_seq, 2);
+
+    call.add(&add("partial", "node"))
+        .await
+        .expect("seed a partial removal");
+    std::fs::create_dir_all(paths.remotes_dir().join("partial.json"))
+        .expect("status cleanup will find a directory");
+    let partial = with_write_hints(&boundary, call.remove(&remove("partial"))).await;
+    assert_eq!(
+        partial.value.expect_err("status cleanup fails").execution,
+        Execution::Unknown
+    );
+    assert_eq!(partial.commit_seq, 3, "an uncertain edit is reread");
+
+    let before = std::fs::read(paths.remotes_path()).expect("the registry before a cancel");
+    call.connection.cancelled.store(true, Ordering::SeqCst);
+    let cancelled = with_write_hints(&boundary, call.add(&add("late", "node"))).await;
+    let error = cancelled.value.expect_err("a cancelled edit never starts");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.execution, Execution::NotExecuted);
+    assert_eq!(cancelled.commit_seq, 3);
+    assert_eq!(
+        std::fs::read(paths.remotes_path()).expect("the registry after a cancel"),
+        before
+    );
+
+    stop_and_reopen(runtime, &data).await;
+    assert_registry_history(&data, [(&served.key, 0), (OTHER, 0)]);
+}
+
+#[test]
+fn joined_registry_changes_hint_once_they_may_have_written() {
+    within(hinted_changes);
+}
+
+async fn refused_writes() {
+    use std::cell::Cell;
+
+    let root = tempfile::tempdir().expect("a fresh project");
+    let paths = Paths::new(root.path());
+    let connection = session(CallerKind::Cli, SessionMode::Normal);
+    let other_connection = session(CallerKind::Cli, SessionMode::Normal);
+    let mcp = session(CallerKind::Mcp, SessionMode::Normal);
+    let readonly = session(CallerKind::Cli, SessionMode::ReadOnly);
+    let lease = Lease {
+        task: "tsk_1".into(),
+        agent: "agt_1".into(),
+        run: "run_1".into(),
+        lineage: "lineage".into(),
+        epoch: 1,
+        expires_at: NOW + 100,
+    };
+    let expired = Lease {
+        expires_at: NOW - 1,
+        ..lease.clone()
+    };
+    let stale = Lease {
+        epoch: 2,
+        ..lease.clone()
+    };
+    let mut task = task();
+    task.project = "registry".into();
+    let mut worker = worker();
+    worker.project = "registry".into();
+    let cases = [
+        (&connection, connection.session_id, worker, None, None),
+        (
+            &connection,
+            connection.session_id,
+            task.clone(),
+            Some(lease.clone()),
+            Some(&lease),
+        ),
+        (
+            &connection,
+            connection.session_id,
+            task.clone(),
+            Some(lease.clone()),
+            Some(&expired),
+        ),
+        (
+            &connection,
+            connection.session_id,
+            task,
+            Some(lease.clone()),
+            Some(&stale),
+        ),
+        (&connection, connection.session_id, owner(OTHER), None, None),
+        (
+            &connection,
+            other_connection.session_id,
+            owner("registry"),
+            None,
+            None,
+        ),
+        (&mcp, mcp.session_id, owner("registry"), None, None),
+        (
+            &readonly,
+            readonly.session_id,
+            owner("registry"),
+            None,
+            None,
+        ),
+    ];
+    let asked = Cell::new(0);
+    for (ctx, session_id, caller, bound, current) in cases {
+        let record = Authenticated {
+            session_id,
+            caller,
+            lease: bound,
+        };
+        let served = Served {
+            project: "registry",
+            lease: current,
+            now_ms: NOW,
+        };
+        let files = || {
+            asked.set(asked.get() + 1);
+            FileRemoteStore::new(paths.clone())
+        };
+        let reply = async {
+            AdmittedChange::admit(&served, ctx, Some(&record), &add("peer", "node"))?
+                .run_remote_add(files)
+                .await
+        }
+        .await;
+        assert_error(reply, ErrorCode::NotPermitted);
+        let reply = async {
+            AdmittedChange::admit(&served, ctx, Some(&record), &remove("peer"))?
+                .run_remote_remove(
+                    |_, _| {
+                        asked.set(asked.get() + 1);
+                        std::future::ready(Ok(false))
+                    },
+                    files,
+                )
+                .await
+        }
+        .await;
+        assert_error(reply, ErrorCode::NotPermitted);
+    }
+    assert_eq!(asked.get(), 0);
+    assert!(!paths.remotes_path().exists());
+    assert!(!paths.remotes_path().with_extension("lock").exists());
+}
+
+#[test]
+fn joined_registry_change_refusals_call_no_suppliers() {
+    within(refused_writes);
+}
+
+fn seed_associations(data: &Path, project: &str) {
+    let directory = DataDir::acquire(data, &holder()).expect("open an invented database");
+    let db = open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the fixture for seeding");
+    db.execute(
+        "INSERT INTO restart_sessions(sequence,identity,lineage)
+         VALUES(1,'0123456789abcdef0123456789abcdef','lineage')",
+        [],
+    )
+    .expect("seed the fixture restart record");
+    // The product writes the record and the head together, and a start refuses
+    // history without one.
+    db.execute(
+        "INSERT INTO restart_head(singleton,session) VALUES(1,1)",
+        [],
+    )
+    .expect("seed the restart head");
+    for (scope, alias, state) in [
+        (project, "uncertain", "uncertain"),
+        (project, "bound", "bound"),
+        (project, "closed", "closed"),
+        (OTHER, "outside", "uncertain"),
+    ] {
+        db.execute(
+            "INSERT INTO peer_reservations
+                 (project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,session,controller_id,alias,execution_key,state)
+             VALUES(?1,?2,'agent',?2,'lineage',1,100,1,'synthetic-controller',?2,'synthetic-key',?3)",
+            [scope, alias, state],
+        ).expect("seed the reservation, with no claim");
+    }
+    db.execute(
+        "INSERT INTO restart_bindings
+             (project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,session,evidence)
+         VALUES(?1,'legacy','agent','legacy','lineage',1,100,1,?2)",
+        [project, r#"{"kind":"peer","alias":"legacy","execution_key":"synthetic-key","session":"synthetic-session"}"#],
+    ).expect("seed a pre-009 peer binding");
+    db.execute(
+        "INSERT INTO leases
+             (project_id,task_id,run_id,agent_id,worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at)
+         VALUES(?1,'legacy','legacy','agent','synthetic-worker',1,'lineage','active',1,1,?2)",
+        (project, i64::MAX - 1),
+    ).expect("seed the binding's lease, with no claim");
+}
+
+async fn associated_removal() {
+    let root = tempfile::tempdir().expect("a fresh project");
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the project");
+    let served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let storage = open_storage(&data);
+    storage.close().await.expect("settle schema initialization");
+    drop(storage);
+    seed_associations(&data, &served.key);
+    let runtime = start(root.path(), &data, &served).await;
+    let files = FileRemoteStore::new(paths.clone());
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+    for alias in ["uncertain", "bound", "closed", "legacy", "outside"] {
+        call.add(&add(alias, "node"))
+            .await
+            .expect("register the invented peer");
+    }
+    let before = std::fs::read(paths.remotes_path()).expect("the registry before conflicts");
+    for alias in ["uncertain", "bound", "legacy"] {
+        assert_error(call.remove(&remove(alias)).await, ErrorCode::Conflict);
+        assert_eq!(
+            std::fs::read(paths.remotes_path()).expect("registry after refusal"),
+            before
+        );
+    }
+    for alias in ["closed", "outside"] {
+        assert_eq!(
+            call.remove(&remove(alias))
+                .await
+                .expect("historical and other-project rows are harmless"),
+            Executed::Applied("null".into())
+        );
+    }
+    // The 1.0 route sees exactly the same file and removes the association-blind alias.
+    let legacy = legacy_handler(root.path()).await;
+    let frame = remove("uncertain");
+    let orch_proto::ops::Request::RemoteRemove(args) = frame.req else {
+        panic!("the fixture is a remote removal");
+    };
+    legacy
+        .remote_remove(&call.connection, args)
+        .await
+        .expect("1.0 removes the associated alias");
+    assert!(
+        files
+            .list_bounded()
+            .await
+            .expect("reopen the registry")
+            .iter()
+            .all(|row| row.alias != "uncertain")
+    );
+    stop_and_reopen(runtime, &data).await;
+    assert_registry_history(&data, [(&served.key, 1), (OTHER, 0)]);
+}
+
+#[test]
+fn joined_registry_blocks_current_associations_where_legacy_remove_succeeds() {
+    within(associated_removal);
+}
+
+async fn lock_wait_during_stop() {
+    let root = tempfile::tempdir().expect("a fresh project");
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the project");
+    let served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let runtime = start(root.path(), &data, &served).await;
+    let files = FileRemoteStore::new(paths.clone());
+    let ctx = session(CallerKind::Cli, SessionMode::Normal);
+    let facts = Served {
+        project: &served.key,
+        lease: None,
+        now_ms: NOW,
+    };
+    let record = Authenticated {
+        session_id: ctx.session_id,
+        caller: owner(&served.key),
+        lease: None,
+    };
+    let add = |frame: &RequestFrame3| {
+        AdmittedChange::admit(&facts, &ctx, Some(&record), frame).expect("admit the owner change")
+    };
+    add(&registry_frame(
+        "remote.add",
+        json!({"alias":"peer","addr":"node"}),
+        false,
+    ))
+    .run_remote_add(|| files.clone())
+    .await
+    .expect("seed the registry");
+    let before = std::fs::read(paths.remotes_path()).expect("read seeded bytes");
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(paths.remotes_path().with_extension("lock"))
+        .expect("open the registry lock");
+    lock.try_lock().expect("hold the registry lock");
+    let admitted = add(&registry_frame(
+        "remote.add",
+        json!({"alias":"second","addr":"node"}),
+        false,
+    ));
+    let (waiting, observed) = tokio::sync::oneshot::channel();
+    let change = tokio::spawn(async move {
+        admitted
+            .run_remote_add(|| {
+                waiting.send(()).expect("the stop test is still waiting");
+                files
+            })
+            .await
+    });
+    observed.await.expect("the edit has entered the file route");
+    // Stop settles while the registry lock is still held.
+    tokio::time::timeout(Duration::from_secs(4), stop_and_reopen(runtime, &data))
+        .await
+        .expect("Stop does not join the registry lock wait");
+    assert!(!change.is_finished());
+    let error = change
+        .await
+        .expect("the edit returned")
+        .expect_err("the lock timed out");
+    assert_eq!(error.execution, Execution::NotExecuted);
+    assert!(error.message.contains("timed out after 5s"));
+    assert_eq!(
+        std::fs::read(paths.remotes_path()).expect("unchanged registry"),
+        before
+    );
+    assert_registry_history(&data, [(&served.key, 0), (OTHER, 0)]);
+}
+
+#[test]
+fn joined_registry_lock_wait_times_out_without_delaying_stop() {
+    within(lock_wait_during_stop);
+}

@@ -51,6 +51,13 @@ struct AgentView {
     effective_config: Option<EffectiveConfig>,
 }
 
+/// Read the one stored preference used by the remote status report.
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the joined registry is inactive until T24")]
+pub(super) async fn peer_listen(snapshot: &dyn ReadSnapshot) -> Result<ConfigValue, ErrorBody> {
+    config::value(snapshot, "peer.listen").await
+}
+
 /// Answer a stored read using the caller and commit ordinal observed by the
 /// dispatcher. A remote agent id is not resolved: only stored rows are read.
 pub async fn get_reply<S: Storage + ?Sized>(
@@ -214,6 +221,20 @@ pub(super) async fn point_reply(
         }
     };
     entity_reply(request.id, body, observed_commit_seq, family, id)
+}
+
+/// The project's name: its config row, or the default when it has none. The
+/// reader of `config.get project.name`, so that there is one default and one
+/// type check.
+pub(super) async fn project_name(snapshot: &dyn ReadSnapshot) -> Result<String, ErrorBody> {
+    match config::value(snapshot, "project.name").await?.value {
+        Some(Value::String(name)) => Ok(name),
+        _ => Err(ErrorBody::new(
+            ErrorCode::General,
+            "the stored setting project.name is not valid",
+            Execution::NotExecuted,
+        )),
+    }
 }
 
 /// Joined callers supply their served cutoff. Standalone callers keep sampling

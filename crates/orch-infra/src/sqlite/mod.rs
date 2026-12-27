@@ -353,8 +353,8 @@ mod non_task_cursor;
 )]
 mod storage;
 pub use storage::{
-    AttachmentDamage, AttachmentRead, BlobRetirement, CustodyRefused, DatabaseRecords,
-    DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry, RetainedWrite,
+    ActiveClaim, AttachmentDamage, AttachmentRead, BlobRetirement, CustodyRefused, DatabaseRecords,
+    DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry, PeerRoute, RetainedWrite,
     SavedDispatchStore, SqliteStorage, StorageOptions, VerifiedFacts, VerifiedStatus,
     VerifyOptions, WriteAttempt, import_working_bytes,
 };
