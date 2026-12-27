@@ -596,7 +596,7 @@ const MODES: [SessionMode; 3] = [
 ];
 
 /// The port operations that are for the local owner alone, with whether each only reads.
-const LOCAL_OWNER: [(DaemonOperation, bool); 12] = [
+const LOCAL_OWNER: [(DaemonOperation, bool); 14] = [
     (DaemonOperation::ReadIntents, true),
     (DaemonOperation::AddIntent, false),
     (DaemonOperation::FinishIntent, false),
@@ -604,6 +604,8 @@ const LOCAL_OWNER: [(DaemonOperation, bool); 12] = [
     (DaemonOperation::RecordEventGap, false),
     (DaemonOperation::PruneEvents, false),
     (DaemonOperation::ReadMetrics, true),
+    (DaemonOperation::ReadPolicy, true),
+    (DaemonOperation::SetPolicy, false),
     (DaemonOperation::ReadDbStatus, true),
     (DaemonOperation::ReadDbVerify, true),
     (DaemonOperation::ReadDbQuery, true),
@@ -658,12 +660,17 @@ fn an_owner_only_port_operation_admits_the_local_owner_alone() {
             };
             assert_refused(super::authorize(&bound, subject));
         }
-        // The daemon's own work has no session.
+        // The daemon's own work has no session; it never sets preapproval (R93).
         let own = Authority {
             session: None,
             ..authority(&owner, &connection)
         };
-        super::authorize(&own, subject).unwrap_or_else(|_| panic!("the daemon, {operation:?}"));
+        let result = super::authorize(&own, subject);
+        if operation == DaemonOperation::SetPolicy {
+            assert_refused(result);
+        } else {
+            result.unwrap_or_else(|_| panic!("the daemon, {operation:?}"));
+        }
     }
 }
 
