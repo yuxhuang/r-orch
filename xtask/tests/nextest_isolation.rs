@@ -475,6 +475,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-infra/src/sqlite/test_support.rs",
+        Verdict::PerProcess(
+            "EXPORT_HOOKS is a process-local registry of one-shot export hooks, each keyed by \
+             its test's own temporary data directory; it serialises no host-wide resource, so \
+             separate nextest processes cannot lose required mutual exclusion",
+        ),
+    ),
+    (
         "crates/orch-infra/src/sqlite/storage/restart.rs",
         Verdict::PerProcess(
             "STARTED is a process-local registry of weak DataDir ownership identities; \

@@ -57,6 +57,12 @@ impl fmt::Display for ExportSubject {
 pub enum ExportRefusal {
     #[error("export refused: only the owner may export")]
     NotOwner,
+    #[error("export refused: another backup or export is in progress")]
+    Busy,
+    #[error("export refused: the daemon is stopping")]
+    Sealed,
+    #[error("export stopped before settlement")]
+    Stopped,
     #[error("export refused: storage is unavailable")]
     Unavailable,
     #[error("export refused: the generation is not a stored id")]

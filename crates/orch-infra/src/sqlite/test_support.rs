@@ -32,6 +32,7 @@
 //! ```
 use super::{Result, SqliteError, SqliteStorage, StorageOptions};
 use crate::data_dir::DataDir;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
@@ -85,6 +86,97 @@ pub fn open(data: Arc<DataDir>, options: StorageOptions) -> Result<(SqliteStorag
     let storage = SqliteStorage::open_inner(data, options, Some(sender))?;
     let control = receiver.recv().map_err(|_| SqliteError::WriterClosed)?;
     Ok((storage, control))
+}
+
+/// Seed both copies of a generation in a never-restored synthetic database.
+/// The lock must cover the fixture's direct `data` child, and schema setup
+/// must have completed before this is called.
+pub fn seed_backup_generation(
+    fixture: &tempfile::TempDir,
+    data: &DataDir,
+    generation: &str,
+) -> Result<()> {
+    use crate::data_dir::confined::ConfinedDir;
+
+    ConfinedDir::open(fixture.path())?.check_child_dir("data", data.root())?;
+    if !super::restore::is_generation(generation) {
+        return Err(std::io::Error::other("invalid synthetic generation").into());
+    }
+    let db = super::open_connection(
+        data,
+        super::ConnectionRole::Writer,
+        super::Synchronous::Normal,
+    )?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO daemon_config (key, value, revision) VALUES ('generation', ?1, 1)",
+        [generation],
+    )?;
+    let mut file = data.root().create_file("generation")?;
+    file.write_all(generation.as_bytes())?;
+    file.sync_all()?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// One point of an admitted export or backup, as its hook sees it.
+pub struct ExportPoint<'a> {
+    /// The step asked for, or one of the four points between steps that no stop
+    /// refuses: `admitted`, `taking the directory`, `setting up the keeper` and
+    /// `keeper ready`.
+    pub at: &'static str,
+    pub(super) state: &'a super::FailureState,
+    pub(super) memory: &'a super::SqliteMemory,
+    pub(super) closing: &'a dyn Fn() -> bool,
+}
+
+impl ExportPoint<'_> {
+    /// Whether the storage's close has begun.
+    pub fn closing(&self) -> bool {
+        (self.closing)()
+    }
+
+    /// Latch the storage as lost, as a fatal observation does.
+    pub fn lose_storage(&self) {
+        self.state
+            .latch(super::FailureSource::Tool, super::FatalCause::SqliteCorrupt);
+    }
+
+    /// Record a refusal on the storage's memory ledger, as an admission that it
+    /// cannot pay does. Nothing is latched.
+    pub fn exhaust_memory(&self) {
+        self.memory.budget().opaque_heap_failure();
+    }
+}
+
+/// Runs on the call's own thread, so it may block to hold the call. An error
+/// fails the step or point it was given.
+pub type ExportHook = Box<dyn FnMut(&ExportPoint<'_>) -> std::io::Result<()> + Send>;
+
+/// Each hook waits for one call over its own data directory, so tests that run
+/// together do not meet.
+static EXPORT_HOOKS: Mutex<Vec<(std::path::PathBuf, ExportHook)>> = Mutex::new(Vec::new());
+
+/// Hook the next export or backup admitted over the data directory at `data`,
+/// also one of a storage that the test does not hold.
+pub fn hook_next_export(
+    data: &std::path::Path,
+    hook: impl FnMut(&ExportPoint<'_>) -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    let data = data.canonicalize()?;
+    EXPORT_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((data, Box::new(hook)));
+    Ok(())
+}
+
+pub(super) fn take_export_hook(data: &DataDir) -> Option<ExportHook> {
+    let database = data.database_path();
+    let data = database.parent()?.canonicalize().ok()?;
+    let mut hooks = EXPORT_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let index = hooks.iter().position(|(hooked, _)| *hooked == data)?;
+    Some(hooks.swap_remove(index).1)
 }
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ use crate::ops::authorization::session::{Authenticated, Served};
 use crate::ops::authorization::tests::{session, task};
 use crate::ops::protocol3::{Executed, request_hash, update_entity};
 
+mod backup;
 mod context;
 
 mod database;

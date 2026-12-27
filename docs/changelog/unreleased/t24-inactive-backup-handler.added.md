@@ -1,0 +1,1 @@
+Prepare the inactive owner-only SQLite backup operation for the protocol 3 daemon. A backup or export that fails after admission reports recorded storage loss ahead of a Stop. The installed daemon does not use this path.

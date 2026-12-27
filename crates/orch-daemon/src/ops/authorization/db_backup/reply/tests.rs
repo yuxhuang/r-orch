@@ -46,6 +46,8 @@ fn fixture() -> Fixture {
             [PROJECT],
         )
         .expect("the served project is stored");
+    orch_infra::sqlite::test_support::seed_backup_generation(&root, &data, GENERATION)
+        .expect("the never-restored generation is seeded");
     Fixture {
         backups: data.database_path().with_file_name("backups"),
         storage,
@@ -55,6 +57,19 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    async fn back_up(
+        &self,
+        caller: Caller,
+    ) -> Result<Result<String, BackupRefused>, orch_engine::NativeReadError> {
+        let storage = self.storage.clone();
+        let exclusion = self.exclusion.clone();
+        Ok(tokio::task::spawn_blocking(move || {
+            storage.backup_current_generation(caller, &exclusion)
+        })
+        .await
+        .expect("the fixture backup returned"))
+    }
+
     fn names(&self) -> Vec<String> {
         std::fs::read_dir(&self.backups)
             .expect("the backups directory is read")
@@ -78,10 +93,15 @@ async fn an_admitted_owner_gets_the_name_of_a_complete_backup() {
     let binding = DbBackupBinding::local_owner(&connection, PROJECT);
 
     let name = binding
-        .run(PROJECT, &connection, &f.storage, &f.exclusion, GENERATION)
+        .run(PROJECT, &connection, |caller| f.back_up(caller))
         .await
         .expect("the local owner is admitted, with R85's floor free for the temporary directory");
 
+    let name = serde_json::to_value(name)
+        .expect("the backup name serializes")
+        .as_str()
+        .expect("the backup name is a JSON string")
+        .to_owned();
     assert_eq!(f.names(), std::slice::from_ref(&name));
     assert!(name.ends_with(&format!("-g{GENERATION}")), "{name}");
     for file in ["manifest.json", "orch.db"] {
@@ -133,7 +153,9 @@ async fn a_refused_caller_reaches_no_storage() {
             println!("{what}");
             assert_refused(
                 binding
-                    .run(project, connection, &f.storage, &f.exclusion, GENERATION)
+                    .run(project, connection, |_| async {
+                        panic!("refused backup reached storage")
+                    })
                     .await,
             );
         }
@@ -146,7 +168,7 @@ async fn a_refused_caller_reaches_no_storage() {
     f.storage.close().await.expect("the storage closes");
     ask().await;
     let admitted = DbBackupBinding::local_owner(&cli, PROJECT)
-        .run(PROJECT, &cli, &f.storage, &f.exclusion, GENERATION)
+        .run(PROJECT, &cli, |caller| f.back_up(caller))
         .await
         .expect_err("a closed storage makes no backup");
     assert_eq!(
@@ -164,6 +186,11 @@ fn a_refusal_says_whether_anything_may_remain() {
             ErrorCode::QuotaExceeded,
         ),
         (BackupRefusal::Unavailable, ErrorCode::StorageUnavailable),
+        (BackupRefusal::Busy, ErrorCode::Overloaded),
+        (BackupRefusal::Sealed, ErrorCode::ShuttingDown),
+        (BackupRefusal::Stopped, ErrorCode::ShuttingDown),
+        (BackupRefusal::Generation, ErrorCode::General),
+        (BackupRefusal::Project, ErrorCode::General),
         (BackupRefusal::Measurement, ErrorCode::General),
         (BackupRefusal::Failed, ErrorCode::General),
     ];
@@ -185,4 +212,34 @@ fn a_refusal_says_whether_anything_may_remain() {
             format!("{why}; removal of backups/synthetic-attempt is unconfirmed")
         );
     }
+}
+
+/// Mapper coverage only: the refusal is supplied. That the two real entries
+/// give one answer is proven beside the joined runtime's backup tests.
+#[tokio::test]
+async fn a_supplied_refusal_reaches_the_reply_as_the_mapper_gives_it() {
+    let f = fixture();
+    let connection = session(CallerKind::Cli, SessionMode::Normal);
+    let binding = DbBackupBinding::local_owner(&connection, PROJECT);
+    for (why, left) in [
+        (BackupRefusal::Busy, None),
+        (BackupRefusal::Sealed, None),
+        (BackupRefusal::Stopped, None),
+        (BackupRefusal::Unavailable, None),
+        (BackupRefusal::Generation, None),
+        (BackupRefusal::Project, None),
+        (BackupRefusal::Failed, Some("synthetic-attempt".to_owned())),
+    ] {
+        let refusal = BackupRefused { why, left };
+        let standalone = backup_error(refusal.clone());
+        let joined = binding
+            .run(PROJECT, &connection, |_| async { Ok(Err(refusal)) })
+            .await
+            .expect_err("the supplied refusal reaches the caller");
+        assert_eq!(
+            (joined.code, joined.execution, joined.message),
+            (standalone.code, standalone.execution, standalone.message)
+        );
+    }
+    f.storage.close().await.expect("the fixture closes");
 }

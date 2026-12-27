@@ -35,6 +35,12 @@ pub(in crate::sqlite) type Produced = std::result::Result<BackupCopy, Box<Failed
 pub enum BackupRefusal {
     #[error("backup refused: only the owner may back up")]
     NotOwner,
+    #[error("backup refused: another backup or export is in progress")]
+    Busy,
+    #[error("backup refused: the daemon is stopping")]
+    Sealed,
+    #[error("backup stopped before settlement")]
+    Stopped,
     #[error("backup refused: storage is unavailable")]
     Unavailable,
     #[error("backup refused: the generation is not a stored id")]
@@ -90,6 +96,9 @@ pub(in crate::sqlite) fn refusal(cause: &SqliteError) -> BackupRefusal {
     let Some(inner) = inner else {
         return BackupRefusal::Failed;
     };
+    if let Some(why) = inner.downcast_ref::<BackupRefusal>() {
+        return why.clone();
+    }
     if let Some(parent) = inner.downcast_ref::<ParentRefused>() {
         return BackupRefusal::Parent(parent.to_string());
     }
