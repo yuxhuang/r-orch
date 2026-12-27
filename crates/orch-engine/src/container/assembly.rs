@@ -13,7 +13,10 @@ use orch_core::{
     process::ProcessManager,
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
     storage::ConfigStore,
-    store::{Caller, Principal, ReadSnapshot, Storage, StoreError, leases::restart::PeerAuthority},
+    store::{
+        Caller, Principal, ReadSnapshot, Storage, StoreError, WriteWork,
+        leases::restart::PeerAuthority,
+    },
 };
 #[cfg(test)]
 use orch_infra::data_dir::DataDirError;
@@ -27,7 +30,7 @@ use orch_infra::{
         gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission},
         held::LinuxHeldProcessManager,
     },
-    sqlite::{SqliteStorage, StorageOptions, Synchronous},
+    sqlite::{SqliteStorage, StorageOptions, Synchronous, WriteAttempt},
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
 };
@@ -47,6 +50,8 @@ use tokio::{
     sync::oneshot,
     task::{JoinHandle, JoinSet},
 };
+
+mod write;
 
 /// Permits of the held process manager and launch factory of an inactive
 /// runtime. The project's limit on local runs ([`crate::run_cap`]) is enforced
@@ -135,6 +140,7 @@ pub(crate) struct Inactive {
     workspace: Arc<GitWorkspaceManager>,
     directory: Weak<DataDir>,
     reads: Mutex<JoinSet<()>>,
+    writes: write::Writes,
 }
 
 impl Inactive {
@@ -223,6 +229,7 @@ impl Inactive {
         report.include_cleanup(cleanup);
         self.scratch.shutdown();
         self.work.wait_idle().await;
+        self.writes.drain().await;
         report
     }
 
@@ -273,7 +280,7 @@ impl From<Report> for NativeShutdown {
 /// snapshot, and only until it completes.
 pub type SnapshotWork<'s, T> = Pin<Box<dyn Future<Output = T> + Send + 's>>;
 
-/// Why [`NativeRuntime::read`] returned nothing.
+/// Why a joined storage request returned no result or write receipt.
 #[derive(Debug, thiserror::Error)]
 pub enum NativeReadError {
     #[error("read is not permitted for this project")]
@@ -505,6 +512,17 @@ impl NativeRuntime {
         }
     }
 
+    /// Run one write for an already authorized caller of the served project.
+    /// Once admitted, the work belongs to the runtime through settlement, even
+    /// if the reply is dropped. The caller receives the owned writer receipt.
+    pub async fn write(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+    ) -> std::result::Result<WriteAttempt, NativeReadError> {
+        self.inner.write(caller, work).await
+    }
+
     /// Hand the reserved peer issuer to the transport, once, before it starts.
     pub fn take_issuer(&self) -> Result<Box<dyn PeerAuthority>> {
         self.inner
@@ -616,6 +634,8 @@ impl NativeRuntime {
             }
         };
         let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
+        // A failed lifecycle drain must still leave admitted writes settled.
+        inner.writes.drain().await;
         let storage = inner
             .storage
             .close()
@@ -977,6 +997,7 @@ async fn build_gated(
         workspace,
         directory: Arc::downgrade(&data),
         reads: Default::default(),
+        writes: Default::default(),
     })
 }
 

@@ -38,6 +38,7 @@ use super::{Authority, DaemonOperation, Subject, refusal};
 use crate::ops::OpContext;
 use crate::session::Peer;
 
+mod running_changes;
 mod running_reads;
 mod t19;
 mod t22;
