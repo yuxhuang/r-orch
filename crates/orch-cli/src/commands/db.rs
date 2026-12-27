@@ -1,4 +1,4 @@
-//! `orch db query` and `orch db prune`, **inactive** (SQLite storage spec R74,
+//! The **inactive** `orch db` online commands (SQLite storage spec R72–74,
 //! R79, R130; plan T22).
 //!
 //! The front end only: an invocation becomes the typed request of protocol 3,
@@ -15,8 +15,12 @@ use orch_proto::v3::db_query::{
     self, Cell, DbQueryArgs, DbQueryFrame, DbQueryRequest, DbQueryResult, MAX_ROWS,
     MAX_STATEMENT_BYTES, RowLimit, Statement,
 };
+use orch_proto::v3::db_status::{DbStatusArgs, DbStatusFrame, DbStatusRequest};
+use orch_proto::v3::db_verify::{DbVerifyArgs, DbVerifyFrame, DbVerifyRequest};
 use serde::Serialize;
 use serde_json::value::RawValue;
+
+mod diagnostics;
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +31,17 @@ const MAX_PADDED_WIDTH: usize = 64;
 
 #[derive(Debug, Subcommand)]
 pub enum DbSub {
+    /// Report the database facts available for this project.
+    Status,
+    /// Check database integrity, foreign keys and storage invariants.
+    Verify {
+        /// Run SQLite's quick check in place of its full integrity check.
+        #[arg(long)]
+        quick: bool,
+        /// Also verify the size and hash of registered blob files.
+        #[arg(long)]
+        blobs: bool,
+    },
     /// Run one statement over the database's diagnostic views.
     Query {
         /// One statement of at most 16 KiB that reads the diag_ views.
@@ -52,14 +67,32 @@ pub enum DbSub {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum DbRequest {
+    Status(DbStatusFrame),
+    Verify(DbVerifyFrame),
     Query(DbQueryFrame),
     Prune(DbPruneFrame),
+}
+
+/// Output and process status for an `ok` reply. Verification can return a
+/// report with findings or incomplete coverage and still require exit 1.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DbOutput {
+    pub stdout: String,
+    pub exit_code: u8,
 }
 
 impl DbSub {
     /// The typed request, or a refusal that names the bound and never the input.
     pub fn request(&self, id: RequestId) -> Result<DbRequest, ErrorBody> {
         match self {
+            DbSub::Status => Ok(DbRequest::Status(DbStatusFrame {
+                id,
+                req: DbStatusRequest::Status(DbStatusArgs {}),
+            })),
+            &DbSub::Verify { quick, blobs } => Ok(DbRequest::Verify(DbVerifyFrame {
+                id,
+                req: DbVerifyRequest::Verify(DbVerifyArgs { quick, blobs }),
+            })),
             DbSub::Query { statement, limit } => {
                 let statement = Statement::new(statement.as_str()).map_err(|_| {
                     refused(&format!(
@@ -94,8 +127,12 @@ impl DbSub {
         result: &RawValue,
         styles: &Styles,
         format: Option<StructuredFormat>,
-    ) -> Result<String, ErrorBody> {
-        match self {
+    ) -> Result<DbOutput, ErrorBody> {
+        let stdout = match self {
+            DbSub::Status => diagnostics::status(result, format),
+            &DbSub::Verify { quick, blobs } => {
+                return diagnostics::verify(DbVerifyArgs { quick, blobs }, result, format);
+            }
             DbSub::Query { .. } => {
                 let result = DbQueryResult::decode(result).map_err(|_| unreadable(db_query::OP))?;
                 match format {
@@ -110,7 +147,11 @@ impl DbSub {
                     None => Ok(summary(*dry_run, &result)),
                 }
             }
-        }
+        }?;
+        Ok(DbOutput {
+            stdout,
+            exit_code: 0,
+        })
     }
 }
 
@@ -127,14 +168,16 @@ fn unreadable(op: &str) -> ErrorBody {
 }
 
 fn structured(format: StructuredFormat, result: &impl Serialize) -> Result<String, ErrorBody> {
-    let encoded = format.render(result).map_err(|_| {
-        ErrorBody::new(
-            ErrorCode::General,
-            "cannot encode the output",
-            Execution::Completed,
-        )
-    })?;
+    let encoded = format.render(result).map_err(|_| unencodable())?;
     Ok(escaped_in_strings(&encoded))
+}
+
+fn unencodable() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::General,
+        "cannot encode the output",
+        Execution::Completed,
+    )
 }
 
 /// Each encoder leaves some of these raw, always inside a quoted string, where
