@@ -65,7 +65,7 @@ fn reading(roots: &[PathBuf; 2], expected: [bool; 2]) -> Result<u64, String> {
     Ok(bytes)
 }
 
-async fn calibrate(case: &str, root: &Path, source: &Path, resume: bool) -> (u64, String) {
+async fn calibrate(case: &str, root: &Path, source: &Path, resume: bool) -> (u64, String, String) {
     let destination = root.join("destination");
     let roots = [destination.clone(), root.join("unused")];
     let baseline = reading(&roots, [resume, false]).expect(case);
@@ -130,7 +130,7 @@ async fn calibrate(case: &str, root: &Path, source: &Path, resume: bool) -> (u64
             "estimate over ten times the reference: {line}"
         );
     }
-    (additional, line)
+    (additional, line, outcome.report_json)
 }
 
 /// A 1.0 state directory, still empty, in a private temporary project.
@@ -198,11 +198,8 @@ async fn many_tiny_records_stay_within_the_estimate() {
 
 /// Every description and event payload differs, so that nothing is stored once
 /// for two of them.
-#[tokio::test]
-async fn few_large_records_stay_within_the_estimate() {
-    let _serial = SERIAL.lock().await;
-    let root = tempfile::tempdir().unwrap();
-    let source = empty_source(root.path());
+fn large_event_source(root: &Path) -> PathBuf {
+    let source = empty_source(root);
     for n in 0..16 {
         let description = format!("{n:02}").repeat(250_000);
         write_task(&source, &format!("large{n:02}"), &description, &[]);
@@ -220,7 +217,74 @@ async fn few_large_records_stay_within_the_estimate() {
         })
         .collect();
     std::fs::write(runs.join("run_a.jsonl"), lines).unwrap();
-    calibrate("few_large", root.path(), &source, false).await;
+    source
+}
+
+#[tokio::test]
+async fn few_large_records_stay_within_the_estimate() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().expect("create the large-event calibration project");
+    let source = large_event_source(root.path());
+    let dry = run(ledger_request(root.path(), &source, None, true, false)).await;
+    assert_eq!(dry.exit_code, 0, "{}", dry.detail);
+    assert!(!root.path().join("destination").exists());
+    let (_, _, written_report) = calibrate("few_large", root.path(), &source, false).await;
+    assert_eq!(dry.report_json, written_report);
+}
+
+#[tokio::test]
+async fn large_event_batches_resume_after_a_committed_prefix_at_the_default_limit() {
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+    let _serial = SERIAL.lock().await;
+    let _clear = ClearFault;
+    let root = tempfile::tempdir().expect("create the large-event resume project");
+    let source = large_event_source(root.path());
+    let destination = root.path().join("destination");
+    let rows = || -> (i64, i64, i64) {
+        let holder = Holder {
+            kind: LockKind::Import,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "orch import".into(),
+        };
+        let data = DataDir::acquire(&destination, &holder)
+            .expect("acquire the destination after the importer releases its lock");
+        let db = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("open the destination for reading after the importer exits");
+        db.query_row(
+            "SELECT count(*), min(seq), max(seq) FROM run_events",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("read the committed event count and sequence bounds")
+    };
+
+    fault::stop_after_event_batch();
+    let stopped = run(ledger_request(root.path(), &source, None, false, false)).await;
+    assert_eq!(
+        (stopped.exit_code, stopped.unfinished),
+        (1, true),
+        "{}",
+        stopped.detail
+    );
+    assert_eq!(
+        stopped.detail,
+        "event source changed, cancelled or disk below floor; import unfinished"
+    );
+    let (prefix, first, last) = rows();
+    assert!((1..=64).contains(&prefix), "{prefix}");
+    assert_eq!((first, last), (1, prefix));
+
+    let resumed = run(ledger_request(root.path(), &source, None, false, true)).await;
+    assert_eq!(
+        (resumed.exit_code, resumed.unfinished),
+        (0, false),
+        "{}",
+        resumed.detail
+    );
+    assert_eq!(rows(), (1024, 1, 1024));
 }
 
 /// The case that has to be above 10 MiB, so that the upper bound is exercised.
@@ -237,7 +301,7 @@ async fn attachments_stay_within_the_estimate() {
         let bytes: Vec<u8> = (0..8 << 20).map(|i: usize| (i % 251 + n) as u8).collect();
         std::fs::write(directory.join(name), bytes).unwrap();
     }
-    let (additional, line) = calibrate("attachments", root.path(), &source, false).await;
+    let (additional, line, _) = calibrate("attachments", root.path(), &source, false).await;
     assert!(
         additional > TEN_TIMES_ABOVE,
         "large case did not grow: {line}"

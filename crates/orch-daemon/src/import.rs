@@ -13,7 +13,9 @@ use orch_infra::import::memory::{
     Budget, CatalogueError, Mechanism, MemoryFailure, MemoryLimit, Phase, Reservation,
 };
 use orch_infra::import::{ImportBatch, preflight};
-use orch_infra::sqlite::{SqliteError, SqliteMemory, SqliteStorage, StorageOptions, WriteOutcome};
+use orch_infra::sqlite::{
+    ImportReadWindow, SqliteError, SqliteMemory, SqliteStorage, StorageOptions, WriteOutcome,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -348,6 +350,7 @@ mod fault {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static STORAGE_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static STOP_AFTER_EVENT_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     /// Make `disk_floor` answer "below" on this thread, without filling a disk.
     pub(super) fn set_floor_below(below: bool) {
@@ -359,6 +362,12 @@ mod fault {
     pub(super) fn take_storage_full() -> bool {
         STORAGE_FULL.take()
     }
+    pub(super) fn stop_after_event_batch() {
+        STOP_AFTER_EVENT_BATCH.set(true);
+    }
+    pub(super) fn take_event_stop() -> bool {
+        STOP_AFTER_EVENT_BATCH.take()
+    }
     pub(super) fn floor_below() -> bool {
         FLOOR.get()
     }
@@ -369,6 +378,7 @@ mod fault {
         HOOK.with(|slot| *slot.borrow_mut() = None);
         set_floor_below(false);
         STORAGE_FULL.set(false);
+        STOP_AFTER_EVENT_BATCH.set(false);
     }
     pub(super) fn before(boundary: StateBoundary) -> bool {
         HOOK.with(|slot| {
@@ -1790,8 +1800,17 @@ async fn execute(
     }
     for index in 0..prepared.event_file_count() {
         let _held = stage(&dest, "event_validation", &budget);
-        if let Err(failure) =
-            import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
+        if let Err(failure) = import_event_file(
+            &prepared,
+            &storage,
+            &caller,
+            &data,
+            &cancel,
+            &storage_window,
+            index,
+            true,
+        )
+        .await
         {
             failure.apply(&mut result, &memory);
             let closed = storage.close().await.is_ok();
@@ -2146,8 +2165,17 @@ async fn execute(
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
             let _held = stage(&dest, "event_write", &budget);
-            if let Err(failure) =
-                import_event_file(&prepared, &storage, &caller, &data, &cancel, index, false).await
+            if let Err(failure) = import_event_file(
+                &prepared,
+                &storage,
+                &caller,
+                &data,
+                &cancel,
+                &storage_window,
+                index,
+                false,
+            )
+            .await
             {
                 failure.apply(&mut result, &memory);
                 break;
@@ -2179,8 +2207,17 @@ async fn execute(
     }
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
-            if let Err(failure) =
-                import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
+            if let Err(failure) = import_event_file(
+                &prepared,
+                &storage,
+                &caller,
+                &data,
+                &cancel,
+                &storage_window,
+                index,
+                true,
+            )
+            .await
             {
                 failure.apply(&mut result, &memory);
                 break;
@@ -2454,12 +2491,14 @@ impl EventFailure {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "offline import phase inputs")]
 async fn import_event_file(
     prepared: &Arc<orch_infra::import::preflight::PreparedImport>,
     storage: &SqliteStorage,
     caller: &Caller,
     data: &Arc<orch_infra::data_dir::DataDir>,
     cancel: &Arc<AtomicBool>,
+    storage_window: &Arc<ImportReadWindow>,
     index: usize,
     check_only: bool,
 ) -> Result<(), EventFailure> {
@@ -2478,8 +2517,14 @@ async fn import_event_file(
                 "event source changed, cancelled or disk below floor; import unfinished".into(),
             );
         }
+        let window = storage_window.clone();
         let (next, returned) = tokio::task::spawn_blocking(move || {
-            let next = stream.next_batch();
+            // Size the batch beside the read window and the stream's existing writer
+            // allowance. Storage takes its own window lease once the batch is lent.
+            let next = match window.hold() {
+                Ok(_capacity) => stream.next_batch(),
+                Err(failure) => Err(preflight::PreflightError::Memory(failure)),
+            };
             (next, stream)
         })
         .await
@@ -2511,6 +2556,10 @@ async fn import_event_file(
         drop(step);
         if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
             return Err("event prefix or batch refused; import unfinished".into());
+        }
+        #[cfg(test)]
+        if !check_only && fault::take_event_stop() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
     Ok(())
