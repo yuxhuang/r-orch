@@ -807,7 +807,7 @@ pub async fn list_page_at<S: Storage + ?Sized>(
 /// What one list request asks a snapshot for.
 pub(super) struct ListQuery {
     filter: Filter,
-    page: PageRequest,
+    pub(super) page: PageRequest,
     /// The walk's captured instant; only a timed walk seals it in its cursor.
     as_of: i64,
     timed: bool,
@@ -1139,9 +1139,9 @@ pub async fn team_list_reply(
     reply.map(|reply| reply.with_charge(Some(charge)))
 }
 
-type TeamPageReply = ControlFlow<Result<ReadReply, ErrorBody>, usize>;
+pub(super) type TeamPageReply = ControlFlow<Result<ReadReply, ErrorBody>, usize>;
 
-fn prepare_team_list_page(
+pub(super) fn prepare_team_list_page(
     query: &ListQuery,
     request: &RequestFrame3,
     commit_seq: u64,

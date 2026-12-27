@@ -2,6 +2,7 @@
 
 use std::{
     future::Future,
+    ops::ControlFlow,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
@@ -14,7 +15,7 @@ use orch_core::{
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
     storage::ConfigStore,
     store::{
-        Caller, Principal, ReadSnapshot, Storage, StoreError, WriteWork,
+        Caller, Page, PageRequest, Principal, ReadSnapshot, Record, Storage, StoreError, WriteWork,
         leases::restart::PeerAuthority,
     },
 };
@@ -47,7 +48,7 @@ use crate::{
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource},
 };
 use tokio::{
-    sync::oneshot,
+    sync::{OwnedSemaphorePermit, oneshot},
     task::{JoinHandle, JoinSet},
 };
 
@@ -480,6 +481,51 @@ impl NativeRuntime {
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
     {
+        self.admit_read(caller, |storage, caller| async move {
+            let snapshot = storage.read(caller).await?;
+            let value = work(snapshot.as_ref()).await;
+            // A slow receiver must not keep a reader slot.
+            drop(snapshot);
+            Ok(value)
+        })
+    }
+
+    /// [`Self::read`] for one Team page, whose reply bytes are reserved before
+    /// any row is loaded, which a lent snapshot cannot do. `prepare` builds the
+    /// reply from the page, or asks for a smaller one. The permit that comes
+    /// back holds the reservation for as long as the caller keeps it, and holds
+    /// no snapshot. Stop interrupts the page's reads and then waits for
+    /// `prepare`.
+    pub fn read_team_page<T, P>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        prepare: P,
+    ) -> impl Future<Output = std::result::Result<(T, OwnedSemaphorePermit), NativeReadError>>
+    + Send
+    + use<T, P>
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+    {
+        self.admit_read(caller, |storage, caller| async move {
+            storage.read_team_page_with(caller, page, prepare).await
+        })
+    }
+
+    /// Start `job` as one read of the served project that the runtime owns
+    /// through settlement, unless `caller` names another project or the runtime
+    /// is sealed. A refused `job` never starts.
+    fn admit_read<T, J, F>(
+        &self,
+        caller: Caller,
+        job: J,
+    ) -> impl Future<Output = std::result::Result<T, NativeReadError>> + Send + use<T, J, F>
+    where
+        T: Send + 'static,
+        J: FnOnce(Arc<SqliteStorage>, Caller) -> F + Send + 'static,
+        F: Future<Output = std::result::Result<T, StoreError>> + Send + 'static,
+    {
         let admitted = if caller.project != self.inner.caller.project {
             Err(NativeReadError::NotPermitted)
         } else {
@@ -491,16 +537,8 @@ impl NativeRuntime {
                 let storage = self.inner.storage.clone();
                 while reads.try_join_next().is_some() {}
                 reads.spawn(async move {
-                    let result = match storage.read(caller).await {
-                        Ok(snapshot) => {
-                            let value = work(snapshot.as_ref()).await;
-                            // A slow receiver must not keep a reader slot.
-                            drop(snapshot);
-                            Ok(value)
-                        }
-                        Err(error) => Err(NativeReadError::Store(error)),
-                    };
-                    let _ = reply.send(result);
+                    let result = job(storage, caller).await;
+                    let _ = reply.send(result.map_err(NativeReadError::Store));
                 });
                 Ok(read)
             }
