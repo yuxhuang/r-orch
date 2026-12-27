@@ -10,12 +10,14 @@
 //! It is one observation. It does not exclude a daemon that starts after it, an
 //! older daemon that takes no SQLite lock included.
 
-use crate::DaemonError;
 use crate::discovery::{self, SocketState};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
 use std::collections::BTreeSet;
-use std::io;
+use std::fs::File;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Why the restore may not go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -26,18 +28,44 @@ pub(crate) enum ListenerRefusal {
     Unproven,
 }
 
-/// `project` is the restore's destination, `explicit` the socket named for its
-/// daemon (`ORCH_SOCKET`) and `tmpdir` the directory that holds its long-path
-/// fallback. `probe` is [`discovery::classify_socket`] outside tests; any error
-/// of its own refuses.
+/// `project` is the authorized canonical restore destination, `explicit` its
+/// configured socket, and `tmpdir` the directory for the long-path fallback.
+/// The observer receives a descriptor-relative pathname for the duration of
+/// the call. An endpoint below a proven absent directory needs no observation.
 pub(crate) async fn require_no_listener<E>(
     project: &Path,
     explicit: Option<&Path>,
     tmpdir: &Path,
     mut probe: impl AsyncFnMut(&Path) -> Result<SocketState, E>,
 ) -> Result<(), ListenerRefusal> {
-    for endpoint in endpoints(project, explicit, tmpdir)? {
-        match probe(&endpoint).await {
+    let root = CheckedDirectory::open(project)?;
+    if root.missing {
+        return Err(ListenerRefusal::Unproven);
+    }
+    let (state, record) = discovery::read_restore_record(project, &root.dir)
+        .map_err(|_| ListenerRefusal::Unproven)?;
+    let state_path = project.join(discovery::STATE_DIR);
+    let state = CheckedDirectory {
+        dir: state,
+        missing: false,
+    };
+    let default =
+        discovery::endpoint(project, None, tmpdir).map_err(|_| ListenerRefusal::Unproven)?;
+    let mut paths = BTreeSet::from([default]);
+    paths.extend(explicit.map(Path::to_path_buf));
+    paths.extend(record.map(|record| record.socket.as_path().to_path_buf()));
+    let endpoints = paths
+        .iter()
+        .map(|path| CheckedEndpoint::open(path))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    root.verify_name(project)?;
+    state.verify_name(&state_path)?;
+    for endpoint in &endpoints {
+        let Some(path) = &endpoint.probe_path else {
+            continue;
+        };
+        match probe(path).await {
             Ok(SocketState::Absent | SocketState::Stale { .. }) => {}
             Ok(SocketState::Live) => return Err(ListenerRefusal::Running),
             Ok(SocketState::Indeterminate(_) | SocketState::Unsafe(_)) | Err(_) => {
@@ -45,52 +73,153 @@ pub(crate) async fn require_no_listener<E>(
             }
         }
     }
-    Ok(())
+    for endpoint in &endpoints {
+        endpoint.verify()?;
+    }
+    state.verify_name(&state_path)?;
+    root.verify_name(project)
 }
 
-fn endpoints(
-    project: &Path,
-    explicit: Option<&Path>,
-    tmpdir: &Path,
-) -> Result<BTreeSet<PathBuf>, ListenerRefusal> {
-    let unproven = |_: DaemonError| ListenerRefusal::Unproven;
-    // The daemon computes its endpoint from the canonical root.
-    let root = project
-        .canonicalize()
-        .map_err(|_| ListenerRefusal::Unproven)?;
-    let record = discovery::read_restore_record(&root).map_err(unproven)?;
-    let mut endpoints =
-        BTreeSet::from([discovery::endpoint(&root, None, tmpdir).map_err(unproven)?]);
-    let recorded = record.as_ref().map(|record| record.socket.as_path());
-    for named in explicit.into_iter().chain(recorded) {
-        discovery::validate_socket_path(named).map_err(unproven)?;
-        endpoints.insert(named.to_owned());
+struct CheckedEndpoint<'a> {
+    parent_path: &'a Path,
+    parent: CheckedDirectory,
+    probe_path: Option<PathBuf>,
+}
+
+impl<'a> CheckedEndpoint<'a> {
+    fn open(path: &'a Path) -> Result<Self, ListenerRefusal> {
+        discovery::validate_socket_path(path).map_err(|_| ListenerRefusal::Unproven)?;
+        let parent_path = path.parent().ok_or(ListenerRefusal::Unproven)?;
+        let name = path.file_name().ok_or(ListenerRefusal::Unproven)?;
+        if parent_path.join(name).as_os_str() != path.as_os_str() {
+            return Err(ListenerRefusal::Unproven);
+        }
+        let parent = CheckedDirectory::open(parent_path)?;
+        let probe_path = if parent.missing {
+            None
+        } else {
+            parent.check_private()?;
+            let bound = parent.descriptor_path()?.join(name);
+            discovery::validate_socket_path(&bound).map_err(|_| ListenerRefusal::Unproven)?;
+            Some(bound)
+        };
+        Ok(Self {
+            parent_path,
+            parent,
+            probe_path,
+        })
     }
-    if endpoints.iter().all(|path| private_or_missing_parent(path)) {
-        Ok(endpoints)
-    } else {
+
+    fn verify(&self) -> Result<(), ListenerRefusal> {
+        self.parent.verify_name(self.parent_path)?;
+        if self.probe_path.is_some() {
+            self.parent.check_private()?;
+            self.parent.descriptor_path()?;
+        }
+        Ok(())
+    }
+}
+
+/// Walk from the filesystem root and hold the final directory, or the
+/// directory containing the first missing component. Each name is checked
+/// relative to its immediate, already checked parent.
+struct CheckedDirectory {
+    dir: File,
+    missing: bool,
+}
+
+impl CheckedDirectory {
+    fn open(path: &Path) -> Result<Self, ListenerRefusal> {
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir)
+            || PathBuf::from_iter(path.components()).as_os_str() != path.as_os_str()
+            || parts
+                .clone()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(ListenerRefusal::Unproven);
+        }
+        let mut dir = File::open("/").map_err(|_| ListenerRefusal::Unproven)?;
+        let euid = nix::unistd::geteuid().as_raw();
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        for part in parts {
+            let shared = Self::check_owner(&dir, euid)?;
+            match openat(&dir, part.as_os_str(), flags, Mode::empty()) {
+                Ok(next) => dir = File::from(next),
+                // A sticky shared directory protects existing trusted entries.
+                // Other users can still fill an empty name there.
+                Err(Errno::ENOENT) if !shared => return Ok(Self { dir, missing: true }),
+                Err(_) => return Err(ListenerRefusal::Unproven),
+            }
+        }
+        Self::check_owner(&dir, euid)?;
+        Ok(Self {
+            dir,
+            missing: false,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn descriptor_path(&self) -> Result<PathBuf, ListenerRefusal> {
+        use nix::sys::statfs::{PROC_SUPER_MAGIC, statfs};
+        use std::os::fd::AsRawFd as _;
+
+        let proc_fds = Path::new("/proc/self/fd");
+        let fs = statfs(proc_fds).map_err(|_| ListenerRefusal::Unproven)?;
+        if fs.filesystem_type() != PROC_SUPER_MAGIC {
+            return Err(ListenerRefusal::Unproven);
+        }
+        let path = proc_fds.join(self.dir.as_raw_fd().to_string());
+        let resolved = path.metadata().map_err(|_| ListenerRefusal::Unproven)?;
+        if !self.matches(&resolved)? {
+            return Err(ListenerRefusal::Unproven);
+        }
+        Ok(path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn descriptor_path(&self) -> Result<PathBuf, ListenerRefusal> {
         Err(ListenerRefusal::Unproven)
     }
-}
 
-/// A daemon binds only in a directory that [`discovery::prepare_private_dir`]
-/// accepts, so under any other parent an answer proves nothing. A missing
-/// parent holds no socket.
-fn private_or_missing_parent(endpoint: &Path) -> bool {
-    let Some(parent) = endpoint.parent() else {
-        return false;
-    };
-    match std::fs::symlink_metadata(parent) {
-        Ok(meta) => {
-            meta.is_dir()
-                && meta.uid() == nix::unistd::geteuid().as_raw()
-                && meta.mode() & 0o077 == 0
+    fn check_private(&self) -> Result<(), ListenerRefusal> {
+        let meta = self.dir.metadata().map_err(|_| ListenerRefusal::Unproven)?;
+        if meta.uid() != nix::unistd::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(ListenerRefusal::Unproven);
         }
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        Ok(())
+    }
+
+    fn check_owner(dir: &File, euid: u32) -> Result<bool, ListenerRefusal> {
+        let meta = dir.metadata().map_err(|_| ListenerRefusal::Unproven)?;
+        let shared = meta.mode() & 0o022 != 0;
+        if (meta.uid() != euid && meta.uid() != 0)
+            || (shared && (meta.uid() != 0 || meta.mode() & 0o1000 == 0))
+        {
+            return Err(ListenerRefusal::Unproven);
+        }
+        Ok(shared)
+    }
+
+    fn verify_name(&self, path: &Path) -> Result<(), ListenerRefusal> {
+        let current = Self::open(path)?;
+        let named = current
+            .dir
+            .metadata()
+            .map_err(|_| ListenerRefusal::Unproven)?;
+        if self.missing != current.missing || !self.matches(&named)? {
+            return Err(ListenerRefusal::Unproven);
+        }
+        Ok(())
+    }
+
+    fn matches(&self, named: &std::fs::Metadata) -> Result<bool, ListenerRefusal> {
+        let held = self.dir.metadata().map_err(|_| ListenerRefusal::Unproven)?;
+        Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::discovery::{discovery_path, endpoint, project_identity};
@@ -101,11 +230,12 @@ mod tests {
     use std::path::PathBuf;
 
     fn set_mode(path: &Path, mode: u32) {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("set the fixture mode");
     }
 
     fn make_dir(path: &Path, mode: u32) {
-        std::fs::create_dir(path).unwrap();
+        std::fs::create_dir(path).expect("create the fixture directory");
         set_mode(path, mode);
     }
 
@@ -121,11 +251,20 @@ mod tests {
 
     impl Destination {
         fn new() -> Self {
-            let temp = tempfile::tempdir().unwrap();
-            let base = temp.path().canonicalize().unwrap();
+            Self::with_state(true)
+        }
+
+        fn with_state(create_state: bool) -> Self {
+            let temp = tempfile::tempdir().expect("create the invented destination");
+            let base = temp
+                .path()
+                .canonicalize()
+                .expect("resolve the invented destination");
             let root = base.join("p");
             make_dir(&root, 0o700);
-            make_dir(&root.join(".orchestry"), 0o700);
+            if create_state {
+                make_dir(&root.join(".orchestry"), 0o700);
+            }
             let sockets = base.join("s");
             make_dir(&sockets, 0o700);
             Self {
@@ -138,28 +277,42 @@ mod tests {
         }
 
         fn default_endpoint(&self) -> PathBuf {
-            endpoint(&self.root, None, &self.tmpdir).unwrap()
+            endpoint(&self.root, None, &self.tmpdir).expect("compute the default endpoint")
+        }
+
+        fn create_run_dir(&self) {
+            make_dir(
+                self.default_endpoint()
+                    .parent()
+                    .expect("the default endpoint has a parent"),
+                0o700,
+            );
         }
 
         fn publish(&self, socket: &Path) {
             let record = DaemonRecord {
                 schema: DISCOVERY_SCHEMA,
-                project_root: WirePath::new(&self.root).unwrap(),
-                project_id: project_identity(&self.root).unwrap().0,
-                socket: WirePath::new(socket).unwrap(),
+                project_root: WirePath::new(&self.root).expect("encode the invented project root"),
+                project_id: project_identity(&self.root)
+                    .expect("identify the invented project")
+                    .0,
+                socket: WirePath::new(socket).expect("encode the recorded endpoint"),
                 pid: 42,
-                binary: orch_proto::bounded::BoundedString::new("0.13.0").unwrap(),
+                binary: orch_proto::bounded::BoundedString::new("0.13.0")
+                    .expect("encode the fixture version"),
                 protocol: 1,
-                executable: WirePath::new("/bin/orch").unwrap(),
-                started_at: orch_proto::bounded::BoundedString::new("now").unwrap(),
-                instance: orch_proto::bounded::BoundedString::new("i1").unwrap(),
+                executable: WirePath::new("/bin/orch").expect("encode the unused executable path"),
+                started_at: orch_proto::bounded::BoundedString::new("now")
+                    .expect("encode the fixture start time"),
+                instance: orch_proto::bounded::BoundedString::new("i1")
+                    .expect("encode the fixture instance"),
             };
-            self.write_record(&serde_json::to_vec(&record).unwrap());
+            self.write_record(&serde_json::to_vec(&record).expect("encode the discovery record"));
         }
 
         fn write_record(&self, bytes: &[u8]) {
             let path = discovery_path(&self.root);
-            std::fs::write(&path, bytes).unwrap();
+            std::fs::write(&path, bytes).expect("write the discovery fixture");
             set_mode(&path, 0o600);
         }
 
@@ -173,8 +326,13 @@ mod tests {
             let mut probed = Vec::new();
             let verdict =
                 require_no_listener(project, explicit, &self.tmpdir, async |path: &Path| {
-                    probed.push(path.to_owned());
-                    answer(path)
+                    let parent = path.parent().expect("the observer receives a parent");
+                    let name = path
+                        .file_name()
+                        .expect("the observer receives a socket name");
+                    let original = parent.canonicalize()?.join(name);
+                    probed.push(original.clone());
+                    answer(&original)
                 })
                 .await;
             (verdict, probed)
@@ -193,6 +351,7 @@ mod tests {
     #[tokio::test]
     async fn every_endpoint_of_the_destination_is_probed_once() {
         let destination = Destination::new();
+        destination.create_run_dir();
         let root = &destination.root;
         let default = destination.default_endpoint();
         let (verdict, probed) = destination.observe(root, None, absent).await;
@@ -211,14 +370,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_alias_of_the_project_is_observed_at_its_canonical_endpoint() {
+    async fn a_destination_alias_is_refused_without_observation() {
         let destination = Destination::new();
         let alias = destination.base.join("alias");
-        std::os::unix::fs::symlink(&destination.root, &alias).unwrap();
+        std::os::unix::fs::symlink(&destination.root, &alias).expect("link the destination alias");
         let (verdict, probed) = destination.observe(&alias, None, absent).await;
         assert_eq!(
             (verdict, probed),
-            (Ok(()), vec![destination.default_endpoint()])
+            (Err(ListenerRefusal::Unproven), Vec::new())
         );
     }
 
@@ -228,8 +387,14 @@ mod tests {
         let root = destination.base.join("p".repeat(100));
         make_dir(&root, 0o700);
         make_dir(&root.join(".orchestry"), 0o700);
-        let fallback = endpoint(&root, None, &destination.tmpdir).unwrap();
+        let fallback =
+            endpoint(&root, None, &destination.tmpdir).expect("compute the fallback endpoint");
         assert!(fallback.starts_with(&destination.tmpdir), "{fallback:?}");
+        make_dir(&destination.tmpdir, 0o700);
+        make_dir(
+            fallback.parent().expect("fallback has a private parent"),
+            0o700,
+        );
         let (verdict, probed) = destination.observe(&root, None, absent).await;
         assert_eq!((verdict, probed), (Ok(()), vec![fallback]));
     }
@@ -239,7 +404,14 @@ mod tests {
         let destination = Destination::new();
         let socket = destination.sockets.join("r");
         destination.publish(&socket);
-        std::fs::write(&socket, b"left alone").unwrap();
+        std::fs::write(&socket, b"left alone").expect("write the stale socket stand-in");
+        set_mode(&socket, 0o600);
+        let snapshot = || {
+            let bytes = std::fs::read(&socket).expect("the stale socket stand-in still exists");
+            let meta = std::fs::symlink_metadata(&socket).expect("stat the stale socket stand-in");
+            (bytes, meta.dev(), meta.ino(), meta.mode())
+        };
+        let before = snapshot();
         type Answer = fn() -> io::Result<SocketState>;
         let cases: [(Answer, Result<(), ListenerRefusal>); 6] = [
             (|| Ok(SocketState::Absent), Ok(())),
@@ -270,7 +442,7 @@ mod tests {
                 .await;
             assert_eq!(verdict, expected, "case {index}");
             assert!(probed.contains(&socket), "case {index}: {probed:?}");
-            assert_eq!(std::fs::read(&socket).unwrap(), b"left alone");
+            assert_eq!(snapshot(), before, "case {index} changed the stand-in");
         }
     }
 
@@ -304,12 +476,12 @@ mod tests {
 
         let destination = Destination::new();
         let link = destination.base.join("link");
-        std::os::unix::fs::symlink(&destination.sockets, &link).unwrap();
+        std::os::unix::fs::symlink(&destination.sockets, &link).expect("link the endpoint parent");
         refused(&destination, Some(&link.join("e")), "a linked parent").await;
 
         let destination = Destination::new();
         let file = destination.base.join("file");
-        std::fs::write(&file, b"").unwrap();
+        std::fs::write(&file, b"").expect("write the non-directory parent fixture");
         set_mode(&file, 0o700);
         refused(
             &destination,
@@ -322,19 +494,76 @@ mod tests {
         make_dir(&destination.root.join(".orchestry/run"), 0o755);
         refused(&destination, None, "an open run directory").await;
 
-        let destination = Destination::new();
-        std::fs::remove_dir(destination.root.join(".orchestry")).unwrap();
+        let destination = Destination::with_state(false);
         refused(&destination, None, "no state directory").await;
+        assert!(!destination.root.join(".orchestry").exists());
     }
 
     #[tokio::test]
-    async fn a_missing_parent_holds_no_socket_and_is_probed() {
+    async fn unproven_ancestry_refuses_before_any_observation() {
+        let destination = Destination::new();
+        destination.create_run_dir();
+        let outer = destination.base.join("outer");
+        make_dir(&outer, 0o700);
+        make_dir(&outer.join("private"), 0o700);
+        let alias = destination.base.join("alias");
+        std::os::unix::fs::symlink(&outer, &alias).expect("link to the outer directory");
+
+        for candidate in [alias.join("private/e"), alias.join("missing/e")] {
+            let observed = destination
+                .observe(&destination.root, Some(&candidate), absent)
+                .await;
+            assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
+        }
+
+        set_mode(&outer, 0o770);
+        for candidate in [outer.join("private/e"), outer.join("missing/e")] {
+            let observed = destination
+                .observe(&destination.root, Some(&candidate), absent)
+                .await;
+            assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
+        }
+
+        let other_root = outer.join("private");
+        make_dir(&other_root.join(".orchestry"), 0o700);
+        let observed = destination.observe(&other_root, None, absent).await;
+        assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn observation_stays_with_the_checked_parent_and_refuses_a_changed_name() {
+        let destination = Destination::new();
+        let endpoint = destination.sockets.join("e");
+        std::fs::write(&endpoint, b"original").expect("write the original endpoint stand-in");
+        let moved = destination.base.join("moved");
+        let mut calls = 0;
+        let verdict = require_no_listener(
+            &destination.root,
+            Some(&endpoint),
+            &destination.tmpdir,
+            async |bound: &Path| {
+                calls += 1;
+                std::fs::rename(&destination.sockets, &moved).expect("move the checked directory");
+                make_dir(&destination.sockets, 0o700);
+                std::fs::write(&endpoint, b"replacement").expect("write the replacement stand-in");
+                assert_eq!(
+                    std::fs::read(bound).expect("read through the held directory"),
+                    b"original"
+                );
+                Ok::<_, io::Error>(SocketState::Stale { dev: 1, ino: 2 })
+            },
+        )
+        .await;
+        assert_eq!((verdict, calls), (Err(ListenerRefusal::Unproven), 1));
+    }
+
+    #[tokio::test]
+    async fn a_parent_missing_below_checked_ancestry_needs_no_observation() {
         let destination = Destination::new();
         let explicit = destination.base.join("gone/e");
-        let (verdict, probed) = destination
+        let observed = destination
             .observe(&destination.root, Some(&explicit), absent)
             .await;
-        assert_eq!(verdict, Ok(()));
-        assert_eq!(probed, sorted([destination.default_endpoint(), explicit]));
+        assert_eq!(observed, (Ok(()), Vec::new()));
     }
 }
