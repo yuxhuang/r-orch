@@ -1,8 +1,12 @@
-//! One inactive `context.expire` step.
+//! Bounded expiry batches for maintenance and the inactive context sweep.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use orch_core::store::{
     Caller, Entity, Filter, Lane, PageRequest, Result, Sort, Storage, StorageExt,
 };
+
+use crate::NativeReadError;
 
 pub(super) const BATCH_SIZE: usize = 100;
 
@@ -13,12 +17,64 @@ pub(crate) async fn expire(storage: &dyn Storage, caller: Caller, now: &str) -> 
         storage,
         caller,
         Filter::Context { live_at: None },
-        |entity| {
-            matches!(entity, Entity::Context(entry)
-            if entry.expires_at.as_deref().is_some_and(|expiry| expiry < now))
-        },
+        |entity| context_expired(entity, now),
     )
     .await
+}
+
+fn context_expired(entity: &Entity, now: &str) -> bool {
+    matches!(entity, Entity::Context(entry)
+        if entry.expires_at.as_deref().is_some_and(|expiry| expiry < now))
+}
+
+/// Sweep the admitted project using a fixed cutoff. Each completed batch
+/// keeps its commit even when a later batch fails or Stop seals the owner.
+pub(crate) async fn sweep(
+    storage: &dyn Storage,
+    caller: Caller,
+    now: &str,
+    is_sealed: impl Fn() -> bool + Send + Sync,
+    submitted: &AtomicBool,
+) -> std::result::Result<(usize, Option<NativeReadError>), NativeReadError> {
+    let mut removed = 0;
+    let error = loop {
+        if is_sealed() {
+            break NativeReadError::Stopping;
+        }
+        let batch = delete_expired_batch(
+            storage,
+            caller.clone(),
+            Filter::Context { live_at: None },
+            |entity| context_expired(entity, now),
+            || {
+                if is_sealed() {
+                    return false;
+                }
+                submitted.store(true, Ordering::Relaxed);
+                true
+            },
+        )
+        .await;
+        let (found, deleted) = match batch {
+            Ok(Some(counts)) => counts,
+            Ok(None) => break NativeReadError::Stopping,
+            Err(error) => break NativeReadError::Store(error),
+        };
+        removed += deleted;
+        if is_sealed() {
+            break NativeReadError::Stopping;
+        }
+        // A renewed or recreated row makes the delete count smaller than the
+        // scan count, even when there are more expired rows past this batch.
+        if found < BATCH_SIZE {
+            return Ok((removed, None));
+        }
+    };
+    if submitted.load(Ordering::Relaxed) {
+        Ok((removed, Some(error)))
+    } else {
+        Err(error)
+    }
 }
 
 /// Shared scan and write for context and message expiry. Keep the opaque cursor
@@ -30,6 +86,19 @@ pub(super) async fn delete_expired(
     filter: Filter,
     is_expired: impl Fn(&Entity) -> bool + Send,
 ) -> Result<usize> {
+    delete_expired_batch(storage, caller, filter, is_expired, || true)
+        .await
+        .map(|batch| batch.map_or(0, |(_, deleted)| deleted))
+}
+
+/// Returns the found and deleted counts, or `None` if submission was stopped.
+async fn delete_expired_batch(
+    storage: &dyn Storage,
+    caller: Caller,
+    filter: Filter,
+    is_expired: impl Fn(&Entity) -> bool + Send,
+    before_write: impl FnOnce() -> bool + Send,
+) -> Result<Option<(usize, usize)>> {
     let kind = filter.kind();
     let snapshot = storage.read(caller.clone()).await?;
     let mut request = PageRequest {
@@ -54,8 +123,12 @@ pub(super) async fn delete_expired(
         request.cursor = Some(next);
     }
     drop(snapshot);
-    if candidates.is_empty() {
-        return Ok(0);
+    let found = candidates.len();
+    if found == 0 {
+        return Ok(Some((0, 0)));
+    }
+    if !before_write() {
+        return Ok(None);
     }
 
     storage
@@ -74,12 +147,13 @@ pub(super) async fn delete_expired(
             Ok(deleted)
         })
         .await
+        .map(|deleted| Some((found, deleted)))
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::AtomicUsize};
 
     use async_trait::async_trait;
     use orch_core::storage::ContextEntry;
@@ -279,5 +353,234 @@ pub(super) mod tests {
             [&updated, &recreated]
         );
         assert_eq!(expire(&storage, caller("project"), NOW).await.unwrap(), 1);
+    }
+
+    async fn seed_sweep(storage: &FakeStorage, expired: usize) {
+        let due = (0..expired).map(|n| context(&format!("due{n:03}"), Some(OLD)));
+        let kept = [
+            context("equal", Some(NOW)),
+            context("future", Some(FUTURE)),
+            context("no-expiry", None),
+        ];
+        seed(storage, "project", due.chain(kept).collect()).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum SweepIntervention {
+        Replace(usize),
+        FailRead(usize),
+        FailWrite(usize),
+        None,
+    }
+
+    struct SweepStorage<'a> {
+        store: &'a FakeStorage,
+        intervention: SweepIntervention,
+        scans: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    impl<'a> SweepStorage<'a> {
+        fn new(store: &'a FakeStorage, intervention: SweepIntervention) -> Self {
+            Self {
+                store,
+                intervention,
+                scans: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Storage for SweepStorage<'_> {
+        async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
+            let scan = self.scans.fetch_add(1, Ordering::Relaxed) + 1;
+            if matches!(self.intervention, SweepIntervention::FailRead(at) if at == scan) {
+                return Err(orch_core::Error::other("injected scan error").into());
+            }
+            self.store.read(caller).await
+        }
+
+        async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> Result<()> {
+            assert_eq!(lane, Lane::Maintenance);
+            let write = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+            if matches!(self.intervention, SweepIntervention::FailWrite(at) if at == write) {
+                return Err(orch_core::Error::other("injected write error").into());
+            }
+            if let SweepIntervention::Replace(count) = self.intervention
+                && write == 1
+            {
+                self.store
+                    .transaction(caller.clone(), Lane::Entities, move |unit| {
+                        for n in 0..count {
+                            let id = format!("due{n:03}");
+                            let old = unit
+                                .get(EntityKind::Context, &id)?
+                                .expect("the first scan found this row");
+                            let replacement = context(&id, Some(FUTURE));
+                            if n % 2 == 0 {
+                                unit.delete(EntityKind::Context, &id, old.revision)?;
+                                let new = unit.create(replacement)?;
+                                assert_eq!(new.revision, old.revision);
+                                assert_ne!(new.position, old.position);
+                            } else {
+                                unit.update(replacement, old.revision)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            self.store.write(caller, lane, work).await
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            _: Caller,
+            _: Lane,
+            _: WriteWork,
+            _: Arc<dyn CommitEvidence>,
+        ) -> Result<()> {
+            panic!("each sweep batch uses a maintenance transaction");
+        }
+    }
+
+    #[tokio::test]
+    async fn context_sweep_counts_expired_rows_at_one_cutoff() {
+        for expired in [0, 1, 99, 100, 101, 250] {
+            let storage = FakeStorage::default();
+            seed_sweep(&storage, expired).await;
+            let storage = SweepStorage::new(&storage, SweepIntervention::None);
+            let submitted = AtomicBool::new(false);
+            let clock_advanced = AtomicBool::new(false);
+            let read_clock = || {
+                if clock_advanced.load(Ordering::Relaxed) {
+                    "2026-01-02T01:00:01.000Z"
+                } else {
+                    NOW
+                }
+            };
+            let cutoff = read_clock();
+            let (removed, interruption) = sweep(
+                &storage,
+                caller("project"),
+                cutoff,
+                || {
+                    if storage.writes.load(Ordering::Relaxed) > 0 {
+                        clock_advanced.store(true, Ordering::Relaxed);
+                    }
+                    false
+                },
+                &submitted,
+            )
+            .await
+            .expect("the sweep completes");
+            assert_eq!(removed, expired);
+            assert!(interruption.is_none());
+            assert_eq!(submitted.load(Ordering::Relaxed), expired != 0);
+            assert_eq!(read_clock() > FUTURE, expired != 0);
+            let kept = rows(storage.store, "project", &FILTER).await;
+            assert_eq!(
+                kept.iter().map(|row| row.entity.id()).collect::<Vec<_>>(),
+                ["equal", "future", "no-expiry"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn context_sweep_continues_past_a_replaced_full_batch() {
+        for replaced in [1, BATCH_SIZE] {
+            let storage = FakeStorage::default();
+            seed_sweep(&storage, BATCH_SIZE + 1).await;
+            let intercepted = SweepStorage::new(&storage, SweepIntervention::Replace(replaced));
+            let (removed, interruption) = sweep(
+                &intercepted,
+                caller("project"),
+                NOW,
+                || false,
+                &AtomicBool::new(false),
+            )
+            .await
+            .expect("the sweep completes");
+            assert!(interruption.is_none());
+            assert_eq!(removed, BATCH_SIZE + 1 - replaced);
+            let kept = rows(&storage, "project", &FILTER).await;
+            assert_eq!(kept.len(), replaced + 3);
+            for (n, row) in kept[..replaced].iter().enumerate() {
+                assert_eq!(row.entity, context(&format!("due{n:03}"), Some(FUTURE)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_sweep_stop_preserves_commits_and_allows_repeat() {
+        let storage = FakeStorage::default();
+        seed_sweep(&storage, BATCH_SIZE + 1).await;
+        let observed = SweepStorage::new(&storage, SweepIntervention::None);
+        let submitted = AtomicBool::new(false);
+        assert!(matches!(
+            sweep(&observed, caller("project"), NOW, || true, &submitted).await,
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(observed.scans.load(Ordering::Relaxed), 0);
+        assert!(!submitted.load(Ordering::Relaxed));
+        let (removed, interruption) = sweep(
+            &observed,
+            caller("project"),
+            NOW,
+            || observed.writes.load(Ordering::Relaxed) == 1,
+            &submitted,
+        )
+        .await
+        .expect("a write was submitted before Stop");
+        assert_eq!(removed, BATCH_SIZE);
+        assert!(matches!(interruption, Some(NativeReadError::Stopping)));
+        assert_eq!(observed.scans.load(Ordering::Relaxed), 1);
+        assert_eq!(rows(&storage, "project", &FILTER).await.len(), 4);
+
+        let (removed, interruption) = sweep(
+            &storage,
+            caller("project"),
+            NOW,
+            || false,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("the next call finishes the sweep");
+        assert_eq!(removed, 1);
+        assert!(interruption.is_none());
+    }
+
+    #[tokio::test]
+    async fn context_sweep_classifies_errors_by_submission() {
+        for (intervention, message, expected_removed) in [
+            (SweepIntervention::FailRead(1), "scan", None),
+            (SweepIntervention::FailWrite(1), "write", Some(0)),
+            (SweepIntervention::FailRead(2), "scan", Some(BATCH_SIZE)),
+            (SweepIntervention::FailWrite(2), "write", Some(BATCH_SIZE)),
+        ] {
+            let storage = FakeStorage::default();
+            seed_sweep(&storage, BATCH_SIZE + 1).await;
+            let fault = SweepStorage::new(&storage, intervention);
+            let submitted = AtomicBool::new(false);
+            let result = sweep(&fault, caller("project"), NOW, || false, &submitted).await;
+            let error = if let Some(expected) = expected_removed {
+                let (removed, error) = result.expect("the write may have executed");
+                assert_eq!(removed, expected);
+                error.expect("the sweep ended early")
+            } else {
+                result.expect_err("the first scan failed")
+            };
+            assert!(matches!(error, NativeReadError::Store(_)));
+            assert!(error.to_string().contains(message));
+            assert_eq!(
+                submitted.load(Ordering::Relaxed),
+                expected_removed.is_some()
+            );
+            assert_eq!(
+                rows(&storage, "project", &FILTER).await.len(),
+                BATCH_SIZE + 4 - expected_removed.unwrap_or(0)
+            );
+        }
     }
 }

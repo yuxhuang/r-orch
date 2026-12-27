@@ -24,6 +24,7 @@ mod peripheral;
 pub mod peripheral_reply;
 pub mod protocol3;
 mod read_reply;
+mod state_projection;
 #[cfg(target_os = "linux")]
 mod task_changes;
 mod timings_reply;

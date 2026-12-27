@@ -31,7 +31,9 @@ use orch_infra::{
         gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission},
         held::LinuxHeldProcessManager,
     },
-    sqlite::{AttachmentRead, SqliteStorage, StorageOptions, Synchronous, WriteAttempt},
+    sqlite::{
+        ActiveClaim, AttachmentRead, SqliteStorage, StorageOptions, Synchronous, WriteAttempt,
+    },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
 };
@@ -571,6 +573,29 @@ impl NativeRuntime {
         })
     }
 
+    /// [`Self::read`] with every claim the lent snapshot holds, for a state
+    /// view. Its rules are those of `read`; where a claim was sent is named for
+    /// display only and permits nothing.
+    pub fn read_active<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = std::result::Result<T, NativeReadError>> + Send + use<T, W>
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot, Vec<ActiveClaim>) -> SnapshotWork<'s, T>
+            + Send
+            + 'static,
+    {
+        self.admit_read(caller, |storage, caller| async move {
+            let (snapshot, claims) = storage.read_with_activity(caller).await?;
+            let value = work(snapshot.as_ref(), claims).await;
+            // A slow receiver must not keep a reader slot.
+            drop(snapshot);
+            Ok(value)
+        })
+    }
+
     /// [`Self::read`] for one Team page, whose reply bytes are reserved before
     /// any row is loaded, which a lent snapshot cannot do. `prepare` builds the
     /// reply from the page, or asks for a smaller one. The permit that comes
@@ -617,6 +642,17 @@ impl NativeRuntime {
             let _abandon_on_drop = abandon_on_drop;
             read.await
         }
+    }
+
+    /// Check peer custody before the caller takes the registry's file lock.
+    pub fn peer_alias_in_use(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> impl Future<Output = std::result::Result<bool, NativeReadError>> + Send + use<> {
+        self.admit_read(caller, |storage, caller| async move {
+            storage.peer_alias_in_use(caller, alias).await
+        })
     }
 
     /// Start `job` as one read of the served project that the runtime owns
@@ -674,6 +710,17 @@ impl NativeRuntime {
         caller: Caller,
     ) -> impl Future<Output = orch_core::store::Result<u64>> + Send + use<> {
         self.inner.restart_debt(&caller)
+    }
+
+    /// Sweep expired context for an authorized caller at its admitted time.
+    /// An outer error precedes submission. An inner error means some changes
+    /// may have committed and the count is diagnostic only.
+    pub async fn expire_context(
+        &self,
+        caller: Caller,
+        now: String,
+    ) -> std::result::Result<(usize, Option<NativeReadError>), NativeReadError> {
+        self.inner.expire_context(caller, now).await
     }
 
     /// Hand the reserved peer issuer to the transport, once, before it starts.
@@ -789,6 +836,8 @@ impl NativeRuntime {
         let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
         // A failed lifecycle drain must still leave admitted writes settled.
         inner.writes.drain().await;
+        #[cfg(test)]
+        inner.writes.report_closing();
         let storage = inner
             .storage
             .close()

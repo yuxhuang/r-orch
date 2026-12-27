@@ -13,8 +13,10 @@ mod events;
 mod goals;
 mod logs;
 mod messages;
+mod registry;
 mod runs;
 mod settings;
+mod status;
 mod teams;
 
 use std::cell::Cell;

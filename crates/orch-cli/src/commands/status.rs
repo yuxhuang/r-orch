@@ -36,6 +36,7 @@ pub async fn run(engine: &Rpc, ctx: &CliContext, styles: &Styles) -> Result<()> 
         tasks,
         agents,
         state,
+        open_attention: _,
     } = engine.request(args::StatusGetArgs {}).await?;
 
     if let Some(format) = ctx.output {

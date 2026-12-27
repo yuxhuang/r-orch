@@ -22,6 +22,10 @@ pub struct StatusSummary {
     pub tasks: Vec<Task>,
     pub agents: Vec<Agent>,
     pub state: OrchestratorState,
+    /// Open attention records, told to the owner's CLI session alone. Absent
+    /// means "not yours to see" or "not counted", never zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_attention: Option<u64>,
 }
 
 /// `ui.bootstrap` (TUI `LaunchContext`), in one coordinated read.

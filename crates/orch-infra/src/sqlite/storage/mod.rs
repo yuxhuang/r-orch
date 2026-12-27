@@ -40,6 +40,7 @@ mod restart;
 pub(in crate::sqlite) mod restart_tests;
 mod retained;
 mod sampled;
+pub use sampled::{ActiveClaim, PeerRoute};
 mod status;
 pub use status::{DatabaseRecords, DatabaseStatus, LeaseExpiry};
 pub use status::{VerifiedFacts, VerifiedStatus, VerifyOptions};
