@@ -12,7 +12,7 @@
 //! Linux uses File::sync_all (fsync) for files and directories; this is not a
 //! power-loss proof. Temporary files left by a killed publisher are blob scratch.
 use super::confined::{ConfinedDir, ConfinedError, FileAccess};
-use crate::blob::{BlobHash, INLINE_TEXT_MAX_BYTES};
+use crate::blob::{BlobHash, INLINE_TEXT_MAX_BYTES, Scratch};
 use orch_core::RunUsage;
 use orch_domain::RunStatus;
 use serde::{Deserialize, Serialize};
@@ -361,20 +361,16 @@ impl FinishSpool {
             Err(SpoolError::Confined(e)) if absent(&e) => {}
             Err(e) => return Err(e),
         }
-        const HEX: [char; 16] = [
-            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-        ];
-        let scratch = nanoid::nanoid!(32, &HEX);
-        let mut file = self.temporary.create_file(&scratch)?;
+        let mut scratch = Scratch::create(&self.temporary)?;
         let result = (|| {
             self.hooks
-                .run(Step::Write, &mut || Ok(file.write_all(&bytes)?))?;
+                .run(Step::Write, &mut || Ok(scratch.file.write_all(&bytes)?))?;
             self.hooks
-                .run(Step::SyncFile, &mut || Ok(file.sync_all()?))?;
+                .run(Step::SyncFile, &mut || Ok(scratch.file.sync_all()?))?;
             self.hooks
                 .run(Step::SyncScratch, &mut || Ok(self.temporary.sync()?))?;
             self.hooks.run(Step::Publish, &mut || {
-                Ok(self.temporary.rename(&scratch, &self.finish, &name)?)
+                Ok(self.temporary.rename(&scratch.name, &self.finish, &name)?)
             })?;
             self.hooks
                 .run(Step::SyncFinish, &mut || Ok(self.finish.sync()?))?;
@@ -385,7 +381,7 @@ impl FinishSpool {
         if result.is_err() {
             // Best effort only; the original error still means unspooled. A
             // killed publisher can also leave scratch for blob maintenance.
-            let _ = self.temporary.remove_file(&scratch);
+            let _ = self.temporary.remove_file(&scratch.name);
             let _ = self.temporary.sync();
         }
         result
@@ -484,6 +480,10 @@ impl FinishSpool {
 #[cfg(test)]
 pub(in crate::data_dir) mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::blob::{DiskBlobStore, TemporarySweep};
+    #[cfg(target_os = "linux")]
+    use crate::sqlite::DeletionExclusion;
     use std::sync::Arc;
 
     const PUBLICATION: [Step; 6] = [
@@ -558,6 +558,75 @@ pub(in crate::data_dir) mod tests {
             }
             Ok(())
         }
+    }
+
+    /// At publication, dates every temporary long past a day and runs R60's sweep, as the daemon could
+    /// while a publisher is stalled before its rename.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    pub(in crate::data_dir) struct SweepAtPublish {
+        root: std::path::PathBuf,
+        swept: Arc<Mutex<Vec<TemporarySweep>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SweepAtPublish {
+        pub(in crate::data_dir) fn install(
+            spool: &mut FinishSpool,
+            root: &std::path::Path,
+        ) -> Arc<Mutex<Vec<TemporarySweep>>> {
+            let swept = Arc::new(Mutex::new(Vec::new()));
+            spool.hooks = Box::new(Self {
+                root: root.to_owned(),
+                swept: swept.clone(),
+            });
+            swept
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Hooks for SweepAtPublish {
+        fn run(
+            &self,
+            step: Step,
+            op: &mut dyn FnMut() -> Result<(), SpoolError>,
+        ) -> Result<(), SpoolError> {
+            if step == Step::Publish {
+                for entry in std::fs::read_dir(self.root.join("blobs/tmp"))? {
+                    let entry = entry?;
+                    // R101: a publisher writes under 32 lower-case hex digits.
+                    let name = entry.file_name().into_string().unwrap();
+                    assert!(
+                        name.len() == 32 && name.bytes().all(|b| b"0123456789abcdef".contains(&b)),
+                        "{name}"
+                    );
+                    std::fs::File::options()
+                        .write(true)
+                        .open(entry.path())?
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+                }
+                let sweeper = DiskBlobStore::open(&ConfinedDir::open(&self.root)?).unwrap();
+                let pass = sweeper
+                    .remove_expired_temporaries(
+                        std::time::SystemTime::now(),
+                        &DeletionExclusion::default(),
+                    )
+                    .unwrap();
+                self.swept.lock().unwrap().push(pass);
+            }
+            op()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweep_waits_for_a_finish_being_published_however_old() {
+        let (temp, root) = fixture();
+        let mut spool = FinishSpool::open(&root).unwrap();
+        let swept = SweepAtPublish::install(&mut spool, temp.path());
+        spool.write(&record()).unwrap();
+        assert_eq!(*swept.lock().unwrap(), [TemporarySweep::Deferred]);
+        assert!(spool.temporary.list().unwrap().is_empty());
     }
 
     #[test]

@@ -1,5 +1,4 @@
-//! The guard around a `blob.delete` intent (issue 135). Inactive: nothing calls it; the sweep that
-//! adds the intent and the loop that performs it are T15.
+//! Inactive T15 blob maintenance: age registrations and guard the later `blob.delete` intent.
 //!
 //! The registration check, the unlink and the intent's completion are one writer unit. A publisher
 //! writes its bytes and its `blobs` row while it holds that same write reservation, so it comes
@@ -11,7 +10,14 @@
 //! the file: the intent stays pending and its replay finds the file absent. Any row keeps the file,
 //! whatever its `unreferenced_since`, so the seven days of R60 are for the sweep to apply before it
 //! removes the last one. The check reads rows, not the columns that name a hash: the sweep owns
-//! reachability.
+//! reachability. Its retirement step in [`sweep`] is what removes a registration and adds the
+//! intent.
+
+#[allow(
+    dead_code,
+    reason = "the storage sweep step calls `retire`; only tests submit it on its own"
+)]
+pub(super) mod sweep;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -49,11 +55,18 @@ pub struct DeletionExclusion(Arc<Mutex<usize>>);
 pub struct DeletionHold(DeletionExclusion);
 
 impl DeletionExclusion {
-    /// Waits for an unlink in progress. A backup takes this before it reads the database and
-    /// keeps it until it has copied the last object.
+    /// Waits for an unlink or a retirement step in progress. A backup takes this before it reads
+    /// the database and keeps it until it has copied the last object.
     pub fn hold(&self) -> DeletionHold {
         *self.count() += 1;
         DeletionHold(self.clone())
+    }
+
+    /// Runs `unlinks` while no hold is out, keeping a new holder waiting until it returns.
+    /// `None`: a hold is out and nothing ran.
+    pub(crate) fn unless_held<T>(&self, unlinks: impl FnOnce() -> T) -> Option<T> {
+        let holders = self.count();
+        (*holders == 0).then(unlinks)
     }
 
     // A count is valid whatever unwound while the lock was held.

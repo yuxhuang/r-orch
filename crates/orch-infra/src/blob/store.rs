@@ -1,8 +1,11 @@
 //! The disk adapter. Writes follow R58: temporary file, sync, rename, and only then may a row name the blob.
-use super::{BlobHash, InvalidHash, MAX_BLOB_BYTES};
+use super::{BlobHash, InvalidHash, MAX_BLOB_BYTES, Scratch};
 use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
+
+mod temporaries;
+pub use temporaries::TemporarySweep;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BlobError {
@@ -22,13 +25,16 @@ pub enum BlobError {
 
 pub(super) type Result<T> = std::result::Result<T, BlobError>;
 
-/// The steps of a write, in order. Each runs through [`Hooks`] so a test can see the order and fail one.
+/// The steps of a write, in order, and those of the sweep of expired temporaries. Each runs through
+/// [`Hooks`] so a test can see the order and fail one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     WriteTmp,
     SyncTmp,
     Publish,
     SyncDirs,
+    RemoveTmp,
+    SyncRemovals,
 }
 
 /// A seam for the order of a write and for failing one step; production runs the operation unchanged.
@@ -182,17 +188,24 @@ impl DiskBlobStore {
             self.sync_name(&ab, &cd, &name)?;
             return Ok(hash);
         }
-        let tmp_name = tmp_name();
-        let result = self.publish(bytes, &tmp_name, &ab, &cd, &name);
+        let mut scratch = Scratch::create(self.writable_tmp()?)?;
+        let result = self.publish(bytes, &mut scratch, &ab, &cd, &name);
         if result.is_err() {
             // The temporary file is ours; best effort, the sweep removes what this leaves.
-            let _ = self.writable_tmp()?.remove_file(&tmp_name);
+            let _ = self.writable_tmp()?.remove_file(&scratch.name);
         }
         result.map(|()| hash)
     }
 
-    fn publish(&self, bytes: &[u8], tmp_name: &str, ab: &str, cd: &str, name: &str) -> Result<()> {
-        let mut file = self.writable_tmp()?.create_file(tmp_name)?;
+    fn publish(
+        &self,
+        bytes: &[u8],
+        scratch: &mut Scratch,
+        ab: &str,
+        cd: &str,
+        name: &str,
+    ) -> Result<()> {
+        let file = &mut scratch.file;
         self.hooks
             .run(Step::WriteTmp, &mut || Ok(file.write_all(bytes)?))?;
         self.hooks
@@ -200,7 +213,7 @@ impl DiskBlobStore {
         let (ab_dir, _) = open_or_create(&self.sha256, ab)?;
         let (cd_dir, _) = open_or_create(&ab_dir, cd)?;
         self.hooks.run(Step::Publish, &mut || {
-            Ok(self.writable_tmp()?.rename(tmp_name, &cd_dir, name)?)
+            Ok(self.writable_tmp()?.rename(&scratch.name, &cd_dir, name)?)
         })?;
         self.sync_name(ab, cd, name)
     }
@@ -406,13 +419,6 @@ fn missing(hash: &BlobHash, e: ConfinedError) -> BlobError {
 fn names(hash: &BlobHash) -> (String, String, String) {
     let hex = hash.to_string();
     (hex[0..2].to_owned(), hex[2..4].to_owned(), hex)
-}
-
-fn tmp_name() -> String {
-    const HEX: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
-    nanoid::nanoid!(32, &HEX)
 }
 
 use orch_core::store::blob::BlobStreamHasher;

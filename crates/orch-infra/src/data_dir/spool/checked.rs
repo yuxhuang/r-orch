@@ -479,17 +479,17 @@ impl FinishSpool {
             Err(e) if absent(&e) => {}
             Err(e) => return Err(e.into()),
         }
-        let scratch = nanoid::nanoid!();
-        let mut file = self.temporary.create_file(&scratch)?;
+        let mut scratch = Scratch::create(&self.temporary)?;
         let result = (|| {
+            self.hooks.run(Step::Write, &mut || {
+                Ok(scratch.file.write_all(text.as_bytes())?)
+            })?;
             self.hooks
-                .run(Step::Write, &mut || Ok(file.write_all(text.as_bytes())?))?;
-            self.hooks
-                .run(Step::SyncFile, &mut || Ok(file.sync_all()?))?;
+                .run(Step::SyncFile, &mut || Ok(scratch.file.sync_all()?))?;
             self.hooks
                 .run(Step::SyncScratch, &mut || Ok(self.temporary.sync()?))?;
             self.hooks.run(Step::Publish, &mut || {
-                Ok(self.temporary.rename(&scratch, &dir, &blob.hash)?)
+                Ok(self.temporary.rename(&scratch.name, &dir, &blob.hash)?)
             })?;
             self.hooks.run(Step::SyncFinish, &mut || Ok(dir.sync()?))?;
             self.hooks
@@ -497,7 +497,7 @@ impl FinishSpool {
             Ok(())
         })();
         if result.is_err() {
-            let _ = self.temporary.remove_file(&scratch);
+            let _ = self.temporary.remove_file(&scratch.name);
             let _ = self.temporary.sync();
         }
         result.map(|()| blob)
@@ -577,17 +577,16 @@ impl FinishSpool {
             }
             Err(e) => return Err(e),
         }
-        let scratch = nanoid::nanoid!();
-        let mut file = self.temporary.create_file(&scratch)?;
+        let mut scratch = Scratch::create(&self.temporary)?;
         let result = (|| {
             self.hooks
-                .run(Step::Write, &mut || Ok(file.write_all(&bytes)?))?;
+                .run(Step::Write, &mut || Ok(scratch.file.write_all(&bytes)?))?;
             self.hooks
-                .run(Step::SyncFile, &mut || Ok(file.sync_all()?))?;
+                .run(Step::SyncFile, &mut || Ok(scratch.file.sync_all()?))?;
             self.hooks
                 .run(Step::SyncScratch, &mut || Ok(self.temporary.sync()?))?;
             self.hooks.run(Step::Publish, &mut || {
-                Ok(self.temporary.rename(&scratch, &self.finish, &name)?)
+                Ok(self.temporary.rename(&scratch.name, &self.finish, &name)?)
             })?;
             self.hooks
                 .run(Step::SyncFinish, &mut || Ok(self.finish.sync()?))?;
@@ -596,7 +595,7 @@ impl FinishSpool {
             Ok(())
         })();
         if result.is_err() {
-            let _ = self.temporary.remove_file(&scratch);
+            let _ = self.temporary.remove_file(&scratch.name);
             let _ = self.temporary.sync();
         }
         result
@@ -1068,6 +1067,21 @@ mod tests {
         temp.path()
             .join("spool/finish")
             .join(finish_file_name(&f.project, &f.run))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweep_waits_for_checked_publications_however_old() {
+        use super::super::tests::SweepAtPublish;
+        use crate::blob::TemporarySweep;
+
+        let (temp, _root, mut spool) = fixture();
+        let swept = SweepAtPublish::install(&mut spool, temp.path());
+        let blob = spool.write_error("synthetic error text").unwrap();
+        assert_eq!(spool.read_error(&blob).unwrap(), "synthetic error text");
+        spool.write_checked(&record()).unwrap();
+        assert_eq!(*swept.lock().unwrap(), [TemporarySweep::Deferred; 2]);
+        assert!(spool.temporary.list().unwrap().is_empty());
     }
 
     #[test]
