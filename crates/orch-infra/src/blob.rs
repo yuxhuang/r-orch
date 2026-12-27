@@ -6,6 +6,7 @@
 //! ever built here.
 
 mod references;
+mod scratch;
 mod store;
 
 use sha2::{Digest, Sha256};
@@ -13,7 +14,8 @@ use std::fmt;
 use std::str::FromStr;
 
 pub use references::{BlobReferences, ReferenceError};
-pub use store::{BlobError, DiskBlobStore};
+pub(crate) use scratch::Scratch;
+pub use store::{BlobError, DiskBlobStore, TemporarySweep};
 
 /// Text up to this many bytes may live in a column (ADR 0017 decision 11, R97); more goes to the blob store.
 pub const INLINE_TEXT_MAX_BYTES: usize = 64 * 1024;

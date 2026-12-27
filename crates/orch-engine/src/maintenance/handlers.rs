@@ -1,7 +1,7 @@
 //! The maintenance driver's jobs over the steps that are built: event pruning,
 //! the removal of finished intents, request-key, context, message, attention
-//! and lease expiry, the write-ahead-log checkpoint and database optimization.
-//! Inactive: nothing in the daemon builds one.
+//! and lease expiry, the write-ahead-log checkpoint, database optimization and
+//! the blob sweep. Inactive: nothing in the daemon builds one.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -254,6 +254,9 @@ impl Jobs for Handlers {
 
 mod row_expiry;
 pub use row_expiry::WithRowExpiry;
+
+mod sweep;
+pub use sweep::{BlobSweeper, Retirement, Temporaries, WithSweep};
 
 #[cfg(test)]
 pub(super) mod tests;

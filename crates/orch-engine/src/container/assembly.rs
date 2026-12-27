@@ -2745,6 +2745,8 @@ defaults:
 
 mod retention;
 mod saved_off;
+#[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
+mod sweep;
 
 #[cfg(test)]
 mod joined_dispatch_tests;

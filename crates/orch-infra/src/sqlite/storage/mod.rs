@@ -43,6 +43,8 @@ mod sampled;
 mod status;
 pub use status::{DatabaseRecords, DatabaseStatus, LeaseExpiry};
 pub use status::{VerifiedFacts, VerifiedStatus, VerifyOptions};
+mod sweep;
+pub use sweep::BlobRetirement;
 #[cfg(test)]
 mod tests;
 pub(in crate::sqlite) mod view;
