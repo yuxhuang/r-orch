@@ -253,6 +253,7 @@ const DAEMON_OPERATIONS: &[(DaemonOperation, bool)] = &[
     (DaemonOperation::BackupDatabase, false),
     (DaemonOperation::ReadAttentionList, false),
     (DaemonOperation::ReadAttentionItem, false),
+    (DaemonOperation::AckAttention, false),
 ];
 
 fn request(name: &str, args: &str) -> Request {
@@ -533,7 +534,10 @@ fn owner_only_operations_are_refused_to_mcp_and_agent_context() {
         let mut allowed = authority(&owner, &cli, Some(held(&current)));
         authorize(&allowed, subject).expect(&what);
         allowed.session = None;
-        if *operation == DaemonOperation::SetPolicy {
+        if matches!(
+            operation,
+            DaemonOperation::SetPolicy | DaemonOperation::AckAttention
+        ) {
             not_permitted(authorize(&allowed, subject), &what);
         } else {
             authorize(&allowed, subject).expect(&what);

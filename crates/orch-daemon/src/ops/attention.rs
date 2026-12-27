@@ -158,9 +158,7 @@ where
                 .await
                 .map_err(failed)?
                 .ok_or_else(not_found)?;
-            let body = item(row)?
-                .encode(&caller.project, args)
-                .map_err(|_| unreportable())?;
+            let body = encode_item(row, &caller.project, args)?;
             reply(id, body, observed_commit_seq, "attention item")
         })
     });
@@ -187,6 +185,15 @@ fn native_error(error: NativeReadError) -> ErrorBody {
         ),
         NativeReadError::Store(error) => failed(error),
     }
+}
+
+/// Both the point read and acknowledgement return this exact item encoding.
+pub(super) fn encode_item(
+    row: stored::Attention,
+    project: &str,
+    args: AttentionGetArgs,
+) -> Result<Vec<u8>, ErrorBody> {
+    item(row)?.encode(project, args).map_err(|_| unreportable())
 }
 
 fn item(row: stored::Attention) -> Result<AttentionItem, ErrorBody> {
@@ -242,7 +249,7 @@ fn debt_error(error: StoreError) -> ErrorBody {
     }
 }
 
-fn not_found() -> ErrorBody {
+pub(super) fn not_found() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::NotFound,
         "entity not found",
@@ -251,7 +258,7 @@ fn not_found() -> ErrorBody {
 }
 
 /// A record that the closed result cannot carry.
-fn unreportable() -> ErrorBody {
+pub(super) fn unreportable() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::General,
         "attention cannot be reported",

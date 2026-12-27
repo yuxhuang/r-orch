@@ -654,6 +654,18 @@ fn the_hash_is_sha256_of_the_operation_and_its_canonical_arguments() {
 }
 
 #[test]
+fn task_assign_hash_with_revision_keeps_its_existing_bytes() {
+    let request = RequestFrame3::parse(
+        r#"{"id":1,"req":{"op":"task.assign","args":{"id":"tsk_1","agent_id":"agt_1","expected_revision":3}}}"#,
+    )
+    .expect("a keyed operation with an expected revision");
+    assert_eq!(
+        hash_of(&request),
+        "ef52332871cf4218d57cf29fe78cd1bb157ac33f89b2f24acf79e0d2377126c5"
+    );
+}
+
+#[test]
 fn field_order_spacing_and_an_explicit_null_do_not_change_the_hash() {
     let a = frame(r#"{"op":"task.list","args":{"status":"todo","goal_id":"g"}}"#);
     let b = frame(

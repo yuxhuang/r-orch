@@ -121,11 +121,15 @@ pub fn request_hash(frame: &RequestFrame3) -> Result<String, ErrorBody> {
     if let (Some(revision), Value::Object(map)) = (frame.expected_revision, &mut args) {
         map.insert("expected_revision".into(), Value::from(revision.get()));
     }
+    Ok(hash_body(frame.req.name(), args))
+}
+
+pub(super) fn hash_body(op: &str, args: Value) -> String {
     let mut body = Map::new();
-    body.insert("op".into(), Value::from(frame.req.name()));
+    body.insert("op".into(), Value::from(op));
     body.insert("args".into(), args);
     let digest = Sha256::digest(canonical_json(&Value::Object(body)).as_bytes());
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 // -- errors ----------------------------------------------------------------
@@ -454,6 +458,14 @@ pub enum Executed {
 impl Executed {
     /// The terminal frame. A result is stored as JSON text and read back as such.
     pub fn into_ok(self, request: &RequestFrame3, commit_seq: u64) -> Result<OkFrame3, ErrorBody> {
+        self.into_ok_for_id(request.id, commit_seq)
+    }
+
+    pub(crate) fn into_ok_for_id(
+        self,
+        id: RequestId,
+        commit_seq: u64,
+    ) -> Result<OkFrame3, ErrorBody> {
         let bad = |_| {
             ErrorBody::new(
                 ErrorCode::General,
@@ -462,17 +474,13 @@ impl Executed {
             )
         };
         Ok(match self {
-            Executed::Applied(text) => OkFrame3::applied(
-                request.id,
-                RawValue::from_string(text).map_err(bad)?,
-                commit_seq,
-            ),
-            Executed::Replayed(Some(text)) => OkFrame3::replay(
-                request.id,
-                RawValue::from_string(text).map_err(bad)?,
-                commit_seq,
-            ),
-            Executed::Replayed(None) => OkFrame3::replay_without_result(request.id, commit_seq),
+            Executed::Applied(text) => {
+                OkFrame3::applied(id, RawValue::from_string(text).map_err(bad)?, commit_seq)
+            }
+            Executed::Replayed(Some(text)) => {
+                OkFrame3::replay(id, RawValue::from_string(text).map_err(bad)?, commit_seq)
+            }
+            Executed::Replayed(None) => OkFrame3::replay_without_result(id, commit_seq),
         })
     }
 }
@@ -657,6 +665,19 @@ where
             Some((scope, request.req.name().to_owned(), request_hash(request)?))
         }
     };
+    execute_scoped_change(write, caller, keyed, now_ms, change).await
+}
+
+pub(super) async fn execute_scoped_change<F>(
+    write: impl FnOnce(Caller, WriteWork) -> F,
+    caller: Caller,
+    keyed: Option<(RequestScope, String, String)>,
+    now_ms: i64,
+    change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
+) -> Result<Executed, ErrorBody>
+where
+    F: Future<Output = Result<(), ErrorBody>>,
+{
     let admitted = caller.clone();
     let (reply, outcome) = tokio::sync::oneshot::channel();
     write(

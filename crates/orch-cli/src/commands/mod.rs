@@ -4,6 +4,7 @@
 //! fills in the rest.
 
 pub mod agent;
+pub mod attention;
 pub mod config;
 pub mod context;
 pub mod daemon;

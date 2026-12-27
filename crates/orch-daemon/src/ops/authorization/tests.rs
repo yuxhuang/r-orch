@@ -596,7 +596,7 @@ const MODES: [SessionMode; 3] = [
 ];
 
 /// The port operations that are for the local owner alone, with whether each only reads.
-const LOCAL_OWNER: [(DaemonOperation, bool); 16] = [
+const LOCAL_OWNER: [(DaemonOperation, bool); 17] = [
     (DaemonOperation::ReadIntents, true),
     (DaemonOperation::AddIntent, false),
     (DaemonOperation::FinishIntent, false),
@@ -613,6 +613,7 @@ const LOCAL_OWNER: [(DaemonOperation, bool); 16] = [
     (DaemonOperation::BackupDatabase, false),
     (DaemonOperation::ReadAttentionList, true),
     (DaemonOperation::ReadAttentionItem, true),
+    (DaemonOperation::AckAttention, false),
 ];
 
 /// Every non-CLI session, in every mode.
@@ -662,13 +663,16 @@ fn an_owner_only_port_operation_admits_the_local_owner_alone() {
             };
             assert_refused(super::authorize(&bound, subject));
         }
-        // The daemon's own work has no session; it never sets preapproval (R93).
+        // The daemon's own work has no owner session.
         let own = Authority {
             session: None,
             ..authority(&owner, &connection)
         };
         let result = super::authorize(&own, subject);
-        if operation == DaemonOperation::SetPolicy {
+        if matches!(
+            operation,
+            DaemonOperation::SetPolicy | DaemonOperation::AckAttention
+        ) {
             assert_refused(result);
         } else {
             result.unwrap_or_else(|_| panic!("the daemon, {operation:?}"));
