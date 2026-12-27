@@ -4,7 +4,7 @@
 //!
 //! The manifest is data from outside. It is read to the caller's limit, its rows
 //! are kept to the caller's count, and no name in it is opened before the whole
-//! set has matched the layout. As with [`verify`], a pass only reads and is not
+//! set has matched the layout. As with [`super::verify`], a pass only reads and is not
 //! permission to restore. The database is not opened: that the blobs are the
 //! ones it registers (R114) is checked by restore staging.
 use super::{
@@ -15,7 +15,8 @@ use super::{
         },
         validate_produced_inventory,
     },
-    DATABASE, Entry, Kind, refused, verify,
+    DATABASE, Entry, Hashing, Kind, VerifyProgress, copy_verifying, refused, verify,
+    verify_with_progress,
 };
 use crate::blob::{BlobHash, MAX_BLOB_BYTES};
 use serde::{
@@ -26,6 +27,7 @@ use serde::{
     },
 };
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, marker::PhantomData};
 
 const MANIFEST: &str = "manifest.json";
@@ -62,7 +64,7 @@ pub(crate) struct FullManifest {
 }
 
 impl FullManifest {
-    /// The rows as [`verify`] and the restore take them.
+    /// The rows as [`super::verify`] and the restore take them.
     pub(crate) fn entries(&self) -> Vec<Entry<'_>> {
         self.files
             .iter()
@@ -87,9 +89,9 @@ struct Document<'a> {
 
 /// Read the manifest of the full backup at `root` and hold the backup to it: the
 /// producer's exact layout, with no shard directory that no row needs, and then
-/// [`verify`]. The caller keeps the tree stable, as for [`verify`].
+/// [`super::verify`]. The caller keeps the tree stable, as for [`super::verify`].
 pub(crate) fn read(root: &ConfinedDir, limits: Limits) -> Result<FullManifest, DataDirError> {
-    read_expecting(root, limits, None)
+    read_expecting(root, limits, None, None)
 }
 
 /// [`read`], and with `admitted` also hold `manifest.json` to the bytes that
@@ -98,28 +100,55 @@ fn read_expecting(
     root: &ConfinedDir,
     limits: Limits,
     admitted: Option<BlobHash>,
+    mut progress: Option<&mut VerifyProgress<'_>>,
 ) -> Result<FullManifest, DataDirError> {
+    if let Some(poll) = &mut progress {
+        poll(MANIFEST, 0)?;
+    }
+    let mut input = root
+        .open_file(MANIFEST, FileAccess::Untrusted)?
+        .take(limits.bytes.saturating_add(1));
     let mut bytes = Vec::new();
-    root.open_file(MANIFEST, FileAccess::Untrusted)?
-        .take(limits.bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(ConfinedError::from)?;
+    let digest_matches = if let Some(admitted) = admitted {
+        let mut hashing = Hashing {
+            digest: Sha256::new(),
+            output: &mut bytes,
+        };
+        copy_verifying(input, &mut hashing, MANIFEST, &mut progress)?;
+        admitted == BlobHash::from_digest(hashing.digest.finalize().into())
+    } else {
+        input.read_to_end(&mut bytes).map_err(ConfinedError::from)?;
+        true
+    };
     if bytes.len() as u64 > limits.bytes {
         return Err(refused("manifest.json is larger than the caller's limit"));
     }
-    if admitted.is_some_and(|digest| digest != BlobHash::of(&bytes)) {
+    if !digest_matches {
         return Err(refused("manifest.json is not the admitted one"));
     }
+    let manifest_size = bytes.len() as u64;
     let manifest = parse::<String>(&bytes, limits.files)?;
     // Up to 192 MiB, and the checks below build their own sets of the names.
     drop(bytes);
+    if let Some(poll) = &mut progress {
+        poll(MANIFEST, manifest_size)?;
+    }
     validate_produced_inventory(root, manifest.files.iter().map(|row| row.name.as_str()))?;
-    verify(
-        root,
-        Kind::Full,
-        manifest.schema_version,
-        &manifest.entries(),
-    )?;
+    if let Some(poll) = &mut progress {
+        poll(MANIFEST, manifest_size)?;
+    }
+    let entries = manifest.entries();
+    if progress.is_some() {
+        verify_with_progress(
+            root,
+            Kind::Full,
+            manifest.schema_version,
+            &entries,
+            &mut progress,
+        )?;
+    } else {
+        verify(root, Kind::Full, manifest.schema_version, &entries)?;
+    }
     Ok(manifest)
 }
 

@@ -7,7 +7,7 @@
 //! The reading is the reader's own, on one descriptor. No path comes from a
 //! header: each is computed from a row of the admitted manifest or from the
 //! layout. The attempt records what it makes and removes only that. A stopped
-//! process leaves the scratch; reclaiming it (R115) is not built.
+//! process can leave scratch for the stopped importer to reclaim (R115).
 use super::{
     super::{
         super::super::super::{
@@ -16,15 +16,18 @@ use super::{
         },
         DATABASE, Limits, MANIFEST, Row, admission, read_expecting, refused,
     },
-    Admitted, FullManifest, check_unchanged, open, owed, walk,
+    Admitted, COPY, FullManifest, WalkPoint, admit, check_unchanged, owed, read_at, walk,
 };
-use crate::blob::BlobHash;
+use crate::{blob::BlobHash, sqlite::migrations::DiskSpace};
 use nix::sys::stat::Mode;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs::File,
     io::{self, Write},
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// A scratch directory that held the archive's members when it was verified,
@@ -34,6 +37,8 @@ pub(crate) struct Unpacked<'a> {
     pub manifest: FullManifest,
     /// Of the manifest's bytes, for the source binding of R115.
     pub manifest_digest: BlobHash,
+    /// Of the entire held archive, including its framing and padding.
+    pub archive_digest: BlobHash,
     pub payload_bytes: u64,
     /// Kept until the caller discards it. Dropping it removes nothing.
     pub scratch: Scratch<'a>,
@@ -49,6 +54,9 @@ enum Point {
     Member,
     /// Every member is written and synced.
     Written,
+    PayloadWindow(u64),
+    VerifyWindow(u64),
+    DigestWindow(u64),
     /// The tree matched. The source has not had its last check.
     Verified,
 }
@@ -91,6 +99,59 @@ fn unpack_at<'a>(
     filesystem_bytes: u64,
     #[cfg(test)] probe: Probe<'_>,
 ) -> Result<Unpacked<'a>, DataDirError> {
+    let admitted = admit(
+        source,
+        archive,
+        DiskSpace {
+            available: available_bytes,
+            total: filesystem_bytes,
+        },
+    )?;
+    extract_at(
+        admitted,
+        source,
+        archive,
+        parent,
+        scratch,
+        &AtomicBool::new(false),
+        #[cfg(test)]
+        probe,
+    )
+}
+
+/// Extract an admitted archive into an exclusive child of the locked parent.
+/// The caller owns the enclosing recovery directory. This function discards
+/// its own child on failure.
+pub(crate) fn extract<'a>(
+    admitted: Admitted,
+    source: &ConfinedDir,
+    archive: &OsStr,
+    parent: &'a ConfinedDir,
+    scratch: &str,
+    stop: &AtomicBool,
+) -> Result<Unpacked<'a>, DataDirError> {
+    extract_at(
+        admitted,
+        source,
+        archive,
+        parent,
+        scratch,
+        stop,
+        #[cfg(test)]
+        &mut |_| Ok(()),
+    )
+}
+
+fn extract_at<'a>(
+    admitted: Admitted,
+    source: &ConfinedDir,
+    archive: &OsStr,
+    parent: &'a ConfinedDir,
+    scratch: &str,
+    stop: &AtomicBool,
+    #[cfg(test)] probe: Probe<'_>,
+) -> Result<Unpacked<'a>, DataDirError> {
+    check_stop(stop)?;
     let Admitted {
         file,
         opened,
@@ -99,7 +160,7 @@ fn unpack_at<'a>(
         payload_bytes,
         manifest_digest,
         next,
-    } = open(source, archive, available_bytes, filesystem_bytes)?;
+    } = admitted;
     // The last refusal that leaves no trace: from here on there is scratch.
     let owed = owed(&manifest)?;
     let mut attempt = Scratch::create(parent, scratch, manifest.files.len())?;
@@ -112,27 +173,49 @@ fn unpack_at<'a>(
         &file,
         bytes,
         owed,
-        next,
-        opened.len(),
+        next..opened.len(),
+        stop,
         #[cfg(test)]
         probe,
     );
     // The reader of the tree parses these rows again. Never hold both.
     drop(manifest);
     let result = written.and_then(|()| {
-        let verified = read_expecting(&attempt.root, limits, Some(manifest_digest))?;
+        check_stop(stop)?;
+        let verified = read_expecting(
+            &attempt.root,
+            limits,
+            Some(manifest_digest),
+            Some(&mut |_name, _bytes| {
+                #[cfg(test)]
+                if _name == DATABASE && _bytes > 0 {
+                    probe(Point::VerifyWindow(_bytes))?;
+                }
+                check_stop(stop)
+            }),
+        )?;
         #[cfg(test)]
         probe(Point::Verified)?;
+        check_stop(stop)?;
+        let archive_digest = digest_archive(
+            &file,
+            opened.len(),
+            stop,
+            #[cfg(test)]
+            probe,
+        )?;
         attempt.check_root()?;
         source.check_held_entry(archive, &file)?;
         check_unchanged(&file, &opened)?;
-        Ok(verified)
+        check_stop(stop)?;
+        Ok((verified, archive_digest))
     });
 
     match result {
-        Ok(manifest) => Ok(Unpacked {
+        Ok((manifest, archive_digest)) => Ok(Unpacked {
             manifest,
             manifest_digest,
+            archive_digest,
             payload_bytes,
             scratch: attempt,
         }),
@@ -144,6 +227,34 @@ fn unpack_at<'a>(
             .into(),
         }),
     }
+}
+
+fn check_stop(stop: &AtomicBool) -> Result<(), DataDirError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(refused("packed archive extraction stopped"));
+    }
+    Ok(())
+}
+
+fn digest_archive(
+    file: &File,
+    length: u64,
+    stop: &AtomicBool,
+    #[cfg(test)] probe: Probe<'_>,
+) -> Result<BlobHash, DataDirError> {
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; COPY];
+    let mut done = 0;
+    while done < length {
+        let step = (length - done).min(COPY as u64) as usize;
+        read_at(file, &mut buffer[..step], done)?;
+        digest.update(&buffer[..step]);
+        done += step as u64;
+        #[cfg(test)]
+        probe(Point::DigestWindow(done))?;
+        check_stop(stop)?;
+    }
+    Ok(BlobHash::from_digest(digest.finalize().into()))
 }
 
 /// A file of the layout, without its name: a manifest may have a million.
@@ -201,37 +312,60 @@ impl<'a> Scratch<'a> {
         archive: &File,
         manifest: Vec<u8>,
         owed: BTreeMap<&str, Option<&Row>>,
-        next: u64,
-        length: u64,
+        members: Range<u64>,
+        stop: &AtomicBool,
         #[cfg(test)] probe: Probe<'_>,
     ) -> Result<(), DataDirError> {
         #[cfg(test)]
         probe(Point::Created)?;
+        check_stop(stop)?;
         let mut output = self.create_file(Leaf::Manifest)?;
-        output.write_all(&manifest).map_err(ConfinedError::from)?;
+        for chunk in manifest.chunks(COPY) {
+            output.write_all(chunk).map_err(ConfinedError::from)?;
+            check_stop(stop)?;
+        }
         output.sync_all().map_err(ConfinedError::from)?;
         drop((output, manifest));
 
         // Sorted, so each parent comes before its children.
         for (name, row) in &owed {
+            check_stop(stop)?;
             if row.is_none() {
                 self.create_dir(name)?;
             }
         }
-        walk(archive, next, length, owed, |_, row| {
-            let Some(row) = row else { return Ok(None) };
-            #[cfg(test)]
-            probe(Point::Member)?;
-            let leaf = if row.name == DATABASE {
-                Leaf::Database
-            } else {
-                // Admission held the name to the layout and `owed` the hash to
-                // the name, so this parses.
-                let hash = row.sha256.parse();
-                Leaf::Blob(hash.map_err(|_| refused("a blob is stated under another hash"))?)
-            };
-            Ok(Some(self.create_file(leaf)?))
-        })?;
+        walk(
+            archive,
+            members.start,
+            members.end,
+            owed,
+            |_, row| {
+                let Some(row) = row else { return Ok(None) };
+                let leaf = if row.name == DATABASE {
+                    Leaf::Database
+                } else {
+                    // Admission held the name to the layout and `owed` the hash to
+                    // the name, so this parses.
+                    let hash = row.sha256.parse();
+                    Leaf::Blob(hash.map_err(|_| refused("a blob is stated under another hash"))?)
+                };
+                Ok(Some(self.create_file(leaf)?))
+            },
+            |point| {
+                match point {
+                    WalkPoint::Header => {}
+                    WalkPoint::Member => {
+                        #[cfg(test)]
+                        probe(Point::Member)?;
+                    }
+                    WalkPoint::PayloadWindow(_done) => {
+                        #[cfg(test)]
+                        probe(Point::PayloadWindow(_done))?;
+                    }
+                }
+                check_stop(stop)
+            },
+        )?;
         self.sync()?;
         #[cfg(test)]
         probe(Point::Written)?;

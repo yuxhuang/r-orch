@@ -219,6 +219,48 @@ fn nothing_is_made_before_the_manifest_is_admitted() {
 }
 
 #[test]
+fn unpack_refuses_one_byte_below_the_space_charge_before_creating_scratch() {
+    let db = database(11);
+    let payload_bytes = db.len() as u64;
+    let items = backup_of(vec![("orch.db".to_owned(), db)]);
+    let (_source, dir) = place(&pack(&items));
+    let parent = Parent::new();
+    // 5% of this capacity is fractional and exceeds 5 GiB.
+    let capacity = (120_u64 << 30) + 1;
+    let exact = (6_u64 << 30) + 1 + 2 * payload_bytes + items[0].2.len() as u64 + 2 * 4096;
+
+    let error = unpack_at(
+        &dir,
+        NAME.as_ref(),
+        &parent.dir,
+        SCRATCH,
+        exact - 1,
+        capacity,
+        &mut |_| panic!("space refusal must precede scratch creation"),
+    )
+    .expect_err("one byte below the extraction and staging charge must be refused");
+    assert!(error.to_string().contains("insufficient free space"));
+    parent.is_as_before();
+}
+
+#[test]
+fn unpack_accepts_the_exact_space_charge() {
+    let db = database(11);
+    let payload_bytes = db.len() as u64;
+    let items = backup_of(vec![("orch.db".to_owned(), db)]);
+    let (_source, dir) = place(&pack(&items));
+    let parent = Parent::new();
+    let capacity = (120_u64 << 30) + 1;
+    let exact = (6_u64 << 30) + 1 + 2 * payload_bytes + items[0].2.len() as u64 + 2 * 4096;
+
+    let result = unpack(&dir, NAME.as_ref(), &parent.dir, SCRATCH, exact, capacity)
+        .expect("the exact extraction and staging charge must be admitted");
+    assert_eq!(tree(&parent.scratch()), stated(&items));
+    result.scratch.discard().expect("discard invented scratch");
+    parent.is_as_before();
+}
+
+#[test]
 fn a_refusal_after_writing_began_removes_the_scratch() {
     // The last member is the largest blob, so every other one was written.
     let items = backup();
@@ -297,7 +339,17 @@ fn a_failure_at_any_point_removes_the_scratch() {
     let mut expected = vec![Point::Created];
     expected.extend([Point::Member; 5]);
     expected.extend([Point::Written, Point::Verified]);
-    assert_eq!(points, expected);
+    let boundaries: Vec<_> = points
+        .iter()
+        .copied()
+        .filter(|point| {
+            !matches!(
+                point,
+                Point::PayloadWindow(_) | Point::VerifyWindow(_) | Point::DigestWindow(_)
+            )
+        })
+        .collect();
+    assert_eq!(boundaries, expected);
 
     for fail_at in 0..points.len() {
         let parent = Parent::new();
@@ -471,4 +523,191 @@ fn discarding_a_scratch_that_was_moved_removes_nothing() {
     assert!(unpacked.scratch.discard().is_err());
     assert_eq!(tree(&moved), before);
     assert!(parent.scratch().is_dir());
+}
+
+fn admit_for_extract(source: &ConfinedDir) -> Admitted {
+    super::super::admit(
+        source,
+        NAME.as_ref(),
+        crate::sqlite::migrations::DiskSpace {
+            available: u64::MAX,
+            total: 0,
+        },
+    )
+    .expect("admit the manifest of the invented archive")
+}
+
+#[test]
+fn payload_damage_is_refused_by_extract_after_manifest_admission() {
+    let mut items = backup();
+    let index = position(&items, DATABASE);
+    items[index].2[100] ^= 1;
+    let (_source, dir) = place(&pack(&items));
+    let admitted = admit_for_extract(&dir);
+    let parent = Parent::new();
+
+    let error = extract(
+        admitted,
+        &dir,
+        NAME.as_ref(),
+        &parent.dir,
+        SCRATCH,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect_err("the database payload no longer matches the admitted manifest");
+    assert!(error.to_string().contains("differs from the manifest"));
+    parent.is_as_before();
+}
+
+#[test]
+fn archive_digest_covers_the_exact_container_including_trailer_padding() {
+    let items = backup();
+    let original = pack(&items);
+    let mut with_padding = original.clone();
+    with_padding.resize(original.len() + 512, 0);
+    for bytes in [original, with_padding] {
+        let (_source, dir) = place(&bytes);
+        let admitted = admit_for_extract(&dir);
+        let parent = Parent::new();
+
+        let result = extract(
+            admitted,
+            &dir,
+            NAME.as_ref(),
+            &parent.dir,
+            SCRATCH,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("both zero trailers are accepted");
+        assert_eq!(result.manifest_digest, BlobHash::of(&items[0].2));
+        assert_eq!(result.archive_digest, BlobHash::of(&bytes));
+        result.scratch.discard().expect("discard invented scratch");
+        parent.is_as_before();
+    }
+}
+
+#[test]
+fn a_preexisting_stop_is_refused_without_leaving_input() {
+    let (_source, dir) = place(&pack(&backup()));
+    let admitted = admit_for_extract(&dir);
+    let parent = Parent::new();
+
+    let error = extract(
+        admitted,
+        &dir,
+        NAME.as_ref(),
+        &parent.dir,
+        SCRATCH,
+        &std::sync::atomic::AtomicBool::new(true),
+    )
+    .expect_err("an already stopped extractor must refuse");
+    assert!(error.to_string().contains("stopped"), "{error}");
+    parent.is_as_before();
+}
+
+fn stop_at(select: impl Fn(Point) -> bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut db = database(11);
+    db.resize(3 * 1024 * 1024, 0);
+    let (_source, dir) = place(&pack(&backup_of(vec![(DATABASE.to_owned(), db)])));
+    let admitted = admit_for_extract(&dir);
+    let parent = Parent::new();
+    let stop = AtomicBool::new(false);
+    let mut triggered = false;
+    let error = extract_at(
+        admitted,
+        &dir,
+        NAME.as_ref(),
+        &parent.dir,
+        SCRATCH,
+        &stop,
+        &mut |point| {
+            if select(point) && !triggered {
+                triggered = true;
+                stop.store(true, Ordering::Relaxed);
+            } else if triggered {
+                panic!("extraction advanced to another checkpoint after the stop at {point:?}");
+            }
+            Ok(())
+        },
+    )
+    .expect_err("a stop raised by the probe must refuse");
+    assert!(triggered, "the named checkpoint must be reached");
+    assert!(error.to_string().contains("stopped"), "{error}");
+    parent.is_as_before();
+}
+
+#[test]
+fn stop_between_members_does_not_begin_payload_copy() {
+    stop_at(|point| point == Point::Member);
+}
+
+#[test]
+fn stop_inside_a_large_database_is_seen_before_the_next_copy_window() {
+    stop_at(|point| matches!(point, Point::PayloadWindow(1..=1_048_576)));
+}
+
+#[test]
+fn stop_inside_the_database_reread_removes_only_the_attempt() {
+    stop_at(|point| matches!(point, Point::VerifyWindow(1..=1_048_576)));
+}
+
+#[test]
+fn stop_during_the_archive_digest_removes_the_verified_input() {
+    stop_at(|point| matches!(point, Point::DigestWindow(1..=1_048_576)));
+}
+
+#[test]
+fn a_source_change_during_the_digest_pass_is_refused_before_handoff() {
+    let (source, dir) = place(&pack(&backup()));
+    let admitted = admit_for_extract(&dir);
+    let parent = Parent::new();
+    let mut changed = false;
+
+    let error = extract_at(
+        admitted,
+        &dir,
+        NAME.as_ref(),
+        &parent.dir,
+        SCRATCH,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |point| {
+            if matches!(point, Point::DigestWindow(_)) && !changed {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(source.path().join(NAME))?
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+                changed = true;
+            }
+            Ok(())
+        },
+    )
+    .expect_err("the source stamp must still match after computing the digest");
+    assert!(changed, "the digest pass must reach the probe");
+    assert!(error.to_string().contains("changed while it was read"));
+    parent.is_as_before();
+}
+
+#[test]
+fn admission_refuses_a_manifest_blob_under_a_different_digest_name() {
+    let mut files = payloads();
+    files[2].1 = b"abd".to_vec();
+    let mut items = backup();
+    items[0].2 = manifest_of(&files);
+    let (_source, dir) = place(&pack(&items));
+
+    let Err(error) = super::super::admit(
+        &dir,
+        NAME.as_ref(),
+        crate::sqlite::migrations::DiskSpace {
+            available: u64::MAX,
+            total: 0,
+        },
+    ) else {
+        panic!(
+            "invalid admitted layout must be refused before the caller creates recovery scratch"
+        );
+    };
+    assert!(error.to_string().contains("stated under another hash"));
 }

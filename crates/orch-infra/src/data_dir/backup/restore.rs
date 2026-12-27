@@ -32,6 +32,9 @@ pub(crate) mod manifest;
 const DATABASE: &str = "orch.db";
 /// SQLite's database header holds `user_version`, big-endian, at offset 60.
 const HEADER: usize = 64;
+const VERIFY_WINDOW: u64 = 1024 * 1024;
+
+type VerifyProgress<'a> = dyn FnMut(&str, u64) -> Result<(), DataDirError> + 'a;
 
 /// What the manifest says the directory holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +64,16 @@ pub(crate) fn verify(
     schema_version: u32,
     files: &[Entry<'_>],
 ) -> Result<(), DataDirError> {
+    verify_with_progress(root, kind, schema_version, files, &mut None)
+}
+
+fn verify_with_progress(
+    root: &ConfinedDir,
+    kind: Kind,
+    schema_version: u32,
+    files: &[Entry<'_>],
+    progress: &mut Option<&mut VerifyProgress<'_>>,
+) -> Result<(), DataDirError> {
     if !(1..=SCHEMA_VERSION).contains(&(schema_version as usize)) {
         return Err(refused(format!(
             "schema version {schema_version} is not one this binary knows"
@@ -80,9 +93,12 @@ pub(crate) fn verify(
         }
     }
     for file in files {
+        if let Some(poll) = progress {
+            poll(file.name, 0)?;
+        }
         if file.name == DATABASE {
             let input = root.open_file(DATABASE, FileAccess::Untrusted)?;
-            let header = read_and_compare(input, file, &mut io::sink())?;
+            let header = read_and_compare_with_progress(input, file, &mut io::sink(), progress)?;
             match header_version(&header) {
                 Some(found) if found == schema_version => (),
                 Some(found) => {
@@ -94,7 +110,12 @@ pub(crate) fn verify(
                 None => return Err(refused("the database is not at the manifest's schema")),
             }
         } else {
-            read_and_compare(open_blob(root, file)?, file, &mut io::sink())?;
+            read_and_compare_with_progress(
+                open_blob(root, file)?,
+                file,
+                &mut io::sink(),
+                progress,
+            )?;
         }
     }
     Ok(())
@@ -183,17 +204,31 @@ fn read_and_compare(
     stated: &Entry<'_>,
     output: &mut impl Write,
 ) -> Result<Vec<u8>, DataDirError> {
+    read_and_compare_with_progress(input, stated, output, &mut None)
+}
+
+fn read_and_compare_with_progress(
+    input: File,
+    stated: &Entry<'_>,
+    output: &mut impl Write,
+    progress: &mut Option<&mut VerifyProgress<'_>>,
+) -> Result<Vec<u8>, DataDirError> {
     let mut input = input.take(stated.size.saturating_add(1));
     let mut header = Vec::with_capacity(HEADER);
     let mut hashing = Hashing {
         digest: Sha256::new(),
         output,
     };
-    let size = (&mut input)
+    (&mut input)
         .take(HEADER as u64)
         .read_to_end(&mut header)
-        .and_then(|_| io::copy(&mut header.as_slice().chain(input), &mut hashing))
         .map_err(crate::data_dir::confined::ConfinedError::from)?;
+    let size = copy_verifying(
+        header.as_slice().chain(input),
+        &mut hashing,
+        stated.name,
+        progress,
+    )?;
     let hash = BlobHash::from_digest(hashing.digest.finalize().into());
     // The name is the layout's: the inventory or the fixed match accepted it.
     if size != stated.size || hash.to_string() != stated.sha256 {
@@ -203,6 +238,33 @@ fn read_and_compare(
         )));
     }
     Ok(header)
+}
+
+/// Bound the bytes read between polls. The database header is replayed from
+/// memory in the first window, so its initial read counts toward that window.
+fn copy_verifying(
+    mut input: impl Read,
+    output: &mut impl Write,
+    name: &str,
+    progress: &mut Option<&mut VerifyProgress<'_>>,
+) -> Result<u64, DataDirError> {
+    use crate::data_dir::confined::ConfinedError;
+
+    let Some(poll) = progress else {
+        return Ok(io::copy(&mut input, output).map_err(ConfinedError::from)?);
+    };
+    let mut size = 0;
+    loop {
+        let read =
+            io::copy(&mut (&mut input).take(VERIFY_WINDOW), output).map_err(ConfinedError::from)?;
+        size += read;
+        if read != 0 {
+            poll(name, size)?;
+        }
+        if read < VERIFY_WINDOW {
+            return Ok(size);
+        }
+    }
 }
 
 fn header_version(header: &[u8]) -> Option<u32> {

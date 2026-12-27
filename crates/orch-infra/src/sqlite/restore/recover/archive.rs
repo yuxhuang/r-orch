@@ -11,6 +11,7 @@ pub(in crate::sqlite::restore) mod binding;
 pub(in crate::sqlite::restore) mod record;
 pub(in crate::sqlite::restore) mod resume;
 mod retained;
+pub(in crate::sqlite::restore) mod retire;
 pub(in crate::sqlite::restore) mod transfer;
 pub(in crate::sqlite::restore) mod writer;
 
