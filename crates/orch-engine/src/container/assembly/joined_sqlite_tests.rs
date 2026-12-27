@@ -9,8 +9,10 @@ use super::*;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, StorageExt,
     StoreError,
+    intents::IntentPayload,
+    leases::{ClaimOutcome, NewLease},
 };
-use orch_domain::{AgentStatus, TaskStatus, WorkspaceMode};
+use orch_domain::{AgentStatus, RunStatus, TaskStatus, WorkspaceMode};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::{Future, poll_fn},
@@ -33,6 +35,7 @@ const BOUND: Duration = Duration::from_secs(60);
 const PARKED: Duration = Duration::from_millis(200);
 const TASK: &str = "tsk_joined01";
 const AGENT: &str = "agt_joined01";
+const RUN: &str = "run_joined01";
 /// What tells the two holder records of this test apart.
 const FIRST: &str = "synthetic-first-holder";
 const NEXT: &str = "synthetic-next-holder";
@@ -98,8 +101,12 @@ fn inert_image(root: &Path) -> PathBuf {
     image
 }
 
-/// The one way in: the public entry, given the data lock the caller took.
 async fn start(root: &Path, data: Arc<DataDir>) -> NativeRuntime {
+    build(root, data).await.unwrap()
+}
+
+/// The one way in: the public entry, given the data lock the caller took.
+async fn build(root: &Path, data: Arc<DataDir>) -> Result<NativeRuntime> {
     NativeRuntime::build(
         root.to_path_buf(),
         data,
@@ -109,7 +116,6 @@ async fn start(root: &Path, data: Arc<DataDir>) -> NativeRuntime {
         seams(root),
     )
     .await
-    .unwrap()
 }
 
 fn task(id: &str) -> Entity {
@@ -381,6 +387,98 @@ async fn lifecycle(step: &Steps) {
     drop(release_and_retake(runtime, storage, &path, FIRST));
     assert!(!root.path().join("given-out").exists());
     at("the runtime teardown");
+}
+
+enum RecoveryFixture {
+    DeadRun,
+    MissingRunForPendingStart,
+}
+
+/// Stop the empty owner before seeding its open storage. Only the reopened
+/// owner can judge these rows. Neither case records any stop authority.
+async fn recovery_fixture(root: &Path, fixture: RecoveryFixture) -> Arc<DataDir> {
+    std::fs::create_dir(root.join(".orchestry")).unwrap();
+    let path = root.join("data");
+    let data = Arc::new(DataDir::acquire(&path, &holder()).unwrap());
+    let runtime = start(root, data).await;
+    stop_owner(&runtime).await;
+    seed(&runtime).await;
+    let storage = runtime.inner.storage.clone();
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let lease = unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: AGENT.into(),
+                    run: RUN.into(),
+                },
+                0,
+            )?;
+            assert!(matches!(lease, ClaimOutcome::Granted(_)));
+            match fixture {
+                RecoveryFixture::DeadRun => {
+                    let mut run = orch_core::test_support::make_run();
+                    run.id = RUN.into();
+                    run.task_id = TASK.into();
+                    run.agent_id = AGENT.into();
+                    run.status = RunStatus::Running;
+                    // A historical PID without a start identity is dead for R41.
+                    run.pid = Some(4242);
+                    unit.create(Entity::Run(Box::new(run)))?;
+                }
+                RecoveryFixture::MissingRunForPendingStart => {
+                    unit.add_intent(&IntentPayload::ProcessStart { run: RUN.into() }, 0)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    storage.close().await.unwrap();
+    release_and_retake(runtime, storage, &path, NEXT)
+}
+
+#[test]
+fn joined_build_settles_a_dead_run_and_its_lease_before_returning() {
+    within(BOUND, |step| {
+        current_thread().block_on(async {
+            let root = fixture_root();
+            step.send("seeding a dead prior run").unwrap();
+            let data = recovery_fixture(root.path(), RecoveryFixture::DeadRun).await;
+            step.send("reopening and settling the prior run").unwrap();
+            let runtime = start(root.path(), data).await;
+            let view = runtime.inner.storage.read(caller()).await.unwrap();
+            let record = view.get(EntityKind::Run, RUN).await.unwrap().unwrap();
+            let Entity::Run(run) = record.entity else {
+                panic!("expected the recovered run");
+            };
+            assert_eq!(run.status, RunStatus::Cancelled);
+            assert!(run.finished_at.is_some());
+            assert!(view.read_leases().await.unwrap().is_empty());
+            drop(view);
+            stop_owner(&runtime).await;
+            runtime.inner.storage.close().await.unwrap();
+        });
+    });
+}
+
+#[test]
+fn joined_build_refuses_a_runtime_when_recovery_cannot_read_the_start_run() {
+    within(BOUND, |step| {
+        current_thread().block_on(async {
+            let root = fixture_root();
+            step.send("seeding a pending start with a missing run")
+                .unwrap();
+            let data =
+                recovery_fixture(root.path(), RecoveryFixture::MissingRunForPendingStart).await;
+            step.send("reopening and refusing the missing run").unwrap();
+            let error = match build(root.path(), data).await {
+                Ok(_) => panic!("build returned a runtime after a recovery error"),
+                Err(error) => error,
+            };
+            assert_eq!(error.to_string(), StoreError::Unrepresentable.to_string());
+        });
+    });
 }
 
 /// What [`within`] says about a body that does not end.

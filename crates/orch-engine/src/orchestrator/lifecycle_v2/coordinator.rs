@@ -1251,9 +1251,8 @@ impl Runtime {
         self.recover_startup_inner(false).await
     }
 
-    /// Entry for the inactive R41 composition. Existing inactive consumers
-    /// still use their replay-only startup, which matches no lease, until
-    /// their restart expectations are updated.
+    /// Settle prior starts and unfinished runs before the inactive assembly
+    /// can hand the runtime to its caller.
     async fn recover_startup_r41(&self) -> Result<Report> {
         self.recover_startup_inner(true).await
     }

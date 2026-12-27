@@ -610,7 +610,7 @@ impl Lifecycle {
             #[cfg(test)]
             drop_completion_workspace: false,
         };
-        let inner = coordinator::Runtime::new_bound(deps, spool, authority)
+        let inner = coordinator::Runtime::new_bound_r41(deps, spool, authority)
             .await
             .map_err(|e| orch_core::Error::other(e.to_string()))?;
         Ok(Self {

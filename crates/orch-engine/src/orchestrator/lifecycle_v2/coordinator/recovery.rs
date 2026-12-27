@@ -11,7 +11,7 @@ use orch_core::{
         intents::{Intent, IntentPayload, MAX_ROWS},
         leases::{
             Lease,
-            restart::{ExecutionIdentity, RestartBinding, RestartSession},
+            restart::{ExecutionIdentity, PeerReservationState, RestartBinding, RestartSession},
         },
     },
 };
@@ -185,8 +185,8 @@ impl<'a> PendingStarts<'a> {
         }
     }
 
-    /// False keeps a run whose stored facts or process could not be read, or
-    /// whose binding contradicts its recorded identity.
+    /// False keeps a run for peer discovery or because its stored facts,
+    /// binding or process could not establish local custody.
     async fn judge(&self, id: String) -> Result<bool> {
         let session = self.authority.session.clone();
         let run = id.clone();
@@ -199,7 +199,7 @@ impl<'a> PendingStarts<'a> {
         else {
             return Ok(false);
         };
-        if candidate.contradicted() {
+        if candidate.uncertain_peer || candidate.contradicted() {
             return Ok(false);
         }
         match self.retained(&candidate) {
@@ -265,6 +265,9 @@ impl<'a> PendingStarts<'a> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&candidate.run.id);
+        if candidate.uncertain_peer {
+            return Ok(());
+        }
         let retained = self.retained(&candidate)?;
         self.commit(intent, candidate, retained).await
     }
@@ -328,6 +331,7 @@ struct Candidate {
     revision: Revision,
     task_lease: Option<Lease>,
     binding: Option<RestartBinding>,
+    uncertain_peer: bool,
 }
 impl Candidate {
     fn exact_lease(&self) -> Option<&Lease> {
@@ -363,9 +367,12 @@ impl Candidate {
         self.run.status == RunStatus::Running && (other_pid || other_start)
     }
 
-    /// Before a write: the same run revision and the same task lease.
+    /// Before a write: the same run revision, task lease and peer disposition.
     fn recheck(&self, seen: &Self) -> orch_core::store::Result<()> {
-        if self.revision != seen.revision || self.task_lease != seen.task_lease {
+        if self.revision != seen.revision
+            || self.task_lease != seen.task_lease
+            || self.uncertain_peer != seen.uncertain_peer
+        {
             return Err(StoreError::StaleEpoch);
         }
         Ok(())
@@ -442,6 +449,7 @@ fn inspect(
         task_lease: unit.get_lease(&run.task_id)?,
         revision: row.revision,
         binding: None,
+        uncertain_peer: false,
         run,
     };
     if let Some(lease) = candidate.exact_lease() {
@@ -459,11 +467,38 @@ fn inspect(
         {
             return Err(StoreError::StaleEpoch);
         }
+        if binding.is_none() {
+            candidate.uncertain_peer = reserved_for_peer(unit, session, lease)?;
+        }
         candidate.binding = binding;
     } else if unit.list_leases()?.iter().any(|lease| lease.run == id) {
         return Err(StoreError::StaleEpoch);
     }
     Ok(candidate)
+}
+
+/// R120 discovers an uncertain reservation only with its original lease
+/// intact. The outbound route locates the row; only that exact prior attempt
+/// keeps R41 from observing a process or settling the run.
+fn reserved_for_peer(
+    unit: &dyn UnitOfWork,
+    session: &RestartSession,
+    lease: &Lease,
+) -> orch_core::store::Result<bool> {
+    let Some((alias, key)) = crate::run_cap::peer_key(lease) else {
+        return Ok(false);
+    };
+    match unit.get_peer_reservation(alias, key) {
+        Ok(record) => Ok(record.is_some_and(|record| {
+            record.state == PeerReservationState::Uncertain
+                && record.reservation.lease == *lease
+                && record.reservation.session < session.sequence
+        })),
+        // The file reference has no peer reservations. The same refusal is
+        // used for a suffix or run ID outside the reservation key grammar.
+        Err(StoreError::StaleEpoch) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
