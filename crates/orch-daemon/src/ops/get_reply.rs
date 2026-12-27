@@ -9,6 +9,8 @@
 
 mod config;
 
+use std::borrow::Cow;
+
 use super::authored::{agent_authored, definition_document, global_value, task_authored};
 use super::authorization::Authority;
 use super::protocol3::{display_entity_id, permit, read_error, readable_agent, refuse, versioned};
@@ -58,14 +60,20 @@ pub async fn get_reply<S: Storage + ?Sized>(
     observed_commit_seq: u64,
 ) -> Result<ReadReply, ErrorBody> {
     let (body, family, id) = match &request.req {
-        Request::GoalGet(args) => {
+        Request::GoalGet(_) | Request::GoalProgress(_) => {
             permit(authority, request)?;
             let snapshot = storage
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = goal_view(snapshot.as_ref(), &args.id, &authority.caller.principal).await?;
-            (encode(&view)?, "goal", &args.id)
+            return goal_reply(
+                snapshot.as_ref(),
+                &authority.caller.principal,
+                request,
+                observed_commit_seq,
+                None,
+            )
+            .await;
         }
         Request::AgentGet(args) => {
             permit(authority, request)?;
@@ -86,17 +94,6 @@ pub async fn get_reply<S: Storage + ?Sized>(
             let reader = &authority.caller.principal;
             let view = definition(snapshot.as_ref(), EntityKind::Agent, &args.id, reader).await?;
             (encode(&view)?, "agent", &args.id)
-        }
-        Request::GoalProgress(args) => {
-            permit(authority, request)?;
-            let snapshot = storage
-                .read(authority.caller.clone())
-                .await
-                .map_err(|e| read_error(&e))?;
-            // As in protocol 2, the goal itself is not looked up.
-            let reader = &authority.caller.principal;
-            let note = progress_note(snapshot.as_ref(), &args.id, reader).await?;
-            (encode(&note)?, "goal", &args.id)
         }
         Request::ConfigGet(args) => {
             permit(authority, request)?;
@@ -196,9 +193,8 @@ fn point_target(request: &Request) -> Result<(EntityKind, &'static str, &str), E
     })
 }
 
-/// The reply to `task.get`, `task.definition.get`, `team.get`, `run.get` or
-/// `context.get` from one `snapshot`, as `reader` may read it. A context row
-/// that expired before `now` is absent. The caller has authorized `request`.
+/// Answer an authorized task, team, run, context or goal point read from one
+/// snapshot. A context row or progress note that expired before `now` is absent.
 pub(super) async fn point_reply(
     snapshot: &dyn ReadSnapshot,
     reader: &Principal,
@@ -206,6 +202,9 @@ pub(super) async fn point_reply(
     observed_commit_seq: u64,
     now: &str,
 ) -> Result<ReadReply, ErrorBody> {
+    if matches!(request.req, Request::GoalGet(_) | Request::GoalProgress(_)) {
+        return goal_reply(snapshot, reader, request, observed_commit_seq, Some(now)).await;
+    }
     let (kind, family, id) = point_target(&request.req)?;
     let body = if matches!(request.req, Request::TaskDefinitionGet(_)) {
         encode(&definition(snapshot, kind, id, reader).await?)?
@@ -224,6 +223,29 @@ pub(super) async fn point_reply(
         encode(&result)?
     };
     entity_reply(request.id, body, observed_commit_seq, family, id)
+}
+
+/// Joined callers supply their served cutoff. Standalone callers keep sampling
+/// the clock when a progress row is found.
+async fn goal_reply(
+    snapshot: &dyn ReadSnapshot,
+    reader: &Principal,
+    request: &RequestFrame3,
+    observed_commit_seq: u64,
+    now: Option<&str>,
+) -> Result<ReadReply, ErrorBody> {
+    let (body, id) = match &request.req {
+        Request::GoalGet(args) => (
+            encode(&goal_view(snapshot, &args.id, reader, now).await?)?,
+            &args.id,
+        ),
+        Request::GoalProgress(args) => (
+            encode(&progress_note(snapshot, &args.id, reader, now).await?)?,
+            &args.id,
+        ),
+        _ => return Err(refuse("this operation does not read one goal result")),
+    };
+    entity_reply(request.id, body, observed_commit_seq, "goal", id)
 }
 
 fn entity_reply(
@@ -280,6 +302,7 @@ async fn goal_view(
     snapshot: &dyn ReadSnapshot,
     id: &str,
     reader: &Principal,
+    now: Option<&str>,
 ) -> Result<GoalView, ErrorBody> {
     let goal = stored(snapshot, EntityKind::Goal, id, reader)
         .await?
@@ -294,7 +317,7 @@ async fn goal_view(
         async move { snapshot.list(filter, &page).await }
     })
     .await?;
-    let progress = progress_note(snapshot, id, reader).await?;
+    let progress = progress_note(snapshot, id, reader, now).await?;
     Ok(GoalView {
         goal,
         tasks,
@@ -302,16 +325,20 @@ async fn goal_view(
     })
 }
 
-/// The goal's live progress note, which is the context row `<id>-progress`.
+/// The live context note `<id>-progress`. Protocol 2 did not look up the goal.
 async fn progress_note(
     snapshot: &dyn ReadSnapshot,
     id: &str,
     reader: &Principal,
+    now: Option<&str>,
 ) -> Result<Option<String>, ErrorBody> {
     let key = format!("{id}-progress");
     Ok(stored(snapshot, EntityKind::Context, &key, reader)
         .await?
-        .filter(|row| !expired(&row.entity, &SystemClock.now_iso()))
+        .filter(|row| {
+            let now = now.map_or_else(|| Cow::Owned(SystemClock.now_iso()), Cow::Borrowed);
+            !expired(&row.entity, &now)
+        })
         .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned)))
 }
 

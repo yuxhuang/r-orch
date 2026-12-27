@@ -1,0 +1,1 @@
+The inactive SQLite runtime serves `goal.list`, `goal.get`, `goal.tasks` and `goal.progress` from its own snapshots. Paged reads preserve filters and counts when shortened to fit the frame limit. A goal, its linked tasks and its live progress note come from the same snapshot.

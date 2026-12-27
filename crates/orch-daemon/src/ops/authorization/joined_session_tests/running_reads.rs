@@ -1,8 +1,10 @@
-//! Context and task reads answered while the joined owner runs.
+//! Context, task and goal reads answered while the joined owner runs.
 //!
 //! Every row is invented and written through storage before the owner starts.
 //! The connection, its record and the served lease are facts the test makes: no
 //! socket is served and no lease is claimed. Dispatch stays saved off.
+
+mod goals;
 
 use std::cell::Cell;
 use std::future::Future;
@@ -21,6 +23,7 @@ use orch_infra::data_dir::DataDir;
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::Paths;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::MAX_FRAME_BYTES;
 use orch_proto::handshake::{CallerKind, SessionMode};
 use orch_proto::v3::page::{Cursor, invalid_cursor_error};
 use orch_proto::v3::request::RequestFrame3;
@@ -168,6 +171,10 @@ fn result(reply: Result<ReadReply, ErrorBody>) -> Value {
     let reply = reply.expect("the admitted read is answered");
     let mut lines = reply.lines();
     let line = lines.next().expect("a reply has a frame");
+    assert!(
+        line.len() <= MAX_FRAME_BYTES + 1,
+        "the frame fits including its newline"
+    );
     assert!(lines.next().is_none(), "a small reply is one frame");
     let mut frame: Value = serde_json::from_slice(&line).expect("the frame is JSON");
     assert_eq!(frame["commit_seq"], COMMIT);
@@ -340,6 +347,10 @@ async fn exercise_refusals() {
         frame("task.get", json!({"id": SEEDED_TASK})),
         frame("task.definition.get", json!({"id": SEEDED_TASK})),
         task_list(None),
+        frame("goal.list", json!({})),
+        frame("goal.get", json!({"id": "goal_reads"})),
+        frame("goal.tasks", json!({"id": "goal_reads"})),
+        frame("goal.progress", json!({"id": "goal_reads"})),
     ];
     for request in &requests {
         for (what, served_project, lease, authenticated) in [
@@ -397,6 +408,7 @@ async fn exercise_refusals() {
         frame("context.set", json!({"key": "k1", "value": "changed"})),
         frame("context.delete", json!({"key": "k1"})),
         frame("task.delete", json!({"id": SEEDED_TASK})),
+        frame("goal.delete", json!({"id": "goal_reads"})),
     ] {
         let reply = answer(
             &served,
@@ -798,17 +810,25 @@ async fn exercise_sealed_owner() {
     let asked = Cell::new(0);
 
     assert!(runtime.shutdown().await.workspace_outstanding.is_empty());
-    let reply = answer(
-        &served,
-        &connection,
-        Some(&owner_record),
-        &get("k1"),
-        &asked,
-        |caller, work| runtime.read(caller, work),
-    )
-    .await;
-    assert_refused(reply, ErrorCode::ShuttingDown, "a sealed owner");
-    assert_eq!(asked.get(), 1);
+    for request in [
+        get("k1"),
+        frame("goal.list", json!({})),
+        frame("goal.get", json!({"id": "goal_reads"})),
+        frame("goal.tasks", json!({"id": "goal_reads"})),
+        frame("goal.progress", json!({"id": "goal_reads"})),
+    ] {
+        let reply = answer(
+            &served,
+            &connection,
+            Some(&owner_record),
+            &request,
+            &asked,
+            |caller, work| runtime.read(caller, work),
+        )
+        .await;
+        assert_refused(reply, ErrorCode::ShuttingDown, request.req.name());
+    }
+    assert_eq!(asked.get(), 5);
     stop_and_reopen(runtime, &fixture.data).await;
 }
 
