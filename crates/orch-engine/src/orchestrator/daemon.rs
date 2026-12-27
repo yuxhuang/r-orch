@@ -372,6 +372,21 @@ impl Orchestrator {
         cancelled: Arc<AtomicBool>,
         override_retry_wait: bool,
     ) -> Result<()> {
+        self.daemon_launch_task_with_receipt(task_id, cancelled, override_retry_wait)
+            .await
+            .map(|_| ())
+    }
+
+    /// [`Self::daemon_launch_task_with_guard`], also answering whether this
+    /// call handed a run to its agent. A history read taken afterwards can
+    /// omit that run, so only the launch can say it. An error says nothing
+    /// either way: a start may or may not have happened.
+    pub async fn daemon_launch_task_with_receipt(
+        &self,
+        task_id: &str,
+        cancelled: Arc<AtomicBool>,
+        override_retry_wait: bool,
+    ) -> Result<bool> {
         let boundary = self.deps().events.operation_boundary();
         // Selection can reject every candidate without touching a store.
         // Tracked writers declare changes before I/O, including failed writes.
@@ -486,9 +501,10 @@ impl Orchestrator {
             .await
             .value?;
         let Some((task, agent, agents, cancel, generation, launch_config)) = selected else {
-            return Ok(());
+            return Ok(false);
         };
 
+        let mut started = false;
         let result = async {
             let prepared = if let Some(remote) = &agent.remote {
                 Ok(orch_core::workspace::PrepareResult {
@@ -974,6 +990,7 @@ impl Orchestrator {
             if !launched {
                 self.daemon_release_preparation(task_id, generation).await?;
             }
+            started = launched;
             Ok(())
         }
         .await;
@@ -982,7 +999,7 @@ impl Orchestrator {
         {
             self.emit_error(error, format!("release failed preparation {task_id}"));
         }
-        result
+        result.map(|()| started)
     }
 
     async fn daemon_task_eligible(
