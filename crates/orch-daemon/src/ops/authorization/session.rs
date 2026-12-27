@@ -14,18 +14,23 @@
 //! their own operations. They take authority and served time from the same
 //! facts the entry decided on.
 
+use orch_core::store::attention::DiskSubject;
 use orch_core::store::intents::Intent;
 use orch_core::store::leases::Lease;
-use orch_core::store::{Caller, Storage};
+use orch_core::store::{Caller, Storage, StoreError};
+use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::scheduler::metrics::TickSample;
 use orch_infra::sqlite::SqliteStorage;
 use orch_infra::storage::v2::FileStorage;
-use orch_proto::error::ErrorBody;
+use orch_proto::error::{ErrorBody, Execution};
 use orch_proto::ops::Request;
 use orch_proto::v3::metrics_get::MetricsGetFrame;
 use orch_proto::v3::request::RequestFrame3;
 
-use super::{Authority, DaemonOperation, LeaseState, Subject, authorize, intents, leases, refusal};
+use super::{
+    Authority, DaemonOperation, LeaseState, Subject, authorize, intents, leases, refusal,
+    work_admission,
+};
 use crate::ops::protocol3::{admitted_list_reply_at, refuse, team_list_reply};
 use crate::ops::read_reply::ReadReply;
 use crate::ops::{OpContext, metrics};
@@ -85,6 +90,31 @@ pub(super) fn enter<'a, T>(
         lease,
     };
     authorize(&authority, subject)?;
+    Ok(open(authority))
+}
+
+/// [`enter`] for attachment staging, the one request of R85 that adds work
+/// and takes no request key: `open` runs only when both filesystems meet their
+/// floor. Task and goal creation replay a stored key, so they are refused inside
+/// their change ([`crate::ops::protocol3::dispatch_admitted_change`]).
+pub(super) async fn enter_staging<'a, T>(
+    served: &Served<'a>,
+    connection: &'a OpContext,
+    authenticated: Option<&'a Authenticated>,
+    request: &Request,
+    sample: impl AsyncFnMut(DiskSubject) -> Result<FilesystemSpace, StoreError>,
+    open: impl FnOnce(Authority<'a>) -> T,
+) -> Result<T, ErrorBody> {
+    if !matches!(request, Request::AttachmentStageImage(_)) {
+        return Err(refuse("this operation does not stage an attachment"));
+    }
+    let subject = Subject::Request(request);
+    let authority = enter(served, connection, authenticated, subject, |admitted| {
+        admitted
+    })?;
+    work_admission::measure(authority.project, sample)
+        .await
+        .map_err(|shortage| shortage.error(Execution::NotExecuted))?;
     Ok(open(authority))
 }
 
