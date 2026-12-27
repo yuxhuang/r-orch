@@ -99,6 +99,17 @@ impl Fixture {
         self.clock.now.store(now, Ordering::SeqCst);
     }
 
+    pub(in crate::ops::authorization) fn cancel_at_clock_read(
+        &self,
+        offset: usize,
+    ) -> impl Future<Output = ()> + '_ {
+        self.clock.cancel_at.store(
+            self.clock.reads.load(Ordering::SeqCst) + offset,
+            Ordering::SeqCst,
+        );
+        self.clock.cancel.notified()
+    }
+
     /// A claimed run with `events` events, finished at [`FINISH`] with a result
     /// unless `status` is `Running`.
     pub(in crate::ops::authorization) async fn run(
@@ -233,7 +244,7 @@ impl Fixture {
         .collect()
     }
 
-    async fn ask(
+    pub(in crate::ops::authorization) async fn ask(
         &self,
         args: PruneArgs,
         configured: Retention,
@@ -244,9 +255,12 @@ impl Fixture {
         let mut served = ServedPrune::new(PROJECT, &self.storage);
         assert!(served.advance(1));
         assert!(served.publish(1, configured));
-        tokio::time::timeout(BOUND, binding.run(&served, &connection, args, cancelled))
-            .await
-            .expect("the call ends")
+        tokio::time::timeout(
+            BOUND,
+            Box::pin(binding.run(&served, &connection, args, cancelled)),
+        )
+        .await
+        .expect("the call ends")
     }
 
     /// The dry run, which must change nothing, then the prune of the same

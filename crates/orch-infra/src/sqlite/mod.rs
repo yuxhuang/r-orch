@@ -366,6 +366,9 @@ mod r142_physical;
 
 pub(crate) use storage::ImportReadLease;
 pub use storage::ImportReadWindow;
+pub use storage::{
+    EventPruneAdmission, EventPrunePass, FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY,
+};
 
 /// Opt-in synthetic SQLite settlement fixtures. Never enabled by default.
 #[cfg(any(test, feature = "test-support"))]

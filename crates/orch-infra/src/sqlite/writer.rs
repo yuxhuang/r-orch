@@ -44,6 +44,9 @@
 //! refusal); a publisher that arrives during the attempt waits and publishes
 //! after it. Only the request that armed is affected, and nothing is kept past it.
 //!
+//! An operation may require a synced COMMIT (`Episode::sync_commit`,
+//! `execute_synced`).
+//!
 //! Eligible BEGIN failures retain the original FnOnce and deadline. Only BUSY
 //! COMMIT on the same active transaction is retried in place; other failures
 //! are cleaned up and returned with an authoritative or unknown outcome.
@@ -645,6 +648,12 @@ fn execute_episode<T>(
                 } else {
                     let error =
                         finish_abandoned(connection, gate, state, episode, transaction, error, now);
+                    // A sync can fail with the whole transaction already in the
+                    // log, where a recovery after a restart finds it. SQLite's
+                    // rollback is then no proof of a noncommit.
+                    if episode.sync_commit && code == Some(RetryCode::Io) {
+                        episode.outcome(WriteOutcome::Unknown, code);
+                    }
                     if let Some(code) = code {
                         // Count once after cleanup, even when the outcome needs
                         // reconciliation; never resubmit an unknown commit.
@@ -655,6 +664,38 @@ fn execute_episode<T>(
             }
         }
     }
+}
+
+/// Run one request with `synchronous=FULL`, so that its COMMIT syncs the log
+/// (sqlite.org/pragma.html#pragma_synchronous) whatever readers are open. The
+/// level cannot change inside a transaction: it is raised before BEGIN, and the
+/// level found there is set again and read back after the request. A writer that
+/// cannot show that is failed.
+fn execute_synced<T>(
+    connection: &mut ConnectionHandle<'_>,
+    state: &FailureState,
+    execute: impl FnOnce(&mut ConnectionHandle<'_>) -> Result<T>,
+) -> Result<T> {
+    // A failed writer runs no further statement; `execute` answers the refusal.
+    if state.ensure_available().is_err() {
+        return execute(connection);
+    }
+    let configured: i64 = connection
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .map_err(|error| observed(state, error.into()))?;
+    let result = super::connection::set_and_check(connection, "synchronous", FULL_SYNCHRONOUS)
+        .map_err(|error| observed(state, error))
+        .and_then(|()| execute(connection));
+    // A connection left inside a transaction takes no further statement (R128):
+    // the worker ends and closes it.
+    if connection.is_autocommit()
+        && let Err(error) = super::connection::set_and_check(connection, "synchronous", configured)
+    {
+        observed(state, error);
+        state.latch(FailureSource::Writer, FatalCause::SynchronousNotRestored);
+        state.ensure_available()?;
+    }
+    result
 }
 
 fn finish_abandoned(
@@ -773,6 +814,9 @@ impl Drop for EndSignal {
 }
 
 type Job = Box<dyn FnOnce(&mut ConnectionHandle<'_>, &Gate) + Send>;
+
+/// `PRAGMA synchronous` reads `FULL` as this.
+const FULL_SYNCHRONOUS: i64 = 2;
 
 struct State {
     #[cfg(test)]
@@ -1275,15 +1319,22 @@ impl WriterHandle {
                 let _ = response.send(Err(SqliteError::WriterClosed));
                 return;
             }
-            let _ = response.send(execute_episode(
-                connection,
-                gate,
-                &state,
-                &episode,
-                &|| gate.now(),
-                &|duration| gate.wait(duration),
-                work,
-            ));
+            let execute = |connection: &mut ConnectionHandle<'_>| {
+                execute_episode(
+                    connection,
+                    gate,
+                    &state,
+                    &episode,
+                    &|| gate.now(),
+                    &|duration| gate.wait(duration),
+                    work,
+                )
+            };
+            let _ = response.send(if episode.sync_commit {
+                execute_synced(connection, &state, execute)
+            } else {
+                execute(connection)
+            });
         });
         let mut state = self
             .admission

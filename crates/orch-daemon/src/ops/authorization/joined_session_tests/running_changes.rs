@@ -37,6 +37,8 @@ use crate::ops::protocol3::{Executed, request_hash, update_entity};
 
 mod context;
 
+mod database;
+
 mod goal;
 
 mod maintenance;

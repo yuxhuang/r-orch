@@ -3,6 +3,9 @@
 //! It is inactive: no protocol operation, CLI command or timer calls it. Who may
 //! call it, and with which configured retention, is the caller's decision, as
 //! for the port's `prune_events`.
+use std::collections::HashMap;
+use std::sync::MutexGuard;
+
 use super::daemon::Evidence;
 use super::*;
 use crate::sqlite::WriteAccounting;
@@ -20,8 +23,8 @@ const TRANSACTION_WORK: Duration = Duration::from_millis(20);
 const SNAPSHOT_RUNS: usize = 64;
 
 /// The events deleted, or for a dry run those that would be, and the runs that
-/// held them. A prune counts each run it deleted from once, so two calls that
-/// share a run both count it.
+/// held them. A pass counts each run it deleted from once, even if that takes
+/// several transactions.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sqlite) struct PruneSummary {
     pub runs: u64,
@@ -78,7 +81,358 @@ impl Evidence for BatchEvidence {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EventPruneAdmission {
+    #[error("event prune is stopping")]
+    Stopping,
+    #[error("event prune is already running")]
+    Busy,
+    #[error("event prune batch settlement is unresolved")]
+    Unsettled,
+}
+
+impl EventPruneAdmission {
+    /// A running pass was interrupted at one of its boundaries.
+    pub fn is_interruption(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(text)))
+                if text == "prune_interrupted"
+        )
+    }
+}
+
+impl From<EventPruneAdmission> for StoreError {
+    fn from(error: EventPruneAdmission) -> Self {
+        match error {
+            EventPruneAdmission::Stopping => backend("prune_interrupted"),
+            EventPruneAdmission::Busy => backend("overloaded"),
+            EventPruneAdmission::Unsettled => backend("storage_unavailable"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PassState {
+    sealed: bool,
+    cancelled: bool,
+    unsettled: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type ReceiptHold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+struct PassGate {
+    state: Mutex<PassState>,
+    active: tokio::sync::watch::Sender<bool>,
+    #[cfg(any(test, feature = "test-support"))]
+    hold_receipt: Mutex<Option<ReceiptHold>>,
+    #[cfg(any(test, feature = "test-support"))]
+    observe_drain: Mutex<Option<oneshot::Sender<()>>>,
+    #[cfg(test)]
+    before_handover: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Default for PassGate {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            active: tokio::sync::watch::channel(false).0,
+            #[cfg(any(test, feature = "test-support"))]
+            hold_receipt: Mutex::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            observe_drain: Mutex::default(),
+            #[cfg(test)]
+            before_handover: Mutex::default(),
+        }
+    }
+}
+
+impl PassGate {
+    #[cfg(any(test, feature = "test-support"))]
+    fn hold_next_receipt(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, ready) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        assert!(
+            self.hold_receipt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace((entered, held))
+                .is_none()
+        );
+        (ready, release)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PassState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PrunePasses(Mutex<HashMap<String, Arc<PassGate>>>);
+
+impl PrunePasses {
+    fn project(&self, project: &str) -> Arc<PassGate> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(project.to_owned())
+            .or_default()
+            .clone()
+    }
+}
+
+pub(super) struct PruneLease(Arc<PassGate>);
+
+impl PruneLease {
+    fn check(&self) -> std::result::Result<(), EventPruneAdmission> {
+        let state = self.0.lock();
+        if state.sealed || state.cancelled {
+            return Err(EventPruneAdmission::Stopping);
+        }
+        Ok(())
+    }
+
+    // The fence covers the enqueue itself. No SQL, receipt wait or
+    // reconciliation runs while holding this lock.
+    pub(super) fn hand_over<T>(&self, submit: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(test)]
+        {
+            let probe = self
+                .0
+                .before_handover
+                .lock()
+                .expect("lock the test's pre-handover probe")
+                .take();
+            if let Some(probe) = probe {
+                probe();
+            }
+        }
+        let state = self.0.lock();
+        if state.sealed || state.cancelled {
+            Err(SqliteError::Store(EventPruneAdmission::Stopping.into()))
+        } else {
+            submit()
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) async fn hold_receipt(&self) {
+        let hold = self
+            .0
+            .hold_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((entered, release)) = hold {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
+    pub(super) fn settlement_failed(&self) {
+        self.0.lock().unsettled = true;
+    }
+}
+
+impl Drop for PruneLease {
+    fn drop(&mut self) {
+        let _state = self.0.lock();
+        #[cfg(any(test, feature = "test-support"))]
+        self.0
+            .hold_receipt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.0.active.send_replace(false);
+    }
+}
+
+/// One project pass. The current writer child shares the lease, so dropping
+/// this driver closes its submissions while retaining accepted batch custody.
+pub struct EventPrunePass {
+    storage: SqliteStorage,
+    caller: Caller,
+    lease: Arc<PruneLease>,
+}
+
+impl Drop for EventPrunePass {
+    fn drop(&mut self) {
+        self.lease.0.lock().cancelled = true;
+    }
+}
+
+/// The two configured ages read from the same project snapshot.
+pub const SUCCESS_RETENTION_KEY: &str = "retention.events.success_days";
+pub const FAILED_RETENTION_KEY: &str = "retention.events.failed_days";
+
+impl EventPrunePass {
+    /// Fixture-only rendezvous after writer admission and receipt registration.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_receipt(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.lease.0.hold_next_receipt()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn observe_drain(&self) -> oneshot::Receiver<()> {
+        let (entered, ready) = oneshot::channel();
+        assert!(
+            self.lease
+                .0
+                .observe_drain
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(entered)
+                .is_none()
+        );
+        ready
+    }
+
+    pub async fn retention_rows(&self) -> store::Result<(Option<Record>, Option<Record>)> {
+        self.lease.check()?;
+        let view = self.storage.read(self.caller.clone()).await?;
+        let success = view.get(EntityKind::Config, SUCCESS_RETENTION_KEY).await?;
+        let failed = view.get(EntityKind::Config, FAILED_RETENTION_KEY).await?;
+        Ok((success, failed))
+    }
+
+    /// Read the invocation cutoff before polling the request's cancellation
+    /// again. The same cutoff is then used for selection and every batch.
+    pub fn cutoff(&self) -> i64 {
+        self.storage.owner.shared.clock.now_ms()
+    }
+
+    pub async fn run(
+        self,
+        success_days: Option<u32>,
+        failed_days: Option<u32>,
+        older_than: Option<u32>,
+        dry_run: bool,
+    ) -> store::Result<(u64, u64, Vec<String>)> {
+        let cutoff = self.cutoff();
+        self.run_at(cutoff, success_days, failed_days, older_than, dry_run)
+            .await
+    }
+
+    pub async fn run_at(
+        self,
+        cutoff: i64,
+        success_days: Option<u32>,
+        failed_days: Option<u32>,
+        older_than: Option<u32>,
+        dry_run: bool,
+    ) -> store::Result<(u64, u64, Vec<String>)> {
+        let report = self
+            .run_with(
+                cutoff,
+                EventRetention {
+                    success_days,
+                    failed_days,
+                },
+                older_than,
+                dry_run,
+                Arc::new(Instant::now),
+                &mut |_| {},
+            )
+            .await?;
+        Ok((
+            report.pruned.runs,
+            report.pruned.events,
+            report.explanations,
+        ))
+    }
+}
+
 impl SqliteStorage {
+    /// Try once, before reading policy, ages or candidates.
+    pub fn begin_event_prune(
+        &self,
+        caller: Caller,
+    ) -> std::result::Result<EventPrunePass, EventPruneAdmission> {
+        let gate = self.owner.shared.prune_passes.project(&caller.project);
+        {
+            let mut state = gate.lock();
+            if state.sealed {
+                return Err(EventPruneAdmission::Stopping);
+            }
+            if state.unsettled {
+                return Err(EventPruneAdmission::Unsettled);
+            }
+            if *gate.active.borrow() {
+                return Err(EventPruneAdmission::Busy);
+            }
+            state.cancelled = false;
+            // Register ownership before any child can be scheduled.
+            gate.active.send_replace(true);
+        }
+        Ok(EventPrunePass {
+            storage: self.clone(),
+            caller,
+            lease: Arc::new(PruneLease(gate)),
+        })
+    }
+
+    /// Arm the next pass of a synthetic served fixture.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_next_event_prune_receipt(
+        &self,
+        project: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.owner
+            .shared
+            .prune_passes
+            .project(project)
+            .hold_next_receipt()
+    }
+
+    #[cfg(test)]
+    pub(super) fn before_event_prune_handover(
+        &self,
+        project: &str,
+        probe: impl FnOnce() + Send + 'static,
+    ) {
+        let gate = self.owner.shared.prune_passes.project(project);
+        assert!(
+            gate.before_handover
+                .lock()
+                .expect("lock the fixture's pre-handover probe")
+                .replace(Box::new(probe))
+                .is_none()
+        );
+    }
+
+    /// Stop admitting new passes and new batches of the current pass.
+    pub fn seal_event_prune(&self, project: &str) {
+        self.owner
+            .shared
+            .prune_passes
+            .project(project)
+            .lock()
+            .sealed = true;
+    }
+
+    /// Called after sealing and before stopping the storage workers.
+    pub async fn drain_event_prune(&self, project: &str) -> store::Result<()> {
+        let gate = self.owner.shared.prune_passes.project(project);
+        let mut active = gate.active.subscribe();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(observer) = gate
+            .observe_drain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = observer.send(());
+        }
+        let _ = active.wait_for(|active| !active).await;
+        if gate.lock().unsettled {
+            return Err(EventPruneAdmission::Unsettled.into());
+        }
+        Ok(())
+    }
+
     /// The daily job's pass (R62): `prune_run_events` under the configured ages
     /// in whole days, where `None` is `never`. Returns the runs that held the
     /// deleted events, then the events.
@@ -88,14 +442,11 @@ impl SqliteStorage {
         success_days: Option<u32>,
         failed_days: Option<u32>,
     ) -> store::Result<(u64, u64)> {
-        let configured = EventRetention {
-            success_days,
-            failed_days,
-        };
-        let report = self
-            .prune_run_events(caller, configured, None, false)
+        let (runs, events, _) = self
+            .begin_event_prune(caller)?
+            .run(success_days, failed_days, None, false)
             .await?;
-        Ok((report.pruned.runs, report.pruned.events))
+        Ok((runs, events))
     }
 
     /// Counts candidate runs and events and returns retention explanations using
@@ -134,41 +485,13 @@ impl SqliteStorage {
         older_than: Option<u32>,
         dry_run: bool,
     ) -> store::Result<(u64, u64, Vec<String>)> {
-        let configured = EventRetention {
-            success_days,
-            failed_days,
-        };
-        let report = self
-            .prune_run_events(caller, configured, older_than, dry_run)
-            .await?;
-        Ok((
-            report.pruned.runs,
-            report.pruned.events,
-            report.explanations,
-        ))
-    }
-
-    /// Deletes the events that the `configured` retention no longer keeps in the
-    /// caller's project; `dry_run` only counts them. `older_than` can only
-    /// lengthen an age for this invocation. Ages are judged at one time, read
-    /// here. Runs are scanned forward by id: one that gains events or becomes
-    /// eligible behind the cursor waits for a later call. A failure undoes its
-    /// own transaction and the transactions before it stay committed, so a
-    /// later call resumes where this one stopped.
-    pub(in crate::sqlite) async fn prune_run_events(
-        &self,
-        caller: Caller,
-        configured: EventRetention,
-        older_than: Option<u32>,
-        dry_run: bool,
-    ) -> store::Result<PruneReport> {
-        let clock: CutClock = Arc::new(Instant::now);
-        self.prune_run_events_with(caller, configured, older_than, dry_run, clock, &mut |_| {})
+        self.begin_event_prune(caller)?
+            .run(success_days, failed_days, older_than, dry_run)
             .await
     }
 
-    /// `prune_run_events` with its cut clock given and every transaction's
-    /// accounting reported.
+    /// The test entry supplies the transaction clock and accounting observer.
+    #[cfg(test)]
     pub(super) async fn prune_run_events_with(
         &self,
         caller: Caller,
@@ -178,13 +501,40 @@ impl SqliteStorage {
         clock: CutClock,
         observe: &mut (dyn FnMut(WriteAccounting) + Send),
     ) -> store::Result<PruneReport> {
-        let cutoff = self.owner.shared.clock.now_ms();
+        let pass = self.begin_event_prune(caller)?;
+        pass.run_with(
+            pass.cutoff(),
+            configured,
+            older_than,
+            dry_run,
+            clock,
+            observe,
+        )
+        .await
+    }
+}
+
+impl EventPrunePass {
+    /// Ages use one cutoff. Rows that become eligible behind the cursor wait
+    /// for another pass. A failed batch leaves earlier commits in place.
+    pub(super) async fn run_with(
+        &self,
+        cutoff: i64,
+        configured: EventRetention,
+        older_than: Option<u32>,
+        dry_run: bool,
+        clock: CutClock,
+        observe: &mut (dyn FnMut(WriteAccounting) + Send),
+    ) -> store::Result<PruneReport> {
+        self.lease.check()?;
         let retention = older_than.map_or(configured, |days| configured.older_than(days));
         let mut total = PruneSummary::default();
         let mut after = None;
         loop {
+            self.lease.check()?;
             let selection = self
-                .select_prunable(caller.clone(), cutoff, retention, after)
+                .storage
+                .select_prunable(self.caller.clone(), cutoff, retention, after)
                 .await?;
             if dry_run {
                 total.runs += selection.runs.len() as u64;
@@ -194,9 +544,9 @@ impl SqliteStorage {
                 let mut next = 0;
                 let mut counted = false;
                 while next < runs.len() {
+                    self.lease.check()?;
                     let batch = self
                         .prune_batch(
-                            caller.clone(),
                             runs.clone(),
                             next,
                             counted,
@@ -212,6 +562,7 @@ impl SqliteStorage {
                     total.events += batch.pruned.events;
                 }
             }
+            self.lease.check()?;
             if selection.after.is_none() {
                 return Ok(PruneReport {
                     pruned: total,
@@ -222,6 +573,53 @@ impl SqliteStorage {
         }
     }
 
+    /// One Maintenance transaction over `runs[from..]`. It is queued only after
+    /// the one before it has committed (R26), and it is never rebuilt: what is
+    /// left is still in the database for a later call. An unknown COMMIT is read
+    /// back with every lane held, even if this caller has gone.
+    #[allow(clippy::too_many_arguments, reason = "one private call site")]
+    async fn prune_batch(
+        &self,
+        runs: Arc<[String]>,
+        from: usize,
+        counted: bool,
+        cutoff: i64,
+        retention: EventRetention,
+        clock: CutClock,
+        observe: &mut (dyn FnMut(WriteAccounting) + Send),
+    ) -> store::Result<Batch> {
+        let done = Arc::new(Mutex::new(Batch::default()));
+        let staged = done.clone();
+        let (result, accounting) = self
+            .storage
+            .daemon_prune_batch(
+                self.caller.clone(),
+                self.lease.clone(),
+                Box::new(move |unit| {
+                    let batch =
+                        unit.prune_runs(&runs[from..], counted, cutoff, retention, &*clock)?;
+                    *staged
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = batch;
+                    Ok(())
+                }),
+                Arc::new(BatchEvidence(done.clone())),
+            )
+            .await;
+        if let Some(accounting) = accounting {
+            observe(accounting);
+        }
+        result?;
+        let batch = std::mem::take(
+            &mut *done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        Ok(batch)
+    }
+}
+
+impl SqliteStorage {
     /// Reads only, on a pooled snapshot: the dry run goes no further than this.
     async fn select_prunable(
         &self,
@@ -261,51 +659,6 @@ impl SqliteStorage {
                 })
             })
             .await
-    }
-
-    /// One Maintenance transaction over `runs[from..]`. It is queued only after
-    /// the one before it has committed (R26), and it is never rebuilt: what is
-    /// left is still in the database for a later call. An unknown COMMIT is read
-    /// back with every lane held, even if this caller has gone.
-    #[allow(clippy::too_many_arguments, reason = "one private call site")]
-    async fn prune_batch(
-        &self,
-        caller: Caller,
-        runs: Arc<[String]>,
-        from: usize,
-        counted: bool,
-        cutoff: i64,
-        retention: EventRetention,
-        clock: CutClock,
-        observe: &mut (dyn FnMut(WriteAccounting) + Send),
-    ) -> store::Result<Batch> {
-        let done = Arc::new(Mutex::new(Batch::default()));
-        let staged = done.clone();
-        let (result, accounting) = self
-            .daemon_write(
-                caller,
-                store::Lane::Maintenance,
-                Box::new(move |unit| {
-                    let batch =
-                        unit.prune_runs(&runs[from..], counted, cutoff, retention, &*clock)?;
-                    *staged
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = batch;
-                    Ok(())
-                }),
-                Arc::new(BatchEvidence(done.clone())),
-            )
-            .await;
-        if let Some(accounting) = accounting {
-            observe(accounting);
-        }
-        result?;
-        let batch = std::mem::take(
-            &mut *done
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        Ok(batch)
     }
 }
 
@@ -359,8 +712,8 @@ impl Unit<'_, '_> {
                     }
                 }
                 batch.pruned.events += result.deleted as u64;
-                // Counted at this pass's first delete, not at completion:
-                // another pass may delete the run's last event.
+                // The first delete counts the run, including when a later
+                // transaction ends the pass without a complete report.
                 if result.deleted > 0 && !batch.counted {
                     batch.pruned.runs += 1;
                     batch.counted = true;

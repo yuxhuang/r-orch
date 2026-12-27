@@ -458,10 +458,10 @@ async fn after_a_partly_committed_prune_the_next_calls_answer_for_exactly_the_re
     );
 }
 
-/// More runs than one read page, so that the two passes have room to overlap.
-/// A run may be counted by both; an event may not.
+/// More runs than one read page. Successive passes account for every event
+/// once, and the second pass leaves the first pass's bookkeeping intact.
 #[tokio::test]
-async fn two_prunes_at_once_report_and_delete_each_event_once() {
+async fn successive_prunes_report_and_delete_each_event_once() {
     const RUNS: u64 = 70;
     let fixture = Fixture::new();
     for index in 0..RUNS {
@@ -475,11 +475,15 @@ async fn two_prunes_at_once_report_and_delete_each_event_once() {
     let first_binding = DbPruneBinding::local_owner(&first, PROJECT);
     let second_binding = DbPruneBinding::local_owner(&second, PROJECT);
 
-    let (one, other) = tokio::join!(
-        call(&first_binding, &served, &first, real(None)),
-        call(&second_binding, &served, &second, real(None)),
-    );
-    let (one, other) = (one.unwrap(), other.unwrap());
+    let one = call(&first_binding, &served, &first, real(None))
+        .await
+        .expect("the first owner prune removes the fixture events");
+    let stamps_after_first = fixture.stamped();
+    let other = call(&second_binding, &served, &second, real(None))
+        .await
+        .expect("the second owner prune finds the settled state");
+    assert_eq!(other, reply(0, 0, &[]));
+    assert_eq!(fixture.stamped(), stamps_after_first);
     assert_eq!(
         one.pruned.events + other.pruned.events,
         RUNS * 2,
