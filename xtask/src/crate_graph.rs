@@ -175,6 +175,15 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
         "cfg(test) daily event prune fixtures use a locked data directory and SQLite commit faults",
     ),
     (
+        "container/assembly/sweep.rs",
+        "inactive assembly binds the blob sweep job to SqliteStorage",
+    ),
+    (
+        "container/assembly/sweep_tests.rs",
+        "cfg(test) blob sweep fixtures use a locked data directory, a disk blob store, a writer \
+         connection that writes a damaged row and SQLite commit faults",
+    ),
+    (
         "container/assembly/stop_tests.rs",
         "cfg(test) joined export fixture uses a SQLite connection to inject CHECK damage and \
          verify export refusal and the fatal latch",
