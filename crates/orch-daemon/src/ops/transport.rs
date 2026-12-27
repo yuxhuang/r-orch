@@ -8,6 +8,7 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
 use nix::unistd::{UnlinkatFlags, unlinkat};
+use orch_infra::data_dir::staging::{ScratchFile, Staging};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::limits;
 use orch_proto::handshake::{CallerKind, SessionMode};
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -189,10 +190,91 @@ pub(super) fn authorize(ctx: &OpContext, request: &Request) -> OpResult<()> {
     Ok(())
 }
 
+enum Scratch {
+    Legacy(PathBuf),
+    Native(ScratchFile),
+}
+
+impl Scratch {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Legacy(path) => path,
+            Self::Native(file) => file.ticket(),
+        }
+    }
+
+    fn read(&self, limit: usize) -> OpResult<Vec<u8>> {
+        let result = match self {
+            Self::Legacy(path) => File::open(path).and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            }),
+            Self::Native(file) => file.read(limit).map_err(std::io::Error::other),
+        };
+        result.map_err(|_| invalid("cannot read staged transfer"))
+    }
+
+    fn append(&self, offset: usize, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Legacy(path) => OpenOptions::new().append(true).open(path)?.write_all(bytes),
+            Self::Native(file) => file.append(offset, bytes).map_err(std::io::Error::other),
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Self::Legacy(path) = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(super) enum TransferRoot<'a> {
+    Legacy(&'a Path),
+    Native(&'a Staging),
+}
+
+impl TransferRoot<'_> {
+    fn create(&self, stem: &str, image: bool) -> OpResult<Scratch> {
+        let (folder, ext, error) = if image {
+            ("staged", "png", "cannot stage image")
+        } else {
+            ("transfers", "part", "cannot create staged transfer")
+        };
+        match self {
+            Self::Native(root) => {
+                let file = if image {
+                    root.image(stem)
+                } else {
+                    root.transfer(stem)
+                };
+                file.map(Scratch::Native).map_err(|_| invalid(error))
+            }
+            Self::Legacy(root) => {
+                let directory = root.join("run").join(folder);
+                if !image {
+                    private_directory(&root.join("run"))?;
+                }
+                private_directory(&directory)?;
+                let path = directory.join(format!("{stem}.{ext}"));
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(|_| invalid(error))?;
+                Ok(Scratch::Legacy(path))
+            }
+        }
+    }
+}
+
 struct Transfer {
     purpose: TransferPurpose,
     total: usize,
-    path: PathBuf,
+    file: Scratch,
     len: usize,
     next: u64,
     sealed: bool,
@@ -201,27 +283,17 @@ struct Transfer {
 
 impl Transfer {
     fn read(&self) -> OpResult<Vec<u8>> {
-        let data = std::fs::read(&self.path).map_err(|_| invalid("cannot read staged transfer"))?;
+        let data = self.file.read(self.total)?;
         if data.len() != self.len || data.len() > self.total {
             return Err(invalid("staged transfer length changed"));
         }
         Ok(data)
     }
 }
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
 
 struct StagedImage {
-    path: PathBuf,
+    _file: Scratch,
     bytes: usize,
-}
-impl Drop for StagedImage {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 #[derive(Default)]
@@ -251,6 +323,176 @@ impl Transfers {
         let transfer = self.entries.remove(key)?;
         self.reserved -= transfer.total;
         Some(transfer)
+    }
+    pub(super) fn stage_image(
+        &mut self,
+        session: u64,
+        token: &TransferToken,
+        root: TransferRoot<'_>,
+        image_name: impl FnOnce() -> String,
+    ) -> OpResult<StagedAttachment> {
+        self.expire();
+        let key = (session, token.0.to_string());
+        let transfer = self
+            .entries
+            .get(&key)
+            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
+        if !transfer.sealed || transfer.purpose != TransferPurpose::ClipboardImage {
+            return Err(invalid("sealed clipboard-image transfer required"));
+        }
+        let bytes = transfer.read()?;
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(invalid("image: expected PNG bytes"));
+        }
+        let file = root.create(&image_name(), true)?;
+        let path = file.path().to_owned();
+        let wire = orch_proto::path::WirePath::new(path.clone())
+            .map_err(|_| invalid("staged image path exceeds protocol limit"))?;
+        file.append(0, &bytes)
+            .map_err(|_| invalid("cannot write staged image"))?;
+        let transfer = self.entries.remove(&key).expect("transfer checked");
+        // Ownership changes from sealed upload to attachment source. Its byte
+        // reservation survives until copying into a task or session cleanup.
+        self.images.insert(
+            (session, path.clone()),
+            StagedImage {
+                _file: file,
+                bytes: transfer.total,
+            },
+        );
+        Ok(StagedAttachment {
+            path: wire,
+            bytes: transfer.total as u64,
+        })
+    }
+
+    pub(super) fn take_transfer_for(
+        &mut self,
+        session: u64,
+        token: &TransferToken,
+        purpose: TransferPurpose,
+    ) -> OpResult<Vec<u8>> {
+        self.expire();
+        let key = (session, token.0.to_string());
+        let transfer = self
+            .entries
+            .get(&key)
+            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
+        if !transfer.sealed {
+            return Err(invalid("transfer is not sealed"));
+        }
+        if transfer.purpose != purpose {
+            return Err(invalid(
+                "transfer purpose does not match consuming operation",
+            ));
+        }
+        self.remove(&key).expect("transfer checked").read()
+    }
+    pub(super) fn begin(
+        &mut self,
+        session: u64,
+        a: TransferBeginArgs,
+        root: TransferRoot<'_>,
+    ) -> OpResult<TransferHandle> {
+        let total =
+            usize::try_from(a.total_bytes).map_err(|_| invalid("transfer exceeds byte limit"))?;
+        if total == 0 || total > limits::MAX_TRANSFER_BYTES {
+            return Err(invalid("transfer exceeds byte limit"));
+        }
+        self.expire();
+        if self.entries.len() + self.images.len() >= limits::MAX_QUEUED_OPERATIONS
+            || self.entries.keys().filter(|(id, _)| *id == session).count() >= 1
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::Overloaded,
+                "transfer count limit reached",
+                Execution::NotExecuted,
+            ));
+        }
+        if self.reserved.saturating_add(total) > limits::MAX_STAGED_BYTES {
+            return Err(ErrorBody::new(
+                ErrorCode::Overloaded,
+                "staged transfer budget is full",
+                Execution::NotExecuted,
+            ));
+        }
+        self.next += 1;
+        let token = TransferToken(
+            format!("transfer_{}_{}", session, self.next)
+                .try_into()
+                .map_err(|_| invalid("transfer token invalid"))?,
+        );
+        let stem = format!("{}-{}", std::process::id(), &*token.0);
+        let file = root.create(&stem, false)?;
+        self.reserved += total;
+        self.entries.insert(
+            (session, token.0.to_string()),
+            Transfer {
+                purpose: a.purpose,
+                total,
+                file,
+                len: 0,
+                next: 0,
+                sealed: false,
+                touched: Instant::now(),
+            },
+        );
+        Ok(TransferHandle {
+            token,
+            sealed: false,
+        })
+    }
+    pub(super) fn chunk(&mut self, session: u64, a: TransferChunkArgs) -> OpResult<()> {
+        let bytes = STANDARD
+            .decode(a.data_base64.as_bytes())
+            .map_err(|_| invalid("transfer chunk has invalid base64"))?;
+        if bytes.len() > limits::MAX_CHUNK_BYTES {
+            return Err(invalid("transfer chunk exceeds byte limit"));
+        }
+        self.expire();
+        let key = (session, a.token.0.to_string());
+        let transfer = self
+            .entries
+            .get_mut(&key)
+            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
+        if transfer.sealed
+            || a.n != transfer.next
+            || transfer.len.saturating_add(bytes.len()) > transfer.total
+        {
+            self.remove(&key);
+            return Err(invalid("invalid transfer chunk sequence or length"));
+        }
+        if transfer.file.append(transfer.len, &bytes).is_err() {
+            self.remove(&key);
+            return Err(invalid("cannot write staged transfer"));
+        }
+        transfer.len += bytes.len();
+        transfer.next += 1;
+        transfer.touched = Instant::now();
+        Ok(())
+    }
+    pub(super) fn finish(
+        &mut self,
+        session: u64,
+        a: TransferFinishArgs,
+    ) -> OpResult<TransferHandle> {
+        self.expire();
+        let key = (session, a.token.0.to_string());
+        let transfer = self
+            .entries
+            .get_mut(&key)
+            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
+        let digest = format!("{:x}", Sha256::digest(transfer.read()?));
+        if transfer.sealed || transfer.len != transfer.total || digest != a.sha256.as_ref() {
+            self.remove(&key);
+            return Err(invalid("transfer length or digest mismatch"));
+        }
+        transfer.sealed = true;
+        transfer.touched = Instant::now();
+        Ok(TransferHandle {
+            token: a.token,
+            sealed: true,
+        })
     }
 }
 
@@ -287,49 +529,15 @@ impl ServiceHandler {
         ctx: &OpContext,
         token: &TransferToken,
     ) -> OpResult<StagedAttachment> {
-        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
-        transfers.expire();
-        let key = (ctx.session_id, token.0.to_string());
-        let transfer = transfers
-            .entries
-            .get(&key)
-            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
-        if !transfer.sealed || transfer.purpose != TransferPurpose::ClipboardImage {
-            return Err(invalid("sealed clipboard-image transfer required"));
-        }
-        let bytes = transfer.read()?;
-        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(invalid("image: expected PNG bytes"));
-        }
-        let directory = self.engine.paths.root().join("run/staged");
-        private_directory(&directory)?;
-        let path = directory.join(format!("{}.png", self.engine.ids.generate("img")));
-        let wire = orch_proto::path::WirePath::new(path.clone())
-            .map_err(|_| invalid("staged image path exceeds protocol limit"))?;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|_| invalid("cannot stage image"))?;
-        if file.write_all(&bytes).is_err() {
-            let _ = std::fs::remove_file(&path);
-            return Err(invalid("cannot write staged image"));
-        }
-        let transfer = transfers.entries.remove(&key).expect("transfer checked");
-        // Ownership changes from sealed upload to attachment source. Its byte
-        // reservation survives until copying into a task or session cleanup.
-        transfers.images.insert(
-            (ctx.session_id, path.clone()),
-            StagedImage {
-                path,
-                bytes: transfer.total,
-            },
-        );
-        Ok(StagedAttachment {
-            path: wire,
-            bytes: transfer.total as u64,
-        })
+        self.transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stage_image(
+                ctx.session_id,
+                token,
+                TransferRoot::Legacy(&self.engine.paths.root()),
+                || self.engine.ids.generate("img"),
+            )
     }
 
     pub(super) async fn take_transfer(
@@ -340,158 +548,54 @@ impl ServiceHandler {
         self.take_transfer_for(ctx, token, TransferPurpose::Document)
             .await
     }
+
     pub(super) async fn take_transfer_for(
         &self,
         ctx: &OpContext,
         token: &TransferToken,
         purpose: TransferPurpose,
     ) -> OpResult<Vec<u8>> {
-        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
-        transfers.expire();
-        let key = (ctx.session_id, token.0.to_string());
-        let transfer = transfers
-            .entries
-            .get(&key)
-            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
-        if !transfer.sealed {
-            return Err(invalid("transfer is not sealed"));
-        }
-        if transfer.purpose != purpose {
-            return Err(invalid(
-                "transfer purpose does not match consuming operation",
-            ));
-        }
-        transfers.remove(&key).expect("transfer checked").read()
+        self.transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_transfer_for(ctx.session_id, token, purpose)
     }
+
     pub(super) async fn transfer_begin(
         &self,
         ctx: &OpContext,
-        a: TransferBeginArgs,
+        args: TransferBeginArgs,
     ) -> OpResult<TransferHandle> {
-        let total =
-            usize::try_from(a.total_bytes).map_err(|_| invalid("transfer exceeds byte limit"))?;
-        if total == 0 || total > limits::MAX_TRANSFER_BYTES {
-            return Err(invalid("transfer exceeds byte limit"));
-        }
-        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
-        transfers.expire();
-        if transfers.entries.len() + transfers.images.len() >= limits::MAX_QUEUED_OPERATIONS
-            || transfers
-                .entries
-                .keys()
-                .filter(|(id, _)| *id == ctx.session_id)
-                .count()
-                >= 1
-        {
-            return Err(ErrorBody::new(
-                ErrorCode::Overloaded,
-                "transfer count limit reached",
-                Execution::NotExecuted,
-            ));
-        }
-        if transfers.reserved.saturating_add(total) > limits::MAX_STAGED_BYTES {
-            return Err(ErrorBody::new(
-                ErrorCode::Overloaded,
-                "staged transfer budget is full",
-                Execution::NotExecuted,
-            ));
-        }
-        transfers.next += 1;
-        let token = TransferToken(
-            format!("transfer_{}_{}", ctx.session_id, transfers.next)
-                .try_into()
-                .map_err(|_| invalid("transfer token invalid"))?,
-        );
-        let dir = self.engine.paths.root().join("run/transfers");
-        for path in [self.engine.paths.root().join("run"), dir.clone()] {
-            private_directory(&path)?;
-        }
-        let path = dir.join(format!("{}-{}.part", std::process::id(), &*token.0));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|_| invalid("cannot create staged transfer"))?;
-        transfers.reserved += total;
-        transfers.entries.insert(
-            (ctx.session_id, token.0.to_string()),
-            Transfer {
-                purpose: a.purpose,
-                total,
-                path,
-                len: 0,
-                next: 0,
-                sealed: false,
-                touched: Instant::now(),
-            },
-        );
-        Ok(TransferHandle {
-            token,
-            sealed: false,
-        })
+        self.transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin(
+                ctx.session_id,
+                args,
+                TransferRoot::Legacy(&self.engine.paths.root()),
+            )
     }
+
     pub(super) async fn transfer_chunk(
         &self,
         ctx: &OpContext,
-        a: TransferChunkArgs,
+        args: TransferChunkArgs,
     ) -> OpResult<()> {
-        let bytes = STANDARD
-            .decode(a.data_base64.as_bytes())
-            .map_err(|_| invalid("transfer chunk has invalid base64"))?;
-        if bytes.len() > limits::MAX_CHUNK_BYTES {
-            return Err(invalid("transfer chunk exceeds byte limit"));
-        }
-        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
-        transfers.expire();
-        let key = (ctx.session_id, a.token.0.to_string());
-        let transfer = transfers
-            .entries
-            .get_mut(&key)
-            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
-        if transfer.sealed
-            || a.n != transfer.next
-            || transfer.len.saturating_add(bytes.len()) > transfer.total
-        {
-            transfers.remove(&key);
-            return Err(invalid("invalid transfer chunk sequence or length"));
-        }
-        let write = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&transfer.path)
-            .and_then(|mut file| file.write_all(&bytes));
-        if write.is_err() {
-            transfers.remove(&key);
-            return Err(invalid("cannot write staged transfer"));
-        }
-        transfer.len += bytes.len();
-        transfer.next += 1;
-        transfer.touched = Instant::now();
-        Ok(())
+        self.transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunk(ctx.session_id, args)
     }
+
     pub(super) async fn transfer_finish(
         &self,
         ctx: &OpContext,
-        a: TransferFinishArgs,
+        args: TransferFinishArgs,
     ) -> OpResult<TransferHandle> {
-        let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
-        transfers.expire();
-        let key = (ctx.session_id, a.token.0.to_string());
-        let transfer = transfers
-            .entries
-            .get_mut(&key)
-            .ok_or_else(|| invalid("transfer does not exist or expired"))?;
-        let digest = format!("{:x}", Sha256::digest(transfer.read()?));
-        if transfer.sealed || transfer.len != transfer.total || digest != a.sha256.as_ref() {
-            transfers.remove(&key);
-            return Err(invalid("transfer length or digest mismatch"));
-        }
-        transfer.sealed = true;
-        transfer.touched = Instant::now();
-        Ok(TransferHandle {
-            token: a.token,
-            sealed: true,
-        })
+        self.transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(ctx.session_id, args)
     }
     pub(super) async fn subscribe(
         &self,
@@ -581,6 +685,155 @@ mod tests {
             mode,
         })
     }
+    #[cfg(target_os = "linux")]
+    fn staging_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<orch_infra::data_dir::DataDir>,
+    ) {
+        use orch_infra::data_dir::{DataDir, Holder, LockKind};
+        let temp = tempfile::tempdir().expect("private invented project");
+        let data = DataDir::acquire(
+            &temp.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .expect("acquire invented data directory");
+        (temp, std::sync::Arc::new(data))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_scratch_transfer_vectors() {
+        let (project, data) = staging_fixture();
+        let staging = Staging::recover(&data).expect("scratch begins empty");
+        let legacy = project.path().join(".orchestry");
+        std::fs::create_dir(&legacy).expect("invented legacy directory");
+        std::fs::write(legacy.join("canary"), b"unchanged").expect("invented legacy sentinel");
+        let mut table = Transfers::default();
+        let png = b"\x89PNG\r\n\x1a\nhello";
+        let begin = |table: &mut Transfers, session, purpose, bytes: &[u8]| {
+            table.begin(
+                session,
+                TransferBeginArgs {
+                    purpose,
+                    total_bytes: bytes.len() as u64,
+                },
+                TransferRoot::Native(&staging),
+            )
+        };
+        let chunk = |table: &mut Transfers, session, token: &TransferToken, n, bytes: &[u8]| {
+            table.chunk(
+                session,
+                TransferChunkArgs {
+                    token: token.clone(),
+                    n,
+                    data_base64: STANDARD.encode(bytes).try_into().expect("small chunk"),
+                },
+            )
+        };
+        let seal = |table: &mut Transfers, token: &TransferToken, bytes: &[u8]| {
+            table.finish(
+                1,
+                TransferFinishArgs {
+                    token: token.clone(),
+                    sha256: format!("{:x}", Sha256::digest(bytes))
+                        .try_into()
+                        .expect("hash text"),
+                },
+            )
+        };
+        let stage = |table: &mut Transfers, session, token: &TransferToken| {
+            table.stage_image(session, token, TransferRoot::Native(&staging), || {
+                format!("image-{}", token.0.as_str())
+            })
+        };
+        let clipboard = TransferPurpose::ClipboardImage;
+        let token = begin(&mut table, 1, clipboard, png)
+            .expect("begin first upload")
+            .token;
+        assert!(begin(&mut table, 1, clipboard, png).is_err());
+        assert!(chunk(&mut table, 2, &token, 0, png).is_err());
+        assert!(chunk(&mut table, 1, &token, 1, png).is_err());
+        assert!(seal(&mut table, &token, png).is_err());
+        let token = begin(&mut table, 1, clipboard, png)
+            .expect("begin short upload")
+            .token;
+        chunk(&mut table, 1, &token, 0, &png[..3]).expect("accept short first chunk");
+        assert!(seal(&mut table, &token, png).is_err());
+        for (purpose, bytes) in [
+            (TransferPurpose::Document, png.as_slice()),
+            (clipboard, b"not PNG"),
+        ] {
+            let token = begin(&mut table, 1, purpose, bytes)
+                .expect("begin purpose vector")
+                .token;
+            chunk(&mut table, 1, &token, 0, bytes).expect("send sealed candidate");
+            seal(&mut table, &token, bytes).expect("seal candidate");
+            assert!(stage(&mut table, 1, &token).is_err());
+            table.remove_session(1);
+        }
+        let token = begin(&mut table, 1, clipboard, png)
+            .expect("begin clipboard image")
+            .token;
+        chunk(&mut table, 1, &token, 0, png).expect("append PNG bytes");
+        seal(&mut table, &token, png).expect("seal the PNG");
+        assert!(stage(&mut table, 2, &token).is_err());
+        let image = stage(&mut table, 1, &token).expect("stage PNG in its session");
+        assert_eq!(image.bytes, png.len() as u64);
+        assert!(image.path.as_path().exists());
+        table.remove_session(2);
+        assert!(image.path.as_path().exists());
+        table.remove_session(1);
+        assert!(!image.path.as_path().exists());
+        assert_eq!(table.reserved, 0);
+        assert_eq!(
+            std::fs::read(legacy.join("canary")).expect("legacy survives"),
+            b"unchanged"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_scratch_reservations_refuse_a_129th_entry_and_expire() {
+        let (_project, data) = staging_fixture();
+        let staging = Staging::recover(&data).expect("scratch begins empty");
+        let mut table = Transfers::default();
+        let begin = |table: &mut Transfers, session, total_bytes| {
+            table.begin(
+                session,
+                TransferBeginArgs {
+                    purpose: TransferPurpose::Document,
+                    total_bytes,
+                },
+                TransferRoot::Native(&staging),
+            )
+        };
+        for session in 0..128 {
+            begin(&mut table, session, 1).expect("entry within count bound");
+        }
+        let extra = begin(&mut table, 128, 1).expect_err("129th entry must refuse");
+        assert_eq!(extra.code, ErrorCode::Overloaded);
+        assert_eq!(table.entries.len(), 128);
+        assert_eq!(table.reserved, 128);
+
+        for transfer in table.entries.values_mut() {
+            transfer.touched = Instant::now() - limits::TRANSFER_INACTIVITY;
+        }
+        table.expire();
+        assert!(table.entries.is_empty());
+        assert_eq!(table.reserved, 0);
+        for session in 0..4 {
+            begin(&mut table, session, limits::MAX_TRANSFER_BYTES as u64).expect("within budget");
+        }
+        let overflow = begin(&mut table, 4, 1).expect_err("global byte budget must refuse");
+        assert_eq!(overflow.code, ErrorCode::Overloaded);
+    }
+
     #[test]
     fn raw_client_modes_cannot_bypass_daemon_policy() {
         for mode in [SessionMode::ReadOnly, SessionMode::Normal] {

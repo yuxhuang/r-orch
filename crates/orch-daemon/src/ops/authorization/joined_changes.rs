@@ -27,6 +27,7 @@ use crate::ops::write_evidence;
 
 mod cancel;
 mod registry;
+pub(super) mod staging;
 
 pub(super) mod context;
 pub(super) mod controls;

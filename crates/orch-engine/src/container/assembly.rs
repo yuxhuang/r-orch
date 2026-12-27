@@ -158,6 +158,7 @@ pub(crate) struct Inactive {
     work: Arc<SpawnWork>,
     workspace: Arc<GitWorkspaceManager>,
     directory: Weak<DataDir>,
+    staging: orch_infra::data_dir::staging::Staging,
     reads: Mutex<JoinSet<()>>,
     writes: write::Writes,
     database_walk: Arc<tokio::sync::Semaphore>,
@@ -845,6 +846,20 @@ impl NativeRuntime {
         }
     }
 
+    /// Return a scratch handle after the daemon has admitted this caller.
+    pub fn open_staging(
+        &self,
+        caller: &Caller,
+    ) -> std::result::Result<orch_infra::data_dir::staging::Staging, NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        Ok(self.inner.staging.clone())
+    }
+
     /// Run one write for an already authorized caller of the served project.
     /// Once admitted, the work belongs to the runtime through settlement, even
     /// if the reply is dropped. The caller receives the owned writer receipt.
@@ -1021,7 +1036,12 @@ impl NativeRuntime {
         inner.writes.report_closing();
         let prune = inner.storage.drain_event_prune(&inner.caller.project).await;
         let close = inner.storage.close().await;
-        let storage = prune.and(close).err().map(|error| error.to_string());
+        let staging = inner.staging.stop();
+        let storage = prune
+            .and(close)
+            .err()
+            .map(|error| error.to_string())
+            .or_else(|| staging.err().map(|error| error.to_string()));
         let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
         while reads.join_next().await.is_some() {}
         drop(inner);
@@ -1278,6 +1298,13 @@ async fn build_gated(
     if let Some(check) = check {
         start_check::run(&storage, caller.clone(), check).await?;
     }
+    let staging = match orch_infra::data_dir::staging::Staging::recover(&data) {
+        Ok(staging) => staging,
+        Err(error) => {
+            let _ = storage.close().await;
+            return Err(Error::other(error.to_string()));
+        }
+    };
     #[cfg(test)]
     let begun = match elapsed.source {
         Some(source) => {
@@ -1387,6 +1414,7 @@ async fn build_gated(
         work,
         workspace,
         directory: Arc::downgrade(&data),
+        staging,
         reads: Default::default(),
         writes: Default::default(),
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
