@@ -1566,13 +1566,28 @@ mod tests {
         read_restore_record(root, &destination).map(|(_, record)| record)
     }
 
-    /// An invented project whose modes do not depend on the umask.
+    fn private_restore_temp() -> tempfile::TempDir {
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create the invented project");
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set the fixture root mode independently of the umask");
+        temp
+    }
+
+    fn make_private_restore_dir(path: &Path) {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .expect("create a private fixture directory");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("set the fixture directory mode independently of the umask");
+    }
+
     fn private_state_dir() -> tempfile::TempDir {
-        let temp = tempfile::tempdir().expect("create the invented project");
-        let state = temp.path().join(STATE_DIR);
-        std::fs::create_dir(&state).expect("create the fixture state directory");
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))
-            .expect("make the fixture state private");
+        let temp = private_restore_temp();
+        make_private_restore_dir(&temp.path().join(STATE_DIR));
         temp
     }
 
@@ -1586,9 +1601,15 @@ mod tests {
 
     fn put_record(root: &Path, bytes: &[u8]) {
         let path = discovery_path(root);
-        std::fs::write(&path, bytes).expect("write the discovery fixture");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .expect("create the fixture record");
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .expect("make the fixture record private");
+        file.write_all(bytes).expect("write the discovery fixture");
     }
 
     #[test]
@@ -1612,9 +1633,10 @@ mod tests {
 
     #[test]
     fn restore_read_uses_the_open_destination_after_rename() {
-        let temp = tempfile::tempdir().expect("create the invented destination parent");
+        let temp = private_restore_temp();
         let root = temp.path().join("original");
-        std::fs::create_dir_all(root.join(STATE_DIR)).expect("create the invented destination");
+        make_private_restore_dir(&root);
+        make_private_restore_dir(&root.join(STATE_DIR));
         let own = own_record(&root);
         put_record(
             &root,
@@ -1623,7 +1645,8 @@ mod tests {
         let destination = open_dir_nofollow(&root).expect("hold the original destination");
 
         std::fs::rename(&root, temp.path().join("moved")).expect("move the original destination");
-        std::fs::create_dir_all(root.join(STATE_DIR)).expect("create the replacement destination");
+        make_private_restore_dir(&root);
+        make_private_restore_dir(&root.join(STATE_DIR));
         put_record(&root, b"{");
 
         let (_, record) = read_restore_record(&root, &destination)
@@ -1720,7 +1743,7 @@ mod tests {
         );
 
         // A linked `.orchestry`, whose record is sound where it lies.
-        let linked = tempfile::tempdir().expect("create a fresh invented project");
+        let linked = private_restore_temp();
         std::os::unix::fs::symlink(
             source.path().join(".orchestry"),
             linked.path().join(".orchestry"),
@@ -1732,7 +1755,7 @@ mod tests {
         );
 
         // No `.orchestry` at all, and one that others can write.
-        let bare = tempfile::tempdir().expect("create a fresh invented project");
+        let bare = private_restore_temp();
         assert!(
             read_fixture_restore_record(bare.path()).is_err(),
             "no state dir"

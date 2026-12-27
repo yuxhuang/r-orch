@@ -225,8 +225,8 @@ mod tests {
     use crate::discovery::{discovery_path, endpoint, project_identity};
     use orch_proto::discovery::{DISCOVERY_SCHEMA, DaemonRecord};
     use orch_proto::path::WirePath;
-    use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     use std::path::PathBuf;
 
     fn set_mode(path: &Path, mode: u32) {
@@ -235,7 +235,10 @@ mod tests {
     }
 
     fn make_dir(path: &Path, mode: u32) {
-        std::fs::create_dir(path).expect("create the fixture directory");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .expect("create the fixture directory");
         set_mode(path, mode);
     }
 
@@ -251,20 +254,18 @@ mod tests {
 
     impl Destination {
         fn new() -> Self {
-            Self::with_state(true)
-        }
-
-        fn with_state(create_state: bool) -> Self {
-            let temp = tempfile::tempdir().expect("create the invented destination");
+            let temp = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .expect("create the invented destination");
+            set_mode(temp.path(), 0o700);
             let base = temp
                 .path()
                 .canonicalize()
                 .expect("resolve the invented destination");
             let root = base.join("p");
             make_dir(&root, 0o700);
-            if create_state {
-                make_dir(&root.join(".orchestry"), 0o700);
-            }
+            make_dir(&root.join(".orchestry"), 0o700);
             let sockets = base.join("s");
             make_dir(&sockets, 0o700);
             Self {
@@ -312,8 +313,26 @@ mod tests {
 
         fn write_record(&self, bytes: &[u8]) {
             let path = discovery_path(&self.root);
-            std::fs::write(&path, bytes).expect("write the discovery fixture");
-            set_mode(&path, 0o600);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .expect("open the fixture record for writing");
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .expect("set the fixture record mode independently of the umask");
+            file.write_all(bytes).expect("write the discovery fixture");
+        }
+
+        async fn assert_observation(
+            &self,
+            project: &Path,
+            explicit: Option<&Path>,
+            expected: &Path,
+        ) {
+            let observed = self.observe(project, explicit, absent).await;
+            assert_eq!(observed, (Ok(()), vec![expected.to_path_buf()]));
         }
 
         /// The verdict, and each path that was probed.
@@ -372,6 +391,10 @@ mod tests {
     #[tokio::test]
     async fn a_destination_alias_is_refused_without_observation() {
         let destination = Destination::new();
+        destination.create_run_dir();
+        destination
+            .assert_observation(&destination.root, None, &destination.default_endpoint())
+            .await;
         let alias = destination.base.join("alias");
         std::os::unix::fs::symlink(&destination.root, &alias).expect("link the destination alias");
         let (verdict, probed) = destination.observe(&alias, None, absent).await;
@@ -448,6 +471,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_untrusted_candidate_refuses_before_any_probe() {
+        async fn with_observed_default() -> Destination {
+            let destination = Destination::new();
+            destination.create_run_dir();
+            destination
+                .assert_observation(&destination.root, None, &destination.default_endpoint())
+                .await;
+            destination
+        }
+
         async fn refused(destination: &Destination, explicit: Option<&Path>, case: &str) {
             let (verdict, probed) = destination
                 .observe(&destination.root, explicit, absent)
@@ -459,27 +491,27 @@ mod tests {
             );
         }
 
-        let destination = Destination::new();
+        let destination = with_observed_default().await;
         destination.write_record(b"{");
         refused(&destination, None, "a malformed record").await;
 
-        let destination = Destination::new();
+        let destination = with_observed_default().await;
         refused(&destination, Some(Path::new("relative")), "a relative path").await;
 
         // A daemon binds only in a private directory of its own.
-        let destination = Destination::new();
+        let destination = with_observed_default().await;
         let open = destination.base.join("open");
         make_dir(&open, 0o755);
         refused(&destination, Some(&open.join("e")), "an open parent").await;
         destination.publish(&open.join("r"));
         refused(&destination, None, "a record in an open parent").await;
 
-        let destination = Destination::new();
+        let destination = with_observed_default().await;
         let link = destination.base.join("link");
         std::os::unix::fs::symlink(&destination.sockets, &link).expect("link the endpoint parent");
         refused(&destination, Some(&link.join("e")), "a linked parent").await;
 
-        let destination = Destination::new();
+        let destination = with_observed_default().await;
         let file = destination.base.join("file");
         std::fs::write(&file, b"").expect("write the non-directory parent fixture");
         set_mode(&file, 0o700);
@@ -491,12 +523,18 @@ mod tests {
         .await;
 
         let destination = Destination::new();
+        let explicit = destination.sockets.join("e");
+        destination
+            .assert_observation(&destination.root, Some(&explicit), &explicit)
+            .await;
         make_dir(&destination.root.join(".orchestry/run"), 0o755);
-        refused(&destination, None, "an open run directory").await;
+        refused(&destination, Some(&explicit), "an open run directory").await;
 
-        let destination = Destination::with_state(false);
-        refused(&destination, None, "no state directory").await;
-        assert!(!destination.root.join(".orchestry").exists());
+        let bare = destination.base.join("q");
+        make_dir(&bare, 0o700);
+        let observed = destination.observe(&bare, Some(&explicit), absent).await;
+        assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
+        assert!(!bare.join(".orchestry").exists());
     }
 
     #[tokio::test]
@@ -506,6 +544,27 @@ mod tests {
         let outer = destination.base.join("outer");
         make_dir(&outer, 0o700);
         make_dir(&outer.join("private"), 0o700);
+        let explicit = outer.join("private/e");
+        let observed = destination
+            .observe(&destination.root, Some(&explicit), absent)
+            .await;
+        assert_eq!(
+            observed,
+            (Ok(()), sorted([destination.default_endpoint(), explicit]))
+        );
+
+        let other_root = outer.join("private");
+        make_dir(&other_root.join(".orchestry"), 0o700);
+        let other_endpoint = endpoint(&other_root, None, &destination.tmpdir)
+            .expect("compute the second project's endpoint");
+        make_dir(
+            other_endpoint.parent().expect("the endpoint has a parent"),
+            0o700,
+        );
+        destination
+            .assert_observation(&other_root, None, &other_endpoint)
+            .await;
+
         let alias = destination.base.join("alias");
         std::os::unix::fs::symlink(&outer, &alias).expect("link to the outer directory");
 
@@ -524,8 +583,6 @@ mod tests {
             assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
         }
 
-        let other_root = outer.join("private");
-        make_dir(&other_root.join(".orchestry"), 0o700);
         let observed = destination.observe(&other_root, None, absent).await;
         assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
     }
@@ -535,6 +592,7 @@ mod tests {
         let destination = Destination::new();
         let endpoint = destination.sockets.join("e");
         std::fs::write(&endpoint, b"original").expect("write the original endpoint stand-in");
+        set_mode(&endpoint, 0o600);
         let moved = destination.base.join("moved");
         let mut calls = 0;
         let verdict = require_no_listener(
@@ -546,6 +604,7 @@ mod tests {
                 std::fs::rename(&destination.sockets, &moved).expect("move the checked directory");
                 make_dir(&destination.sockets, 0o700);
                 std::fs::write(&endpoint, b"replacement").expect("write the replacement stand-in");
+                set_mode(&endpoint, 0o600);
                 assert_eq!(
                     std::fs::read(bound).expect("read through the held directory"),
                     b"original"
@@ -561,6 +620,10 @@ mod tests {
     async fn a_parent_missing_below_checked_ancestry_needs_no_observation() {
         let destination = Destination::new();
         let explicit = destination.base.join("gone/e");
+        let present = destination.sockets.join("e");
+        destination
+            .assert_observation(&destination.root, Some(&present), &present)
+            .await;
         let observed = destination
             .observe(&destination.root, Some(&explicit), absent)
             .await;
