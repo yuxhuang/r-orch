@@ -45,6 +45,7 @@ pub(in crate::sqlite) use export::{Export, Exported, Settlement, export};
 pub use export::{
     ExportBackup, ExportRefusal, ExportReport, ExportSubject, KEPT_NOTICE, NOTICE, Refused,
 };
+pub use standalone::{BackupRefusal, BackupRefused};
 
 // Keep the inventory tied to the schema whose references it checks.
 const SUPPORTED_SCHEMA: u32 = 11;

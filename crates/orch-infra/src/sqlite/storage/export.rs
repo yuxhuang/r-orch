@@ -1,5 +1,5 @@
-//! R80's export through the open storage, for the owner alone. Inactive:
-//! nothing in the product calls it.
+//! R80's export and R75's standalone backup through the open storage, for the
+//! owner alone. Inactive: nothing in the product calls them.
 use super::*;
 use crate::{
     data_dir::{
@@ -9,16 +9,19 @@ use crate::{
     sqlite::{
         DeletionExclusion,
         backup::{
-            Export, ExportBackup, ExportRefusal, ExportReport, Exported, Refused, Settlement,
-            export,
+            BackupRefusal, BackupRefused, Export, ExportBackup, ExportRefusal, ExportReport,
+            Exported, Refused, Settlement, export,
+            standalone::{self, Produced, Standalone},
         },
         connection::open_live_keeper,
+        restore::is_generation,
     },
 };
 use std::{io, path::Path};
 
-/// The storage's one export at a time, and the stop that seals it (R139). The
-/// turn is held until the attempt has settled, and no export waits for it.
+/// The storage's one export or backup at a time, and the stop that seals it
+/// (R139). The turn is held until the attempt has settled, and neither waits
+/// for it.
 #[derive(Default)]
 pub(super) struct Exports {
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -88,6 +91,98 @@ impl Exports {
 }
 
 impl SqliteStorage {
+    /// Make one backup below `backups/` and give the new directory's name. This
+    /// blocks until the attempt has settled, so an async caller runs it on a
+    /// blocking thread. It takes the turn that an export takes: a second copy of
+    /// either kind, or a call once the stop has begun, is refused at once. A
+    /// stop ends a running backup, and closing the storage waits until it has
+    /// settled.
+    ///
+    /// `caller`, `exclusion` and `generation` are as for [`Self::export_to`].
+    pub fn backup(
+        &self,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+        generation: &str,
+    ) -> std::result::Result<String, BackupRefused> {
+        self.backup_with(caller, exclusion, generation, standalone::run)
+    }
+
+    /// `produce` is the measurement seam.
+    pub(in crate::sqlite) fn backup_with(
+        &self,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+        generation: &str,
+        produce: impl FnOnce(&Standalone<'_>) -> Produced,
+    ) -> std::result::Result<String, BackupRefused> {
+        // Nothing has been made while these refuse.
+        let refuse = |why| BackupRefused { why, left: None };
+        outbound::owner(&caller).map_err(|_| refuse(BackupRefusal::NotOwner))?;
+        if !is_generation(generation) {
+            return Err(refuse(BackupRefusal::Generation));
+        }
+        let exports = &self.owner.exports;
+        // Declared first, so given up last: after the keeper and this call's
+        // hold on the directory.
+        let _turn = exports
+            .admit()
+            .ok_or_else(|| refuse(BackupRefusal::Unavailable))?;
+        let shared = &self.owner.shared;
+        shared
+            .available()
+            .map_err(|_| refuse(BackupRefusal::Unavailable))?;
+        let data = self
+            .owner
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| refuse(BackupRefusal::Unavailable))?;
+        let proceed = |step| {
+            #[cfg(test)]
+            crate::sqlite::backup::probe(crate::sqlite::backup::Phase::Step(step))?;
+            exports.proceed(step)
+        };
+        // Held from before the live source opens until the attempt has settled.
+        let keeper = open_live_keeper(&data, &shared.memory, &proceed).map_err(|error| {
+            shared.state.observe(FailureSource::Tool, &error);
+            tracing::warn!(%error, "backup could not hold the database open");
+            refuse(match shared.state.failure() {
+                None if !exports.sealed() => BackupRefusal::Failed,
+                _ => BackupRefusal::Unavailable,
+            })
+        })?;
+        // The writer may have gone while the keeper was set up.
+        shared
+            .available()
+            .map_err(|_| refuse(BackupRefusal::Unavailable))?;
+        let job = Standalone {
+            data: &data,
+            project: &caller.project,
+            generation,
+            exclusion,
+            keeper: &keeper,
+            state: &shared.state,
+            proceed: &proceed,
+        };
+        produce(&job).map(|copy| copy.directory).map_err(|failed| {
+            let failed = *failed;
+            let left = failed.cleanup.map(|left| {
+                tracing::warn!(error = %left, "backup removal unconfirmed");
+                left.directory
+            });
+            tracing::warn!(error = %failed.cause, "backup refused");
+            // A step that the stop refused surfaces as an ordinary error.
+            let why = if exports.sealed() {
+                BackupRefusal::Unavailable
+            } else {
+                standalone::refusal(&failed.cause)
+            };
+            BackupRefused { why, left }
+        })
+    }
+
     /// Write the project's archive to `to`. This blocks until the archive is
     /// settled, so an async caller runs it on a blocking thread. A second call
     /// meanwhile, or a call once the stop has begun, is refused at once. A stop
