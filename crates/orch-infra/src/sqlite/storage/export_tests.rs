@@ -11,6 +11,7 @@ use crate::{
         ExportRefused, FailureSource,
         backup::{COPIED, ExportReport, NOTICE, PROBE, Phase, standalone},
         migrations::DiskSpace,
+        test_support::hook_next_export,
     },
 };
 use orch_core::store::Principal;
@@ -491,7 +492,7 @@ async fn stop_while_an_export_is_held(at: HeldAt, route: StopRoute) {
     // No export waits for another's turn.
     assert_eq!(
         second().unwrap_err(),
-        refused(ExportRefusal::Unavailable),
+        refused(ExportRefusal::Busy),
         "{case}"
     );
     if matches!(route, StopRoute::WriterEnd) {
@@ -534,7 +535,7 @@ async fn stop_while_an_export_is_held(at: HeldAt, route: StopRoute) {
             // The held call returned into the link's admission, which refused.
             assert_eq!(
                 result.unwrap_err(),
-                refused(ExportRefusal::Unavailable),
+                refused(ExportRefusal::Stopped),
                 "{case}"
             );
             assert!(!output.exists(), "{case}");
@@ -652,11 +653,11 @@ async fn a_stop_at_its_deadline_names_the_export_or_the_backup_and_its_step() {
                         &output,
                         |_| Ok(()),
                     );
-                    result.map(drop) == Err(refused(ExportRefusal::Unavailable))
+                    result.map(drop) == Err(refused(ExportRefusal::Stopped))
                 } else {
                     backup_with_room(&storage, &exclusion)
                         == Err(BackupRefused {
-                            why: BackupRefusal::Unavailable,
+                            why: BackupRefusal::Stopped,
                             left: None,
                         })
                 }
@@ -886,7 +887,7 @@ fn a_stop_ends_the_export_at_whichever_step_comes_next() {
         let (f, result, lines, mut asked) = run(Some(step));
         assert_eq!(
             result.unwrap_err(),
-            refused(ExportRefusal::Unavailable),
+            refused(ExportRefusal::Stopped),
             "{step}"
         );
         asked.dedup();
@@ -930,7 +931,7 @@ async fn a_stop_during_the_keeper_setup_refuses_the_export_and_changes_no_file()
         let (result, after) = held.release();
         assert_eq!(
             result.unwrap_err(),
-            refused(ExportRefusal::Unavailable),
+            refused(ExportRefusal::Stopped),
             "{step}"
         );
         assert!(after.is_empty(), "a new step after the seal: {after:?}");
@@ -943,6 +944,194 @@ async fn a_stop_during_the_keeper_setup_refuses_the_export_and_changes_no_file()
         let backups = temp.path().join("data/backups");
         assert_eq!(fs::read_dir(backups).unwrap().count(), 0, "{step}");
     }
+}
+
+/// What is recorded as lost on the storage once the close has begun.
+#[derive(Debug, Clone, Copy)]
+enum Loss {
+    Nothing,
+    /// A fatal observation latched.
+    Latch,
+    /// A refusal on the memory ledger, with nothing latched.
+    Memory,
+}
+
+/// The three calls that copy through the open storage.
+#[derive(Debug, Clone, Copy)]
+enum Copying {
+    Export,
+    Backup,
+    /// The backup that reads the stored generation.
+    Current,
+}
+
+impl Copying {
+    /// Its first step once the keeper is set up. The generation check stands
+    /// there for the joined backup, and the copy's own first step for the
+    /// backup that is given its generation.
+    fn step_past_the_keeper(self) -> &'static str {
+        match self {
+            Self::Export => "giving the notice",
+            Self::Backup => "checking the backup directory",
+            Self::Current => "checking the generation",
+        }
+    }
+}
+
+/// Make `operation`, hold it at `point` until a close has begun and the
+/// storage's workers have ended, then let `loss` be recorded and, for `fails`,
+/// let the step fail by itself. The call must answer as R139's order says.
+async fn overtaken(operation: Copying, point: &'static str, fails: bool, loss: Loss) {
+    let case = format!("{operation:?} at {point}, fails: {fails}, loss: {loss:?}");
+    let Fixture {
+        temp,
+        data,
+        workspaces,
+        exclusion,
+    } = Fixture::new();
+    crate::sqlite::test_support::seed_backup_generation(&temp, &data, GENERATION)
+        .expect("the generation is seeded");
+    let storage =
+        SqliteStorage::open(data.clone(), StorageOptions::default()).expect("the storage opens");
+    drop(data);
+    let output = temp.path().join("out/export.tar");
+
+    let (held, reached) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel::<()>();
+    let mut hold = Some(resume);
+    hook_next_export(&temp.path().join("data"), move |seen| {
+        if seen.at == point
+            && let Some(resume) = hold.take()
+        {
+            held.send(()).expect("the test waits for the held call");
+            resume
+                .recv_timeout(TEST_WAIT)
+                .map_err(std::io::Error::other)?;
+            assert!(seen.closing(), "released before the close");
+            match loss {
+                Loss::Nothing => {}
+                Loss::Latch => seen.lose_storage(),
+                Loss::Memory => seen.exhaust_memory(),
+            }
+            if fails {
+                return Err(std::io::Error::other("synthetic keeper failure"));
+            }
+        }
+        Ok(())
+    })
+    .expect("the export hook is set");
+    let call = std::thread::spawn({
+        let (storage, output, case) = (storage.clone(), output.clone(), case.clone());
+        move || {
+            let backed_up = |result: std::result::Result<String, BackupRefused>| {
+                let why = match loss {
+                    Loss::Nothing => BackupRefusal::Stopped,
+                    Loss::Latch | Loss::Memory => BackupRefusal::Unavailable,
+                };
+                assert_eq!(result, Err(BackupRefused { why, left: None }), "{case}");
+            };
+            match operation {
+                Copying::Export => {
+                    let why = match loss {
+                        Loss::Nothing => ExportRefusal::Stopped,
+                        Loss::Latch | Loss::Memory => ExportRefusal::Unavailable,
+                    };
+                    let result = storage.export_to(
+                        owner_caller(),
+                        &exclusion,
+                        GENERATION,
+                        &workspaces,
+                        &output,
+                        |_| Ok(()),
+                    );
+                    assert_eq!(result.map(drop), Err(refused(why)), "{case}");
+                }
+                Copying::Backup => {
+                    backed_up(storage.backup(owner_caller(), &exclusion, GENERATION));
+                }
+                Copying::Current => {
+                    backed_up(storage.backup_current_generation(owner_caller(), &exclusion));
+                }
+            }
+        }
+    });
+    reached.recv_timeout(TEST_WAIT).expect(&case);
+    let (complete, _) = close_over_a_held_call(&storage).await;
+    assert!(!complete, "closed over a call: {case}");
+    // With the workers gone, so is the log that a keeper would find.
+    until("the storage's workers", || workers_ended(&storage)).await;
+
+    release.send(()).expect("the held call still waits");
+    call.join().expect(&case);
+    assert_eq!(storage.owner.exports.pending(), None, "{case}");
+    assert!(!output.exists(), "{case}");
+    let backups = temp.path().join("data/backups");
+    assert_eq!(
+        fs::read_dir(backups)
+            .expect("the backup directory is listed")
+            .count(),
+        0,
+        "{case}"
+    );
+    await_test_result(&storage, "close after the call", storage.close())
+        .await
+        .expect("the storage closes after the call");
+}
+
+/// R139: a close that wins between two steps of an admitted call stops it, on
+/// either side of the keeper setup, and the call is not reported as lost
+/// storage. Storage recorded as lost, its memory ledger included, stays
+/// reported as lost, also where the keeper fails by itself beside the close.
+#[tokio::test]
+async fn a_close_that_overtakes_an_admitted_call_stops_it_and_hides_no_loss() {
+    const BEFORE_THE_COPY: [&str; 7] = [
+        "admitted",
+        "taking the directory",
+        "checking the write-ahead log",
+        "setting up the keeper",
+        "opening the keeper",
+        "attaching the keeper to the log",
+        "keeper ready",
+    ];
+    for operation in [Copying::Export, Copying::Backup, Copying::Current] {
+        for loss in [Loss::Nothing, Loss::Latch, Loss::Memory] {
+            for point in BEFORE_THE_COPY
+                .into_iter()
+                .chain([operation.step_past_the_keeper()])
+            {
+                overtaken(operation, point, false, loss).await;
+            }
+            for point in ["opening the keeper", "attaching the keeper to the log"] {
+                overtaken(operation, point, true, loss).await;
+            }
+        }
+    }
+}
+
+/// The seal keeps the existing replies for calls refused before admission.
+#[test]
+fn a_sealed_turn_over_lost_storage_keeps_the_pre_admission_replies() {
+    let f = Fixture::new();
+    let storage = f.open();
+    storage.failure_state().latch(
+        FailureSource::Reader,
+        crate::sqlite::FatalCause::SqliteCorrupt,
+    );
+    storage.seal_backup_export();
+    let (result, _) = f.export(&storage, owner(), &f.output());
+    assert_eq!(
+        result.expect_err("the sealed export is refused"),
+        refused(ExportRefusal::Sealed)
+    );
+    assert_eq!(
+        storage.backup(owner_caller(), &f.exclusion, GENERATION),
+        Err(BackupRefused {
+            why: BackupRefusal::Sealed,
+            left: None,
+        })
+    );
+    assert!(!f.output().exists());
+    assert_eq!(f.backups(), [""; 0]);
 }
 
 /// A write of one retry row, to be read back past the storage.

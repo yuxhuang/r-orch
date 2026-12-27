@@ -3,6 +3,7 @@
 use super::*;
 use crate::sqlite::{BackupRefusal, BackupRefused, ExportRefusal, SqliteStorage, StorageOptions};
 use orch_core::store::{Caller, Principal};
+use rusqlite::OptionalExtension;
 use std::{sync::Arc, time::Duration};
 
 /// The backup tests' fixture, with its directory shared with an open storage.
@@ -69,6 +70,69 @@ fn caller(principal: Principal) -> Caller {
 
 fn refused(why: BackupRefusal) -> BackupRefused {
     BackupRefused { why, left: None }
+}
+
+#[test]
+fn a_backup_checks_both_stored_generations_before_reaching_the_copy() {
+    const OTHER: &str = "Ab_-0Ab_-0Ab_-0Ab_-0y";
+    for (row, file) in [
+        (None, None),
+        (Some(GENERATION), None),
+        (None, Some(GENERATION)),
+        (Some(GENERATION), Some(OTHER)),
+        (Some("invalid"), Some(GENERATION)),
+        (Some(GENERATION), Some("invalid")),
+        (Some(GENERATION), Some("Ab_-0Ab_-0Ab_-0Ab_-0z\n")),
+    ] {
+        use std::io::Write;
+
+        let (f, storage) = Opened::new();
+        if let Some(row) = row {
+            f.writer()
+                .execute(
+                    "INSERT INTO daemon_config (key, value, revision) VALUES ('generation', ?1, 1)",
+                    [row],
+                )
+                .expect("the generation row is seeded");
+        }
+        if let Some(file) = file {
+            f.data
+                .root()
+                .create_file("generation")
+                .expect("the generation file is made")
+                .write_all(file.as_bytes())
+                .expect("the generation file is written");
+        }
+        once_at(Phase::Step("checking the backup directory"), || {
+            panic!("backup reached the copy with an unproven generation");
+        });
+        let result = storage.backup_current_generation(caller(owner()), &f.exclusion);
+        PROBE.set(None);
+        assert_eq!(
+            result,
+            Err(refused(BackupRefusal::Generation)),
+            "{row:?} {file:?}"
+        );
+        assert!(entries(&f.backups).is_empty());
+        let written: Option<String> = f
+            .writer()
+            .query_row(
+                "SELECT value FROM daemon_config WHERE key = 'generation'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("the generation row is read back");
+        assert_eq!(written.as_deref(), row);
+        let path = f.data.database_path().with_file_name("generation");
+        match file {
+            Some(file) => assert_eq!(
+                std::fs::read_to_string(path).expect("the generation file is read back"),
+                file
+            ),
+            None => assert!(!path.exists()),
+        }
+    }
 }
 
 /// Runs `at` once, when the copy first reaches `phase`.
@@ -194,7 +258,7 @@ fn one_copy_runs_at_a_time_backup_or_export() {
     let (during, exclusion) = (storage.clone(), f.exclusion.clone());
     once_at(Phase::SourcePinned, move || {
         let second = during.backup(caller(owner()), &exclusion, GENERATION);
-        assert_eq!(second, Err(refused(BackupRefusal::Unavailable)));
+        assert_eq!(second, Err(refused(BackupRefusal::Busy)));
         let export = during.export_to(
             caller(owner()),
             &exclusion,
@@ -203,7 +267,10 @@ fn one_copy_runs_at_a_time_backup_or_export() {
             &to,
             |_| panic!("a second copy was admitted"),
         );
-        assert_eq!(export.unwrap_err().why, ExportRefusal::Unavailable);
+        assert_eq!(
+            export.expect_err("the second copy is refused").why,
+            ExportRefusal::Busy
+        );
         Ok(())
     });
     let first = f.backup(&storage).unwrap();
@@ -216,20 +283,90 @@ fn the_stop_ends_a_backup_that_runs_and_admits_no_other() {
     for phase in [Phase::SourcePinned, Phase::Published] {
         let (f, storage) = Opened::new();
         let stopping = storage.clone();
+        let exclusion = f.exclusion.clone();
         once_at(phase, move || {
+            assert_eq!(
+                exclusion.unless_held(|| ()),
+                None,
+                "the copy owns the sweep exclusion"
+            );
+            stopping.seal_exports();
+            assert_eq!(
+                stopping.backup(caller(owner()), &exclusion, GENERATION),
+                Err(refused(BackupRefusal::Sealed)),
+            );
+            Ok(())
+        });
+        let result = f.backup(&storage);
+        PROBE.set(None);
+        assert_eq!(result, Err(refused(BackupRefusal::Stopped)), "{phase:?}");
+        assert!(entries(&f.backups).is_empty(), "{phase:?}");
+        assert_eq!(f.exclusion.unless_held(|| ()), Some(()));
+        assert_eq!(
+            f.backup(&storage),
+            Err(refused(BackupRefusal::Sealed)),
+            "{phase:?}"
+        );
+    }
+}
+
+#[test]
+fn a_seal_refuses_each_next_backup_step_and_cleans_up() {
+    for step in [
+        "checking the write-ahead log",
+        "opening the keeper",
+        "attaching the keeper to the log",
+        "checking the backup directory",
+        "waiting for blob deletion",
+        "opening the source",
+        "creating the backup",
+        "pinning the source",
+        "checking the source",
+        "checking the stored retries",
+        "measuring the space",
+        "creating the backup output",
+        "copying the database",
+        "finishing the copy",
+        "checking the blob references",
+        "copying a blob",
+        "checking the copy",
+        "hashing the database",
+        "syncing the backup",
+        "measuring room for the manifest",
+        "publishing the backup",
+        "reading the backup back",
+    ] {
+        let (f, storage) = Opened::new();
+        let bytes = b"synthetic attachment";
+        let hash = DiskBlobStore::open(f.data.root())
+            .expect("the blob store opens")
+            .put(bytes)
+            .expect("the attachment is stored")
+            .to_string();
+        register(&f.writer(), "p", &hash, bytes.len());
+        attachment(&f.writer(), &hash);
+
+        let stopping = storage.clone();
+        once_at(Phase::Step(step), move || {
             stopping.seal_exports();
             Ok(())
         });
         let result = f.backup(&storage);
         PROBE.set(None);
-        assert_eq!(
-            result,
-            Err(refused(BackupRefusal::Unavailable)),
-            "{phase:?}"
-        );
-        assert!(entries(&f.backups).is_empty(), "{phase:?}");
-        assert_eq!(f.backup(&storage), result, "{phase:?}");
+        assert_eq!(result, Err(refused(BackupRefusal::Stopped)), "{step}");
+        assert!(entries(&f.backups).is_empty(), "{step}");
     }
+
+    let (f, storage) = Opened::new();
+    let stopping = storage.clone();
+    once_at(Phase::Step("checking the generation"), move || {
+        stopping.seal_exports();
+        Ok(())
+    });
+    let result = storage.backup_current_generation(caller(owner()), &f.exclusion);
+    PROBE.set(None);
+    assert_eq!(result, Err(refused(BackupRefusal::Stopped)));
+    assert!(entries(&f.backups).is_empty());
 }
 
 #[tokio::test]
@@ -261,8 +398,8 @@ async fn closing_the_storage_waits_for_the_backup_and_then_refuses() {
     );
     release.send(()).unwrap();
     assert_eq!(
-        backup.await.unwrap(),
-        Err(refused(BackupRefusal::Unavailable))
+        backup.await.expect("the backup task returns"),
+        Err(refused(BackupRefusal::Stopped))
     );
     close.await.unwrap();
     assert!(entries(&f.backups).is_empty());

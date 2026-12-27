@@ -1,10 +1,13 @@
 //! The **inactive** execution of `db.backup` behind [`DbBackupBinding`] (T23,
-//! R75): nothing registers the operation and no connection reaches this. It has
-//! no wire frame: the catalogue names `db.backup` and gives it no arguments or
-//! result yet.
+//! R75).
 
-use orch_infra::sqlite::{BackupRefusal, BackupRefused, DeletionExclusion, SqliteStorage};
+use std::future::Future;
+
+use orch_core::store::Caller;
+use orch_engine::NativeReadError;
+use orch_infra::sqlite::{BackupRefusal, BackupRefused};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::v3::db_export::BackupName;
 
 use super::DbBackupBinding;
 use crate::ops::OpContext;
@@ -17,33 +20,40 @@ impl DbBackupBinding {
     /// Makes one backup of the served `project` and answers with the name of
     /// the new directory below `backups/`. A refused call reaches no storage.
     ///
-    /// `exclusion` is the one that blob deletion takes, and `generation` the
-    /// stored id of the locked data directory. The copy blocks, so it runs on a
-    /// blocking thread: dropping this future does not end it, and closing the
-    /// storage waits until it has settled.
-    pub(crate) async fn run(
+    /// The supplied owner takes custody of the admitted work and its inputs.
+    pub(crate) async fn run<F>(
         &self,
         project: &str,
         connection: &OpContext,
-        storage: &SqliteStorage,
-        exclusion: &DeletionExclusion,
-        generation: &str,
-    ) -> Result<String, ErrorBody> {
+        back_up: impl FnOnce(Caller) -> F,
+    ) -> Result<BackupName, ErrorBody>
+    where
+        F: Future<Output = Result<Result<String, BackupRefused>, NativeReadError>>,
+    {
         let copy = self.admit(project, connection, |authority| {
-            let (storage, caller) = (storage.clone(), authority.caller.clone());
-            let (exclusion, generation) = (exclusion.clone(), generation.to_owned());
-            tokio::task::spawn_blocking(move || storage.backup(caller, &exclusion, &generation))
+            back_up(authority.caller.clone())
         })?;
-        copy.await
-            .map_err(|_| {
-                ErrorBody::new(
-                    ErrorCode::General,
-                    "db.backup ended without a result",
-                    Execution::Unknown,
-                )
+        let name = copy
+            .await
+            .map_err(|error| match error {
+                NativeReadError::NotPermitted => refusal(),
+                NativeReadError::Stopping => backup_error(BackupRefused {
+                    why: BackupRefusal::Sealed,
+                    left: None,
+                }),
+                NativeReadError::Store(_) => lost_result(),
             })?
-            .map_err(backup_error)
+            .map_err(backup_error)?;
+        BackupName::try_from(name).map_err(|_| lost_result())
     }
+}
+
+fn lost_result() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::General,
+        "db.backup ended without a result",
+        Execution::Unknown,
+    )
 }
 
 /// `not_executed` only where nothing of the attempt remains.
@@ -52,6 +62,8 @@ fn backup_error(refused: BackupRefused) -> ErrorBody {
     let code = match why {
         BackupRefusal::NotOwner => return refusal(),
         BackupRefusal::Space { .. } => ErrorCode::QuotaExceeded,
+        BackupRefusal::Busy => ErrorCode::Overloaded,
+        BackupRefusal::Sealed | BackupRefusal::Stopped => ErrorCode::ShuttingDown,
         BackupRefusal::Unavailable => ErrorCode::StorageUnavailable,
         BackupRefusal::Generation
         | BackupRefusal::Project

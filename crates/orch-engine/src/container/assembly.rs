@@ -10,6 +10,7 @@ use std::{
 
 use orch_core::{
     adapter::AdapterRegistry,
+    clock::Clock,
     error::{Error, Result},
     process::ProcessManager,
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
@@ -32,8 +33,9 @@ use orch_infra::{
         held::LinuxHeldProcessManager,
     },
     sqlite::{
-        ActiveClaim, AttachmentRead, DatabaseRecords, EventPruneAdmission, EventPrunePass,
-        SqliteStorage, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
+        ActiveClaim, AttachmentRead, BackupRefusal, BackupRefused, DatabaseRecords,
+        DeletionExclusion, EventPruneAdmission, EventPrunePass, SqliteStorage, StorageOptions,
+        Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -43,7 +45,7 @@ use orch_infra::{
 use orch_infra::{
     blob::BlobHash,
     data_dir::confined::ConfinedDir,
-    sqlite::{DeletionExclusion, EXPORT_NOTICE, ExportBackup},
+    sqlite::{EXPORT_NOTICE, ExportBackup},
 };
 
 use crate::{
@@ -155,9 +157,64 @@ pub(crate) struct Inactive {
     database_walk: Arc<tokio::sync::Semaphore>,
     authority: Arc<super::restart_authority::Authority>,
     timers: timers::Timers,
+    deletion_exclusion: DeletionExclusion,
+    clock: Arc<dyn Clock>,
+    backup_failure: Arc<Mutex<Option<BackupToolFailure>>>,
+}
+
+/// The backup sample for storage health.
+#[allow(
+    dead_code,
+    reason = "the inactive storage health projection is separate"
+)]
+struct BackupToolFailure {
+    at_ms: i64,
+    code: BackupFailureCode,
+}
+
+enum BackupFailureCode {
+    Unavailable,
+    Generation,
+    Project,
+    Naming,
+    Space,
+    Measurement,
+    Calculation,
+    Parent,
+    Failed,
+}
+
+impl BackupFailureCode {
+    fn for_refusal(why: &BackupRefusal) -> Option<Self> {
+        Some(match why {
+            BackupRefusal::NotOwner
+            | BackupRefusal::Busy
+            | BackupRefusal::Sealed
+            | BackupRefusal::Stopped => {
+                return None;
+            }
+            BackupRefusal::Unavailable => Self::Unavailable,
+            BackupRefusal::Generation => Self::Generation,
+            BackupRefusal::Project => Self::Project,
+            BackupRefusal::Naming { .. } => Self::Naming,
+            BackupRefusal::Space { .. } => Self::Space,
+            BackupRefusal::Measurement => Self::Measurement,
+            BackupRefusal::Calculation => Self::Calculation,
+            BackupRefusal::Parent(_) => Self::Parent,
+            BackupRefusal::Failed => Self::Failed,
+        })
+    }
 }
 
 impl Inactive {
+    #[allow(dead_code, reason = "the blob sweep has no active driver")]
+    fn blob_sweeper(&self) -> sweep::SqliteBlobSweeper {
+        sweep::SqliteBlobSweeper {
+            storage: self.storage.clone(),
+            exclusion: self.deletion_exclusion.clone(),
+        }
+    }
+
     /// Probe a stored local agent through the same ordinary registry family as
     /// held launch. A request supplies an identity, never adapter configuration.
     pub(crate) async fn probe(&self, agent: &str) -> Result<orch_core::adapter::AdapterTestResult> {
@@ -687,6 +744,41 @@ impl NativeRuntime {
         })
     }
 
+    /// One backup or export at a time. Admitted work runs to its settlement
+    /// even if the reply is dropped.
+    pub fn back_up(
+        &self,
+        caller: Caller,
+    ) -> impl Future<
+        Output = std::result::Result<std::result::Result<String, BackupRefused>, NativeReadError>,
+    > + Send
+    + use<> {
+        let exclusion = self.inner.deletion_exclusion.clone();
+        let clock = self.inner.clock.clone();
+        let failure = self.inner.backup_failure.clone();
+        self.admit_read(caller, move |storage, caller| async move {
+            let result = tokio::task::spawn_blocking(move || {
+                storage.backup_current_generation(caller, &exclusion)
+            })
+            .await;
+            let sample = match &result {
+                Ok(Ok(_)) => Some(None),
+                Ok(Err(refusal)) => BackupFailureCode::for_refusal(&refusal.why).map(Some),
+                Err(_) => Some(Some(BackupFailureCode::Failed)),
+            };
+            if let Some(sample) = sample {
+                *failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    sample.map(|code| BackupToolFailure {
+                        at_ms: clock.now_ms(),
+                        code,
+                    });
+            }
+            result.map_err(|error| StoreError::Backend(Error::other(error.to_string())))
+        })
+    }
+
     /// Start `job` as one read of the served project that the runtime owns
     /// through settlement, unless `caller` names another project or the runtime
     /// is sealed. A refused `job` never starts.
@@ -870,6 +962,7 @@ impl NativeRuntime {
     /// stop pending. A retained directory owner is reported as an error.
     pub fn stop(self) -> NativeStop {
         self.inner.seal();
+        self.inner.storage.seal_backup_export();
         NativeStop {
             driver: tokio::spawn(self.join_stop()),
             outcome: None,
@@ -1245,7 +1338,7 @@ async fn build_gated(
             .name
             .clone()
             .unwrap_or_else(|| config.project.name.clone()),
-        clock,
+        clock.clone(),
         events.clone(),
         inbound,
     ));
@@ -1269,6 +1362,9 @@ async fn build_gated(
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
         authority,
         timers,
+        deletion_exclusion: DeletionExclusion::default(),
+        clock,
+        backup_failure: Default::default(),
     })
 }
 

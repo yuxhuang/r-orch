@@ -610,12 +610,12 @@ async fn an_export_is_sealed_before_the_producer_drains() {
     resume.send(()).unwrap();
     assert_eq!(
         exporting.join().unwrap(),
-        Err(ExportRefusal::Unavailable),
+        Err(ExportRefusal::Stopped),
         "the running export"
     );
     assert_eq!(
         export(&storage, outside.path()),
-        Err(ExportRefusal::Unavailable),
+        Err(ExportRefusal::Sealed),
         "a new export"
     );
     // Both answers came while the drain was still held.

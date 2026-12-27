@@ -27,6 +27,7 @@
 
 pub mod attention;
 pub mod bootstrap;
+pub mod db_backup;
 pub mod db_export;
 pub mod db_prune;
 pub mod db_query;

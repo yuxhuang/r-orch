@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     data_dir::{
-        confined::ConfinedDir,
+        confined::{ConfinedDir, FileAccess},
         destination::{Destination, OpenError},
     },
     sqlite::{
@@ -17,7 +17,11 @@ use crate::{
         restore::is_generation,
     },
 };
-use std::{io, path::Path};
+use rusqlite::OptionalExtension;
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 #[cfg(test)]
 thread_local! {
@@ -68,20 +72,85 @@ impl Drop for Admitted<'_> {
     }
 }
 
+enum TurnRefused {
+    Busy,
+    Sealed,
+}
+
+/// Classify an admitted attempt once, while it still holds the turn. A loss
+/// recorded after this observation remains latched for later operations.
+fn admitted_refusal<T>(shared: &Shared, exports: &Exports, cause: T, stopped: T, lost: T) -> T {
+    let stopping = exports.sealed() || shared.readable().is_err();
+    if shared.state.failure().is_some() || shared.memory.budget().failure().is_some() {
+        lost
+    } else if stopping {
+        stopped
+    } else {
+        cause
+    }
+}
+
+/// Where a test stands between an admitted call and its storage. Without test
+/// support it holds nothing, and every point passes.
+struct Seam {
+    #[cfg(any(test, feature = "test-support"))]
+    hook: std::cell::RefCell<Option<crate::sqlite::test_support::ExportHook>>,
+}
+
+impl Seam {
+    /// Taken at admission: a close may take the directory before a later point.
+    fn of(storage: &SqliteStorage) -> Self {
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = storage;
+        Self {
+            #[cfg(any(test, feature = "test-support"))]
+            hook: std::cell::RefCell::new(
+                storage
+                    .owner
+                    .data
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_deref()
+                    .and_then(crate::sqlite::test_support::take_export_hook),
+            ),
+        }
+    }
+
+    fn reach(&self, shared: &Shared, at: &'static str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = self.hook.borrow_mut().as_mut() {
+            return hook(&crate::sqlite::test_support::ExportPoint {
+                at,
+                state: &shared.state,
+                memory: &shared.memory,
+                closing: &|| shared.readable().is_err(),
+            });
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = (shared, at);
+        Ok(())
+    }
+}
+
 impl Exports {
-    /// `None`: another export or backup holds the turn, or the stop has begun.
-    fn admit(&self, operation: &'static str) -> Option<Admitted<'_>> {
-        let turn = self.turn.clone().try_lock_owned().ok()?;
+    fn admit(&self, operation: &'static str) -> std::result::Result<Admitted<'_>, TurnRefused> {
+        let turn = self.turn.clone().try_lock_owned().map_err(|_| {
+            if self.sealed() {
+                TurnRefused::Sealed
+            } else {
+                TurnRefused::Busy
+            }
+        })?;
         #[cfg(test)]
         if let Some(held) = UNADMITTED.take() {
             held();
         }
         let mut phase = self.phase();
         if phase.sealed {
-            return None;
+            return Err(TurnRefused::Sealed);
         }
         phase.active = Some((operation, "starting"));
-        Some(Admitted {
+        Ok(Admitted {
             exports: self,
             _turn: turn,
         })
@@ -95,12 +164,12 @@ impl Exports {
 
     /// Admit a step, or refuse it once the stop has begun. A step is wholly
     /// before the seal or wholly after it, the link's included.
-    fn proceed(&self, step: &'static str) -> io::Result<()> {
+    fn proceed(&self, step: &'static str, stopped: impl FnOnce() -> io::Error) -> io::Result<()> {
         let mut phase = self.phase();
         if phase.sealed {
             // What is left is the removal of what the attempt has made.
             phase.record("cleaning up");
-            return Err(io::Error::other(ExportRefusal::Unavailable));
+            return Err(stopped());
         }
         phase.record(step);
         Ok(())
@@ -133,6 +202,11 @@ impl Exports {
 }
 
 impl SqliteStorage {
+    /// Seal backup and export admission before the native owner drains.
+    pub fn seal_backup_export(&self) {
+        self.seal_exports();
+    }
+
     /// Make one backup below `backups/` and give the new directory's name. This
     /// blocks until the attempt has settled, so an async caller runs it on a
     /// blocking thread. It takes the turn that an export takes: a second copy of
@@ -147,10 +221,21 @@ impl SqliteStorage {
         exclusion: &DeletionExclusion,
         generation: &str,
     ) -> std::result::Result<String, BackupRefused> {
-        self.backup_with(caller, exclusion, generation, standalone::run)
+        self.backup_job(caller, exclusion, Some(generation), standalone::run)
+    }
+
+    /// Make a backup for the joined owner with the agreed generation from the
+    /// locked data directory. No generation is accepted from the wire.
+    pub fn backup_current_generation(
+        &self,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+    ) -> std::result::Result<String, BackupRefused> {
+        self.backup_job(caller, exclusion, None, standalone::run)
     }
 
     /// `produce` is the measurement seam.
+    #[cfg(test)]
     pub(in crate::sqlite) fn backup_with(
         &self,
         caller: Caller,
@@ -158,71 +243,117 @@ impl SqliteStorage {
         generation: &str,
         produce: impl FnOnce(&Standalone<'_>) -> Produced,
     ) -> std::result::Result<String, BackupRefused> {
+        self.backup_job(caller, exclusion, Some(generation), produce)
+    }
+
+    fn backup_job(
+        &self,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+        generation: Option<&str>,
+        produce: impl FnOnce(&Standalone<'_>) -> Produced,
+    ) -> std::result::Result<String, BackupRefused> {
         // Nothing has been made while these refuse.
         let refuse = |why| BackupRefused { why, left: None };
         outbound::owner(&caller).map_err(|_| refuse(BackupRefusal::NotOwner))?;
-        if !is_generation(generation) {
+        if generation.is_some_and(|id| !is_generation(id)) {
             return Err(refuse(BackupRefusal::Generation));
         }
         let exports = &self.owner.exports;
+        let shared = &self.owner.shared;
         // Declared first, so dropped last: the record and the turn outlast the
         // keeper and this call's hold on the directory.
-        let _turn = exports
-            .admit("backup")
-            .ok_or_else(|| refuse(BackupRefusal::Unavailable))?;
-        let shared = &self.owner.shared;
-        shared
-            .available()
-            .map_err(|_| refuse(BackupRefusal::Unavailable))?;
-        let data = self
-            .owner
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| refuse(BackupRefusal::Unavailable))?;
-        let proceed = |step| {
-            #[cfg(test)]
-            crate::sqlite::backup::probe(crate::sqlite::backup::Phase::Step(step))?;
-            exports.proceed(step)
-        };
-        proceed("checking the write-ahead log").map_err(|_| refuse(BackupRefusal::Unavailable))?;
-        // Held from before the live source opens until the attempt has settled.
-        let keeper = open_live_keeper(&data, &shared.memory, &proceed).map_err(|error| {
-            shared.state.observe(FailureSource::Tool, &error);
-            tracing::warn!(%error, "backup could not hold the database open");
-            refuse(match shared.state.failure() {
-                None if !exports.sealed() => BackupRefusal::Failed,
-                _ => BackupRefusal::Unavailable,
+        let _turn = exports.admit("backup").map_err(|error| {
+            refuse(match error {
+                TurnRefused::Busy => BackupRefusal::Busy,
+                TurnRefused::Sealed if shared.readable().is_ok() => BackupRefusal::Sealed,
+                TurnRefused::Sealed => BackupRefusal::Unavailable,
             })
         })?;
-        // The writer may have gone while the keeper was set up.
-        shared
-            .available()
-            .map_err(|_| refuse(BackupRefusal::Unavailable))?;
-        let job = Standalone {
-            data: &data,
-            project: &caller.project,
-            generation,
-            exclusion,
-            keeper: &keeper,
-            state: &shared.state,
-            proceed: &proceed,
-        };
-        produce(&job).map(|copy| copy.directory).map_err(|failed| {
-            let failed = *failed;
-            let left = failed.cleanup.map(|left| {
-                tracing::warn!(error = %left, "backup removal unconfirmed");
-                left.directory
-            });
-            tracing::warn!(error = %failed.cause, "backup refused");
-            // A step that the stop refused surfaces as an ordinary error.
-            let why = if exports.sealed() {
-                BackupRefusal::Unavailable
-            } else {
-                standalone::refusal(&failed.cause)
+        let run = || {
+            let seam = Seam::of(self);
+            let proceed = |step| {
+                #[cfg(test)]
+                crate::sqlite::backup::probe(crate::sqlite::backup::Phase::Step(step))?;
+                seam.reach(shared, step)?;
+                exports.proceed(step, || io::Error::other(BackupRefusal::Stopped))
             };
-            BackupRefused { why, left }
+            let step_failed = |error| refuse(standalone::refusal(&SqliteError::Io(error)));
+            seam.reach(shared, "admitted").map_err(step_failed)?;
+            shared
+                .available()
+                .map_err(|_| refuse(BackupRefusal::Unavailable))?;
+            seam.reach(shared, "taking the directory")
+                .map_err(step_failed)?;
+            let data = self
+                .owner
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                // Only a close takes it.
+                .ok_or_else(|| refuse(BackupRefusal::Unavailable))?;
+            proceed("checking the write-ahead log").map_err(step_failed)?;
+            seam.reach(shared, "setting up the keeper")
+                .map_err(step_failed)?;
+            // Held from before the live source opens until the attempt has settled.
+            let keeper = open_live_keeper(&data, &shared.memory, &proceed).map_err(|error| {
+                shared.state.observe(FailureSource::Tool, &error);
+                tracing::warn!(%error, "backup could not hold the database open");
+                refuse(standalone::refusal(&error))
+            })?;
+            seam.reach(shared, "keeper ready").map_err(step_failed)?;
+            // The writer may have gone while the keeper was set up.
+            shared
+                .available()
+                .map_err(|_| refuse(BackupRefusal::Unavailable))?;
+            let stored_generation;
+            let generation = match generation {
+                Some(id) => id,
+                None => {
+                    proceed("checking the generation").map_err(step_failed)?;
+                    stored_generation = seam
+                        .reach(shared, "reading the generation")
+                        .map_err(SqliteError::Io)
+                        .and_then(|()| backup_generation(&data, &keeper))
+                        .map_err(|error| {
+                            shared.state.observe(FailureSource::Tool, &error);
+                            tracing::warn!(%error, "backup could not read the stored generation");
+                            refuse(BackupRefusal::Failed)
+                        })?
+                        .ok_or_else(|| refuse(BackupRefusal::Generation))?;
+                    &stored_generation
+                }
+            };
+            let job = Standalone {
+                data: &data,
+                project: &caller.project,
+                generation,
+                exclusion,
+                keeper: &keeper,
+                state: &shared.state,
+                proceed: &proceed,
+            };
+            produce(&job).map(|copy| copy.directory).map_err(|failed| {
+                let failed = *failed;
+                let left = failed.cleanup.map(|left| {
+                    tracing::warn!(error = %left, "backup removal unconfirmed");
+                    left.directory
+                });
+                tracing::warn!(error = %failed.cause, "backup refused");
+                let why = standalone::refusal(&failed.cause);
+                BackupRefused { why, left }
+            })
+        };
+        run().map_err(|mut error: BackupRefused| {
+            error.why = admitted_refusal(
+                shared,
+                exports,
+                error.why,
+                BackupRefusal::Stopped,
+                BackupRefusal::Unavailable,
+            );
+            error
         })
     }
 
@@ -255,83 +386,139 @@ impl SqliteStorage {
         };
         outbound::owner(&caller).map_err(|_| refuse(ExportRefusal::NotOwner))?;
         let exports = &self.owner.exports;
+        let shared = &self.owner.shared;
         // Declared first, so dropped last: the record and the turn outlast the
         // keeper and this call's hold on the directory.
-        let _turn = exports
-            .admit("export")
-            .ok_or_else(|| refuse(ExportRefusal::Unavailable))?;
-        let shared = &self.owner.shared;
-        shared
-            .available()
-            .map_err(|_| refuse(ExportRefusal::Unavailable))?;
-        let data = self
-            .owner
-            .data
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .ok_or_else(|| refuse(ExportRefusal::Unavailable))?;
-        let proceed = |step| {
-            #[cfg(test)]
-            crate::sqlite::backup::probe(crate::sqlite::backup::Phase::Step(step))?;
-            exports.proceed(step)
-        };
-        let settling = |step| exports.settling(step);
-        let unavailable = |_| refuse(ExportRefusal::Unavailable);
-        proceed("opening the destination").map_err(unavailable)?;
-        let destination = Destination::open(&data, to).map_err(|error| match error {
-            OpenError::Fault(fault) => refuse(ExportRefusal::Destination(fault)),
-            OpenError::Io(error) => {
-                tracing::warn!(%error, "export destination could not be opened");
-                refuse(ExportRefusal::Failed)
-            }
-        })?;
-        proceed("checking the write-ahead log").map_err(unavailable)?;
-        // Held from before the live source opens until the attempt has settled.
-        // While it is open, no close of the source or of a storage connection
-        // is the last one, and its own close never checkpoints.
-        let keeper = open_live_keeper(&data, &shared.memory, &proceed).map_err(|error| {
-            shared.state.observe(FailureSource::Tool, &error);
-            tracing::warn!(%error, "export could not hold the database open");
-            refuse(match shared.state.failure() {
-                None if !exports.sealed() => ExportRefusal::Failed,
-                _ => ExportRefusal::Unavailable,
+        let _turn = exports.admit("export").map_err(|error| {
+            refuse(match error {
+                TurnRefused::Busy => ExportRefusal::Busy,
+                TurnRefused::Sealed if shared.readable().is_ok() => ExportRefusal::Sealed,
+                TurnRefused::Sealed => ExportRefusal::Unavailable,
             })
         })?;
-        // The writer may have gone while the keeper was set up.
-        shared
-            .available()
-            .map_err(|_| refuse(ExportRefusal::Unavailable))?;
-        let job = Export {
-            data: &data,
-            project: &caller.project,
-            state: &shared.state,
-            exclusion,
-            generation,
-            workspaces,
-            destination: &destination,
-            keeper: &keeper,
-            proceed: &proceed,
-            settling: &settling,
-        };
-        match export(&job, started) {
-            Ok(exported) => Ok(report(exported)),
-            Err(stopped) => {
+        let run = || {
+            let seam = Seam::of(self);
+            let proceed = |step| {
+                #[cfg(test)]
+                crate::sqlite::backup::probe(crate::sqlite::backup::Phase::Step(step))?;
+                seam.reach(shared, step)?;
+                exports.proceed(step, || io::Error::other(ExportRefusal::Stopped))
+            };
+            let settling = |step| exports.settling(step);
+            let step_failed = |error: io::Error| {
+                refuse(export_step_refusal(&error).unwrap_or(ExportRefusal::Unavailable))
+            };
+            seam.reach(shared, "admitted").map_err(step_failed)?;
+            shared
+                .available()
+                .map_err(|_| refuse(ExportRefusal::Unavailable))?;
+            seam.reach(shared, "taking the directory")
+                .map_err(step_failed)?;
+            let data = self
+                .owner
+                .data
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                // Only a close takes it.
+                .ok_or_else(|| refuse(ExportRefusal::Unavailable))?;
+            proceed("opening the destination").map_err(step_failed)?;
+            let destination = Destination::open(&data, to).map_err(|error| match error {
+                OpenError::Fault(fault) => refuse(ExportRefusal::Destination(fault)),
+                OpenError::Io(error) => {
+                    tracing::warn!(%error, "export destination could not be opened");
+                    refuse(ExportRefusal::Failed)
+                }
+            })?;
+            proceed("checking the write-ahead log").map_err(step_failed)?;
+            seam.reach(shared, "setting up the keeper")
+                .map_err(step_failed)?;
+            // Held from before the live source opens until the attempt has settled.
+            // While it is open, no close of the source or of a storage connection
+            // is the last one, and its own close never checkpoints.
+            let keeper = open_live_keeper(&data, &shared.memory, &proceed).map_err(|error| {
+                shared.state.observe(FailureSource::Tool, &error);
+                tracing::warn!(%error, "export could not hold the database open");
+                refuse(match &error {
+                    SqliteError::Io(error) => {
+                        export_step_refusal(error).unwrap_or(ExportRefusal::Failed)
+                    }
+                    _ => ExportRefusal::Failed,
+                })
+            })?;
+            seam.reach(shared, "keeper ready").map_err(step_failed)?;
+            // The writer may have gone while the keeper was set up.
+            shared
+                .available()
+                .map_err(|_| refuse(ExportRefusal::Unavailable))?;
+            let job = Export {
+                data: &data,
+                project: &caller.project,
+                state: &shared.state,
+                exclusion,
+                generation,
+                workspaces,
+                destination: &destination,
+                keeper: &keeper,
+                proceed: &proceed,
+                settling: &settling,
+            };
+            export(&job, started).map(report).map_err(|stopped| {
                 tracing::warn!(error = %stopped, "export refused");
-                // Damage that this export found, or any other latch, outranks
-                // the error it surfaced as.
-                let why = match shared.state.failure() {
-                    Some(_) => ExportRefusal::Unavailable,
-                    None => stopped.why,
-                };
-                Err(Refused {
-                    why,
+                Refused {
+                    why: stopped.why,
                     backup_removed: stopped.backup_removed,
                     backup_name: stopped.backup_name,
-                })
-            }
-        }
+                }
+            })
+        };
+        run().map_err(|mut error: Refused| {
+            error.why = admitted_refusal(
+                shared,
+                exports,
+                error.why,
+                ExportRefusal::Stopped,
+                ExportRefusal::Unavailable,
+            );
+            error
+        })
     }
+}
+
+fn export_step_refusal(error: &io::Error) -> Option<ExportRefusal> {
+    error.get_ref()?.downcast_ref::<ExportRefusal>().cloned()
+}
+
+/// The row projection and the confined file read are both bounded before data
+/// is brought into memory. A malformed or absent identity authorizes no copy.
+fn backup_generation(data: &DataDir, keeper: &ConnectionHandle<'_>) -> Result<Option<String>> {
+    let stored = keeper
+        .query_row(
+            "SELECT CASE WHEN typeof(value) = 'text' AND octet_length(value) = 21
+                         THEN CAST(value AS BLOB) END
+               FROM daemon_config WHERE key = 'generation'",
+            [],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(stored) = stored
+        .and_then(|id| String::from_utf8(id).ok())
+        .filter(|id| is_generation(id))
+    else {
+        return Ok(None);
+    };
+    let Ok(file) = data
+        .root()
+        .open_file_no_mount("generation", FileAccess::Untrusted)
+    else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity(stored.len() + 1);
+    if file.take(22).read_to_end(&mut bytes).is_err() || bytes != stored.as_bytes() {
+        return Ok(None);
+    }
+    Ok(Some(stored))
 }
 
 fn report(exported: Exported) -> ExportReport {
