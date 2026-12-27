@@ -1,0 +1,337 @@
+use super::*;
+use crate::commands::db::DbSub;
+use clap::Parser;
+use orch_proto::{error::Execution, frame::RequestId};
+use std::num::NonZeroU64;
+
+#[derive(Debug, Parser)]
+struct Harness {
+    #[command(subcommand)]
+    command: DbSub,
+}
+
+fn parse(args: &[&str]) -> Result<DbSub, clap::Error> {
+    Harness::try_parse_from(["db", "restore"].into_iter().chain(args.iter().copied()))
+        .map(|harness| harness.command)
+}
+
+#[test]
+fn restore_parses_the_offline_forms_without_registering_a_daemon_operation() {
+    let command = parse(&[
+        "backup",
+        "--yes",
+        "--stop-runs",
+        "--assume-stopped",
+        "run_one",
+        "--assume-stopped",
+        "run_two",
+    ])
+    .unwrap();
+    let request = command.request(RequestId(NonZeroU64::MIN)).unwrap_err();
+    assert_eq!(request.execution, Execution::NotExecuted);
+    let DbSub::Restore(args) = command else {
+        panic!("expected restore");
+    };
+    assert_eq!(args.backup.as_deref(), Some(std::path::Path::new("backup")));
+    assert!(args.yes && args.stop_runs);
+    assert_eq!(args.assume_stopped, ["run_one", "run_two"]);
+
+    let DbSub::Restore(args) = parse(&["--continue"]).unwrap() else {
+        panic!("expected restore");
+    };
+    assert!(args.continue_restore);
+    let DbSub::Restore(args) = parse(&["--abandon"]).unwrap() else {
+        panic!("expected restore");
+    };
+    assert!(args.abandon);
+
+    for conflict in [
+        &[][..],
+        &["--yes"],
+        &["--continue", "--abandon"],
+        &["backup", "--continue"],
+        &["backup", "--abandon"],
+        &["--continue", "--yes"],
+        &["--continue", "--stop-runs"],
+        &["--abandon", "--assume-stopped", "run_one"],
+    ] {
+        assert!(parse(conflict).is_err(), "{conflict:?}");
+    }
+    assert!(crate::tree::Cli::try_parse_from(["orch", "db", "restore", "backup"]).is_err());
+}
+
+fn state(replaced: ReplacedState) -> Preview<'static> {
+    Preview::State { replaced }
+}
+
+fn warning() -> Preview<'static> {
+    Preview::Warning {
+        message: HISTORY_WARNING,
+    }
+}
+
+fn identity(mark: HistoryMark) -> Preview<'static> {
+    Preview::Identity {
+        id: "identity_demo",
+        kind: "service",
+        name: "demo",
+        mark,
+    }
+}
+
+fn token<'a>(id: &'a str, mark: HistoryMark) -> Preview<'a> {
+    Preview::Token {
+        id,
+        identity_id: "identity_demo",
+        label: Some("example [shortened]"),
+        allows_destructive: true,
+        expires_at: None,
+        mark,
+    }
+}
+
+#[test]
+fn human_preview_lists_complete_ids_and_repeats_the_warning() {
+    let id = format!("token_{}-end", "x".repeat(1500));
+    let mut output = Vec::new();
+    let mut writer = PreviewWriter::new(&mut output, None);
+    writer.show(state(ReplacedState::Unreadable)).unwrap();
+    writer.show(warning()).unwrap();
+    writer.show(identity(HistoryMark::Unknown)).unwrap();
+    writer.show(token(&id, HistoryMark::Unknown)).unwrap();
+    writer.show(warning()).unwrap();
+    let shown = writer.finish().unwrap();
+    shown
+        .answer(
+            false,
+            true,
+            &mut b"confirm restore\n".as_slice(),
+            &mut output,
+        )
+        .unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.lines().count(), 6);
+    assert_eq!(text.lines().nth(1), Some(HISTORY_WARNING));
+    assert!(text.contains("Identity \"identity_demo\""));
+    assert!(text.contains(&format!("Token \"{id}\" for identity \"identity_demo\"")));
+    assert!(text.contains("[shortened]"));
+    assert_eq!(text.matches(HistoryMark::Unknown.suffix()).count(), 2);
+    assert!(text.ends_with(&format!("{HISTORY_WARNING}\nType {PHRASE:?} to proceed: ")));
+}
+
+#[test]
+fn structured_preview_preserves_ids_states_and_marks() {
+    for format in [StructuredFormat::Json, StructuredFormat::Yaml] {
+        for (replaced, mark, state_text, mark_text) in [
+            (
+                ReplacedState::Read,
+                HistoryMark::DisabledOrRevoked,
+                "read",
+                "disabled_or_revoked",
+            ),
+            (
+                ReplacedState::Absent,
+                HistoryMark::Unmarked,
+                "absent",
+                "unmarked",
+            ),
+            (
+                ReplacedState::Unreadable,
+                HistoryMark::Unknown,
+                "unreadable",
+                "unknown",
+            ),
+        ] {
+            let mut output = Vec::new();
+            let mut writer = PreviewWriter::new(&mut output, Some(format));
+            writer.show(state(replaced)).unwrap();
+            let unknown = replaced == ReplacedState::Unreadable;
+            if unknown {
+                writer.show(warning()).unwrap();
+            }
+            writer.show(identity(mark)).unwrap();
+            writer.show(token("token_full", mark)).unwrap();
+            if unknown {
+                writer.show(warning()).unwrap();
+            }
+            writer.finish().unwrap();
+
+            let decoded: serde_json::Value = match format {
+                StructuredFormat::Json => serde_json::from_slice(&output).unwrap(),
+                StructuredFormat::Yaml => serde_yaml_ng::from_slice(&output).unwrap(),
+            };
+            let entries = decoded.as_array().unwrap();
+            assert_eq!(entries.len(), if unknown { 5 } else { 3 });
+            assert_eq!(entries[0]["replaced"], state_text);
+            let offset = 1 + usize::from(unknown);
+            assert_eq!(entries[offset]["id"], "identity_demo");
+            assert_eq!(entries[offset]["mark"], mark_text);
+            let token = &entries[offset + 1];
+            assert_eq!(token["id"], "token_full");
+            assert_eq!(token["identity_id"], "identity_demo");
+            assert_eq!(token["mark"], mark_text);
+            assert_eq!(token["allows_destructive"], true);
+            assert_eq!(token.as_object().unwrap().len(), 7);
+            if unknown {
+                assert_eq!(entries[1]["message"], HISTORY_WARNING);
+                assert_eq!(entries[4]["message"], HISTORY_WARNING);
+            }
+        }
+    }
+}
+
+#[test]
+fn text_fields_cannot_drive_the_terminal() {
+    let mut output = Vec::new();
+    let mut writer = PreviewWriter::new(&mut output, None);
+    writer.show(state(ReplacedState::Read)).unwrap();
+    writer
+        .show(token("token_\n\x1b\u{202e}", HistoryMark::Unmarked))
+        .unwrap();
+    writer.finish().unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    for control in ['\x1b', '\u{202e}'] {
+        assert!(!text.contains(control));
+    }
+}
+
+#[test]
+fn missing_or_inconsistent_preview_cannot_reach_consent() {
+    let mut output = Vec::new();
+    assert!(PreviewWriter::new(&mut output, None).finish().is_err());
+
+    let mut writer = PreviewWriter::new(&mut output, None);
+    writer.show(state(ReplacedState::Unreadable)).unwrap();
+    writer.show(warning()).unwrap();
+    assert!(writer.finish().is_err());
+
+    let mut writer = PreviewWriter::new(&mut output, None);
+    writer.show(state(ReplacedState::Unreadable)).unwrap();
+    writer.show(warning()).unwrap();
+    assert!(writer.show(identity(HistoryMark::Unmarked)).is_err());
+    assert!(writer.show(warning()).is_err());
+    assert!(writer.finish().is_err());
+
+    let mut writer = PreviewWriter::new(&mut output, None);
+    writer.show(state(ReplacedState::Read)).unwrap();
+    assert!(writer.show(state(ReplacedState::Absent)).is_err());
+    assert!(writer.finish().is_err());
+}
+
+struct BrokenOutput;
+
+impl Write for BrokenOutput {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+struct BrokenFlush;
+
+impl Write for BrokenFlush {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn write_and_flush_failures_block_consent() {
+    let mut broken_output = BrokenOutput;
+    let mut writer = PreviewWriter::new(&mut broken_output, None);
+    assert!(writer.show(state(ReplacedState::Read)).is_err());
+    assert!(writer.finish().is_err());
+
+    let mut broken_flush = BrokenFlush;
+    let mut writer = PreviewWriter::new(&mut broken_flush, None);
+    writer.show(state(ReplacedState::Read)).unwrap();
+    assert!(writer.finish().is_err());
+
+    let mut output = io::sink();
+    let mut input = b"confirm restore\n".as_slice();
+    assert!(matches!(
+        shown(&mut output).answer(false, true, &mut input, &mut BrokenFlush),
+        Err(Refusal::Terminal)
+    ));
+    assert_eq!(input, b"confirm restore\n");
+}
+
+fn shown(output: &mut dyn Write) -> ShownPreview {
+    let mut writer = PreviewWriter::new(output, None);
+    writer.show(state(ReplacedState::Read)).unwrap();
+    writer.finish().unwrap()
+}
+
+#[test]
+fn only_exact_affirmative_answers_at_a_terminal_are_accepted() {
+    let mut output = io::sink();
+    for mut answer in [b"confirm restore\n".as_slice(), b"confirm restore\r\n"] {
+        assert_eq!(
+            shown(&mut output)
+                .answer(false, true, &mut answer, &mut io::sink())
+                .unwrap(),
+            Answer::Typed,
+        );
+    }
+    for mut answer in [
+        b"".as_slice(),
+        b"no\n",
+        b"yes\n",
+        b"confirm restore",
+        b" confirm restore\n",
+        b"confirm restore \n",
+        b"CONFIRM RESTORE\n",
+        b"confirm restore\0\n",
+    ] {
+        assert!(matches!(
+            shown(&mut output).answer(false, true, &mut answer, &mut io::sink()),
+            Err(Refusal::Declined)
+        ));
+    }
+
+    let mut input = b"confirm restore\n".as_slice();
+    let mut prompt = Vec::new();
+    let error = shown(&mut output)
+        .answer(false, false, &mut input, &mut prompt)
+        .unwrap_err();
+    assert_eq!(error.exit_code(), 2);
+    assert_eq!(
+        shown(&mut output)
+            .answer(true, false, &mut input, &mut prompt)
+            .unwrap(),
+        Answer::Flag
+    );
+    assert_eq!(input, b"confirm restore\n");
+    assert!(prompt.is_empty());
+}
+
+#[test]
+fn answer_read_is_bounded_and_errors_are_refused() {
+    let mut output = io::sink();
+    let mut input = io::BufReader::new(io::repeat(b'x'));
+    assert!(matches!(
+        shown(&mut output).answer(false, true, &mut input, &mut io::sink()),
+        Err(Refusal::Declined)
+    ));
+    assert_eq!(input.buffer().len(), input.capacity() - PHRASE.len() - 3);
+
+    struct Unreadable;
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let mut input = io::BufReader::new(Unreadable);
+    assert!(matches!(
+        shown(&mut output).answer(false, true, &mut input, &mut io::sink()),
+        Err(Refusal::Terminal)
+    ));
+}

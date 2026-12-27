@@ -1,8 +1,8 @@
-//! The **inactive** `orch db` online commands (SQLite storage spec R72–74,
-//! R79, R130; plan T22).
+//! The **inactive** `orch db` command front ends (SQLite storage spec R72–74,
+//! R79, R130; plan T22 and T23).
 //!
-//! The front end only: an invocation becomes the typed request of protocol 3,
-//! and the result of an `ok` reply becomes output. [`crate::tree::Cli`] has no
+//! Online commands map invocations to protocol 3 requests and render their
+//! successful replies. Restore uses the offline front end. [`crate::tree::Cli`] has no
 //! `db` command and nothing here connects to a daemon. The transport owns the
 //! frames of the reply, and an `err` frame is reported as every other one is.
 
@@ -21,6 +21,13 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 
 mod diagnostics;
+
+#[allow(
+    dead_code,
+    reason = "T23 restore stays offline and unregistered until first use"
+)]
+mod restore;
+pub use restore::RestoreArgs;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +49,8 @@ pub enum DbSub {
         #[arg(long)]
         blobs: bool,
     },
+    /// Restore a verified backup while the daemon is stopped.
+    Restore(RestoreArgs),
     /// Run one statement over the database's diagnostic views.
     Query {
         /// One statement of at most 16 KiB that reads the diag_ views.
@@ -93,6 +102,7 @@ impl DbSub {
                 id,
                 req: DbVerifyRequest::Verify(DbVerifyArgs { quick, blobs }),
             })),
+            DbSub::Restore(_) => Err(refused("db restore requires the offline restore command")),
             DbSub::Query { statement, limit } => {
                 let statement = Statement::new(statement.as_str()).map_err(|_| {
                     refused(&format!(
@@ -133,6 +143,7 @@ impl DbSub {
             &DbSub::Verify { quick, blobs } => {
                 return diagnostics::verify(DbVerifyArgs { quick, blobs }, result, format);
             }
+            DbSub::Restore(_) => Err(refused("db restore has no daemon reply")),
             DbSub::Query { .. } => {
                 let result = DbQueryResult::decode(result).map_err(|_| unreadable(db_query::OP))?;
                 match format {
