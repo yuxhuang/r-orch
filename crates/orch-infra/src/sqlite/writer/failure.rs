@@ -74,6 +74,9 @@ pub enum FatalCause {
     /// connection is still inside a transaction (R128). A rollback error alone, with
     /// the connection outside a transaction, is not this cause.
     RollbackLeftTransactionOpen,
+    /// The writer's `synchronous` level, raised for one request, could not be
+    /// shown to be back at the configured one.
+    SynchronousNotRestored,
 }
 
 impl fmt::Display for FatalCause {
@@ -88,6 +91,7 @@ impl fmt::Display for FatalCause {
             Self::RollbackLeftTransactionOpen => {
                 "rollback left the writer connection inside a transaction"
             }
+            Self::SynchronousNotRestored => "the writer's synchronous level was not restored",
         })
     }
 }

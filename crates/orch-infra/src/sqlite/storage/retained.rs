@@ -91,6 +91,14 @@ impl RetainedWrite {
         &mut self,
         work: UnitWork,
     ) -> store::Result<WriteAttempt> {
+        self.attempt_with_prune_lease(work, None).await
+    }
+
+    pub(super) async fn attempt_with_prune_lease(
+        &mut self,
+        work: UnitWork,
+        prune: Option<&super::prune::PruneLease>,
+    ) -> store::Result<WriteAttempt> {
         if !self.may_submit || self.pending.is_some() {
             return Err(backend(
                 "write requires its prior receipt or outcome reconciliation",
@@ -109,34 +117,41 @@ impl RetainedWrite {
         let startup = Arc::new(Mutex::new(None));
         let staged_startup = startup.clone();
         let settled_shared = shared.clone();
-        let receipt = match self.storage.owner.writer.submit_episode(
-            lane,
-            self.episode.clone(),
-            move |tx| {
-                let changes = tx.total_changes();
-                let mut unit = Unit::new(tx, &caller, &shared);
-                // A3 contains only arbitrary caller work, never adapter setup or completion.
-                let result = super::super::writer::contain::contain(&shared.state, || {
-                    work(&mut unit).map_err(SqliteError::Store)
-                });
-                // A row changed in this transaction, whatever becomes of it: the
-                // invocation may have crossed its first destination write (E26).
-                if tx.total_changes() != changes {
-                    shared.memory.note_destination_write();
-                }
-                *staged_startup
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    unit.restart_issued.borrow_mut().take();
-                #[cfg(test)]
-                if let Some(probe) = &shared.write_completion_probe {
-                    probe(tx);
-                }
-                result?;
-                unit.ensure_committable()
-            },
-            || {},
-        ) {
+        let submit = || {
+            self.storage.owner.writer.submit_episode(
+                lane,
+                self.episode.clone(),
+                move |tx| {
+                    let changes = tx.total_changes();
+                    let mut unit = Unit::new(tx, &caller, &shared);
+                    // A3 contains only arbitrary caller work, never adapter setup or completion.
+                    let result = super::super::writer::contain::contain(&shared.state, || {
+                        work(&mut unit).map_err(SqliteError::Store)
+                    });
+                    // A row changed in this transaction, whatever becomes of it: the
+                    // invocation may have crossed its first destination write (E26).
+                    if tx.total_changes() != changes {
+                        shared.memory.note_destination_write();
+                    }
+                    *staged_startup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        unit.restart_issued.borrow_mut().take();
+                    #[cfg(test)]
+                    if let Some(probe) = &shared.write_completion_probe {
+                        probe(tx);
+                    }
+                    result?;
+                    unit.ensure_committable()
+                },
+                || {},
+            )
+        };
+        let submitted = match prune {
+            Some(prune) => prune.hand_over(submit),
+            None => submit(),
+        };
+        let receipt = match submitted {
             Ok(receipt) => receipt,
             Err(error) => {
                 // Admission refused before invoking the new callback. Retain
@@ -172,6 +187,10 @@ impl RetainedWrite {
         #[cfg(test)]
         if let Some(probe) = &self.storage.owner.shared.write_submitted_probe {
             probe();
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(prune) = prune {
+            prune.hold_receipt().await;
         }
         self.receive().await
     }

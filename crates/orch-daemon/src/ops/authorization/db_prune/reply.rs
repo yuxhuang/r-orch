@@ -1,16 +1,17 @@
 //! The **inactive** execution of `db.prune` behind [`DbPruneBinding`] (T22,
 //! R62, R79): nothing registers the operation and no connection reaches this.
-//! It has no wire frame: the catalogue names `db.prune` and gives it no
-//! arguments or result yet.
+//! Both inactive entries use the same pass and execution certainty.
 
 use std::future::Future;
+use std::ops::AsyncFnOnce;
 
-use orch_engine::container::{PrunePreview, PrunePreviewError, PruneSession, preview_event_prune};
+use orch_core::store::Caller;
+use orch_engine::NativeReadError;
 use orch_engine::maintenance::prune::{Pruned, Retention};
-use orch_infra::sqlite::SqliteStorage;
+use orch_infra::sqlite::{EventPruneAdmission, EventPrunePass, SqliteStorage};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 
-use super::{Authority, DbPruneBinding};
+use super::DbPruneBinding;
 use crate::ops::OpContext;
 use crate::ops::authorization::refusal;
 use crate::ops::protocol3::{read_error, store_error};
@@ -98,11 +99,19 @@ impl DbPruneBinding {
     ) -> Result<PruneReply, ErrorBody> {
         self.admit(served.project, connection, |authority| async move {
             prune(
-                authority,
+                authority.caller.clone(),
                 args,
-                served.storage,
-                served.retention()?,
                 cancelled,
+                |caller| {
+                    served
+                        .storage
+                        .begin_event_prune(caller)
+                        .map_err(|error| match error {
+                            EventPruneAdmission::Stopping => NativeReadError::Stopping,
+                            other => NativeReadError::Store(other.into()),
+                        })
+                },
+                async |_| served.retention(),
             )
             .await
         })?
@@ -110,77 +119,80 @@ impl DbPruneBinding {
     }
 }
 
-async fn prune(
-    authority: Authority<'_>,
+pub(in crate::ops::authorization) async fn prune(
+    caller: Caller,
     args: PruneArgs,
-    storage: &SqliteStorage,
-    configured: Retention,
     cancelled: impl Future<Output = ()>,
+    open: impl FnOnce(Caller) -> Result<EventPrunePass, NativeReadError>,
+    policy: impl AsyncFnOnce(&EventPrunePass) -> Result<Retention, ErrorBody>,
 ) -> Result<PruneReply, ErrorBody> {
     let mut cancelled = std::pin::pin!(cancelled);
-    // Nothing is read or written for a request that is already cancelled.
     tokio::select! {
         biased;
         () = &mut cancelled => return Err(interrupted(Execution::NotExecuted)),
         () = std::future::ready(()) => {}
     }
-    if args.dry_run {
-        // Its token stays unset: dropping the future cancels it.
-        let unset = Default::default();
-        let preview = tokio::select! {
-            biased;
-            () = &mut cancelled => return Err(interrupted(Execution::NotExecuted)),
-            preview = preview_event_prune(
-                storage,
-                authority.project,
-                authority.caller,
-                PruneSession::LocalSocket,
-                configured,
-                args.older_than,
-                &unset,
-            ) => preview,
-        };
-        let PrunePreview {
-            runs,
-            events,
-            explanations,
-        } = preview.map_err(preview_error)?;
-        return Ok(PruneReply {
-            pruned: Pruned { runs, events },
-            explanations,
-        });
-    }
-
-    // One pass answers: a read of its own before it would judge ages at another
-    // time, and its failure would discard the counts of committed deletions.
-    let (runs, events, explanations) = tokio::select! {
+    let pass = open(caller).map_err(admission_error)?;
+    let configured = tokio::select! {
         biased;
-        () = &mut cancelled => return Err(interrupted(Execution::Unknown)),
-        pruned = storage.apply_run_event_prune(
-            authority.caller.clone(),
+        () = &mut cancelled => return Err(interrupted(Execution::NotExecuted)),
+        configured = policy(&pass) => configured?,
+    };
+    let execution = prune_execution(args.dry_run);
+    let cutoff = pass.cutoff();
+    let report = tokio::select! {
+        biased;
+        () = &mut cancelled => return Err(interrupted(execution)),
+        report = pass.run_at(
+            cutoff,
             configured.success_days,
             configured.failed_days,
             args.older_than,
-        ) => pruned.map_err(|error| ErrorBody {
-            // Earlier transactions of the pass may have committed.
-            execution: Execution::Unknown,
-            ..store_error(&error)
-        })?,
+            args.dry_run,
+        ) => report,
     };
+    let (runs, events, explanations) = report.map_err(|error| {
+        if EventPruneAdmission::is_interruption(&error) {
+            interrupted(execution)
+        } else if args.dry_run {
+            read_error(&error)
+        } else {
+            // A previous batch can already have committed.
+            ErrorBody {
+                execution,
+                ..store_error(&error)
+            }
+        }
+    })?;
     Ok(PruneReply {
         pruned: Pruned { runs, events },
         explanations,
     })
 }
 
+pub(in crate::ops::authorization) fn prune_execution(dry_run: bool) -> Execution {
+    if dry_run {
+        Execution::NotExecuted
+    } else {
+        Execution::Unknown
+    }
+}
+
 fn interrupted(execution: Execution) -> ErrorBody {
     ErrorBody::new(ErrorCode::General, "event prune interrupted", execution)
 }
 
-fn preview_error(error: PrunePreviewError) -> ErrorBody {
+fn admission_error(error: NativeReadError) -> ErrorBody {
     match error {
-        PrunePreviewError::NotPermitted => refusal(),
-        PrunePreviewError::Interrupted => interrupted(Execution::NotExecuted),
-        PrunePreviewError::Store(error) => read_error(&error),
+        NativeReadError::NotPermitted => refusal(),
+        NativeReadError::Stopping => ErrorBody::new(
+            ErrorCode::ShuttingDown,
+            "daemon is stopping",
+            Execution::NotExecuted,
+        ),
+        NativeReadError::Store(error) => ErrorBody {
+            execution: Execution::NotExecuted,
+            ..store_error(&error)
+        },
     }
 }

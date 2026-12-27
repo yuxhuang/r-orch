@@ -290,46 +290,406 @@ fn finishing_a_stepped_prune_that_does_not_end_panics_before_the_join() {
 }
 
 #[tokio::test]
-async fn passes_that_share_a_run_each_count_it_once_and_only_if_they_deleted() {
+async fn a_pass_excludes_a_second_and_counts_a_run_once_across_batches() {
     let seed = Seed::new();
-    // Three full transactions of 969 events and 5 more.
     seed.run("p", "a", "succeeded", FINISHED, 2912);
     seed.run("p", "b", "succeeded", FINISHED, 3);
     let storage = seed.open(AFTER_SUCCESS);
 
     let first = Stepped::start(&storage);
     assert_eq!(first.transaction(), 1000);
-    let second = Stepped::start(&storage);
-    assert_eq!(second.transaction(), 1000);
-    first.resume();
-    assert_eq!(first.transaction(), 1000);
-    second.resume();
-    // The last 5 events of `a` and the 3 of `b`, each statement with its update.
-    assert_eq!(second.transaction(), 10);
+    let error = storage
+        .prune_retained_run_events(owner("p"), Some(90), Some(365))
+        .await
+        .expect_err("refuse a second pass while the first is held");
+    assert_eq!(error.to_string(), backend("overloaded").to_string());
 
-    let (got, rest) = second.finish();
-    assert_eq!(
-        got,
-        PruneSummary {
-            runs: 2,
-            events: 969 + 8
-        }
-    );
-    assert!(rest.is_empty(), "{rest:?}");
-    // The first pass selected `b` too, and finds nothing left of either run.
     let (got, rest) = first.finish();
     assert_eq!(
         got,
         PruneSummary {
-            runs: 1,
-            events: 2 * 969
+            runs: 2,
+            events: 2915
         }
     );
-    assert_eq!(rest, [0]);
+    assert_eq!(rest, [1000, 1000, 10]);
     assert_eq!(seed.marks("p", "a"), (Some(2912), Some(AFTER_SUCCESS)));
     assert_eq!(seed.marks("p", "b"), (Some(3), Some(AFTER_SUCCESS)));
     assert_eq!(seed.left("p", "a") + seed.left("p", "b"), 0);
-    storage.close().await.unwrap();
+    assert_eq!(
+        storage
+            .prune_retained_run_events(owner("p"), Some(90), Some(365))
+            .await
+            .expect("a follow-up pass finds the settled prune"),
+        (0, 0)
+    );
+    storage
+        .close()
+        .await
+        .expect("close the pass-exclusion fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sealing_after_the_prune_child_is_scheduled_refuses_its_handover() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 3);
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let observed = submissions.clone();
+    let storage = seed.open_with(AFTER_SUCCESS, |options| {
+        options.write_submitted_probe = Some(Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }));
+    });
+    let (entered, child) = tokio::sync::oneshot::channel();
+    let (release, held) = mpsc::channel();
+    storage.before_event_prune_handover("p", move || {
+        entered
+            .send(())
+            .expect("signal that the prune child reached handover");
+        held.recv_timeout(TEST_WAIT)
+            .expect("wait for the seal before resuming handover");
+    });
+    let pass = storage
+        .begin_event_prune(owner("p"))
+        .expect("register the pass before sealing");
+    let driver = tokio::spawn(pass.run(Some(90), Some(365), None, false));
+    tokio::time::timeout(TEST_WAIT, child)
+        .await
+        .expect("the scheduled child reaches the handover point in time")
+        .expect("receive the scheduled child's handover signal");
+    storage.seal_event_prune("p");
+    let drain = storage.drain_event_prune("p");
+    tokio::pin!(drain);
+    assert!(futures::poll!(drain.as_mut()).is_pending());
+    release
+        .send(())
+        .expect("release the scheduled child after sealing");
+    let error = tokio::time::timeout(TEST_WAIT, driver)
+        .await
+        .expect("the scheduled prune answers after sealing")
+        .expect("join the scheduled prune driver")
+        .expect_err("sealing refuses the scheduled batch");
+    assert!(super::prune::EventPruneAdmission::is_interruption(&error));
+    tokio::time::timeout(TEST_WAIT, drain)
+        .await
+        .expect("the sealed pass retires in time")
+        .expect("the refused handover drains cleanly");
+    assert_eq!(submissions.load(Ordering::SeqCst), 0);
+    assert_eq!(seed.left("p", "r"), 3);
+    assert_eq!(seed.marks("p", "r"), (None, None));
+    storage
+        .close()
+        .await
+        .expect("close the pre-handover seal fixture");
+}
+
+#[tokio::test]
+async fn accepted_prune_batch_settles_after_its_waiter_is_dropped() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 1_001);
+    seed.run("q", "r", "succeeded", FINISHED, 3);
+    let (entered, batch) = tokio::sync::oneshot::channel();
+    let (release, held) = mpsc::channel();
+    let entered = Mutex::new(Some(entered));
+    let held = Mutex::new(Some(held));
+    let storage = seed.open_with(AFTER_SUCCESS, |options| {
+        options.write_completion_probe = Some(Arc::new(move |_| {
+            if let Some(entered) = entered
+                .lock()
+                .expect("lock the writer completion signal")
+                .take()
+            {
+                entered.send(()).expect("signal the writer completion hold");
+                held.lock()
+                    .expect("lock the writer completion release receiver")
+                    .take()
+                    .expect("take the one-shot completion release receiver")
+                    .recv_timeout(TEST_WAIT)
+                    .expect("wait for the held writer completion to be released");
+            }
+        }));
+    });
+    let pass = storage
+        .begin_event_prune(owner("p"))
+        .expect("register the pass before dropping its waiter");
+    let driver = tokio::spawn(async move {
+        pass.run_with(
+            pass.cutoff(),
+            EventRetention::default(),
+            None,
+            false,
+            frozen(),
+            &mut |_| {},
+        )
+        .await
+    });
+    tokio::time::timeout(TEST_WAIT, batch)
+        .await
+        .expect("the first batch reaches handover in time")
+        .expect("receive the first batch's handover signal");
+    driver.abort();
+    assert!(
+        driver
+            .await
+            .expect_err("the fixture aborted the caller's waiter")
+            .is_cancelled()
+    );
+    assert!(matches!(
+        storage.begin_event_prune(owner("p")),
+        Err(super::prune::EventPruneAdmission::Busy)
+    ));
+    storage.seal_event_prune("p");
+    let drain = storage.drain_event_prune("p");
+    tokio::pin!(drain);
+    assert!(futures::poll!(drain.as_mut()).is_pending());
+    assert_eq!(seed.left("p", "r"), 1_001);
+    release
+        .send(())
+        .expect("release the accepted batch after dropping its waiter");
+    tokio::time::timeout(TEST_WAIT, drain)
+        .await
+        .expect("the accepted batch settles in time")
+        .expect("the dropped waiter leaves a clean drain");
+    assert_eq!(seed.left("p", "r"), 32);
+    assert_eq!(seed.marks("p", "r"), (Some(969), None));
+    assert_eq!(seed.left("q", "r"), 3);
+    storage
+        .close()
+        .await
+        .expect("close the dropped-waiter fixture");
+    let reopened = seed.open(AFTER_SUCCESS);
+    assert_eq!(
+        reopened
+            .prune_retained_run_events(owner("p"), Some(90), Some(365))
+            .await
+            .expect("a new pass prunes the remaining events after reopen"),
+        (1, 32)
+    );
+    assert_eq!(seed.marks("p", "r"), (Some(1_001), Some(AFTER_SUCCESS)));
+    assert_eq!(seed.left("q", "r"), 3);
+    reopened
+        .close()
+        .await
+        .expect("close the reopened dropped-waiter fixture");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daily_and_on_demand_exclude_one_another_and_later_calls_resume() {
+    for daily_first in [false, true] {
+        let seed = Seed::new();
+        seed.run("p", "r", "succeeded", FINISHED, 3);
+        let storage = seed.open(AFTER_SUCCESS);
+        let (entered, child) = tokio::sync::oneshot::channel();
+        let (release, held) = mpsc::channel();
+        storage.before_event_prune_handover("p", move || {
+            entered
+                .send(())
+                .expect("signal the held contender's handover");
+            held.recv_timeout(TEST_WAIT)
+                .expect("wait for the contender assertions before resuming");
+        });
+        let first = storage.clone();
+        let driver = tokio::spawn(async move {
+            if daily_first {
+                first
+                    .prune_retained_run_events(owner("p"), Some(90), Some(365))
+                    .await
+            } else {
+                first
+                    .apply_run_event_prune(owner("p"), Some(90), Some(365), None)
+                    .await
+                    .map(|(runs, events, _)| (runs, events))
+            }
+        });
+        tokio::time::timeout(TEST_WAIT, child)
+            .await
+            .expect("the first pass reaches the contention cut in time")
+            .expect("receive the first pass's contention signal");
+        if daily_first {
+            for dry_run in [false, true] {
+                let error = if dry_run {
+                    storage
+                        .preview_run_event_prune(owner("p"), Some(90), Some(365), None)
+                        .await
+                } else {
+                    storage
+                        .apply_run_event_prune(owner("p"), Some(90), Some(365), None)
+                        .await
+                }
+                .expect_err("an active daily pass excludes the on-demand call");
+                assert_eq!(error.to_string(), backend("overloaded").to_string());
+            }
+        } else {
+            let error = storage
+                .prune_retained_run_events(owner("p"), Some(90), Some(365))
+                .await
+                .expect_err("an active on-demand pass excludes daily prune");
+            assert_eq!(error.to_string(), backend("overloaded").to_string());
+        }
+        assert_eq!(seed.left("p", "r"), 3);
+        release
+            .send(())
+            .expect("release the first pass after checking contenders");
+        assert_eq!(
+            tokio::time::timeout(TEST_WAIT, driver)
+                .await
+                .expect("the released contention driver answers in time")
+                .expect("join the contention driver")
+                .expect("the first pass prunes its events after release"),
+            (1, 3)
+        );
+        assert_eq!(
+            storage
+                .prune_retained_run_events(owner("p"), Some(90), Some(365))
+                .await
+                .expect("a new daily pass finds no events after settlement"),
+            (0, 0)
+        );
+        assert_eq!(seed.marks("p", "r"), (Some(3), Some(AFTER_SUCCESS)));
+        storage
+            .close()
+            .await
+            .expect("close the daily and on-demand exclusion fixture");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_between_prune_transactions_preserves_the_settled_batch() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 1_001);
+    let storage = seed.open(AFTER_SUCCESS);
+    let (entered, committed) = tokio::sync::oneshot::channel();
+    let (release, held) = mpsc::channel();
+    let write = storage.clone();
+    let driver = tokio::spawn(async move {
+        let mut entered = Some(entered);
+        let mut observe = move |accounting: WriteAccounting| {
+            if let Some(entered) = entered.take() {
+                entered
+                    .send(accounting.rows)
+                    .expect("report the first committed batch's accounting");
+                held.recv_timeout(TEST_WAIT)
+                    .expect("wait for the seal between batches");
+            }
+        };
+        write
+            .prune_run_events_with(
+                owner("p"),
+                EventRetention::default(),
+                None,
+                false,
+                frozen(),
+                &mut observe,
+            )
+            .await
+    });
+    assert_eq!(
+        tokio::time::timeout(TEST_WAIT, committed)
+            .await
+            .expect("the first commit arrives in time")
+            .expect("receive the first commit's row accounting"),
+        1000
+    );
+    storage.seal_event_prune("p");
+    release
+        .send(())
+        .expect("release the driver after sealing between batches");
+    let error = tokio::time::timeout(TEST_WAIT, driver)
+        .await
+        .expect("the sealed driver answers in time")
+        .expect("join the between-batches driver")
+        .expect_err("the seal refuses the next prune batch");
+    assert!(super::prune::EventPruneAdmission::is_interruption(&error));
+    storage
+        .drain_event_prune("p")
+        .await
+        .expect("the committed batch drains cleanly after the seal");
+    assert_eq!(seed.left("p", "r"), 32);
+    assert_eq!(seed.marks("p", "r"), (Some(969), None));
+    storage
+        .close()
+        .await
+        .expect("close the between-batches fixture");
+
+    let reopened = seed.open(AFTER_SUCCESS);
+    assert_eq!(
+        reopened
+            .prune_retained_run_events(owner("p"), Some(90), Some(365))
+            .await
+            .expect("the reopened pass prunes only the remaining events"),
+        (1, 32)
+    );
+    assert_eq!(seed.marks("p", "r"), (Some(1_001), Some(AFTER_SUCCESS)));
+    reopened
+        .close()
+        .await
+        .expect("close the reopened between-batches fixture");
+}
+
+#[tokio::test]
+async fn lost_prune_settlement_latches_failure_and_blocks_clean_drain() {
+    let seed = Seed::new();
+    seed.run("p", "r", "succeeded", FINISHED, 3);
+    let (abort, child) = tokio::sync::oneshot::channel();
+    let abort = Mutex::new(Some(abort));
+    let storage = seed.open_with(AFTER_SUCCESS, |options| {
+        options.daemon_operation_probe = Some(Arc::new(move |child| {
+            if let Some(abort) = abort
+                .lock()
+                .expect("lock the detached child's abort signal")
+                .take()
+            {
+                abort
+                    .send(child)
+                    .expect("send the detached child's abort handle");
+            }
+        }));
+    });
+    let pass = storage
+        .begin_event_prune(owner("p"))
+        .expect("register the pass before losing its settlement");
+    let (submitted, release) = pass.hold_next_receipt();
+    let driver = tokio::spawn(pass.run(Some(90), Some(365), None, false));
+    let child = tokio::time::timeout(TEST_WAIT, child)
+        .await
+        .expect("the detached child exposes its abort handle in time")
+        .expect("receive the detached child's abort handle");
+    tokio::time::timeout(TEST_WAIT, submitted)
+        .await
+        .expect("the lost-settlement fixture hands over a batch in time")
+        .expect("receive confirmation that the batch was submitted");
+    child.abort();
+    let error = tokio::time::timeout(TEST_WAIT, driver)
+        .await
+        .expect("the driver reports the lost settlement in time")
+        .expect("join the lost-settlement driver")
+        .expect_err("losing settlement refuses the prune result");
+    drop(release);
+    assert_eq!(
+        error.to_string(),
+        backend("storage_unavailable").to_string()
+    );
+    assert!(matches!(
+        storage.begin_event_prune(owner("p")),
+        Err(super::prune::EventPruneAdmission::Unsettled)
+    ));
+    storage.seal_event_prune("p");
+    assert!(storage.drain_event_prune("p").await.is_err());
+    let failure = storage
+        .failure_state()
+        .failure()
+        .expect("lost settlement latches a writer failure");
+    assert_eq!(failure.source, FailureSource::Writer);
+    assert!(
+        failure
+            .causes
+            .iter()
+            .any(|(_, cause)| cause == &crate::sqlite::FatalCause::SettlementFailed)
+    );
+    storage
+        .close()
+        .await
+        .expect("close the lost-settlement fixture");
 }
 
 #[tokio::test]

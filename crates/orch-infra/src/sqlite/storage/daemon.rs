@@ -1,4 +1,5 @@
 //! Daemon-owned writes settle before releasing the writer's lanes.
+use super::prune::PruneLease;
 use super::*;
 
 #[cfg(test)]
@@ -34,13 +35,52 @@ impl SqliteStorage {
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
     ) -> (store::Result<()>, Option<WriteAccounting>) {
+        self.spawn_daemon_write(caller, lane, work, evidence, false, None)
+            .await
+    }
+
+    /// `daemon_write`, with a COMMIT that syncs the log whatever `synchronous`
+    /// is configured.
+    pub(super) async fn daemon_write_synced(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+    ) -> (store::Result<()>, Option<WriteAccounting>) {
+        self.spawn_daemon_write(caller, lane, work, evidence, true, None)
+            .await
+    }
+
+    pub(super) async fn daemon_prune_batch(
+        &self,
+        caller: Caller,
+        pass: Arc<PruneLease>,
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+    ) -> (store::Result<()>, Option<WriteAccounting>) {
+        let lane = store::Lane::Maintenance;
+        self.spawn_daemon_write(caller, lane, work, evidence, false, Some(pass))
+            .await
+    }
+
+    async fn spawn_daemon_write(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+        sync_commit: bool,
+        prune: Option<Arc<PruneLease>>,
+    ) -> (store::Result<()>, Option<WriteAccounting>) {
         let storage = self.clone();
-        // Dropping this wait loses only its answer. The adapter operation keeps
-        // its retained token until settlement or shutdown, never the caller.
-        let operation =
-            tokio::spawn(
-                async move { storage.daemon_operation(caller, lane, work, evidence).await },
-            );
+        // Dropping the wait loses only the answer. The child keeps the
+        // retained token and, for prune, the pass registration.
+        let operation = tokio::spawn(async move {
+            storage
+                .daemon_operation(caller, lane, work, evidence, sync_commit, prune)
+                .await
+        });
         #[cfg(test)]
         if let Some(probe) = &self.owner.shared.daemon_operation_probe {
             probe(operation.abort_handle());
@@ -58,25 +98,33 @@ impl SqliteStorage {
         lane: store::Lane,
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
+        sync_commit: bool,
+        prune: Option<Arc<PruneLease>>,
     ) -> (store::Result<()>, Option<WriteAccounting>) {
         let mut accounting = None;
         let mut guard = SettlementGuard {
             write: self.retained_write(caller.clone(), lane, None),
             shared: self.owner.shared.clone(),
+            prune,
             armed: true,
         };
+        guard.write.episode.sync_commit = sync_commit;
         let answer = AssertUnwindSafe(self.run_daemon_operation(
             &mut guard.write,
             &caller,
             work,
             evidence.as_ref(),
             &mut accounting,
+            guard.prune.as_deref(),
         ))
         .catch_unwind()
         .await;
         let result = match answer {
             Ok(result) => {
-                if guard.write.receipt_pending() {
+                if guard.write.receipt_pending()
+                    || (guard.prune.is_some()
+                        && guard.write.episode.snapshot().0 == WriteOutcome::Unknown)
+                {
                     guard.fail();
                     Err(backend("storage_unavailable"))
                 } else {
@@ -108,8 +156,9 @@ impl SqliteStorage {
         work: UnitWork,
         evidence: &dyn Evidence,
         accounting: &mut Option<WriteAccounting>,
+        prune: Option<&PruneLease>,
     ) -> store::Result<()> {
-        let attempt = write.attempt_unit(work).await?;
+        let attempt = write.attempt_with_prune_lease(work, prune).await?;
         *accounting = Some(attempt.accounting);
         if attempt.result.is_ok() {
             assert_eq!(attempt.outcome, WriteOutcome::Committed);
@@ -205,11 +254,15 @@ impl SqliteStorage {
 struct SettlementGuard {
     write: RetainedWrite,
     shared: Arc<Shared>,
+    prune: Option<Arc<PruneLease>>,
     armed: bool,
 }
 impl SettlementGuard {
     fn fail(&mut self) {
         self.write.episode.settlement_failed();
+        if let Some(prune) = &self.prune {
+            prune.settlement_failed();
+        }
         self.armed = false;
     }
 }

@@ -341,7 +341,7 @@ pub(super) fn configure(
     Ok(())
 }
 
-fn set_and_check(conn: &Connection, name: &'static str, expected: i64) -> Result<()> {
+pub(super) fn set_and_check(conn: &Connection, name: &'static str, expected: i64) -> Result<()> {
     conn.pragma_update(None, name, expected)?;
     check(conn, name, expected)
 }

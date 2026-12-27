@@ -32,8 +32,8 @@ use orch_infra::{
         held::LinuxHeldProcessManager,
     },
     sqlite::{
-        ActiveClaim, AttachmentRead, DatabaseRecords, SqliteStorage, StorageOptions, Synchronous,
-        VerifiedStatus, VerifyOptions, WriteAttempt,
+        ActiveClaim, AttachmentRead, DatabaseRecords, EventPruneAdmission, EventPrunePass,
+        SqliteStorage, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -210,9 +210,14 @@ impl Inactive {
         Ok(crate::orchestrator::lifecycle_v2::assembly::effective_agent_config(&agent, &config))
     }
 
-    async fn stop_workspace(&self) -> Vec<String> {
+    fn seal(&self) {
+        self.storage.seal_event_prune(&self.caller.project);
         self.work.seal();
         self.timers.close();
+    }
+
+    async fn stop_workspace(&self) -> Vec<String> {
+        self.seal();
         // Settle workspace tools while lifecycle jobs can still finish.
         self.workspace.shutdown_custody().await
     }
@@ -336,7 +341,7 @@ impl NativeEvents {
 pub struct NativeStopError {
     /// The drain report, if the drain returned one.
     pub settled: Option<NativeShutdown>,
-    /// The storage close error or the loss of the stop driver.
+    /// A prune drain or storage close error, or loss of the stop driver.
     pub storage: Option<String>,
     /// Whether the stop proved it released the data directory lock.
     pub directory_free: bool,
@@ -739,6 +744,24 @@ impl NativeRuntime {
         self.inner.restart_debt(&caller)
     }
 
+    /// Open the retained prune pass for a caller already authorized by the
+    /// daemon. The pass exposes only its two policy rows and event pruning.
+    pub fn begin_event_prune(
+        &self,
+        caller: Caller,
+    ) -> std::result::Result<EventPrunePass, NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        self.inner
+            .storage
+            .begin_event_prune(caller)
+            .map_err(|error| match error {
+                EventPruneAdmission::Stopping => NativeReadError::Stopping,
+                other => NativeReadError::Store(other.into()),
+            })
+    }
+
     /// Sweep expired context for an authorized caller at its admitted time.
     /// An outer error precedes submission. An inner error means some changes
     /// may have committed and the count is diagnostic only.
@@ -831,15 +854,22 @@ impl NativeRuntime {
         } else {
             self.inner.drain_shutdown().await
         };
-        report.into()
+        let mut shutdown = NativeShutdown::from(report);
+        let prune = self
+            .inner
+            .storage
+            .drain_event_prune(&self.inner.caller.project);
+        if shutdown.workspace_outstanding.is_empty() && prune.await.is_err() {
+            shutdown.failed += 1;
+        }
+        shutdown
     }
 
     /// Consume the runtime and start an owned stop on the current Tokio runtime.
     /// Shut down any installed peer transport first. A pending write keeps the
     /// stop pending. A retained directory owner is reported as an error.
     pub fn stop(self) -> NativeStop {
-        self.inner.work.seal();
-        self.inner.timers.close();
+        self.inner.seal();
         NativeStop {
             driver: tokio::spawn(self.join_stop()),
             outcome: None,
@@ -867,12 +897,9 @@ impl NativeRuntime {
         inner.timers.settled().await;
         #[cfg(test)]
         inner.writes.report_closing();
-        let storage = inner
-            .storage
-            .close()
-            .await
-            .err()
-            .map(|error| error.to_string());
+        let prune = inner.storage.drain_event_prune(&inner.caller.project).await;
+        let close = inner.storage.close().await;
+        let storage = prune.and(close).err().map(|error| error.to_string());
         let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
         while reads.join_next().await.is_some() {}
         drop(inner);

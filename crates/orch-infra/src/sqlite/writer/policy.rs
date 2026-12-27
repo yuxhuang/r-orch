@@ -109,6 +109,9 @@ impl Drop for Inner {
 pub(in crate::sqlite) struct Episode {
     inner: Arc<Inner>,
     pub(in crate::sqlite) deadline: Option<Instant>,
+    /// The writer commits this operation at `synchronous=FULL`, and a failed
+    /// sync leaves its outcome unknown.
+    pub(in crate::sqlite) sync_commit: bool,
 }
 impl Episode {
     pub(in crate::sqlite) fn new(state: FailureState, deadline: Option<Instant>) -> Self {
@@ -130,6 +133,7 @@ impl Episode {
                 }),
             }),
             deadline,
+            sync_commit: false,
         }
     }
     /// Fail closed when settlement evidence is lost, or an admitted operation

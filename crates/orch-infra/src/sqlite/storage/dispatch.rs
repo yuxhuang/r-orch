@@ -46,8 +46,8 @@ impl Evidence for DispatchEvidence {
             .change
             .get()
             .ok_or_else(|| backend("no staged dispatch state"))?;
-        // The predecessor first: an equal save wrote nothing, so the row it
-        // left unchanged is no proof of a commit.
+        // The predecessor first: an equal save leaves the row as it found it,
+        // which is no proof of a commit.
         if found == change.before {
             Ok(false)
         } else if found == Some(change.after) {
@@ -92,17 +92,19 @@ impl SavedDispatchStore {
 
     /// Replace the saved state in one settled Maintenance transaction. A first
     /// save stores revision 1 and the other state increments it. The state
-    /// already stored changes nothing.
+    /// already stored is written again at its revision.
+    ///
+    /// The COMMIT syncs the log whatever `synchronous` is configured, and open
+    /// readers do not hold it back.
     ///
     /// An error does not prove that nothing was stored: load again, or save the
-    /// same state again. The commit is as durable as the storage's
-    /// `synchronous` setting makes it.
+    /// same state again.
     pub async fn save(&self, enabled: bool) -> store::Result<()> {
         let change = Arc::new(OnceLock::new());
         let staged = change.clone();
         let (result, _) = self
             .storage
-            .daemon_write(
+            .daemon_write_synced(
                 self.caller.clone(),
                 store::Lane::Maintenance,
                 Box::new(move |unit| {
@@ -121,9 +123,26 @@ impl Unit<'_, '_> {
     /// Damage and an exhausted revision refuse the replacement and keep the row.
     fn replace_dispatch(&mut self, enabled: bool) -> store::Result<Change> {
         port(self.ensure_committable())?;
-        let result = replace(self.tx, enabled);
+        let result = replace(self.tx, enabled).and_then(|change| {
+            if change.before == Some(change.after) {
+                rewrite(self.tx, change.after)?;
+            }
+            Ok(change)
+        });
         self.observed(result)
     }
+}
+
+/// Write the stored row again, so that the COMMIT has a page to sync. An UPDATE
+/// that changes no byte writes none (SQLite 3.24.0), so the row is deleted and
+/// inserted.
+fn rewrite(tx: &Transaction<'_>, row: Row) -> Result<()> {
+    tx.execute("DELETE FROM daemon_config WHERE key = ?1", [KEY])?;
+    tx.execute(
+        "INSERT INTO daemon_config(key, value, revision) VALUES(?1, ?2, ?3)",
+        params![KEY, encode(row.enabled), row.revision],
+    )?;
+    Ok(())
 }
 
 /// Persist the R44 reset inside the caller's completion transaction.
@@ -186,9 +205,12 @@ mod tests {
     use super::*;
     use crate::data_dir::DataDir;
     use crate::sqlite::test_support::{self, CommitControl, CommitFault};
+    use crate::sqlite::writer::CommitProbe;
     use orch_core::store::Principal;
     use rusqlite::Connection;
-    use std::sync::atomic::AtomicUsize;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn owner() -> Caller {
         Caller {
@@ -317,6 +339,265 @@ mod tests {
         fixture.close().await;
     }
 
+    /// The `synchronous` level under which each COMMIT of the writer ran.
+    type Levels = Arc<Mutex<Vec<i64>>>;
+
+    const NORMAL: i64 = 1;
+    const FULL: i64 = 2;
+
+    /// Records the level of each COMMIT. While `fail` is set, one COMMIT also
+    /// does what SQLite does when its sync fails: it rolls back and answers the
+    /// error, although the frames can already be in the log.
+    fn committing(levels: Levels, fail: Arc<AtomicBool>) -> CommitProbe {
+        Box::new(move |tx| {
+            let level = tx
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .expect("read the writer synchronous level at COMMIT");
+            levels
+                .lock()
+                .expect("lock the observed COMMIT levels")
+                .push(level);
+            fail.swap(false, Ordering::SeqCst).then(|| {
+                tx.execute_batch("ROLLBACK")
+                    .expect("simulate rollback before the COMMIT sync");
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                    None,
+                ))
+            })
+        })
+    }
+
+    /// A write that is not a save of the dispatch state, with no admission
+    /// deadline for a busy host to miss.
+    async fn ordinary_write(storage: &SqliteStorage) -> store::Result<()> {
+        storage
+            .retained_write(owner(), store::Lane::Entities, None)
+            .attempt(Box::new(|_| Ok(())))
+            .await?
+            .result
+    }
+
+    /// The levels of the commits that `operation` made.
+    async fn levels_of<T>(levels: &Levels, operation: impl Future<Output = T>) -> (T, Vec<i64>) {
+        levels
+            .lock()
+            .expect("lock the COMMIT observations before the operation")
+            .clear();
+        let answer = operation.await;
+        let seen = std::mem::take(
+            &mut *levels
+                .lock()
+                .expect("lock the COMMIT observations after the operation"),
+        );
+        (answer, seen)
+    }
+
+    #[tokio::test]
+    async fn only_a_save_commits_at_full_and_the_configured_level_returns() {
+        for (synchronous, configured) in [(Synchronous::Normal, NORMAL), (Synchronous::Full, FULL)]
+        {
+            let levels = Levels::default();
+            let fixture = fixture_with(StorageOptions {
+                synchronous,
+                writer_commit_probe: Some(committing(levels.clone(), Arc::default())),
+                ..Default::default()
+            });
+            // A change, then an equal save.
+            for _ in 0..2 {
+                let (saved, seen) = levels_of(&levels, fixture.saved.save(false)).await;
+                saved.expect("save dispatch off at FULL");
+                assert_eq!(seen, [FULL], "{synchronous:?}");
+                let (written, seen) = levels_of(&levels, ordinary_write(&fixture.storage)).await;
+                written.expect("ordinary write uses the restored synchronous level");
+                assert_eq!(seen, [configured], "{synchronous:?}");
+            }
+            // A save that is refused before its COMMIT.
+            fixture.put("damaged", 1);
+            fixture
+                .saved
+                .save(true)
+                .await
+                .expect_err("refuse the damaged saved switch");
+            let (written, seen) = levels_of(&levels, ordinary_write(&fixture.storage)).await;
+            written.expect("ordinary write still succeeds after the refused save");
+            assert_eq!(seen, [configured], "{synchronous:?}");
+            fixture.close().await;
+        }
+    }
+
+    /// An identical UPDATE writes no page, so its COMMIT would have nothing to
+    /// sync. `data_version` moves when another connection wrote to the log.
+    #[tokio::test]
+    async fn an_equal_save_writes_its_row_again_at_the_same_revision() {
+        let fixture = fixture();
+        fixture
+            .saved
+            .save(false)
+            .await
+            .expect("seed the off value for the equal-save fixture");
+        let watcher = fixture.raw();
+        let version = || {
+            watcher
+                .pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+                .expect("read the observer's SQLite data version")
+        };
+        let before = version();
+        fixture
+            .saved
+            .save(false)
+            .await
+            .expect("save the equal off value again");
+        assert_ne!(version(), before);
+        assert_eq!(fixture.row(), stored("off", 1));
+        fixture.close().await;
+    }
+
+    /// A save needs no checkpoint, so a reader that holds an older view does not
+    /// fail it.
+    #[tokio::test]
+    async fn a_pinned_reader_does_not_hold_back_a_save() {
+        let fixture = fixture();
+        fixture
+            .saved
+            .save(true)
+            .await
+            .expect("save the value for the pinned reader");
+        let reader = fixture.raw();
+        reader
+            .execute_batch("BEGIN")
+            .expect("begin the pinned reader transaction");
+        let read = || {
+            reader
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key = ?1",
+                    [KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("read the old switch in the pinned snapshot")
+        };
+        assert_eq!(read(), "on");
+        fixture
+            .saved
+            .save(false)
+            .await
+            .expect("save off while the reader is pinned");
+        fixture
+            .saved
+            .save(false)
+            .await
+            .expect("save the equal off value while the reader is pinned");
+        assert_eq!(read(), "on");
+        assert_eq!(fixture.row(), stored("off", 2));
+        fixture.close().await;
+    }
+
+    /// The failed save is an unknown COMMIT, settled by the evidence, and it is
+    /// no success for a change or for an equal save. The repeat writes again.
+    #[tokio::test]
+    async fn a_failed_sync_at_commit_is_unknown_and_never_a_success() {
+        for enabled in [true, false] {
+            let levels = Levels::default();
+            let fail = Arc::new(AtomicBool::new(false));
+            let asks = Arc::new(AtomicUsize::new(0));
+            let asked = asks.clone();
+            let fixture = fixture_with(StorageOptions {
+                writer_commit_probe: Some(committing(levels.clone(), fail.clone())),
+                daemon_ask_probe: Some(Arc::new(move || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..Default::default()
+            });
+            fixture
+                .saved
+                .save(false)
+                .await
+                .expect("seed dispatch off before the injected COMMIT failure");
+
+            fail.store(true, Ordering::SeqCst);
+            let error = fixture
+                .saved
+                .save(enabled)
+                .await
+                .expect_err("the simulated COMMIT failure refuses the save")
+                .to_string();
+            assert!(!fail.load(Ordering::SeqCst), "the fault was not reached");
+            assert!(
+                error.contains("daemon write did not commit"),
+                "{enabled}: {error}"
+            );
+            assert!(asks.load(Ordering::SeqCst) >= 1, "{enabled}");
+            assert_eq!(fixture.row(), stored("off", 1), "{enabled}");
+            let (written, seen) = levels_of(&levels, ordinary_write(&fixture.storage)).await;
+            written.expect("ordinary write succeeds after the simulated rollback");
+            assert_eq!(seen, [NORMAL], "{enabled}");
+
+            let (saved, seen) = levels_of(&levels, fixture.saved.save(enabled)).await;
+            saved.expect("a fresh save succeeds after the simulated rollback");
+            assert_eq!(seen, [FULL], "{enabled}");
+            let expected = if enabled {
+                stored("on", 2)
+            } else {
+                stored("off", 1)
+            };
+            assert_eq!(fixture.row(), expected, "{enabled}");
+            fixture.close().await;
+        }
+    }
+
+    /// Storage whose writer refuses the statement that sets `synchronous` to
+    /// `level`.
+    fn refusing_level(level: &'static str) -> Fixture {
+        fixture_with(StorageOptions {
+            writer_setup: Some(Box::new(move |conn| {
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::Pragma {
+                        pragma_name: "synchronous",
+                        pragma_value: Some(value),
+                    } if value == level => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }))
+                .expect("install the synchronous PRAGMA refusal");
+            })),
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_level_that_cannot_be_raised_refuses_the_save_and_stores_nothing() {
+        let fixture = refusing_level("2");
+        fixture
+            .saved
+            .save(false)
+            .await
+            .expect_err("refuse the save when FULL cannot be set");
+        assert_eq!(fixture.row(), None);
+        ordinary_write(&fixture.storage)
+            .await
+            .expect("ordinary write succeeds after the FULL setup refusal");
+        fixture.close().await;
+    }
+
+    /// The row did commit, but a writer left at another level takes no further
+    /// write.
+    #[tokio::test]
+    async fn a_level_that_cannot_be_restored_fails_the_storage_closed() {
+        let fixture = refusing_level("1");
+        let error = fixture
+            .saved
+            .save(false)
+            .await
+            .expect_err("refuse the save when the prior level cannot be restored")
+            .to_string();
+        assert!(error.contains("storage_unavailable"), "{error}");
+        assert_eq!(fixture.row(), stored("off", 1));
+        let error = ordinary_write(&fixture.storage)
+            .await
+            .expect_err("the failed writer refuses ordinary writes")
+            .to_string();
+        assert!(error.contains("storage_unavailable"), "{error}");
+    }
+
     #[tokio::test]
     async fn a_damaged_row_is_refused_and_never_overwritten() {
         let fixture = fixture();
@@ -422,7 +703,8 @@ mod tests {
     }
 
     /// Each predecessor, with a hidden COMMIT and a hidden ROLLBACK. An equal
-    /// save wrote nothing, so neither is reported as a commit of it.
+    /// save leaves the row as it found it, so neither is reported as a commit
+    /// of it.
     #[tokio::test]
     async fn an_unknown_commit_is_settled_from_the_predecessor_and_successor() {
         use CommitFault::{CommittedUnknown, RolledBackUnknown};

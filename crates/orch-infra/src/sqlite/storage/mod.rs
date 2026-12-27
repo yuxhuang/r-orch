@@ -30,6 +30,7 @@ mod ports;
 mod prior_latch_tests;
 mod project_source;
 mod prune;
+pub use prune::{EventPruneAdmission, EventPrunePass, FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY};
 #[cfg(test)]
 mod prune_tests;
 mod query;
@@ -429,6 +430,7 @@ struct Shared {
     memory: SqliteMemory,
     state: FailureState,
     disk: DiskBlobStore,
+    prune_passes: prune::PrunePasses,
     retry_admission: orch_core::store::retries::stream::RetryStreamAdmission,
     restart_owner: std::sync::Weak<DataDir>,
     restart_session: Mutex<Option<orch_core::store::leases::restart::RestartSession>>,
@@ -775,6 +777,7 @@ impl SqliteStorage {
                     import_read_window: options.import_read_window,
                     disk: DiskBlobStore::open(data.root())
                         .map_err(SqliteError::EntityPublication)?,
+                    prune_passes: Default::default(),
                     retry_admission: Default::default(),
                     restart_owner: Arc::downgrade(&data),
                     restart_session: Mutex::new(None),
