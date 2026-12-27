@@ -378,6 +378,40 @@ impl SqliteStorage {
         to: &Path,
         started: impl FnOnce(&str) -> io::Result<()>,
     ) -> std::result::Result<ExportReport, Refused> {
+        self.export_job(
+            caller,
+            exclusion,
+            Some(generation),
+            || Ok(workspaces),
+            to,
+            started,
+        )
+    }
+
+    /// [`Self::export_to`] for the joined owner, with the agreed generation
+    /// from the locked data directory, as
+    /// [`Self::backup_current_generation`] takes it. `workspaces` opens the
+    /// served project's directory, and only an admitted call runs it.
+    pub fn export_current_generation(
+        &self,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+        workspaces: impl FnOnce() -> io::Result<ConfinedDir>,
+        to: &Path,
+        started: impl FnOnce(&str) -> io::Result<()>,
+    ) -> std::result::Result<ExportReport, Refused> {
+        self.export_job(caller, exclusion, None, workspaces, to, started)
+    }
+
+    fn export_job<W: std::borrow::Borrow<ConfinedDir>>(
+        &self,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+        generation: Option<&str>,
+        workspaces: impl FnOnce() -> io::Result<W>,
+        to: &Path,
+        started: impl FnOnce(&str) -> io::Result<()>,
+    ) -> std::result::Result<ExportReport, Refused> {
         // Nothing has been made while these refuse.
         let refuse = |why| Refused {
             why,
@@ -451,13 +485,35 @@ impl SqliteStorage {
             shared
                 .available()
                 .map_err(|_| refuse(ExportRefusal::Unavailable))?;
+            let stored_generation;
+            let generation = match generation {
+                Some(id) => id,
+                None => {
+                    proceed("checking the generation").map_err(step_failed)?;
+                    stored_generation = seam
+                        .reach(shared, "reading the generation")
+                        .map_err(SqliteError::Io)
+                        .and_then(|()| backup_generation(&data, &keeper))
+                        .map_err(|error| {
+                            shared.state.observe(FailureSource::Tool, &error);
+                            tracing::warn!(%error, "export could not read the stored generation");
+                            refuse(ExportRefusal::Failed)
+                        })?
+                        .ok_or_else(|| refuse(ExportRefusal::Generation))?;
+                    &stored_generation
+                }
+            };
+            let workspaces = workspaces().map_err(|error| {
+                tracing::warn!(%error, "export could not open the workspaces directory");
+                refuse(ExportRefusal::Failed)
+            })?;
             let job = Export {
                 data: &data,
                 project: &caller.project,
                 state: &shared.state,
                 exclusion,
                 generation,
-                workspaces,
+                workspaces: workspaces.borrow(),
                 destination: &destination,
                 keeper: &keeper,
                 proceed: &proceed,

@@ -3,13 +3,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
 use orch_infra::data_dir::DataDirError;
+use orch_infra::data_dir::confined::ConfinedDir;
 use orch_infra::sqlite::test_support::{hook_next_export, seed_backup_generation};
-use orch_infra::sqlite::{BackupRefusal, BackupRefused, DeletionExclusion};
+use orch_infra::sqlite::{
+    BackupRefusal, BackupRefused, DeletionExclusion, ExportBackup, ExportRefused, ExportReport,
+};
+use orch_proto::v3::db_export::{BackupState, DbExportArgs, DbExportResult};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::super::{BOUND, seed};
 use super::*;
 use crate::ops::authorization::db_backup::DbBackupBinding;
+use crate::ops::authorization::db_export::DbExportBinding;
 
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
 
@@ -686,6 +691,533 @@ fn an_unproven_removal_names_what_remains_at_both_entries() {
             (&joined, &data),
             ErrorCode::General,
         );
+        Box::pin(stop_and_reopen(runtime, &data)).await;
+        assert_no_intents(&data, &served.key).await;
+    });
+}
+
+// R80: the joined export beside the standalone one, over the same invented rows.
+
+/// An invented destination directory beside the project's data directory.
+fn destinations(root: &Path) -> std::path::PathBuf {
+    let out = root.join("out");
+    std::fs::create_dir(&out).expect("the destination directory is made");
+    out
+}
+
+/// The standalone export of `alone`, on its own blocking thread. With
+/// `stored_generation` it reads the stored one, as the joined entry does.
+fn start_export(
+    alone: &Alone,
+    to: std::path::PathBuf,
+    stored_generation: bool,
+) -> tokio::task::JoinHandle<Result<ExportReport, ExportRefused>> {
+    let storage = alone.storage.clone();
+    let caller = alone.caller.clone();
+    let exclusion = alone.exclusion.clone();
+    let state = alone._root.path().join(".orchestry");
+    tokio::task::spawn_blocking(move || {
+        let workspaces = move || ConfinedDir::open(&state).map_err(io::Error::other);
+        if stored_generation {
+            storage.export_current_generation(caller, &exclusion, workspaces, &to, |_| Ok(()))
+        } else {
+            let workspaces = workspaces().expect("the project directory opens");
+            storage.export_to(caller, &exclusion, GENERATION, &workspaces, &to, |_| Ok(()))
+        }
+    })
+}
+
+/// The admitted owner's export through the binding, to `to`, over the joined
+/// owner's `export`.
+async fn export_joined<F>(
+    project: &str,
+    to: &Path,
+    export: impl FnOnce(Caller, std::path::PathBuf) -> F,
+) -> Result<DbExportResult, ErrorBody>
+where
+    F: Future<Output = Result<Result<ExportReport, ExportRefused>, NativeReadError>>,
+{
+    let connection = session(CallerKind::Cli, SessionMode::Normal);
+    DbExportBinding::local_owner(&connection, project)
+        .run(project, &connection, &arguments(to), export)
+        .await
+}
+
+fn arguments(to: &Path) -> DbExportArgs {
+    serde_json::from_value(json!({"to": to.to_str().expect("an invented UTF-8 path")}))
+        .expect("an absolute destination with a file name")
+}
+
+/// As [`assert_same_answer`], for a refused export.
+fn assert_same_export_answer(
+    (standalone, alone): (&ExportRefused, &Path),
+    (joined, data): (&ErrorBody, &Path),
+    code: ErrorCode,
+) {
+    let why = standalone.why.to_string();
+    let (message, execution) = if standalone.backup_removed {
+        assert!(backups(alone).is_empty());
+        assert!(backups(data).is_empty());
+        (why, Execution::NotExecuted)
+    } else {
+        let left = standalone
+            .backup_name
+            .as_deref()
+            .expect("the remaining directory is named");
+        assert_eq!(backups(alone), [alone.join("backups").join(left)]);
+        let kept = backups(data);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let kept = kept[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("a generated name");
+        for name in [left, kept] {
+            assert!(name.ends_with(&format!("-g{GENERATION}-export")), "{name}");
+        }
+        (
+            format!("{why}; removal of backups/{kept} is unconfirmed"),
+            Execution::Unknown,
+        )
+    };
+    assert_eq!(
+        (joined.code, joined.execution, joined.message.as_str()),
+        (code, execution, message.as_str())
+    );
+}
+
+#[test]
+fn joined_export_settles_as_the_standalone_one_and_keeps_a_dropped_reply() {
+    within(|| async {
+        let alone = Box::pin(Alone::new()).await;
+        let to = destinations(alone._root.path()).join("export.tar");
+        let standalone = start_export(&alone, to, false)
+            .await
+            .expect("the standalone export returns")
+            .expect("the standalone export completes");
+        alone.close().await;
+
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let out = destinations(root.path());
+        let runtime = Box::pin(start(root.path(), &data, &served)).await;
+        for (kind, mode) in [
+            (CallerKind::Cli, SessionMode::ReadOnly),
+            (CallerKind::Mcp, SessionMode::AllowDestructive),
+            (CallerKind::Tui, SessionMode::Normal),
+            (CallerKind::Web, SessionMode::Normal),
+            (CallerKind::Agent, SessionMode::Normal),
+        ] {
+            let requested = session(kind, mode);
+            assert_error(
+                DbExportBinding::local_owner(&requested, &served.key)
+                    .run(
+                        &served.key,
+                        &requested,
+                        &arguments(&out.join("refused.tar")),
+                        |_, _| async { panic!("a refused caller reached the export supplier") },
+                    )
+                    .await,
+                ErrorCode::NotPermitted,
+            );
+        }
+        assert!(backups(&data).is_empty());
+        assert!(!out.join("refused.tar").exists());
+
+        let first = out.join("first.tar");
+        let result = Box::pin(export_joined(&served.key, &first, |caller, to| {
+            runtime.export_archive(caller, to, |_| Ok(()))
+        }))
+        .await
+        .expect("the local owner is admitted");
+        assert_eq!(
+            result.bytes,
+            std::fs::metadata(&first)
+                .expect("the archive is there")
+                .len()
+        );
+        // The names, the time and the digest differ; the settlement does not.
+        assert_eq!(
+            matches!(standalone.backup, ExportBackup::Removed),
+            matches!(result.backup, BackupState::Removed { .. })
+        );
+
+        let dropped = out.join("dropped.tar");
+        drop(runtime.export_archive(owner(&served.key), dropped.clone(), |_| Ok(())));
+        while !dropped.exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // The dropped call holds the turn until it has settled.
+        let next = out.join("next.tar");
+        loop {
+            match Box::pin(export_joined(&served.key, &next, |caller, to| {
+                runtime.export_archive(caller, to, |_| Ok(()))
+            }))
+            .await
+            {
+                Ok(_) => break,
+                Err(error) if error.code == ErrorCode::Overloaded => {
+                    assert_eq!(error.execution, Execution::NotExecuted);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => panic!("unexpected export refusal: {error:?}"),
+            }
+        }
+        Box::pin(stop_and_reopen(runtime, &data)).await;
+        Box::pin(inspect(
+            &data,
+            owner(&served.key),
+            "Synthetic session task",
+            1,
+        ))
+        .await;
+        assert_no_intents(&data, &served.key).await;
+    });
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Unexportable {
+    NoGeneration,
+    OtherGeneration,
+    SecondProject,
+    NameTaken,
+    InsideData,
+    NoParent,
+}
+
+/// Three cases to a test: each builds a joined runtime under the one bound.
+fn assert_export_refused_alike(cases: [Unexportable; 3]) {
+    within(move || async move {
+        for case in cases {
+            let (root, served) = project();
+            let data = root.path().join("data");
+            if !matches!(case, Unexportable::NoGeneration) {
+                let foreign = matches!(case, Unexportable::SecondProject);
+                seed_generation(&root, &served.key, foreign).await;
+            }
+            if matches!(case, Unexportable::OtherGeneration) {
+                std::fs::write(data.join("generation"), b"Ab_-0Ab_-0Ab_-0Ab_-0y")
+                    .expect("the disagreeing generation file is written");
+            }
+            let out = destinations(root.path());
+            let to = match case {
+                Unexportable::InsideData => data.join("export.tar"),
+                Unexportable::NoParent => out.join("absent/export.tar"),
+                _ => out.join("export.tar"),
+            };
+            if matches!(case, Unexportable::NameTaken) {
+                std::fs::write(&to, b"the owner's own file").expect("the name is taken");
+            }
+
+            // The same rows, file and destination, first under a storage of its
+            // own that reads the stored generation.
+            let storage = open_storage(&data);
+            let state = root.path().join(".orchestry");
+            let standalone = storage
+                .export_current_generation(
+                    owner(&served.key),
+                    &DeletionExclusion::default(),
+                    move || ConfinedDir::open(&state).map_err(io::Error::other),
+                    &to,
+                    |_| Ok(()),
+                )
+                .expect_err("the standalone entry refuses");
+            storage
+                .close()
+                .await
+                .expect("the standalone storage closes");
+
+            let runtime = Box::pin(start(root.path(), &data, &served)).await;
+            let error = Box::pin(export_joined(&served.key, &to, |caller, to| {
+                runtime.export_archive(caller, to, |_| Ok(()))
+            }))
+            .await
+            .expect_err("the joined entry refuses");
+            let code = match case {
+                Unexportable::NameTaken | Unexportable::InsideData | Unexportable::NoParent => {
+                    ErrorCode::InvalidArguments
+                }
+                _ => ErrorCode::General,
+            };
+            assert_same_export_answer((&standalone, &data), (&error, &data), code);
+            assert_eq!(
+                to.exists(),
+                matches!(case, Unexportable::NameTaken),
+                "{case:?}"
+            );
+            Box::pin(stop_and_reopen(runtime, &data)).await;
+            Box::pin(inspect(
+                &data,
+                owner(&served.key),
+                "Synthetic session task",
+                1,
+            ))
+            .await;
+            assert_no_intents(&data, &served.key).await;
+        }
+    });
+}
+
+#[test]
+fn joined_export_refuses_an_unproven_source_as_the_standalone_entry_does() {
+    assert_export_refused_alike([
+        Unexportable::NoGeneration,
+        Unexportable::OtherGeneration,
+        Unexportable::SecondProject,
+    ]);
+}
+
+#[test]
+fn joined_export_refuses_a_bad_destination_as_the_standalone_entry_does() {
+    assert_export_refused_alike([
+        Unexportable::NameTaken,
+        Unexportable::InsideData,
+        Unexportable::NoParent,
+    ]);
+}
+
+#[test]
+fn a_backup_and_an_export_take_one_turn() {
+    within(|| async {
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let out = destinations(root.path());
+        let runtime = Box::pin(start(root.path(), &data, &served)).await;
+
+        let (mut at, release) = hold_at(&data, "keeper ready", false, Meets::default());
+        let held = tokio::spawn(runtime.back_up(owner(&served.key)));
+        at.recv().await.expect("the joined backup is held");
+        let busy = Box::pin(export_joined(
+            &served.key,
+            &out.join("one.tar"),
+            |caller, to| runtime.export_archive(caller, to, |_| Ok(())),
+        ))
+        .await
+        .expect_err("one copy at a time");
+        assert_eq!(
+            (busy.code, busy.execution, busy.message.as_str()),
+            (
+                ErrorCode::Overloaded,
+                Execution::NotExecuted,
+                "export refused: another backup or export is in progress"
+            )
+        );
+        release.send(()).expect("the backup goes on");
+        held.await
+            .expect("the backup returns")
+            .expect("the runtime keeps its reply")
+            .expect("the backup completes");
+
+        let (mut at, release) = hold_at(&data, "keeper ready", false, Meets::default());
+        let held =
+            tokio::spawn(
+                runtime.export_archive(owner(&served.key), out.join("two.tar"), |_| Ok(())),
+            );
+        at.recv().await.expect("the joined export is held");
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let busy = DbBackupBinding::local_owner(&connection, &served.key)
+            .run(&served.key, &connection, |caller| runtime.back_up(caller))
+            .await
+            .expect_err("one copy at a time");
+        assert_eq!(
+            (busy.code, busy.execution),
+            (ErrorCode::Overloaded, Execution::NotExecuted)
+        );
+        release.send(()).expect("the export goes on");
+        held.await
+            .expect("the export returns")
+            .expect("the runtime keeps its reply")
+            .expect("the export completes");
+        Box::pin(stop_and_reopen(runtime, &data)).await;
+        assert_no_intents(&data, &served.key).await;
+    });
+}
+
+#[test]
+fn a_sealed_export_is_refused_alike_at_both_entries() {
+    within(|| async {
+        let alone = Box::pin(Alone::new()).await;
+        let to = destinations(alone._root.path()).join("export.tar");
+        alone.storage.seal_backup_export();
+        let standalone = start_export(&alone, to, false)
+            .await
+            .expect("the standalone export returns")
+            .expect_err("the stop has begun");
+
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let to = destinations(root.path()).join("export.tar");
+        let runtime = Box::pin(start(root.path(), &data, &served)).await;
+        assert!(
+            Box::pin(runtime.shutdown())
+                .await
+                .workspace_outstanding
+                .is_empty()
+        );
+        let joined = Box::pin(export_joined(&served.key, &to, |caller, to| {
+            runtime.export_archive(caller, to, |_| Ok(()))
+        }))
+        .await
+        .expect_err("the stop has begun");
+        assert_same_export_answer(
+            (&standalone, &alone.data),
+            (&joined, &data),
+            ErrorCode::ShuttingDown,
+        );
+        assert!(!to.exists());
+        alone.close().await;
+        Box::pin(stop_and_reopen(runtime, &data)).await;
+        assert_no_intents(&data, &served.key).await;
+    });
+}
+
+/// As [`a_stop_overtakes_an_admitted_backup`], for an export.
+fn a_stop_overtakes_an_admitted_export(point: &'static str, meets: Meets) {
+    let code = match meets.loss {
+        Loss::Nothing => ErrorCode::ShuttingDown,
+        Loss::Latch | Loss::Memory => ErrorCode::StorageUnavailable,
+    };
+    within(move || async move {
+        let alone = Box::pin(Alone::new()).await;
+        let to = destinations(alone._root.path()).join("export.tar");
+        let (mut at, release) = hold_at(&alone.data, point, true, meets);
+        let call = start_export(&alone, to, true);
+        at.recv().await.expect("the standalone export is held");
+        let storage = alone.storage.clone();
+        let close = tokio::spawn(async move { storage.close().await });
+        at.recv().await.expect("the standalone close begins");
+        release.send(()).expect("the standalone export goes on");
+        let standalone = call
+            .await
+            .expect("the standalone export returns")
+            .expect_err("the stop has begun");
+        close
+            .await
+            .expect("the standalone close returns")
+            .expect("the standalone storage closes");
+
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let to = destinations(root.path()).join("export.tar");
+        let runtime = Box::pin(start(root.path(), &data, &served)).await;
+        let (mut at, release) = hold_at(&data, point, true, meets);
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let binding = DbExportBinding::local_owner(&connection, &served.key);
+        let args = arguments(&to);
+        // The stop consumes the runtime, so the supplier hands it back once it
+        // has admitted the export.
+        let (hand_back, handed) = std::sync::mpsc::channel();
+        let reply = binding.run(&served.key, &connection, &args, move |caller, to| {
+            let export = runtime.export_archive(caller, to, |_| Ok(()));
+            assert!(
+                hand_back.send(runtime).is_ok(),
+                "the test takes the runtime back"
+            );
+            export
+        });
+        let stopping = async {
+            at.recv().await.expect("the joined export is held");
+            let runtime = handed.try_recv().expect("the supplier handed it back");
+            let mut stop = runtime.stop();
+            tokio::select! {
+                told = at.recv() => told.expect("the joined close begins"),
+                _ = stop.wait() => panic!("the stop ended over a held export"),
+            }
+            assert!(matches!(
+                DataDir::acquire(&data, &holder()),
+                Err(DataDirError::Held(_))
+            ));
+            release.send(()).expect("the joined export goes on");
+            let outcome = stop
+                .wait()
+                .await
+                .as_ref()
+                .expect("the joined stop succeeds");
+            assert!(outcome.workspace_outstanding.is_empty());
+        };
+        let (joined, ()) = tokio::join!(reply, stopping);
+        let joined = joined.expect_err("the stop has begun");
+        assert_same_export_answer((&standalone, &alone.data), (&joined, &data), code);
+        assert!(!to.exists());
+        Box::pin(inspect(
+            &data,
+            owner(&served.key),
+            "Synthetic session task",
+            1,
+        ))
+        .await;
+        assert_no_intents(&data, &served.key).await;
+    });
+}
+
+#[test]
+fn a_stop_before_the_keeper_setup_stops_the_admitted_export_at_both_entries() {
+    a_stop_overtakes_an_admitted_export("admitted", Meets::default());
+}
+
+#[test]
+fn a_stop_after_the_keeper_setup_stops_the_admitted_export_at_both_entries() {
+    a_stop_overtakes_an_admitted_export("keeper ready", Meets::default());
+}
+
+#[test]
+fn the_export_generation_check_answers_a_stop_and_a_loss_alike_at_both_entries() {
+    for loss in [Loss::Nothing, Loss::Latch, Loss::Memory] {
+        a_stop_overtakes_an_admitted_export("reading the generation", Meets { loss, fails: true });
+    }
+}
+
+#[test]
+fn an_unproven_export_removal_names_what_remains_at_both_entries() {
+    // Fails the copy where its directory can no longer be removed.
+    let keep = |data: &Path| {
+        let backups = data.join("backups");
+        hook_next_export(data, move |seen| {
+            if seen.at != "publishing the backup" {
+                return Ok(());
+            }
+            std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o500))?;
+            Err(io::Error::other("synthetic failure"))
+        })
+        .expect("the next export is hooked");
+    };
+    let restore = |data: &Path| {
+        std::fs::set_permissions(data.join("backups"), std::fs::Permissions::from_mode(0o700))
+            .expect("the backups directory is writable again");
+    };
+    within(move || async move {
+        let alone = Box::pin(Alone::new()).await;
+        let to = destinations(alone._root.path()).join("export.tar");
+        keep(&alone.data);
+        let standalone = start_export(&alone, to, false)
+            .await
+            .expect("the standalone export returns");
+        restore(&alone.data);
+        let standalone = standalone.expect_err("the copy fails");
+        assert!(!standalone.backup_removed, "{standalone:?}");
+        alone.close().await;
+
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let to = destinations(root.path()).join("export.tar");
+        let runtime = Box::pin(start(root.path(), &data, &served)).await;
+        keep(&data);
+        let joined = Box::pin(export_joined(&served.key, &to, |caller, to| {
+            runtime.export_archive(caller, to, |_| Ok(()))
+        }))
+        .await;
+        restore(&data);
+        let joined = joined.expect_err("the copy fails");
+        assert_same_export_answer(
+            (&standalone, &alone.data),
+            (&joined, &data),
+            ErrorCode::General,
+        );
+        assert!(!to.exists());
         Box::pin(stop_and_reopen(runtime, &data)).await;
         assert_no_intents(&data, &served.key).await;
     });

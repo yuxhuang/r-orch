@@ -85,6 +85,20 @@ impl Runtime {
             .map(|(_, collector)| collector.share())
     }
 
+    /// Find output for this exact lease without scanning other executions.
+    pub(in crate::orchestrator::lifecycle_v2) fn agent_stop_collector(
+        &self,
+        lease: &Lease,
+    ) -> Option<Collector> {
+        let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        cancels
+            .get(&lease.task)
+            .and_then(|control| control.retained())
+            .filter(|(held, _)| same_lease(held, lease))
+            .map(|(_, collector)| collector)
+            .or_else(|| self.left_run(lease))
+    }
+
     /// Registered and left runs, the registered ones first, read under the
     /// registry's lock.
     pub(in crate::orchestrator::lifecycle_v2) fn retained_runs(&self) -> Vec<(Lease, Collector)> {

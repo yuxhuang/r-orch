@@ -3757,6 +3757,28 @@ fn stored_error(family: Family, form: i64, error: NativeError) -> NativeError {
         other => other,
     }
 }
+/// Check the indexed status projection without hydrating historical runs.
+pub(super) fn has_other_unfinished_run(
+    tx: &Transaction<'_>,
+    project: &str,
+    agent: &str,
+    except_run: Option<&str>,
+) -> super::Result<bool> {
+    let (agent_form, agent_key) = key(agent);
+    let run = except_run.map(key);
+    let run_form = run.as_ref().map(|(form, _)| *form);
+    let run_key = run.as_ref().map(|(_, key)| key.as_str());
+    Ok(tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM runs INDEXED BY runs_by_agent
+            WHERE project_id = ?1 AND agent_id_form = ?2 AND agent_id = ?3
+              AND status NOT IN ('succeeded', 'failed', 'timed_out', 'cancelled')
+              AND (?4 IS NULL OR id_form <> ?4 OR id <> ?5)
+        )",
+        rusqlite::params![project, agent_form, agent_key, run_form, run_key],
+        |row| row.get(0),
+    )?)
+}
 fn key(id: &str) -> (i64, String) {
     if id.len() <= INLINE_TEXT_MAX_BYTES {
         (0, id.into())

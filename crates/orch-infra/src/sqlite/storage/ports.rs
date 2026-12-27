@@ -150,6 +150,43 @@ impl IntentWrite for Unit<'_, '_> {
     }
 }
 use orch_core::store::leases::*;
+impl SqliteStorage {
+    /// Read the projected execution and its exact rows in one short snapshot.
+    /// Drop the snapshot before the caller can settle retained output.
+    pub async fn agent_stop_snapshot(
+        &self,
+        caller: Caller,
+        agent: String,
+    ) -> store::Result<Option<(Lease, [Option<Record>; 3])>> {
+        use super::super::entity_router::Family;
+
+        self.snapshot(caller)
+            .await?
+            .call(move |view| {
+                let lease = view.router.get_agent_lease(&agent)?;
+                let conflict = view.router.has_other_unfinished_run(
+                    &agent,
+                    lease.as_ref().map(|lease| lease.run.as_str()),
+                )?;
+                if conflict {
+                    return Err(StoreError::StaleEpoch.into());
+                }
+                match lease {
+                    Some(lease) => {
+                        let records = [
+                            view.router.get(Family::Task, &lease.task)?,
+                            view.router.get(Family::Run, &lease.run)?,
+                            view.router.get(Family::Agent, &agent)?,
+                        ];
+                        Ok(Some((lease, records)))
+                    }
+                    None => Ok(None),
+                }
+            })
+            .await
+    }
+}
+
 #[async_trait]
 impl LeaseRead for Snapshot {
     async fn read_peer_reservation(

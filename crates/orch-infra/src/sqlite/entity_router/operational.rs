@@ -48,6 +48,20 @@ impl EntityRead<'_, '_> {
     pub(in crate::sqlite) fn get_agent_lease(&self, agent: &str) -> Result<Option<Lease>> {
         self.operation(|| leases::get_agent_lease(self.tx, self.caller, agent).map_err(Into::into))
     }
+    pub(in crate::sqlite) fn has_other_unfinished_run(
+        &self,
+        agent: &str,
+        except_run: Option<&str>,
+    ) -> Result<bool> {
+        self.operation(|| {
+            super::super::agent_team_run::has_other_unfinished_run(
+                self.tx,
+                &self.caller.project,
+                agent,
+                except_run,
+            )
+        })
+    }
     pub(in crate::sqlite) fn list_leases(&self) -> Result<Vec<Lease>> {
         self.operation(|| leases::list_leases(self.tx, self.caller).map_err(Into::into))
     }
@@ -161,6 +175,14 @@ impl EntityWrite<'_, '_> {
     pub(in crate::sqlite) fn get_agent_lease(&self, agent: &str) -> Result<Option<Lease>> {
         self.ensure_committable()?;
         self.read.get_agent_lease(agent)
+    }
+    pub(in crate::sqlite) fn has_other_unfinished_run(
+        &self,
+        agent: &str,
+        except_run: Option<&str>,
+    ) -> Result<bool> {
+        self.ensure_committable()?;
+        self.read.has_other_unfinished_run(agent, except_run)
     }
     pub(in crate::sqlite) fn list_leases(&self) -> Result<Vec<Lease>> {
         self.ensure_committable()?;

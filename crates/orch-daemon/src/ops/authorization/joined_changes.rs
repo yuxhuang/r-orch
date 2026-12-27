@@ -131,6 +131,53 @@ impl AdmittedChange {
         diagnosed(outcome, detail.try_recv().ok())
     }
 
+    /// Inactive owner stop. Peer addresses are held for their own route.
+    pub(super) async fn run_agent_stop<F>(
+        self,
+        stop: impl FnOnce(Caller, String, WriteWork) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let orch_proto::ops::Request::AgentStop(args) = &self.request.req else {
+            return Err(refuse("this operation is not agent.stop"));
+        };
+        if args.id.contains('@') {
+            return Err(refuse("peer agent stop is unavailable"));
+        }
+
+        let agent = args.id.to_string();
+        let (unverified, mut detail) = tokio::sync::oneshot::channel();
+        let result = self
+            .run(
+                |caller, work| async move {
+                    let result = stop(caller, agent, work).await;
+                    let error = match &result {
+                        Err(NativeReadError::Store(error)) => Some(error),
+                        Ok(attempt) => attempt.result.as_ref().err(),
+                        _ => None,
+                    };
+                    if matches!(error, Some(store::StoreError::Backend(
+                        orch_core::Error::Domain(orch_domain::DomainError::Other(message))
+                    )) if message == NativeReadError::AGENT_STOP_UNVERIFIED)
+                    {
+                        let _ = unverified.send(());
+                    }
+                    result
+                },
+                |_| Ok("null".to_owned()),
+            )
+            .await;
+        match result {
+            Err(_) if detail.try_recv().is_ok() => Err(ErrorBody::new(
+                ErrorCode::General,
+                NativeReadError::AGENT_STOP_UNVERIFIED,
+                Execution::Unknown,
+            )),
+            result => result,
+        }
+    }
+
     /// The trusted handler supplies its one unit of work. The joined owner
     /// returns settlement evidence through the same executor as other writes.
     pub(super) async fn run<F>(

@@ -902,3 +902,814 @@ fn owner_inline_definitions_keep_digest_and_replay_semantics_for_update_and_patc
         fixture.finish(&patch_result).await;
     });
 }
+
+mod controls {
+    use super::*;
+    use orch_core::store::events::EventGap;
+    use orch_core::store::leases::{ClaimOutcome, NewLease};
+    use orch_domain::{AgentStatus, Run, RunStatus};
+    use orch_infra::data_dir::confined::ConfinedDir;
+    use orch_infra::data_dir::spool::{FinishPolicy, FinishRecordV2, FinishSpool, FinishUsage};
+
+    const AGENT: &str = "agt_busy";
+    const RUN: &str = "run_stop";
+    const DEPENDENT: &str = "tsk_dependent";
+    const AT: &str = "2026-01-01T00:00:00.000Z";
+    /// Output lines that a parked finish knows were never stored.
+    const LOST: EventGap = EventGap {
+        after_seq: 0,
+        dropped: 3,
+    };
+
+    struct NoProcesses;
+
+    #[async_trait::async_trait]
+    impl orch_core::process::ProcessManager for NoProcesses {
+        fn is_alive(&self, _: u32) -> bool {
+            panic!("agent.stop must not probe an unverified process");
+        }
+
+        fn kill(&self, _: u32, _: orch_core::process::Signal) {
+            panic!("agent.stop must not signal an unverified process");
+        }
+
+        async fn kill_with_grace(&self, _: u32, _: Duration) {
+            panic!("agent.stop must not signal an unverified process");
+        }
+
+        fn spawn(
+            &self,
+            _: &str,
+            _: &[String],
+            _: orch_core::process::SpawnOptions,
+        ) -> orch_core::Result<orch_core::process::SpawnedChild> {
+            panic!("agent.stop must not start a process");
+        }
+    }
+
+    async fn standalone(root: &Path) -> crate::ops::ServiceHandler {
+        let paths = Paths::new(root);
+        std::fs::create_dir(paths.root()).expect("initialize the standalone fixture");
+        std::fs::write(paths.config_path(), "peer:\n  name: synthetic-stop\n")
+            .expect("seed the fixture peer name without a hostname probe");
+        let engine = Arc::new(
+            orch_engine::build_full_with_processes(
+                root,
+                orch_engine::EngineSeams {
+                    global_config_path: Some(root.join("global.yml")),
+                    claude_prompt_directory: Some(root.join("claude-prompts")),
+                    ..Default::default()
+                },
+                Default::default(),
+                Arc::new(NoProcesses),
+            )
+            .await
+            .expect("build the standalone fixture with a fake process port"),
+        );
+        engine.orchestrator.enable_daemon_mode();
+        let coordinator = Arc::new(crate::coordinator::ProjectCoordinator::new(
+            engine.events.operation_boundary(),
+        ));
+        crate::ops::ServiceHandler::new(engine, coordinator)
+    }
+
+    fn frame(agent: &str) -> RequestFrame3 {
+        registry::registry_frame("agent.stop", json!({"id": agent}), true)
+    }
+
+    fn run(id: &str, status: RunStatus, started_at: &str) -> Run {
+        Run {
+            id: id.into(),
+            task_id: EDIT_TASK.into(),
+            agent_id: AGENT.into(),
+            status,
+            started_at: started_at.into(),
+            finished_at: matches!(status, RunStatus::Succeeded).then(|| started_at.to_owned()),
+            attempt: 1,
+            workspace_path: String::new(),
+            prompt: String::new(),
+            pid: None,
+            process_start: None,
+            error: None,
+            error_kind: None,
+            tokens: None,
+        }
+    }
+
+    async fn seed_execution(fixture: &LocalFixture, leased: bool, unverified: bool) {
+        let caller = owner(&fixture.served.key);
+        let result = fixture
+            .runtime
+            .write(
+                caller,
+                Box::new(move |unit| {
+                    unit.create(Entity::Run(Box::new(run(RUN, RunStatus::Preparing, AT))))?;
+                    if !leased {
+                        for (id, at) in [
+                            ("run_newer1", "2026-01-02T00:00:00.000Z"),
+                            ("run_newer2", "2026-01-03T00:00:00.000Z"),
+                        ] {
+                            unit.create(Entity::Run(Box::new(run(id, RunStatus::Succeeded, at))))?;
+                        }
+                        return Ok(());
+                    }
+                    let task = unit
+                        .get(EntityKind::Task, EDIT_TASK)?
+                        .expect("the fixture task exists");
+                    let Entity::Task(mut entity) = task.entity else {
+                        panic!("expected a task")
+                    };
+                    entity.status = TaskStatus::InProgress;
+                    // What a claim records, and a replayed finish checks.
+                    entity.assignee = Some(AGENT.into());
+                    entity.attempts = 1;
+                    if unverified {
+                        entity.labels.push("remote-ctl:synthetic".into());
+                    }
+                    unit.update(Entity::Task(entity), task.revision)?;
+                    let agent = unit
+                        .get(EntityKind::Agent, AGENT)?
+                        .expect("the fixture agent exists");
+                    let Entity::Agent(mut entity) = agent.entity else {
+                        panic!("expected an agent")
+                    };
+                    entity.current_task = Some(EDIT_TASK.into());
+                    unit.update(Entity::Agent(entity), agent.revision)?;
+                    assert!(matches!(
+                        unit.claim_lease(
+                            &NewLease {
+                                task: EDIT_TASK.into(),
+                                agent: AGENT.into(),
+                                run: RUN.into()
+                            },
+                            NOW
+                        )?,
+                        ClaimOutcome::Granted(_)
+                    ));
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("the seed write has a receipt");
+        result.result.expect("the execution fixture was stored");
+    }
+
+    async fn inventory(
+        fixture: &LocalFixture,
+    ) -> (Vec<store::Record>, Vec<Lease>, Vec<store::intents::Intent>) {
+        fixture
+            .runtime
+            .read(owner(&fixture.served.key), |view| {
+                Box::pin(async move {
+                    let mut records = Vec::new();
+                    for (kind, id) in [
+                        (EntityKind::Task, EDIT_TASK),
+                        (EntityKind::Agent, AGENT),
+                        (EntityKind::Agent, "agt_idle"),
+                        (EntityKind::Run, RUN),
+                    ] {
+                        records.extend(view.get(kind, id).await.expect("read fixture row"));
+                    }
+                    (
+                        records,
+                        view.read_leases().await.expect("read fixture leases"),
+                        view.read_pending_intents(0, 10)
+                            .await
+                            .expect("read fixture intents"),
+                    )
+                })
+            })
+            .await
+            .expect("the fixture snapshot opens")
+    }
+
+    async fn stop(fixture: &LocalFixture, agent: &str) -> Result<Executed, ErrorBody> {
+        fixture
+            .admit(&frame(agent))
+            .run_agent_stop(|caller, agent, work| fixture.runtime.stop_agent(caller, agent, work))
+            .await
+    }
+
+    async fn dependent(fixture: &LocalFixture) -> store::Record {
+        fixture
+            .runtime
+            .read(owner(&fixture.served.key), |view| {
+                Box::pin(async move {
+                    view.get(EntityKind::Task, DEPENDENT)
+                        .await
+                        .expect("read the dependent row")
+                })
+            })
+            .await
+            .expect("the fixture snapshot opens")
+            .expect("the dependent task exists")
+    }
+
+    /// A task that waits on the one being stopped.
+    async fn seed_dependent(fixture: &LocalFixture) -> store::Record {
+        let mut row = seed_task("Dependent task");
+        row["id"] = json!(DEPENDENT);
+        row["depends_on"] = json!([EDIT_TASK]);
+        let task: Task = serde_json::from_value(row).expect("the dependent task is valid");
+        fixture
+            .runtime
+            .write(
+                owner(&fixture.served.key),
+                Box::new(move |unit| {
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("the dependent write has a receipt")
+            .result
+            .expect("the dependent task was stored");
+        dependent(fixture).await
+    }
+
+    /// A finish left parked as its owner leaves one: durable under `run`'s
+    /// name, with the lines that it could not store recorded as a gap.
+    fn park_finish(
+        fixture: &LocalFixture,
+        lease: &Lease,
+        run: &str,
+    ) -> (FinishSpool, FinishRecordV2) {
+        let directory = ConfinedDir::open(&fixture.data).expect("open the fixture data directory");
+        let spool = FinishSpool::open(&directory).expect("open the fixture finish spool");
+        let record = FinishRecordV2 {
+            project: fixture.served.key.clone(),
+            run: run.into(),
+            task: lease.task.clone(),
+            agent: lease.agent.clone(),
+            lineage: lease.lineage.clone(),
+            epoch: lease.epoch,
+            status: RunStatus::Cancelled,
+            finished_at: AT.into(),
+            result: None,
+            error: None,
+            error_kind: None,
+            tokens: None,
+            usage: FinishUsage::default(),
+            last_event_number: Some(LOST.dropped),
+            event_gaps: vec![(LOST.after_seq, LOST.dropped)],
+            policy: FinishPolicy {
+                attempt: 1,
+                max_attempts: 3,
+                task_autonomous: false,
+                remote_controlled: false,
+                approval_policy: None,
+                completion_override: None,
+                local_accounting: false,
+                runtime_ms: 0,
+                remove_workspace: false,
+                now_ms: NOW,
+                retry: None,
+            },
+        };
+        spool.write_checked(&record).expect("park the finish");
+        (spool, record)
+    }
+
+    /// The standalone daemon's one agent.stop refusal, taken from a reservation
+    /// that it cannot verify and leaves in place.
+    async fn served_refusal(connection: &OpContext, task: &Task) -> ErrorBody {
+        let root = tempfile::tempdir().expect("an invented standalone project");
+        let legacy = Box::pin(standalone(root.path())).await;
+        let mut task = task.clone();
+        task.labels.push("remote-ctl:synthetic".into());
+        legacy
+            .engine
+            .tasks
+            .save(&task)
+            .await
+            .expect("seed the legacy task");
+        let mut state = orch_domain::OrchestratorState::default();
+        state.running.insert(
+            EDIT_TASK.into(),
+            orch_domain::RunningEntry {
+                task_id: EDIT_TASK.into(),
+                run_id: RUN.into(),
+                agent_id: AGENT.into(),
+                pid: 0,
+                started_at: AT.into(),
+                last_event_at: AT.into(),
+                remote: None,
+            },
+        );
+        legacy
+            .engine
+            .state
+            .write(&state)
+            .await
+            .expect("seed an unverified legacy reservation");
+        let orch_proto::ops::Request::AgentStop(args) = frame(AGENT).req else {
+            panic!("expected the stop request");
+        };
+        let refusal = legacy
+            .agent_stop(connection, args)
+            .await
+            .expect_err("legacy refuses ownership");
+        assert_eq!(
+            legacy
+                .engine
+                .state
+                .read()
+                .await
+                .expect("read the reservation"),
+            state
+        );
+        refusal
+    }
+
+    #[test]
+    fn agent_stop_refuses_a_parked_finish_and_keeps_its_lease_and_gap() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, false).await;
+            let waiting = seed_dependent(&fixture).await;
+            let before = inventory(&fixture).await;
+            let (spool, parked) = park_finish(&fixture, &before.1[0], RUN);
+            let Entity::Task(task) = &before.0[0].entity else {
+                panic!("expected a task")
+            };
+            let standalone_answer = Box::pin(served_refusal(&fixture.connection, task)).await;
+            let joined = stop(&fixture, AGENT)
+                .await
+                .expect_err("a parked finish keeps the reservation");
+            assert_eq!(joined, standalone_answer);
+            assert_eq!(inventory(&fixture).await, before);
+            assert_eq!(dependent(&fixture).await, waiting);
+            assert!(
+                spool
+                    .select_exact(&parked)
+                    .expect("read the parked finish")
+                    .is_some()
+            );
+
+            // The next daemon replays the finish under the lease the stop left,
+            // and stores the gap only because that lease still stands.
+            let LocalFixture {
+                root,
+                data,
+                served,
+                runtime,
+                ..
+            } = fixture;
+            stop_and_reopen(runtime, &data).await;
+            let later = Box::pin(NativeRuntime::build(
+                root.path().to_path_buf(),
+                Arc::new(DataDir::acquire(&data, &holder()).expect("the directory is free")),
+                owner(&served.key),
+                root.path().join("unused-held-image"),
+                orch_infra::process::EnvSnapshot {
+                    base: vec![("HOME".into(), root.path().as_os_str().into())],
+                    forced: vec![],
+                },
+                orch_engine::EngineSeams {
+                    global_config_path: Some(root.path().join("global.yml")),
+                    claude_prompt_directory: Some(root.path().join("claude-prompts")),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .expect("a later owner opens the same fixture");
+            let (gaps, leases) = later
+                .read(owner(&served.key), |view| {
+                    Box::pin(async move {
+                        (
+                            view.read_event_gaps(RUN).await.expect("read the run gaps"),
+                            view.read_leases().await.expect("read fixture leases"),
+                        )
+                    })
+                })
+                .await
+                .expect("the fixture snapshot opens");
+            assert_eq!(gaps, vec![LOST]);
+            assert!(leases.is_empty());
+            assert!(
+                spool
+                    .select_exact(&parked)
+                    .expect("look for the applied finish")
+                    .is_none()
+            );
+            stop_and_reopen(later, &data).await;
+        });
+    }
+
+    #[test]
+    fn agent_stop_refuses_unreadable_finish_custody() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, false).await;
+            let before = inventory(&fixture).await;
+            park_finish(&fixture, &before.1[0], RUN);
+            let mut damaged = 0;
+            for entry in std::fs::read_dir(fixture.data.join("spool/finish"))
+                .expect("list the fixture spool")
+            {
+                std::fs::write(entry.expect("a spool entry").path(), b"not a finish")
+                    .expect("damage the parked finish");
+                damaged += 1;
+            }
+            assert_eq!(damaged, 1);
+            let joined = stop(&fixture, AGENT)
+                .await
+                .expect_err("unreadable custody keeps the reservation");
+            assert_eq!(
+                joined.message.as_str(),
+                orch_engine::NativeReadError::AGENT_STOP_UNVERIFIED
+            );
+            assert_eq!(inventory(&fixture).await, before);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+        });
+    }
+
+    #[test]
+    fn agent_stop_matches_served_null_and_preserves_absent_execution() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            let legacy_root = tempfile::tempdir().expect("an invented standalone project");
+            let legacy = Box::pin(standalone(legacy_root.path())).await;
+            let before = inventory(&fixture).await;
+            for (id, status) in [("agt_idle", "idle"), (AGENT, "running")] {
+                let Entity::Agent(agent) = fixture_agent(id, id, status) else {
+                    panic!("expected an agent fixture");
+                };
+                legacy
+                    .engine
+                    .agents
+                    .save(&agent)
+                    .await
+                    .expect("seed the standalone agent");
+            }
+            for id in ["agt_missing", "agt_idle", AGENT] {
+                let request = frame(id);
+                let orch_proto::ops::Request::AgentStop(args) = request.req else {
+                    panic!("expected the stop request");
+                };
+                legacy
+                    .agent_stop(&fixture.connection, args)
+                    .await
+                    .expect("served stop returns null");
+                assert_eq!(
+                    stop(&fixture, id).await.expect("joined stop returns null"),
+                    Executed::Applied("null".into())
+                );
+            }
+            for (id, status) in [
+                ("agt_idle", AgentStatus::Idle),
+                (AGENT, AgentStatus::Running),
+            ] {
+                let agent = legacy
+                    .engine
+                    .agents
+                    .get(id)
+                    .await
+                    .expect("read the standalone agent")
+                    .expect("the standalone agent survives");
+                assert_eq!(agent.status, status);
+            }
+            assert_eq!(inventory(&fixture).await, before);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+            registry::assert_registry_history(
+                &fixture.data,
+                [(&fixture.served.key, 0), (OTHER, 0)],
+            );
+        });
+    }
+
+    #[test]
+    fn agent_stop_refuses_buried_unleased_execution() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, false, false).await;
+            let before = inventory(&fixture).await;
+            assert!(before.1.is_empty());
+            assert!(
+                matches!(&before.0[3].entity, Entity::Run(run) if run.status == RunStatus::Preparing)
+            );
+            assert_error(stop(&fixture, AGENT).await, ErrorCode::Conflict);
+            assert_eq!(inventory(&fixture).await, before);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+        });
+    }
+
+    #[test]
+    fn agent_stop_refuses_unadmitted_callers_and_peer_addresses() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, false).await;
+            let before = inventory(&fixture).await;
+            let lease = &before.1[0];
+            let served = Served {
+                project: &fixture.served.key,
+                lease: Some(lease),
+                now_ms: NOW,
+            };
+            let request = frame(AGENT);
+            for (kind, mode, caller) in [
+                (
+                    CallerKind::Mcp,
+                    SessionMode::Normal,
+                    owner(&fixture.served.key),
+                ),
+                (
+                    CallerKind::Cli,
+                    SessionMode::ReadOnly,
+                    owner(&fixture.served.key),
+                ),
+                (
+                    CallerKind::Cli,
+                    SessionMode::Normal,
+                    Caller {
+                        project: fixture.served.key.clone(),
+                        ..crate::ops::authorization::tests::worker()
+                    },
+                ),
+                (
+                    CallerKind::Cli,
+                    SessionMode::Normal,
+                    Caller {
+                        project: fixture.served.key.clone(),
+                        ..task()
+                    },
+                ),
+            ] {
+                let connection = session(kind, mode);
+                let authenticated = Authenticated {
+                    session_id: connection.session_id,
+                    caller,
+                    lease: Some(lease.clone()),
+                };
+                let error = match AdmittedChange::admit(
+                    &served,
+                    &connection,
+                    Some(&authenticated),
+                    &request,
+                ) {
+                    Err(error) => error,
+                    Ok(_) => panic!("a refused caller cannot reach runtime"),
+                };
+                assert_eq!(error.code, ErrorCode::NotPermitted);
+                assert_eq!(error.execution, Execution::NotExecuted);
+            }
+            assert_error(
+                stop(&fixture, "agt_busy@peer").await,
+                ErrorCode::InvalidArguments,
+            );
+            assert_eq!(inventory(&fixture).await, before);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+        });
+    }
+
+    #[test]
+    fn agent_stop_settles_one_preparing_execution_without_process_intent() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, false).await;
+            let waiting = seed_dependent(&fixture).await;
+            let before = inventory(&fixture).await;
+            assert_eq!(before.1.len(), 1, "the stop must have a lease to end");
+            // Another run's parked finish is not this stop's custody.
+            let (spool, unrelated) = park_finish(&fixture, &before.1[0], "run_unrelated");
+            assert_eq!(
+                stop(&fixture, AGENT)
+                    .await
+                    .expect("stop the exact execution"),
+                Executed::Applied("null".into())
+            );
+            let (rows, leases, intents) = inventory(&fixture).await;
+            assert!(
+                matches!(&rows[0].entity, Entity::Task(task) if task.status == TaskStatus::Failed)
+            );
+            assert!(matches!(&rows[1].entity, Entity::Agent(agent)
+                if agent.status == AgentStatus::Idle && agent.current_task.is_none()));
+            assert_eq!(rows[2], before.0[2]);
+            assert!(
+                matches!(&rows[3].entity, Entity::Run(run) if run.status == RunStatus::Cancelled)
+            );
+            assert!(leases.is_empty());
+            assert!(intents.is_empty());
+            assert_eq!(dependent(&fixture).await, waiting);
+            assert!(
+                spool
+                    .select_exact(&unrelated)
+                    .expect("read the unrelated finish")
+                    .is_some()
+            );
+            assert_eq!(
+                stop(&fixture, AGENT)
+                    .await
+                    .expect("manual repeat finds no execution"),
+                Executed::Applied("null".into())
+            );
+            assert_eq!(inventory(&fixture).await.0, rows);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+            let storage = open_storage(&fixture.data);
+            let view = storage
+                .read(owner(&fixture.served.key))
+                .await
+                .expect("open the stopped project");
+            let stored = view
+                .get(EntityKind::Run, RUN)
+                .await
+                .expect("read the stopped run");
+            assert_eq!(stored.as_ref(), rows.last());
+            drop(view);
+            storage.close().await.expect("close the reopened fixture");
+        });
+    }
+
+    #[test]
+    fn agent_stop_confirmed_rollback_restores_the_task_and_lease() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, false).await;
+            let before = inventory(&fixture).await;
+            let attempt = fixture.runtime.stop_agent(
+                owner(&fixture.served.key), AGENT.into(),
+                Box::new(|unit| {
+                    let row = unit.get(EntityKind::Task, EDIT_TASK)?.expect("the stop task exists");
+                    assert!(matches!(row.entity, Entity::Task(task) if task.status == TaskStatus::Failed));
+                    Err(store::StoreError::Unrepresentable)
+                })
+            ).await.expect("the rollback has a receipt");
+            assert_eq!(
+                attempt.outcome,
+                orch_infra::sqlite::WriteOutcome::RolledBack
+            );
+            assert_error(
+                crate::ops::protocol3::settle_change_attempt(attempt),
+                ErrorCode::InvalidArguments,
+            );
+            assert_eq!(inventory(&fixture).await, before);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+        });
+    }
+
+    #[test]
+    fn agent_stop_receipt_reports_unknown_and_respects_project_scope() {
+        within(|| async {
+            use orch_infra::sqlite::test_support::{CommitFault, open};
+
+            let root = tempfile::tempdir().expect("an invented receipt fixture");
+            let data = root.path().join("data");
+            let (storage, fault) = open(
+                Arc::new(DataDir::acquire(&data, &holder()).expect("lock the fixture")),
+                StorageOptions::default(),
+            )
+            .expect("open the receipt fixture");
+            storage
+                .transaction(owner(OTHER), Lane::Entities, |unit| {
+                    unit.create(Entity::Run(Box::new(run(RUN, RunStatus::Preparing, AT))))?;
+                    Ok(())
+                })
+                .await
+                .expect("seed an unfinished run in the other project");
+
+            let caller = owner("synthetic-stop");
+            assert!(
+                storage
+                    .agent_stop_snapshot(caller.clone(), AGENT.into())
+                    .await
+                    .expect("read the first project's absence")
+                    .is_none()
+            );
+            fault
+                .arm(CommitFault::CommittedUnknown)
+                .expect("hide the next commit receipt");
+            let attempt = storage
+                .retained_write(caller.clone(), Lane::Entities, None)
+                .attempt_agent_stop(AGENT.into(), None, |unit, lease, conflict| {
+                    assert!(lease.is_none());
+                    assert!(!conflict, "the other project's run is outside this stop");
+                    let task = serde_json::from_value(seed_task("Synthetic receipt marker"))
+                        .expect("a valid fixture task");
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    Ok(())
+                })
+                .await
+                .expect("the writer returns an attempt");
+            assert_eq!(attempt.outcome, orch_infra::sqlite::WriteOutcome::Unknown);
+            assert!(!attempt.retryable());
+            let reply = crate::ops::protocol3::settle_change_attempt(attempt)
+                .expect_err("the hidden commit cannot produce a confirmed null reply");
+            assert_eq!(reply.execution, Execution::Unknown);
+            storage.close().await.expect("close the receipt fixture");
+            drop(storage);
+            let storage = open_storage(&data);
+            let local = storage
+                .read(caller)
+                .await
+                .expect("reopen the served project");
+            assert!(
+                local
+                    .get(EntityKind::Task, TASK)
+                    .await
+                    .expect("read the marker")
+                    .is_some()
+            );
+            drop(local);
+            let other = storage
+                .read(owner(OTHER))
+                .await
+                .expect("reopen the other project");
+            let row = other
+                .get(EntityKind::Run, RUN)
+                .await
+                .expect("read other run")
+                .expect("the other run survives");
+            assert!(matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Preparing));
+            drop(other);
+            storage
+                .close()
+                .await
+                .expect("close the reopened receipt fixture");
+        });
+    }
+
+    #[test]
+    fn agent_stop_drains_an_admitted_write_after_the_reply_is_lost() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, false).await;
+            let (entered, writer) = tokio::sync::oneshot::channel();
+            let (release, barrier) = std::sync::mpsc::sync_channel(1);
+            {
+                let stop = fixture.runtime.stop_agent(
+                    owner(&fixture.served.key),
+                    AGENT.into(),
+                    Box::new(move |_| {
+                        let _ = entered.send(());
+                        barrier
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("release the stop writer");
+                        Ok(())
+                    }),
+                );
+                tokio::pin!(stop);
+                tokio::select! {
+                    result = &mut stop => panic!("stop settled before caller loss: {}", result.is_ok()),
+                    arrived = writer => arrived.expect("the stop reached its writer"),
+                }
+            }
+            let mut stopping = fixture.runtime.stop();
+            release.send(()).expect("release the admitted write");
+            stopping
+                .wait()
+                .await
+                .as_ref()
+                .expect("Stop drains the admitted write");
+            let storage = open_storage(&fixture.data);
+            let view = storage
+                .read(owner(&fixture.served.key))
+                .await
+                .expect("open the stopped project");
+            for (kind, id) in [(EntityKind::Task, EDIT_TASK), (EntityKind::Run, RUN)] {
+                let row = view
+                    .get(kind, id)
+                    .await
+                    .expect("read the settled row")
+                    .expect("the row survives");
+                assert!(match row.entity {
+                    Entity::Task(task) => task.status == TaskStatus::Failed,
+                    Entity::Run(run) => run.status == RunStatus::Cancelled,
+                    _ => false,
+                });
+            }
+            assert!(
+                view.read_leases()
+                    .await
+                    .expect("read the settled leases")
+                    .is_empty()
+            );
+            drop(view);
+            storage.close().await.expect("close the reopened fixture");
+        });
+    }
+
+    #[test]
+    fn agent_stop_matches_served_unverified_ownership_and_retains_reservation() {
+        within(|| async {
+            let fixture = Box::pin(LocalFixture::new(None)).await;
+            seed_execution(&fixture, true, true).await;
+            let before = inventory(&fixture).await;
+            let Entity::Task(task) = &before.0[0].entity else {
+                panic!("expected a task")
+            };
+            let served = Box::pin(served_refusal(&fixture.connection, task)).await;
+            let joined = stop(&fixture, AGENT)
+                .await
+                .expect_err("joined refuses ownership");
+            assert_eq!(served.code, ErrorCode::General);
+            assert_eq!(served.execution, Execution::Unknown);
+            assert_eq!(
+                served.message.as_str(),
+                orch_engine::NativeReadError::AGENT_STOP_UNVERIFIED
+            );
+            assert_eq!(joined, served);
+            assert_eq!(inventory(&fixture).await, before);
+            stop_and_reopen(fixture.runtime, &fixture.data).await;
+        });
+    }
+}

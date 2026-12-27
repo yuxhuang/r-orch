@@ -1552,6 +1552,27 @@ impl Runtime {
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
         self.admit(false).await
     }
+    /// Exclude claims and finishes while preparing an agent stop. This path
+    /// does not replay parked work before checking the requested execution.
+    pub(super) async fn agent_stop_gate(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, crate::NativeReadError> {
+        let gate = self.serial.clone().lock_owned().await;
+        if self.closed.load(Ordering::Acquire) || self.admission_failed() {
+            return Err(crate::NativeReadError::Stopping);
+        }
+        Ok(gate)
+    }
+    /// The finish owner's custody of `run`, only while it holds nothing of that
+    /// run's finish. A parked finish may own output that no collector has any
+    /// more, and a lookup that fails counts as held. Take it under the stop gate
+    /// and keep it through the write that releases the lease.
+    pub(super) async fn agent_stop_custody(
+        &self,
+        run: &str,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.finish.custody_free(run).await
+    }
     async fn admit(
         &self,
         claim: bool,
