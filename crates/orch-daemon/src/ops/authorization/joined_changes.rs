@@ -29,6 +29,7 @@ mod cancel;
 mod registry;
 pub(super) mod staging;
 
+pub(super) mod attention;
 pub(super) mod context;
 pub(super) mod controls;
 pub(super) mod database;
@@ -95,7 +96,7 @@ impl AdmittedChange {
                 reported(change.apply(unit, expected), refused)
             })
             .await;
-        diagnosed(outcome, detail.try_recv().ok())
+        diagnosed(outcome, detail.try_recv().ok()).map(Some)
     }
 
     /// `task.create`, with the same `None` for a request outside the cut.
@@ -129,7 +130,7 @@ impl AdmittedChange {
                 reported(create.apply(unit, ids.as_ref()), refused)
             })
             .await;
-        diagnosed(outcome, detail.try_recv().ok())
+        diagnosed(outcome, detail.try_recv().ok()).map(Some)
     }
 
     /// Inactive owner stop. Peer addresses are held for their own route.
@@ -190,22 +191,7 @@ impl AdmittedChange {
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
         let write = execute_change_with(
-            |caller, work| async move {
-                let (work, witness) = write_evidence::witnessed(work);
-                match write(caller, work).await {
-                    Ok(attempt) => settle_change_attempt(attempt),
-                    Err(NativeReadError::NotPermitted) => Err(refusal()),
-                    Err(NativeReadError::Stopping) => Err(ErrorBody::new(
-                        ErrorCode::ShuttingDown,
-                        "daemon is stopping",
-                        Execution::NotExecuted,
-                    )),
-                    Err(NativeReadError::Store(error)) => Err(store_error_with_execution(
-                        &error,
-                        witness.without_receipt(),
-                    )),
-                }
-            },
+            |caller, work| settled_write(write, caller, work),
             self.caller,
             |_| Ok(()), // The session matrix already admitted this owned request.
             &self.request,
@@ -213,6 +199,30 @@ impl AdmittedChange {
             change,
         );
         controls::settle_with_hint(self.request.req.name(), &self.cancelled, write).await
+    }
+}
+
+async fn settled_write<F>(
+    write: impl FnOnce(Caller, WriteWork) -> F,
+    caller: Caller,
+    work: WriteWork,
+) -> Result<(), ErrorBody>
+where
+    F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+{
+    let (work, witness) = write_evidence::witnessed(work);
+    match write(caller, work).await {
+        Ok(attempt) => settle_change_attempt(attempt),
+        Err(NativeReadError::NotPermitted) => Err(refusal()),
+        Err(NativeReadError::Stopping) => Err(ErrorBody::new(
+            ErrorCode::ShuttingDown,
+            "daemon is stopping",
+            Execution::NotExecuted,
+        )),
+        Err(NativeReadError::Store(error)) => Err(store_error_with_execution(
+            &error,
+            witness.without_receipt(),
+        )),
     }
 }
 
@@ -235,7 +245,7 @@ fn reported(
 fn diagnosed(
     outcome: Result<Executed, ErrorBody>,
     detail: Option<ErrorBody>,
-) -> Result<Option<Executed>, ErrorBody> {
+) -> Result<Executed, ErrorBody> {
     match outcome {
         Err(error)
             if error.execution == Execution::NotExecuted
@@ -246,6 +256,6 @@ fn diagnosed(
                 detail
             }))
         }
-        other => other.map(Some),
+        other => other,
     }
 }

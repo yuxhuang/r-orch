@@ -22,7 +22,7 @@ mod read_context_reply;
 
 #[allow(
     dead_code,
-    reason = "attention reads are inactive until they are registered"
+    reason = "attention operations are inactive until they are registered"
 )]
 pub(crate) mod attention;
 #[allow(dead_code, reason = "db.backup is inactive until it is registered")]
@@ -104,6 +104,8 @@ pub enum DaemonOperation {
     ReadAttentionList,
     /// The owner's read of one attention record (R131).
     ReadAttentionItem,
+    /// The owner's acknowledgement of one attention record (R54, R81).
+    AckAttention,
 }
 
 /// What is asked for.
@@ -294,7 +296,8 @@ fn row(subject: Subject<'_>) -> Row {
             | Port::ReadPolicy
             | Port::SetPolicy
             | Port::ReadAttentionList
-            | Port::ReadAttentionItem,
+            | Port::ReadAttentionItem
+            | Port::AckAttention,
         ) => Row::LocalOwner,
         Daemon(Port::AppendEvents | Port::RenewLease | Port::ReleaseLease | Port::FinishRun) => {
             Row::OwnerAndWorker
@@ -379,8 +382,10 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
     match (subject, authority.session) {
         (Subject::Request(request), Some(session)) => transport::authorize(session, request),
         (Subject::Request(_), None) => Err(refusal()),
-        // Only an owner session sets preapproval (R93).
-        (Subject::Daemon(DaemonOperation::SetPolicy), None) => Err(refusal()),
+        // A real owner session must set preapproval or acknowledge attention.
+        (Subject::Daemon(DaemonOperation::SetPolicy | DaemonOperation::AckAttention), None) => {
+            Err(refusal())
+        }
         // The daemon's own work has no session.
         (Subject::Daemon(_), None) => Ok(()),
         // No port operation is in an MCP allowlist or open to an agent's

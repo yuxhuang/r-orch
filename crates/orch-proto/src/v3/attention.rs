@@ -1,18 +1,20 @@
-//! Inactive T19 reads for the kinds in the attention store. The caller must
+//! Inactive T19 operations for the kinds in the attention store. The caller must
 //! authorize the session and use its storage scope, and evaluate restart debt
 //! for the header of every list reply. The empty scope selects daemon-wide
 //! disk findings.
 
+use super::key::RequestKey;
 use super::page::{Cursor, MAX_LIMIT, PageArgs, Sort};
 use super::request::RequestError;
 use super::revision::Revision;
-use super::{decode_standalone, deserialize_object};
+use super::{StandaloneRequest, decode_standalone, deserialize_object};
 use crate::bounded::BoundedVec;
 use crate::frame::{MAX_DEPTH, MAX_FRAME_BYTES, RequestId};
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 pub const LIST_OP: &str = "attention.list";
 pub const GET_OP: &str = "attention.get";
+pub const ACK_OP: &str = "attention.ack";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u64")]
@@ -104,6 +106,81 @@ impl AttentionListArgs {
 #[serde(deny_unknown_fields)]
 pub struct AttentionGetArgs {
     pub id: AttentionId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionAckArgs {
+    pub id: AttentionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<Revision>,
+}
+
+/// A standalone change. The read envelopes continue to reject a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionAckFrame {
+    pub id: RequestId,
+    pub key: Option<RequestKey>,
+    pub args: AttentionAckArgs,
+}
+
+impl AttentionAckFrame {
+    pub fn decode(line: &[u8]) -> Result<Self, RequestError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope<'a> {
+            id: RequestId,
+            key: Option<RequestKey>,
+            #[serde(borrow, deserialize_with = "deserialize_object")]
+            req: StandaloneRequest<'a>,
+        }
+
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(RequestError::TooLarge);
+        }
+        crate::ndjson::check_depth(line, MAX_DEPTH).map_err(|_| RequestError::TooDeep)?;
+        let mut decoder = serde_json::Deserializer::from_slice(line);
+        let frame: Envelope = deserialize_object(&mut decoder).map_err(|_| RequestError::Shape)?;
+        decoder.end().map_err(|_| RequestError::Shape)?;
+        if frame.req.op != ACK_OP {
+            return Err(RequestError::Arguments);
+        }
+        let mut decoder = serde_json::Deserializer::from_str(frame.req.args.get());
+        let args = deserialize_object(&mut decoder).map_err(|_| RequestError::Arguments)?;
+        Ok(Self {
+            id: frame.id,
+            key: frame.key,
+            args,
+        })
+    }
+}
+
+impl Serialize for AttentionAckFrame {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            id: RequestId,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key: Option<&'a RequestKey>,
+            req: AckRequest<'a>,
+        }
+
+        #[derive(Serialize)]
+        struct AckRequest<'a> {
+            op: &'static str,
+            args: &'a AttentionAckArgs,
+        }
+
+        Envelope {
+            id: self.id,
+            key: self.key.as_ref(),
+            req: AckRequest {
+                op: ACK_OP,
+                args: &self.args,
+            },
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
