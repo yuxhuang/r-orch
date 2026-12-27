@@ -25,7 +25,24 @@ fn project() -> (tempfile::TempDir, ServedProject) {
     (root, served)
 }
 
+/// What of the copy pair a fixture holds before anything opens it.
+#[derive(Debug, Clone, Copy)]
+enum CopyPair {
+    Absent,
+    RowOnly,
+    Complete,
+}
+
 async fn seed_generation(root: &tempfile::TempDir, project: &str, other_project: bool) {
+    seed_copy_source(root, project, other_project, CopyPair::Complete).await;
+}
+
+async fn seed_copy_source(
+    root: &tempfile::TempDir,
+    project: &str,
+    other_project: bool,
+    pair: CopyPair,
+) {
     let data = Arc::new(
         DataDir::acquire(&root.path().join("data"), &holder())
             .expect("the fixture directory is free"),
@@ -44,7 +61,22 @@ async fn seed_generation(root: &tempfile::TempDir, project: &str, other_project:
             )
             .expect("the invented project row is stored");
     }
-    seed_backup_generation(root, &data, GENERATION).expect("the generation is seeded");
+    match pair {
+        CopyPair::Absent => {}
+        CopyPair::RowOnly => {
+            open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("a fixture writer opens")
+                .execute(
+                    "INSERT INTO daemon_config (key, value, revision)
+                     VALUES ('generation', ?1, 1)",
+                    [GENERATION],
+                )
+                .expect("the generation row is stored without its file");
+        }
+        CopyPair::Complete => {
+            seed_backup_generation(root, &data, GENERATION).expect("the generation is seeded");
+        }
+    }
     if other_project {
         storage
             .transaction(owner(OTHER), Lane::Entities, |unit| {
@@ -56,6 +88,11 @@ async fn seed_generation(root: &tempfile::TempDir, project: &str, other_project:
             .expect("the other project's task is stored");
     }
     storage.close().await.expect("the seeding storage closes");
+}
+
+fn assert_row_without_file(data: &Path) {
+    assert!(!data.join("generation").exists());
+    assert_eq!(stored_generation(data), Some((GENERATION.to_owned(), 1)));
 }
 
 fn backups(data: &Path) -> Vec<std::path::PathBuf> {
@@ -224,7 +261,8 @@ fn joined_backup_uses_the_fresh_generation_and_keeps_a_dropped_reply() {
     within(|| async {
         let (root, served) = project();
         let data = root.path().join("data");
-        seed_generation(&root, &served.key, false).await;
+        seed_copy_source(&root, &served.key, false, CopyPair::Absent).await;
+        assert!(!data.join("generation").exists());
         let decoy = Paths::new(root.path())
             .task_path(TASK)
             .expect("the decoy task has a path");
@@ -270,7 +308,10 @@ fn joined_backup_uses_the_fresh_generation_and_keeps_a_dropped_reply() {
             .expect("the local owner is admitted");
         let name = serde_json::to_value(name).expect("the backup name serializes");
         let name = name.as_str().expect("the backup name is a JSON string");
-        assert!(name.ends_with(&format!("-g{GENERATION}")));
+        let generation = std::fs::read_to_string(data.join("generation"))
+            .expect("the first start publishes the generation");
+        assert_eq!(generation.len(), 21);
+        assert!(name.ends_with(&format!("-g{generation}")));
         assert_eq!(backups(&data), [data.join("backups").join(name)]);
 
         drop(runtime.back_up(owner(&served.key)));
@@ -339,21 +380,24 @@ fn joined_backup_uses_the_fresh_generation_and_keeps_a_dropped_reply() {
 #[test]
 fn joined_backup_refuses_unproven_generation_and_a_second_project_before_copying() {
     within(|| async {
-        for (seeded, foreign, expected) in [
-            (false, false, "the generation is not a stored id"),
+        for (missing_file, foreign, expected) in [
             (true, false, "the generation is not a stored id"),
+            (false, false, "the generation is not a stored id"),
             (
-                true,
+                false,
                 true,
                 "the source does not belong to a single bound project",
             ),
         ] {
             let (root, served) = project();
             let data = root.path().join("data");
-            if seeded {
+            if missing_file {
+                seed_copy_source(&root, &served.key, foreign, CopyPair::RowOnly).await;
+                assert_row_without_file(&data);
+            } else {
                 seed_generation(&root, &served.key, foreign).await;
             }
-            if seeded && !foreign {
+            if !missing_file && !foreign {
                 std::fs::write(data.join("generation"), b"Ab_-0Ab_-0Ab_-0Ab_-0y")
                     .expect("the disagreeing generation file is written");
             }
@@ -798,7 +842,8 @@ fn joined_export_settles_as_the_standalone_one_and_keeps_a_dropped_reply() {
 
         let (root, served) = project();
         let data = root.path().join("data");
-        seed_generation(&root, &served.key, false).await;
+        seed_copy_source(&root, &served.key, false, CopyPair::Absent).await;
+        assert!(!data.join("generation").exists());
         let out = destinations(root.path());
         let runtime = Box::pin(start(root.path(), &data, &served)).await;
         for (kind, mode) in [
@@ -877,7 +922,7 @@ fn joined_export_settles_as_the_standalone_one_and_keeps_a_dropped_reply() {
 
 #[derive(Debug, Clone, Copy)]
 enum Unexportable {
-    NoGeneration,
+    MissingGenerationFile,
     OtherGeneration,
     SecondProject,
     NameTaken,
@@ -891,8 +936,11 @@ fn assert_export_refused_alike(cases: [Unexportable; 3]) {
         for case in cases {
             let (root, served) = project();
             let data = root.path().join("data");
-            if !matches!(case, Unexportable::NoGeneration) {
-                let foreign = matches!(case, Unexportable::SecondProject);
+            let foreign = matches!(case, Unexportable::SecondProject);
+            if matches!(case, Unexportable::MissingGenerationFile) {
+                seed_copy_source(&root, &served.key, foreign, CopyPair::RowOnly).await;
+                assert_row_without_file(&data);
+            } else {
                 seed_generation(&root, &served.key, foreign).await;
             }
             if matches!(case, Unexportable::OtherGeneration) {
@@ -961,7 +1009,7 @@ fn assert_export_refused_alike(cases: [Unexportable; 3]) {
 #[test]
 fn joined_export_refuses_an_unproven_source_as_the_standalone_entry_does() {
     assert_export_refused_alike([
-        Unexportable::NoGeneration,
+        Unexportable::MissingGenerationFile,
         Unexportable::OtherGeneration,
         Unexportable::SecondProject,
     ]);
@@ -1221,4 +1269,76 @@ fn an_unproven_export_removal_names_what_remains_at_both_entries() {
         Box::pin(stop_and_reopen(runtime, &data)).await;
         assert_no_intents(&data, &served.key).await;
     });
+}
+
+#[test]
+fn completed_import_leaves_generation_to_start_and_replay_preserves_it() {
+    use crate::import::{ImportRequest, import_offline};
+    use std::sync::atomic::AtomicBool;
+
+    within(|| async {
+        let root = tempfile::tempdir().expect("an invented import fixture");
+        let source = root.path().join("source");
+        std::fs::create_dir_all(source.join(".orchestry")).expect("the invented source state");
+        let served = ServedProject::from_root(&source);
+        let data = root.path().join("data");
+        let tmp = root.path().join("import-tmp");
+        std::fs::create_dir(&tmp).expect("the invented import scratch");
+        let request = |resume| ImportRequest {
+            source: source.clone(),
+            data_home: root.path().join("import-home"),
+            data_dir: Some(data.clone()),
+            tmp_dir: tmp.clone(),
+            socket: None,
+            dry_run: false,
+            resume,
+            confirm_preapproval: false,
+            assume_stopped: vec![],
+            memory_limit: None,
+        };
+        let done = Box::pin(import_offline(
+            request(false),
+            Arc::new(AtomicBool::new(false)),
+        ))
+        .await;
+        assert_eq!(done.exit_code, 0, "{}", done.detail);
+        let before = stored_generation(&data);
+        assert_eq!(before, None);
+        assert!(!data.join("generation").exists());
+
+        let runtime = Box::pin(start(&source, &data, &served)).await;
+        let id = std::fs::read_to_string(data.join("generation"))
+            .expect("start publishes the copy generation");
+        Box::pin(stop_and_reopen(runtime, &data)).await;
+        assert_eq!(stored_generation(&data), Some((id.clone(), 1)));
+
+        let replay = Box::pin(import_offline(
+            request(true),
+            Arc::new(AtomicBool::new(false)),
+        ))
+        .await;
+        assert_eq!(
+            (replay.exit_code, replay.detail.as_str()),
+            (0, "import already complete")
+        );
+        assert_eq!(stored_generation(&data), Some((id.clone(), 1)));
+        assert_eq!(
+            std::fs::read_to_string(data.join("generation")).expect("replay leaves the file"),
+            id
+        );
+    });
+}
+
+fn stored_generation(data: &Path) -> Option<(String, i64)> {
+    let data = DataDir::acquire(data, &holder()).expect("hold the invented database");
+    let (id, revision): (Option<String>, Option<i64>) =
+        open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("open the invented database for observation")
+            .query_row(
+                "SELECT max(value), max(revision) FROM daemon_config WHERE key='generation'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("observe the stored generation");
+    id.zip(revision)
 }

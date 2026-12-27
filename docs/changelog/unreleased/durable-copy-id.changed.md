@@ -1,0 +1,1 @@
+SQLite backup and export use a copy ID that stays the same across restarts and changes after a restore. If the saved copies of the ID disagree, the daemon warns and refuses backup and export. Restore an older backup to repair the mismatch.

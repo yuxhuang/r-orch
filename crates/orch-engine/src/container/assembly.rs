@@ -1424,6 +1424,12 @@ async fn build_gated(
             return Err(Error::other(error.to_string()));
         }
     };
+    if let Err(error) = storage.ensure_generation(caller.clone()).await {
+        if let Err(close_error) = storage.close().await {
+            tracing::warn!(%close_error, "could not close storage after a refused start");
+        }
+        return Err(store_error(error));
+    }
     #[cfg(test)]
     let begun = match elapsed.source {
         Some(source) => {
@@ -3895,6 +3901,47 @@ where
         check,
     )
     .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn refused_checked_start_leaves_no_copy_generation() {
+    use orch_core::store::Principal;
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+    let root = tests::fixture_root();
+    std::fs::create_dir(root.path().join(".orchestry"))
+        .expect("the invented project is initialized");
+    let path = root.path().join("data");
+    let data = Arc::new(
+        DataDir::acquire(&path, &tests::holder()).expect("hold the invented data directory"),
+    );
+    let caller = Caller {
+        project: "copy-start".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let refusal = Box::pin(start_checked(
+        root.path(),
+        data.clone(),
+        caller,
+        |_| async { Err(Error::other("synthetic start refusal")) },
+    ))
+    .await
+    .err()
+    .expect("the start check refuses");
+    assert_eq!(refusal.to_string(), "synthetic start refusal");
+    assert!(!path.join("generation").exists());
+    let count: i64 = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open a synthetic reader")
+        .query_row(
+            "SELECT count(*) FROM daemon_config WHERE key='generation'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the count of copy generations");
+    assert_eq!(count, 0);
 }
 
 #[cfg(test)]

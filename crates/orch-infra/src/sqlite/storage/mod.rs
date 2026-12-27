@@ -14,6 +14,7 @@ mod export;
 #[cfg(target_os = "linux")]
 mod export_tests;
 mod finish;
+mod generation;
 mod import_batch;
 pub use import_batch::{ImportTaskSession, import_working_bytes};
 #[cfg(test)]
