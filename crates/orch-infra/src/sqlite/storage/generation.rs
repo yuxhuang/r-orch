@@ -672,9 +672,6 @@ mod restore_lifecycle {
         assert!(live.join(RESTORE_MARKER).exists());
         finish::finish(&data).expect("finish the synthetic restore");
         assert!(!live.join(RESTORE_MARKER).exists());
-        let rotated = pair(&data);
-        assert_eq!(rotated, (staged.generation, 2));
-        assert_ne!(rotated.0, source_id);
         let file = live.join(NAME);
         let inode = fs::metadata(&file).expect("stat the rotated file").ino();
         drop(data);
@@ -683,6 +680,12 @@ mod restore_lifecycle {
             DataDir::acquire(&live, &holder(LockKind::Daemon)).expect("hold the start lock"),
         );
         let storage = open(&data);
+        // A restored database has a rollback journal, which a reader cannot
+        // convert; the open storage's writer has. This is read before the start
+        // establishes the ID, so it is what the restore left.
+        let rotated = pair(&data);
+        assert_eq!(rotated, (staged.generation, 2));
+        assert_ne!(rotated.0, source_id);
         storage
             .ensure_generation(owner())
             .await
