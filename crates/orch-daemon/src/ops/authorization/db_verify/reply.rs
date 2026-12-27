@@ -1,19 +1,21 @@
 //! The **inactive** reply of `db.verify` behind [`DbVerifyBinding`] (T22, R73):
 //! nothing registers the operation and no connection reaches this.
 //!
-//! The walk and its bounds are storage's ([`SqliteStorage::verified_status`]);
-//! this only says in the closed wire result what the walk established. A check
+//! The daemon sets the bounds. The closed wire result says what the walk
+//! established. A check
 //! that is not built did not finish, so no report here is clean. The wire has no
 //! reason for an unbuilt check, and the result gives `read_failed`, as it does
 //! for any incomplete coverage without a reason. That wording is due before
 //! first use.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use orch_core::store::Caller;
 
 use serde::{Deserialize, de::value::StrDeserializer};
 
 use orch_infra::sqlite::{
-    EpochSource as StoredSource, FindingName, RetryCheck as StoredRetryCheck, SqliteStorage,
+    EpochSource as StoredSource, FindingName, RetryCheck as StoredRetryCheck, VerifiedStatus,
     VerifyCheck, VerifyFinding, VerifyOptions, VerifyReport, VerifyStop,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -26,67 +28,78 @@ use orch_proto::v3::db_verify::{
 use orch_proto::v3::response::OkFrame3;
 
 use super::super::refusal;
-use super::{Authority, DbVerifyBinding};
+use super::DbVerifyBinding;
 use crate::ops::OpContext;
-use crate::ops::protocol3::read_error;
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests;
+pub(crate) mod tests;
+
+const MAX_VERIFY_TIME: Duration = Duration::from_secs(60);
+const ROWS_PER_WALK: u64 = 1_000_000;
 
 /// The daemon's own bounds on one verification. The request names neither.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VerifyLimits {
-    /// Ends the walk.
     pub(crate) deadline: Instant,
-    /// The most rows or names each walk reads.
     pub(crate) rows_per_walk: u64,
 }
 
 impl DbVerifyBinding {
-    /// Answers `request` for the served `project`. A refused call takes no commit
-    /// ordinal and reaches no storage.
-    ///
-    /// A walk that found faults or ended early is a reply that says so. An `Err`
-    /// is a call that was refused or made no report.
-    pub(crate) async fn reply(
+    /// The supplier verifies as the admitted owner. A bounded walk that ended
+    /// with a report keeps its findings and its unchecked groups.
+    pub(crate) async fn reply<F>(
         &self,
         project: &str,
         connection: &OpContext,
         request: DbVerifyFrame,
-        storage: &SqliteStorage,
-        limits: VerifyLimits,
+        verify: impl FnOnce(Caller, VerifyOptions) -> F,
         commit_seq: impl FnOnce() -> u64,
-    ) -> Result<OkFrame3, ErrorBody> {
-        self.admit(project, connection, |authority| {
-            read(authority, request, storage, limits, commit_seq)
-        })?
+    ) -> Result<OkFrame3, ErrorBody>
+    where
+        F: Future<Output = Result<VerifiedStatus, ErrorBody>>,
+    {
+        self.reply_with_limits(
+            project,
+            connection,
+            request,
+            verify,
+            || VerifyLimits {
+                deadline: Instant::now() + MAX_VERIFY_TIME,
+                rows_per_walk: ROWS_PER_WALK,
+            },
+            commit_seq,
+        )
         .await
     }
-}
 
-async fn read(
-    authority: Authority<'_>,
-    request: DbVerifyFrame,
-    storage: &SqliteStorage,
-    limits: VerifyLimits,
-    commit_seq: impl FnOnce() -> u64,
-) -> Result<OkFrame3, ErrorBody> {
-    let DbVerifyRequest::Verify(args) = request.req;
-    // Before the pin, so that the ordinal is not newer than what was walked.
-    let commit_seq = commit_seq();
-    let options = VerifyOptions {
-        quick: args.quick,
-        blobs: args.blobs,
-        deadline: limits.deadline,
-        rows_per_walk: limits.rows_per_walk,
-    };
-    // The status records of the same transaction are `db.status`'s; this result
-    // has no member for them.
-    let read = storage
-        .verified_status(authority.caller.clone(), authority.project, options)
-        .await
-        .map_err(|error| read_error(&error))?;
-    frame(request.id, commit_seq, &result(args, &read.verification)?)
+    async fn reply_with_limits<F>(
+        &self,
+        project: &str,
+        connection: &OpContext,
+        request: DbVerifyFrame,
+        verify: impl FnOnce(Caller, VerifyOptions) -> F,
+        limits: impl FnOnce() -> VerifyLimits,
+        commit_seq: impl FnOnce() -> u64,
+    ) -> Result<OkFrame3, ErrorBody>
+    where
+        F: Future<Output = Result<VerifiedStatus, ErrorBody>>,
+    {
+        let DbVerifyRequest::Verify(args) = request.req;
+        let (ordinal, read) = self.admit(project, connection, |authority| {
+            // Take the ordinal before the supplier can pin its transaction.
+            let ordinal = commit_seq();
+            let limits = limits();
+            let options = VerifyOptions {
+                quick: args.quick,
+                blobs: args.blobs,
+                deadline: limits.deadline,
+                rows_per_walk: limits.rows_per_walk,
+            };
+            (ordinal, verify(authority.caller.clone(), options))
+        })?;
+        let read = read.await?;
+        frame(request.id, ordinal, &result(args, &read.verification)?)
+    }
 }
 
 fn frame(id: RequestId, commit_seq: u64, result: &DbVerifyResult) -> Result<OkFrame3, ErrorBody> {

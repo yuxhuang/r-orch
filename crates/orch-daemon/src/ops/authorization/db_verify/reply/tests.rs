@@ -25,6 +25,35 @@ use crate::ops::OpContext;
 use crate::ops::authorization::session::Authenticated;
 use crate::ops::authorization::tests::{PROJECT, session, task, worker};
 
+use crate::ops::protocol3::read_error;
+
+impl DbVerifyBinding {
+    pub(crate) async fn reply_standalone(
+        &self,
+        project: &str,
+        connection: &OpContext,
+        request: DbVerifyFrame,
+        storage: &SqliteStorage,
+        limits: VerifyLimits,
+        commit_seq: impl FnOnce() -> u64,
+    ) -> Result<OkFrame3, ErrorBody> {
+        self.reply_with_limits(
+            project,
+            connection,
+            request,
+            |caller, options| async move {
+                storage
+                    .verified_status(caller, project, options)
+                    .await
+                    .map_err(|error| read_error(&error))
+            },
+            || limits,
+            commit_seq,
+        )
+        .await
+    }
+}
+
 const BOUND: Duration = Duration::from_secs(30);
 
 struct Fixture {
@@ -140,7 +169,7 @@ async fn ask(
     let binding = DbVerifyBinding::local_owner(&connection, PROJECT);
     tokio::time::timeout(
         BOUND,
-        binding.reply(PROJECT, &connection, request(args), storage, limits, || {
+        binding.reply_standalone(PROJECT, &connection, request(args), storage, limits, || {
             ordinal.load(Ordering::SeqCst)
         }),
     )
@@ -284,6 +313,55 @@ async fn a_walk_that_a_bound_ends_is_reported_as_ended() {
 }
 
 #[tokio::test]
+async fn expiry_on_the_live_pin_keeps_the_accumulated_finding_on_the_wire() {
+    let Fixture { storage, root } = fixture();
+    plant_stray_blob_names(root.path(), 1);
+    let asked = args(false, true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let limits = VerifyLimits {
+        deadline,
+        ..limits()
+    };
+    let handle = tokio::runtime::Handle::current();
+    let (expired, mut after_walk) = tokio::sync::oneshot::channel();
+
+    // This hook is reached after the walk emits its findings, while the
+    // transaction is still pinned. Hold that pin until its actual deadline.
+    storage.before_next_verified_facts(move || {
+        handle.block_on(async { tokio::time::sleep_until(deadline.into()).await });
+        expired.send(()).expect("the expiry witness is retained");
+    });
+
+    let frame = ask(
+        &storage,
+        SessionMode::Normal,
+        asked,
+        limits,
+        &AtomicU64::new(0),
+    )
+    .await;
+    after_walk
+        .try_recv()
+        .expect("the walk reached the hook before the deadline");
+    assert_eq!(
+        body(&frame),
+        json!({
+            "requested": { "quick": false, "blobs": true },
+            "checks": {
+                "integrity": true,
+                "foreign_keys": true,
+                "invariants": false,
+                "blobs": false
+            },
+            "findings": [{ "kind": "stray_blob_name" }],
+            "stop": "snapshot_expired"
+        })
+    );
+    assert!(!report(&frame).is_clean_for(asked));
+    storage.close().await.expect("the storage closes");
+}
+
+#[tokio::test]
 async fn a_verification_changes_nothing_that_is_stored() {
     let Fixture { storage, root } = fixture();
     add_task(&storage, "tsk_first").await;
@@ -416,7 +494,7 @@ async fn a_refused_call_takes_no_ordinal_and_reaches_no_storage() {
     };
     for (what, binding, project, connection) in calls {
         let error: ErrorBody = binding
-            .reply(
+            .reply_standalone(
                 project,
                 connection,
                 request(args(false, false)),
@@ -432,7 +510,7 @@ async fn a_refused_call_takes_no_ordinal_and_reaches_no_storage() {
     }
 
     let error = bound
-        .reply(
+        .reply_standalone(
             PROJECT,
             &cli,
             request(args(false, false)),

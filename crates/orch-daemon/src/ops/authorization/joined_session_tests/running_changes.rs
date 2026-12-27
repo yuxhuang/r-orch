@@ -44,6 +44,8 @@ mod maintenance;
 mod messages;
 
 pub(super) mod registry;
+mod settings;
+
 mod teams;
 
 const TASK: &str = "tsk_session";

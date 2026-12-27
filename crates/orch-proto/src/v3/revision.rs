@@ -72,6 +72,19 @@ pub fn accepts_expected_revision(op: &str) -> bool {
     EXPECTED_REVISION_OPS.contains(&op)
 }
 
+/// The result of `config.get` and `config.set` in protocol 3: the members of
+/// protocol 2's and, for a setting that has a stored row, its `revision`. A
+/// parent, and a setting at its default with no row, have none, so a change that
+/// names an `expected_revision` for one is stale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigValue3 {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Revision>,
+}
+
 /// An entity object with its `revision`: the entity's own fields and one more,
 /// `revision`, in the same object. Built by hand rather than with `flatten`,
 /// because the closed argument and result structs of this crate refuse it.

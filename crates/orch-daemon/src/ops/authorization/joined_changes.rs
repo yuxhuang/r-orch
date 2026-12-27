@@ -26,6 +26,7 @@ mod registry;
 
 pub(super) mod context;
 pub(super) mod controls;
+pub(super) mod settings;
 
 #[path = "../goal_changes.rs"]
 mod goal_changes;

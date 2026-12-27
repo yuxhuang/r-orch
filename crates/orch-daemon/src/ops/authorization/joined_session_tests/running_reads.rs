@@ -9,6 +9,7 @@ mod agents;
 mod attachments;
 mod attention;
 mod controls;
+mod database;
 mod events;
 mod goals;
 mod logs;

@@ -734,6 +734,7 @@ const SITES: &[(&str, &[&str])] = &[
             ASSEMBLY,
             // The inactive attachment read of the runtime, an `impl` block.
             "orch-engine/src/container/assembly/attachment_read.rs",
+            "orch-engine/src/container/assembly/settings.rs",
             STOP_TESTS,
             WORKSPACE_TESTS,
             "orch-engine/src/container/assembly/joined_dispatch_tests.rs",
@@ -746,6 +747,7 @@ const SITES: &[(&str, &[&str])] = &[
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/goal.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/maintenance.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/registry.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/settings.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/teams.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/agents.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/attachments.rs",
