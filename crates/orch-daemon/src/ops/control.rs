@@ -22,7 +22,13 @@ pub(super) struct ControlState {
     probes: tokio::sync::Semaphore,
     #[cfg(feature = "testing")]
     run_all_pass_hook: Mutex<Option<RunAllPassHook>>,
+    #[cfg(test)]
+    after_launch_hook: Mutex<Option<AfterLaunchHook>>,
 }
+/// Test seam run once, between a launch call and the read that looks for its
+/// run, so that a test can make that read miss it.
+#[cfg(test)]
+type AfterLaunchHook = Box<dyn FnOnce() + Send>;
 /// Test seam awaited after every finite run-all pass, before the snapshot that
 /// decides whether the batch is finished. The argument is whether the pass
 /// launched anything.
@@ -48,6 +54,8 @@ impl ControlState {
             probes: tokio::sync::Semaphore::new(2),
             #[cfg(feature = "testing")]
             run_all_pass_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_launch_hook: Mutex::new(None),
             status: Mutex::new(DaemonStatus {
                 pid: std::process::id(),
                 project_root: path(engine.paths.project_root().to_path_buf()),
@@ -111,6 +119,20 @@ impl ServiceHandler {
             .run_all_pass_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+}
+#[cfg(test)]
+impl ServiceHandler {
+    fn run_after_launch_hook(&self) {
+        let hook = self
+            .control
+            .after_launch_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 impl ServiceHandler {
@@ -361,13 +383,29 @@ impl ServiceHandler {
         ctx: &OpContext,
         a: DispatchRunTaskArgs,
     ) -> OpResult<RunOutcome> {
+        let mut started = false;
+        self.launch_and_observe(ctx, a, &mut started)
+            .await
+            .map_err(|error| after_start(error, started))
+    }
+    /// `started` is set once this request starts a run, as in
+    /// [`Self::run_all_passes`].
+    async fn launch_and_observe(
+        &self,
+        ctx: &OpContext,
+        a: DispatchRunTaskArgs,
+        started: &mut bool,
+    ) -> OpResult<RunOutcome> {
         let events = self.engine.events.subscribe();
         let (_, before, _) = self.read_execution_snapshot().await?;
-        self.engine
+        *started = self
+            .engine
             .orchestrator
-            .daemon_launch_task_with_guard(&a.task_id, Arc::clone(&ctx.cancelled), true)
+            .daemon_launch_task_with_receipt(&a.task_id, Arc::clone(&ctx.cancelled), true)
             .await
             .map_err(service_error)?;
+        #[cfg(test)]
+        self.run_after_launch_hook();
         let (_, runs, state) = self.read_execution_snapshot().await?;
         let run = runs
             .iter()
@@ -381,6 +419,9 @@ impl ServiceHandler {
                     .and_then(|entry| runs.iter().find(|run| run.id == entry.run_id))
             })
             .ok_or_else(|| conflict("task is not eligible for launch"))?;
+        // A new record counts even without a receipt: it may have been closed
+        // before spawn, which stays uncertain.
+        *started |= !before.iter().any(|old| old.id == run.id);
         self.observe_runs(ctx, vec![(a.task_id.into_inner(), run.id.clone())], events)
             .await
     }
@@ -389,6 +430,14 @@ impl ServiceHandler {
         ctx: &OpContext,
         _: DispatchRunAllArgs,
     ) -> OpResult<RunOutcome> {
+        let mut started = false;
+        self.run_all_passes(ctx, &mut started)
+            .await
+            .map_err(|error| after_start(error, started))
+    }
+    /// `started` is set once the batch starts a run, so that the caller can
+    /// report any later failure as such.
+    async fn run_all_passes(&self, ctx: &OpContext, started: &mut bool) -> OpResult<RunOutcome> {
         let mut events = self.engine.events.subscribe();
         let mut settled = self.read_execution_snapshot().await?;
         let mut pending = settled
@@ -408,11 +457,14 @@ impl ServiceHandler {
             let mut progressed = false;
             for id in pending.clone() {
                 let (_, before, _) = self.read_execution_snapshot().await?;
-                self.engine
+                *started |= self
+                    .engine
                     .orchestrator
-                    .daemon_launch_task_with_guard(&id, Arc::clone(&ctx.cancelled), false)
+                    .daemon_launch_task_with_receipt(&id, Arc::clone(&ctx.cancelled), false)
                     .await
                     .map_err(service_error)?;
+                #[cfg(test)]
+                self.run_after_launch_hook();
                 let (tasks, runs, state) = self.read_execution_snapshot().await?;
                 let run = runs
                     .iter()
@@ -424,6 +476,7 @@ impl ServiceHandler {
                             .and_then(|entry| runs.iter().find(|run| run.id == entry.run_id))
                     });
                 if let Some(run) = run {
+                    *started |= !before.iter().any(|old| old.id == run.id);
                     targets.push((id.clone(), run.id.clone()));
                     pending.retain(|task| task != &id);
                     progressed = true;
@@ -852,6 +905,15 @@ fn conflict(message: &str) -> ErrorBody {
     ErrorBody::new(ErrorCode::Conflict, message, Execution::NotExecuted)
 }
 
+/// Once a request has started a run, no failure of it may read as
+/// `not_executed`: a client told that could start the same work twice.
+fn after_start(mut error: ErrorBody, started: bool) -> ErrorBody {
+    if started {
+        error.execution = Execution::Unknown;
+    }
+    error
+}
+
 fn runs_finished(targets: &[(String, String)], runs: &[orch_domain::Run]) -> OpResult<bool> {
     for (_, id) in targets {
         let run = runs
@@ -884,3 +946,6 @@ fn run_outcome(
         })),
     }
 }
+#[cfg(test)]
+#[path = "tests/control.rs"]
+mod tests;
