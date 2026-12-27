@@ -1428,6 +1428,7 @@ impl Check<'_> {
                 return Ok(());
             };
             self.config.hash = Some(format!("{:x}", Sha256::digest(&bytes)));
+            self.config.bytes = bytes.len() as u64;
             let expanded = match self.yaml_pass(&bytes, path)? {
                 Ok(expanded) => expanded,
                 Err(mut refusal) => {
