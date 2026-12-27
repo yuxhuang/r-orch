@@ -122,14 +122,6 @@ fn attention(raw: &Connection, project: &str, id: &str) {
     .unwrap();
 }
 
-/// The expiry job's table is not in the shipped schema, so a test installs it.
-fn install_jobs(raw: &Connection) {
-    raw.execute_batch(include_str!(
-        "../src/sqlite/migrations/013_maintenance_jobs.sql"
-    ))
-    .unwrap();
-}
-
 /// A completed pass of the lease expiry job: its due follows from `pass_due`.
 fn completed_job(raw: &Connection, project: &str, lineage: &str, submission: i64, at: i64) {
     raw.execute(
@@ -212,11 +204,9 @@ async fn a_new_database_says_what_it_does_not_hold_and_counts_every_table() {
     assert_eq!(records.generation, None);
     assert!(records.lease_expiry.is_none());
     assert_eq!(records.import, None);
-    // Without the job's table even the lease expiry has no run to report.
     assert_eq!(
         records.unrecorded_jobs,
         [
-            "leases.expire",
             "intents.perform",
             "attention.evaluate",
             "request_keys.expire",
@@ -270,12 +260,7 @@ async fn a_new_database_says_what_it_does_not_hold_and_counts_every_table() {
         u64::from(records.status.schema_version)
     );
 
-    // With the table and no row, the lease expiry has a place and no run yet.
-    install_jobs(&raw);
-    let installed = env.storage.database_records(owner("p")).await.unwrap();
-    assert_eq!(installed.unrecorded_jobs, &records.unrecorded_jobs[1..]);
-    assert_eq!(installed.lease_expiry, None);
-    assert_eq!(counts(&installed.project_rows)["maintenance_jobs"], 0);
+    assert_eq!(project["maintenance_jobs"], 0);
     env.storage.close().await.unwrap();
 }
 
@@ -292,7 +277,6 @@ async fn synthetic_facts_are_those_of_the_callers_project_and_of_the_daemon() {
     }
     let lineage = env.lineage();
     let raw = env.raw();
-    install_jobs(&raw);
     labels(&raw, "p", 3);
     labels(&raw, "other", 5);
     events(&raw, "p", 4);
@@ -387,7 +371,6 @@ async fn an_expiry_step_of_an_earlier_lineage_is_reported_as_history() {
     let earlier = "0".repeat(32);
     assert_ne!(env.lineage(), earlier);
     let raw = env.raw();
-    install_jobs(&raw);
     raw.execute(
             "INSERT INTO maintenance_jobs(project_id,job,lineage,due_at,submission,step,pass_due,
                                           task_id,run_id,agent_id,epoch,effect,finding,at)
@@ -480,7 +463,6 @@ async fn a_damaged_or_unreadable_fact_refuses_the_whole_read() {
         (
             "expiry lineage",
             Box::new(|raw| {
-                install_jobs(raw);
                 completed_job(raw, "p", &"Z".repeat(32), 1, AT);
             }),
         ),
