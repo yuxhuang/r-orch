@@ -1,4 +1,10 @@
 //! Bounded discovery (D1/D4) and the explicit stop owner-release check.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "inactive until the switch to the pointer (T24)")
+)]
+mod pointer;
+
 use crate::{ClientError, NoDaemon};
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
