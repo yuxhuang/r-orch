@@ -464,7 +464,7 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
         let subscription = transport.subscribe(&control, &facts);
         output.activate(subscription);
 
-        let req = change_request("joined context", "control-commit");
+        let req = change_request("joined context", "control-commit-fixture");
         let observer = transport.observation(&ctx, OpClass::Mutate, req.id.0.get());
         let (entered, at_writer) = oneshot::channel();
         let (release, resume) = std::sync::mpsc::channel();
@@ -566,7 +566,7 @@ fn joined_context_settlement_hints_once_and_cancel_leaves_the_admitted_write_own
         );
         assert!(output.pop().is_none());
 
-        let uncertain = change_request("settled with lost receipt", "control-unknown");
+        let uncertain = change_request("settled with lost receipt", "control-unknown-fixture");
         let result = with_write_hints(
             &transport.boundary,
             change_context(
