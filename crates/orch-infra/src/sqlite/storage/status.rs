@@ -212,6 +212,25 @@ impl SqliteStorage {
         let snapshot = self.snapshot(caller).await?;
         read_records(&snapshot, self.owner.sync).await
     }
+
+    /// The startup check reads the records and whether a completed import lacks
+    /// its project directory on one pin. Status can still inspect such a database.
+    pub async fn database_records_for_start(
+        &self,
+        caller: Caller,
+    ) -> store::Result<(DatabaseRecords, bool)> {
+        outbound::owner(&caller)?;
+        let snapshot = self.snapshot(caller).await?;
+        let writer_sync = self.owner.sync;
+        snapshot
+            .call(move |view| {
+                let records = records_of(view, writer_sync)?;
+                let missing_directory =
+                    records.import.is_some() && !records::has_project_directory(view.tx)?;
+                Ok((records, missing_directory))
+            })
+            .await
+    }
 }
 
 /// The facts of a pinned snapshot. It is given no storage, so it opens no other.
