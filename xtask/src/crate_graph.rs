@@ -209,6 +209,11 @@ const ENGINE_INFRA_SITES: &[(&str, &str)] = &[
          verify export refusal and the fatal latch",
     ),
     (
+        "container/assembly/task_cancel.rs",
+        "inactive assembly's task.cancel keeps the SQLite writer's WriteOutcome receipt, so a \
+         failed cancellation reports whether its unit committed",
+    ),
+    (
         "orchestrator/lifecycle_v2/coordinator/tests/regressions.rs",
         "cfg(test) native lifecycle regressions observe child exit and assemble FileConfigStore \
          with Paths for launched-mail fault fixtures",

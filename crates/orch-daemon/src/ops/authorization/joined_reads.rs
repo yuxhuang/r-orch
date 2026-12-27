@@ -24,6 +24,8 @@ pub(super) mod bootstrap;
 
 pub(super) mod logs;
 
+pub(super) mod metrics;
+
 mod registry;
 
 mod runs;

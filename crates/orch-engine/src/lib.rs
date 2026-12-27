@@ -128,15 +128,15 @@ pub mod team_service;
 
 pub use agent_factory::{is_mcp_skill, template_to_agent_input};
 pub use agent_service::{AgentService, AgentStatsUpdate, UpdateAgentFields};
+#[cfg(target_os = "linux")]
+pub use container::{
+    CancelTask, NativeCompletion, NativeDispatch, NativeDispatchError, NativeJob, NativePeerOwner,
+    NativeReadError, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
+    NativeShutdown, NativeStop, NativeStopError, SnapshotWork, TaskCancelled,
+};
 pub use container::{
     ContextService, Engine, EngineSeams, FullEngine, build_full, build_full_with,
     build_full_with_peer, build_full_with_processes, build_light, build_light_with,
-};
-#[cfg(target_os = "linux")]
-pub use container::{
-    NativeCompletion, NativeDispatch, NativeDispatchError, NativeJob, NativePeerOwner,
-    NativeReadError, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
-    NativeShutdown, NativeStop, NativeStopError, SnapshotWork,
 };
 pub use doctor_service::{CheckStatus, DoctorCheck, DoctorReport, DoctorService};
 pub use events::{EventBus, EventHandler, EventSubscription, Unsubscribe};

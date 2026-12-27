@@ -136,16 +136,17 @@ impl Runtime {
         &self,
         hold: impl Send + 'static,
         cancellation: Arc<cancel::Transaction>,
-        request: cancel::Request,
+        request: impl Into<cancel::Order>,
         retained: Option<(Lease, Collector)>,
     ) -> orch_core::store::Result<cancel::Outcome> {
+        let order = request.into();
         let left = self.left.clone();
         let nominated = retained
             .as_ref()
             .map(|(lease, collector)| (lease.clone(), collector.share()));
         joined(tokio::spawn(async move {
             let hold = hold;
-            let outcome = cancellation.apply_retained(request, retained).await;
+            let outcome = cancellation.apply_retained(order, retained).await;
             // A cancelled task holds no lease. Behind any other answer the cut
             // ends only on a lease confirmed or read as gone.
             if let Some((lease, collector)) = nominated

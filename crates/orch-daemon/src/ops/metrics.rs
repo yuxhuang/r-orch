@@ -1,7 +1,7 @@
 //! The owner's read of the last scheduler tick (R57), **inactive**: `metrics.get`
 //! is not registered, no connection reaches this and nothing in the daemon runs a
-//! recorded tick yet. The inactive session entry composes the read of the sample;
-//! nothing composes the protocol 3 reply.
+//! recorded tick yet. The inactive session entry and the inactive joined read
+//! each compose the protocol 3 reply.
 //!
 //! It adds no rule of its own. [`authorize`] decides under
 //! [`DaemonOperation::ReadMetrics`] (R52 to R54), and only an admitted call reads
@@ -45,7 +45,18 @@ pub(super) fn reply_last_tick<'a>(
     observed_commit_seq: u64,
     last: impl FnOnce() -> Option<&'a TickSample>,
 ) -> Result<ReadReply, ErrorBody> {
-    let last_tick = read_last_tick(authority, last)?.map(|sample| {
+    let sample = read_last_tick(authority, last)?;
+    tick_reply(request, observed_commit_seq, sample)
+}
+
+/// The reply that carries `sample`. It decides nothing: the caller has admitted
+/// the read.
+pub(super) fn tick_reply(
+    request: &MetricsGetFrame,
+    observed_commit_seq: u64,
+    sample: Option<&TickSample>,
+) -> Result<ReadReply, ErrorBody> {
+    let last_tick = sample.map(|sample| {
         let count = |status| sample.open_tasks.get(status);
         metrics_get::TickSample {
             scheduler_tick_seconds: TickSeconds::try_from(sample.duration.as_secs_f64())

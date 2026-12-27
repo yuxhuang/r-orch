@@ -7,21 +7,25 @@ pub(super) mod agent_changes;
 use std::future::Future;
 use std::sync::{Arc, atomic::AtomicBool};
 
-use orch_core::store::{self, Caller, UnitOfWork, WriteWork};
+use orch_core::ids::IdGenerator;
+use orch_core::store::attention::DiskSubject;
+use orch_core::store::{self, Caller, StoreError, UnitOfWork, WriteWork};
 use orch_engine::NativeReadError;
+use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::sqlite::WriteAttempt;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::OpClass;
 use orch_proto::v3::request::RequestFrame3;
 
 use super::session::{Authenticated, Served, enter};
-use super::{OpContext, Subject, refusal};
+use super::{OpContext, Subject, refusal, work_admission};
 use crate::ops::protocol3::{
     Executed, execute_change_with, refuse, settle_change_attempt, store_error_with_execution,
 };
-use crate::ops::task_changes::{EditError, LocalTaskChange};
+use crate::ops::task_changes::{EditError, LocalTaskChange, LocalTaskCreate};
 use crate::ops::write_evidence;
 
+mod cancel;
 mod registry;
 
 pub(super) mod context;
@@ -86,28 +90,45 @@ impl AdmittedChange {
         let expected = self.request.expected_revision;
         let (refused, mut detail) = tokio::sync::oneshot::channel();
         let outcome = self
-            .run(write, move |unit| match change.apply(unit, expected) {
-                Ok(result) => Ok(result),
-                Err(EditError::Store(error)) => Err(error),
-                Err(EditError::Refused(error)) => {
-                    let _ = refused.send(error);
-                    Err(store::StoreError::Unrepresentable)
-                }
+            .run(write, move |unit| {
+                reported(change.apply(unit, expected), refused)
             })
             .await;
-        match outcome {
-            // Report the handler's diagnostic only after W0 proves rollback.
-            Err(error)
-                if error.execution == Execution::NotExecuted
-                    && error.code == ErrorCode::InvalidArguments =>
-            {
-                Err(detail.try_recv().map_or(error, |mut detail| {
-                    detail.execution = Execution::NotExecuted;
-                    detail
-                }))
-            }
-            other => other.map(Some),
-        }
+        diagnosed(outcome, detail.try_recv().ok())
+    }
+
+    /// `task.create`, with the same `None` for a request outside the cut.
+    /// `ids` supplies the task id and `sample` the daemon's disk measurement
+    /// (R85): new work is refused under the floor, a stored key still answers.
+    pub(super) async fn run_local_task_create<F>(
+        self,
+        ids: Arc<dyn IdGenerator>,
+        sample: impl AsyncFnMut(DiskSubject) -> Result<FilesystemSpace, StoreError>,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Option<Executed>, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let Some(create) = LocalTaskCreate::prepare(&self.request.req) else {
+            return Ok(None);
+        };
+        let shortage = if work_admission::adds_work(&self.request.req) {
+            work_admission::measure(&self.caller.project, sample)
+                .await
+                .err()
+        } else {
+            None
+        };
+        let (refused, mut detail) = tokio::sync::oneshot::channel();
+        let outcome = self
+            .run(write, move |unit| {
+                if let Some(shortage) = shortage {
+                    return Err(shortage.into_store_error());
+                }
+                reported(create.apply(unit, ids.as_ref()), refused)
+            })
+            .await;
+        diagnosed(outcome, detail.try_recv().ok())
     }
 
     /// The trusted handler supplies its one unit of work. The joined owner
@@ -144,5 +165,39 @@ impl AdmittedChange {
             change,
         );
         controls::settle_with_hint(self.request.req.name(), &self.cancelled, write).await
+    }
+}
+
+/// Carry a handler's refusal beside the port error that rolls its unit back.
+fn reported(
+    result: Result<String, EditError>,
+    refused: tokio::sync::oneshot::Sender<ErrorBody>,
+) -> store::Result<String> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(EditError::Store(error)) => Err(error),
+        Err(EditError::Refused(error)) => {
+            let _ = refused.send(error);
+            Err(StoreError::Unrepresentable)
+        }
+    }
+}
+
+/// Report the handler's diagnostic only after W0 proves rollback.
+fn diagnosed(
+    outcome: Result<Executed, ErrorBody>,
+    detail: Option<ErrorBody>,
+) -> Result<Option<Executed>, ErrorBody> {
+    match outcome {
+        Err(error)
+            if error.execution == Execution::NotExecuted
+                && error.code == ErrorCode::InvalidArguments =>
+        {
+            Err(detail.map_or(error, |mut detail| {
+                detail.execution = Execution::NotExecuted;
+                detail
+            }))
+        }
+        other => other.map(Some),
     }
 }
