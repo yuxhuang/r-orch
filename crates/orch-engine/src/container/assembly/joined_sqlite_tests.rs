@@ -5,7 +5,9 @@
 //! Nothing is given out here: no dispatch is ever asked for.
 
 use super::tests::{environment, fixture_root, holder, seams};
+use super::write::probe::SweepStep;
 use super::*;
+use orch_core::storage::ContextEntry;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, StorageExt,
     StoreError,
@@ -26,6 +28,7 @@ use std::{
     task::Poll,
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// How long the whole lifecycle may take before the test fails instead of
 /// hanging. A normal run takes seconds.
@@ -481,6 +484,183 @@ fn joined_build_refuses_a_runtime_when_recovery_cannot_read_the_start_run() {
     });
 }
 
+/// How long one step of a held sweep may take. It fails inside the runtime, so
+/// the failing body drops the release and nothing stays parked.
+const STEP: Duration = Duration::from_secs(20);
+/// The admitted time of the sweep, and a time before it.
+const SWEEP_NOW: &str = "2026-01-02T01:00:00.000Z";
+const EXPIRED: &str = "2026-01-01T00:00:00.000Z";
+const OTHER: &str = "synthetic-joined-other";
+
+fn other() -> Caller {
+    Caller {
+        project: OTHER.into(),
+        ..caller()
+    }
+}
+
+fn entry(key: &str, expires: &str) -> ContextEntry {
+    ContextEntry {
+        key: key.into(),
+        value: "invented".into(),
+        created_at: EXPIRED.into(),
+        updated_at: EXPIRED.into(),
+        ttl_ms: None,
+        expires_at: Some(expires.into()),
+    }
+}
+
+fn context(key: &str, expires: &str) -> Entity {
+    Entity::Context(entry(key, expires))
+}
+
+async fn context_keys(storage: &SqliteStorage, caller: Caller) -> Vec<String> {
+    let view = storage.read(caller).await.expect("read the context");
+    let mut keys: Vec<String> = view
+        .list(&Filter::Context { live_at: None }, &PageRequest::default())
+        .await
+        .expect("list the context")
+        .items
+        .iter()
+        .map(|row| row.entity.id().to_owned())
+        .collect();
+    keys.sort();
+    keys
+}
+
+async fn next_step(steps: &mut UnboundedReceiver<SweepStep>) -> SweepStep {
+    tokio::time::timeout(STEP, steps.recv())
+        .await
+        .expect("no further step of the sweep or the stop")
+        .expect("the owner dropped its rendezvous")
+}
+
+#[test]
+fn a_stop_after_a_lost_reply_waits_for_the_held_context_sweep_before_closing_storage() {
+    within(BOUND, |step| current_thread().block_on(held_sweep(step)));
+}
+
+async fn held_sweep(step: &Steps) {
+    let at = |name: &'static str| {
+        let _ = step.send(name);
+    };
+    let root = fixture_root();
+    let files = root.path().join(".orchestry/context");
+    std::fs::create_dir_all(&files).expect("create the invented project");
+    // An expired 1.0 entry that the joined sweep must neither count nor touch.
+    let decoy = files.join("file-only.json");
+    let file = serde_json::to_vec(&entry("file-only", EXPIRED)).expect("encode the decoy");
+    std::fs::write(&decoy, &file).expect("write the decoy");
+    let path = root.path().join("data");
+    let data = Arc::new(DataDir::acquire(&path, &holder()).expect("take the new folder"));
+
+    at("the start");
+    let runtime = start(root.path(), data).await;
+    let storage = runtime.inner.storage.clone();
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.create(context("due", EXPIRED))?;
+            unit.create(context("equal", SWEEP_NOW))?;
+            Ok(())
+        })
+        .await
+        .expect("seed the served project");
+    storage
+        .transaction(other(), Lane::Entities, |unit| {
+            unit.create(context("due", EXPIRED))?;
+            Ok(())
+        })
+        .await
+        .expect("seed the same key in another project");
+    let (mut steps, release) = runtime.inner.writes.hold_expiry_write();
+
+    at("the sweep up to its first write");
+    {
+        let mut reply = pin!(runtime.expire_context(caller(), SWEEP_NOW.into()));
+        tokio::select! {
+            early = &mut reply => panic!("a held sweep replied: {early:?}"),
+            held = next_step(&mut steps) => assert_eq!(held, SweepStep::Held),
+        }
+        // The reply is dropped here, with the sweep still held.
+    }
+    assert_eq!(context_keys(&storage, caller()).await, ["due", "equal"]);
+
+    at("the drain of the stop");
+    let mut stop = runtime.stop();
+    // With no drain that waits, the next step is the close instead.
+    assert_eq!(next_step(&mut steps).await, SweepStep::Draining(1));
+    // A closing storage refuses reads, whichever path began the close.
+    assert!(
+        storage.read(caller()).await.is_ok(),
+        "storage began to close under an accepted sweep"
+    );
+    drop(storage);
+    release.send(()).expect("the sweep is still held");
+
+    at("the sweep, the close and the end of the stop");
+    assert_eq!(
+        next_step(&mut steps).await,
+        SweepStep::Settled("Ok((1, Some(Stopping)))".into())
+    );
+    assert_eq!(next_step(&mut steps).await, SweepStep::Closing);
+    let stopped = tokio::time::timeout(STEP, stop.wait())
+        .await
+        .expect("the stop did not end");
+    assert_eq!(
+        stopped,
+        &Ok(NativeShutdown {
+            completed: 0,
+            failed: 0,
+            restart_remaining: 0,
+            workspace_outstanding: vec![],
+        })
+    );
+
+    // One attempt, at once: the stop left no holder of the folder.
+    let mut taker = holder();
+    taker.started_at = NEXT.into();
+    let data = Arc::new(DataDir::acquire(&path, &taker).expect("the stop kept the folder"));
+
+    at("the readback after the reopen");
+    let storage =
+        SqliteStorage::open(data, StorageOptions::default()).expect("reopen the closed storage");
+    assert_eq!(context_keys(&storage, caller()).await, ["equal"]);
+    assert_eq!(context_keys(&storage, other()).await, ["due"]);
+    for project in [caller(), other()] {
+        let view = storage.read(project).await.expect("read the project");
+        let runs = Filter::Runs {
+            task: None,
+            agent: None,
+            finished_since: None,
+        };
+        let runs = view
+            .list(&runs, &PageRequest::default())
+            .await
+            .expect("list the runs");
+        assert!(runs.items.is_empty(), "{:?}", runs.items);
+        assert!(view.read_leases().await.expect("read leases").is_empty());
+    }
+    storage.close().await.expect("close the reopened storage");
+    drop(storage);
+
+    // Every stored intent, the completed ones included.
+    let data = DataDir::acquire(&path, &taker).expect("the folder is free again");
+    let reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open a read-only connection");
+    for project in [caller().project, other().project] {
+        let intents: i64 = reader
+            .query_row(
+                "SELECT COUNT(*) FROM intents WHERE project_id=?1",
+                [&project],
+                |row| row.get(0),
+            )
+            .expect("count the intents");
+        assert_eq!(intents, 0, "{project}");
+    }
+    assert_eq!(std::fs::read(&decoy).expect("the decoy remains"), file);
+    at("the runtime teardown");
+}
+
 /// What [`within`] says about a body that does not end.
 fn stall_of(body: impl FnOnce(&Steps) + Send + 'static) -> String {
     let limit = Duration::from_secs(2);
@@ -564,12 +744,16 @@ const SITES: &[(&str, &[&str])] = &[
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/agent.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/context.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/goal.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/maintenance.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/registry.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/teams.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/agents.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/attachments.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/events.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/logs.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/registry.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/settings.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/status.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/teams.rs",
             GUARD,
         ],

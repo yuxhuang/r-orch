@@ -22,11 +22,15 @@ use crate::ops::protocol3::{
 use crate::ops::task_changes::{EditError, LocalTaskChange};
 use crate::ops::write_evidence;
 
+mod registry;
+
 pub(super) mod context;
 pub(super) mod controls;
 
 #[path = "../goal_changes.rs"]
 mod goal_changes;
+
+pub(super) mod maintenance;
 
 #[path = "../message_changes.rs"]
 mod message_changes;

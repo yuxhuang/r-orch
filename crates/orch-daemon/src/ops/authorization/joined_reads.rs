@@ -22,7 +22,11 @@ mod attachments;
 
 pub(super) mod logs;
 
+mod registry;
+
 mod runs;
+
+pub(super) mod status;
 
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -96,7 +100,9 @@ impl AdmittedRead {
             | Request::ConfigGet(_)
             | Request::ConfigDefinitionGet(_)
             | Request::ConfigPromptModeGet(_)
-            | Request::TaskAttachmentRead(_) => false,
+            | Request::TaskAttachmentRead(_)
+            | Request::RemoteList(_)
+            | Request::RemoteStatus(_) => false,
             Request::ContextList(_)
             | Request::TaskList(_)
             | Request::AgentList(_)
@@ -143,6 +149,11 @@ impl AdmittedRead {
             }
             Request::TaskAttachmentRead(_) => {
                 return Err(refuse("an attachment is not read from a lent snapshot"));
+            }
+            Request::RemoteList(_) | Request::RemoteStatus(_) => {
+                return Err(refuse(
+                    "the remote registry is read outside a lent snapshot",
+                ));
             }
             _ => {}
         }

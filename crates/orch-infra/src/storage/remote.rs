@@ -1042,6 +1042,226 @@ fn validated_peer_id(id: String) -> Result<String> {
     }
 }
 
+/// Settlement of a bounded peer registry edit. The status file is removed
+/// only after the registry confirms removal.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryEditError {
+    #[error(transparent)]
+    NotExecuted(#[from] Error),
+    #[error(transparent)]
+    Unknown(Error),
+}
+
+impl FileRemoteStore {
+    /// Read the peer registry with the YAML size limit before parsing.
+    pub async fn list_bounded(&self) -> Result<Vec<RemoteConfig>> {
+        let path = self.paths.remotes_path();
+        let Some(bytes) = registry_bytes(path.clone()).await? else {
+            return Ok(Vec::new());
+        };
+        let value = super::fs_utils::parse_yaml_bytes(&path, &bytes).await?;
+        let entries: Vec<RemoteConfig> = serde_yaml_ng::from_value(value)
+            .map_err(|error| Error::serde(format!("parse {}", path.display()), &path, error))?;
+        let mut seen = std::collections::HashSet::new();
+        for entry in &entries {
+            validate_alias(&entry.alias)?;
+            if !seen.insert(&entry.alias) {
+                return Err(Error::other(format!(
+                    "Duplicate remote alias: {}",
+                    entry.alias
+                )));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Add a registration while bounding the wait and the resulting YAML.
+    pub async fn add_bounded(
+        &self,
+        config: RemoteConfig,
+    ) -> std::result::Result<(), RegistryEditError> {
+        validate_alias(&config.alias)?;
+        if config.addr.trim().is_empty() {
+            return Err(Error::invalid_arguments("Remote address must not be empty").into());
+        }
+        let guard = self.lock_bounded_registry().await?;
+        let mut entries = self.list_bounded().await?;
+        if entries.iter().any(|entry| entry.alias == config.alias) {
+            return Err(Error::other(format!("Remote {} already exists", config.alias)).into());
+        }
+        entries.push(config);
+        self.publish_registry_edit(guard, entries, None).await
+    }
+
+    /// Remove the registration and its cached status, in that order.
+    pub async fn remove_bounded(&self, alias: &str) -> std::result::Result<(), RegistryEditError> {
+        validate_alias(alias)?;
+        let guard = self.lock_bounded_registry().await?;
+        let mut entries = self.list_bounded().await?;
+        let Some(index) = entries.iter().position(|entry| entry.alias == alias) else {
+            return Err(Error::other(format!("Remote {alias} not found")).into());
+        };
+        entries.remove(index);
+        let status = self.paths.remotes_dir().join(format!("{alias}.json"));
+        self.publish_registry_edit(guard, entries, Some(status))
+            .await
+    }
+
+    async fn lock_bounded_registry(&self) -> Result<File> {
+        ensure_dir(&self.paths.root()).await?;
+        let path = self.paths.remotes_path().with_extension("lock");
+        tokio::task::spawn_blocking(move || lock_registry_within(&path, PUBLISH_LOCK_WAIT))
+            .await
+            .map_err(|error| Error::other(format!("Acquire remote registry lock: {error}")))?
+    }
+
+    async fn publish_registry_edit(
+        &self,
+        guard: File,
+        entries: Vec<RemoteConfig>,
+        remove_status: Option<std::path::PathBuf>,
+    ) -> std::result::Result<(), RegistryEditError> {
+        let path = self.paths.remotes_path();
+        tokio::task::spawn_blocking(move || {
+            // The registry lock outlives the rename and status deletion even
+            // if the awaiting request is dropped.
+            let _guard = guard;
+            let raw = serde_yaml_ng::to_string(&entries).map_err(|error| {
+                Error::serde(format!("serialize {}", path.display()), &path, error)
+            })?;
+            let yaml = super::fs_utils::quote_ambiguous_scalars(&raw);
+            if yaml.len() > super::fs_utils::MAX_YAML_READ_SIZE {
+                return Err(Error::invalid_arguments("remote registry exceeds 1 MiB").into());
+            }
+            let dir = path.parent().expect("the registry has a project directory");
+            let io = |action, error| Error::io(action, &path, error);
+            let mut staged = tempfile::NamedTempFile::new_in(dir)
+                .map_err(|error| io("stage remote registry", error))?;
+            use std::io::Write;
+            staged
+                .write_all(yaml.as_bytes())
+                .and_then(|()| staged.as_file().sync_all())
+                .map_err(|error| io("write remote registry", error))?;
+            staged
+                .persist(&path)
+                .map_err(|error| io("rename remote registry", error.error))?;
+            #[cfg(unix)]
+            if let Ok(dir) = File::open(dir) {
+                let _ = dir.sync_all();
+            }
+            if let Some(status) = remove_status {
+                match std::fs::remove_file(&status) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(RegistryEditError::Unknown(Error::io(
+                            "remove remote status",
+                            status,
+                            error,
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| RegistryEditError::Unknown(Error::other("remote registry result was lost")))?
+    }
+
+    /// Return a bounded last-seen snapshot, independent of 1.0 owner locks.
+    pub async fn read_status_snapshot(&self, alias: &str) -> Result<Option<RemoteStatus>> {
+        validate_alias(alias)?;
+        let path = self.paths.remotes_dir().join(format!("{alias}.json"));
+        let Some(RemoteStatusRecord(mut status)) = registry_json(path).await? else {
+            return Ok(None);
+        };
+        if status.alias != alias {
+            return Err(Error::other("Remote status alias does not match filename"));
+        }
+        validate_snapshot(&status.agents)?;
+        status.last_error = status
+            .last_error
+            .as_deref()
+            .map(|error| metadata_text(error, 1024));
+        status.online = false;
+        status.link_state = orch_domain::LinkState::default();
+        status.next_retry_at = None;
+        status.attempts = 0;
+        Ok(Some(status))
+    }
+
+    /// Return the bounded last-seen inbound snapshot, in its stored order.
+    pub async fn read_inbound_snapshot(&self) -> Result<Option<InboundStatus>> {
+        let path = self.paths.remotes_dir().join("_inbound.json");
+        let inbound: Option<InboundStatusRecord> = registry_json(path).await?;
+        if let Some(record) = &inbound {
+            validate_snapshot(&record.0.agents)?;
+        }
+        Ok(inbound.map(|record| record.0))
+    }
+}
+
+async fn registry_bytes(path: std::path::PathBuf) -> Result<Option<Vec<u8>>> {
+    tokio::task::spawn_blocking(move || match super::org_templates::read_bounded(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|_| Error::other("remote registry read was lost"))?
+}
+
+async fn registry_json<T: serde::de::DeserializeOwned>(
+    path: std::path::PathBuf,
+) -> Result<Option<T>> {
+    let Some(bytes) = registry_bytes(path.clone()).await? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .or_else(|original| {
+            let repaired = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(repair_snapshot_surrogates)
+                .and_then(|repaired| serde_json::from_str(&repaired).ok());
+            repaired.ok_or(original)
+        })
+        .map(Some)
+        .map_err(|error| Error::serde(format!("parse {}", path.display()), path, error))
+}
+
+// Match the old snapshot reader's repair on the already bounded buffer.
+// JSON's other invalid escapes and malformed UTF-8 still fail decoding.
+fn repair_snapshot_surrogates(mut text: &str) -> Option<String> {
+    let mut repaired = String::new();
+    let mut changed = false;
+    let unit = |escape: &str| {
+        let digits = escape.strip_prefix(r"\u")?.get(..4)?;
+        u16::from_str_radix(digits, 16).ok()
+    };
+    while let Some(index) = text.find('\\') {
+        let (prefix, escape) = text.split_at(index);
+        repaired.push_str(prefix);
+        let escaped = escape.get(1..)?.chars().next()?;
+        let mut width = 1 + escaped.len_utf8();
+        let mut replacement = None;
+        if let Some(first) = unit(escape) {
+            width = 6;
+            if (0xD800..=0xDBFF).contains(&first)
+                && unit(&escape[width..]).is_some_and(|next| (0xDC00..=0xDFFF).contains(&next))
+            {
+                width += 6;
+            } else if (0xD800..=0xDFFF).contains(&first) {
+                replacement = Some(r"\ufffd");
+                changed = true;
+            }
+        }
+        repaired.push_str(replacement.unwrap_or(&escape[..width]));
+        text = &escape[width..];
+    }
+    repaired.push_str(text);
+    changed.then_some(repaired)
+}
+
 #[cfg(test)]
 impl FileRemoteStore {
     fn pause_next_publication(
@@ -1196,6 +1416,148 @@ mod tests {
             next_retry_at: None,
             attempts: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_registry_refuses_overlength_malformed_and_symlink_inputs() {
+        let root = tempfile::tempdir().expect("a new project");
+        let paths = Paths::new(root.path());
+        std::fs::create_dir(paths.root()).expect("the project marker");
+        let path = paths.remotes_path();
+        let store = FileRemoteStore::new(paths);
+        let mut at_limit = b"[]\n#".to_vec();
+        at_limit.resize(super::super::fs_utils::MAX_YAML_READ_SIZE, b'x');
+        std::fs::write(&path, &at_limit).expect("seed the exact limit");
+        assert!(store.list_bounded().await.expect("at the limit").is_empty());
+        at_limit.push(b'x');
+        for bytes in [&at_limit[..], &b"[: malformed"[..]] {
+            std::fs::write(&path, bytes).expect("seed bad registry bytes");
+            assert!(store.list_bounded().await.is_err());
+            assert!(matches!(
+                store.add_bounded(config("peer")).await,
+                Err(RegistryEditError::NotExecuted(_))
+            ));
+            assert_eq!(std::fs::read(&path).expect("read unchanged input"), bytes);
+        }
+        #[cfg(unix)]
+        {
+            let target = root.path().join("registry-decoy.yml");
+            std::fs::write(&target, b"[]\n").expect("write the decoy");
+            std::fs::remove_file(&path).expect("remove the test registry");
+            std::os::unix::fs::symlink(&target, &path).expect("link the test registry");
+            assert!(store.list_bounded().await.is_err());
+            assert!(matches!(
+                store.remove_bounded("peer").await,
+                Err(RegistryEditError::NotExecuted(_))
+            ));
+            assert_eq!(std::fs::read_link(&path).expect("the link remains"), target);
+            assert_eq!(std::fs::read(&target).expect("read the decoy"), b"[]\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_registry_reports_status_cleanup_failure_after_removal() {
+        let root = tempfile::tempdir().expect("a new project");
+        let paths = Paths::new(root.path());
+        let store = FileRemoteStore::new(paths.clone());
+        store
+            .add_bounded(config("peer"))
+            .await
+            .expect("seed the registry");
+        std::fs::create_dir_all(paths.remotes_dir().join("peer.json"))
+            .expect("the status path is a directory");
+        assert!(matches!(
+            store.remove_bounded("peer").await,
+            Err(RegistryEditError::Unknown(_))
+        ));
+        assert!(
+            store
+                .list_bounded()
+                .await
+                .expect("read the registry")
+                .is_empty()
+        );
+        assert!(matches!(
+            store.remove_bounded("peer").await,
+            Err(RegistryEditError::NotExecuted(error)) if error.to_string() == "Remote peer not found"
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_snapshots_enforce_both_limits_and_validate_aliases_and_agents() {
+        let root = tempfile::tempdir().expect("a new project");
+        let paths = Paths::new(root.path());
+        let store = FileRemoteStore::new(paths.clone());
+        std::fs::create_dir_all(paths.remotes_dir()).expect("a project status directory");
+        let status_path = paths.remotes_dir().join("peer.json");
+        let inbound_path = paths.remotes_dir().join("_inbound.json");
+        let valid = status("peer");
+        let inbound = InboundStatus {
+            controller_name: "synthetic-controller".into(),
+            instance_id: "synthetic-inbound".into(),
+            connected_since: "2026-10-15T00:00:00Z".into(),
+            agents: valid.agents.clone(),
+            controller_version: None,
+        };
+        for (path, mut bytes) in [
+            (
+                &status_path,
+                serde_json::to_vec(&RemoteStatusRecord(valid.clone())).expect("serialize status"),
+            ),
+            (
+                &inbound_path,
+                serde_json::to_vec(&InboundStatusRecord(inbound)).expect("serialize inbound"),
+            ),
+        ] {
+            bytes.resize(super::super::fs_utils::MAX_YAML_READ_SIZE, b' ');
+            std::fs::write(path, &bytes).expect("write at the limit");
+        }
+        assert!(
+            store
+                .read_status_snapshot("peer")
+                .await
+                .expect("bounded status")
+                .is_some()
+        );
+        assert!(
+            store
+                .read_inbound_snapshot()
+                .await
+                .expect("bounded inbound")
+                .is_some()
+        );
+        for path in [&status_path, &inbound_path] {
+            use std::io::Write;
+            File::options()
+                .append(true)
+                .open(path)
+                .expect("open the snapshot")
+                .write_all(b" ")
+                .expect("write one byte over the limit");
+        }
+        assert!(store.read_status_snapshot("peer").await.is_err());
+        assert!(store.read_inbound_snapshot().await.is_err());
+        std::fs::write(
+            &status_path,
+            br#"{"alias":"peer","addr":"host","online":false,"last_error":"\ud800 \ud83d\ude80 \\ud800"}"#,
+        )
+        .expect("write a snapshot with a legacy lone surrogate");
+        let repaired = store
+            .read_status_snapshot("peer")
+            .await
+            .expect("old surrogate handling survives the bounded read")
+            .expect("the snapshot exists");
+        assert_eq!(repaired.last_error.as_deref(), Some("� 🚀 \\ud800"));
+        write_json(&status_path, &RemoteStatusRecord(status("other")))
+            .await
+            .expect("write an alias mismatch");
+        assert!(store.read_status_snapshot("peer").await.is_err());
+        let mut invalid = valid;
+        invalid.agents[0].id = "invalid@id".into();
+        write_json(&status_path, &RemoteStatusRecord(invalid))
+            .await
+            .expect("write an invalid agent");
+        assert!(store.read_status_snapshot("peer").await.is_err());
     }
 
     /// A `remotes/<alias>.json` written by 0.5.0 must still load, and the

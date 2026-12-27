@@ -1,17 +1,21 @@
 //! Hosted proofs for the inactive joined event reads. All state is invented.
 
+use super::registry::standalone_failure;
 use super::{
     AdmittedRead, COMMIT, NOW, ServedProject, answer, assert_refused, cli, fixture, frame, holder,
     open_storage, owner, record, result, served_facts, session, start, stop_and_reopen, task,
     within, worker,
 };
 use crate::ops::OpContext;
+use crate::ops::authorization::joined_session_tests::running_changes::registry::legacy_handler;
 use crate::ops::authorization::session::{Authenticated, Served};
 use crate::ops::protocol3::read_error;
 use crate::ops::read_reply::ReadReply;
 use crate::session::MAX_STREAMED_RESULT_BYTES;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use orch_core::store::{Caller, Lane, StorageExt, events::SequencedEvent, leases::Lease};
+use orch_core::store::{
+    Caller, Lane, StorageExt, StoreError, events::SequencedEvent, leases::Lease,
+};
 use orch_domain::{RunEvent, RunEventType};
 use orch_engine::NativeReadError;
 use orch_engine::container::NativeRuntime;
@@ -473,6 +477,50 @@ fn joined_events_refuse_small_budget_and_never_return_a_partial_damaged_array() 
         assert_eq!(error.message.as_str(), "storage operation failed");
         assert_eq!(asked.get(), 1);
         fixture.finish(runtime).await;
+    });
+}
+
+/// A generic failure of the storage read answers as the standalone handler
+/// answers a run file it cannot read: unknown, with the same code, and the
+/// storage text stays sanitized.
+#[test]
+fn joined_event_read_failures_match_the_standalone_handlers() {
+    within(|| async {
+        let fixture = EventFixture::new(&[event(1, json!(1))]).await;
+        let project = &fixture.served.key;
+        let legacy = legacy_handler(fixture.root.path()).await;
+        // A directory where the 1.0 run file was.
+        let path = Paths::new(fixture.root.path())
+            .run_events_path(RUN)
+            .expect("an invented JSONL path");
+        std::fs::remove_file(&path).expect("remove the invented legacy event");
+        std::fs::create_dir(&path).expect("make the legacy event file unreadable");
+        let connection = cli();
+        let auth = record(&connection, owner(project), None);
+        let served = served_facts(project, None, NOW);
+        for request in [request(RUN, None), request(RUN, Some(2))] {
+            let expected = standalone_failure(&legacy, &request).await;
+            assert_eq!(
+                (expected.code, expected.execution),
+                (ErrorCode::General, Execution::Unknown)
+            );
+            let reply = AdmittedRead::admit(&served, &connection, Some(&auth), &request, COMMIT)
+                .expect("the event read is admitted")
+                .run_events(|_, _, _, _| {
+                    std::future::ready(Err(NativeReadError::Store(StoreError::Backend(
+                        orch_core::Error::other("invented storage failure"),
+                    ))))
+                })
+                .await;
+            assert_eq!(
+                reply.expect_err("a failed event read gives no array"),
+                ErrorBody::new(
+                    expected.code,
+                    "storage operation failed",
+                    expected.execution
+                )
+            );
+        }
     });
 }
 

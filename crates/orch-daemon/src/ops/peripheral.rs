@@ -918,7 +918,7 @@ async fn template_list(root: &Path, include_builtins: bool) -> OpResult<Vec<Temp
     Ok(entries)
 }
 
-fn normalize_addr(addr: &str) -> orch_core::Result<String> {
+pub(super) fn normalize_addr(addr: &str) -> orch_core::Result<String> {
     if addr.is_empty() || addr.chars().any(char::is_whitespace) || addr.contains('/') {
         return Err(Error::invalid_arguments(
             "Remote address must be host[:port]",
@@ -945,7 +945,7 @@ fn normalize_addr(addr: &str) -> orch_core::Result<String> {
     }
 }
 
-fn offline(entry: RemoteConfig) -> RemoteStatus {
+pub(super) fn offline(entry: RemoteConfig) -> RemoteStatus {
     RemoteStatus {
         alias: entry.alias,
         addr: entry.addr,
