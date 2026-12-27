@@ -717,9 +717,11 @@ struct Measure {
 }
 
 impl Measure {
-    /// `None` when the events encode to more than `free` bytes. The walk stops
-    /// at the first event that does not fit, so what a refused batch costs to
-    /// refuse is bounded by what was free, not by what it holds.
+    /// `None` when the events encode to more than `free` bytes. Secret values
+    /// are masked first, so the size is that of what would be stored. The walk
+    /// stops at the first event that does not fit, so what a refused batch
+    /// costs to refuse is bounded by what was free and by the text of that one
+    /// event, which masking has to read, not by what the batch holds.
     fn of(events: &[SequencedEvent], free: usize) -> Option<Self> {
         let mut costs = Vec::with_capacity(events.len());
         let mut encoded = Vec::with_capacity(events.len());
@@ -727,7 +729,7 @@ impl Measure {
         for event in events {
             #[cfg(test)]
             ENCODED.with(|n| n.set(n.get() + 1));
-            let row = EncodedEvent::encode(event, free.checked_sub(bytes)?)?;
+            let row = super::encode_masked(event, free.checked_sub(bytes)?)?;
             bytes = bytes.checked_add(row.payload.len())?;
             costs.push(row.rows());
             encoded.push(row);

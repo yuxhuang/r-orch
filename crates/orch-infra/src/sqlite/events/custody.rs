@@ -19,7 +19,6 @@ use orch_core::store::{Caller, StoreError};
 use orch_domain::RunEvent;
 use rusqlite::{Transaction, params};
 
-use super::encoded::EncodedEvent;
 use super::{
     EventBatch, EventProducer, EventProducerOptions, MAX_STORED, Rejected, Submission,
     SubmitFailure,
@@ -148,7 +147,8 @@ impl Envelope {
         // fixed_bytes includes the per-row term and the claim strings.
         for event in events {
             let seq = event.seq;
-            let size = EncodedEvent::encode(&event, BATCH_BYTES).map(|row| row.payload.len());
+            // The masked size: the producer stores the masked form.
+            let size = super::encode_masked(&event, BATCH_BYTES).map(|row| row.payload.len());
             batch.events.push(event);
             if let Some(size) = size
                 && batch.events.len() <= self.rows

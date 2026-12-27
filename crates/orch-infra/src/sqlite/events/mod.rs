@@ -22,8 +22,11 @@
 //!   (R27), as it does for the other bulk work.
 //!
 //! Stored form: `payload` is the whole `RunEvent` JSON through 64 KiB, then
-//! a tagged blob reference. Reads return the original timestamp string and data. `type` repeats
-//! the event type for queries and is checked against the payload on every read.
+//! a tagged blob reference. A new event has its secret values masked in `data`
+//! (`storage::redact`) before it is encoded and sized; an imported one is kept
+//! as it was. Reads return the original timestamp string and the stored data.
+//! `type` repeats the event type for queries and is checked against the payload
+//! on every read.
 //! `at` is the timestamp in UTC milliseconds, or 0 when it is not an RFC 3339
 //! instant (an imported 1.0 line can carry any text); it is for queries only.
 //! Sequence numbers and gap ranges must fit a SQLite integer, so one above
@@ -37,10 +40,12 @@ pub(in crate::sqlite) mod array;
 pub(in crate::sqlite) mod encoded;
 
 use crate::blob::{BlobError, BlobHash, DiskBlobStore, Placement, placement};
+use crate::storage::redact::redact_event;
 use orch_core::store::events::{AppendResult, EventGap, PruneResult, SequencedEvent};
 use orch_core::store::{Caller, Principal, StoreError};
 use orch_domain::{RunEvent, RunEventType};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::borrow::Cow;
 
 /// The most rows a read, a tail or a prune handles in one call (the port's bound).
 pub(super) const MAX_ROWS: usize = 1_000;
@@ -445,10 +450,29 @@ fn check_lease(
 }
 
 fn encode(event: &RunEvent) -> Result<(i64, &'static str, String)> {
-    let payload = serde_json::to_string(event)
+    let event = redact_event(event);
+    let payload = serde_json::to_string(&event)
         .map_err(|e| invalid(&format!("event cannot be stored as JSON: {e}")))?;
-    let at = event_at(event);
+    let at = event_at(&event);
     Ok((at, event.event_type.as_str(), payload))
+}
+
+/// `EncodedEvent::encode` for a new event: secret values are taken out before
+/// it is encoded, so that what is counted against `limit` and by the caller is
+/// what is stored. The event handed over stays as it is, so each encoding starts
+/// from it and none masks an already masked value. The importer does not come
+/// here: it encodes with `EncodedEvent::encode`, which keeps the 1.0 bytes.
+fn encode_masked(row: &SequencedEvent, limit: usize) -> Option<encoded::EncodedEvent> {
+    match redact_event(&row.event) {
+        Cow::Borrowed(_) => encoded::EncodedEvent::encode(row, limit),
+        Cow::Owned(event) => encoded::EncodedEvent::encode(
+            &SequencedEvent {
+                seq: row.seq,
+                event,
+            },
+            limit,
+        ),
+    }
 }
 
 const BLOB_TAG: &str = "orch.event.blob.v1";
@@ -618,3 +642,358 @@ pub use producer::{
     EventBatch, EventProducer, EventProducerOptions, ProducerHeld, Rejected, Submission,
     SubmitFailure, TransactionReport,
 };
+
+#[cfg(test)]
+mod masking_tests {
+    //! Secret values in new run events, on the real storage. Every value here is
+    //! invented.
+
+    use super::producer::accounted_bytes;
+    use super::*;
+    use crate::data_dir::{DataDir, Holder, LockKind};
+    use crate::import::{ImportBatch, ImportEvent, ImportEventBatch, ImportRow};
+    use crate::sqlite::{
+        ConnectionRole, SqliteStorage, StorageOptions, Synchronous, migrations, open_connection,
+    };
+    use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
+    use orch_core::store::{ConfigEntry, Entity, Lane, StorageExt};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const INLINE: usize = crate::blob::INLINE_TEXT_MAX_BYTES;
+
+    fn caller() -> Caller {
+        Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    fn row(seq: u64, data: Value) -> SequencedEvent {
+        SequencedEvent {
+            seq,
+            event: RunEvent {
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                event_type: RunEventType::AgentOutput,
+                data,
+            },
+        }
+    }
+
+    /// A new database of its own with one leased run.
+    fn fixture(kind: LockKind) -> (tempfile::TempDir, Arc<DataDir>, Lease) {
+        let root = tempfile::tempdir().unwrap();
+        let data = DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .unwrap();
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        migrations::migrate(&data, &mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let outcome = crate::sqlite::leases::claim_lease(
+            &tx,
+            &caller(),
+            &NewLease {
+                task: "task".into(),
+                agent: "agent".into(),
+                run: "run".into(),
+            },
+            0,
+        )
+        .unwrap();
+        let ClaimOutcome::Granted(lease) = outcome else {
+            panic!("the run was not leased")
+        };
+        tx.commit().unwrap();
+        drop(conn);
+        (root, Arc::new(data), lease)
+    }
+
+    fn batch(lease: &Lease, events: Vec<SequencedEvent>) -> EventBatch {
+        EventBatch {
+            caller: caller(),
+            run: lease.run.clone(),
+            lineage: lease.lineage.clone(),
+            epoch: lease.epoch,
+            events,
+        }
+    }
+
+    async fn append(
+        storage: &SqliteStorage,
+        lease: &Lease,
+        events: Vec<SequencedEvent>,
+    ) -> AppendResult {
+        let lease = lease.clone();
+        storage
+            .transaction(caller(), Lane::Events, move |unit| {
+                unit.append_events(&lease.run, &lease.lineage, lease.epoch, &events)
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Each stored row as `(seq, the column)`, and the sizes of the blobs.
+    fn stored(data: &DataDir) -> (Vec<(i64, String)>, Vec<i64>) {
+        let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        let rows = conn
+            .prepare("SELECT seq, payload FROM run_events ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let blobs = conn
+            .prepare("SELECT size FROM blobs ORDER BY size")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (rows, blobs)
+    }
+
+    fn secret_data() -> Value {
+        json!({
+            "password": "made-up-value-0001",
+            "text": "run with API_KEY=made-up-value-0002 now",
+        })
+    }
+
+    fn masked_data() -> Value {
+        json!({"password": "[redacted]", "text": "run with API_KEY=[redacted] now"})
+    }
+
+    fn assert_masked(data: &DataDir) {
+        let (rows, _) = stored(data);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].1.contains("made-up"), "stored: {}", rows[0].1);
+        let event: RunEvent = serde_json::from_str(&rows[0].1).unwrap();
+        assert_eq!(event.data, masked_data());
+    }
+
+    #[tokio::test]
+    async fn a_direct_append_stores_a_new_event_masked() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        append(&storage, &lease, vec![row(1, secret_data())]).await;
+        storage.close().await.unwrap();
+        assert_masked(&data);
+    }
+
+    #[tokio::test]
+    async fn the_producer_stores_a_new_event_masked() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let producer = EventProducer::new(storage.clone(), EventProducerOptions::default());
+        let submission = producer
+            .submit(batch(&lease, vec![row(1, secret_data())]))
+            .unwrap();
+        submission.await.unwrap();
+        producer.close().await;
+        storage.close().await.unwrap();
+        assert_masked(&data);
+    }
+
+    #[tokio::test]
+    async fn custody_stores_a_new_event_masked() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let mut claim = storage
+            .custody_owner()
+            .unwrap()
+            .claim(&caller(), &lease, 0)
+            .unwrap();
+        assert_eq!(claim.number(), Some(1));
+        claim.rows(vec![row(1, secret_data())]).unwrap();
+        claim.settled().await.unwrap();
+        storage.close().await.unwrap();
+        assert_masked(&data);
+    }
+
+    /// Custody cuts its batches by the stored size. This event is over one
+    /// custody batch as it was handed over and far under it as it is stored.
+    #[tokio::test]
+    async fn custody_counts_the_masked_bytes() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let mut claim = storage
+            .custody_owner()
+            .unwrap()
+            .claim(&caller(), &lease, 0)
+            .unwrap();
+        assert_eq!(claim.number(), Some(1));
+        let long = "m".repeat(5 * 1024 * 1024);
+        claim
+            .rows(vec![row(1, json!({ "password": long }))])
+            .unwrap();
+        claim.settled().await.unwrap();
+        storage.close().await.unwrap();
+        let (rows, blobs) = stored(&data);
+        assert_eq!(rows.len(), 1, "the event became a gap");
+        assert!(rows[0].1.contains("[redacted]"));
+        assert_eq!(blobs, Vec::<i64>::new());
+    }
+
+    /// An event whose stored form is exactly `masked` bytes, with a secret of
+    /// `secret` characters, and that stored form.
+    fn sized(secret: usize, masked: usize) -> (SequencedEvent, String) {
+        let data =
+            |password: &str, pad: usize| json!({"password": password, "pad": "x".repeat(pad)});
+        let base = serde_json::to_string(&row(1, data("[redacted]", 0)).event)
+            .unwrap()
+            .len();
+        let pad = masked - base;
+        let stored = serde_json::to_string(&row(1, data("[redacted]", pad)).event).unwrap();
+        assert_eq!(stored.len(), masked);
+        (row(1, data(&"m".repeat(secret), pad)), stored)
+    }
+
+    /// A long secret shrinks a blob-sized event into the row, and a short one
+    /// grows a row-sized event into a blob. Placement, the blob's size and the
+    /// producer's byte count all follow the stored form.
+    #[tokio::test]
+    async fn stored_and_counted_bytes_agree_across_the_inline_bound() {
+        for (secret, masked) in [(200, INLINE), (1, INLINE + 1)] {
+            let (event, expected) = sized(secret, masked);
+            let raw = serde_json::to_string(&event.event).unwrap().len();
+            assert_ne!(raw > INLINE, masked > INLINE, "the case does not cross");
+
+            let (_root, data, lease) = fixture(LockKind::Daemon);
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let batch = batch(&lease, vec![event]);
+            // Room for the stored form and not one byte more.
+            let counted = batch.fixed_bytes() + masked;
+            assert_eq!(accounted_bytes(&batch), counted);
+            let producer = EventProducer::new(
+                storage.clone(),
+                EventProducerOptions {
+                    byte_limit: counted - 1,
+                    ..EventProducerOptions::default()
+                },
+            );
+            assert!(matches!(
+                producer.submit(batch.clone()),
+                Err(Rejected::TooLarge(_))
+            ));
+            producer.close().await;
+            storage.close().await.unwrap();
+
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            let producer = EventProducer::new(
+                storage.clone(),
+                EventProducerOptions {
+                    byte_limit: counted,
+                    ..EventProducerOptions::default()
+                },
+            );
+            let receipt = producer
+                .submit(batch)
+                .expect("the stored form fits")
+                .await
+                .unwrap();
+            assert_eq!(receipt.stored, 1);
+            producer.close().await;
+            storage.close().await.unwrap();
+
+            let (rows, blobs) = stored(&data);
+            if masked > INLINE {
+                assert_eq!(blobs, [masked as i64]);
+                assert!(rows[0].1.starts_with('['), "not a blob reference");
+            } else {
+                assert_eq!(blobs, Vec::<i64>::new());
+                assert_eq!(rows[0].1, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replayed_event_is_skipped_and_the_masked_bytes_stay() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let (inline, _) = sized(200, INLINE);
+        let (mut blob, _) = sized(1, INLINE + 1);
+        blob.seq = 2;
+        let first = append(&storage, &lease, vec![inline.clone(), blob.clone()]).await;
+        assert_eq!((first.stored, first.skipped), (2, 0));
+        let before = stored(&data);
+        assert!(!before.0[0].1.contains("mmmm"));
+        assert_eq!(before.1, [(INLINE + 1) as i64]);
+
+        let again = append(&storage, &lease, vec![inline.clone(), blob.clone()]).await;
+        assert_eq!((again.stored, again.skipped), (0, 2));
+        let producer = EventProducer::new(storage.clone(), EventProducerOptions::default());
+        let replay = producer
+            .submit(batch(&lease, vec![inline, blob]))
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!((replay.stored, replay.skipped), (0, 2));
+        producer.close().await;
+        storage.close().await.unwrap();
+        assert_eq!(stored(&data), before);
+    }
+
+    /// The importer keeps the 1.0 bytes, and reads them back as equal.
+    #[tokio::test]
+    async fn an_imported_event_stays_verbatim() {
+        let (_root, data, _) = fixture(LockKind::Import);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        storage
+            .import_batch(
+                caller(),
+                ImportBatch {
+                    source: "/synthetic".into(),
+                    rows: vec![ImportRow {
+                        _custody: None,
+                        entity: Entity::Config(ConfigEntry {
+                            key: "synthetic".into(),
+                            value: "true".into(),
+                        }),
+                        source_sha256: "a".repeat(64),
+                        run: None,
+                        task_source: None,
+                    }],
+                },
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let event = row(1, secret_data()).event;
+        for check_only in [false, true] {
+            storage
+                .import_events(
+                    caller(),
+                    ImportEventBatch {
+                        source: "/synthetic".into(),
+                        run: "run_imported".into(),
+                        sha256: "b".repeat(64),
+                        offset: 0,
+                        items: vec![ImportEvent::Event {
+                            line: 1,
+                            value: event.clone(),
+                        }],
+                        eof: true,
+                    },
+                    check_only,
+                )
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+        }
+        storage.close().await.unwrap();
+        let (rows, _) = stored(&data);
+        assert_eq!(rows, [(1, serde_json::to_string(&event).unwrap())]);
+    }
+}
