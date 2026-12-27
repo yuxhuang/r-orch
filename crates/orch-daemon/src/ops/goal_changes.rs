@@ -92,7 +92,7 @@ impl AdmittedChange {
 }
 
 /// Why a change made nothing: the port's error, or the goal rule's own answer.
-enum Refusal {
+pub(super) enum Refusal {
     Store(StoreError),
     Handler(ErrorBody),
 }

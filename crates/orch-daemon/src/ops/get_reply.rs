@@ -122,27 +122,14 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            let view = snapshot.as_ref();
-            let reader = &authority.caller.principal;
-            let team = team_of(&args.agent_id, reader, |page| async move {
-                view.list(&Filter::Teams, &page).await
-            })
-            .await?;
-            // A refusal names the team that was found, not the agent asked about.
-            let id = team
-                .as_ref()
-                .and_then(|team| team.entity.get("id")?.as_str())
-                .map(str::to_owned);
-            let body = encode(&team)?;
-            ReadReply::new(
-                OkFrame3::applied(request.id, body, observed_commit_seq),
-                || {
-                    format!(
-                        "team {}",
-                        display_entity_id(id.as_deref().unwrap_or_default())
-                    )
-                },
+            team_reply(
+                snapshot.as_ref(),
+                &authority.caller.principal,
+                &args.agent_id,
+                request.id,
+                observed_commit_seq,
             )
+            .await
         }
         _ => {
             permit(authority, request)?;
@@ -180,9 +167,9 @@ fn point_target(request: &Request) -> Result<(EntityKind, &'static str, &str), E
     })
 }
 
-/// Answer an authorized task, agent, team, run, context or goal point read
-/// from one snapshot. A context row or progress note that expired before `now`
-/// is absent.
+/// Answer an authorized task, agent, team, run, context or goal point read,
+/// or `team.for_agent`, from one snapshot. A context row or progress note that
+/// expired before `now` is absent.
 pub(super) async fn point_reply(
     snapshot: &dyn ReadSnapshot,
     reader: &Principal,
@@ -192,6 +179,16 @@ pub(super) async fn point_reply(
 ) -> Result<ReadReply, ErrorBody> {
     if matches!(request.req, Request::GoalGet(_) | Request::GoalProgress(_)) {
         return goal_reply(snapshot, reader, request, observed_commit_seq, Some(now)).await;
+    }
+    if let Request::TeamForAgent(args) = &request.req {
+        return team_reply(
+            snapshot,
+            reader,
+            &args.agent_id,
+            request.id,
+            observed_commit_seq,
+        )
+        .await;
     }
     let (kind, family, id) = point_target(&request.req)?;
     let body = match &request.req {
@@ -240,6 +237,36 @@ async fn goal_reply(
         _ => return Err(refuse("this operation does not read one goal result")),
     };
     entity_reply(request.id, body, observed_commit_seq, "goal", id)
+}
+
+/// `team.for_agent` from one snapshot: the first active team of `agent`, or
+/// null.
+async fn team_reply(
+    snapshot: &dyn ReadSnapshot,
+    reader: &Principal,
+    agent: &str,
+    request: RequestId,
+    observed_commit_seq: u64,
+) -> Result<ReadReply, ErrorBody> {
+    let team = team_of(agent, reader, |page| async move {
+        snapshot.list(&Filter::Teams, &page).await
+    })
+    .await?;
+    // A refusal names the team that was found, not the agent asked about.
+    let id = team
+        .as_ref()
+        .and_then(|team| team.entity.get("id")?.as_str())
+        .map(str::to_owned);
+    let body = encode(&team)?;
+    ReadReply::new(
+        OkFrame3::applied(request, body, observed_commit_seq),
+        || {
+            format!(
+                "team {}",
+                display_entity_id(id.as_deref().unwrap_or_default())
+            )
+        },
+    )
 }
 
 fn entity_reply(

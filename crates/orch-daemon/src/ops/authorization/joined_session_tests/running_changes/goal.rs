@@ -106,7 +106,7 @@ fn refused<T: std::fmt::Debug>(reply: Result<T, ErrorBody>, code: ErrorCode) -> 
     error
 }
 
-fn unexpected_writer(
+pub(super) fn unexpected_writer(
     _: Caller,
     _: WriteWork,
 ) -> std::future::Ready<Result<WriteAttempt, NativeReadError>> {

@@ -1,0 +1,1 @@
+The inactive joined SQLite owner writes `team.create`, `team.join`, `team.leave`, `team.add_task`, `team.remove_task`, `team.set_lead`, `team.disband`, `message.send`, `message.broadcast` and `message.mark_read`, each with its request key in one transaction. A broadcast or a mark-read that fails leaves no message changed. A recipient at a remote peer is not handled yet.
