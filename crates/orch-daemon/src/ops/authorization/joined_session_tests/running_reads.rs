@@ -6,6 +6,8 @@
 
 mod agents;
 mod goals;
+mod messages;
+mod teams;
 
 use std::cell::Cell;
 use std::future::Future;

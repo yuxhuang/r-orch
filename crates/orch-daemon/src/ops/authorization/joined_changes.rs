@@ -26,6 +26,12 @@ pub(super) mod context;
 #[path = "../goal_changes.rs"]
 mod goal_changes;
 
+#[path = "../message_changes.rs"]
+mod message_changes;
+
+#[path = "../team_changes.rs"]
+mod team_changes;
+
 pub(super) struct AdmittedChange {
     caller: Caller,
     request: RequestFrame3,
