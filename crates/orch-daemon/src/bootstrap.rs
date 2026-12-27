@@ -8,6 +8,13 @@ use orch_infra::storage::fs_utils::{
 };
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "SQLite init remains inactive pending ownership seeding"
+)]
+mod creation;
+
 /// The combined default prompt template, from WP-3's
 /// `orch_infra::template`.
 ///
