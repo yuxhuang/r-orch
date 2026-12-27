@@ -1058,7 +1058,7 @@ impl SqliteStorage {
         if !closed && let Some(step) = self.owner.exports.pending() {
             tracing::warn!(
                 step,
-                "the stop still waits for an export, which keeps the data directory locked"
+                "the stop still waits for an export or a backup, which keeps the data directory locked"
             );
         }
         closed

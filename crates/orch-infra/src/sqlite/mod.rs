@@ -11,8 +11,8 @@ pub use crate::data_dir::{
     destination::DestinationFault,
 };
 pub use backup::{
-    ExportBackup, ExportRefusal, ExportReport, ExportSubject, KEPT_NOTICE as EXPORT_KEPT_NOTICE,
-    NOTICE as EXPORT_NOTICE, Refused as ExportRefused,
+    BackupRefusal, BackupRefused, ExportBackup, ExportRefusal, ExportReport, ExportSubject,
+    KEPT_NOTICE as EXPORT_KEPT_NOTICE, NOTICE as EXPORT_NOTICE, Refused as ExportRefused,
 };
 pub use blob_delete::{BlobDeleteOutcome, DeletionExclusion, DeletionHold, submit_blob_delete};
 mod connection;
