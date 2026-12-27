@@ -441,23 +441,28 @@ async fn stop_and_reopen(runtime: NativeRuntime, data: &Path) {
 fn within<F: Future<Output = ()>>(exercise: impl FnOnce() -> F + Send + 'static) {
     // A Tokio timer alone cannot bound synchronous startup or teardown.
     let (finished, result) = std::sync::mpsc::sync_channel(1);
-    let thread = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a current-thread test runtime builds");
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            runtime.block_on(async {
-                tokio::time::timeout(BOUND, exercise())
-                    .await
-                    .expect("joined session timed out");
-            });
-        }));
-        runtime.shutdown_timeout(BOUND);
-        finished
-            .send(outcome)
-            .expect("the watchdog still holds its receiver");
-    });
+    // Debug builds can need extra stack when constructing and polling joined futures.
+    let thread = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a current-thread test runtime builds");
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                runtime.block_on(async {
+                    let exercise = Box::pin(exercise());
+                    tokio::time::timeout(BOUND, exercise)
+                        .await
+                        .expect("joined session timed out");
+                });
+            }));
+            runtime.shutdown_timeout(BOUND);
+            finished
+                .send(outcome)
+                .expect("the watchdog still holds its receiver");
+        })
+        .expect("the joined session exercise thread spawns");
     let outcome = result
         .recv_timeout(BOUND * 3)
         .expect("joined session watchdog");
