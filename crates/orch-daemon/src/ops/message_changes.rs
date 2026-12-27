@@ -1,0 +1,238 @@
+//! Message writes for the inactive joined writer, with 1.0's rules. A whole
+//! broadcast or mark-read is one unit of work, so neither is left half written.
+//! A recipient at a peer (`<id>@<alias>`) is outside this cut.
+
+use std::future::Future;
+
+use orch_core::clock::iso_from_epoch_ms;
+use orch_core::ids::IdGenerator;
+use orch_core::store::{
+    self, Caller, Entity, EntityKind, Filter, StoreError, UnitOfWork, WriteWork,
+};
+use orch_domain::{
+    AgentStatus, DEFAULT_MESSAGE_TTL_MS, MAX_MESSAGE_TTL_MS, Message, MessageChannel, MessageStatus,
+};
+use orch_engine::NativeReadError;
+use orch_infra::ids::NanoIdGenerator;
+use orch_infra::sqlite::WriteAttempt;
+use orch_proto::error::ErrorBody;
+use orch_proto::ops::Request;
+use orch_proto::ops::args::{MessageBroadcastArgs, MessageMarkReadArgs, MessageSendArgs};
+use orch_proto::v3::revision::{Revision, Versioned};
+
+use super::AdmittedChange;
+use super::goal_changes::Refusal;
+use super::team_changes::all;
+use crate::ops::protocol3::{Executed, refuse};
+
+/// The one sender that need not be a stored agent.
+const CLI_SENDER: &str = "cli";
+/// 1.0's subject default and caps. The engine keeps its own copies private.
+const NO_SUBJECT: &str = "(no subject)";
+const SUBJECT_MAX_UNITS: usize = 200;
+const BODY_MAX_UNITS: usize = 4000;
+
+impl AdmittedChange {
+    /// Run one admitted message write. A result of `None` leaves a request
+    /// outside this cut: it opens no writer.
+    pub(in crate::ops::authorization) async fn run_message_change<F>(
+        self,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Option<Executed>, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let change = match &self.request.req {
+            Request::MessageSend(args) if !args.to_agent_id.as_str().contains('@') => {
+                Change::Send(args.clone())
+            }
+            Request::MessageBroadcast(args) => Change::Broadcast(args.clone()),
+            Request::MessageMarkRead(args) => Change::MarkRead(args.clone()),
+            _ => return Ok(None),
+        };
+        let now_ms = self.now_ms;
+        self.run_ruled(write, move |unit| match change {
+            Change::Send(args) => send(unit, args, now_ms),
+            Change::Broadcast(args) => broadcast(unit, args, now_ms),
+            Change::MarkRead(args) => mark_read(unit, args, now_ms),
+        })
+        .await
+        .map(Some)
+    }
+}
+
+enum Change {
+    Send(MessageSendArgs),
+    Broadcast(MessageBroadcastArgs),
+    MarkRead(MessageMarkReadArgs),
+}
+
+fn send(unit: &mut dyn UnitOfWork, args: MessageSendArgs, now_ms: i64) -> Result<String, Refusal> {
+    let mut message = draft(
+        unit,
+        args.from_agent_id.as_str(),
+        args.subject.as_str(),
+        args.body.as_str(),
+        args.ttl_ms,
+        now_ms,
+    )?;
+    let to = args.to_agent_id.as_str();
+    if to.is_empty() {
+        return Err(refuse("to_agent_id is required for direct messages").into());
+    }
+    if unit.get(EntityKind::Agent, to)?.is_none() {
+        return Err(refuse(&format!("Recipient agent not found: {to}")).into());
+    }
+    message.reply_to = args.reply_to.as_ref().map(|id| id.as_str().to_owned());
+    reply(&[create(unit, &message, to)?])
+}
+
+/// One message to every agent but the sender and the disabled ones. A team
+/// narrows that to its members; as in 1.0, an unknown team narrows nothing.
+fn broadcast(
+    unit: &mut dyn UnitOfWork,
+    args: MessageBroadcastArgs,
+    now_ms: i64,
+) -> Result<String, Refusal> {
+    let mut message = draft(
+        unit,
+        args.from_agent_id.as_str(),
+        args.subject.as_str(),
+        args.body.as_str(),
+        args.ttl_ms,
+        now_ms,
+    )?;
+    message.channel = MessageChannel::Broadcast;
+    message.team_id = args.team_id.as_ref().map(|id| id.as_str().to_owned());
+    let team = match message.team_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => unit.get(EntityKind::Team, id)?,
+        None => None,
+    };
+    let members = match team.map(|row| row.entity) {
+        Some(Entity::Team(team)) => Some(team.members),
+        Some(_) => return Err(StoreError::Unrepresentable.into()),
+        None => None,
+    };
+    let mut sent = Vec::new();
+    for entity in all(unit, &Filter::Agents)? {
+        let Entity::Agent(agent) = entity else {
+            return Err(StoreError::Unrepresentable.into());
+        };
+        let outside = members
+            .as_ref()
+            .is_some_and(|members| !members.iter().any(|member| member.agent_id == agent.id));
+        if outside || agent.id == message.from_agent_id || agent.status == AgentStatus::Disabled {
+            continue;
+        }
+        sent.push(create(unit, &message, &agent.id)?);
+    }
+    reply(&sent)
+}
+
+fn mark_read(
+    unit: &mut dyn UnitOfWork,
+    args: MessageMarkReadArgs,
+    now_ms: i64,
+) -> Result<String, Refusal> {
+    let delivered_at = iso_from_epoch_ms(now_ms);
+    let mut marked = Vec::new();
+    for id in args.ids.iter() {
+        let row = unit
+            .get(EntityKind::Message, id.as_str())?
+            .ok_or_else(|| refuse("message does not exist"))?;
+        let Entity::Message(mut message) = row.entity else {
+            return Err(StoreError::Unrepresentable.into());
+        };
+        if message.to_agent_id.as_deref() != Some(args.agent_id.as_str()) {
+            return Err(refuse("message belongs to another recipient").into());
+        }
+        message.status = MessageStatus::Delivered;
+        message.delivered_at = Some(delivered_at.clone());
+        let record = unit.update(Entity::Message(message.clone()), row.revision)?;
+        marked.push(versioned(*message, record.revision)?);
+    }
+    reply(&marked)
+}
+
+/// What every recipient's copy shares, after 1.0's checks in its order: body,
+/// lifetime, sender.
+fn draft(
+    unit: &dyn UnitOfWork,
+    from: &str,
+    subject: &str,
+    body: &str,
+    ttl_ms: Option<u64>,
+    now_ms: i64,
+) -> Result<Message, Refusal> {
+    if body.trim().is_empty() {
+        return Err(refuse("Message body is required").into());
+    }
+    let ttl_ms = ttl_ms.unwrap_or(DEFAULT_MESSAGE_TTL_MS);
+    if ttl_ms == 0 || ttl_ms > MAX_MESSAGE_TTL_MS {
+        return Err(refuse(&format!(
+            "TTL must be between 1ms and {MAX_MESSAGE_TTL_MS}ms"
+        ))
+        .into());
+    }
+    if from != CLI_SENDER && unit.get(EntityKind::Agent, from)?.is_none() {
+        return Err(refuse(&format!("Sender agent not found: {from}")).into());
+    }
+    let subject = if subject.is_empty() {
+        NO_SUBJECT
+    } else {
+        subject
+    };
+    Ok(Message {
+        id: String::new(),
+        channel: MessageChannel::Direct,
+        from_agent_id: from.to_owned(),
+        to_agent_id: None,
+        subject: capped(subject, SUBJECT_MAX_UNITS),
+        // Stored as sent, not trimmed.
+        body: capped(body, BODY_MAX_UNITS),
+        created_at: iso_from_epoch_ms(now_ms),
+        // The lifetime is at most a week, so it fits.
+        expires_at: Some(iso_from_epoch_ms(now_ms + ttl_ms as i64)),
+        status: MessageStatus::Pending,
+        delivered_at: None,
+        team_id: None,
+        reply_to: None,
+    })
+}
+
+/// The first `max_units` UTF-16 units of `text`, without half a surrogate pair.
+fn capped(text: &str, max_units: usize) -> String {
+    let mut units = 0;
+    text.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max_units
+        })
+        .collect()
+}
+
+fn create(
+    unit: &mut dyn UnitOfWork,
+    draft: &Message,
+    to: &str,
+) -> Result<Versioned<Message>, Refusal> {
+    let message = Message {
+        id: NanoIdGenerator::new().generate("msg"),
+        to_agent_id: Some(to.to_owned()),
+        ..draft.clone()
+    };
+    let record = unit.create(Entity::Message(Box::new(message.clone())))?;
+    versioned(message, record.revision)
+}
+
+fn versioned(message: Message, revision: store::Revision) -> Result<Versioned<Message>, Refusal> {
+    let revision = Revision::new(revision.get()).ok_or(StoreError::Unrepresentable)?;
+    Ok(Versioned {
+        entity: message,
+        revision,
+    })
+}
+
+fn reply(messages: &[Versioned<Message>]) -> Result<String, Refusal> {
+    serde_json::to_string(messages).map_err(|_| StoreError::Unrepresentable.into())
+}
