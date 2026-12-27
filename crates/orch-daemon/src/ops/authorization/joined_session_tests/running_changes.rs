@@ -27,6 +27,8 @@ use crate::ops::authorization::session::{Authenticated, Served};
 use crate::ops::authorization::tests::{session, task};
 use crate::ops::protocol3::{Executed, update_entity};
 
+mod context;
+
 const TASK: &str = "tsk_session";
 const OTHER: &str = "synthetic-other";
 const NOW: i64 = 1_767_225_600_000;
