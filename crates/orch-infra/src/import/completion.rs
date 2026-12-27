@@ -202,17 +202,21 @@ impl LegacyPin {
 /// Fixed, content-free refusal texts shared by every completion reader.
 pub const INCOMPATIBLE_SCHEMA: &str = "incompatible destination schema";
 pub const INTEGRITY_FAILED: &str = "destination failed its integrity check";
+const MISSING_PROJECT_DIRECTORY: &str =
+    "completed import has no project directory record; import again into a new data directory";
 
 #[derive(Debug)]
 enum Refusal {
     Schema,
     Integrity,
+    MissingProjectDirectory,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Schema => INCOMPATIBLE_SCHEMA,
             Self::Integrity => INTEGRITY_FAILED,
+            Self::MissingProjectDirectory => MISSING_PROJECT_DIRECTORY,
         })
     }
 }
@@ -373,6 +377,9 @@ pub enum CompletionError {
     /// The destination's schema is not the exact one this binary ships.
     #[error("incompatible destination schema")]
     Schema,
+    /// A pre-release import finished before the final transaction stored the path.
+    #[error("{MISSING_PROJECT_DIRECTORY}")]
+    MissingProjectDirectory,
     #[error("invalid import completion snapshot")]
     InvalidSnapshot,
 }
@@ -396,6 +403,7 @@ pub fn read_completion_with_memory(
     .map_err(|reason| match memory.budget().failure() {
         Some(error) => error.into(),
         None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
+        None if reason == MISSING_PROJECT_DIRECTORY => CompletionError::MissingProjectDirectory,
         None => CompletionError::InvalidSnapshot,
     })
 }
@@ -636,7 +644,18 @@ fn read_snapshot(
         if admit_schema(&tx)? == Admission::Uninitialised {
             return Ok(None);
         }
-        read_records(&tx, project)
+        let found = read_records(&tx, project)?;
+        if found.is_some() {
+            let bound: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1)",
+                [crate::sqlite::init::PROJECT_DIRECTORY],
+                |row| row.get(0),
+            )?;
+            if !bound {
+                return Err(Refusal::MissingProjectDirectory.into());
+            }
+        }
+        Ok(found)
     };
     let check = |found: Option<_>| -> Result<_, Box<dyn std::error::Error>> {
         // The read snapshot above is closed, so its read mark cannot hold back

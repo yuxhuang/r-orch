@@ -3714,6 +3714,7 @@ mod state_tests {
         let connection = rusqlite::Connection::open(data.database_path()).unwrap();
         connection.execute_batch("CREATE TRIGGER fail_complete BEFORE INSERT ON daemon_config WHEN NEW.key LIKE 'import-complete:%' BEGIN SELECT RAISE(ABORT,'completion fault'); END").unwrap();
         let before = dump(&data);
+        assert!(!before.contains("project-directory"));
         let failed = storage.finish_import(caller(), input()).await.unwrap();
         assert!(failed.result.is_err());
         assert_eq!(
@@ -3723,6 +3724,27 @@ mod state_tests {
         );
         connection
             .execute_batch("DROP TRIGGER fail_complete")
+            .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER change_binding AFTER INSERT ON daemon_config
+                 WHEN NEW.key LIKE 'import-complete:%' BEGIN
+                     UPDATE daemon_config SET value='/invented/wrong', revision=2
+                     WHERE key='project-directory';
+                 END",
+            )
+            .unwrap();
+        let failed = storage.finish_import(caller(), input()).await.unwrap();
+        assert!(
+            failed
+                .result
+                .unwrap_err()
+                .to_string()
+                .contains("project directory check failed")
+        );
+        assert_eq!(before, dump(&data));
+        connection
+            .execute_batch("DROP TRIGGER change_binding")
             .unwrap();
         connection.execute_batch("CREATE TRIGGER amplify_complete AFTER INSERT ON import_manifest WHEN NEW.entity='legacy_file_v1' BEGIN INSERT INTO daemon_config(key,value,revision) WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001) SELECT 'completion-amplify:'||i,'0',1 FROM n; END").unwrap();
         let failed = storage.finish_import(caller(), input()).await.unwrap();
@@ -3769,6 +3791,14 @@ mod state_tests {
         );
         let value: String = connection.query_row("SELECT value FROM project_config WHERE project_id='synthetic' AND key='preapproval'",[],|r|r.get(0)).unwrap();
         assert_eq!(value, "true");
+        let bound: (String, i64) = connection
+            .query_row(
+                "SELECT value,revision FROM daemon_config WHERE key='project-directory'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound, (path.to_owned(), 1));
         drop(connection);
         storage.close().await.unwrap();
         let (complete, files) = crate::import::completion::read_completion(
@@ -6465,6 +6495,9 @@ impl SqliteStorage {
                 if !matches!(unit.caller().principal, Principal::Owner { .. }) || !progress.complete {
                     return Err(backend("completion requires owner and complete state").into());
                 }
+                if !std::path::Path::new(&source).is_absolute() || source.contains('\0') {
+                    return Err(backend("completion requires an absolute source path").into());
+                }
                 let project = unit.caller().project.clone();
                 let key = format!("import:{project}");
                 let marker: String = unit.tx.compiled_row("SELECT value FROM daemon_config WHERE key=?1",[&key],|r|progress_bounds::row(r,0,&source))?;
@@ -6497,6 +6530,12 @@ impl SqliteStorage {
                 if let Some(existing) = unit.import_get(EntityKind::Config,"preapproval")? {
                     if existing.entity != policy { unit.update(policy,existing.revision)?; }
                 } else { unit.create(policy)?; }
+                // Use the same binding as SQLite init. A pre-existing row is a
+                // conflict: the importer must never replace it.
+                unit.tx.execute(
+                    "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",
+                    (crate::sqlite::init::PROJECT_DIRECTORY, &source),
+                )?;
                 unit.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",params![crate::import::completion::ImportComplete::key(&project),serde_json::to_string(&complete).map_err(|_|backend("invalid completion"))?])?;
                 if unit.tx.execute("DELETE FROM daemon_config WHERE key=?1",[key])? != 1 { return Err(backend("unfinished marker disappeared").into()); }
                 super::save_dispatch_off(unit.tx)?;
@@ -6510,6 +6549,14 @@ impl SqliteStorage {
                 // native passes do not cover, as persisted after the final writes.
                 crate::import::completion::verify_records(unit.tx,&project,&complete,&files)
                     .map_err(|_| backend("import completion integrity check failed"))?;
+                let bound: bool = unit.tx.compiled_row(
+                    "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1 AND value=?2 AND revision=1)",
+                    (crate::sqlite::init::PROJECT_DIRECTORY, &source),
+                    |row| row.get(0),
+                )?;
+                if !bound {
+                    return Err(backend("import completion project directory check failed").into());
+                }
                 // R119: every run this invocation names stands recorded.
                 for change in state.changes.iter().filter(|change| change.stated) {
                     unit.check_statement(&state.source.sha256, &change.id)?;
