@@ -35,6 +35,8 @@ use crate::ops::protocol3::{Executed, request_hash, update_entity};
 
 mod context;
 
+mod goal;
+
 const TASK: &str = "tsk_session";
 const OTHER: &str = "synthetic-other";
 const NOW: i64 = 1_767_225_600_000;
