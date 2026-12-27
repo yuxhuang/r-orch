@@ -5,6 +5,8 @@ mod space;
 use confirmed::SourceBinding;
 #[cfg(test)]
 use native_tests::stage;
+#[cfg(test)]
+pub(crate) use native_tests::stop_after_import_rows;
 use orch_core::store::{Caller, Principal};
 use orch_infra::data_dir::confined::{ConfinedDir, ConfinedError};
 use orch_infra::data_dir::{DataDir, Holder, ImportGuard, LockKind, paths};
@@ -3180,6 +3182,29 @@ mod native_tests {
     fn staged(destination: PathBuf, hook: StageHook) -> Staged {
         STAGES.lock().unwrap().push((destination.clone(), hook));
         Staged(destination)
+    }
+
+    /// Cancel at the existing post-row boundary for the joined import proof.
+    /// The destination-keyed hook is removed when the invocation finishes.
+    pub(crate) async fn stop_after_import_rows(
+        request: ImportRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> ImportOutcome {
+        let destination = request
+            .data_dir
+            .clone()
+            .expect("the joined import proof supplies a private destination");
+        let signal = cancel.clone();
+        let _hook = staged(
+            destination,
+            Box::new(move |point, _| {
+                if point == "rows_imported" {
+                    signal.store(true, Ordering::Relaxed);
+                }
+                Vec::new()
+            }),
+        );
+        Box::pin(import_offline(request, cancel)).await
     }
 
     #[tokio::test]
