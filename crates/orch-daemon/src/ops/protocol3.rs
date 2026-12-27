@@ -102,9 +102,9 @@ pub fn canonical_json(value: &Value) -> String {
 ///
 /// The arguments are the typed arguments, serialized again, so a different order
 /// of fields, a different spacing and an explicit `null` for an absent optional
-/// are the same body. `expected_revision` is an argument, so a repeat that
-/// changes it is a different body. The key, the paging fields and the request id
-/// are not.
+/// are the same body. `expected_revision` and the agent limit members of
+/// `config.definition.apply` are arguments, so a repeat that changes one is a
+/// different body. The key, the paging fields and the request id are not.
 pub fn request_hash(frame: &RequestFrame3) -> Result<String, ErrorBody> {
     let internal = || {
         ErrorBody::new(
@@ -120,6 +120,16 @@ pub fn request_hash(frame: &RequestFrame3) -> Result<String, ErrorBody> {
     let mut args = request.remove("args").unwrap_or(Value::Null);
     if let (Some(revision), Value::Object(map)) = (frame.expected_revision, &mut args) {
         map.insert("expected_revision".into(), Value::from(revision.get()));
+    }
+    if let Value::Object(map) = &mut args {
+        if let Some(wish) = frame.agent_limit.wish {
+            let wish = serde_json::to_value(wish).map_err(|_| internal())?;
+            map.insert("agent_limit".into(), wish);
+        }
+        if let Some(source) = frame.agent_limit.base_source {
+            let source = serde_json::to_value(source).map_err(|_| internal())?;
+            map.insert("base_agent_limit_source".into(), source);
+        }
     }
     Ok(hash_body(frame.req.name(), args))
 }

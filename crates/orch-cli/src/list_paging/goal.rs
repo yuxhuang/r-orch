@@ -337,6 +337,7 @@ mod tests {
             req: Request::GoalList(goals),
             expected_revision: None,
             page: Some(page),
+            agent_limit: Default::default(),
         };
         let wire = serde_json::to_string(&frame).unwrap();
         let decoded = RequestFrame3::parse(&wire).unwrap();

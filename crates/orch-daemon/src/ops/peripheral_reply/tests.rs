@@ -63,6 +63,7 @@ fn frame(req: Request) -> RequestFrame3 {
         req,
         expected_revision: None,
         page: None,
+        agent_limit: Default::default(),
     }
 }
 

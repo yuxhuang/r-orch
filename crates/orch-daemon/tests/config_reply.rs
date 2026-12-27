@@ -474,7 +474,14 @@ async fn document<S: Storage + ?Sized>(storage: &S) -> Result<String, ErrorBody>
 fn checked_document(result: &Value) -> String {
     let document = result["document"].as_str().unwrap().to_owned();
     assert_eq!(result["digest"], sha256(document.as_bytes()));
-    assert_eq!(result.as_object().unwrap().len(), 2);
+    assert!(matches!(
+        result["agent_limit_source"].as_str(),
+        Some("default" | "stored")
+    ));
+    assert_eq!(
+        result.as_object().expect("the result is an object").len(),
+        3
+    );
     document
 }
 
@@ -607,6 +614,16 @@ async fn the_agent_limit_is_the_one_admission_applies() {
         assert_eq!(
             document["scheduling"].get("max_concurrent_agents"),
             Some(&expected),
+            "{row:?}"
+        );
+        // The source is the stored row's presence, not the value: a stored six
+        // is not the default.
+        let reply = read_as(&storage, &me(), None, DEFINITION, json!({}))
+            .await
+            .expect("the definition is readable");
+        assert_eq!(
+            answer(&reply).result["agent_limit_source"],
+            if row.is_some() { "stored" } else { "default" },
             "{row:?}"
         );
         storage.close().await.unwrap();

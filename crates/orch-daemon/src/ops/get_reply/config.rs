@@ -6,6 +6,7 @@
 //! file's other keys nor a row of the daemon's own can be asked for, and no
 //! reply holds anything of them.
 
+use crate::ops::authored::definition_document;
 use crate::ops::protocol3::{display_entity_id, read_error};
 use orch_core::store::{Entity, EntityKind, ReadSnapshot, Record};
 use orch_domain::{
@@ -14,6 +15,7 @@ use orch_domain::{
 use orch_engine::maintenance::prune::Retention;
 use orch_engine::run_cap;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::v3::config_definition::{AgentLimitSource, DefinitionDocument3};
 use orch_proto::v3::revision::{ConfigValue3, Revision};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -113,6 +115,13 @@ impl Setting {
         if matches!(self, Self::Text(_)) && !value.is_null() && !value.is_string() {
             value = Value::String(text.to_owned());
         }
+        self.authored(&value)
+    }
+
+    /// The value a row stores for a value that is already JSON, as in a
+    /// definition: a text setting takes no other scalar. `None` is a value that
+    /// is not of the setting's type.
+    pub(in crate::ops) fn authored(self, value: &Value) -> Option<Value> {
         let json = value.to_string();
         match self {
             Self::Stored(typed) | Self::Text(typed) => typed(&json),
@@ -158,6 +167,37 @@ pub(in crate::ops) async fn value(
 pub(in crate::ops) async fn canonical(snapshot: &dyn ReadSnapshot) -> Result<Value, ErrorBody> {
     // Most settings have a default, so there is always a document.
     Ok(document(snapshot, "").await?.unwrap_or_default())
+}
+
+/// The reply of `config.definition.get`: the canonical document, its digest and
+/// where the shown agent limit comes from, all of one snapshot.
+pub(in crate::ops) async fn definition(
+    snapshot: &dyn ReadSnapshot,
+) -> Result<DefinitionDocument3, ErrorBody> {
+    let document = canonical(snapshot).await?;
+    let limit = row(snapshot, run_cap::KEY).await?;
+    definition_view(&document, limit_source(limit.as_ref()))
+}
+
+/// `document` as a definition reply.
+pub(in crate::ops) fn definition_view(
+    document: &Value,
+    agent_limit_source: AgentLimitSource,
+) -> Result<DefinitionDocument3, ErrorBody> {
+    let view = definition_document(document)?;
+    Ok(DefinitionDocument3 {
+        document: view.document,
+        digest: view.digest,
+        agent_limit_source,
+    })
+}
+
+/// Whether the agent limit has a row, which the document alone does not tell.
+pub(in crate::ops) fn limit_source(row: Option<&Record>) -> AgentLimitSource {
+    match row {
+        Some(_) => AgentLimitSource::Stored,
+        None => AgentLimitSource::Default,
+    }
 }
 
 /// The settings under `under` (empty, or a parent and its dot) that have a
@@ -233,7 +273,7 @@ fn days(text: &str) -> Option<Value> {
     }
 }
 
-fn unknown(key: &str) -> ErrorBody {
+pub(in crate::ops) fn unknown(key: &str) -> ErrorBody {
     ErrorBody::new(
         ErrorCode::InvalidArguments,
         &format!(

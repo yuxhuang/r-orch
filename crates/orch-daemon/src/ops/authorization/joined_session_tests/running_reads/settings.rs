@@ -158,6 +158,7 @@ async fn exercise_settings() {
             format!("{:x}", Sha256::digest(bytes.as_bytes()))
         );
         let public: Value = serde_json::from_str(bytes).expect("the definition contains JSON");
+        assert_eq!(document["agent_limit_source"], "stored");
         assert_eq!(public["project"], project_view["value"]);
         assert_eq!(public["defaults"]["agent"]["prompt_mode"], "eco");
         assert_eq!(

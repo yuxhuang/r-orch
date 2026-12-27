@@ -1,39 +1,56 @@
 //! Inactive project pre-approval (T18, R52–R54, R93, R133): the dispatcher
 //! entries for `policy.get` and `policy.set`, which no route registers before
-//! activation (T24).
+//! activation (T24). Each decides first and only then asks whoever owns the
+//! storage, by closure, for a snapshot or a write.
 //!
 //! The stored row is the one the engine reads before an agent's `auto` approval
 //! policy may complete a task, so the change is the owner's alone. Whatever calls
 //! it prints the trust statement.
 
-use orch_core::store::{
-    ConfigEntry, Entity, EntityKind, Lane, Record, Revision, Storage, StorageExt,
-};
-use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use std::future::Future;
+use std::sync::Arc;
 
+use orch_core::store::{
+    self, Caller, ConfigEntry, Entity, EntityKind, ReadSnapshot, Record, StoreError, UnitOfWork,
+    WriteWork,
+};
+use orch_engine::{NativeReadError, SnapshotWork};
+use orch_infra::sqlite::WriteAttempt;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::v3::policy::{self, PolicyResult, PolicySetArgs};
+use orch_proto::v3::revision::Revision;
+
+use super::joined_changes::run_unnamed;
+use super::joined_reads::native_error;
 use super::session::{Authenticated, Served, enter};
 use super::{DaemonOperation, Subject};
 use crate::ops::OpContext;
-use crate::ops::protocol3::{read_error, store_error};
+use crate::ops::protocol3::{Executed, read_error, update_entity};
 
 const KEY: &str = "preapproval";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Preapproval {
-    pub(super) on: bool,
-    /// `None` while the project stores no policy, which is off.
-    pub(super) revision: Option<Revision>,
-}
+/// The work of one admitted `policy.get`, for whoever can open its snapshot.
+pub(super) type PolicyRead = Box<
+    dyn for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, Result<PolicyResult, ErrorBody>>
+        + Send,
+>;
 
-/// A stored value that is not a boolean is refused, never read as off or on.
-fn decode(record: Record) -> Result<Preapproval, ErrorBody> {
+/// The policy a stored row holds, or off for no row. A stored value that is not
+/// a boolean is refused, never read as off or on.
+fn decode(record: Option<&Record>) -> Result<PolicyResult, ErrorBody> {
+    let Some(record) = record else {
+        return Ok(PolicyResult {
+            preapproval: false,
+            revision: None,
+        });
+    };
     let on = match &record.entity {
         Entity::Config(entry) => serde_json::from_str::<bool>(&entry.value).ok(),
         _ => None,
     };
-    on.map(|on| Preapproval {
-        on,
-        revision: Some(record.revision),
+    on.map(|preapproval| PolicyResult {
+        preapproval,
+        revision: Revision::new(record.revision.get()),
     })
     .ok_or_else(|| {
         ErrorBody::new(
@@ -44,12 +61,15 @@ fn decode(record: Record) -> Result<Preapproval, ErrorBody> {
     })
 }
 
-pub(super) async fn read_preapproval(
+pub(super) async fn read_preapproval<F>(
     served: &Served<'_>,
     connection: &OpContext,
     authenticated: Option<&Authenticated>,
-    storage: &dyn Storage,
-) -> Result<Preapproval, ErrorBody> {
+    read: impl FnOnce(Caller, PolicyRead) -> F,
+) -> Result<PolicyResult, ErrorBody>
+where
+    F: Future<Output = Result<Result<PolicyResult, ErrorBody>, NativeReadError>>,
+{
     let caller = enter(
         served,
         connection,
@@ -57,66 +77,73 @@ pub(super) async fn read_preapproval(
         Subject::Daemon(DaemonOperation::ReadPolicy),
         |authority| authority.caller.clone(),
     )?;
-    let snapshot = storage
-        .read(caller)
-        .await
-        .map_err(|error| read_error(&error))?;
-    let record = snapshot
-        .get(EntityKind::Config, KEY)
-        .await
-        .map_err(|error| read_error(&error))?;
-    match record {
-        Some(record) => decode(record),
-        None => Ok(Preapproval {
-            on: false,
-            revision: None,
-        }),
-    }
+    let work: PolicyRead = Box::new(|snapshot| {
+        Box::pin(async move {
+            let record = snapshot
+                .get(EntityKind::Config, KEY)
+                .await
+                .map_err(|error| read_error(&error))?;
+            decode(record.as_ref())
+        })
+    });
+    read(caller, work).await.map_err(native_error)?
 }
 
-/// With `expected`, the change applies only to that revision of the stored row;
-/// without it, to whatever is stored (R48).
-pub(super) async fn set_preapproval(
+/// With an expected revision, the change applies only to that revision of the
+/// stored row; without one, to whatever is stored (R48). The reply is the
+/// policy as it is stored.
+pub(super) async fn set_preapproval<F>(
     served: &Served<'_>,
     connection: &OpContext,
     authenticated: Option<&Authenticated>,
-    storage: &dyn Storage,
-    on: bool,
-    expected: Option<Revision>,
-) -> Result<Preapproval, ErrorBody> {
-    let caller = enter(
+    args: PolicySetArgs,
+    write: impl FnOnce(Caller, WriteWork) -> F,
+) -> Result<Executed, ErrorBody>
+where
+    F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+{
+    let (caller, cancelled) = enter(
         served,
         connection,
         authenticated,
         Subject::Daemon(DaemonOperation::SetPolicy),
-        |authority| authority.caller.clone(),
+        |authority| (authority.caller.clone(), Arc::clone(&connection.cancelled)),
     )?;
-    let record = storage
-        .transaction(caller, Lane::Entities, move |unit| {
-            let entity = Entity::Config(ConfigEntry {
-                key: KEY.into(),
-                value: on.to_string(),
-            });
-            let current = unit.get(EntityKind::Config, KEY)?;
-            match expected.or(current.map(|record| record.revision)) {
-                Some(revision) => unit.update(entity, revision),
-                None => unit.create(entity),
-            }
-        })
-        .await
-        .map_err(|error| store_error(&error))?;
-    decode(record)
+    run_unnamed(policy::SET, &cancelled, caller, write, move |unit| {
+        store_policy(unit, args)
+    })
+    .await
+}
+
+/// The one unit of `policy.set`. It reads no stored value, so it also replaces
+/// one that is not a boolean.
+fn store_policy(unit: &mut dyn UnitOfWork, args: PolicySetArgs) -> store::Result<String> {
+    let entity = Entity::Config(ConfigEntry {
+        key: KEY.into(),
+        value: args.on.to_string(),
+    });
+    let record = match args.expected_revision {
+        None if unit.get(EntityKind::Config, KEY)?.is_none() => unit.create(entity)?,
+        expected => update_entity(unit, entity, expected)?,
+    };
+    serde_json::to_string(&PolicyResult {
+        preapproval: args.on,
+        revision: Revision::new(record.revision.get()),
+    })
+    .map_err(|_| StoreError::Unrepresentable)
 }
 
 #[cfg(test)]
 mod tests {
     use orch_core::store::leases::{LEASE_MS, Lease};
-    use orch_core::store::{Caller, Principal};
+    use orch_core::store::{Caller, Lane, Principal, Storage, StorageExt};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
     use orch_proto::handshake::{CallerKind, SessionMode};
 
     use super::*;
     use crate::ops::authorization::tests::{
-        PROJECT, Untouched, assert_refused, owner, session, storages, task, worker,
+        PROJECT, assert_refused, owner, session, storages, task, worker,
     };
     use crate::ops::authorization::{Authority, LeaseState, authorize};
 
@@ -172,50 +199,137 @@ mod tests {
         }
     }
 
+    /// The product backend in an invented directory: the writes need its receipts.
+    fn open(root: &tempfile::TempDir) -> SqliteStorage {
+        let data = DataDir::acquire(
+            &root.path().join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .expect("the invented directory is free");
+        SqliteStorage::open(Arc::new(data), StorageOptions::default())
+            .expect("the invented database opens")
+    }
+
     /// The stored row, as the engine reads it: its text and revision.
-    async fn stored(storage: &dyn Storage) -> Option<(String, Revision)> {
-        let snapshot = storage.read(owner(PROJECT)).await.unwrap();
-        let record = snapshot.get(EntityKind::Config, KEY).await.unwrap()?;
+    async fn stored(storage: &dyn Storage) -> Option<(String, u64)> {
+        let snapshot = storage.read(owner(PROJECT)).await.expect("open a snapshot");
+        let record = snapshot
+            .get(EntityKind::Config, KEY)
+            .await
+            .expect("read the row")?;
         let Entity::Config(entry) = record.entity else {
             panic!("the policy row is not a config entry");
         };
-        Some((entry.value, record.revision))
+        Some((entry.value, record.revision.get()))
+    }
+
+    /// The entry, with `storage` lending the snapshot.
+    async fn read_as(
+        storage: &SqliteStorage,
+        served: &Served<'_>,
+        connection: &OpContext,
+        authenticated: Option<&Authenticated>,
+    ) -> Result<PolicyResult, ErrorBody> {
+        read_preapproval(
+            served,
+            connection,
+            authenticated,
+            |caller, work| async move {
+                let snapshot = storage.read(caller).await.map_err(NativeReadError::Store)?;
+                Ok(work(snapshot.as_ref()).await)
+            },
+        )
+        .await
+    }
+
+    /// The entry, with `storage` running the write and keeping its receipt.
+    async fn set_as(
+        storage: &SqliteStorage,
+        served: &Served<'_>,
+        connection: &OpContext,
+        authenticated: Option<&Authenticated>,
+        on: bool,
+        expected: Option<Revision>,
+    ) -> Result<PolicyResult, ErrorBody> {
+        let args = PolicySetArgs {
+            on,
+            expected_revision: expected,
+        };
+        let executed = set_preapproval(
+            served,
+            connection,
+            authenticated,
+            args,
+            |caller, work| async move {
+                storage
+                    .retained_write(caller, Lane::Entities, None)
+                    .attempt(work)
+                    .await
+                    .map_err(NativeReadError::Store)
+            },
+        )
+        .await?;
+        let Executed::Applied(reply) = executed else {
+            panic!("a change with no key is newly applied");
+        };
+        Ok(serde_json::from_str(&reply).expect("the reply is the policy"))
     }
 
     /// The owner's own record, through the entry.
-    async fn read(storage: &dyn Storage, connection: &OpContext) -> Result<Preapproval, ErrorBody> {
+    async fn read(
+        storage: &SqliteStorage,
+        connection: &OpContext,
+    ) -> Result<PolicyResult, ErrorBody> {
         let record = authenticated(connection, owner(PROJECT), None);
-        read_preapproval(&served(None), connection, Some(&record), storage).await
+        read_as(storage, &served(None), connection, Some(&record)).await
     }
 
     async fn set(
-        storage: &dyn Storage,
+        storage: &SqliteStorage,
         connection: &OpContext,
         on: bool,
         expected: Option<Revision>,
-    ) -> Result<Preapproval, ErrorBody> {
+    ) -> Result<PolicyResult, ErrorBody> {
         let record = authenticated(connection, owner(PROJECT), None);
-        set_preapproval(
+        set_as(
+            storage,
             &served(None),
             connection,
             Some(&record),
-            storage,
             on,
             expected,
         )
         .await
     }
 
-    /// The read and both changes refuse without touching the port.
+    /// The read and both changes refuse without asking for the storage.
     async fn assert_no_access(
         served: &Served<'_>,
         connection: &OpContext,
         authenticated: Option<&Authenticated>,
     ) {
-        assert_refused(read_preapproval(served, connection, authenticated, &Untouched).await);
+        assert_refused(
+            read_preapproval(served, connection, authenticated, |_, _| async {
+                panic!("a refused read asked for a snapshot")
+            })
+            .await,
+        );
         for on in [true, false] {
+            let args = PolicySetArgs {
+                on,
+                expected_revision: None,
+            };
             assert_refused(
-                set_preapproval(served, connection, authenticated, &Untouched, on, None).await,
+                set_preapproval(served, connection, authenticated, args, |_, _| async {
+                    panic!("a refused change asked for the writer")
+                })
+                .await,
             );
         }
     }
@@ -253,7 +367,7 @@ mod tests {
                             && kind == CallerKind::Cli
                             && (reads || mode != SessionMode::ReadOnly)
                         {
-                            result.unwrap();
+                            result.expect("an allowed request answers");
                         } else {
                             assert_refused(result);
                         }
@@ -272,7 +386,7 @@ mod tests {
                 subject,
             );
             if reads {
-                result.unwrap();
+                result.expect("an allowed request answers");
             } else {
                 assert_refused(result);
             }
@@ -281,32 +395,51 @@ mod tests {
 
     #[tokio::test]
     async fn the_owners_command_line_turns_the_stored_policy_on_and_off() {
-        let root = tempfile::tempdir().unwrap();
-        for storage in storages(&root) {
-            let storage = storage.as_ref();
-            let connection = cli();
-            let unset = read(storage, &connection).await.unwrap();
-            assert_eq!((unset.on, unset.revision), (false, None));
-            assert_eq!(stored(storage).await, None);
+        let root = tempfile::tempdir().expect("an invented directory");
+        let storage = open(&root);
+        let connection = cli();
+        let unset = read(&storage, &connection)
+            .await
+            .expect("the policy is readable");
+        assert_eq!((unset.preapproval, unset.revision), (false, None));
+        assert_eq!(stored(&storage).await, None);
 
-            let first = set(storage, &connection, true, None).await.unwrap();
-            assert!(first.on);
-            let revision = first.revision.unwrap();
-            // The engine lets an `auto` agent's work complete on this exact text.
-            assert_eq!(stored(storage).await, Some(("true".into(), revision)));
-            assert_eq!(read(storage, &connection).await.unwrap(), first);
-
-            let destructive = session(CallerKind::Cli, SessionMode::AllowDestructive);
-            let second = set(storage, &destructive, false, first.revision)
+        let first = set(&storage, &connection, true, None)
+            .await
+            .expect("the owner sets the policy");
+        assert!(first.preapproval);
+        let revision = first
+            .revision
+            .expect("a stored policy has a revision")
+            .get();
+        // The engine lets an `auto` agent's work complete on this exact text.
+        assert_eq!(stored(&storage).await, Some(("true".into(), revision)));
+        assert_eq!(
+            read(&storage, &connection)
                 .await
-                .unwrap();
-            assert!(!second.on);
-            let next = second.revision.unwrap();
-            assert!(next.get() > revision.get());
-            assert_eq!(stored(storage).await, Some(("false".into(), next)));
-            let read_only = session(CallerKind::Cli, SessionMode::ReadOnly);
-            assert_eq!(read(storage, &read_only).await.unwrap(), second);
-        }
+                .expect("the policy is readable"),
+            first
+        );
+
+        let destructive = session(CallerKind::Cli, SessionMode::AllowDestructive);
+        let second = set(&storage, &destructive, false, first.revision)
+            .await
+            .expect("the owner sets the policy");
+        assert!(!second.preapproval);
+        let next = second
+            .revision
+            .expect("a stored policy has a revision")
+            .get();
+        assert!(next > revision);
+        assert_eq!(stored(&storage).await, Some(("false".into(), next)));
+        let read_only = session(CallerKind::Cli, SessionMode::ReadOnly);
+        assert_eq!(
+            read(&storage, &read_only)
+                .await
+                .expect("the policy is readable"),
+            second
+        );
+        storage.close().await.expect("the database closes");
     }
 
     #[tokio::test]
@@ -350,8 +483,23 @@ mod tests {
                 assert_no_access(&served(None), &connection, Some(&record)).await;
             }
         }
+        // A read-only session is refused the change alone.
         let read_only = session(CallerKind::Cli, SessionMode::ReadOnly);
-        assert_refused(set(&Untouched, &read_only, true, None).await);
+        let record = authenticated(&read_only, owner(PROJECT), None);
+        let args = PolicySetArgs {
+            on: true,
+            expected_revision: None,
+        };
+        assert_refused(
+            set_preapproval(
+                &served(None),
+                &read_only,
+                Some(&record),
+                args,
+                |_, _| async { panic!("a refused change asked for the writer") },
+            )
+            .await,
+        );
     }
 
     /// A connection bound to a lease that was released is not an unbound one.
@@ -365,75 +513,124 @@ mod tests {
         // The same record while its lease is held, and an owner bound to no
         // lease whether or not one is held, do reach it.
         let unbound = authenticated(&connection, owner(PROJECT), None);
-        let root = tempfile::tempdir().unwrap();
-        for storage in storages(&root) {
-            let storage = storage.as_ref();
-            for (facts, record, on) in [
-                (served(Some(&current)), &bound, true),
-                (served(None), &unbound, false),
-                (served(Some(&current)), &unbound, true),
-            ] {
-                let record = Some(record);
-                let set = set_preapproval(&facts, &connection, record, storage, on, None)
-                    .await
-                    .unwrap();
-                assert_eq!(set.on, on);
-                let read = read_preapproval(&facts, &connection, record, storage).await;
-                assert_eq!(read.unwrap(), set);
-            }
+        let root = tempfile::tempdir().expect("an invented directory");
+        let storage = open(&root);
+        for (facts, record, on) in [
+            (served(Some(&current)), &bound, true),
+            (served(None), &unbound, false),
+            (served(Some(&current)), &unbound, true),
+        ] {
+            let record = Some(record);
+            let set = set_as(&storage, &facts, &connection, record, on, None)
+                .await
+                .expect("the owner sets the policy");
+            assert_eq!(set.preapproval, on);
+            let read = read_as(&storage, &facts, &connection, record).await;
+            assert_eq!(read.expect("the policy is readable"), set);
         }
+        storage.close().await.expect("the database closes");
     }
 
     #[tokio::test]
     async fn a_change_that_names_a_stale_revision_leaves_the_policy() {
-        let root = tempfile::tempdir().unwrap();
-        for storage in storages(&root) {
-            let storage = storage.as_ref();
-            let connection = cli();
-            let stale = |error: ErrorBody| {
-                assert_eq!(error.code, ErrorCode::StaleRevision);
-                assert_eq!(error.execution, Execution::NotExecuted);
-            };
+        let root = tempfile::tempdir().expect("an invented directory");
+        let storage = open(&root);
+        let connection = cli();
+        let stale = |error: ErrorBody| {
+            assert_eq!(error.code, ErrorCode::StaleRevision);
+            assert_eq!(error.execution, Execution::NotExecuted);
+        };
 
-            // A revision of a row that does not exist creates none.
-            let missing = set(storage, &connection, true, Some(Revision::ONE)).await;
-            stale(missing.unwrap_err());
-            assert_eq!(stored(storage).await, None);
+        // A revision of a row that does not exist creates none.
+        let missing = set(&storage, &connection, true, Revision::new(1)).await;
+        stale(missing.expect_err("the request is refused"));
+        assert_eq!(stored(&storage).await, None);
 
-            let first = set(storage, &connection, true, None).await.unwrap();
-            let second = set(storage, &connection, false, first.revision)
-                .await
-                .unwrap();
-            let replay = set(storage, &connection, true, first.revision).await;
-            stale(replay.unwrap_err());
-            assert_eq!(
-                stored(storage).await,
-                Some(("false".into(), second.revision.unwrap()))
-            );
-        }
+        let first = set(&storage, &connection, true, None)
+            .await
+            .expect("the owner sets the policy");
+        let second = set(&storage, &connection, false, first.revision)
+            .await
+            .expect("the owner sets the policy");
+        let replay = set(&storage, &connection, true, first.revision).await;
+        stale(replay.expect_err("the request is refused"));
+        assert_eq!(
+            stored(&storage).await,
+            Some((
+                "false".into(),
+                second
+                    .revision
+                    .expect("a stored policy has a revision")
+                    .get()
+            ))
+        );
+        storage.close().await.expect("the database closes");
     }
 
     #[tokio::test]
     async fn an_unreadable_stored_policy_is_an_error_until_the_owner_sets_it() {
-        let root = tempfile::tempdir().unwrap();
-        for storage in storages(&root) {
-            let storage = storage.as_ref();
-            storage
-                .transaction(owner(PROJECT), Lane::Entities, |unit| {
-                    unit.create(Entity::Config(ConfigEntry {
-                        key: KEY.into(),
-                        value: "maybe".into(),
-                    }))
-                })
-                .await
-                .unwrap();
-            let connection = cli();
-            let error = read(storage, &connection).await.unwrap_err();
-            assert_eq!(error.code, ErrorCode::General);
-            assert_eq!(error.execution, Execution::NotExecuted);
+        let root = tempfile::tempdir().expect("an invented directory");
+        let storage = open(&root);
+        storage
+            .transaction(owner(PROJECT), Lane::Entities, |unit| {
+                unit.create(Entity::Config(ConfigEntry {
+                    key: KEY.into(),
+                    value: "maybe".into(),
+                }))
+            })
+            .await
+            .expect("the invented row commits");
+        let connection = cli();
+        let error = read(&storage, &connection)
+            .await
+            .expect_err("a value that is not a boolean is refused");
+        assert_eq!(error.code, ErrorCode::General);
+        assert_eq!(error.execution, Execution::NotExecuted);
 
-            set(storage, &connection, false, None).await.unwrap();
-            assert!(!read(storage, &connection).await.unwrap().on);
+        set(&storage, &connection, false, None)
+            .await
+            .expect("the owner sets the policy");
+        assert!(
+            !read(&storage, &connection)
+                .await
+                .expect("the policy is readable")
+                .preapproval
+        );
+        storage.close().await.expect("the database closes");
+    }
+
+    /// The one unit answers alike on the file reference and the product.
+    #[tokio::test]
+    async fn the_unit_creates_updates_and_refuses_a_stale_revision_on_both_backends() {
+        let root = tempfile::tempdir().expect("an invented directory");
+        for storage in storages(&root) {
+            let change = async |on, expected_revision| {
+                storage
+                    .transaction(owner(PROJECT), Lane::Entities, move |unit| {
+                        store_policy(
+                            unit,
+                            PolicySetArgs {
+                                on,
+                                expected_revision,
+                            },
+                        )
+                    })
+                    .await
+            };
+            assert!(change(true, Revision::new(1)).await.is_err());
+            assert_eq!(stored(storage.as_ref()).await, None);
+            assert_eq!(
+                change(true, None).await.expect("the owner sets the policy"),
+                r#"{"preapproval":true,"revision":1}"#
+            );
+            assert_eq!(
+                change(false, Revision::new(1))
+                    .await
+                    .expect("the owner sets the policy"),
+                r#"{"preapproval":false,"revision":2}"#
+            );
+            assert!(change(true, Revision::new(1)).await.is_err());
+            assert_eq!(stored(storage.as_ref()).await, Some(("false".into(), 2)));
         }
     }
 }

@@ -49,6 +49,7 @@ impl Assignment {
             req: Request::TaskAssign(self.args),
             expected_revision: self.expected_revision,
             page: None,
+            agent_limit: Default::default(),
         }
     }
 }

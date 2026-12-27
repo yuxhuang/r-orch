@@ -152,6 +152,7 @@ impl KeyedTaskChange {
             req,
             expected_revision,
             page: None,
+            agent_limit: Default::default(),
         }
     }
 }

@@ -7,10 +7,13 @@ use orch_core::storage::ConfigStore;
 use orch_core::store::{ConfigEntry, Record};
 use orch_domain::{Agent, AgentConfig, AgentStatus, default_config, get_by_path};
 use orch_engine::NativeRuntime;
+use orch_proto::v3::config_definition::{AgentLimitSource, DefinitionDocument3};
+use orch_proto::v3::policy::{PolicyResult, PolicySetArgs};
 use orch_proto::v3::revision::ConfigValue3;
 
 use super::*;
 use crate::ops::authorization::joined_changes::settings::change_settings;
+use crate::ops::authorization::preapproval::{read_preapproval, set_preapproval};
 use crate::ops::authorization::tests::worker;
 use crate::ops::get_reply::config;
 use crate::ops::state_projection::{DaemonProcess, state};
@@ -212,6 +215,48 @@ impl Fixture {
             })
             .await
             .expect("the snapshot read runs")
+    }
+
+    /// What the standalone `config.definition.get` read answers.
+    async fn definition(&self, runtime: &NativeRuntime) -> DefinitionDocument3 {
+        runtime
+            .read(owner(&self.served.key), |snapshot| {
+                Box::pin(async move { config::definition(snapshot).await })
+            })
+            .await
+            .expect("the snapshot read runs")
+            .expect("the definition is readable")
+    }
+
+    async fn policy(&self, runtime: &NativeRuntime) -> PolicyResult {
+        read_preapproval(
+            &self.facts(),
+            &self.connection,
+            Some(&self.owner),
+            |caller, work| runtime.read(caller, work),
+        )
+        .await
+        .expect("the policy is readable")
+    }
+
+    async fn set_policy(
+        &self,
+        runtime: &NativeRuntime,
+        on: bool,
+        expected: Option<u64>,
+    ) -> Result<Executed, ErrorBody> {
+        let args = PolicySetArgs {
+            on,
+            expected_revision: expected.and_then(Revision::new),
+        };
+        set_preapproval(
+            &self.facts(),
+            &self.connection,
+            Some(&self.owner),
+            args,
+            |caller, work| runtime.write(caller, work),
+        )
+        .await
     }
 
     /// The served rows of `keys` as they are stored now.
@@ -908,6 +953,81 @@ async fn projected_onboarding(view: &dyn ReadSnapshot) -> Result<bool, ErrorBody
             .onboarding_completed
             .expect("state.get projects onboarding")
     })
+}
+
+/// One apply through the runtime's writer: the rows that differ and no others,
+/// and a reply that a read after it gives back.
+async fn definition_applies() {
+    let seeded = [("run_cap", "9"), ("legacy.config", r#"{"kept":1}"#)];
+    let (fixture, runtime) = Fixture::start(&seeded, &[]).await;
+    let before = fixture.definition(&runtime).await;
+    assert_eq!(before.agent_limit_source, AgentLimitSource::Stored);
+    let request = frame(
+        "config.definition.apply",
+        json!({
+            "definition": {
+                "input": {"format": "json", "document": r#"{"project":{"name":"fern"}}"#},
+                "kind": "patch",
+                "base_digest": before.digest.as_str(),
+            },
+            "agent_limit": "default",
+            "base_agent_limit_source": "stored",
+        }),
+    );
+    let reply = fixture.applied(&runtime, &request).await;
+    let after = fixture.definition(&runtime).await;
+    assert_eq!(
+        reply,
+        serde_json::to_value(&after).expect("the definition is JSON")
+    );
+    assert_eq!(after.agent_limit_source, AgentLimitSource::Default);
+    // The same request again is stale and writes nothing.
+    fixture
+        .refused(&runtime, &request, ErrorCode::Conflict)
+        .await;
+    let rows = fixture
+        .stopped(runtime, &["project.name", "run_cap", "legacy.config"])
+        .await;
+    assert_eq!(row_of(&rows[0]), (r#""fern""#, 1));
+    assert!(rows[1].is_none());
+    assert_eq!(row_of(&rows[2]), (r#"{"kept":1}"#, 1));
+}
+
+#[test]
+fn joined_definition_apply_writes_the_rows_that_differ_in_one_unit() {
+    within(|| async { Box::pin(definition_applies()).await });
+}
+
+/// `policy.get` and `policy.set` through the runtime's reader and writer.
+async fn policy_round_trip() {
+    let (fixture, runtime) = Fixture::start(&[], &[]).await;
+    let unset = fixture.policy(&runtime).await;
+    assert!(!unset.preapproval);
+    assert_eq!(unset.revision, None);
+    fixture
+        .set_policy(&runtime, true, None)
+        .await
+        .expect("the policy is set");
+    let on = fixture.policy(&runtime).await;
+    assert!(on.preapproval);
+    assert_eq!(on.revision, Revision::new(1));
+    let stale = fixture
+        .set_policy(&runtime, false, Some(2))
+        .await
+        .expect_err("the row is not at that revision");
+    assert_eq!(stale.code, ErrorCode::StaleRevision);
+    assert_eq!(stale.execution, Execution::NotExecuted);
+    fixture
+        .set_policy(&runtime, false, Some(1))
+        .await
+        .expect("the policy is changed");
+    let rows = fixture.stopped(runtime, &["preapproval"]).await;
+    assert_eq!(row_of(&rows[0]), ("false", 2));
+}
+
+#[test]
+fn joined_policy_get_and_set_keep_a_revisioned_boolean() {
+    within(|| async { Box::pin(policy_round_trip()).await });
 }
 
 async fn onboarding_case(

@@ -27,6 +27,7 @@
 
 pub mod attention;
 pub mod bootstrap;
+pub mod config_definition;
 pub mod db_backup;
 pub mod db_export;
 pub mod db_prune;
@@ -36,6 +37,7 @@ pub mod db_verify;
 pub mod key;
 pub mod metrics_get;
 pub mod page;
+pub mod policy;
 pub mod request;
 pub mod response;
 pub mod revision;

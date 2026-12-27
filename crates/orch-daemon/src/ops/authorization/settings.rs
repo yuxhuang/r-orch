@@ -6,7 +6,6 @@ use orch_proto::error::ErrorBody;
 use orch_proto::ops::Request;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
 
-use crate::ops::authored::definition_document;
 use crate::ops::get_reply::{config, encode, entity_reply, project_prompt_mode};
 use crate::ops::protocol3::refuse;
 use crate::ops::read_reply::ReadReply;
@@ -22,7 +21,7 @@ pub(super) async fn reply(
             return entity_reply(request.id, body, commit_seq, "config", &args.key);
         }
         Request::ConfigDefinitionGet(_) => {
-            let view = definition_document(&config::canonical(snapshot).await?)?;
+            let view = config::definition(snapshot).await?;
             (encode(&view)?, "project config definition")
         }
         Request::ConfigPromptModeGet(_) => {

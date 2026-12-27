@@ -11,7 +11,9 @@
 //!   [`EXPECTED_REVISION_OPS`](super::revision::EXPECTED_REVISION_OPS);
 //! - `limit`, `cursor`, `sort` and `with_count`, in the `args` of the operations
 //!   in [`PAGED_OPS`](super::page::PAGED_OPS). For `run.list` the page `limit`
-//!   replaces the protocol-2 `limit` of that operation.
+//!   replaces the protocol-2 `limit` of that operation;
+//! - `agent_limit` and `base_agent_limit_source`, in the `args` of
+//!   `config.definition.apply` (see [`super::config_definition`]).
 //!
 //! Everything else still goes through the closed structs, so an unknown field,
 //! a duplicate field and an oversize value are refused exactly as before. A field
@@ -25,6 +27,7 @@
 //! content. The `Deserialize` impl follows the same rules for a caller that
 //! reaches the frame through `ndjson::decode` or `serde_json` directly.
 
+use super::config_definition::{self, AgentLimitArgs};
 use super::key::{CREDENTIAL_OPERATIONS, KeyRule, RequestKey, key_rule};
 use super::page::{Cursor, PageArgs, PageError, Sort, sorts_of};
 use super::revision::{Revision, accepts_expected_revision};
@@ -86,6 +89,8 @@ pub struct RequestFrame3 {
     pub expected_revision: Option<Revision>,
     /// Always `Some` for a paged list when decoded, with the defaults filled in.
     pub page: Option<PageArgs>,
+    /// Empty for every operation but `config.definition.apply`.
+    pub agent_limit: AgentLimitArgs,
 }
 
 impl RequestFrame3 {
@@ -243,10 +248,16 @@ fn present(raw: Option<Box<RawValue>>) -> Option<Box<RawValue>> {
     raw.filter(|raw| raw.get() != "null")
 }
 
-fn decode_args(
-    op: &str,
-    args: &RawValue,
-) -> Result<(Request, Option<Revision>, Option<PageArgs>), RequestError> {
+/// An absent or `null` member of a closed set of names.
+fn named<T: de::DeserializeOwned>(raw: Option<Box<RawValue>>) -> Result<Option<T>, RequestError> {
+    present(raw)
+        .map(|raw| serde_json::from_str(raw.get()).map_err(|_| RequestError::Arguments))
+        .transpose()
+}
+
+type DecodedArgs = (Request, Option<Revision>, Option<PageArgs>, AgentLimitArgs);
+
+fn decode_args(op: &str, args: &RawValue) -> Result<DecodedArgs, RequestError> {
     let Members(mut members) = serde_json::from_str(args.get()).map_err(|error| {
         if error.to_string().starts_with("duplicate field") {
             RequestError::DuplicateField
@@ -295,6 +306,15 @@ fn decode_args(
         None
     };
 
+    let agent_limit = if op == config_definition::OP {
+        AgentLimitArgs {
+            wish: named(take(&mut members, "agent_limit"))?,
+            base_source: named(take(&mut members, "base_agent_limit_source"))?,
+        }
+    } else {
+        AgentLimitArgs::default()
+    };
+
     // Rebuild `args` from the members that are left and decode it with the
     // closed protocol-2 struct, which refuses what it does not know.
     let mut text = String::from("{");
@@ -313,7 +333,7 @@ fn decode_args(
     if let Some(page) = &page {
         check_sort_scope(&request, page)?;
     }
-    Ok((request, expected_revision, page))
+    Ok((request, expected_revision, page, agent_limit))
 }
 
 /// `Sort::Attempt` is the numeric attempt order of the runs of one task (spec
@@ -362,7 +382,7 @@ impl RequestFrame3 {
     fn from_wire(credential_operations: &[&str], wire: FrameWire) -> Result<Self, RequestError> {
         let ReqWire { op, args } =
             serde_json::from_str(wire.req.get()).map_err(|_| RequestError::Shape)?;
-        let (req, expected_revision, page) = decode_args(&op, &args)?;
+        let (req, expected_revision, page, agent_limit) = decode_args(&op, &args)?;
         if wire.key.is_some()
             && KeyRule::with_credential_operations(credential_operations, req.name(), req.class())
                 == KeyRule::Refused
@@ -375,6 +395,7 @@ impl RequestFrame3 {
             req,
             expected_revision,
             page,
+            agent_limit,
         })
     }
 }
@@ -405,6 +426,17 @@ impl Serialize for RequestFrame3 {
                 return Err(refuse(RequestError::ExpectedRevisionNotAccepted));
             }
             args.insert("expected_revision".into(), Value::from(revision.get()));
+        }
+        if self.agent_limit != AgentLimitArgs::default() && name != config_definition::OP {
+            return Err(refuse(RequestError::Arguments));
+        }
+        if let Some(wish) = self.agent_limit.wish {
+            let wish = serde_json::to_value(wish).map_err(ser::Error::custom)?;
+            args.insert("agent_limit".into(), wish);
+        }
+        if let Some(source) = self.agent_limit.base_source {
+            let source = serde_json::to_value(source).map_err(ser::Error::custom)?;
+            args.insert("base_agent_limit_source".into(), source);
         }
         if self.page.is_some() && sorts_of(name).is_none() {
             return Err(refuse(RequestError::NotPaged));

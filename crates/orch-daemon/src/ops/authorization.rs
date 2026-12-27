@@ -47,6 +47,7 @@ mod joined_changes;
 mod joined_reads;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
+#[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "policy.get and policy.set are inactive until T24")]
 mod preapproval;
 #[allow(dead_code, reason = "agent.list session entry is inactive until T24")]
