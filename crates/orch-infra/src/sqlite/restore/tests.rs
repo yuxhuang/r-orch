@@ -1,6 +1,8 @@
 //! Invented data only. The manifest has E487's shape.
 use super::*;
 
+#[path = "confirm_tests.rs"]
+mod confirm_tests;
 #[path = "swap_tests.rs"]
 mod swap_tests;
 #[path = "sweep_tests.rs"]

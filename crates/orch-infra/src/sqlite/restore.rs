@@ -9,6 +9,8 @@
 //! [`recover`] admits recovery of a marked restore and clears eligible
 //! temporary marker files. [`continue_restore`] finishes a stopped restore and
 //! [`abandon_restore`] undoes one. No command reaches either.
+//! [`confirm`] lists what R78 names, takes the answer and stages only the plan
+//! that was answered.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -38,11 +40,14 @@ use std::{
 
 pub(crate) mod abandon_restore;
 mod close;
+pub(crate) mod confirm;
 pub(crate) mod continue_restore;
 pub(crate) mod finish;
 mod layout;
 mod marker;
 mod recover;
+#[cfg(test)]
+mod stop_intents;
 pub(crate) mod swap;
 mod sweep;
 
@@ -86,7 +91,8 @@ pub(crate) struct Preconditions<'a> {
     pub task_ids_and_workspaces_checked: bool,
     /// R100: no process that either state records is alive.
     pub no_recorded_process_alive: bool,
-    /// R78, R133 and D-1: disclosed and confirmed.
+    /// R78, R133 and D-1: disclosed and confirmed. [`confirm::stage`] also holds
+    /// R78's list to the one that was confirmed.
     pub confirmed: bool,
     /// B11: the backup's size fits above the disk floor.
     pub space_checked: bool,
@@ -301,8 +307,9 @@ fn single_file(conn: &Connection) -> Result<()> {
 /// The lineage, the generation and the ended leases, each with its project.
 type Stamp = (String, String, Vec<(String, Lease)>);
 
-/// In one transaction: every lease ended and its run closed, a new lineage and a
-/// new generation, and dispatch saved off. Then checks and a close that leaves no log.
+/// In one transaction: every lease ended and its run closed, backup stop intents
+/// completed, a new lineage and generation, and dispatch saved off.
+/// Then checks and a close that leaves no log.
 fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Stamp> {
     let mut conn = Connection::open_with_flags(
         database,
@@ -314,6 +321,11 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Before the lineage changes, so an error leaves the copy as it was.
     let ended = close::end_leases(&tx, now_ms)?;
+    // A backup's process records cannot authorize a stop after restore.
+    tx.execute(
+        "UPDATE intents SET done_at=?1 WHERE kind='process.stop' AND done_at IS NULL",
+        [now_ms],
+    )?;
     let lineage: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     let replaced = tx.execute(
         "UPDATE daemon_config SET value=?1, revision=revision+1 WHERE key='lineage'",
@@ -329,6 +341,14 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
         [&generation],
     )?;
     super::storage::save_dispatch_off(&tx)?;
+    if tx
+        .prepare("SELECT 1 FROM intents WHERE kind='process.stop' AND done_at IS NULL")?
+        .exists([])?
+    {
+        return Err(refused(
+            "the staged database still holds pending stop intents",
+        ));
+    }
     tx.commit()?;
     check(&conn, full)?;
     conn.close().map_err(|(_, error)| error)?;
@@ -467,3 +487,7 @@ fn refused(message: impl Into<String>) -> SqliteError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "restore/preview/reader_limits_tests.rs"]
+mod reader_limits_tests;
