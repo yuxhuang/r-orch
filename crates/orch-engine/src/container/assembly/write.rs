@@ -65,6 +65,40 @@ impl Inactive {
             .map_err(|_| StoreError::Backend(Error::other("native write receipt lost")))??)
     }
 
+    pub(super) async fn stop_agent(
+        &self,
+        caller: Caller,
+        agent: String,
+        work: WriteWork,
+    ) -> Result<WriteAttempt, NativeReadError> {
+        if caller.project != self.caller.project
+            || !matches!(caller.principal, orch_core::store::Principal::Owner { .. })
+            || agent.contains('@')
+        {
+            return Err(NativeReadError::NotPermitted);
+        }
+        if self.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        let (reply, receipt) = oneshot::channel();
+        {
+            let mut jobs = self.writes.0.lock().await;
+            if self.work.is_sealed() {
+                return Err(NativeReadError::Stopping);
+            }
+            while jobs.try_join_next().is_some() {}
+            let storage = self.storage.clone();
+            let lifecycle = self.lifecycle.clone();
+            jobs.spawn(async move {
+                let result = lifecycle.stop_agent(storage, caller, agent, work).await;
+                let _ = reply.send(result);
+            });
+        }
+        receipt
+            .await
+            .map_err(|_| StoreError::Backend(Error::other("agent stop receipt lost")))?
+    }
+
     pub(super) async fn expire_context(
         &self,
         caller: Caller,

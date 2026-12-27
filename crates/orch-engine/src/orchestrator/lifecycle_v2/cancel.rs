@@ -237,6 +237,13 @@ impl Transaction {
         .await
     }
 
+    pub(super) fn agent_stop_sample(
+        &self,
+    ) -> Result<(orch_core::store::leases::restart::RestartSession, i64), StoreError> {
+        self.authority.sample()?;
+        Ok((self.authority.session.clone(), self.clock.now_ms()))
+    }
+
     /// R37 over a run whose output is still in memory, in the order of E534:
     /// seal, confirmed settlement, release. A settlement that storage does not
     /// confirm fails the cancel and releases nothing.
@@ -514,6 +521,137 @@ fn selected(
             revision,
         )?)),
         None => unit.get(EntityKind::Task, task),
+    }
+}
+
+/// The served answer when the stop keeps the reservation.
+pub(super) fn agent_stop_unverified() -> StoreError {
+    StoreError::Backend(orch_core::Error::other(
+        crate::NativeReadError::AGENT_STOP_UNVERIFIED,
+    ))
+}
+
+/// Absence must still be absence. An earlier run cannot authorize mutating
+/// a replacement, including one with a reused run ID but a different epoch.
+pub(super) fn agent_stop_lease_matches(expected: Option<&Lease>, current: Option<&Lease>) -> bool {
+    match (expected, current) {
+        (None, None) => true,
+        (Some(expected), Some(current)) => same_lease(current, expected),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn agent_stop_final_fence_refuses_replacements() {
+    let expected = Lease {
+        task: "tsk_stop".into(),
+        agent: "agt_stop".into(),
+        run: "run_stop".into(),
+        lineage: "synthetic".into(),
+        epoch: 1,
+        expires_at: 10,
+    };
+    assert!(agent_stop_lease_matches(None, None));
+    assert!(agent_stop_lease_matches(Some(&expected), Some(&expected)));
+    assert!(!agent_stop_lease_matches(None, Some(&expected)));
+    assert!(!agent_stop_lease_matches(Some(&expected), None));
+    for replacement in [
+        Lease {
+            run: "run_next".into(),
+            ..expected.clone()
+        },
+        Lease {
+            epoch: 2,
+            ..expected.clone()
+        },
+        Lease {
+            lineage: "new-generation".into(),
+            ..expected.clone()
+        },
+    ] {
+        assert!(!agent_stop_lease_matches(
+            Some(&expected),
+            Some(&replacement)
+        ));
+    }
+    let renewed = Lease {
+        expires_at: 20,
+        ..expected.clone()
+    };
+    assert!(agent_stop_lease_matches(Some(&expected), Some(&renewed)));
+}
+
+pub(super) struct StopExecution {
+    task: Box<orch_domain::Task>,
+    task_revision: Revision,
+    execution: Execution,
+}
+
+impl StopExecution {
+    pub(super) fn validate(
+        lease: &Lease,
+        records: [Option<Record>; 3],
+    ) -> Result<Self, StoreError> {
+        let [Some(task), Some(run), Some(agent)] = records else {
+            return Err(StoreError::StaleEpoch);
+        };
+        let (Entity::Task(stored_task), Entity::Run(stored_run), Entity::Agent(stored_agent)) =
+            (task.entity, &run.entity, &agent.entity)
+        else {
+            return Err(StoreError::Unrepresentable);
+        };
+        if stored_task.id != lease.task
+            || stored_task.status != TaskStatus::InProgress
+            || stored_run.id != lease.run
+            || stored_run.task_id != lease.task
+            || stored_run.agent_id != lease.agent
+            || stored_agent.id != lease.agent
+            || stored_agent.current_task.as_deref() != Some(lease.task.as_str())
+        {
+            return Err(StoreError::StaleEpoch);
+        }
+        let lost = |text: Option<&str>| {
+            text.is_some_and(|text| {
+                text.starts_with("Worker execution collector lost; outcome unknown")
+            })
+        };
+        if lost(stored_task.feedback.as_deref())
+            || lost(stored_run.error.as_deref())
+            || stored_task
+                .labels
+                .iter()
+                .any(|label| label.starts_with("remote-ctl:"))
+        {
+            return Err(agent_stop_unverified());
+        }
+        match stored_run.status {
+            RunStatus::Preparing => {}
+            RunStatus::Running if stored_run.pid.is_some() => {}
+            _ => return Err(StoreError::StaleEpoch),
+        }
+        Ok(Self {
+            task: stored_task,
+            task_revision: task.revision,
+            execution: Execution {
+                lease: lease.clone(),
+                run,
+                agent,
+            },
+        })
+    }
+
+    pub(super) fn end(
+        mut self,
+        unit: &mut dyn UnitOfWork,
+        now: i64,
+        reply: orch_core::store::WriteWork,
+    ) -> Result<(), StoreError> {
+        self.task.status = TaskStatus::Failed;
+        self.task.updated_at = iso_from_epoch_ms(now);
+        unit.update(Entity::Task(self.task), self.task_revision)?;
+        reply(unit)?;
+        self.execution.end(unit, now)
     }
 }
 

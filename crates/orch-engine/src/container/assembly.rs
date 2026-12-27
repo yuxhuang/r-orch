@@ -26,7 +26,7 @@ use orch_infra::data_dir::DataDirError;
 use orch_infra::sqlite::{ConnectionRole, SavedDispatchStore, open_connection};
 use orch_infra::{
     adapters::registry::AdapterRegistryFactory,
-    data_dir::DataDir,
+    data_dir::{DataDir, confined::ConfinedDir},
     process::{
         EnvSnapshot, SnapshotEnvProcessManager,
         gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission},
@@ -34,8 +34,9 @@ use orch_infra::{
     },
     sqlite::{
         ActiveClaim, AttachmentRead, BackupRefusal, BackupRefused, DatabaseRecords,
-        DeletionExclusion, EventPruneAdmission, EventPrunePass, SqliteStorage, StorageOptions,
-        Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
+        DeletionExclusion, EventPruneAdmission, EventPrunePass, ExportRefusal, ExportRefused,
+        ExportReport, SqliteStorage, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions,
+        WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -44,7 +45,6 @@ use orch_infra::{
 #[cfg(test)]
 use orch_infra::{
     blob::BlobHash,
-    data_dir::confined::ConfinedDir,
     sqlite::{EXPORT_NOTICE, ExportBackup},
 };
 
@@ -166,6 +166,9 @@ pub(crate) struct Inactive {
     deletion_exclusion: DeletionExclusion,
     clock: Arc<dyn Clock>,
     backup_failure: Arc<Mutex<Option<BackupToolFailure>>>,
+    export_failure: Arc<Mutex<Option<ExportToolFailure>>>,
+    /// The served project's `.orchestry/`.
+    state_root: PathBuf,
 }
 
 /// The backup sample for storage health.
@@ -208,6 +211,48 @@ impl BackupFailureCode {
             BackupRefusal::Calculation => Self::Calculation,
             BackupRefusal::Parent(_) => Self::Parent,
             BackupRefusal::Failed => Self::Failed,
+        })
+    }
+}
+
+/// The export sample for storage health.
+#[allow(
+    dead_code,
+    reason = "the inactive storage health projection is separate"
+)]
+struct ExportToolFailure {
+    at_ms: i64,
+    code: ExportFailureCode,
+}
+
+enum ExportFailureCode {
+    Unavailable,
+    Generation,
+    Project,
+    Naming,
+    Space,
+    Unmeasured,
+    TooLarge,
+    Failed,
+}
+
+impl ExportFailureCode {
+    /// `None` where the refusal is the caller's: who asked, when, or where to.
+    fn for_refusal(why: &ExportRefusal) -> Option<Self> {
+        Some(match why {
+            ExportRefusal::NotOwner
+            | ExportRefusal::Busy
+            | ExportRefusal::Sealed
+            | ExportRefusal::Stopped
+            | ExportRefusal::Destination(_) => return None,
+            ExportRefusal::Unavailable => Self::Unavailable,
+            ExportRefusal::Generation => Self::Generation,
+            ExportRefusal::Project => Self::Project,
+            ExportRefusal::Naming { .. } => Self::Naming,
+            ExportRefusal::Space { .. } => Self::Space,
+            ExportRefusal::Unmeasured { .. } => Self::Unmeasured,
+            ExportRefusal::TooLarge(_) => Self::TooLarge,
+            ExportRefusal::Failed => Self::Failed,
         })
     }
 }
@@ -376,6 +421,13 @@ pub enum NativeReadError {
     Stopping,
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl NativeReadError {
+    /// The served diagnostic for an execution whose ownership cannot be verified.
+    #[doc(hidden)]
+    pub const AGENT_STOP_UNVERIFIED: &'static str =
+        "Worker execution ownership cannot verify; not signalled; reservation retained";
 }
 
 /// A live subscription that owns neither a read snapshot nor the runtime.
@@ -808,6 +860,61 @@ impl NativeRuntime {
         })
     }
 
+    /// Write the served project's archive to `to`, under the turn, deletion
+    /// exclusion and stored generation of [`Self::back_up`]. Admitted work runs
+    /// to its settlement even if the reply is dropped. `started` is given the
+    /// export's notice before any copy is made.
+    pub fn export_archive<S>(
+        &self,
+        caller: Caller,
+        to: PathBuf,
+        started: S,
+    ) -> impl Future<
+        Output = std::result::Result<
+            std::result::Result<ExportReport, ExportRefused>,
+            NativeReadError,
+        >,
+    > + Send
+    + use<S>
+    where
+        S: FnOnce(&str) -> std::io::Result<()> + Send + 'static,
+    {
+        let exclusion = self.inner.deletion_exclusion.clone();
+        let clock = self.inner.clock.clone();
+        let failure = self.inner.export_failure.clone();
+        let state_root = self.inner.state_root.clone();
+        self.admit_read(caller, move |storage, caller| async move {
+            let result = tokio::task::spawn_blocking(move || {
+                // Measured for free space only. Until the first workspace is
+                // made, its filesystem is that of `.orchestry/`.
+                let workspaces = move || {
+                    let state = ConfinedDir::open(&state_root).map_err(std::io::Error::other)?;
+                    let made = state
+                        .open_dir_if_present("workspaces")
+                        .map_err(std::io::Error::other)?;
+                    Ok(made.unwrap_or(state))
+                };
+                storage.export_current_generation(caller, &exclusion, workspaces, &to, started)
+            })
+            .await;
+            let sample = match &result {
+                Ok(Ok(_)) => Some(None),
+                Ok(Err(refusal)) => ExportFailureCode::for_refusal(&refusal.why).map(Some),
+                Err(_) => Some(Some(ExportFailureCode::Failed)),
+            };
+            if let Some(sample) = sample {
+                *failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    sample.map(|code| ExportToolFailure {
+                        at_ms: clock.now_ms(),
+                        code,
+                    });
+            }
+            result.map_err(|error| StoreError::Backend(Error::other(error.to_string())))
+        })
+    }
+
     /// Start `job` as one read of the served project that the runtime owns
     /// through settlement, unless `caller` names another project or the runtime
     /// is sealed. A refused `job` never starts.
@@ -854,6 +961,17 @@ impl NativeRuntime {
         work: WriteWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
         self.inner.write(caller, work).await
+    }
+
+    /// Inactive agent.stop. Keep the exact execution and its receipt in the
+    /// shutdown drain even if the session stops waiting for the answer.
+    pub async fn stop_agent(
+        &self,
+        caller: Caller,
+        agent: String,
+        work: WriteWork,
+    ) -> std::result::Result<WriteAttempt, NativeReadError> {
+        self.inner.stop_agent(caller, agent, work).await
     }
 
     /// Observe the restart debt for an owner's attention list (E376). Call it
@@ -1214,6 +1332,7 @@ async fn build_gated(
     }
     let paths = Paths::new(&project_root);
     paths.require_init().await?;
+    let state_root = paths.root();
     let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
     let config = source.read().await?;
     let domain = SpawnDomain::default();
@@ -1395,6 +1514,8 @@ async fn build_gated(
         deletion_exclusion: DeletionExclusion::default(),
         clock,
         backup_failure: Default::default(),
+        export_failure: Default::default(),
+        state_root,
     })
 }
 

@@ -2,6 +2,10 @@
 use super::*;
 use crate::sqlite::writer::policy::Episode;
 use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
+use orch_core::store::{
+    UnitOfWork,
+    leases::{Lease, LeaseWrite},
+};
 use std::future::Future;
 
 tokio::task_local! {
@@ -85,6 +89,27 @@ impl RetainedWrite {
     /// noncommit; the writer never replays a callback it has already consumed.
     pub async fn attempt(&mut self, work: WriteWork) -> store::Result<WriteAttempt> {
         self.attempt_unit(Box::new(move |unit| work(unit))).await
+    }
+
+    /// Extend the final stop unit with the same indexed absence check used
+    /// during preparation, before handing the exact lease to the handler.
+    pub async fn attempt_agent_stop(
+        &mut self,
+        agent: String,
+        except_run: Option<String>,
+        work: impl FnOnce(&mut dyn UnitOfWork, Option<Lease>, bool) -> store::Result<()>
+        + Send
+        + 'static,
+    ) -> store::Result<WriteAttempt> {
+        self.attempt_unit(Box::new(move |unit| {
+            let lease = unit.get_agent_lease(&agent)?;
+            let conflict = unit.observed(
+                unit.router
+                    .has_other_unfinished_run(&agent, except_run.as_deref()),
+            )?;
+            work(unit, lease, conflict)
+        }))
+        .await
     }
 
     pub(in crate::sqlite) async fn attempt_unit(

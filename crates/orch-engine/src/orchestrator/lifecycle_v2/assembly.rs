@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use super::coordinator::TimerExpiry;
 use super::coordinator::{self, Dependencies};
-use super::finish::collector::Collector;
+use super::finish::collector::{Collector, standing_leases};
 use super::{cancel, pause};
 use crate::container::{
     RetryDiagnosticScratch,
@@ -659,6 +659,117 @@ impl Lifecycle {
     ) -> impl Future<Output = orch_core::store::Result<Option<cancel::Outcome>>> + Send + 'a {
         self.cancellation.answered(order)
     }
+    /// Settle the exact retained execution before opening its final unit.
+    pub(crate) async fn stop_agent(
+        &self,
+        storage: Arc<SqliteStorage>,
+        caller: Caller,
+        agent: String,
+        work: orch_core::store::WriteWork,
+    ) -> Result<orch_infra::sqlite::WriteAttempt, crate::NativeReadError> {
+        let _gate = self.inner.agent_stop_gate().await?;
+        let _releasing = self
+            .inner
+            .hold_release()
+            .await
+            .map_err(|_| crate::NativeReadError::Stopping)?;
+        let (session, _) = self.cancellation.agent_stop_sample()?;
+        let execution = storage
+            .agent_stop_snapshot(caller.clone(), agent.clone())
+            .await?;
+        let lease = match execution {
+            Some((lease, records)) => {
+                if lease.agent != agent || lease.lineage != session.lineage {
+                    return Err(StoreError::StaleEpoch.into());
+                }
+                cancel::StopExecution::validate(&lease, records)?;
+                Some(lease)
+            }
+            None => None,
+        };
+        // A parked finish can own a gap that no collector holds any more, and
+        // its replay stores that gap only while the lease stands. Refuse before
+        // any cut, and hold the custody through the release.
+        let _custody = match &lease {
+            Some(lease) => Some(
+                self.inner
+                    .agent_stop_custody(&lease.run)
+                    .await
+                    .ok_or_else(cancel::agent_stop_unverified)?,
+            ),
+            None => None,
+        };
+        let collector = lease
+            .as_ref()
+            .and_then(|lease| self.inner.agent_stop_collector(lease));
+        let cut = collector.as_ref().map(Collector::cut);
+        let attempt = async {
+            if let (Some(lease), Some(collector)) = (&lease, &collector) {
+                collector.settle(storage.clone(), &caller, lease).await?;
+            }
+            let (_, now) = self.cancellation.agent_stop_sample()?;
+            let expected = lease.clone();
+            let retained = collector.as_ref().map(Collector::share);
+            storage
+                .retained_write(caller.clone(), Lane::Entities, None)
+                .attempt_agent_stop(
+                    agent,
+                    lease.as_ref().map(|lease| lease.run.clone()),
+                    move |unit, current, conflict| {
+                        if conflict
+                            || unit.get_restart_session()?.as_ref() != Some(&session)
+                            || !cancel::agent_stop_lease_matches(
+                                expected.as_ref(),
+                                current.as_ref(),
+                            )
+                        {
+                            return Err(StoreError::StaleEpoch);
+                        }
+                        match current {
+                            None => work(unit),
+                            Some(current) => {
+                                let execution = cancel::StopExecution::validate(
+                                    &current,
+                                    [
+                                        unit.get(EntityKind::Task, &current.task)?,
+                                        unit.get(EntityKind::Run, &current.run)?,
+                                        unit.get(EntityKind::Agent, &current.agent)?,
+                                    ],
+                                )?;
+                                if let Some(collector) = retained {
+                                    collector.sample_release(unit, &current.run)?;
+                                }
+                                execution.end(unit, now, work)
+                            }
+                        }
+                    },
+                )
+                .await
+        }
+        .await;
+        if let (Some(lease), Some(cut)) = (lease, cut) {
+            let confirmed = attempt.as_ref().is_ok_and(|receipt| {
+                receipt.outcome == orch_infra::sqlite::WriteOutcome::Committed
+                    && receipt.result.is_ok()
+            });
+            if confirmed {
+                cut.release();
+                self.inner.forget_left(&lease);
+            } else {
+                match standing_leases(storage.as_ref(), caller, vec![lease.clone()]).await {
+                    Ok(standing) if standing[0] => cut.give_up(),
+                    Ok(_) => {
+                        cut.release();
+                        self.inner.forget_left(&lease);
+                    }
+                    // Keep the cut pending if the lease cannot be observed.
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(attempt?)
+    }
+
     /// Compose the storage's one retained writer into the runs that start from
     /// here on (T16). Inactive: nothing in production calls it.
     pub(in crate::orchestrator) fn retain_in(&self, storage: SqliteStorage) {
