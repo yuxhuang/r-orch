@@ -1,0 +1,1 @@
+The inactive SQLite agent commands preserve standing leases when enabling, disabling or removing an agent. Enable and disable now refuse until the lease is ended, including expired leases still in storage. For agents with no lease, either command clears a stale task pointer even if the status already matches. The autonomous flag can still change while a lease stands.

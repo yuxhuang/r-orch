@@ -1656,17 +1656,18 @@ impl Runtime {
         &self,
         gate: tokio::sync::OwnedMutexGuard<()>,
         cancellation: Arc<super::cancel::Transaction>,
-        request: super::cancel::Request,
+        request: impl Into<super::cancel::Order>,
     ) -> orch_core::store::Result<super::cancel::Outcome> {
+        let order = request.into();
         let releasing = self.hold_release().await?;
         // Epochs rise with each claim of a task, so the greatest one is the
         // only run whose lease can stand. A stale left run may sort before it.
         let retained = self
             .retained_runs()
             .into_iter()
-            .filter(|(lease, _)| lease.task == request.task)
+            .filter(|(lease, _)| lease.task == order.task)
             .max_by_key(|(lease, _)| lease.epoch);
-        self.release_retained((gate, releasing), cancellation, request, retained)
+        self.release_retained((gate, releasing), cancellation, order, retained)
             .await
     }
     pub(super) fn live_events(

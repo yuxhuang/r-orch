@@ -16,6 +16,7 @@ mod goals;
 mod import;
 mod logs;
 mod messages;
+mod metrics;
 mod registry;
 mod runs;
 mod settings;
