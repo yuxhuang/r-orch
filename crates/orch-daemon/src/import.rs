@@ -1075,6 +1075,9 @@ async fn execute(
         };
         match completed {
             Ok(Err(CompletionError::Memory(failure))) => return memory_outcome(failure),
+            Ok(Err(error @ CompletionError::MissingProjectDirectory)) => {
+                return outcome(2, &error.to_string());
+            }
             Ok(Ok(BudgetedCompletion {
                 completion: Some((record, _files)),
                 ..
@@ -2281,7 +2284,7 @@ async fn execute(
                             .finish_import_with_inventory(
                                 caller.clone(),
                                 orch_infra::import::completion::AdmittedFinishImport {
-                                    source: source.to_string_lossy().into_owned(),
+                                    source: source.to_str().expect("validated UTF-8 source").into(),
                                     inventory,
                                     state: state_plan.clone(),
                                     events,
@@ -5267,15 +5270,109 @@ mod native_tests {
         }
     }
 
+    fn project_directory(dest: &Path) -> Vec<(String, i64)> {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+        let data = DataDir::acquire(
+            dest,
+            &Holder {
+                kind: LockKind::Import,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "orch import".into(),
+            },
+        )
+        .unwrap();
+        let connection =
+            open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        let mut statement = connection
+            .prepare("SELECT value,revision FROM daemon_config WHERE key='project-directory'")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn final_import_binds_the_canonical_command_path_and_refuses_a_missing_binding() {
+        use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+        let root = tempfile::tempdir().unwrap();
+        let source = ledger_source(root.path(), 1);
+        write_run(&source, "run_a", "run_a", 5);
+        let canonical = source.canonicalize().unwrap();
+        let alias = root.path().join("source-alias");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        assert_ne!(canonical, alias);
+        assert_ne!(canonical, std::env::current_dir().unwrap());
+        let dest = root.path().join("destination");
+
+        let imported = run(ledger_request(root.path(), &alias, None, false, false)).await;
+        assert_eq!(imported.exit_code, 0, "{}", imported.detail);
+        assert_eq!(
+            project_directory(&dest),
+            vec![(canonical.to_str().unwrap().into(), 1)]
+        );
+        let complete = fingerprint(&dest);
+        let replay = run(ledger_request(root.path(), &alias, None, false, true)).await;
+        assert_eq!(replay.exit_code, 0, "{}", replay.detail);
+        assert_eq!(replay.detail, "import already complete");
+        assert_eq!(fingerprint(&dest), complete);
+
+        // Model an old completion and an interrupted pointer publication using
+        // only this test's own invented destination and source.
+        {
+            let data = DataDir::acquire(
+                &dest,
+                &Holder {
+                    kind: LockKind::Import,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "orch import".into(),
+                },
+            )
+            .unwrap();
+            let connection =
+                open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+            assert_eq!(
+                connection
+                    .execute(
+                        "DELETE FROM daemon_config WHERE key='project-directory'",
+                        []
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        let pointer = source.join(".orch-project");
+        std::fs::rename(&pointer, source.join("saved-pointer")).unwrap();
+        let legacy = fingerprint(&dest);
+        for dry_run in [true, false] {
+            let refused = run(ledger_request(root.path(), &alias, None, dry_run, true)).await;
+            assert_eq!(refused.exit_code, 2, "{}", refused.detail);
+            assert_eq!(
+                refused.detail,
+                "completed import has no project directory record; import again into a new data directory"
+            );
+            assert!(!pointer.exists());
+            assert_eq!(fingerprint(&dest), legacy);
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_start_on_a_retained_destination_changes_no_table_or_row_and_resumes() {
         let behind = startup_behind().await;
         let root = tempfile::tempdir().unwrap();
         let source = ledger_source(root.path(), 3);
         let dest = root.path().join("destination");
-        // A stopped import: the schema is current and no row is stored.
+        // A stopped import has no final project-directory binding yet.
         let first = unfinished_event_prefix(root.path(), &source, false).await;
         assert_eq!(first.exit_code, 1, "{}", first.detail);
+        assert!(project_directory(&dest).is_empty());
         let before = fingerprint(&dest);
         let held = Arc::new(std::sync::Mutex::new(Vec::new()));
         let refused = {
@@ -5295,6 +5392,10 @@ mod native_tests {
         let done = run(ledger_request(root.path(), &source, None, false, true)).await;
         assert_eq!(done.exit_code, 0, "{}", done.detail);
         assert!(!done.unfinished && !has_refusal(&done));
+        assert_eq!(
+            project_directory(&dest),
+            vec![(source.canonicalize().unwrap().to_str().unwrap().into(), 1)]
+        );
     }
 
     /// The listing metadata is one aggregate ledger: its exhaustion implicates no source
