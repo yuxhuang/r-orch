@@ -559,6 +559,7 @@ const SITES: &[(&str, &[&str])] = &[
             CRATE_ROOT,
             "orch-daemon/src/ops/authorization/joined_session_tests.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes.rs",
+            "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/agent.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/context.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/goal.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_reads/agents.rs",

@@ -1,6 +1,9 @@
 //! Inactive admission for a change executed by the joined owner. The caller,
 //! request and admission time are fixed before asking the owner for a write.
 
+#[path = "../agent_changes.rs"]
+pub(super) mod agent_changes;
+
 use std::future::Future;
 
 use orch_core::store::{self, Caller, UnitOfWork, WriteWork};

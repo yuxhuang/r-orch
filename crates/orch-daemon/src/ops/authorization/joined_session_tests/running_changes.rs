@@ -1,6 +1,8 @@
 //! W0 exercises receipt custody against invented SQLite rows. The change
 //! callback is a fixture, with no production operation or transport attached.
 
+mod agent;
+
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
