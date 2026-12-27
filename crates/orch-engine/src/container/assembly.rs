@@ -31,7 +31,7 @@ use orch_infra::{
         gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission},
         held::LinuxHeldProcessManager,
     },
-    sqlite::{SqliteStorage, StorageOptions, Synchronous, WriteAttempt},
+    sqlite::{AttachmentRead, SqliteStorage, StorageOptions, Synchronous, WriteAttempt},
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
 };
@@ -53,6 +53,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+mod attachment_read;
 mod write;
 
 /// Permits of the held process manager and launch factory of an inactive
@@ -144,6 +145,7 @@ pub(crate) struct Inactive {
     directory: Weak<DataDir>,
     reads: Mutex<JoinSet<()>>,
     writes: write::Writes,
+    authority: Arc<super::restart_authority::Authority>,
 }
 
 impl Inactive {
@@ -665,6 +667,15 @@ impl NativeRuntime {
         self.inner.write(caller, work).await
     }
 
+    /// Observe the restart debt for an owner's attention list (E376). Call it
+    /// after the request is admitted and before the list is read.
+    pub fn restart_debt(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = orch_core::store::Result<u64>> + Send + use<> {
+        self.inner.restart_debt(&caller)
+    }
+
     /// Hand the reserved peer issuer to the transport, once, before it starts.
     pub fn take_issuer(&self) -> Result<Box<dyn PeerAuthority>> {
         self.inner
@@ -1096,7 +1107,7 @@ async fn build_gated(
     let peer = Arc::new(
         crate::peer_facade::runtime::PeerRuns::new(
             caller.clone(),
-            authority,
+            authority.clone(),
             storage.install_peer_authority(&data).map_err(store_error)?,
         )
         .await
@@ -1149,6 +1160,7 @@ async fn build_gated(
         directory: Arc::downgrade(&data),
         reads: Default::default(),
         writes: Default::default(),
+        authority,
     })
 }
 
@@ -2792,6 +2804,102 @@ defaults:
     }
 
     #[tokio::test]
+    async fn restart_debt_is_read_for_each_request_of_the_serving_owner() {
+        let (_root, engine) = assembly_with_unresolved_prior_lease().await;
+        assert_eq!(
+            engine
+                .restart_debt(&caller())
+                .await
+                .expect("the prior lease is counted"),
+            1
+        );
+        let mut elsewhere = caller();
+        elsewhere.project = "another-project".into();
+        assert!(engine.restart_debt(&elsewhere).await.is_err());
+        let mut worker = caller();
+        worker.principal = Principal::Worker {
+            identity: "synthetic-worker".into(),
+        };
+        assert!(engine.restart_debt(&worker).await.is_err());
+
+        // A lease granted after recovery is not debt; the earlier one is until
+        // it goes, and its removal shows without a restart.
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, |u| {
+                u.claim_lease(
+                    &orch_core::store::leases::NewLease {
+                        task: "later-task".into(),
+                        agent: "later-agent".into(),
+                        run: "later-run".into(),
+                    },
+                    0,
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("the later lease is stored");
+        assert_eq!(
+            engine
+                .restart_debt(&caller())
+                .await
+                .expect("only the prior lease is counted"),
+            1
+        );
+        engine
+            .storage
+            .transaction(caller(), Lane::Entities, |u| {
+                let prior = u
+                    .get_lease("prior-task")?
+                    .expect("the seeded prior lease exists");
+                u.release_lease(&prior.task, &prior.lineage, prior.epoch)?;
+                Ok(())
+            })
+            .await
+            .expect("the prior lease is released");
+        assert_eq!(
+            engine
+                .restart_debt(&caller())
+                .await
+                .expect("debt is observed after release"),
+            0
+        );
+
+        // The last good answer does not stand in for a read that fails.
+        let directory = engine.directory.upgrade().expect("a live owner");
+        let writer = open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("the fixture writer opens");
+        writer
+            .execute("UPDATE leases SET epoch = -1", [])
+            .expect("damage the remaining lease");
+        assert!(matches!(
+            engine.restart_debt(&caller()).await,
+            Err(orch_core::store::StoreError::Backend(_))
+        ));
+        writer
+            .execute("UPDATE leases SET epoch = 1", [])
+            .expect("repair the remaining lease");
+        assert_eq!(
+            engine
+                .restart_debt(&caller())
+                .await
+                .expect("the repaired lease is readable"),
+            0
+        );
+        drop(writer);
+        drop(directory);
+
+        // A stopping owner answers nothing, though its storage is still open.
+        assert_eq!(engine.shutdown().await.failed(), 0);
+        assert!(engine.restart_debt(&caller()).await.is_err());
+        engine
+            .storage
+            .read(caller())
+            .await
+            .expect("the stopped owner still has open storage");
+    }
+
+    #[tokio::test]
     async fn r37_native_assembly_refuses_cancellation_during_prior_lease_recovery() {
         use crate::orchestrator::lifecycle_v2::cancel::{Outcome, Request};
         use orch_core::store::{
@@ -3000,6 +3108,126 @@ defaults:
         assert!(view.read_leases().await.unwrap().is_empty());
         drop(view);
         let _report = engine.shutdown().await;
+    }
+}
+
+mod restart_debt;
+#[cfg(test)]
+mod restart_debt_tests {
+    use std::{collections::BTreeSet, path::Path, path::PathBuf, sync::Arc};
+
+    use orch_core::store::{
+        Caller, Lane, Principal, Storage, StorageExt, StoreError, leases::NewLease,
+    };
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        storage::v2::FileStorage,
+    };
+
+    use crate::container::restart_authority::Authority;
+
+    fn owner() -> Caller {
+        Caller {
+            project: "synthetic-debt".into(),
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+        }
+    }
+
+    /// The one file of the store that holds the leases.
+    fn lease_document(dir: &Path) -> Option<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("the fixture directory is readable")
+            .find_map(|entry| {
+                let path = entry.expect("the fixture entry is readable").path();
+                if path.is_dir() {
+                    lease_document(&path)
+                } else {
+                    std::fs::read_to_string(&path)
+                        .is_ok_and(|text| text.contains("\"leases\""))
+                        .then_some(path)
+                }
+            })
+    }
+
+    #[tokio::test]
+    async fn debt_counts_earlier_leases_and_is_unknown_without_a_proof_on_file_storage() {
+        let root = tempfile::tempdir().expect("a private fixture root");
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic".into(),
+                },
+            )
+            .expect("the fixture data lock is acquired"),
+        );
+        let storage = Arc::new(FileStorage::native(&data).expect("the native file fixture opens"));
+        let authority = Authority::begin_file(storage.clone(), owner(), None)
+            .await
+            .expect("the restart authority opens");
+        // Startup recovery has not reported: unknown, not zero.
+        assert!(matches!(
+            authority.restart_debt().await,
+            Err(StoreError::Backend(_))
+        ));
+        storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                for name in ["earlier", "later"] {
+                    unit.claim_lease(
+                        &NewLease {
+                            task: format!("{name}-task"),
+                            agent: format!("{name}-agent"),
+                            run: format!("{name}-run"),
+                        },
+                        0,
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("the invented leases are stored");
+        authority.record_earlier_runs(BTreeSet::from(["earlier-run".to_owned()]));
+        assert_eq!(
+            authority
+                .restart_debt()
+                .await
+                .expect("the earlier lease is counted"),
+            1
+        );
+
+        let document = lease_document(root.path()).expect("the lease document");
+        let good = std::fs::read(&document).expect("the original lease document is readable");
+        std::fs::write(&document, b"{").expect("the fixture document is damaged");
+        assert!(authority.restart_debt().await.is_err());
+        std::fs::write(&document, good).expect("the fixture document is repaired");
+
+        storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                let lease = unit
+                    .get_lease("earlier-task")?
+                    .expect("the earlier lease exists");
+                unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                Ok(())
+            })
+            .await
+            .expect("the earlier lease is released");
+        assert_eq!(
+            authority
+                .restart_debt()
+                .await
+                .expect("debt is observed after release"),
+            0
+        );
+        storage
+            .read(owner())
+            .await
+            .expect("the file fixture is readable");
     }
 }
 

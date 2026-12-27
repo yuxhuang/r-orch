@@ -15,6 +15,7 @@ mod keys;
 mod large;
 mod pages;
 mod retention;
+mod stamps;
 
 pub(super) struct Rig {
     pub(super) temp: tempfile::TempDir,

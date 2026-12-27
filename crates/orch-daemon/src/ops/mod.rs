@@ -7,6 +7,11 @@
 //! concrete implementation is generated exhaustively from the catalogue;
 //! phased execution releases the state permit for external work.
 
+#[allow(
+    dead_code,
+    reason = "attention reads are inactive until they are registered"
+)]
+mod attention;
 mod authored;
 pub mod authorization;
 mod control;

@@ -2085,9 +2085,12 @@ pub(crate) mod restart_authority {
     };
     #[cfg(test)]
     use orch_infra::storage::v2::FileStorage;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+    use std::{
+        collections::BTreeSet,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     /// The elapsed observation and its sticky stop. Shared with the writer
@@ -2341,12 +2344,20 @@ pub(crate) mod restart_authority {
         }
     }
 
+    /// An ordinary storage failure: a list that cannot prove its debt fails.
+    pub(crate) fn unknown_restart_debt() -> StoreError {
+        StoreError::Backend(orch_core::Error::other("restart debt is unknown"))
+    }
+
     pub(crate) struct Authority {
         storage: Arc<dyn Storage>,
         caller: Caller,
         pub(crate) session: RestartSession,
         guard: Arc<Guard>,
         expiry_open: tokio::sync::Mutex<bool>,
+        /// The runs that held a lease when startup recovery finished. Absent
+        /// until then, which a reader takes as unknown and never as none.
+        earlier_runs: Mutex<Option<BTreeSet<String>>>,
     }
     impl Authority {
         pub(crate) async fn begin(
@@ -2395,6 +2406,7 @@ pub(crate) mod restart_authority {
                 caller,
                 session,
                 expiry_open: tokio::sync::Mutex::new(false),
+                earlier_runs: Default::default(),
                 guard: Arc::new(Guard {
                     file: true,
                     elapsed: Mutex::new(elapsed),
@@ -2425,6 +2437,7 @@ pub(crate) mod restart_authority {
                 caller,
                 session,
                 expiry_open: tokio::sync::Mutex::new(false),
+                earlier_runs: Default::default(),
                 guard: Arc::new(Guard {
                     #[cfg(test)]
                     file: false,
@@ -2443,6 +2456,22 @@ pub(crate) mod restart_authority {
                 return Err(StoreError::StaleEpoch);
             }
             Ok(self.storage.clone())
+        }
+        pub(crate) fn record_earlier_runs(&self, runs: BTreeSet<String>) {
+            *self.earlier_runs.lock().unwrap_or_else(|e| e.into_inner()) = Some(runs);
+        }
+        /// The restart debt as of this call: the earlier runs that still hold
+        /// a lease. The lifecycle's last count is not used, because it stands
+        /// through a failed read.
+        pub(crate) async fn restart_debt(&self) -> orch_core::store::Result<u64> {
+            let view = self.storage.read(self.caller.clone()).await?;
+            let leases = view.read_leases().await?;
+            let earlier = self.earlier_runs.lock().unwrap_or_else(|e| e.into_inner());
+            let earlier = earlier.as_ref().ok_or_else(unknown_restart_debt)?;
+            Ok(leases
+                .iter()
+                .filter(|lease| earlier.contains(&lease.run))
+                .count() as u64)
         }
         pub(crate) async fn open_expiry(
             &self,

@@ -5,6 +5,7 @@
 pub(super) mod agent_changes;
 
 use std::future::Future;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use orch_core::store::{self, Caller, UnitOfWork, WriteWork};
 use orch_engine::NativeReadError;
@@ -22,6 +23,7 @@ use crate::ops::task_changes::{EditError, LocalTaskChange};
 use crate::ops::write_evidence;
 
 pub(super) mod context;
+pub(super) mod controls;
 
 #[path = "../goal_changes.rs"]
 mod goal_changes;
@@ -36,6 +38,7 @@ pub(super) struct AdmittedChange {
     caller: Caller,
     request: RequestFrame3,
     now_ms: i64,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl AdmittedChange {
@@ -57,6 +60,7 @@ impl AdmittedChange {
                 caller: authority.caller.clone(),
                 request: request.clone(),
                 now_ms: served.now_ms,
+                cancelled: Arc::clone(&connection.cancelled),
             },
         )
     }
@@ -110,7 +114,7 @@ impl AdmittedChange {
     where
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
-        execute_change_with(
+        let write = execute_change_with(
             |caller, work| async move {
                 let (work, witness) = write_evidence::witnessed(work);
                 match write(caller, work).await {
@@ -132,7 +136,7 @@ impl AdmittedChange {
             &self.request,
             self.now_ms,
             change,
-        )
-        .await
+        );
+        controls::settle_with_hint(self.request.req.name(), &self.cancelled, write).await
     }
 }

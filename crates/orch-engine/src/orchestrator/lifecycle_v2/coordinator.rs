@@ -1300,6 +1300,9 @@ impl Runtime {
         let view = self.deps.storage.read(self.deps.caller.clone()).await?;
         let leases = view.read_leases().await?;
         let remaining = leases.len();
+        if let Some(authority) = &self.authority {
+            authority.record_earlier_runs(leases.iter().map(|lease| lease.run.clone()).collect());
+        }
         {
             let mut earlier = self
                 .continuations

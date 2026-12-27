@@ -6,6 +6,9 @@
 //! off.
 
 mod agents;
+mod attachments;
+mod attention;
+mod controls;
 mod events;
 mod goals;
 mod logs;

@@ -2,8 +2,9 @@
 //! context, task, goal and agent point reads and lists, `team.get`,
 //! `team.for_agent`, `team.list`, `message.list`, `message.inbox`, `run.get`,
 //! `run.list`, `run.history`, `run.timings`, `run.events`, `run.events_tail`,
-//! `config.get`, `config.definition.get` and `config.prompt_mode.get`.
-//! `logs.follow` observes the live event bus instead, in [`logs`].
+//! `config.get`, `config.definition.get`, `config.prompt_mode.get` and
+//! `task.attachment.read`. `logs.follow` observes the live event bus instead,
+//! in [`logs`].
 //!
 //! The daemon decides here, once. [`AdmittedRead::admit`] makes the decision and
 //! reads the request before anything is asked of the owner of the storage. For
@@ -13,7 +14,11 @@
 //! because its page reserves reply bytes before any row is loaded. The event
 //! reads go through [`AdmittedRead::run_events`], where the owner reads and
 //! bounds the array itself, and `logs.follow` takes a live subscription.
-//! Nothing here holds storage, and there is no file fallback.
+//! `task.attachment.read` goes through `run_attachment`, because a snapshot does
+//! not carry attachments. Nothing here holds storage, and there is no file
+//! fallback.
+
+mod attachments;
 
 pub(super) mod logs;
 
@@ -90,7 +95,8 @@ impl AdmittedRead {
             | Request::RunEventsTail(_)
             | Request::ConfigGet(_)
             | Request::ConfigDefinitionGet(_)
-            | Request::ConfigPromptModeGet(_) => false,
+            | Request::ConfigPromptModeGet(_)
+            | Request::TaskAttachmentRead(_) => false,
             Request::ContextList(_)
             | Request::TaskList(_)
             | Request::AgentList(_)
@@ -134,6 +140,9 @@ impl AdmittedRead {
             Request::TeamList(_) => return Err(refuse("a team list is read by its charged page")),
             Request::RunEvents(_) | Request::RunEventsTail(_) => {
                 return Err(refuse("run events are read as a bounded array"));
+            }
+            Request::TaskAttachmentRead(_) => {
+                return Err(refuse("an attachment is not read from a lent snapshot"));
             }
             _ => {}
         }

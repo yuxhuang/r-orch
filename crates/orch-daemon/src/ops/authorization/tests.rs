@@ -596,7 +596,7 @@ const MODES: [SessionMode; 3] = [
 ];
 
 /// The port operations that are for the local owner alone, with whether each only reads.
-const LOCAL_OWNER: [(DaemonOperation, bool); 14] = [
+const LOCAL_OWNER: [(DaemonOperation, bool); 16] = [
     (DaemonOperation::ReadIntents, true),
     (DaemonOperation::AddIntent, false),
     (DaemonOperation::FinishIntent, false),
@@ -611,6 +611,8 @@ const LOCAL_OWNER: [(DaemonOperation, bool); 14] = [
     (DaemonOperation::ReadDbQuery, true),
     (DaemonOperation::ExportDatabase, false),
     (DaemonOperation::BackupDatabase, false),
+    (DaemonOperation::ReadAttentionList, true),
+    (DaemonOperation::ReadAttentionItem, true),
 ];
 
 /// Every non-CLI session, in every mode.
