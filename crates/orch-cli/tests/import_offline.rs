@@ -63,7 +63,9 @@ fn run(root: &Path, args: &[&str]) -> Output {
     run_at_home(root, args, &root.join("data"))
 }
 fn run_at_home(root: &Path, args: &[&str], data_home: &Path) -> Output {
-    let output = command_at_home(root, args, data_home).output().unwrap();
+    let output = command_at_home(root, args, data_home, None)
+        .output()
+        .unwrap();
     if output.status.success() {
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["exit_code"], 0);
@@ -71,7 +73,12 @@ fn run_at_home(root: &Path, args: &[&str], data_home: &Path) -> Output {
     }
     output
 }
-fn command_at_home(root: &Path, args: &[&str], data_home: &Path) -> Command {
+fn command_at_home(
+    root: &Path,
+    args: &[&str],
+    data_home: &Path,
+    global_args: Option<&[&str]>,
+) -> Command {
     let source = root.join("source");
     let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
     command
@@ -84,10 +91,13 @@ fn command_at_home(root: &Path, args: &[&str], data_home: &Path) -> Command {
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", root.join("global.yml"))
         .env("ORCH_DATA_HOME", data_home)
         .env("ORCH_SOCKET", root.join("socket"))
-        .current_dir(root)
-        .args(["--json", "import", "--from"])
-        .arg(source)
-        .args(args);
+        .current_dir(root);
+    if let Some(global_args) = global_args {
+        command.args(global_args).args(["import", "--from"]);
+    } else {
+        command.args(["--json", "import", "--from"]);
+    }
+    command.arg(source).args(args);
     command
 }
 // Stop the real importer at its final transaction. All retained rows and the
@@ -170,6 +180,118 @@ fn fixture() -> tempfile::TempDir {
     .unwrap();
     root
 }
+
+fn assert_early_import_refusal(
+    command: &mut Command,
+    root: &Path,
+    case: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) {
+    let output = command.output().expect("run the isolated offline import");
+    assert_eq!(output.status.code(), Some(2), "{case}: {output:?}");
+    assert_eq!(output.stdout.as_slice(), stdout, "{case}: {output:?}");
+    assert_eq!(output.stderr.as_slice(), stderr, "{case}: {output:?}");
+    assert!(
+        fs::read_dir(root)
+            .expect("inspect the isolated import root after refusal")
+            .next()
+            .is_none(),
+        "{case}: the import created an entry in its empty root"
+    );
+}
+
+#[test]
+fn import_refuses_agent_context_before_accessing_source_or_destination() {
+    const OFFLINE_JSON: &str = concat!(
+        r#"{"preflight":null,"imported":0,"unfinished":false,"procedural_exclusion":false,"#,
+        r#""detail":"import is an owner-only offline operation","exit_code":2}"#,
+        "\n",
+    );
+    let offline_text = format!("import is an owner-only offline operation\n{OFFLINE_JSON}");
+    for (flags, marker) in [
+        (&["--agent", "synthetic-agent"][..], None),
+        (&[][..], Some(("ORCH_TASK_ID", "synthetic-task"))),
+        (&[][..], Some(("ORCH_AGENT_ID", "synthetic-agent"))),
+        (&[][..], Some(("ORCH_TASK_ID", ""))),
+        (&[][..], Some(("ORCH_AGENT_ID", ""))),
+    ] {
+        for mode in [&[][..], &["--dry-run"], &["--resume"]] {
+            for json in [false, true] {
+                let root = tempfile::tempdir().expect("create the agent refusal project");
+                let root = root.path();
+                let mut global_args = flags.to_vec();
+                if json {
+                    global_args.push("--json");
+                }
+                // Reaching source canonicalization would report "cannot resolve source project".
+                let mut command =
+                    command_at_home(root, mode, &root.join("data"), Some(&global_args));
+                command.env("ORCH_DATA_DIR", root.join("destination"));
+                let (stdout, stderr): (&[u8], &[u8]) = if let Some((name, value)) = marker {
+                    command.env(name, value);
+                    let rendered = if json {
+                        OFFLINE_JSON
+                    } else {
+                        offline_text.as_str()
+                    };
+                    (rendered.as_bytes(), b"")
+                } else {
+                    (b"", b"import is owner-only\n")
+                };
+                let case = format!("{mode:?}, json={json}, flags={flags:?}, marker={marker:?}");
+                assert_early_import_refusal(&mut command, root, &case, stdout, stderr);
+            }
+        }
+    }
+}
+
+#[test]
+fn import_preserves_memory_option_and_home_refusal_precedence() {
+    for mode in [&[][..], &["--dry-run"], &["--resume"]] {
+        for (repeat_limit, missing_home, stderr) in [
+            (
+                true,
+                false,
+                &b"--memory-limit-bytes cannot be used multiple times\n"[..],
+            ),
+            (
+                true,
+                true,
+                &b"--memory-limit-bytes cannot be used multiple times\n"[..],
+            ),
+            (false, true, &b"import needs HOME or ORCH_DATA_HOME\n"[..]),
+        ] {
+            for explicit_flag in [false, true] {
+                let root = tempfile::tempdir().expect("create the diagnostic precedence project");
+                let root = root.path();
+                let mut command = if explicit_flag {
+                    command_at_home(
+                        root,
+                        mode,
+                        &root.join("data"),
+                        Some(&["--agent", "synthetic-agent", "--json"]),
+                    )
+                } else {
+                    let mut command = command_at_home(root, mode, &root.join("data"), None);
+                    command.env("ORCH_TASK_ID", "synthetic-task");
+                    command
+                };
+                if missing_home {
+                    command.env_remove("HOME").env_remove("ORCH_DATA_HOME");
+                }
+                if repeat_limit {
+                    command.args(["--memory-limit-bytes=4096", "--memory-limit-bytes=4096"]);
+                }
+                let case = format!(
+                    "{mode:?}, flag={explicit_flag}, repeat={repeat_limit}, no_home={missing_home}"
+                );
+                assert_early_import_refusal(&mut command, root, &case, b"", stderr);
+            }
+        }
+    }
+}
+
 #[test]
 fn dry_run_is_reachable_without_a_daemon_and_creates_nothing() {
     let root = fixture();
@@ -272,7 +394,7 @@ fn written_agent_limit_recovery_finishes_after_an_early_and_a_late_stop() {
         let destination = new.join("destination");
         let home = if late {
             // The record names the old destination, so a new one alone is refused.
-            let output = command_at_home(root.path(), &[], &data_home)
+            let output = command_at_home(root.path(), &[], &data_home, None)
                 .env("ORCH_DATA_DIR", &destination)
                 .output()
                 .unwrap();
@@ -289,7 +411,7 @@ fn written_agent_limit_recovery_finishes_after_an_early_and_a_late_stop() {
         };
         // Dry run, import, and a later replay with the same two settings.
         for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
-            let output = command_at_home(root.path(), args, &home)
+            let output = command_at_home(root.path(), args, &home, None)
                 .env("ORCH_DATA_DIR", &destination)
                 .output()
                 .unwrap();
@@ -1111,7 +1233,7 @@ sys.stdin.readline();c.rollback();c.close()"#,
         .unwrap();
     assert_eq!(ready.trim(), "locked");
     let mut child = Process(
-        command_at_home(root.path(), &["--resume"], &root.path().join("data"))
+        command_at_home(root.path(), &["--resume"], &root.path().join("data"), None)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1226,7 +1348,7 @@ fn explicit_destination_refuses_a_required_record_home_inside_the_source() {
     let destination = root.path().join("explicit-destination");
     let before = snapshot(&source);
     for args in [&["--dry-run"][..], &[][..], &["--resume"][..]] {
-        let output = command_at_home(root.path(), args, &home)
+        let output = command_at_home(root.path(), args, &home, None)
             .env("ORCH_DATA_DIR", &destination)
             .output()
             .unwrap();
@@ -1275,6 +1397,7 @@ fn refused_destination_symlink_preserves_its_non_access_time_metadata() {
         root.path(),
         &["--resume", "--dry-run"],
         &root.path().join("data"),
+        None,
     )
     .env("ORCH_DATA_DIR", &alias)
     .output()
@@ -1291,7 +1414,7 @@ fn existing_destination_with_an_aliased_parent_resumes_on_the_native_writer() {
     let destination = root.path().join("alias/home/destination");
     let mut first = None;
     for args in [&[][..], &["--resume"][..]] {
-        let output = command_at_home(root.path(), args, &root.path().join("data-home"))
+        let output = command_at_home(root.path(), args, &root.path().join("data-home"), None)
             .env("ORCH_DATA_DIR", &destination)
             .output()
             .unwrap();
@@ -1337,7 +1460,7 @@ print(json.dumps({t:c.execute('SELECT * FROM '+t+' ORDER BY 1,2').fetchall() for
 fn missing_explicit_parent_is_a_prewrite_refusal_without_initializing_home() {
     let root = fixture();
     let destination = root.path().join("missing-parent/destination");
-    let output = command_at_home(root.path(), &[], &root.path().join("unused-home"))
+    let output = command_at_home(root.path(), &[], &root.path().join("unused-home"), None)
         .env("ORCH_DATA_DIR", &destination)
         .output()
         .unwrap();
@@ -1393,7 +1516,7 @@ fn signals_drain_blocked_source_reads_before_unlocking_and_never_admit_a_write()
             let ready = root.path().join("ready");
             let release = root.path().join("release");
             let mut child = Process(
-                command_at_home(root.path(), args, &root.path().join("data"))
+                command_at_home(root.path(), args, &root.path().join("data"), None)
                     .env("LD_PRELOAD", &library)
                     .env(
                         "IMPORT_GATE_FILE",
@@ -1512,7 +1635,7 @@ fn template_replaced_with_different_valid_utf8_after_preflight_is_refused_before
         let ready = root.path().join("ready");
         let release = root.path().join("release");
         let mut child = Process(
-            command_at_home(root.path(), args, &root.path().join("data"))
+            command_at_home(root.path(), args, &root.path().join("data"), None)
                 .env("LD_PRELOAD", &library)
                 .env("IMPORT_GATE_FILE", &template)
                 .env("IMPORT_GATE_READ", "2")
@@ -1603,7 +1726,7 @@ fn default_destination(root: &Path) -> std::path::PathBuf {
 #[cfg(target_os = "linux")]
 fn run_with_failing_lock_sync(root: &Path, args: &[&str], hits: &Path) -> (Output, Value) {
     let library = compile_fault_gate(hits.parent().unwrap());
-    let output = command_at_home(root, args, &root.join("data"))
+    let output = command_at_home(root, args, &root.join("data"), None)
         .env("LD_PRELOAD", &library)
         .env("IMPORT_FAULT_FSYNC_SUFFIX", "/orch.lock")
         .env("IMPORT_FAULT_HIT", hits)
@@ -1699,7 +1822,7 @@ fn recorded_destination() -> RecordedDestination {
     let root = fixture();
     let destination = root.path().canonicalize().unwrap().join("custom/dest");
     unfinished_at(root.path(), &destination, || {
-        let output = command_at_home(root.path(), &["--resume"], &root.path().join("data"))
+        let output = command_at_home(root.path(), &["--resume"], &root.path().join("data"), None)
             .env("ORCH_DATA_DIR", &destination)
             .output()
             .unwrap();
@@ -1765,7 +1888,7 @@ fn import_with_record_faults(
     let helper = tempfile::tempdir().unwrap();
     let library = compile_fault_gate(helper.path());
     let hits = helper.path().join("hits");
-    let mut command = command_at_home(root, args, &root.join("data"));
+    let mut command = command_at_home(root, args, &root.join("data"), None);
     command
         .env("LD_PRELOAD", &library)
         .env("IMPORT_FAULT_HIT", &hits)

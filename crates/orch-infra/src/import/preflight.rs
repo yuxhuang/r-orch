@@ -168,6 +168,7 @@ mod tests;
 #[derive(Default)]
 struct ConfigSource {
     hash: Option<String>,
+    bytes: u64,
     rows: Vec<orch_core::store::ConfigEntry>,
 }
 
@@ -341,6 +342,8 @@ pub struct PreparedImport {
         Option<super::memory::AdmittedCatalogue<(orch_core::store::EntityKind, String), usize>>,
     /// The source hash of `config.yml`, kept for the life of the prepared import.
     config_hash: Option<String>,
+    /// Length observed when `config_hash` was computed.
+    config_bytes: u64,
     /// How many compatibility rows `config.yml` makes. It is fixed when the check ends
     /// and stays when the rows are released, so the row numbering never shifts.
     config_count: usize,
@@ -384,6 +387,19 @@ fn planned_branch_charge(planned: &super::run_plan::Planned) -> Option<u64> {
 }
 
 impl PreparedImport {
+    /// Full source length for space admission, including on resume. All lengths
+    /// come from preflight's observations. `None` means the sum overflowed.
+    pub fn source_bytes(&self) -> Option<u64> {
+        self.templates
+            .iter()
+            .map(|source| source.bytes)
+            .chain(self.native.iter().map(|source| source.checked_bytes))
+            .chain(self.events.iter().map(|source| source.pin.bytes))
+            .chain(self.attachments.iter().map(|source| source.pin.bytes))
+            .chain(self.legacy_pins.iter().map(|pin| pin.size))
+            .try_fold(self.config_bytes, u64::checked_add)
+    }
+
     /// Bytes admitted for the Task digest chain, its length and its capacity.
     #[cfg(test)]
     fn task_inventory_accounting(&self) -> (u64, usize, usize) {
@@ -1556,6 +1572,7 @@ async fn prepare_inner(
             attachments,
             native,
             config_hash: config.hash,
+            config_bytes: config.bytes,
             config_count: config.rows.len(),
             config: std::sync::Mutex::new(Some(ConfigRows {
                 rows: config.rows,

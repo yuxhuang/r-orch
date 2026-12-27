@@ -1,5 +1,6 @@
 //! Offline bounded import. No daemon, protocol operation or storage handle escapes.
 mod confirmed;
+mod space;
 
 use confirmed::SourceBinding;
 #[cfg(test)]
@@ -12,7 +13,9 @@ use orch_infra::import::memory::{
     Budget, CatalogueError, Mechanism, MemoryFailure, MemoryLimit, Phase, Reservation,
 };
 use orch_infra::import::{ImportBatch, preflight};
-use orch_infra::sqlite::{SqliteError, SqliteMemory, SqliteStorage, StorageOptions, WriteOutcome};
+use orch_infra::sqlite::{
+    ImportReadWindow, SqliteError, SqliteMemory, SqliteStorage, StorageOptions, WriteOutcome,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -346,10 +349,24 @@ mod fault {
     thread_local! {
         static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         static FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static STORAGE_FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static STOP_AFTER_EVENT_BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     /// Make `disk_floor` answer "below" on this thread, without filling a disk.
     pub(super) fn set_floor_below(below: bool) {
         FLOOR.set(below);
+    }
+    pub(super) fn refuse_next_task_write_as_full() {
+        STORAGE_FULL.set(true);
+    }
+    pub(super) fn take_storage_full() -> bool {
+        STORAGE_FULL.take()
+    }
+    pub(super) fn stop_after_event_batch() {
+        STOP_AFTER_EVENT_BATCH.set(true);
+    }
+    pub(super) fn take_event_stop() -> bool {
+        STOP_AFTER_EVENT_BATCH.take()
     }
     pub(super) fn floor_below() -> bool {
         FLOOR.get()
@@ -360,6 +377,8 @@ mod fault {
     pub(super) fn clear() {
         HOOK.with(|slot| *slot.borrow_mut() = None);
         set_floor_below(false);
+        STORAGE_FULL.set(false);
+        STOP_AFTER_EVENT_BATCH.set(false);
     }
     pub(super) fn before(boundary: StateBoundary) -> bool {
         HOOK.with(|slot| {
@@ -968,7 +987,7 @@ async fn execute(
     if resolved_dest.starts_with(&source) {
         return outcome(2, "destination must be outside the source project");
     }
-    let mut scratch_exclusions = vec![resolved_dest];
+    let mut scratch_exclusions = vec![resolved_dest.clone()];
     for record_path in [&request.data_home, &request.data_home.join("projects")] {
         match future_destination(record_path) {
             Ok(home) if !home.starts_with(&source) => scratch_exclusions.push(home),
@@ -1547,10 +1566,25 @@ async fn execute(
         );
         return result;
     }
+    // R68: check before creating the destination or publishing its lock or layout.
+    // Charge the full source on resume, independently of any retained checkpoint.
+    let needs = match space::check(
+        &project_root,
+        &source,
+        &resolved_dest,
+        prepared.source_bytes(),
+    ) {
+        Ok(needs) => needs,
+        Err(refusal) => {
+            result.unfinished = existing.is_some();
+            result.detail = refusal.detail(result.unfinished);
+            return result;
+        }
+    };
     if request.dry_run {
         result.unfinished = false;
         result.exit_code = 0;
-        result.detail = "dry run; no import batches admitted".into();
+        result.detail = format!("dry run; no import batches admitted; {}", needs.describe());
         return result;
     }
     if prepared.report.preapproval_requires_confirmation && !request.confirm_preapproval {
@@ -1766,8 +1800,17 @@ async fn execute(
     }
     for index in 0..prepared.event_file_count() {
         let _held = stage(&dest, "event_validation", &budget);
-        if let Err(failure) =
-            import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
+        if let Err(failure) = import_event_file(
+            &prepared,
+            &storage,
+            &caller,
+            &data,
+            &cancel,
+            &storage_window,
+            index,
+            true,
+        )
+        .await
         {
             failure.apply(&mut result, &memory);
             let closed = storage.close().await.is_ok();
@@ -1929,9 +1972,22 @@ async fn execute(
                         // Where a test may hold ledger room between this row's load and
                         // the stage envelope the storage admits for it.
                         let _held = stage(&dest, "task_stage", &budget);
-                        storage
-                            .stage_import_task_in_session(&mut task_session, row, false)
-                            .await
+                        let write =
+                            storage.stage_import_task_in_session(&mut task_session, row, false);
+                        #[cfg(test)]
+                        let write = async {
+                            if fault::take_storage_full() {
+                                Err(orch_core::Error::Io {
+                                    context: "synthetic Task write failure".into(),
+                                    path: None,
+                                    source: std::io::Error::from_raw_os_error(nix::libc::ENOSPC),
+                                }
+                                .into())
+                            } else {
+                                write.await
+                            }
+                        };
+                        write.await
                     }
                     None => {
                         storage
@@ -1990,6 +2046,8 @@ async fn execute(
         }
     }
 
+    #[cfg(test)]
+    drop(stage(&dest, "rows_imported", &budget));
     if result.detail.is_empty() {
         let session = storage
             .begin_import_state(
@@ -2102,17 +2160,30 @@ async fn execute(
         }
     }
 
+    #[cfg(test)]
+    drop(stage(&dest, "state_imported", &budget));
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
             let _held = stage(&dest, "event_write", &budget);
-            if let Err(failure) =
-                import_event_file(&prepared, &storage, &caller, &data, &cancel, index, false).await
+            if let Err(failure) = import_event_file(
+                &prepared,
+                &storage,
+                &caller,
+                &data,
+                &cancel,
+                &storage_window,
+                index,
+                false,
+            )
+            .await
             {
                 failure.apply(&mut result, &memory);
                 break;
             }
         }
     }
+    #[cfg(test)]
+    drop(stage(&dest, "events_imported", &budget));
     if result.detail.is_empty() {
         for index in 0..prepared.attachment_count() {
             if let Err(detail) =
@@ -2123,6 +2194,8 @@ async fn execute(
             }
         }
     }
+    #[cfg(test)]
+    drop(stage(&dest, "attachments_imported", &budget));
     // Final fixed point: compare every retained native value to authenticated
     // source/target values again. A coherent but persistent payload change must
     // not pass merely because SQLite and its projections agree with each other.
@@ -2134,8 +2207,17 @@ async fn execute(
     }
     if result.detail.is_empty() {
         for index in 0..prepared.event_file_count() {
-            if let Err(failure) =
-                import_event_file(&prepared, &storage, &caller, &data, &cancel, index, true).await
+            if let Err(failure) = import_event_file(
+                &prepared,
+                &storage,
+                &caller,
+                &data,
+                &cancel,
+                &storage_window,
+                index,
+                true,
+            )
+            .await
             {
                 failure.apply(&mut result, &memory);
                 break;
@@ -2223,6 +2305,8 @@ async fn execute(
             }
         }
     }
+    #[cfg(test)]
+    drop(stage(&dest, "completion_finished", &budget));
     let closed = storage.close().await.is_ok();
     // The writer is drained: nothing reads the state plan again. Its handles and the
     // reservation for it leave the ledger before the integrity pass, the largest charge
@@ -2407,12 +2491,14 @@ impl EventFailure {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "offline import phase inputs")]
 async fn import_event_file(
     prepared: &Arc<orch_infra::import::preflight::PreparedImport>,
     storage: &SqliteStorage,
     caller: &Caller,
     data: &Arc<orch_infra::data_dir::DataDir>,
     cancel: &Arc<AtomicBool>,
+    storage_window: &Arc<ImportReadWindow>,
     index: usize,
     check_only: bool,
 ) -> Result<(), EventFailure> {
@@ -2431,8 +2517,14 @@ async fn import_event_file(
                 "event source changed, cancelled or disk below floor; import unfinished".into(),
             );
         }
+        let window = storage_window.clone();
         let (next, returned) = tokio::task::spawn_blocking(move || {
-            let next = stream.next_batch();
+            // Size the batch beside the read window and the stream's existing writer
+            // allowance. Storage takes its own window lease once the batch is lent.
+            let next = match window.hold() {
+                Ok(_capacity) => stream.next_batch(),
+                Err(failure) => Err(preflight::PreflightError::Memory(failure)),
+            };
             (next, stream)
         })
         .await
@@ -2464,6 +2556,10 @@ async fn import_event_file(
         drop(step);
         if !matches!(attempt,Ok(ref a) if a.outcome==WriteOutcome::Committed && a.result.is_ok()) {
             return Err("event prefix or batch refused; import unfinished".into());
+        }
+        #[cfg(test)]
+        if !check_only && fault::take_event_stop() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
     Ok(())
@@ -2524,6 +2620,8 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 
 #[cfg(test)]
 mod native_tests {
+    mod admission;
+    mod calibration;
     mod confirmed;
     mod r39;
 
@@ -6261,7 +6359,11 @@ mod native_tests {
             ))
             .await;
             assert_eq!(result.exit_code, 0, "{default_layout}: {}", result.detail);
-            assert_eq!(result.detail, "dry run; no import batches admitted");
+            assert!(
+                result
+                    .detail
+                    .starts_with("dry run; no import batches admitted;")
+            );
             assert_untouched(&snapshot(&home), &before, "dry run");
             assert!(!root.path().join("destination").exists());
         }
@@ -6325,7 +6427,10 @@ mod native_tests {
             ))
             .await;
             assert_eq!(dry.exit_code, 0, "{default_layout}: {}", dry.detail);
-            assert_eq!(dry.detail, "dry run; no import batches admitted");
+            assert!(
+                dry.detail
+                    .starts_with("dry run; no import batches admitted;")
+            );
             let retained = watch();
             let refused = run(home_request(
                 root.path(),
