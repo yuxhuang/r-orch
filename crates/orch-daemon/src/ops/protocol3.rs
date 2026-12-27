@@ -43,8 +43,6 @@ use super::read_reply;
 use super::write_evidence;
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
@@ -58,7 +56,7 @@ use orch_domain::{Agent, DomainError};
 use orch_engine::agent_service::project_local_capability;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::clock::SystemClock;
-use orch_infra::sqlite::SqliteStorage;
+use orch_infra::sqlite::{SqliteStorage, WriteAttempt, WriteOutcome};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
 use orch_proto::ndjson;
@@ -575,12 +573,23 @@ async fn sqlite_change_write(
     // Match SQLite Storage::write's interactive Entities admission deadline.
     let deadline = Instant::now() + Duration::from_millis(200);
     let mut write = storage.retained_write(caller, Lane::Entities, Some(deadline));
+    settle_sqlite_change(work, |work| async move { write.attempt(work).await }).await
+}
+
+async fn settle_sqlite_change<Attempt: Future<Output = store::Result<WriteAttempt>>>(
+    work: WriteWork,
+    attempt: impl FnOnce(WriteWork) -> Attempt,
+) -> Result<(), ErrorBody> {
     let (work, witness) = write_evidence::witnessed(work);
-    let attempt = write
-        .attempt(work)
+    let attempt = attempt(work)
         .await
         .map_err(|error| store_error_with_execution(&error, witness.without_receipt()))?;
     attempt.result.map_err(|error| {
+        if attempt.outcome == WriteOutcome::RolledBack
+            && let Some(shortage) = work_admission::Shortage::from_store_error(&error)
+        {
+            return shortage.error();
+        }
         store_error_with_execution(&error, write_evidence::settled(attempt.outcome))
     })
 }
@@ -976,25 +985,13 @@ pub async fn dispatch_admitted_change(
     } else {
         None
     };
-    // Set only when the refusal stood in for the change, so that any other
-    // failure keeps its own answer.
-    let refused = Arc::new(AtomicBool::new(false));
-    let stood_in = Arc::clone(&refused);
-    let outcome = dispatch_change(storage, authority, request, now_ms, move |unit| {
-        if shortage.is_some() {
-            stood_in.store(true, Ordering::SeqCst);
-            // Any error rolls the unit back. Its text is replaced below.
-            return Err(StoreError::Unrepresentable);
+    dispatch_change(storage, authority, request, now_ms, move |unit| {
+        if let Some(shortage) = shortage {
+            return Err(shortage.into_store_error());
         }
         change(unit)
     })
-    .await;
-    match (outcome, shortage) {
-        (Err(error), Some(shortage)) if refused.load(Ordering::SeqCst) => {
-            Err(shortage.error(error.execution))
-        }
-        (outcome, _) => outcome,
-    }
+    .await
 }
 
 /// [`dispatch_change`] on the port's reference implementation.
@@ -1212,6 +1209,113 @@ mod tests {
                 .unwrap();
         }
         (storage, root)
+    }
+
+    #[tokio::test]
+    async fn disk_refusal_requires_a_confirmed_rollback_of_the_refusal() {
+        use work_admission::Shortage;
+
+        let (storage, _root) = sqlite(vec![]).await;
+        let request = RequestFrame3::parse(
+            r#"{"id":1,"key":"synthetic-disk-refusal-key","req":{"op":"task.create","args":{"title":"synthetic"}}}"#,
+        )
+        .unwrap();
+
+        // The real writer runs and rolls back the refusal. Substitute receipt
+        // outcomes at the daemon boundary, where terminal evidence is mapped.
+        for (failure, expected) in [
+            (None, Shortage::BelowFloor.error()),
+            (
+                Some((
+                    WriteOutcome::Unknown,
+                    orch_core::Error::other("storage_unavailable").into(),
+                )),
+                ErrorBody::new(
+                    ErrorCode::StorageUnavailable,
+                    "storage unavailable",
+                    Execution::Unknown,
+                )
+                .with_hint("restart the daemon"),
+            ),
+            (
+                Some((
+                    WriteOutcome::RolledBack,
+                    orch_core::Error::other("storage_unavailable").into(),
+                )),
+                ErrorBody::new(
+                    ErrorCode::StorageUnavailable,
+                    "storage unavailable",
+                    Execution::NotExecuted,
+                )
+                .with_hint("restart the daemon"),
+            ),
+            (
+                Some((
+                    WriteOutcome::Unknown,
+                    Shortage::BelowFloor.into_store_error(),
+                )),
+                ErrorBody::new(
+                    ErrorCode::General,
+                    "storage operation failed",
+                    Execution::Unknown,
+                ),
+            ),
+        ] {
+            let outcome = execute_change_with(
+                |caller, work| {
+                    let mut retained = storage.retained_write(caller, Lane::Entities, None);
+                    settle_sqlite_change(work, |work| async move {
+                        let mut receipt = retained.attempt(work).await.unwrap();
+                        assert_eq!(receipt.outcome, WriteOutcome::RolledBack);
+                        assert_eq!(
+                            Shortage::from_store_error(receipt.result.as_ref().unwrap_err()),
+                            Some(Shortage::BelowFloor)
+                        );
+                        if let Some((outcome, error)) = failure {
+                            receipt.outcome = outcome;
+                            receipt.result = Err(error);
+                        }
+                        Ok(receipt)
+                    })
+                },
+                owner(),
+                |_| Ok(()),
+                &request,
+                NOW,
+                |_| Err(Shortage::BelowFloor.into_store_error()),
+            )
+            .await;
+            assert_eq!(outcome, Err(expected));
+        }
+
+        let outcome = execute_change_with(
+            |caller, work| {
+                let mut retained = storage.retained_write(caller, Lane::Entities, None);
+                settle_sqlite_change(work, |work| async move {
+                    let receipt = retained.attempt(work).await.unwrap();
+                    assert_eq!(receipt.outcome, WriteOutcome::RolledBack);
+                    assert_eq!(
+                        Shortage::from_store_error(receipt.result.as_ref().unwrap_err()),
+                        Some(Shortage::BelowFloor)
+                    );
+                    Err(orch_core::Error::other("SQLite receipt worker failed").into())
+                })
+            },
+            owner(),
+            |_| Ok(()),
+            &request,
+            NOW,
+            |_| Err(Shortage::BelowFloor.into_store_error()),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Err(ErrorBody::new(
+                ErrorCode::General,
+                "storage operation failed",
+                Execution::Unknown,
+            ))
+        );
     }
 
     pub(super) fn at(offset_ms: i64) -> String {

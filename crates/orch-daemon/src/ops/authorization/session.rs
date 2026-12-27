@@ -22,7 +22,7 @@ use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::scheduler::metrics::TickSample;
 use orch_infra::sqlite::SqliteStorage;
 use orch_infra::storage::v2::FileStorage;
-use orch_proto::error::{ErrorBody, Execution};
+use orch_proto::error::ErrorBody;
 use orch_proto::ops::Request;
 use orch_proto::v3::metrics_get::MetricsGetFrame;
 use orch_proto::v3::request::RequestFrame3;
@@ -114,7 +114,7 @@ pub(super) async fn enter_staging<'a, T>(
     })?;
     work_admission::measure(authority.project, sample)
         .await
-        .map_err(|shortage| shortage.error(Execution::NotExecuted))?;
+        .map_err(work_admission::Shortage::error)?;
     Ok(open(authority))
 }
 
