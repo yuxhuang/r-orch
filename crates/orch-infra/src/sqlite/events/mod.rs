@@ -964,8 +964,38 @@ mod masking_tests {
         (batch.events.as_ptr(), text(0, "password"), text(1, "pad"))
     }
 
-    /// The free bytes hold the shrunk row and not the large one beside it. The
-    /// walk ends there, and the batch comes back as it was prepared.
+    /// The free bytes reach into a long string with nothing to mask, well past
+    /// the timestamp. The length found at preparation refuses it, so no
+    /// encoding starts and the string is not scanned.
+    #[tokio::test]
+    async fn a_long_text_past_the_free_bytes_is_refused_before_any_encoding() {
+        let (_root, data, lease) = fixture(LockKind::Daemon);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        let pad = "x".repeat(1024 * 1024);
+        let prepared = batch(&lease, vec![row(1, json!({ "pad": pad }))]);
+        let whole = serde_json::to_string(&prepared.events[0].event).unwrap();
+        // Everything before the string fits, and eight bytes of it.
+        let free = whole.find("xxxxxxxx").unwrap() + 8;
+        assert!(whole[..free].contains(&prepared.events[0].event.timestamp));
+        let producer = EventProducer::new(
+            storage.clone(),
+            EventProducerOptions {
+                byte_limit: prepared.fixed_bytes() + free,
+                ..EventProducerOptions::default()
+            },
+        );
+        let encoded = encoded_events();
+        let Err(Rejected::TooLarge(_)) = producer.submit(prepared) else {
+            panic!("the string cannot fit")
+        };
+        assert_eq!(encoded_events(), encoded, "an encoding was started");
+        assert_eq!(producer.retained(), (0, 0, 0));
+        producer.close().await;
+        storage.close().await.unwrap();
+    }
+
+    /// The free bytes hold the shrunk row and not the large one beside it. No
+    /// event is encoded, and the batch comes back as it was prepared.
     #[tokio::test]
     async fn a_batch_that_can_never_fit_or_finds_intake_closed_comes_back_as_prepared() {
         let (_root, data, lease) = fixture(LockKind::Daemon);
@@ -986,7 +1016,7 @@ mod masking_tests {
         let Err(Rejected::TooLarge(returned)) = producer.submit(prepared) else {
             panic!("the large row cannot fit")
         };
-        assert_eq!(encoded_events() - encoded, 2);
+        assert_eq!(encoded_events(), encoded, "refused by its lengths");
         assert_eq!(allocations(&returned), held);
         assert_eq!(producer.retained(), (0, 0, 0));
 

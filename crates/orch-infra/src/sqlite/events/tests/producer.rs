@@ -1391,7 +1391,7 @@ async fn an_event_that_does_not_fit_stops_the_encoding_of_the_rest() {
     let mut fx = fixture();
     let (lineage, epoch) = fx.lease("p", "run").await;
     // Five events of one size: the envelope holds the strings and two of them,
-    // less a byte, so the second is the first that does not fit.
+    // less a byte, so their lengths pass it and none of them is encoded.
     let big = |seq| big_event(seq, 10_000);
     let batch = EventBatch {
         caller: owner("p"),
@@ -1410,9 +1410,9 @@ async fn an_event_that_does_not_fit_stops_the_encoding_of_the_rest() {
     };
     same_batch(&returned, &batch);
     assert_eq!(
-        encoded_events() - encoded,
-        2,
-        "the first event fits, the second does not, the other three are never encoded"
+        encoded_events(),
+        encoded,
+        "a batch past the free bytes is refused before any event is encoded"
     );
     assert_eq!(producer.retained(), (0, 0, 0));
     producer.close().await;
@@ -1443,9 +1443,9 @@ async fn a_full_queue_refuses_a_large_batch_without_encoding_it_and_the_default_
     let Err(Rejected::Full(returned)) = producer.submit(large.clone()) else {
         panic!("it fits the envelope alone, not beside the lead");
     };
-    // The strings did not exclude it, so its one event was measured and found
-    // not to fit what is free; nothing past that was looked at.
-    assert!(encoded_events() - encoded <= 1);
+    // The strings did not exclude it; the length of its one event did, and
+    // nothing was encoded.
+    assert_eq!(encoded_events(), encoded);
     same_batch(&returned, &large);
     stall.end().await;
     answered(lead).await.unwrap();

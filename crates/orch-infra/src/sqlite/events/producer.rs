@@ -38,7 +38,8 @@
 //!   the event limit, or whose accounted bytes pass the byte limit, can never be
 //!   admitted and is returned as `Rejected::TooLarge`, and one that would fit
 //!   once what waits is answered is returned as `Rejected::Full`. The cheap
-//!   checks run first and a batch that is already excluded is never encoded.
+//!   checks run first, then the events' prepared lengths, and a batch that
+//!   either excludes is never encoded.
 //!   An accepted event is kept as its exact encoded JSON and nothing else
 //!   (`EncodedEvent`), so what it costs does not depend on the shape of its
 //!   value: an event whose encoded payload is at most 64 MiB (`MAX_BLOB_BYTES`)
@@ -126,7 +127,7 @@ const QUEUE_LIMIT_BATCHES: usize = 4_096;
 /// `EVENT_FIXED_BYTES`), and the capacity of the metadata strings (see
 /// `fixed_bytes`). No decoded value is retained, so
 /// no reserve for objects or arrays is counted. Allocator headers, the caller's
-/// own input, the buffer that an event is serialized into while it is measured,
+/// own input, the buffer that an event is serialized into while it is encoded,
 /// and the transient copies that the SQL and blob code makes are not measured by
 /// this counter, which is not a bound on the process's memory.
 const QUEUE_LIMIT_BYTES: usize = 4 * MAX_BLOB_BYTES as usize;
@@ -493,13 +494,13 @@ impl EventProducer {
     ///
     /// Admission goes from the cheap check to the dear one, and a batch that an
     /// earlier check excludes is returned before anything is encoded: the strings
-    /// and the event count against the limits first, then the events' encoded
-    /// sizes against what is still free (the walk stops at the first event that
-    /// does not fit), and last the same limits again, because other submissions
-    /// may have arrived while the events were measured. Measuring encodes each
-    /// event into the form that is kept, so an admitted batch is not encoded
-    /// again; the caller's own events, and their spare capacities, are dropped
-    /// only after the last check has admitted the batch.
+    /// and the event count against the limits first, then the lengths that the
+    /// events were prepared with against what is still free (the walk stops at
+    /// the first event that does not fit, and reads no event's text). Only a
+    /// batch that fits is encoded, into the form that is kept, and last the same
+    /// limits are checked again, because other submissions may have arrived
+    /// meanwhile. The caller's own events, and their spare capacities, are
+    /// dropped only after that check has admitted the batch.
     pub fn submit(&self, batch: EventBatch) -> Result<Submission, Rejected> {
         let options = &self.shared.options;
         let fixed = batch.fixed_bytes();
@@ -721,18 +722,22 @@ struct Measure {
 }
 
 impl Measure {
-    /// `None` when the events encode to more than `free` bytes. The walk stops
-    /// at the first event that does not fit, so what a refused batch costs to
-    /// refuse is bounded by what was free, not by what it holds.
+    /// `None` when the events encode to more than `free` bytes. That is read
+    /// from their prepared lengths before any is encoded, because the encoder
+    /// scans a whole string before it writes it: a batch past what is free is
+    /// refused without any of its text being read.
     fn of(events: &[MaskedEvent], free: usize) -> Option<Self> {
+        let bytes = events.iter().try_fold(0usize, |total, event| {
+            total
+                .checked_add(event.encoded_len())
+                .filter(|total| *total <= free)
+        })?;
         let mut costs = Vec::with_capacity(events.len());
         let mut encoded = Vec::with_capacity(events.len());
-        let mut bytes = 0usize;
         for event in events {
             #[cfg(test)]
             ENCODED.with(|n| n.set(n.get() + 1));
-            let row = EncodedEvent::encode(event, free.checked_sub(bytes)?)?;
-            bytes = bytes.checked_add(row.payload.len())?;
+            let row = EncodedEvent::encode(event, event.encoded_len())?;
             costs.push(row.rows());
             encoded.push(row);
         }
@@ -1762,9 +1767,9 @@ mod tests {
         let before = encoded_events();
         assert!(Measure::of(&events, 2 * one - 1).is_none());
         assert_eq!(
-            encoded_events() - before,
-            2,
-            "the second event does not fit, so the other three are not looked at"
+            encoded_events(),
+            before,
+            "the lengths pass what is free, so no event is encoded"
         );
     }
 
