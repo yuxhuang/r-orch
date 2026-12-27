@@ -1,28 +1,34 @@
-//! R121 through the APIs that exist: the importer records the 1.0 state files, the read of
-//! a current-schema database returns that record, and `changed_legacy_files` compares it.
+//! R121: the importer records the 1.0 state files, the read of a current-schema database
+//! returns that record, `changed_legacy_files` compares it, and the joined build given the
+//! daemon's `legacy_change::check` refuses a start over a changed file before it recovers
+//! anything.
 //!
-//! No start refuses anything yet. The joined build has no check point between opening
-//! storage and beginning the restart authority, and the daemon has no check to give it, so
-//! nothing here shows a refused start. The last test records that: a build over a changed
-//! project still begins a restart session.
+//! The starts below that are given the check first hold a claimed run with no process. A
+//! start that reaches recovery settles it, so a refused start has something it must not
+//! do. The one build given no check shows that such a start begins a restart session over a
+//! changed project.
 //!
 //! Every test makes its own invented project in a temporary directory. None dispatches
 //! work or signals a process.
 #![cfg(target_os = "linux")]
 
+use orch_core::clock::iso_from_epoch_ms;
+use orch_core::error::Error;
 use orch_core::store::leases::restart::{PeerReservation, ReservationOutcome};
 use orch_core::store::leases::{ClaimOutcome, NewLease};
-use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, StoreError};
-use orch_daemon::{ImportRequest, import_offline};
-use orch_domain::{Agent, Run, Task};
-use orch_engine::container::{EngineSeams, NativeRuntime};
+use orch_core::store::{
+    Caller, Entity, EntityKind, Lane, Principal, Revision, Storage, StorageExt, StoreError,
+};
+use orch_daemon::{ImportRequest, import_offline, legacy_change};
+use orch_domain::{Agent, AgentStatus, Run, RunStatus, Task, TaskStatus};
+use orch_engine::container::{EngineSeams, NativeRuntime, NativeShutdown};
 use orch_infra::data_dir::confined::ConfinedError;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::import::completion::{ImportComplete, LEGACY_PATHS, LegacyFile};
 use orch_infra::import::preflight::{LegacyChangeError, changed_legacy_files};
 use orch_infra::process::EnvSnapshot;
 use orch_infra::sqlite::{
-    ConnectionRole, SqliteStorage, StorageOptions, Synchronous, open_connection,
+    ConnectionHandle, ConnectionRole, SqliteStorage, StorageOptions, Synchronous, open_connection,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,10 +38,13 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::time::Duration;
 
 const BOUND: Duration = Duration::from_secs(60);
 const TIME: &str = "2025-01-01T00:00:00.000Z";
+/// What recovery records on a run that no process holds.
+const RECOVERED: &str = "supervised process ended; finish requires recovery";
 
 /// The tables that show a restart session, a recovery or work given out, and the two that
 /// hold the import's record.
@@ -65,7 +74,84 @@ enum Damage {
 
 type Record = Option<(ImportComplete, Vec<LegacyFile>)>;
 type Rows = BTreeMap<&'static str, Vec<String>>;
+type AllRows = BTreeMap<String, Vec<String>>;
 type Files = BTreeMap<PathBuf, (u32, u64, (i64, i64), (i64, i64), Vec<u8>)>;
+
+/// What may happen to the recorded files without refusing a start.
+#[derive(Debug, Clone, Copy)]
+enum Harmless {
+    Nothing,
+    SameBytes,
+    Removed,
+}
+
+/// The rows that [`Project::leave_a_dead_run`] writes, as they are stored now.
+struct Held {
+    task: Task,
+    agent: Agent,
+    run: Run,
+    revisions: [Revision; 3],
+    leases: usize,
+}
+
+/// Each row of `query` with every column, in a stable order.
+fn query_rows(conn: &ConnectionHandle<'_>, query: &str) -> Vec<String> {
+    let mut statement = conn.prepare(query).unwrap();
+    let mut found = statement.query([]).unwrap();
+    let mut rows = Vec::new();
+    while let Some(row) = found.next().unwrap() {
+        let columns: Vec<String> = (0..row.as_ref().column_count())
+            .map(|column| format!("{:?}", row.get_ref(column).unwrap()))
+            .collect();
+        rows.push(columns.join("|"));
+    }
+    rows.sort();
+    rows
+}
+
+/// Every row of every table of the database in `data`.
+fn rows_of(data: &DataDir) -> AllRows {
+    let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table'")
+        .unwrap();
+    let mut found = statement.query([]).unwrap();
+    let mut rows = AllRows::new();
+    while let Some(row) = found.next().unwrap() {
+        let table: String = row.get(0).unwrap();
+        let all = query_rows(&conn, &format!("SELECT * FROM \"{table}\""));
+        rows.insert(table, all);
+    }
+    rows
+}
+
+/// The whole refusal that the daemon's check gives for `why`.
+fn refusal_of(why: &str) -> String {
+    format!(
+        "{why}. The start stopped before recovery. Opening the database may already have \
+         migrated it; a migration keeps a copy from before it and saves dispatch off."
+    )
+}
+
+/// The refusal that names `paths` as changed since the import of `at`.
+fn changed_refusal(at: &str, paths: &[&str]) -> String {
+    let changed: Vec<String> = paths
+        .iter()
+        .map(|path| format!(".orchestry/{path}"))
+        .collect();
+    refusal_of(&format!(
+        "the 1.0 state changed after the import of {at}, so the two histories may have parted. \
+         Changed: {}",
+        changed.join(", ")
+    ))
+}
+
+/// The refusal for a file that cannot be compared with the import of `at`.
+fn uncompared(at: &str, why: &str) -> String {
+    refusal_of(&format!(
+        "cannot compare the 1.0 state with the import of {at}: {why}"
+    ))
+}
 
 fn holder() -> Holder {
     Holder {
@@ -217,21 +303,18 @@ impl Project {
     fn rows(&self) -> Rows {
         let data = self.lock();
         let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
-        let mut tables = Rows::new();
-        for (table, query) in TABLES {
-            let mut statement = conn.prepare(query).unwrap();
-            let mut found = statement.query([]).unwrap();
-            let mut rows = Vec::new();
-            while let Some(row) = found.next().unwrap() {
-                let columns: Vec<String> = (0..row.as_ref().column_count())
-                    .map(|column| format!("{:?}", row.get_ref(column).unwrap()))
-                    .collect();
-                rows.push(columns.join("|"));
-            }
-            rows.sort();
-            tables.insert(table, rows);
-        }
-        tables
+        TABLES
+            .into_iter()
+            .map(|(table, query)| (table, query_rows(&conn, query)))
+            .collect()
+    }
+
+    fn all_rows(&self) -> AllRows {
+        rows_of(&self.lock())
+    }
+
+    fn caller(&self) -> Caller {
+        owner(&self.pointer())
     }
 
     /// Writes past storage, as no product path does.
@@ -261,7 +344,13 @@ impl Project {
                 pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
                 Vec::new()
             } else {
-                fs::read(&path).unwrap()
+                match fs::read(&path) {
+                    // One test makes a file unreadable; its mode and times still count.
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        Vec::new()
+                    }
+                    read => read.unwrap(),
+                }
             };
             seen.insert(
                 path,
@@ -324,32 +413,255 @@ impl Project {
         storage.close().await.unwrap();
     }
 
-    /// The joined runtime as it is today: it takes no start check.
-    async fn build(&self) -> NativeRuntime {
+    /// What a build is given besides the project, the directory and the caller.
+    fn inputs(&self) -> (PathBuf, EnvSnapshot, EngineSeams) {
         let root = self.root.path();
         let image = root.join("unused-held-image");
         fs::write(&image, b"#!/bin/sh\nexit 127\n").unwrap();
         fs::set_permissions(&image, fs::Permissions::from_mode(0o700)).unwrap();
+        let environment = EnvSnapshot {
+            base: vec![
+                ("HOME".into(), root.as_os_str().into()),
+                ("PATH".into(), root.as_os_str().into()),
+            ],
+            forced: vec![],
+        };
+        let seams = EngineSeams {
+            global_config_path: Some(root.join("global.yml")),
+            claude_prompt_directory: Some(root.join("claude-prompts")),
+            ..EngineSeams::default()
+        };
+        (image, environment, seams)
+    }
+
+    /// The joined runtime given no start check.
+    async fn build(&self) -> NativeRuntime {
+        let (image, environment, seams) = self.inputs();
         NativeRuntime::build(
             self.source.clone(),
             Arc::new(self.lock()),
-            owner(&self.pointer()),
+            self.caller(),
             image,
-            EnvSnapshot {
-                base: vec![
-                    ("HOME".into(), root.as_os_str().into()),
-                    ("PATH".into(), root.as_os_str().into()),
-                ],
-                forced: vec![],
-            },
-            EngineSeams {
-                global_config_path: Some(root.join("global.yml")),
-                claude_prompt_directory: Some(root.join("claude-prompts")),
-                ..EngineSeams::default()
-            },
+            environment,
+            seams,
         )
         .await
         .unwrap()
+    }
+
+    /// The joined runtime given the daemon's R121 check, and what that check was lent:
+    /// `None` is a check that was never asked.
+    async fn start(
+        &self,
+        data: Arc<DataDir>,
+        caller: Caller,
+    ) -> (Result<NativeRuntime, Error>, Option<Record>) {
+        let (image, environment, seams) = self.inputs();
+        let root = self.source.clone();
+        let (lend, lent) = mpsc::channel();
+        let started = NativeRuntime::build_checked(
+            self.source.clone(),
+            data,
+            caller,
+            image,
+            environment,
+            seams,
+            move |imported| {
+                lend.send(imported.clone()).unwrap();
+                legacy_change::check(root, imported)
+            },
+        )
+        .await;
+        (started, lent.try_recv().ok())
+    }
+
+    /// Writes what a daemon that died would leave: a claimed task, its busy agent and a
+    /// running run with no recorded process. A start that reaches recovery settles them.
+    async fn leave_a_dead_run(&self, caller: Caller) {
+        let storage = self.open();
+        storage
+            .transaction(caller, Lane::Entities, |unit| {
+                let mut claimed = task("tsk_held", "in_progress");
+                claimed["assignee"] = json!("agt_held");
+                claimed["workspace_mode"] = json!("shared");
+                let mut busy = agent("agt_held");
+                busy["status"] = json!("running");
+                busy["current_task"] = json!("tsk_held");
+                let run = json!({
+                    "id": "run_held", "task_id": "tsk_held", "agent_id": "agt_held",
+                    "attempt": 1, "status": "running", "started_at": TIME,
+                    "workspace_path": "synthetic", "prompt": "synthetic"
+                });
+                let claimed: Task = serde_json::from_value(claimed).unwrap();
+                let busy: Agent = serde_json::from_value(busy).unwrap();
+                let run: Run = serde_json::from_value(run).unwrap();
+                let request = NewLease {
+                    task: claimed.id.clone(),
+                    agent: busy.id.clone(),
+                    run: run.id.clone(),
+                };
+                unit.create(Entity::Task(Box::new(claimed)))?;
+                unit.create(Entity::Agent(Box::new(busy)))?;
+                unit.create(Entity::Run(Box::new(run)))?;
+                let claim = unit.claim_lease(&request, 0)?;
+                assert!(matches!(claim, ClaimOutcome::Granted(_)));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage.close().await.unwrap();
+    }
+
+    async fn held(&self, caller: Caller) -> Held {
+        let storage = self.open();
+        let view = storage.read(caller).await.unwrap();
+        let task = view.get(EntityKind::Task, "tsk_held").await.unwrap();
+        let agent = view.get(EntityKind::Agent, "agt_held").await.unwrap();
+        let run = view.get(EntityKind::Run, "run_held").await.unwrap();
+        let leases = view.read_leases().await.unwrap().len();
+        drop(view);
+        storage.close().await.unwrap();
+        let (task, agent, run) = (task.unwrap(), agent.unwrap(), run.unwrap());
+        let revisions = [task.revision, agent.revision, run.revision];
+        let (Entity::Task(task), Entity::Agent(agent), Entity::Run(run)) =
+            (task.entity, agent.entity, run.entity)
+        else {
+            panic!("a seeded row changed its kind");
+        };
+        Held {
+            task: *task,
+            agent: *agent,
+            run: *run,
+            revisions,
+            leases,
+        }
+    }
+
+    /// One start that has to be refused. It changes nothing under `.orchestry/` and no row
+    /// of any table, it closes its storage, and the directory can be locked again once the
+    /// caller lets go of it. Gives the refusal and what the check was lent.
+    async fn refused(&self) -> (String, Option<Record>) {
+        let files = self.legacy_files();
+        let rows = self.all_rows();
+        let data = Arc::new(self.lock());
+        let (started, lent) = self.start(data.clone(), self.caller()).await;
+        let refusal = started.err().expect("the start was refused");
+        assert_eq!(
+            Arc::strong_count(&data),
+            1,
+            "storage still holds the folder"
+        );
+        drop(data);
+        assert_eq!(self.legacy_files(), files, "{refusal}");
+        assert!(!self.file("workspaces").exists(), "a workspace folder");
+        // Reading the rows takes the lock, so this also acquires the directory again.
+        assert_eq!(self.all_rows(), rows, "{refusal}");
+        assert_eq!(refusal.exit_code(), 1);
+        (refusal.to_string(), lent)
+    }
+
+    /// One start whose check passes, over [`Self::leave_a_dead_run`]. It recovers that run,
+    /// gives nothing out, stops clean and leaves every file under `.orchestry/` as it was.
+    /// Gives what the check was lent.
+    async fn starts_and_recovers(&self, caller: Caller) -> Option<Record> {
+        let files = self.legacy_files();
+        let rows = self.all_rows();
+        let before = self.held(caller.clone()).await;
+        assert_eq!((before.run.status, before.leases), (RunStatus::Running, 1));
+
+        // A clean report proves that the directory was let go, so no clone is kept here.
+        let data = Arc::new(self.lock());
+        let (started, lent) = self.start(data, caller.clone()).await;
+        let mut stop = started.expect("the start passed").stop();
+        let report = stop
+            .wait()
+            .await
+            .as_ref()
+            .expect("storage closed and the directory free");
+        assert_eq!(
+            report,
+            &NativeShutdown {
+                completed: 0,
+                failed: 0,
+                restart_remaining: 0,
+                workspace_outstanding: Vec::new(),
+            }
+        );
+
+        let after = self.held(caller).await;
+        assert_eq!(after.run.status, RunStatus::Cancelled);
+        assert_eq!(after.run.error.as_deref(), Some(RECOVERED));
+        assert!(after.run.finished_at.is_some(), "no finish time");
+        assert_eq!(after.task.status, TaskStatus::Cancelled);
+        assert_eq!(after.agent.status, AgentStatus::Idle);
+        assert_eq!(after.agent.current_task, None);
+        assert_eq!(after.leases, 0);
+        for (now, then) in after.revisions.iter().zip(&before.revisions) {
+            assert_ne!(now, then);
+        }
+        let now = self.all_rows();
+        assert_ne!(now["restart_sessions"], rows["restart_sessions"]);
+        for table in ["intents", "peer_reservations", "retry_queue", "task_epochs"] {
+            assert_eq!(now[table], rows[table], "{table}");
+        }
+        assert_eq!(now["runs"].len(), rows["runs"].len(), "a new run");
+        assert_eq!(self.legacy_files(), files);
+        assert!(!self.file("workspaces").exists(), "a workspace folder");
+        lent
+    }
+
+    async fn save_dispatch_on(&self) {
+        let storage = self.open();
+        let dispatch = storage.saved_dispatch(self.caller()).unwrap();
+        dispatch.save(true).await.unwrap();
+        storage.close().await.unwrap();
+    }
+
+    async fn saved_dispatch(&self) -> Option<bool> {
+        let storage = self.open();
+        let dispatch = storage.saved_dispatch(self.caller()).unwrap();
+        let saved = dispatch.load().await.unwrap();
+        storage.close().await.unwrap();
+        saved
+    }
+
+    fn settings_but_dispatch(&self) -> Vec<String> {
+        let data = self.lock();
+        let conn = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
+        query_rows(&conn, "SELECT * FROM daemon_config WHERE key<>'dispatch'")
+    }
+
+    /// Back to the schema before migration 013, which only adds `maintenance_jobs`.
+    fn rewind_one_migration(&self) {
+        assert_eq!(
+            orch_infra::sqlite::migrations::SCHEMA_VERSION,
+            13,
+            "this rewinds migration 013 alone"
+        );
+        let data = self.lock();
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        conn.execute_batch(
+            "DROP TABLE maintenance_jobs; \
+             DELETE FROM schema_migrations WHERE version=13; \
+             PRAGMA user_version=12;",
+        )
+        .unwrap();
+    }
+
+    /// Every row of the one copy that a migration from schema 12 made.
+    fn pre_migration_copy(&self) -> AllRows {
+        let mut copies = fs::read_dir(self.destination.join("backups")).unwrap();
+        let copy = copies.next().expect("a pre-migration copy").unwrap();
+        assert!(copies.next().is_none(), "more than one copy");
+        let name = copy.file_name().into_string().unwrap();
+        assert!(name.starts_with("pre-migration-v12-"), "{name}");
+        let manifest = fs::read(copy.path().join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(manifest["schema_version"], 12);
+        // A reader opens a data directory, so the copy is read from one of its own.
+        let data = DataDir::acquire(&self.root.path().join("read-copy"), &holder()).unwrap();
+        fs::copy(copy.path().join("orch.db"), data.database_path()).unwrap();
+        rows_of(&data)
     }
 }
 
@@ -568,4 +880,212 @@ async fn a_build_given_no_check_begins_a_restart_session_over_a_changed_state() 
     })
     .await
     .expect("the joined build and stop end");
+}
+
+#[tokio::test]
+async fn start_is_refused_after_the_1_0_state_changed() {
+    tokio::time::timeout(BOUND, async {
+        let project = Project::imported().await;
+        let record = project.record().await;
+        let at = iso_from_epoch_ms(record.0.completed_at);
+        project.leave_a_dead_run(project.caller()).await;
+        let originals = LEGACY_PATHS.map(|path| fs::read(project.file(path)).unwrap());
+
+        for (path, original) in LEGACY_PATHS.into_iter().zip(&originals) {
+            project.append_newline(path);
+            let (refusal, lent) = project.refused().await;
+            assert_eq!(refusal, changed_refusal(&at, &[path]));
+            assert_eq!(lent, Some(Some(record.clone())), "{path}");
+            fs::write(project.file(path), original).unwrap();
+        }
+
+        for path in LEGACY_PATHS {
+            project.append_newline(path);
+        }
+        let (refusal, lent) = project.refused().await;
+        assert_eq!(refusal, changed_refusal(&at, &LEGACY_PATHS));
+        assert_eq!(lent, Some(Some(record.clone())));
+
+        // With the files as recorded, the same rows are recovered: each refusal left work
+        // that a start could have done.
+        for (path, original) in LEGACY_PATHS.into_iter().zip(originals) {
+            fs::write(project.file(path), original).unwrap();
+        }
+        assert_eq!(
+            project.starts_and_recovers(project.caller()).await,
+            Some(Some(record))
+        );
+    })
+    .await
+    .expect("the joined starts end");
+}
+
+#[tokio::test]
+async fn an_unchanged_or_removed_1_0_state_starts() {
+    tokio::time::timeout(BOUND, async {
+        for case in [Harmless::Nothing, Harmless::SameBytes, Harmless::Removed] {
+            let project = Project::imported().await;
+            let record = project.record().await;
+            project.leave_a_dead_run(project.caller()).await;
+            match case {
+                Harmless::Nothing => {}
+                Harmless::SameBytes => {
+                    for path in LEGACY_PATHS {
+                        let path = project.file(path);
+                        fs::write(&path, fs::read(&path).unwrap()).unwrap();
+                    }
+                }
+                Harmless::Removed => {
+                    fs::remove_file(project.file("state.json")).unwrap();
+                    fs::remove_dir_all(project.file("tasks")).unwrap();
+                }
+            }
+
+            let lent = project.starts_and_recovers(project.caller()).await;
+
+            assert_eq!(lent, Some(Some(record)), "{case:?}");
+        }
+    })
+    .await
+    .expect("the joined starts end");
+}
+
+#[tokio::test]
+async fn a_database_with_no_import_starts_whatever_its_1_0_files_hold() {
+    tokio::time::timeout(BOUND, async {
+        let project = Project::new();
+        project.leave_a_dead_run(owner("synthetic")).await;
+        project.append_newline("state.json");
+
+        let lent = project.starts_and_recovers(owner("synthetic")).await;
+
+        assert_eq!(lent, Some(None));
+    })
+    .await
+    .expect("the joined start ends");
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_compared_refuses_a_start_and_says_why() {
+    tokio::time::timeout(BOUND, async {
+        let project = Project::imported().await;
+        let record = project.record().await;
+        let at = iso_from_epoch_ms(record.0.completed_at);
+        project.leave_a_dead_run(project.caller()).await;
+
+        let index = project.file("tasks/_index.json");
+        let original = fs::read(&index).unwrap();
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        let (refusal, _) = project.refused().await;
+        let why = "tasks/_index.json: a directory where a file is expected";
+        assert_eq!(refusal, uncompared(&at, why));
+        fs::remove_dir(&index).unwrap();
+        fs::write(&index, original).unwrap();
+
+        let state = project.file("state.json");
+        let copy = project.root.path().join("state-copy.json");
+        link_to_copy(&state, &copy);
+        let (refusal, _) = project.refused().await;
+        assert_eq!(refusal, uncompared(&at, "state.json: a symbolic link"));
+        fs::remove_file(&state).unwrap();
+        fs::rename(&copy, &state).unwrap();
+
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads any mode, so this needs an unprivileged runner and says so.
+        let unreadable = fs::read(&state).expect_err("an unprivileged runner");
+        assert_eq!(unreadable.kind(), std::io::ErrorKind::PermissionDenied);
+        let (refusal, _) = project.refused().await;
+        let why = "state.json: Permission denied (os error 13)";
+        assert_eq!(refusal, uncompared(&at, why));
+    })
+    .await
+    .expect("the joined starts end");
+}
+
+#[tokio::test]
+async fn a_damaged_import_record_refuses_a_start_before_the_check_is_asked() {
+    tokio::time::timeout(BOUND, async {
+        for damage in [Damage::FileTimes, Damage::CompletionMarker] {
+            let project = Project::imported().await;
+            project.leave_a_dead_run(project.caller()).await;
+            // A check that was asked would refuse for this file instead.
+            project.append_newline("state.json");
+            project.damage(damage);
+
+            let (refusal, lent) = project.refused().await;
+
+            assert_eq!(refusal, "damaged import record", "{damage:?}");
+            assert_eq!(lent, None, "{damage:?}");
+        }
+    })
+    .await
+    .expect("the joined starts end");
+}
+
+#[tokio::test]
+async fn the_check_writes_nothing_under_orchestry() {
+    tokio::time::timeout(BOUND, async {
+        let project = Project::imported().await;
+        let at = iso_from_epoch_ms(project.record().await.0.completed_at);
+        project.leave_a_dead_run(project.caller()).await;
+        project.append_newline("state.json");
+        // No recorded file can be opened for writing.
+        for path in LEGACY_PATHS {
+            fs::set_permissions(project.file(path), fs::Permissions::from_mode(0o400)).unwrap();
+        }
+
+        // `refused` compares the content, mode and times of every entry.
+        let (refusal, _) = project.refused().await;
+
+        assert_eq!(refusal, changed_refusal(&at, &["state.json"]));
+    })
+    .await
+    .expect("the joined start ends");
+}
+
+#[tokio::test]
+async fn a_start_refused_after_a_migration_keeps_a_copy_and_saves_dispatch_off() {
+    tokio::time::timeout(BOUND, async {
+        let project = Project::imported().await;
+        let record = project.record().await;
+        let at = iso_from_epoch_ms(record.0.completed_at);
+        project.leave_a_dead_run(project.caller()).await;
+        project.save_dispatch_on().await;
+        project.rewind_one_migration();
+        project.append_newline("state.json");
+        let files = project.legacy_files();
+        let rows = project.all_rows();
+        let other_settings = project.settings_but_dispatch();
+
+        let data = Arc::new(project.lock());
+        let (started, lent) = project.start(data.clone(), project.caller()).await;
+        let refusal = started.err().expect("the start was refused");
+        assert_eq!(
+            Arc::strong_count(&data),
+            1,
+            "storage still holds the folder"
+        );
+        drop(data);
+
+        assert_eq!(refusal.to_string(), changed_refusal(&at, &["state.json"]));
+        assert_eq!(lent, Some(Some(record)));
+        assert_eq!(project.legacy_files(), files);
+        // The migration is all that was written: no session and nothing recovered.
+        let now = project.all_rows();
+        let migrated = ["daemon_config", "maintenance_jobs", "schema_migrations"];
+        for (table, stored) in &rows {
+            if !migrated.contains(&table.as_str()) {
+                assert_eq!(&now[table], stored, "{table}");
+            }
+        }
+        assert!(now["maintenance_jobs"].is_empty());
+        assert_eq!(now["schema_migrations"].len(), 13);
+        assert_eq!(project.settings_but_dispatch(), other_settings);
+        assert_eq!(project.saved_dispatch().await, Some(false));
+        // The copy holds the database as it was, with dispatch still on.
+        assert_eq!(project.pre_migration_copy(), rows);
+    })
+    .await
+    .expect("the joined start ends");
 }

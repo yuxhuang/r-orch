@@ -48,6 +48,8 @@ const TEMPLATE_SUFFIX: &[u8] = b".md";
 /// The most entries of `templates/` looked through; 1.0 writes one.
 const MAX_TEMPLATE_ENTRIES: usize = 1024;
 const IMPORT_HINT: &str = "orch import --dry-run";
+const UNREADABLE_DIRECTORY: &str =
+    "it is not a directory that can be read, and no link is followed";
 
 #[derive(Debug)]
 pub(crate) struct Selection {
@@ -160,7 +162,7 @@ fn holds_legacy_state(dir: &Path) -> Result<bool, PointerError> {
     let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let refuse = |path| PointerError::Refused {
         path,
-        reason: "it is not a directory that can be read, and no link is followed",
+        reason: UNREADABLE_DIRECTORY,
     };
     let state = match OpenOptions::new()
         .read(true)
@@ -172,21 +174,27 @@ fn holds_legacy_state(dir: &Path) -> Result<bool, PointerError> {
         Err(e) if is_absent(&e) && path.symlink_metadata().is_err() => return Ok(false),
         Err(_) => return Err(refuse(path)),
     };
+    legacy_state(state.as_fd(), &path)
+}
+
+/// Apply R34's legacy discovery rules to an already opened `.orchestry/`.
+///
+/// `path` is used only to render refusals. The caller keeps the descriptor
+/// open and checks that it still belongs to the project.
+pub fn scan_legacy_state(state: BorrowedFd<'_>, path: &Path) -> Result<bool, String> {
+    legacy_state(state, path).map_err(|error| error.to_string())
+}
+
+fn legacy_state(state: BorrowedFd<'_>, path: &Path) -> Result<bool, PointerError> {
     for (name, kind) in LEGACY_STATE {
-        if holds(
-            state.as_fd(),
-            &path,
-            name.as_ref(),
-            kind,
-            Presence::Optional,
-        )? {
+        if holds(state, path, name.as_ref(), kind, Presence::Optional)? {
             return Ok(true);
         }
     }
     let templates = LEGACY_TEMPLATES;
     if !holds(
-        state.as_fd(),
-        &path,
+        state,
+        path,
         templates.as_ref(),
         SFlag::S_IFDIR,
         Presence::Optional,
@@ -194,9 +202,13 @@ fn holds_legacy_state(dir: &Path) -> Result<bool, PointerError> {
         return Ok(false);
     }
     let path = path.join(templates);
-    match openat(state.as_fd(), templates, flags, Mode::empty()) {
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    match openat(state, templates, flags, Mode::empty()) {
         Ok(opened) => holds_template(opened.as_fd(), &path),
-        Err(_) => Err(refuse(path)),
+        Err(_) => Err(PointerError::Refused {
+            path,
+            reason: UNREADABLE_DIRECTORY,
+        }),
     }
 }
 
@@ -313,3 +325,49 @@ fn parse_pointer(bytes: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scanner_boundary_tests {
+    use super::{holds_legacy_state, scan_legacy_state};
+    use std::fs::{self, File};
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn the_exported_scanner_uses_the_signed_discovery_rules() -> std::io::Result<()> {
+        let project = tempfile::tempdir()?;
+        let state = project.path().join(".orchestry");
+        let templates = state.join("templates");
+        fs::create_dir_all(&templates)?;
+        let opened = File::open(&state)?;
+        let exported = || scan_legacy_state(opened.as_fd(), &state);
+        let discovery = || holds_legacy_state(project.path()).map_err(|error| error.to_string());
+        assert_eq!(exported(), Ok(false));
+        assert_eq!(exported(), discovery());
+
+        fs::write(
+            templates.join(std::ffi::OsStr::from_bytes(b"\xff.md")),
+            b"synthetic",
+        )?;
+        assert_eq!(exported(), Ok(true));
+        assert_eq!(exported(), discovery());
+
+        symlink("absent", templates.join("ambiguous.md"))?;
+        assert!(exported().is_err());
+        assert_eq!(exported(), discovery());
+        fs::remove_file(templates.join("ambiguous.md"))?;
+        for index in 0..1024 {
+            fs::write(templates.join(index.to_string()), b"")?;
+        }
+        assert!(exported().is_err_and(|reason| reason.contains("too many entries")));
+        assert_eq!(exported(), discovery());
+
+        // Its path is used for messages only, even when the directory moved.
+        fs::rename(&state, project.path().join("held"))?;
+        fs::create_dir(&state)?;
+        assert_eq!(discovery(), Ok(false));
+        assert!(exported().is_err());
+        Ok(())
+    }
+}

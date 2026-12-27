@@ -385,6 +385,47 @@ impl NativeRuntime {
             })
     }
 
+    /// As [`Self::build`], with one check the start has to pass before it
+    /// recovers anything. `check` runs once, after storage is open and before
+    /// the new restart session, and is lent the served project's recorded
+    /// import (`None` is a database no import wrote). An error from it, or a
+    /// record that cannot be read, refuses the start: storage is closed and the
+    /// error returned, with no session begun and nothing recovered.
+    ///
+    /// A refusal does not promise an unchanged database: opening it may already
+    /// have migrated it.
+    pub async fn build_checked<C, F>(
+        project_root: PathBuf,
+        data: Arc<DataDir>,
+        caller: Caller,
+        image: PathBuf,
+        environment: EnvSnapshot,
+        seams: super::EngineSeams,
+        check: C,
+    ) -> Result<Self>
+    where
+        C: FnOnce(start_check::RecordedImport) -> F + Send + 'static,
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        build_gated(
+            project_root,
+            data,
+            caller,
+            image,
+            environment,
+            seams,
+            ElapsedSeam::default(),
+            Some(Box::new(|imported| Box::pin(check(imported)))),
+            #[cfg(test)]
+            TestSeam::default(),
+        )
+        .await
+        .map(|inner| Self {
+            inner: Arc::new(inner),
+            retained_drain: Default::default(),
+        })
+    }
+
     /// The one owner arc that supplies both peer ports to the transport.
     pub fn owner(&self) -> Arc<native_facade::NativeFacade> {
         self.inner.facade.clone()
@@ -760,6 +801,7 @@ pub(crate) async fn build_with(
         environment,
         seams,
         elapsed,
+        None,
         #[cfg(test)]
         TestSeam::default(),
     )
@@ -803,12 +845,14 @@ pub(crate) async fn build_with_seam(
         environment,
         seams,
         elapsed,
+        None,
         seam,
     )
     .await
 }
 
-/// `build_with`, and for a test the seams it supplies.
+/// `build_with`, the caller's start check if it has one, and for a test the
+/// seams it supplies.
 #[allow(
     clippy::too_many_arguments,
     reason = "one cfg(test) seam joins the existing seams of the single assembly body"
@@ -821,6 +865,7 @@ async fn build_gated(
     environment: EnvSnapshot,
     seams: super::EngineSeams,
     elapsed: ElapsedSeam,
+    check: Option<start_check::StartCheck>,
     #[cfg(test)] seam: TestSeam,
 ) -> Result<Inactive> {
     if !matches!(caller.principal, Principal::Owner { .. }) {
@@ -890,6 +935,10 @@ async fn build_gated(
     let storage =
         SqliteStorage::open(data.clone(), options).map_err(|e| Error::other(e.to_string()))?;
     let storage = Arc::new(storage);
+    // Before this start's restart session, which every recovery follows.
+    if let Some(check) = check {
+        start_check::run(&storage, caller.clone(), check).await?;
+    }
     #[cfg(test)]
     let begun = match elapsed.source {
         Some(source) => {
@@ -2854,8 +2903,37 @@ defaults:
 
 mod retention;
 mod saved_off;
+mod start_check;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
 mod sweep;
+
+#[cfg(test)]
+mod start_check_tests;
+
+/// The checked start on an invented folder, for `start_check_tests`: the
+/// reachability guard keeps the owner's name out of that file.
+#[cfg(test)]
+async fn start_checked<C, F>(
+    root: &std::path::Path,
+    data: Arc<DataDir>,
+    caller: Caller,
+    check: C,
+) -> Result<NativeRuntime>
+where
+    C: FnOnce(start_check::RecordedImport) -> F + Send + 'static,
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    NativeRuntime::build_checked(
+        root.to_path_buf(),
+        data,
+        caller,
+        tests::image(root),
+        tests::environment(root),
+        tests::seams(root),
+        check,
+    )
+    .await
+}
 
 #[cfg(test)]
 mod joined_dispatch_tests;

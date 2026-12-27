@@ -1,0 +1,1 @@
+Add the inactive storage half of the 1.1 `orch init`. It creates a database in an empty destination, seeds the default template and trust setting once, and publishes the project record before the pointer. A complete project returns its stored policy without writes. An incomplete creation leaves the destination unchanged and reports the folder for manual recovery.

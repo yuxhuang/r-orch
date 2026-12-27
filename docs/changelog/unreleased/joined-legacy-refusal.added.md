@@ -1,0 +1,1 @@
+The inactive joined start can refuse, before recovery, a project whose 1.0 `state.json` or `_index.json` files changed after the import. The refusal names the files and the import time. Opening the database may already have migrated it.
