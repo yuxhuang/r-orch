@@ -19,6 +19,13 @@ use crate::{
 };
 use std::{io, path::Path};
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once on a call that has the turn and is not yet admitted.
+    pub(super) static UNADMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The storage's one export or backup at a time, and the stop that seals it
 /// (R139). The turn is held until the attempt has settled, and neither waits
 /// for it.
@@ -33,22 +40,51 @@ pub(super) struct Exports {
 #[derive(Default)]
 struct ExportPhase {
     sealed: bool,
-    /// Which call was last admitted to the turn, and what it does now, for a
-    /// stop that has to say both.
-    operation: &'static str,
-    step: &'static str,
+    /// The admitted call that has not settled, `export` or `backup`, and what
+    /// it does now, for a stop that has to say both. The turn alone sets
+    /// nothing: a call not yet admitted and a close waiting have it too.
+    active: Option<(&'static str, &'static str)>,
+}
+
+impl ExportPhase {
+    /// The step of the admitted call, which alone asks for steps.
+    fn record(&mut self, step: &'static str) {
+        if let Some((_, current)) = &mut self.active {
+            *current = step;
+        }
+    }
+}
+
+/// An admitted call's turn. Its drop ends the record and then, with the field,
+/// gives the turn up.
+struct Admitted<'a> {
+    exports: &'a Exports,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        self.exports.phase().active = None;
+    }
 }
 
 impl Exports {
     /// `None`: another export or backup holds the turn, or the stop has begun.
-    fn admit(&self, operation: &'static str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    fn admit(&self, operation: &'static str) -> Option<Admitted<'_>> {
         let turn = self.turn.clone().try_lock_owned().ok()?;
+        #[cfg(test)]
+        if let Some(held) = UNADMITTED.take() {
+            held();
+        }
         let mut phase = self.phase();
         if phase.sealed {
             return None;
         }
-        (phase.operation, phase.step) = (operation, "starting");
-        Some(turn)
+        phase.active = Some((operation, "starting"));
+        Some(Admitted {
+            exports: self,
+            _turn: turn,
+        })
     }
 
     fn phase(&self) -> std::sync::MutexGuard<'_, ExportPhase> {
@@ -63,16 +99,16 @@ impl Exports {
         let mut phase = self.phase();
         if phase.sealed {
             // What is left is the removal of what the attempt has made.
-            phase.step = "cleaning up";
+            phase.record("cleaning up");
             return Err(io::Error::other(ExportRefusal::Unavailable));
         }
-        phase.step = step;
+        phase.record(step);
         Ok(())
     }
 
     /// Record a step that follows the link, which no stop refuses.
     fn settling(&self, step: &'static str) {
-        self.phase().step = step;
+        self.phase().record(step);
     }
 
     fn sealed(&self) -> bool {
@@ -85,12 +121,9 @@ impl Exports {
         self.phase().sealed = true;
     }
 
-    /// The call that has not settled, `export` or `backup`, and its step.
+    /// The admitted call that has not settled, and its step.
     pub(super) fn pending(&self) -> Option<(&'static str, &'static str)> {
-        self.turn.try_lock().is_err().then(|| {
-            let phase = self.phase();
-            (phase.operation, phase.step)
-        })
+        self.phase().active
     }
 
     /// Wait, after [`Self::seal`], until no export holds the turn.
@@ -132,8 +165,8 @@ impl SqliteStorage {
             return Err(refuse(BackupRefusal::Generation));
         }
         let exports = &self.owner.exports;
-        // Declared first, so given up last: after the keeper and this call's
-        // hold on the directory.
+        // Declared first, so dropped last: the record and the turn outlast the
+        // keeper and this call's hold on the directory.
         let _turn = exports
             .admit("backup")
             .ok_or_else(|| refuse(BackupRefusal::Unavailable))?;
@@ -222,8 +255,8 @@ impl SqliteStorage {
         };
         outbound::owner(&caller).map_err(|_| refuse(ExportRefusal::NotOwner))?;
         let exports = &self.owner.exports;
-        // Declared first, so given up last: after the keeper and this call's
-        // hold on the directory.
+        // Declared first, so dropped last: the record and the turn outlast the
+        // keeper and this call's hold on the directory.
         let _turn = exports
             .admit("export")
             .ok_or_else(|| refuse(ExportRefusal::Unavailable))?;

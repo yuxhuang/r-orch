@@ -1,4 +1,4 @@
-use super::*;
+use super::{export::UNADMITTED, *};
 use crate::{
     data_dir::{
         DataDirError, Holder, LockKind,
@@ -10,6 +10,7 @@ use crate::{
         BackupRefusal, BackupRefused, DeletionExclusion, ExportBackup, ExportRefusal,
         ExportRefused, FailureSource,
         backup::{COPIED, ExportReport, NOTICE, PROBE, Phase, standalone},
+        migrations::DiskSpace,
     },
 };
 use orch_core::store::Principal;
@@ -604,7 +605,7 @@ async fn a_stop_at_its_deadline_names_the_export_or_the_backup_and_its_step() {
         ("export", "opening the keeper", WAL),
         ("backup", "opening the keeper", WAL),
         ("export", "finishing the copy", COPY),
-        ("backup", "checking the backup directory", COPY),
+        ("backup", "finishing the copy", COPY),
     ] {
         let case = format!("{operation} at {pending}");
         let Fixture {
@@ -653,13 +654,7 @@ async fn a_stop_at_its_deadline_names_the_export_or_the_backup_and_its_step() {
                     );
                     result.map(drop) == Err(refused(ExportRefusal::Unavailable))
                 } else {
-                    let result =
-                        storage.backup_with(owner_caller(), &exclusion, GENERATION, |job| {
-                            // The shared step, without the measurements of this host.
-                            (job.proceed)(COPY).expect("no stop yet");
-                            standalone::run(job)
-                        });
-                    result
+                    backup_with_room(&storage, &exclusion)
                         == Err(BackupRefused {
                             why: BackupRefusal::Unavailable,
                             left: None,
@@ -682,6 +677,128 @@ async fn a_stop_at_its_deadline_names_the_export_or_the_backup_and_its_step() {
             .await
             .unwrap();
     }
+}
+
+/// A filesystem with room above R85's floor, whatever the runner's disk holds.
+fn room() -> std::io::Result<DiskSpace> {
+    Ok(DiskSpace {
+        total: 100 << 30,
+        available: 6 << 30,
+    })
+}
+
+/// The owner's backup through the production copy, with its measurements
+/// scripted.
+fn backup_with_room(
+    storage: &SqliteStorage,
+    exclusion: &DeletionExclusion,
+) -> std::result::Result<String, BackupRefused> {
+    storage.backup_with(owner_caller(), exclusion, GENERATION, |job| {
+        standalone::run_with(job, room)
+    })
+}
+
+/// `call` on its own thread, held where it has the turn and is not admitted.
+fn hold_unadmitted<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<T>) {
+    let (held, reached) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel::<()>();
+    let call = std::thread::spawn(move || {
+        UNADMITTED.set(Some(Box::new(move || {
+            held.send(()).unwrap();
+            resume.recv_timeout(TEST_WAIT).unwrap();
+        })));
+        call()
+    });
+    reached
+        .recv_timeout(TEST_WAIT)
+        .expect("the call has the turn");
+    (release, call)
+}
+
+/// R139: holding the turn is not a pending call. A call that has it and then
+/// meets the seal is refused without being admitted, so a deadline in between
+/// warns of nothing: no empty names, and not the call that had the turn before.
+#[tokio::test]
+async fn a_turn_taken_without_admission_is_not_warned_of() {
+    for reused in [false, true] {
+        for operation in ["export", "backup"] {
+            let case = format!("{operation}, reused: {reused}");
+            let f = Arc::new(Fixture::new());
+            let storage = f.open();
+            if reused {
+                backup_with_room(&storage, &f.exclusion).expect(&case);
+            }
+            let backups = f.backups();
+
+            let (release, call) = hold_unadmitted({
+                let (storage, f) = (storage.clone(), f.clone());
+                move || {
+                    if operation == "export" {
+                        let (result, lines) = f.export(&storage, owner(), &f.output());
+                        result == Err(refused(ExportRefusal::Unavailable)) && lines.is_empty()
+                    } else {
+                        backup_with_room(&storage, &f.exclusion)
+                            == Err(BackupRefused {
+                                why: BackupRefusal::Unavailable,
+                                left: None,
+                            })
+                    }
+                }
+            });
+            let (complete, warned) = close_over_a_held_call(&storage).await;
+            assert!(!complete, "closed over a held turn: {case}");
+            assert_eq!(warned, [""; 0], "{case}");
+            assert_eq!(storage.owner.exports.pending(), None, "{case}");
+
+            release.send(()).unwrap();
+            assert!(call.join().unwrap(), "{case}");
+            assert_eq!(storage.owner.exports.pending(), None, "{case}");
+            assert_eq!(f.backups(), backups, "{case}");
+            assert!(!f.output().exists(), "{case}");
+            await_test_result(&storage, "close after the call", storage.close())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// R139: a close that waits for the turn is given it when the call before it
+/// ends, and keeps it until it next runs. It is neither an export nor a backup,
+/// and the call that ended has left nothing to name.
+#[tokio::test]
+async fn a_close_waiter_that_has_the_turn_is_not_warned_of() {
+    let f = Fixture::new();
+    let storage = f.open();
+    // A call that unwinds out leaves no record either, and the turn serves on.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        storage.backup_with(owner_caller(), &f.exclusion, GENERATION, |_| {
+            panic!("synthetic panic in place of the copy")
+        })
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(storage.owner.exports.pending(), None);
+
+    let held = Held::hold(Phase::Step("finishing the copy"), false, {
+        let (storage, exclusion) = (storage.clone(), f.exclusion.clone());
+        move || backup_with_room(&storage, &exclusion)
+    });
+    // First in line for the turn, and not run again until the end.
+    let mut waiter = std::pin::pin!(storage.owner.exports.settled());
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+    let (result, _) = held.release();
+    result.expect("no stop had begun");
+    assert_eq!(storage.owner.exports.pending(), None);
+
+    let (complete, warned) = close_over_a_held_call(&storage).await;
+    assert!(!complete, "the waiter has the turn");
+    assert_eq!(warned, [""; 0]);
+
+    waiter.await;
+    await_test_result(&storage, "close after the waiter", storage.close())
+        .await
+        .unwrap();
 }
 
 /// Register one blob, so that an export has a payload to copy.
