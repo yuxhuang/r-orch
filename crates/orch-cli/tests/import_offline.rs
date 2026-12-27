@@ -72,7 +72,15 @@ fn run_at_home(root: &Path, args: &[&str], data_home: &Path) -> Output {
     output
 }
 fn command_at_home(root: &Path, args: &[&str], data_home: &Path) -> Command {
-    let source = root.join("source");
+    let mut command = isolated_child(root, data_home);
+    command
+        .args(["--json", "import", "--from"])
+        .arg(root.join("source"))
+        .args(args);
+    command
+}
+
+fn isolated_child(root: &Path, data_home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
     command
         .env_clear()
@@ -84,10 +92,7 @@ fn command_at_home(root: &Path, args: &[&str], data_home: &Path) -> Command {
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", root.join("global.yml"))
         .env("ORCH_DATA_HOME", data_home)
         .env("ORCH_SOCKET", root.join("socket"))
-        .current_dir(root)
-        .args(["--json", "import", "--from"])
-        .arg(source)
-        .args(args);
+        .current_dir(root);
     command
 }
 // Stop the real importer at its final transaction. All retained rows and the
@@ -170,6 +175,119 @@ fn fixture() -> tempfile::TempDir {
     .unwrap();
     root
 }
+
+fn assert_early_import_refusal(
+    command: &mut Command,
+    root: &Path,
+    case: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) {
+    let output = command.output().expect("run the isolated offline import");
+    assert_eq!(output.status.code(), Some(2), "{case}: {output:?}");
+    assert_eq!(output.stdout.as_slice(), stdout, "{case}: {output:?}");
+    assert_eq!(output.stderr.as_slice(), stderr, "{case}: {output:?}");
+    assert!(
+        fs::read_dir(root)
+            .expect("inspect the isolated import root after refusal")
+            .next()
+            .is_none(),
+        "{case}: the import created an entry in its empty root"
+    );
+}
+
+#[test]
+fn import_refuses_agent_context_before_accessing_source_or_destination() {
+    const OFFLINE_JSON: &str = concat!(
+        r#"{"preflight":null,"imported":0,"unfinished":false,"procedural_exclusion":false,"#,
+        r#""detail":"import is an owner-only offline operation","exit_code":2}"#,
+        "\n",
+    );
+    let offline_text = format!("import is an owner-only offline operation\n{OFFLINE_JSON}");
+    for (flags, marker) in [
+        (&["--agent", "synthetic-agent"][..], None),
+        (&[][..], Some(("ORCH_TASK_ID", "synthetic-task"))),
+        (&[][..], Some(("ORCH_AGENT_ID", "synthetic-agent"))),
+        (&[][..], Some(("ORCH_TASK_ID", ""))),
+        (&[][..], Some(("ORCH_AGENT_ID", ""))),
+    ] {
+        for mode in [&[][..], &["--dry-run"], &["--resume"]] {
+            for json in [false, true] {
+                let root = tempfile::tempdir().expect("create the agent refusal project");
+                let root = root.path();
+                let mut command = isolated_child(root, &root.join("data"));
+                command.args(flags);
+                if json {
+                    command.arg("--json");
+                }
+                // Reaching source canonicalization would report "cannot resolve source project".
+                command
+                    .env("ORCH_DATA_DIR", root.join("destination"))
+                    .args(["import", "--from"])
+                    .arg(root.join("source"))
+                    .args(mode);
+                let (stdout, stderr): (&[u8], &[u8]) = if let Some((name, value)) = marker {
+                    command.env(name, value);
+                    let rendered = if json {
+                        OFFLINE_JSON
+                    } else {
+                        offline_text.as_str()
+                    };
+                    (rendered.as_bytes(), b"")
+                } else {
+                    (b"", b"import is owner-only\n")
+                };
+                let case = format!("{mode:?}, json={json}, flags={flags:?}, marker={marker:?}");
+                assert_early_import_refusal(&mut command, root, &case, stdout, stderr);
+            }
+        }
+    }
+}
+
+#[test]
+fn import_preserves_memory_option_and_home_refusal_precedence() {
+    for mode in [&[][..], &["--dry-run"], &["--resume"]] {
+        for (repeat_limit, missing_home, stderr) in [
+            (
+                true,
+                false,
+                &b"--memory-limit-bytes cannot be used multiple times\n"[..],
+            ),
+            (
+                true,
+                true,
+                &b"--memory-limit-bytes cannot be used multiple times\n"[..],
+            ),
+            (false, true, &b"import needs HOME or ORCH_DATA_HOME\n"[..]),
+        ] {
+            for explicit_flag in [false, true] {
+                let root = tempfile::tempdir().expect("create the diagnostic precedence project");
+                let root = root.path();
+                let mut command = isolated_child(root, &root.join("data"));
+                if explicit_flag {
+                    command.args(["--agent", "synthetic-agent"]);
+                } else {
+                    command.env("ORCH_TASK_ID", "synthetic-task");
+                }
+                command
+                    .args(["--json", "import", "--from"])
+                    .arg(root.join("source"))
+                    .args(mode);
+                if missing_home {
+                    command.env_remove("HOME").env_remove("ORCH_DATA_HOME");
+                }
+                if repeat_limit {
+                    command.args(["--memory-limit-bytes=4096", "--memory-limit-bytes=4096"]);
+                }
+                let case = format!(
+                    "{mode:?}, flag={explicit_flag}, repeat={repeat_limit}, no_home={missing_home}"
+                );
+                assert_early_import_refusal(&mut command, root, &case, b"", stderr);
+            }
+        }
+    }
+}
+
 #[test]
 fn dry_run_is_reachable_without_a_daemon_and_creates_nothing() {
     let root = fixture();
