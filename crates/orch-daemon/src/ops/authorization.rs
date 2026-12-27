@@ -35,6 +35,9 @@ pub(crate) mod db_verify;
 #[allow(dead_code, reason = "intent reads are inactive until T24")]
 mod intents;
 #[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the joined writes are inactive until T24")]
+mod joined_changes;
+#[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "the joined reads are inactive until T24")]
 mod joined_reads;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]

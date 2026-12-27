@@ -202,7 +202,7 @@ pub fn store_error(error: &StoreError) -> ErrorBody {
     store_error_with_execution(error, execution)
 }
 
-fn store_error_with_execution(error: &StoreError, execution: Execution) -> ErrorBody {
+pub(super) fn store_error_with_execution(error: &StoreError, execution: Execution) -> ErrorBody {
     use ErrorCode::{Conflict, General, InvalidArguments, StaleRevision};
     let (code, message) = match error {
         StoreError::StaleRevision {
@@ -528,6 +528,7 @@ enum Outcome {
     Applied(String),
     Replayed(Option<String>),
     Conflict,
+    Refused,
 }
 
 /// Run one change of a mutate or destructive operation.
@@ -584,6 +585,10 @@ async fn settle_sqlite_change<Attempt: Future<Output = store::Result<WriteAttemp
     let attempt = attempt(work)
         .await
         .map_err(|error| store_error_with_execution(&error, witness.without_receipt()))?;
+    settle_change_attempt(attempt)
+}
+
+pub(super) fn settle_change_attempt(attempt: WriteAttempt) -> Result<(), ErrorBody> {
     attempt.result.map_err(|error| {
         if attempt.outcome == WriteOutcome::RolledBack
             && let Some(shortage) = work_admission::Shortage::from_store_error(&error)
@@ -622,7 +627,7 @@ pub async fn execute_reference_change<S: Storage + ?Sized>(
     .await
 }
 
-async fn execute_change_with<F>(
+pub(super) async fn execute_change_with<F>(
     write: impl FnOnce(Caller, WriteWork) -> F,
     caller: Caller,
     authorize: impl FnOnce(&Caller) -> Result<(), ErrorBody>,
@@ -652,10 +657,15 @@ where
             Some((scope, request.req.name().to_owned(), request_hash(request)?))
         }
     };
+    let admitted = caller.clone();
     let (reply, outcome) = tokio::sync::oneshot::channel();
     write(
         caller,
         Box::new(move |unit| {
+            if unit.caller() != &admitted {
+                let _ = reply.send(Outcome::Refused);
+                return Ok(());
+            }
             let outcome = match keyed {
                 Some((scope, op, hash)) => {
                     match unit.check_request_key(&scope, &op, &hash, now_ms)? {
@@ -686,6 +696,11 @@ where
     match outcome {
         Outcome::Applied(result) => Ok(Executed::Applied(result)),
         Outcome::Replayed(result) => Ok(Executed::Replayed(result)),
+        Outcome::Refused => Err(ErrorBody::new(
+            ErrorCode::NotPermitted,
+            "operation is not permitted for this session",
+            Execution::NotExecuted,
+        )),
         Outcome::Conflict => Err(ErrorBody::new(
             ErrorCode::Conflict,
             "this request key was used with a different request",
