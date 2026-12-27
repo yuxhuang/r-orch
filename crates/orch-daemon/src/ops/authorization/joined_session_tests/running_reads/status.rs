@@ -1524,9 +1524,10 @@ async fn exercise_stop_and_reopen() {
         (tasks, runs, leases, saved)
     };
     assert_eq!(observed().await, untouched);
+    // Saved dispatch is shared by both projects in this daemon.
     assert_eq!(
         work_state(&fixture.data, &other).await,
-        (seeded, RUNNING_SET.len(), other_leases.len(), None)
+        (seeded, RUNNING_SET.len(), other_leases.len(), Some(false))
     );
     // Every intent and request key of both projects, at any id.
     {
