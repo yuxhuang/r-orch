@@ -1,4 +1,4 @@
-use super::*;
+use super::{export::UNADMITTED, *};
 use crate::{
     data_dir::{
         DataDirError, Holder, LockKind,
@@ -7,8 +7,10 @@ use crate::{
         destination::DestinationFault,
     },
     sqlite::{
-        DeletionExclusion, ExportBackup, ExportRefusal, ExportRefused, FailureSource,
-        backup::{COPIED, ExportReport, NOTICE, PROBE, Phase},
+        BackupRefusal, BackupRefused, DeletionExclusion, ExportBackup, ExportRefusal,
+        ExportRefused, FailureSource,
+        backup::{COPIED, ExportReport, NOTICE, PROBE, Phase, standalone},
+        migrations::DiskSpace,
     },
 };
 use orch_core::store::Principal;
@@ -100,6 +102,13 @@ impl Fixture {
 fn owner() -> Principal {
     Principal::Owner {
         identity: "synthetic".into(),
+    }
+}
+
+fn owner_caller() -> Caller {
+    Caller {
+        project: "p".into(),
+        principal: owner(),
     }
 }
 
@@ -278,7 +287,7 @@ fn holder() -> Holder {
     }
 }
 
-/// The `step` of each warning given on this thread.
+/// The `operation` and `step` of each warning given on this thread.
 #[derive(Clone, Default)]
 struct Warnings(Arc<Mutex<Vec<String>>>);
 
@@ -295,7 +304,7 @@ impl tracing::Subscriber for Warnings {
         struct Step<'a>(&'a mut Vec<String>);
         impl tracing::field::Visit for Step<'_> {
             fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                if field.name() == "step" {
+                if matches!(field.name(), "operation" | "step") {
                     self.0.push(value.to_owned());
                 }
             }
@@ -305,6 +314,19 @@ impl tracing::Subscriber for Warnings {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// `close_by` with a bound that a held call outlasts, and what it warned of.
+/// Every test that reaches this warning comes through here: `tracing` caches a
+/// warning's interest, and a thread with no subscriber that reaches it first can
+/// silence it for the others.
+async fn close_over_a_held_call(storage: &SqliteStorage) -> (bool, Vec<String>) {
+    let warnings = Warnings::default();
+    let _capture = tracing::subscriber::set_default(warnings.clone());
+    let bound = Instant::now() + Duration::from_millis(100);
+    let complete = storage.close_by(bound).await;
+    let warned = warnings.0.lock().unwrap().clone();
+    (complete, warned)
 }
 
 async fn until(what: &str, mut reached: impl FnMut() -> bool) {
@@ -321,15 +343,16 @@ fn workers_ended(storage: &SqliteStorage) -> bool {
     thread.as_ref().is_some_and(|thread| thread.is_finished())
 }
 
-/// An export on its own thread, held where it first reaches one phase.
-struct Held {
+/// A call on its own thread, held where it first reaches one phase.
+struct Held<T = std::result::Result<ExportReport, ExportRefused>> {
     release: std::sync::mpsc::Sender<()>,
-    export: std::thread::JoinHandle<std::result::Result<ExportReport, ExportRefused>>,
+    call: std::thread::JoinHandle<T>,
     /// Every step it asked for, in order.
     steps: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl Held {
+    /// An export of the owner.
     fn start(
         storage: &SqliteStorage,
         exclusion: DeletionExclusion,
@@ -338,11 +361,27 @@ impl Held {
         point: Phase,
         sync_fault: bool,
     ) -> Self {
+        let storage = storage.clone();
+        Self::hold(point, sync_fault, move || {
+            storage.export_to(
+                owner_caller(),
+                &exclusion,
+                GENERATION,
+                &workspaces,
+                &output,
+                |_| Ok(()),
+            )
+        })
+    }
+}
+
+impl<T: Send + 'static> Held<T> {
+    fn hold(point: Phase, sync_fault: bool, call: impl FnOnce() -> T + Send + 'static) -> Self {
         let (held, reached) = std::sync::mpsc::channel();
         let (release, resume) = std::sync::mpsc::channel::<()>();
         let steps = Arc::new(Mutex::new(Vec::new()));
-        let export = std::thread::spawn({
-            let (storage, steps) = (storage.clone(), steps.clone());
+        let call = std::thread::spawn({
+            let steps = steps.clone();
             move || {
                 if sync_fault {
                     LINKED_SYNC_FAULT.set(Some(nix::libc::EIO));
@@ -362,38 +401,26 @@ impl Held {
                     }
                     Ok(())
                 })));
-                let caller = Caller {
-                    project: "p".into(),
-                    principal: owner(),
-                };
-                let result =
-                    storage.export_to(caller, &exclusion, GENERATION, &workspaces, &output, |_| {
-                        Ok(())
-                    });
+                let result = call();
                 PROBE.take();
                 result
             }
         });
         reached
             .recv_timeout(TEST_WAIT)
-            .expect("the export reached the phase");
+            .expect("the call reached the phase");
         Self {
             release,
-            export,
+            call,
             steps,
         }
     }
 
     /// The result, and the steps asked for since the hold.
-    fn release(
-        self,
-    ) -> (
-        std::result::Result<ExportReport, ExportRefused>,
-        Vec<&'static str>,
-    ) {
+    fn release(self) -> (T, Vec<&'static str>) {
         let before = self.steps.lock().unwrap().len();
         self.release.send(()).unwrap();
-        let result = self.export.join().unwrap();
+        let result = self.call.join().unwrap();
         let after = self.steps.lock().unwrap().split_off(before);
         (result, after)
     }
@@ -472,15 +499,14 @@ async fn stop_while_an_export_is_held(at: HeldAt, route: StopRoute) {
         let ended = storage.end_writer_by(now, now + TEST_WAIT).await;
         assert!(ended.is_some(), "the writer did not end: {case}");
     }
-    let warnings = Warnings::default();
-    let complete = {
-        let _capture = tracing::subscriber::set_default(warnings.clone());
-        let bound = Instant::now() + Duration::from_millis(100);
-        storage.close_by(bound).await
-    };
+    let (complete, warned) = close_over_a_held_call(&storage).await;
     assert!(!complete, "closed over an export: {case}");
-    assert_eq!(*warnings.0.lock().unwrap(), [step], "{case}");
-    assert_eq!(storage.owner.exports.pending(), Some(step), "{case}");
+    assert_eq!(warned, ["export", step], "{case}");
+    assert_eq!(
+        storage.owner.exports.pending(),
+        Some(("export", step)),
+        "{case}"
+    );
 
     until("the storage's workers", || workers_ended(&storage)).await;
     assert_eq!(holds.strong_count(), 1, "the export alone: {case}");
@@ -564,6 +590,215 @@ async fn a_stop_after_the_link_keeps_the_archive_and_waits_for_the_settlement() 
         stop_while_an_export_is_held(HeldAt::Linked, route).await;
         stop_while_an_export_is_held(HeldAt::LinkedSyncFails, route).await;
     }
+}
+
+/// R139: the warning at the deadline names the call as well as its step, where
+/// export and backup share the step and at the check of the write-ahead log that
+/// comes before the keeper.
+#[tokio::test]
+async fn a_stop_at_its_deadline_names_the_export_or_the_backup_and_its_step() {
+    const WAL: &str = "checking the write-ahead log";
+    const COPY: &str = "copying the database";
+    // Each call is held where it asks for `held_at`, which is not yet recorded,
+    // so the step before it is the pending one.
+    for (operation, held_at, pending) in [
+        ("export", "opening the keeper", WAL),
+        ("backup", "opening the keeper", WAL),
+        ("export", "finishing the copy", COPY),
+        ("backup", "finishing the copy", COPY),
+    ] {
+        let case = format!("{operation} at {pending}");
+        let Fixture {
+            temp,
+            data,
+            workspaces,
+            exclusion,
+        } = Fixture::new();
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+        drop(data);
+        let output = temp.path().join("out/export.tar");
+
+        // The turn has served the other call first, and keeps nothing of it.
+        PROBE.set(Some(Box::new(|at| match at {
+            Phase::Step("opening the keeper") => Err(std::io::Error::other("synthetic")),
+            _ => Ok(()),
+        })));
+        if operation == "export" {
+            let other = storage.backup(owner_caller(), &exclusion, GENERATION);
+            assert_eq!(other.unwrap_err().why, BackupRefusal::Failed, "{case}");
+        } else {
+            let other = storage.export_to(
+                owner_caller(),
+                &exclusion,
+                GENERATION,
+                &workspaces,
+                &output,
+                |_| Ok(()),
+            );
+            assert_eq!(other.unwrap_err().why, ExportRefusal::Failed, "{case}");
+        }
+        PROBE.take();
+        assert_eq!(storage.owner.exports.pending(), None, "{case}");
+
+        let held = Held::hold(Phase::Step(held_at), false, {
+            let (storage, output) = (storage.clone(), output.clone());
+            move || {
+                if operation == "export" {
+                    let result = storage.export_to(
+                        owner_caller(),
+                        &exclusion,
+                        GENERATION,
+                        &workspaces,
+                        &output,
+                        |_| Ok(()),
+                    );
+                    result.map(drop) == Err(refused(ExportRefusal::Unavailable))
+                } else {
+                    backup_with_room(&storage, &exclusion)
+                        == Err(BackupRefused {
+                            why: BackupRefusal::Unavailable,
+                            left: None,
+                        })
+                }
+            }
+        });
+        let (complete, warned) = close_over_a_held_call(&storage).await;
+        assert!(!complete, "closed over a call: {case}");
+        assert_eq!(warned, [operation, pending], "{case}");
+
+        let (refused_as_unavailable, after) = held.release();
+        assert!(refused_as_unavailable, "{case}");
+        assert!(after.is_empty(), "a new step after the seal: {after:?}");
+        assert_eq!(storage.owner.exports.pending(), None, "{case}");
+        assert!(!output.exists(), "{case}");
+        let backups = temp.path().join("data/backups");
+        assert_eq!(fs::read_dir(backups).unwrap().count(), 0, "{case}");
+        await_test_result(&storage, "close after the call", storage.close())
+            .await
+            .unwrap();
+    }
+}
+
+/// A filesystem with room above R85's floor, whatever the runner's disk holds.
+fn room() -> std::io::Result<DiskSpace> {
+    Ok(DiskSpace {
+        total: 100 << 30,
+        available: 6 << 30,
+    })
+}
+
+/// The owner's backup through the production copy, with its measurements
+/// scripted.
+fn backup_with_room(
+    storage: &SqliteStorage,
+    exclusion: &DeletionExclusion,
+) -> std::result::Result<String, BackupRefused> {
+    storage.backup_with(owner_caller(), exclusion, GENERATION, |job| {
+        standalone::run_with(job, room)
+    })
+}
+
+/// `call` on its own thread, held where it has the turn and is not admitted.
+fn hold_unadmitted<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<T>) {
+    let (held, reached) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel::<()>();
+    let call = std::thread::spawn(move || {
+        UNADMITTED.set(Some(Box::new(move || {
+            held.send(()).unwrap();
+            resume.recv_timeout(TEST_WAIT).unwrap();
+        })));
+        call()
+    });
+    reached
+        .recv_timeout(TEST_WAIT)
+        .expect("the call has the turn");
+    (release, call)
+}
+
+/// R139: holding the turn is not a pending call. A call that has it and then
+/// meets the seal is refused without being admitted, so a deadline in between
+/// warns of nothing: no empty names, and not the call that had the turn before.
+#[tokio::test]
+async fn a_turn_taken_without_admission_is_not_warned_of() {
+    for reused in [false, true] {
+        for operation in ["export", "backup"] {
+            let case = format!("{operation}, reused: {reused}");
+            let f = Arc::new(Fixture::new());
+            let storage = f.open();
+            if reused {
+                backup_with_room(&storage, &f.exclusion).expect(&case);
+            }
+            let backups = f.backups();
+
+            let (release, call) = hold_unadmitted({
+                let (storage, f) = (storage.clone(), f.clone());
+                move || {
+                    if operation == "export" {
+                        let (result, lines) = f.export(&storage, owner(), &f.output());
+                        result == Err(refused(ExportRefusal::Unavailable)) && lines.is_empty()
+                    } else {
+                        backup_with_room(&storage, &f.exclusion)
+                            == Err(BackupRefused {
+                                why: BackupRefusal::Unavailable,
+                                left: None,
+                            })
+                    }
+                }
+            });
+            let (complete, warned) = close_over_a_held_call(&storage).await;
+            assert!(!complete, "closed over a held turn: {case}");
+            assert_eq!(warned, [""; 0], "{case}");
+            assert_eq!(storage.owner.exports.pending(), None, "{case}");
+
+            release.send(()).unwrap();
+            assert!(call.join().unwrap(), "{case}");
+            assert_eq!(storage.owner.exports.pending(), None, "{case}");
+            assert_eq!(f.backups(), backups, "{case}");
+            assert!(!f.output().exists(), "{case}");
+            await_test_result(&storage, "close after the call", storage.close())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// R139: a close that waits for the turn is given it when the call before it
+/// ends, and keeps it until it next runs. It is neither an export nor a backup,
+/// and the call that ended has left nothing to name.
+#[tokio::test]
+async fn a_close_waiter_that_has_the_turn_is_not_warned_of() {
+    let f = Fixture::new();
+    let storage = f.open();
+    // A call that unwinds out leaves no record either, and the turn serves on.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        storage.backup_with(owner_caller(), &f.exclusion, GENERATION, |_| {
+            panic!("synthetic panic in place of the copy")
+        })
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(storage.owner.exports.pending(), None);
+
+    let held = Held::hold(Phase::Step("finishing the copy"), false, {
+        let (storage, exclusion) = (storage.clone(), f.exclusion.clone());
+        move || backup_with_room(&storage, &exclusion)
+    });
+    // First in line for the turn, and not run again until the end.
+    let mut waiter = std::pin::pin!(storage.owner.exports.settled());
+    assert!(futures::poll!(waiter.as_mut()).is_pending());
+    let (result, _) = held.release();
+    result.expect("no stop had begun");
+    assert_eq!(storage.owner.exports.pending(), None);
+
+    let (complete, warned) = close_over_a_held_call(&storage).await;
+    assert!(!complete, "the waiter has the turn");
+    assert_eq!(warned, [""; 0]);
+
+    waiter.await;
+    await_test_result(&storage, "close after the waiter", storage.close())
+        .await
+        .unwrap();
 }
 
 /// Register one blob, so that an export has a payload to copy.
@@ -687,8 +922,8 @@ async fn a_stop_during_the_keeper_setup_refuses_the_export_and_changes_no_file()
             Phase::Step(step),
             false,
         );
-        let bound = Instant::now() + Duration::from_millis(100);
-        assert!(!storage.close_by(bound).await, "closed over an export");
+        let (complete, _) = close_over_a_held_call(&storage).await;
+        assert!(!complete, "closed over an export");
         until("the storage's workers", || workers_ended(&storage)).await;
         let before = (fs::read(&main).unwrap(), fs::read(&wal).unwrap());
 
