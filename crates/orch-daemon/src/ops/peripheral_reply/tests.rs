@@ -565,15 +565,15 @@ fn sized(len: usize) -> RunHistory {
 
 #[test]
 fn an_encoding_of_exactly_the_ceiling_is_kept_and_one_byte_more_is_refused() {
-    let kept = encode(&sized(MAX_STREAMED_RESULT_BYTES)).unwrap();
+    let kept = encode(&sized(MAX_STREAMED_RESULT_BYTES), ENTITY).unwrap();
     assert_eq!(kept.get().len(), MAX_STREAMED_RESULT_BYTES);
     drop(kept);
-    assert_too_large(encode(&sized(MAX_STREAMED_RESULT_BYTES + 1)).unwrap_err());
+    assert_too_large(encode(&sized(MAX_STREAMED_RESULT_BYTES + 1), ENTITY).unwrap_err());
 
     // The bytes counted are the encoded ones: each of these takes six.
     let mut escaped = sized(1_000);
     escaped.batches[0][0].data = "\u{1}".repeat(MAX_STREAMED_RESULT_BYTES / 6 + 1);
-    assert_too_large(encode(&escaped).unwrap_err());
+    assert_too_large(encode(&escaped, ENTITY).unwrap_err());
 }
 
 #[tokio::test]

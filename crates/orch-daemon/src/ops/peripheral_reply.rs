@@ -20,6 +20,7 @@ use orch_proto::ops::Request;
 use orch_proto::ops::results::{HistoryEntry, RunHistory};
 use orch_proto::v3::page::MAX_LIMIT;
 use orch_proto::v3::{request::RequestFrame3, response::OkFrame3};
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::io::{self, Write};
@@ -30,6 +31,8 @@ const FIRST_BATCH: usize = 3;
 /// Events read per run, and entries kept per batch.
 const TAIL: usize = 30;
 const BATCH_ENTRIES: usize = 200;
+
+pub(super) mod host;
 
 const ENTITY: &str = "run history";
 
@@ -49,7 +52,7 @@ pub async fn history_reply<S: Storage + ?Sized>(
         .read(authority.caller.clone())
         .await
         .map_err(|e| read_error(&e))?;
-    let body = encode(&history(snapshot.as_ref()).await?)?;
+    let body = encode(&history(snapshot.as_ref()).await?, ENTITY)?;
     ReadReply::new(
         OkFrame3::applied(request.id, body, observed_commit_seq),
         || ENTITY.into(),
@@ -139,12 +142,10 @@ where
     }
 }
 
-/// Encode the history, stopping at the ceiling rather than building a result
-/// over it.
-fn encode(history: &RunHistory) -> Result<Box<RawValue>, ErrorBody> {
+/// Encode a result, stopping at the ceiling.
+fn encode(result: &impl Serialize, entity: &str) -> Result<Box<RawValue>, ErrorBody> {
     let mut out = Bounded(Vec::new());
-    // Lists of strings: only the bound can fail this.
-    serde_json::to_writer(&mut out, history).map_err(|_| too_large(ENTITY))?;
+    serde_json::to_writer(&mut out, result).map_err(|_| too_large(entity))?;
     Ok(String::from_utf8(out.0)
         .ok()
         .and_then(|json| RawValue::from_string(json).ok())

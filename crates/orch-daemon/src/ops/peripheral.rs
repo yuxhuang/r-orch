@@ -5,7 +5,8 @@ use super::{OpContext, ServiceHandler, service_error};
 use crate::coordinator::OpResult;
 use orch_core::Error;
 use orch_domain::org_templates::{AgentDefinition, Bundle, OrgDefinition, validate_id};
-use orch_domain::{RemoteConfig, RemoteStatus};
+use orch_domain::{OrchestratorConfig, RemoteConfig, RemoteStatus};
+use orch_infra::models::{DiscoveryRuntime, ModelDiscovery};
 use orch_infra::storage::org_templates::{
     self as templates, LockedTemplate, Mutation, Source, Target,
 };
@@ -16,6 +17,7 @@ use orch_proto::path::WirePath;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Doctor and review commands share the daemon's startup snapshot. Capture
 /// at most the review budget plus one byte to detect overflow while preserving
@@ -294,27 +296,7 @@ impl ServiceHandler {
         _ctx: &OpContext,
         args: ModelsCatalogArgs,
     ) -> OpResult<Vec<AdapterModels>> {
-        let adapters = args
-            .adapters
-            .map(|values| values.into_inner())
-            .unwrap_or_else(|| orch_domain::SUPPORTED_ADAPTERS.to_vec());
-        let catalog = orch_infra::models::ModelDiscovery::with_runtime(self.diagnostics.clone())
-            .load_catalog(&adapters, |_, _| {})
-            .await;
-        Ok(catalog
-            .into_iter()
-            .map(|(adapter, models)| AdapterModels {
-                adapter,
-                models: models
-                    .into_iter()
-                    .map(|model| ModelOption {
-                        value: model.value,
-                        label: model.label,
-                        hint: model.hint,
-                    })
-                    .collect(),
-            })
-            .collect())
+        Ok(model_catalog(self.diagnostics.clone(), &args).await)
     }
 
     pub(super) async fn catalog_agents(
@@ -370,13 +352,7 @@ impl ServiceHandler {
         _ctx: &OpContext,
         args: OrgTemplateListArgs,
     ) -> OpResult<Vec<TemplateListEntry>> {
-        let root = args
-            .template_dir
-            .as_ref()
-            .map(|path| absolute(path).map(Path::to_path_buf))
-            .transpose()?
-            .unwrap_or_else(templates::user_root);
-        template_list(&root, args.template_dir.is_none()).await
+        list_templates(&args).await
     }
 
     pub(super) async fn org_template_show(
@@ -384,32 +360,10 @@ impl ServiceHandler {
         _ctx: &OpContext,
         args: OrgTemplateShowArgs,
     ) -> OpResult<TemplateView> {
-        let loaded = load_template(&args.selector).await?;
-        let resolved_agents = if args.resolved {
-            let config = self
-                .engine
-                .config_store
-                .read()
-                .await
-                .map_err(service_error)?;
-            Some(
-                orch_engine::org_templates::resolve_inputs(
-                    &loaded.bundle,
-                    &config,
-                    None,
-                    None,
-                    templates::validate_record_size,
-                )
-                .map_err(service_error)?,
-            )
-        } else {
-            None
-        };
-        Ok(TemplateView {
-            source: source(loaded.source)?,
-            bundle: loaded.bundle,
-            resolved_agents,
+        show_template(&args, || async {
+            self.engine.config_store.read().await.map_err(service_error)
         })
+        .await
     }
 
     pub(super) async fn org_template_init(
@@ -495,8 +449,7 @@ impl ServiceHandler {
         _ctx: &OpContext,
         args: OrgTemplateAgentDefinitionGetArgs,
     ) -> OpResult<DefinitionDocument> {
-        validate_id(&args.agent).map_err(invalid)?;
-        edit_base(&args.selector, &Target::Agent(args.agent.into_inner())).await
+        template_agent_definition(&args).await
     }
 
     pub(super) async fn org_template_agent_definition_apply(
@@ -585,6 +538,80 @@ impl ServiceHandler {
             .await
             .map_err(service_error)
     }
+}
+
+pub(super) async fn model_catalog(
+    runtime: Arc<dyn DiscoveryRuntime>,
+    args: &ModelsCatalogArgs,
+) -> Vec<AdapterModels> {
+    let adapters = args
+        .adapters
+        .as_deref()
+        .unwrap_or(&orch_domain::SUPPORTED_ADAPTERS);
+    let catalog = ModelDiscovery::with_runtime(runtime)
+        .load_catalog(adapters, |_, _| {})
+        .await;
+    catalog
+        .into_iter()
+        .map(|(adapter, models)| AdapterModels {
+            adapter,
+            models: models
+                .into_iter()
+                .map(|model| ModelOption {
+                    value: model.value,
+                    label: model.label,
+                    hint: model.hint,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+pub(super) async fn list_templates(args: &OrgTemplateListArgs) -> OpResult<Vec<TemplateListEntry>> {
+    let root = args
+        .template_dir
+        .as_ref()
+        .map(|path| absolute(path).map(Path::to_path_buf))
+        .transpose()?
+        .unwrap_or_else(templates::user_root);
+    template_list(&root, args.template_dir.is_none()).await
+}
+
+pub(super) async fn show_template<F>(
+    args: &OrgTemplateShowArgs,
+    read_config: impl FnOnce() -> F,
+) -> OpResult<TemplateView>
+where
+    F: Future<Output = OpResult<OrchestratorConfig>>,
+{
+    let loaded = load_template(&args.selector).await?;
+    let resolved_agents = if args.resolved {
+        let config = read_config().await?;
+        Some(
+            orch_engine::org_templates::resolve_inputs(
+                &loaded.bundle,
+                &config,
+                None,
+                None,
+                templates::validate_record_size,
+            )
+            .map_err(service_error)?,
+        )
+    } else {
+        None
+    };
+    Ok(TemplateView {
+        source: source(loaded.source)?,
+        bundle: loaded.bundle,
+        resolved_agents,
+    })
+}
+
+pub(super) async fn template_agent_definition(
+    args: &OrgTemplateAgentDefinitionGetArgs,
+) -> OpResult<DefinitionDocument> {
+    validate_id(&args.agent).map_err(invalid)?;
+    edit_base(&args.selector, &Target::Agent(args.agent.to_string())).await
 }
 
 fn derive_timings(
@@ -680,7 +707,10 @@ fn canonical_definition(value: Value, target: &Target) -> OpResult<Value> {
 /// The base an edit starts from: the selected file alone, read the way
 /// [`ServiceHandler::template_apply`] reads it, so the digest matches and a
 /// malformed file names the full-update repair instead of opening an editor.
-async fn edit_base(selector: &TemplateSelector, target: &Target) -> OpResult<DefinitionDocument> {
+pub(super) async fn edit_base(
+    selector: &TemplateSelector,
+    target: &Target,
+) -> OpResult<DefinitionDocument> {
     let (root, expected) = writable(selector)?;
     let locked = LockedTemplate::open(&root, expected.as_deref())
         .await
@@ -718,7 +748,7 @@ fn absolute(path: &WirePath) -> OpResult<&Path> {
     Ok(path.as_path())
 }
 
-async fn load_template(selector: &TemplateSelector) -> OpResult<templates::Loaded> {
+pub(super) async fn load_template(selector: &TemplateSelector) -> OpResult<templates::Loaded> {
     let path = selector.template_dir.as_ref().map(absolute).transpose()?;
     templates::resolve(selector.name.as_ref().map(|name| name.as_str()), path)
         .await
