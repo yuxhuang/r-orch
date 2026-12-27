@@ -11,9 +11,7 @@ mod config;
 
 use super::authored::{agent_authored, definition_document, global_value, task_authored};
 use super::authorization::Authority;
-use super::protocol3::{
-    dispatch_get, display_entity_id, permit, read_error, readable_agent, versioned,
-};
+use super::protocol3::{display_entity_id, permit, read_error, readable_agent, refuse, versioned};
 use super::read_reply::{ReadReply, too_large};
 use crate::session::MAX_STREAMED_RESULT_BYTES;
 use orch_core::clock::Clock;
@@ -24,6 +22,7 @@ use orch_core::store::{
 use orch_domain::{GlobalConfig, PromptMode, PromptModeSource, TeamStatus, default_config};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::RequestId;
 use orch_proto::ops::Request;
 use orch_proto::ops::results::{ConfigValue, DefinitionDocument, EffectiveConfig};
 use orch_proto::v3::page::MAX_LIMIT;
@@ -77,16 +76,6 @@ pub async fn get_reply<S: Storage + ?Sized>(
             let reader = &authority.caller.principal;
             let view = agent_view(snapshot.as_ref(), &args.id, args.effective, reader).await?;
             (encode(&view)?, "agent", &args.id)
-        }
-        Request::TaskDefinitionGet(args) => {
-            permit(authority, request)?;
-            let snapshot = storage
-                .read(authority.caller.clone())
-                .await
-                .map_err(|e| read_error(&e))?;
-            let reader = &authority.caller.principal;
-            let view = definition(snapshot.as_ref(), EntityKind::Task, &args.id, reader).await?;
-            (encode(&view)?, "task", &args.id)
         }
         Request::AgentDefinitionGet(args) => {
             permit(authority, request)?;
@@ -173,32 +162,79 @@ pub async fn get_reply<S: Storage + ?Sized>(
             );
         }
         _ => {
-            let mut result = dispatch_get(storage, authority, request).await?;
-            let (family, id) = match &request.req {
-                Request::TaskGet(args) => ("task", &args.id),
-                Request::TeamGet(args) => ("team", &args.id),
-                Request::RunGet(args) => ("run", &args.id),
-                Request::ContextGet(args) => ("context", &args.key),
-                // `dispatch_get` has refused every other request.
-                _ => return Err(not_found()),
-            };
-            // Match the context point read's cutoff without purging the stored row.
-            if matches!(request.req, Request::ContextGet(_))
-                && result.as_ref().is_some_and(|row| expired(&row.entity))
-            {
-                result = None;
-            }
-            // Only run.get and context.get represent absence as a successful null.
-            if result.is_none()
-                && !matches!(request.req, Request::RunGet(_) | Request::ContextGet(_))
-            {
-                return Err(not_found());
-            }
-            (encode(&result)?, family, id)
+            permit(authority, request)?;
+            // Another operation is refused before storage is read.
+            point_target(&request.req)?;
+            let snapshot = storage
+                .read(authority.caller.clone())
+                .await
+                .map_err(|e| read_error(&e))?;
+            let reader = &authority.caller.principal;
+            let now = SystemClock.now_iso();
+            return point_reply(
+                snapshot.as_ref(),
+                reader,
+                request,
+                observed_commit_seq,
+                &now,
+            )
+            .await;
         }
     };
+    entity_reply(request.id, body, observed_commit_seq, family, id)
+}
+
+/// The row a point read names, and the family a refusal calls it.
+fn point_target(request: &Request) -> Result<(EntityKind, &'static str, &str), ErrorBody> {
+    Ok(match request {
+        Request::TaskGet(args) => (EntityKind::Task, "task", &args.id),
+        Request::TaskDefinitionGet(args) => (EntityKind::Task, "task", &args.id),
+        Request::TeamGet(args) => (EntityKind::Team, "team", &args.id),
+        Request::RunGet(args) => (EntityKind::Run, "run", &args.id),
+        Request::ContextGet(args) => (EntityKind::Context, "context", &args.key),
+        _ => return Err(refuse("this operation does not read one entity")),
+    })
+}
+
+/// The reply to `task.get`, `task.definition.get`, `team.get`, `run.get` or
+/// `context.get` from one `snapshot`, as `reader` may read it. A context row
+/// that expired before `now` is absent. The caller has authorized `request`.
+pub(super) async fn point_reply(
+    snapshot: &dyn ReadSnapshot,
+    reader: &Principal,
+    request: &RequestFrame3,
+    observed_commit_seq: u64,
+    now: &str,
+) -> Result<ReadReply, ErrorBody> {
+    let (kind, family, id) = point_target(&request.req)?;
+    let body = if matches!(request.req, Request::TaskDefinitionGet(_)) {
+        encode(&definition(snapshot, kind, id, reader).await?)?
+    } else {
+        let mut result = stored(snapshot, kind, id, reader).await?;
+        // Match the context point read's cutoff without purging the stored row.
+        if kind == EntityKind::Context
+            && result.as_ref().is_some_and(|row| expired(&row.entity, now))
+        {
+            result = None;
+        }
+        // Only run.get and context.get represent absence as a successful null.
+        if result.is_none() && !matches!(kind, EntityKind::Run | EntityKind::Context) {
+            return Err(not_found());
+        }
+        encode(&result)?
+    };
+    entity_reply(request.id, body, observed_commit_seq, family, id)
+}
+
+fn entity_reply(
+    request: RequestId,
+    body: Box<RawValue>,
+    observed_commit_seq: u64,
+    family: &str,
+    id: &str,
+) -> Result<ReadReply, ErrorBody> {
     ReadReply::new(
-        OkFrame3::applied(request.id, body, observed_commit_seq),
+        OkFrame3::applied(request, body, observed_commit_seq),
         || format!("{family} {}", display_entity_id(id)),
     )
 }
@@ -275,7 +311,7 @@ async fn progress_note(
     let key = format!("{id}-progress");
     Ok(stored(snapshot, EntityKind::Context, &key, reader)
         .await?
-        .filter(|row| !expired(&row.entity))
+        .filter(|row| !expired(&row.entity, &SystemClock.now_iso()))
         .and_then(|row| row.entity.get("value")?.as_str().map(str::to_owned)))
 }
 
@@ -498,11 +534,11 @@ async fn stored(
         .transpose()
 }
 
-fn expired(context: &Value) -> bool {
+fn expired(context: &Value, now: &str) -> bool {
     context
         .get("expires_at")
         .and_then(Value::as_str)
-        .is_some_and(|expiry| expiry < SystemClock.now_iso().as_str())
+        .is_some_and(|expiry| expiry < now)
 }
 
 fn not_found() -> ErrorBody {
