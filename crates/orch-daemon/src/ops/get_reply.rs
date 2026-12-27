@@ -59,41 +59,21 @@ pub async fn get_reply<S: Storage + ?Sized>(
     request: &RequestFrame3,
     observed_commit_seq: u64,
 ) -> Result<ReadReply, ErrorBody> {
-    let (body, family, id) = match &request.req {
+    match &request.req {
         Request::GoalGet(_) | Request::GoalProgress(_) => {
             permit(authority, request)?;
             let snapshot = storage
                 .read(authority.caller.clone())
                 .await
                 .map_err(|e| read_error(&e))?;
-            return goal_reply(
+            goal_reply(
                 snapshot.as_ref(),
                 &authority.caller.principal,
                 request,
                 observed_commit_seq,
                 None,
             )
-            .await;
-        }
-        Request::AgentGet(args) => {
-            permit(authority, request)?;
-            let snapshot = storage
-                .read(authority.caller.clone())
-                .await
-                .map_err(|e| read_error(&e))?;
-            let reader = &authority.caller.principal;
-            let view = agent_view(snapshot.as_ref(), &args.id, args.effective, reader).await?;
-            (encode(&view)?, "agent", &args.id)
-        }
-        Request::AgentDefinitionGet(args) => {
-            permit(authority, request)?;
-            let snapshot = storage
-                .read(authority.caller.clone())
-                .await
-                .map_err(|e| read_error(&e))?;
-            let reader = &authority.caller.principal;
-            let view = definition(snapshot.as_ref(), EntityKind::Agent, &args.id, reader).await?;
-            (encode(&view)?, "agent", &args.id)
+            .await
         }
         Request::ConfigGet(args) => {
             permit(authority, request)?;
@@ -102,7 +82,13 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .await
                 .map_err(|e| read_error(&e))?;
             let view = config::value(snapshot.as_ref(), &args.key).await?;
-            (encode(&view)?, "config", &args.key)
+            entity_reply(
+                request.id,
+                encode(&view)?,
+                observed_commit_seq,
+                "config",
+                &args.key,
+            )
         }
         Request::ConfigDefinitionGet(_) => {
             permit(authority, request)?;
@@ -112,10 +98,10 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .map_err(|e| read_error(&e))?;
             let view = definition_document(&config::canonical(snapshot.as_ref()).await?)?;
             let body = encode(&view)?;
-            return ReadReply::new(
+            ReadReply::new(
                 OkFrame3::applied(request.id, body, observed_commit_seq),
                 || "project config definition".into(),
-            );
+            )
         }
         // Unlike protocol 2, the rest of the project config is not validated.
         Request::ConfigPromptModeGet(_) => {
@@ -125,10 +111,10 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .await
                 .map_err(|e| read_error(&e))?;
             let body = encode(&project_prompt_mode(snapshot.as_ref()).await?)?;
-            return ReadReply::new(
+            ReadReply::new(
                 OkFrame3::applied(request.id, body, observed_commit_seq),
                 || "project prompt mode".into(),
-            );
+            )
         }
         Request::TeamForAgent(args) => {
             permit(authority, request)?;
@@ -148,7 +134,7 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .and_then(|team| team.entity.get("id")?.as_str())
                 .map(str::to_owned);
             let body = encode(&team)?;
-            return ReadReply::new(
+            ReadReply::new(
                 OkFrame3::applied(request.id, body, observed_commit_seq),
                 || {
                     format!(
@@ -156,7 +142,7 @@ pub async fn get_reply<S: Storage + ?Sized>(
                         display_entity_id(id.as_deref().unwrap_or_default())
                     )
                 },
-            );
+            )
         }
         _ => {
             permit(authority, request)?;
@@ -168,17 +154,16 @@ pub async fn get_reply<S: Storage + ?Sized>(
                 .map_err(|e| read_error(&e))?;
             let reader = &authority.caller.principal;
             let now = SystemClock.now_iso();
-            return point_reply(
+            point_reply(
                 snapshot.as_ref(),
                 reader,
                 request,
                 observed_commit_seq,
                 &now,
             )
-            .await;
+            .await
         }
-    };
-    entity_reply(request.id, body, observed_commit_seq, family, id)
+    }
 }
 
 /// The row a point read names, and the family a refusal calls it.
@@ -186,6 +171,8 @@ fn point_target(request: &Request) -> Result<(EntityKind, &'static str, &str), E
     Ok(match request {
         Request::TaskGet(args) => (EntityKind::Task, "task", &args.id),
         Request::TaskDefinitionGet(args) => (EntityKind::Task, "task", &args.id),
+        Request::AgentGet(args) => (EntityKind::Agent, "agent", &args.id),
+        Request::AgentDefinitionGet(args) => (EntityKind::Agent, "agent", &args.id),
         Request::TeamGet(args) => (EntityKind::Team, "team", &args.id),
         Request::RunGet(args) => (EntityKind::Run, "run", &args.id),
         Request::ContextGet(args) => (EntityKind::Context, "context", &args.key),
@@ -193,8 +180,9 @@ fn point_target(request: &Request) -> Result<(EntityKind, &'static str, &str), E
     })
 }
 
-/// Answer an authorized task, team, run, context or goal point read from one
-/// snapshot. A context row or progress note that expired before `now` is absent.
+/// Answer an authorized task, agent, team, run, context or goal point read
+/// from one snapshot. A context row or progress note that expired before `now`
+/// is absent.
 pub(super) async fn point_reply(
     snapshot: &dyn ReadSnapshot,
     reader: &Principal,
@@ -206,21 +194,27 @@ pub(super) async fn point_reply(
         return goal_reply(snapshot, reader, request, observed_commit_seq, Some(now)).await;
     }
     let (kind, family, id) = point_target(&request.req)?;
-    let body = if matches!(request.req, Request::TaskDefinitionGet(_)) {
-        encode(&definition(snapshot, kind, id, reader).await?)?
-    } else {
-        let mut result = stored(snapshot, kind, id, reader).await?;
-        // Match the context point read's cutoff without purging the stored row.
-        if kind == EntityKind::Context
-            && result.as_ref().is_some_and(|row| expired(&row.entity, now))
-        {
-            result = None;
+    let body = match &request.req {
+        Request::AgentGet(args) => {
+            encode(&agent_view(snapshot, id, args.effective, reader).await?)?
         }
-        // Only run.get and context.get represent absence as a successful null.
-        if result.is_none() && !matches!(kind, EntityKind::Run | EntityKind::Context) {
-            return Err(not_found());
+        Request::TaskDefinitionGet(_) | Request::AgentDefinitionGet(_) => {
+            encode(&definition(snapshot, kind, id, reader).await?)?
         }
-        encode(&result)?
+        _ => {
+            let mut result = stored(snapshot, kind, id, reader).await?;
+            // Match the context point read's cutoff without purging the stored row.
+            if kind == EntityKind::Context
+                && result.as_ref().is_some_and(|row| expired(&row.entity, now))
+            {
+                result = None;
+            }
+            // Only run.get and context.get represent absence as a successful null.
+            if result.is_none() && !matches!(kind, EntityKind::Run | EntityKind::Context) {
+                return Err(not_found());
+            }
+            encode(&result)?
+        }
     };
     entity_reply(request.id, body, observed_commit_seq, family, id)
 }

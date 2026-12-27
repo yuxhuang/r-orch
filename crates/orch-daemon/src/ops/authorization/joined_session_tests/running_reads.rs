@@ -4,6 +4,7 @@
 //! The connection, its record and the served lease are facts the test makes: no
 //! socket is served and no lease is claimed. Dispatch stays saved off.
 
+mod agents;
 mod goals;
 
 use std::cell::Cell;
@@ -351,6 +352,9 @@ async fn exercise_refusals() {
         frame("goal.get", json!({"id": "goal_reads"})),
         frame("goal.tasks", json!({"id": "goal_reads"})),
         frame("goal.progress", json!({"id": "goal_reads"})),
+        frame("agent.list", json!({})),
+        frame("agent.get", json!({"id": "agt_a"})),
+        frame("agent.definition.get", json!({"id": "agt_a"})),
     ];
     for request in &requests {
         for (what, served_project, lease, authenticated) in [
@@ -810,13 +814,18 @@ async fn exercise_sealed_owner() {
     let asked = Cell::new(0);
 
     assert!(runtime.shutdown().await.workspace_outstanding.is_empty());
-    for request in [
+    let requests = [
         get("k1"),
         frame("goal.list", json!({})),
         frame("goal.get", json!({"id": "goal_reads"})),
         frame("goal.tasks", json!({"id": "goal_reads"})),
         frame("goal.progress", json!({"id": "goal_reads"})),
-    ] {
+        frame("agent.list", json!({})),
+        frame("agent.get", json!({"id": "agt_a"})),
+        frame("agent.definition.get", json!({"id": "agt_a"})),
+    ];
+    let count = requests.len();
+    for request in requests {
         let reply = answer(
             &served,
             &connection,
@@ -828,7 +837,7 @@ async fn exercise_sealed_owner() {
         .await;
         assert_refused(reply, ErrorCode::ShuttingDown, request.req.name());
     }
-    assert_eq!(asked.get(), 5);
+    assert_eq!(asked.get(), count);
     stop_and_reopen(runtime, &fixture.data).await;
 }
 
