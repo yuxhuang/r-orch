@@ -835,27 +835,62 @@ impl ConfinedDir {
 
     pub fn open_file(&self, name: impl AsRef<OsStr>, access: FileAccess) -> Result<File> {
         let name = name.as_ref();
+        self.open_file_if_present(name, access)?
+            .ok_or_else(|| error(name, nix::errno::Errno::ENOENT))
+    }
+
+    /// `open_file`, except that a name the open does not find is `Ok(None)`.
+    /// Every failure after the open succeeded is an error, `NotFound` included,
+    /// so a caller may take `None`, and nothing else, as the entry's absence.
+    pub fn open_file_if_present(
+        &self,
+        name: impl AsRef<OsStr>,
+        access: FileAccess,
+    ) -> Result<Option<File>> {
+        self.open_file_if_present_with(
+            name.as_ref(),
+            access,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_file_if_present_with(
+        &self,
+        name: &OsStr,
+        access: FileAccess,
+        #[cfg(test)] metadata_failure: Option<nix::errno::Errno>,
+    ) -> Result<Option<File>> {
         component(name)?;
         let mode = if access == FileAccess::Modify {
             OFlag::O_RDWR
         } else {
             OFlag::O_RDONLY
         };
-        let fd = openat(
+        let fd = match openat(
             &self.file,
             name,
             mode | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
             Mode::empty(),
-        )
-        .map_err(|e| error(name, e))?;
-        let stat = fstat(&fd).map_err(io::Error::from)?;
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(e) => return Err(error(name, e)),
+        };
+        let stat = fstat(&fd);
+        #[cfg(test)]
+        let stat = match metadata_failure {
+            Some(e) => Err(e),
+            None => stat,
+        };
+        let stat = stat.map_err(io::Error::from)?;
         if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG {
             return Err(ConfinedError::WrongType(name.to_owned()));
         }
         if access != FileAccess::Read && stat.st_nlink != 1 {
             return Err(ConfinedError::HardLink(name.to_owned()));
         }
-        Ok(File::from(fd))
+        Ok(Some(File::from(fd)))
     }
 
     /// Open one regular file without following links or crossing any mount,
@@ -2071,6 +2106,83 @@ mod tests {
         eprintln!(
             "WV20 native same-device bind mounts refused, including prefix and administrative entries; sentinel unchanged"
         );
+    }
+
+    #[test]
+    fn optional_open_reports_only_a_missing_name_as_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        assert!(matches!(
+            parent.open_file_if_present("leaf", FileAccess::Untrusted),
+            Ok(None)
+        ));
+        // Callers of `open_file` still get the operating system's error.
+        assert!(matches!(
+            parent.open_file("leaf", FileAccess::Untrusted),
+            Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(nix::errno::Errno::ENOENT as i32)
+        ));
+
+        std::fs::write(root.path().join("leaf"), b"leaf bytes").unwrap();
+        let mut bytes = Vec::new();
+        parent
+            .open_file_if_present("leaf", FileAccess::Untrusted)
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"leaf bytes");
+
+        symlink("nowhere", root.path().join("link")).unwrap();
+        assert!(matches!(
+            parent.open_file_if_present("link", FileAccess::Untrusted),
+            Err(ConfinedError::Symlink(_))
+        ));
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        assert!(matches!(
+            parent.open_file_if_present("dir", FileAccess::Untrusted),
+            Err(ConfinedError::WrongType(_))
+        ));
+        std::fs::hard_link(root.path().join("leaf"), root.path().join("twin")).unwrap();
+        assert!(matches!(
+            parent.open_file_if_present("twin", FileAccess::Untrusted),
+            Err(ConfinedError::HardLink(_))
+        ));
+        assert!(matches!(
+            parent.open_file_if_present("a/b", FileAccess::Untrusted),
+            Err(ConfinedError::InvalidName(_))
+        ));
+    }
+
+    #[test]
+    fn optional_open_keeps_a_metadata_failure_after_the_open_as_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = ConfinedDir::open(root.path()).unwrap();
+        std::fs::write(root.path().join("leaf"), b"leaf bytes").unwrap();
+        for errno in [
+            nix::errno::Errno::ENOENT,
+            nix::errno::Errno::EACCES,
+            nix::errno::Errno::EIO,
+            nix::errno::Errno::ESTALE,
+        ] {
+            let failed = parent.open_file_if_present_with(
+                OsStr::new("leaf"),
+                FileAccess::Untrusted,
+                Some(errno),
+            );
+            assert!(
+                matches!(&failed, Err(ConfinedError::Io(e)) if e.raw_os_error() == Some(errno as i32)),
+                "{errno}: {failed:?}"
+            );
+        }
+        // The injected failure sits after the open: a missing name never reaches it.
+        assert!(matches!(
+            parent.open_file_if_present_with(
+                OsStr::new("absent"),
+                FileAccess::Untrusted,
+                Some(nix::errno::Errno::EIO)
+            ),
+            Ok(None)
+        ));
     }
 
     #[cfg(target_os = "linux")]

@@ -1,0 +1,1 @@
+Prepare inactive daemon discovery to distinguish a moved project from a copy. A read-only check of the recorded directory's project pointer supports relocation when the pointer is absent or names another project. If it still names the same project or cannot be checked, the decision refuses relocation and names both paths.

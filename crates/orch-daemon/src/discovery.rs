@@ -5,6 +5,10 @@
 //! record through `orch-client`; nothing in this module repairs an endpoint on
 //! a client's behalf.
 
+// Inactive until T24 wires the start to the recorded project directory.
+#[allow(dead_code, reason = "inactive until T24 wires the daemon start")]
+pub(crate) mod relocation;
+
 use crate::DaemonError;
 use crate::gitignore::{GitignoreError, ensure_runtime_gitignore};
 use nix::libc;
