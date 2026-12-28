@@ -622,7 +622,7 @@ fn listed(row: &confirm::Preview) -> RestorePreview<'_> {
         Preview::State(ReplacedState::Read) => RestorePreview::ReplacedRead,
         Preview::State(ReplacedState::Absent) => RestorePreview::ReplacedAbsent,
         Preview::State(ReplacedState::Unreadable) => RestorePreview::ReplacedUnreadable,
-        Preview::Warning(message) => RestorePreview::Warning(*message),
+        Preview::Warning(message) => RestorePreview::Warning(message),
         Preview::Identity(row) => RestorePreview::Identity {
             id: &row.id,
             kind: &row.kind,
