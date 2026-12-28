@@ -1,6 +1,8 @@
 //! SQLite-only producer extension. Core callbacks remain FnOnce and Send.
 use super::*;
+use crate::blob::{BlobHash, BlobReferences, ReferenceError};
 use crate::sqlite::writer::policy::Episode;
+use crate::sqlite::{DeletionExclusion, DeletionHold};
 use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
 use orch_core::store::{
     UnitOfWork,
@@ -47,6 +49,61 @@ impl WriteAttempt {
     }
 }
 
+/// Only a successful publication in this storage can construct this batch.
+pub struct PublishedAttachments {
+    owner: std::sync::Weak<Owner>,
+    caller: Caller,
+    files: Vec<(String, BlobHash, i64)>,
+    _hold: DeletionHold,
+}
+
+/// The existing keyed executor returns the owning task only for a new change.
+pub type AttachedWork =
+    Box<dyn FnOnce(&mut dyn UnitOfWork) -> store::Result<Option<String>> + Send>;
+
+/// Interactive publication can leave at most this many bytes without a row
+/// after losing admission or a transactional recheck (#391).
+pub const MAX_ATTACHED_WRITE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ATTACHED_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+impl SqliteStorage {
+    pub fn publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+        exclusion: &DeletionExclusion,
+    ) -> store::Result<PublishedAttachments> {
+        port(self.owner.shared.available())?;
+        let mut total = 0usize;
+        for (_, bytes) in &files {
+            total = total.saturating_add(bytes.len());
+            if bytes.is_empty()
+                || bytes.len() > MAX_ATTACHED_FILE_BYTES
+                || total > MAX_ATTACHED_WRITE_BYTES
+            {
+                return Err(StoreError::Unrepresentable);
+            }
+        }
+        let hold = exclusion.hold();
+        let mut published = Vec::with_capacity(files.len());
+        for (name, bytes) in files {
+            let hash = self
+                .owner
+                .shared
+                .disk
+                .put(&bytes)
+                .map_err(|_| backend("attachment publication failed"))?;
+            published.push((name, hash, bytes.len() as i64));
+        }
+        Ok(PublishedAttachments {
+            owner: Arc::downgrade(&self.owner),
+            caller,
+            files: published,
+            _hold: hold,
+        })
+    }
+}
+
 /// One owned logical operation, permanently bound to its storage, caller, lane
 /// and original deadline. It cannot be cloned or submitted concurrently. Keep
 /// immutable producer input until commit is known. Dropping it ends its episode;
@@ -89,6 +146,77 @@ impl RetainedWrite {
     /// noncommit; the writer never replays a callback it has already consumed.
     pub async fn attempt(&mut self, work: WriteWork) -> store::Result<WriteAttempt> {
         self.attempt_unit(Box::new(move |unit| work(unit))).await
+    }
+
+    /// Check naming rows that are not projected into Task detail. The callback
+    /// yields an update target only when a new request passed its preflight.
+    pub async fn check_attachment_names(
+        &mut self,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> store::Result<WriteAttempt> {
+        self.attempt_unit(Box::new(move |unit| {
+            if let Some(task) = work(unit)? {
+                let names = serde_json::to_string(&names)
+                    .map_err(|_| StoreError::Unrepresentable)?;
+                let exists = unit.observed(unit.tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM json_each(?3) AS names JOIN task_attachments AS a                      ON a.project_id=?1 AND a.task_id=?2 AND a.name=names.value)",
+                    rusqlite::params![unit.caller.project, task, names],
+                    |row| row.get::<_, bool>(0),
+                ).map_err(SqliteError::from))?;
+                if exists {
+                    return Err(StoreError::Unrepresentable);
+                }
+            }
+            Ok(())
+        }))
+        .await
+    }
+
+    /// Apply a task change and register its already durable objects together.
+    pub async fn attempt_attached(
+        &mut self,
+        files: PublishedAttachments,
+        work: AttachedWork,
+    ) -> store::Result<WriteAttempt> {
+        if files.caller != self.caller || !files.owner.ptr_eq(&Arc::downgrade(&self.storage.owner))
+        {
+            return Err(StoreError::Unrepresentable);
+        }
+        self.attempt_unit(Box::new(move |unit| {
+            let PublishedAttachments { files, _hold, .. } = files;
+            if let Some(task) = work(unit)? {
+                for (name, hash, size) in files {
+                    let result = (|| {
+                        BlobReferences::register_published(
+                            unit.tx,
+                            &unit.caller.project,
+                            &hash,
+                            size,
+                            unit.now,
+                        )
+                        .map_err(|error| match error {
+                            ReferenceError::Sql(error) => SqliteError::Sql(error),
+                            _ => SqliteError::Store(backend("attachment blob registration failed")),
+                        })?;
+                        let changed = unit.tx.execute(
+                            "INSERT INTO task_attachments (project_id,task_id,name,sha256)
+                             SELECT ?1,?2,?3,?4 WHERE EXISTS (
+                               SELECT 1 FROM tasks WHERE project_id=?1 AND id=?2
+                             )",
+                            rusqlite::params![unit.caller.project, task, name, hash.to_string()],
+                        )?;
+                        if changed != 1 {
+                            return Err(SqliteError::Store(backend("attachment task is absent")));
+                        }
+                        Ok(())
+                    })();
+                    unit.observed(result)?;
+                }
+            }
+            Ok(())
+        }))
+        .await
     }
 
     /// Extend the final stop unit with the same indexed absence check used
@@ -387,6 +515,233 @@ mod tests {
             },
         }
     }
+    fn attached_task(id: &str, names: &[&str]) -> Entity {
+        Entity::Task(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "title": "Invented", "description": "", "status": "todo",
+                "priority": 2, "labels": [], "created_at": "2026-01-01T00:00:00.000Z",
+                "updated_at": "2026-01-01T00:00:00.000Z", "attempts": 0,
+                "max_attempts": 3, "attachments": names
+            }))
+            .expect("invented task encodes"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn attached_write_rolls_back_names_and_key_and_preserves_shared_objects() {
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+        let (_root, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+            .expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+        let shared = b"same invented image";
+        for task in ["tsk_first", "tsk_second"] {
+            let files = storage
+                .publish_attachments(
+                    owner(),
+                    vec![("old.png".into(), shared.to_vec())],
+                    &exclusion,
+                )
+                .expect("durable shared object");
+            let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+            let result = write
+                .attempt_attached(
+                    files,
+                    Box::new(move |unit| {
+                        unit.create(attached_task(task, &["old.png"]))?;
+                        Ok(Some(task.into()))
+                    }),
+                )
+                .await
+                .expect("writer admits creation");
+            assert_eq!(result.outcome, WriteOutcome::Committed);
+            result.result.expect("creation and references commit");
+        }
+        let first = storage
+            .read_attachment(owner(), "tsk_first", "old.png")
+            .await
+            .expect("read first attachment")
+            .0;
+        assert_eq!(first, AttachmentRead::Found(shared.to_vec()));
+        let second = storage
+            .read_attachment(owner(), "tsk_second", "old.png")
+            .await
+            .expect("read second attachment")
+            .0;
+        assert_eq!(first, second);
+
+        for (name, accepted) in [("old.png", false), ("new.png", true)] {
+            let mut preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+            let result = preflight
+                .check_attachment_names(
+                    vec![name.into()],
+                    Box::new(|_| Ok(Some("tsk_first".into()))),
+                )
+                .await
+                .expect("settle the read-only preflight");
+            assert_eq!(result.result.is_ok(), accepted, "preflight for {name}");
+        }
+
+        let body = "b".repeat(64);
+        let scope =
+            RequestScope::of(&owner(), "synthetic-attachment-rollback").expect("valid key scope");
+        let key = scope.clone();
+        let hash = body.clone();
+        let new = b"invented rollback object";
+        let files = storage
+            .publish_attachments(
+                owner(),
+                vec![
+                    ("new.png".into(), new.to_vec()),
+                    ("old.png".into(), b"no replacement".to_vec()),
+                ],
+                &exclusion,
+            )
+            .expect("publish before attempting update");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let result = write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_first")?
+                        .expect("known task");
+                    unit.update(
+                        attached_task("tsk_first", &["old.png", "new.png"]),
+                        row.revision,
+                    )?;
+                    unit.store_request_key(&key, "task.update_fields", &hash, "null", 0)?;
+                    Ok(Some("tsk_first".into()))
+                }),
+            )
+            .await
+            .expect("writer returns rollback receipt");
+        assert_eq!(result.outcome, WriteOutcome::RolledBack);
+        assert!(result.result.is_err());
+        let row = storage
+            .read(owner())
+            .await
+            .expect("task snapshot")
+            .get(EntityKind::Task, "tsk_first")
+            .await
+            .expect("hydrate rolled-back task")
+            .expect("old task survived");
+        assert_eq!(row.entity, attached_task("tsk_first", &["old.png"]));
+        for (task, name, expected) in [
+            ("tsk_first", "new.png", AttachmentRead::Missing),
+            (
+                "tsk_first",
+                "old.png",
+                AttachmentRead::Found(shared.to_vec()),
+            ),
+            (
+                "tsk_second",
+                "old.png",
+                AttachmentRead::Found(shared.to_vec()),
+            ),
+        ] {
+            assert_eq!(
+                storage
+                    .read_attachment(owner(), task, name)
+                    .await
+                    .expect("read attachment after rollback")
+                    .0,
+                expected
+            );
+        }
+        storage
+            .transaction(owner(), store::Lane::Entities, move |unit| {
+                assert_eq!(
+                    unit.check_request_key(&scope, "task.update_fields", &body, 0)?,
+                    KeyCheck::New
+                );
+                Ok(())
+            })
+            .await
+            .expect("rolled-back key is absent");
+        assert_eq!(
+            storage
+                .owner
+                .shared
+                .disk
+                .get(&BlobHash::of(new))
+                .expect("unregistered bytes stay"),
+            new
+        );
+        drop(write);
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn attached_write_expiry_and_interruption_leave_only_unregistered_bytes() {
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+        let expired = b"invented attachment of expired request";
+        let interrupted = b"invented attachment of abandoned request";
+        let files = storage
+            .publish_attachments(
+                owner(),
+                vec![("expired.png".into(), expired.to_vec())],
+                &exclusion,
+            )
+            .expect("publish before admission");
+        let deadline = Instant::now() - Duration::from_secs(1);
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, Some(deadline));
+        let result = write
+            .attempt_attached(
+                files,
+                Box::new(|_| panic!("expired request entered writer")),
+            )
+            .await
+            .expect("read pre-entry refusal");
+        assert_eq!(result.outcome, WriteOutcome::NotStarted);
+        assert!(result.result.is_err());
+        drop(write);
+
+        let files = storage
+            .publish_attachments(
+                owner(),
+                vec![("lost.png".into(), interrupted.to_vec())],
+                &exclusion,
+            )
+            .expect("publish before interruption");
+        drop(files);
+        storage.close().await.expect("close interrupted publisher");
+        drop(storage);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("open after interruption");
+        for bytes in [expired.as_slice(), interrupted.as_slice()] {
+            assert_eq!(
+                storage
+                    .owner
+                    .shared
+                    .disk
+                    .get(&BlobHash::of(bytes))
+                    .expect("orphan stays"),
+                bytes
+            );
+        }
+        let connection =
+            crate::sqlite::open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("read-only row inventory");
+        for sql in [
+            "SELECT COUNT(*) FROM blobs",
+            "SELECT COUNT(*) FROM task_attachments",
+            "SELECT COUNT(*) FROM tasks",
+            "SELECT COUNT(*) FROM request_keys",
+        ] {
+            let count: i64 = connection
+                .query_row(sql, [], |row| row.get(0))
+                .expect("count affected rows");
+            assert_eq!(count, 0, "{sql}");
+        }
+        drop(connection);
+        storage.close().await.expect("close reopened storage");
+    }
+
     fn team(id: &str) -> Entity {
         Entity::Team(Box::new(serde_json::from_value(serde_json::json!({
             "id": id, "name": id, "status": "active", "members": [],

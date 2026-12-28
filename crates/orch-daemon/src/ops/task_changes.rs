@@ -96,22 +96,7 @@ impl LocalTaskChange {
                     .as_ref()
                     .is_none_or(|paths| paths.is_empty()) =>
             {
-                (
-                    args.id.clone(),
-                    Edit::Fields(UpdateTaskFields {
-                        title: args.title.clone().map(|value| value.into_inner()),
-                        description: args.description.clone().map(|value| value.into_inner()),
-                        priority: args.priority,
-                        labels: args.labels.clone().map(|labels| {
-                            labels
-                                .into_inner()
-                                .into_iter()
-                                .map(|label| label.into_inner())
-                                .collect()
-                        }),
-                        attachments: None,
-                    }),
-                )
+                (args.id.clone(), Edit::Fields(fields_from_args(args)))
             }
             Request::TaskDefinitionApply(args)
                 if args.definition.input.input_transfer.is_none() =>
@@ -141,36 +126,24 @@ impl LocalTaskChange {
         Some(Self { id, edit })
     }
 
+    pub(super) fn transferred_definition(
+        id: Id,
+        definition: DefinitionInput,
+        document: Result<Value, ErrorBody>,
+    ) -> Self {
+        Self {
+            id,
+            edit: Edit::Definition(definition, document),
+        }
+    }
+
     pub(super) fn apply(
         self,
         unit: &mut dyn UnitOfWork,
         expected: Option<Revision>,
     ) -> Result<String, EditError> {
         let id = self.id.as_str();
-        let row = unit.get(EntityKind::Task, id)?;
-        let actual = row.as_ref().map(|row| row.revision);
-        if let Some(expected) = expected {
-            let expected: store::Revision = serde_json::from_value(Value::from(expected.get()))
-                .map_err(|_| refuse("revision is out of range"))?;
-            if actual != Some(expected) {
-                return Err(StoreError::StaleRevision {
-                    kind: EntityKind::Task,
-                    id: id.to_owned(),
-                    expected,
-                    actual,
-                }
-                .into());
-            }
-        }
-        let row = row.ok_or_else(|| {
-            ErrorBody::from_domain(
-                &orch_domain::DomainError::TaskNotFound(id.to_owned()),
-                Execution::NotExecuted,
-            )
-        })?;
-        let Entity::Task(mut task) = row.entity else {
-            return Err(StoreError::Unrepresentable.into());
-        };
+        let (mut task, revision) = current_task(unit, id, expected)?;
         match self.edit {
             Edit::Assign(assignee) => task.assignee = local_assignee(unit, assignee.as_str())?,
             Edit::Fields(fields) => update_fields(&mut task, fields)?,
@@ -179,7 +152,7 @@ impl LocalTaskChange {
                 let before = task.clone();
                 update_fields(&mut task, fields)?;
                 if task == before {
-                    return Ok(reply(&task, row.revision)?);
+                    return Ok(reply(&task, revision)?);
                 }
                 check_definition_write_size(task.as_ref()).map_err(super::service_error)?;
             }
@@ -218,17 +191,89 @@ impl LocalTaskChange {
                     return Err(refuse("Cannot delete a running task. Cancel it first.").into());
                 }
                 unit.delete_retry(id)?;
-                unit.delete(EntityKind::Task, id, row.revision)?;
+                unit.delete(EntityKind::Task, id, revision)?;
                 return Ok("null".to_owned());
             }
         }
         task.updated_at = SystemClock.now_iso();
-        let written = unit.update(Entity::Task(task), row.revision)?;
+        let written = unit.update(Entity::Task(task), revision)?;
         let Entity::Task(task) = written.entity else {
             return Err(StoreError::Unrepresentable.into());
         };
         Ok(reply(&task, written.revision)?)
     }
+}
+
+fn current_task(
+    unit: &dyn UnitOfWork,
+    id: &str,
+    expected: Option<Revision>,
+) -> Result<(Box<Task>, store::Revision), EditError> {
+    let row = unit.get(EntityKind::Task, id)?;
+    let actual = row.as_ref().map(|row| row.revision);
+    if let Some(expected) = expected {
+        let expected: store::Revision = serde_json::from_value(Value::from(expected.get()))
+            .map_err(|_| refuse("revision is out of range"))?;
+        if actual != Some(expected) {
+            return Err(StoreError::StaleRevision {
+                kind: EntityKind::Task,
+                id: id.to_owned(),
+                expected,
+                actual,
+            }
+            .into());
+        }
+    }
+    let row = row.ok_or_else(|| {
+        ErrorBody::from_domain(
+            &orch_domain::DomainError::TaskNotFound(id.to_owned()),
+            Execution::NotExecuted,
+        )
+    })?;
+    let Entity::Task(task) = row.entity else {
+        return Err(StoreError::Unrepresentable.into());
+    };
+    Ok((task, row.revision))
+}
+
+fn fields_from_args(args: &orch_proto::ops::args::TaskUpdateFieldsArgs) -> UpdateTaskFields {
+    UpdateTaskFields {
+        title: args.title.clone().map(|value| value.into_inner()),
+        description: args.description.clone().map(|value| value.into_inner()),
+        priority: args.priority,
+        labels: args.labels.clone().map(|labels| {
+            labels
+                .into_inner()
+                .into_iter()
+                .map(|label| label.into_inner())
+                .collect()
+        }),
+        attachments: None,
+    }
+}
+
+pub(super) fn attached_edit(
+    unit: &dyn UnitOfWork,
+    args: &orch_proto::ops::args::TaskUpdateFieldsArgs,
+    expected: Option<Revision>,
+    names: Vec<String>,
+) -> Result<(Box<Task>, store::Revision), EditError> {
+    require_own_lease(unit)?;
+    let (mut task, revision) = current_task(unit, args.id.as_str(), expected)?;
+    update_fields(&mut task, fields_from_args(args))?;
+    let mut existing = task.attachments.take().unwrap_or_default();
+    for name in &names {
+        if existing
+            .iter()
+            .any(|old| old.to_lowercase() == name.to_lowercase())
+        {
+            return Err(refuse(&format!("Attachment already exists: {name}")).into());
+        }
+    }
+    existing.extend(names);
+    task.attachments = Some(existing);
+    task.updated_at = SystemClock.now_iso();
+    Ok((task, revision))
 }
 
 /// The 1.0 entity with its revision.
@@ -355,6 +400,7 @@ where
 const ID_ATTEMPTS: usize = 9;
 
 /// `task.create` inside the local cut.
+#[derive(Clone)]
 pub(super) struct LocalTaskCreate(TaskCreateArgs);
 
 impl LocalTaskCreate {
@@ -364,10 +410,17 @@ impl LocalTaskCreate {
         let Request::TaskCreate(args) = request else {
             return None;
         };
-        let attached = args
+        if args
             .attachments
             .as_ref()
-            .is_some_and(|paths| !paths.is_empty());
+            .is_some_and(|paths| !paths.is_empty())
+        {
+            return None;
+        }
+        Self::local(args)
+    }
+
+    pub(super) fn local(args: &TaskCreateArgs) -> Option<Self> {
         let peer = args
             .assignee
             .as_ref()
@@ -377,7 +430,7 @@ impl LocalTaskCreate {
                 label.as_str().starts_with("remote-ctl:") || label.as_str().starts_with("exec:")
             })
         });
-        (!attached && !peer && !reserved).then(|| Self(args.clone()))
+        (!peer && !reserved).then(|| Self(args.clone()))
     }
 
     /// The 1.0 rules in 1.0 order, every fact read in this unit.
@@ -386,6 +439,15 @@ impl LocalTaskCreate {
         unit: &mut dyn UnitOfWork,
         ids: &dyn IdGenerator,
     ) -> Result<String, EditError> {
+        self.apply_with_names(unit, ids, Vec::new())
+            .map(|(_, reply)| reply)
+    }
+
+    pub(super) fn prepare_task(
+        self,
+        unit: &dyn UnitOfWork,
+        names: Vec<String>,
+    ) -> Result<Task, EditError> {
         require_own_lease(unit)?;
         let args = self.0;
         let title = args.title.as_str().trim().to_owned();
@@ -430,7 +492,7 @@ impl LocalTaskCreate {
             }
         };
         let now = SystemClock.now_iso();
-        let mut task = Task {
+        Ok(Task {
             id: String::new(),
             title,
             description: args
@@ -467,8 +529,17 @@ impl LocalTaskCreate {
             }),
             feedback: None,
             goal_id: args.goal_id.map(|id| id.into_inner()),
-            attachments: None,
-        };
+            attachments: (!names.is_empty()).then_some(names),
+        })
+    }
+
+    pub(super) fn apply_with_names(
+        self,
+        unit: &mut dyn UnitOfWork,
+        ids: &dyn IdGenerator,
+        names: Vec<String>,
+    ) -> Result<(String, String), EditError> {
+        let mut task = self.prepare_task(unit, names)?;
         // The store refuses a taken id before it writes, so the same unit can
         // try another.
         let mut drawn = 0;
@@ -484,7 +555,7 @@ impl LocalTaskCreate {
         let Entity::Task(task) = written.entity else {
             return Err(StoreError::Unrepresentable.into());
         };
-        Ok(reply(&task, written.revision)?)
+        Ok((task.id.clone(), reply(&task, written.revision)?))
     }
 }
 

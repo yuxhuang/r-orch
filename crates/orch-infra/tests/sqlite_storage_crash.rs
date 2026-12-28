@@ -1,4 +1,4 @@
-//! Public Storage process-crash checks on synthetic config/template rows.
+//! Public Storage process-crash checks on invented rows and attachment objects.
 //! Markers establish callback/receipt phases, never interruption inside COMMIT
 //! or power-loss durability. A delayed parent can outlive the bounded child wait.
 use orch_core::store::{
@@ -6,8 +6,12 @@ use orch_core::store::{
     StorageExt, TemplateEntry,
 };
 use orch_infra::{
+    blob::{BlobHash, DiskBlobStore},
     data_dir::{DataDir, Holder, LockKind},
-    sqlite::{SqliteStorage, StorageOptions},
+    sqlite::{
+        ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions, Synchronous,
+        open_connection,
+    },
 };
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
@@ -19,6 +23,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(10);
+const ATTACHMENT: &[u8] = b"synthetic published attachment";
 
 fn acquire(path: &Path) -> DataDir {
     DataDir::acquire(
@@ -141,6 +146,16 @@ fn storage_crash_child() {
     stream.set_write_timeout(Some(LIMIT)).unwrap();
     runtime().block_on(async move {
         let storage = open(&Path::new(&root).join("data"));
+        if boundary == "attachment" {
+            let _published = storage
+                .publish_attachments(
+                    caller(),
+                    vec![("published.png".into(), ATTACHMENT.to_vec())],
+                    &DeletionExclusion::default(),
+                )
+                .expect("publish before exposing the crash boundary");
+            pause(&mut stream, b'A');
+        }
         let following = boundary == "following";
         let mut stream = storage
             .transaction(caller(), Lane::Entities, move |u| {
@@ -230,6 +245,34 @@ fn crash_at(boundary: &str, marker: u8, committed: bool) {
             }
         }
         assert_eq!(rows(&storage).await, expected, "complete reopened records");
+        if boundary == "attachment" {
+            storage.close().await.expect("release the reopened lock");
+            drop(storage);
+            let data = acquire(&path);
+            let disk = DiskBlobStore::open(data.root()).expect("open the reopened object store");
+            assert_eq!(
+                disk.get(&BlobHash::of(ATTACHMENT))
+                    .expect("orphan persisted across the kill"),
+                ATTACHMENT,
+            );
+            let reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("open read-only inventory");
+            for sql in [
+                "SELECT COUNT(*) FROM blobs",
+                "SELECT COUNT(*) FROM task_attachments",
+                "SELECT COUNT(*) FROM tasks",
+                "SELECT COUNT(*) FROM request_keys",
+            ] {
+                assert_eq!(
+                    reader
+                        .query_row(sql, [], |row| row.get::<_, i64>(0))
+                        .expect("count persisted rows"),
+                    0,
+                    "{sql}"
+                );
+            }
+            return;
+        }
         let recovery = pair(&storage, "3-recovery").await;
         for (family, record) in recovery.into_iter().enumerate() {
             expected[family].push(record);
@@ -241,6 +284,11 @@ fn crash_at(boundary: &str, marker: u8, committed: bool) {
         );
         storage.close().await.unwrap();
     });
+}
+
+#[test]
+fn public_kill_after_attachment_publication_preserves_only_the_object() {
+    crash_at("attachment", b'A', false);
 }
 
 #[test]

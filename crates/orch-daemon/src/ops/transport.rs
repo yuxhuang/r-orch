@@ -292,8 +292,9 @@ impl Transfer {
 }
 
 struct StagedImage {
-    _file: Scratch,
+    file: Scratch,
     bytes: usize,
+    pending: bool,
 }
 
 #[derive(Default)]
@@ -356,14 +357,70 @@ impl Transfers {
         self.images.insert(
             (session, path.clone()),
             StagedImage {
-                _file: file,
+                file,
                 bytes: transfer.total,
+                pending: false,
             },
         );
         Ok(StagedAttachment {
             path: wire,
             bytes: transfer.total as u64,
         })
+    }
+
+    pub(super) fn reserve_images(
+        &mut self,
+        session: u64,
+        paths: &[PathBuf],
+        names: Vec<String>,
+    ) -> OpResult<Vec<(String, Vec<u8>)>> {
+        let keys: Vec<_> = paths.iter().cloned().map(|path| (session, path)).collect();
+        let images =
+            keys.iter()
+                .map(|key| {
+                    let image = self.images.get(key).ok_or_else(|| {
+                        invalid("staged attachment does not exist in this session")
+                    })?;
+                    if image.pending {
+                        return Err(invalid("staged attachment has an unsettled write"));
+                    }
+                    Ok(image)
+                })
+                .collect::<OpResult<Vec<_>>>()?;
+        let bytes = images
+            .into_iter()
+            .zip(names)
+            .map(|(image, name)| {
+                let bytes = image.file.read(image.bytes)?;
+                if bytes.len() != image.bytes {
+                    return Err(invalid("staged attachment length changed"));
+                }
+                Ok((name, bytes))
+            })
+            .collect::<OpResult<Vec<_>>>()?;
+        for key in keys {
+            self.images
+                .get_mut(&key)
+                .expect("reserved image is still present")
+                .pending = true;
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn release_images(&mut self, session: u64, paths: &[PathBuf]) {
+        for path in paths {
+            if let Some(image) = self.images.get_mut(&(session, path.clone())) {
+                image.pending = false;
+            }
+        }
+    }
+
+    pub(super) fn retire_images(&mut self, session: u64, paths: &[PathBuf]) {
+        for path in paths {
+            if let Some(image) = self.images.remove(&(session, path.clone())) {
+                self.reserved -= image.bytes;
+            }
+        }
     }
 
     pub(super) fn take_transfer_for(
@@ -832,6 +889,97 @@ mod tests {
         }
         let overflow = begin(&mut table, 4, 1).expect_err("global byte budget must refuse");
         assert_eq!(overflow.code, ErrorCode::Overloaded);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_promoted_images_hold_the_shared_budget_until_retirement() {
+        let (_project, data) = staging_fixture();
+        let staging = Staging::recover(&data).expect("scratch begins empty");
+        let mut table = Transfers::default();
+        let begin = |table: &mut Transfers, session, total_bytes| {
+            table.begin(
+                session,
+                TransferBeginArgs {
+                    purpose: TransferPurpose::ClipboardImage,
+                    total_bytes,
+                },
+                TransferRoot::Native(&staging),
+            )
+        };
+        let max = limits::MAX_TRANSFER_BYTES;
+        assert!(begin(&mut table, 0, max as u64 + 1).is_err());
+        let mut bytes = vec![0; max];
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let digest: orch_proto::bounded::Id = format!("{:x}", Sha256::digest(&bytes))
+            .try_into()
+            .expect("digest fits the wire");
+        let mut paths = Vec::new();
+        for session in 0..4 {
+            let token = begin(&mut table, session, max as u64)
+                .expect("admit at the byte bound")
+                .token;
+            for (index, chunk) in bytes.chunks(limits::MAX_CHUNK_BYTES).enumerate() {
+                table
+                    .chunk(
+                        session,
+                        TransferChunkArgs {
+                            token: token.clone(),
+                            n: index as u64,
+                            data_base64: STANDARD
+                                .encode(chunk)
+                                .try_into()
+                                .expect("one bounded chunk"),
+                        },
+                    )
+                    .expect("append chunk");
+            }
+            table
+                .finish(
+                    session,
+                    TransferFinishArgs {
+                        token: token.clone(),
+                        sha256: digest.clone(),
+                    },
+                )
+                .expect("seal maximum-size image");
+            let image = table
+                .stage_image(session, &token, TransferRoot::Native(&staging), || {
+                    format!("invented-{session}")
+                })
+                .expect("promote image");
+            paths.push(image.path.into_path_buf());
+        }
+        assert_eq!(table.reserved, limits::MAX_STAGED_BYTES);
+        assert_eq!(
+            begin(&mut table, 4, 1)
+                .expect_err("promoted images still reserve bytes")
+                .code,
+            ErrorCode::Overloaded
+        );
+        let first = &paths[..1];
+        let names = vec!["invented-0.png".to_owned()];
+        assert!(table.reserve_images(4, first, names.clone()).is_err());
+        assert_eq!(
+            table
+                .reserve_images(0, first, names.clone())
+                .expect("own image")[0]
+                .1,
+            bytes
+        );
+        assert!(table.reserve_images(0, first, names.clone()).is_err());
+        table.release_images(0, first);
+        assert!(table.reserve_images(0, first, names).is_ok());
+        assert_eq!(
+            begin(&mut table, 4, 1)
+                .expect_err("pending write retains reservation")
+                .code,
+            ErrorCode::Overloaded
+        );
+        table.retire_images(0, first);
+        assert!(!first[0].exists());
+        begin(&mut table, 4, max as u64).expect("retirement releases one full reservation");
+        assert_eq!(table.reserved, limits::MAX_STAGED_BYTES);
     }
 
     #[test]
