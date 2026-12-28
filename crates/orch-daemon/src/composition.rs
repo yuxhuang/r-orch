@@ -4,18 +4,17 @@
 //!
 //! The startup intake is bound after both locks and before the build, so that
 //! the owner's Stop gets through a start. On every way out its socket is removed
-//! by one owner, on a thread of its own, and neither lock is released before
-//! that removal has ended. The outcome then goes to the callers that wait for it
-//! and the intake is closed. The engine releases the directory itself after a
-//! begun build, whether that build succeeds or fails, so the callers already
-//! connected are answered after the release. Where nothing was begun, or the
-//! build failed on its own, the composer holds the locks until after the close.
-//! A removal that fails is not a clean stop. One that outlives the bound of the
-//! replies answers the callers with a failed stop before it has ended, as an
-//! unwind does. So does anything else that has not ended [`STOP_BOUND`] after T0:
-//! a task of its own gives the callers the outcome then, while the work and the
-//! locks it holds stay where they are. [`WIRE_BOUND`] after T0 no caller is
-//! written to any more, however far its replies got.
+//! by one owner, on a thread of its own. The outcome then goes to the callers
+//! that wait for it and the intake is closed. Both locks are released last:
+//! after the removal, the engine's stop, the close of the intake and a
+//! publication of READY have all ended, however each of them ends. The engine's
+//! stop gives the directory back to the composer for that. A removal that fails
+//! is not a clean stop. One that outlives the bound of the replies answers the
+//! callers with a failed stop before it has ended, as an unwind does. So does
+//! anything else that has not ended [`STOP_BOUND`] after T0: a task of its own
+//! gives the callers the outcome then, while the work and the locks it holds
+//! stay where they are. [`WIRE_BOUND`] after T0 no caller is written to any
+//! more, however far its replies got, and that releases nothing.
 //!
 //! The built runtime decides this start's dispatch state (R44) before preparing
 //! a transport. READY carries the state and its reason. A state that cannot be
@@ -263,6 +262,54 @@ async fn bind(path: &Path) -> Result<(UnixListener, Endpoint)> {
     Ok((listener, endpoint))
 }
 
+/// The composer's share in the custody of both locks, which go with the data
+/// directory. All that has to end before a replacement may open holds a clone:
+/// the supervisor until its intake has closed, the intake tasks themselves,
+/// a removal of the socket and a publication of READY. The last
+/// one to go gives the share up.
+#[derive(Clone)]
+pub(crate) struct Custody(Arc<Mutex<Share>>);
+
+enum Share {
+    /// Until a stop of the engine begins.
+    Own(Arc<DataDir>),
+    /// From then on, where that stop sends the directory once it has ended.
+    /// It is never read: dropping it drops what was sent, and a stop that ends
+    /// later releases by itself.
+    Returned(
+        #[allow(dead_code, reason = "held only for what dropping it releases")]
+        oneshot::Receiver<Arc<DataDir>>,
+    ),
+}
+
+impl Custody {
+    fn new(data: Arc<DataDir>) -> Self {
+        Self(Arc::new(Mutex::new(Share::Own(data))))
+    }
+
+    fn share(&self) -> MutexGuard<'_, Share> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The directory for the build, before any stop of the engine.
+    fn data(&self) -> Arc<DataDir> {
+        match &*self.share() {
+            Share::Own(data) => data.clone(),
+            Share::Returned(_) => unreachable!("no build starts after the engine's stop"),
+        }
+    }
+
+    /// Gives the composer's own share up to the one stop of the engine, which
+    /// is answered with the share and the way to send the directory back.
+    fn hand_to_stop(&self) -> (Arc<DataDir>, oneshot::Sender<Arc<DataDir>>) {
+        let (give_back, returned) = oneshot::channel();
+        match std::mem::replace(&mut *self.share(), Share::Returned(returned)) {
+            Share::Own(data) => (data, give_back),
+            Share::Returned(_) => unreachable!("the engine is stopped once"),
+        }
+    }
+}
+
 /// The bound intake of one start. It is closed once, on every way out.
 struct Bound {
     control: Arc<StopControl>,
@@ -270,9 +317,8 @@ struct Bound {
     endpoint: Arc<Endpoint>,
     serve: Option<Serve>,
     server: Option<Arc<Server>>,
-    /// Held here until the build has returned, or the engine has been given it
-    /// for a begun one. Declared last, so it goes after all the above.
-    directory: Option<Arc<DataDir>>,
+    /// Declared last, so it goes after all the above.
+    custody: Custody,
 }
 
 impl Bound {
@@ -280,7 +326,8 @@ impl Bound {
         let (listener, endpoint) = bind(&front.socket).await?;
         #[cfg(test)]
         let endpoint = control.hooks.gated(endpoint);
-        let intake = Intake::new(front.config, control.clone());
+        let custody = Custody::new(data);
+        let intake = Intake::new(front.config, control.clone(), Some(custody.clone()));
         control.hold(&intake);
         intake.listen(listener);
         tokio::spawn(control.clone().expire());
@@ -290,7 +337,7 @@ impl Bound {
             endpoint: Arc::new(endpoint),
             serve: Some(front.serve),
             server: None,
-            directory: Some(data),
+            custody,
         })
     }
 
@@ -315,7 +362,8 @@ impl Bound {
     }
 
     /// The socket first, then the outcome to the callers that wait for it, then
-    /// the intake. Answers how the removal ended.
+    /// the intake, and this share of the locks last. Answers how the removal
+    /// ended.
     async fn finish(mut self, clean: bool) -> Removal {
         self.end_sessions();
         let first = RemoveFirst::new(&self.endpoint, Box::new(()));
@@ -325,30 +373,43 @@ impl Bound {
             Err(_) => LineEnd::Failed,
         };
         self.control.settle(clean, composition);
+        #[cfg(test)]
+        Hooks::pause(&self.control.hooks.after_outcome, None).await;
         if let Some(intake) = self.intake.take() {
-            // Giving up the close aborts a reply that is still blocked.
-            let _ = timeout(REPLY_BOUND, intake.close()).await;
+            // A reply that is still blocked at the bound is aborted.
+            intake.close_within(REPLY_BOUND).await;
         }
+        #[cfg(test)]
+        Hooks::pause(&self.control.hooks.after_close, None).await;
         removal
+    }
+
+    /// On unwind the outcome does not wait for removal. Custody waits for
+    /// both removal and intake teardown, in either order.
+    fn unwind_close(&mut self) -> Option<impl Future<Output = ()> + use<>> {
+        let intake = self.intake.take()?;
+        self.end_sessions();
+        self.control.settle(false, LineEnd::Failed);
+        release_after_removal(&self.endpoint, Box::new(self.custody.clone()));
+        let close = intake.close_within(REPLY_BOUND);
+        let custody = self.custody.clone();
+        #[cfg(test)]
+        let control = self.control.clone();
+        Some(async move {
+            close.await;
+            #[cfg(test)]
+            Hooks::pause(&control.hooks.after_close, None).await;
+            drop(custody);
+        })
     }
 }
 
 impl Drop for Bound {
-    /// An unwind, or a supervisor dropped with its runtime: `finish` did not
-    /// run.
     fn drop(&mut self) {
-        let Some(intake) = self.intake.take() else {
-            return;
-        };
-        self.end_sessions();
-        // The outcome is not a clean one, so it does not wait for the removal.
-        // The directory does, where it is still held here.
-        self.control.settle(false, LineEnd::Failed);
-        release_after_removal(&self.endpoint, Box::new(self.directory.take()));
-        if let Ok(runtime) = Handle::try_current() {
-            runtime.spawn(async move {
-                let _ = timeout(REPLY_BOUND, intake.close()).await;
-            });
+        if let Some(close) = self.unwind_close()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn(close);
         }
     }
 }
@@ -422,7 +483,12 @@ impl Composition {
         self.transport.as_mut().expect("prepared transport").start();
     }
 
-    async fn shutdown(mut self, admitted: Instant, control: &StopControl) -> StopResult {
+    async fn shutdown(
+        mut self,
+        admitted: Instant,
+        control: &StopControl,
+        custody: &Custody,
+    ) -> StopResult {
         // The ledger is open before a part reports to it.
         control.lock_stop();
         #[cfg(test)]
@@ -430,12 +496,12 @@ impl Composition {
             .reverse_shutdown
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            let outcome = self.join_owner(admitted, control).await;
+            let outcome = self.join_owner(admitted, control, custody).await;
             self.join_transport(control).await;
             return outcome;
         }
         self.join_transport(control).await;
-        self.join_owner(admitted, control).await
+        self.join_owner(admitted, control, custody).await
     }
 
     async fn join_transport(&mut self, control: &StopControl) {
@@ -446,14 +512,23 @@ impl Composition {
         control.ended(Line::Transport);
     }
 
-    async fn join_owner(&mut self, admitted: Instant, control: &StopControl) -> StopResult {
+    async fn join_owner(
+        &mut self,
+        admitted: Instant,
+        control: &StopControl,
+        custody: &Custody,
+    ) -> StopResult {
         control.reached("native owner settlement");
-        // The owner's stop releases the directory: the socket's removal ends
-        // first. `Bound::finish` reads how it ended.
+        // The socket's removal ends before the owner does. `Bound::finish`
+        // reads how it ended.
         let first = RemoveFirst::new(&self.endpoint, Box::new(()));
         let _ = control.remove_endpoint(first).await;
         let owner = self.owner.take().expect("composition owns the runtime");
-        let mut stop = owner.stop_admitted(admitted);
+        // The composer's own share goes before the stop, which then finds only
+        // a foreign one.
+        let (own, give_back) = custody.hand_to_stop();
+        drop(own);
+        let mut stop = owner.stop_admitted_giving_back(admitted, give_back);
         Ok(Some(stop.wait().await.clone()?))
     }
 }
@@ -866,8 +941,12 @@ struct Hooks {
     before_ready: Mutex<Option<Pause>>,
     /// A write to enter through the started runtime, before the ready receipt.
     after_start: Mutex<Option<StartWrite>>,
-    /// Between the engine's stop and the replies and close of the intake.
-    after_release: Mutex<Option<Pause>>,
+    /// Between the engine's stop and the outcome to the intake's callers.
+    after_settlement: Mutex<Option<Pause>>,
+    /// Between that outcome and the close of the intake.
+    after_outcome: Mutex<Option<Pause>>,
+    /// Between the close of the intake and the release of the composer's share.
+    after_close: Mutex<Option<Pause>>,
     /// Put on the socket this start binds.
     removal: Mutex<Option<Arc<RemovalGate>>>,
 }
@@ -1036,7 +1115,7 @@ where
         return certified(Ok(None), removal);
     }
     let handle = Handle::current();
-    let build_data = bound.directory.clone().expect("held until the build ends");
+    let build_data = bound.custody.data();
     let mut begun = tokio::task::spawn_blocking(move || -> Result<(NativeRuntime, bool)> {
         // The build applies the upgrade, so ask before it opens storage.
         let upgraded = NativeRuntime::upgrade_pending(&build_data)?;
@@ -1057,9 +1136,9 @@ where
         Ok(built) => built,
         Err(admitted) => {
             let returned = control.clone();
-            let data = bound.directory.take().expect("held until the build ends");
+            let (data, give_back) = bound.custody.hand_to_stop();
             let remove_first = RemoveFirst::new(&bound.endpoint, Box::new(data.clone()));
-            let mut stop = NativeRuntime::stop_begun_build(data, admitted, async move {
+            let build = async move {
                 // A start stopped during its build decides no dispatch state.
                 let built = begun
                     .await
@@ -1067,11 +1146,13 @@ where
                     .and_then(|built| built)
                     .map(|(owner, _)| owner);
                 returned.build_returned(&built);
-                // The stop releases the directory once this returns. How the
+                // The stop takes the directory on once this returns. How the
                 // removal ended is read by `Bound::finish`.
                 let _ = returned.remove_endpoint(remove_first).await;
                 built
-            });
+            };
+            let mut stop =
+                NativeRuntime::stop_begun_build_giving_back(data, admitted, build, give_back);
             let _ = ready.send(Err(Error::other("native startup stopped during build")));
             let outcome: StopResult = stop
                 .wait()
@@ -1080,7 +1161,7 @@ where
                 .map(Some)
                 .map_err(StopFailure::from);
             #[cfg(test)]
-            Hooks::pause(&control.hooks.after_release, None).await;
+            Hooks::pause(&control.hooks.after_settlement, None).await;
             let removal = bound.finish(clean(&outcome)).await;
             return certified(outcome, removal);
         }
@@ -1088,10 +1169,7 @@ where
     control.look(&mut signals);
     control.build_returned(&built);
     let (owner, upgraded) = match built {
-        Ok(built) => {
-            drop(bound.directory.take());
-            built
-        }
+        Ok(built) => built,
         Err(error) => {
             let failure = StopFailure::Build(error.to_string());
             let _ = ready.send(Err(error));
@@ -1170,7 +1248,7 @@ where
             control.look(&mut signals);
             if control.begin_publication() {
                 let publish = move || publish(dispatch);
-                match publish_ready(&control, &mut signals, publish).await {
+                match publish_ready(&control, &bound.custody, &mut signals, publish).await {
                     Ok(()) => {
                         bound.hand_over(composition.owner());
                         let _ = ready.send(Ok(()));
@@ -1192,9 +1270,9 @@ where
         }
     };
     bound.end_sessions();
-    let outcome = Box::pin(composition.shutdown(admitted, &control)).await;
+    let outcome = Box::pin(composition.shutdown(admitted, &control, &bound.custody)).await;
     #[cfg(test)]
-    Hooks::pause(&control.hooks.after_release, None).await;
+    Hooks::pause(&control.hooks.after_settlement, None).await;
     let removal = bound.finish(clean(&outcome)).await;
     certified(outcome, removal)
 }
@@ -1213,14 +1291,19 @@ impl Drop for Publishing {
 
 /// Publishes READY under the permit already taken. The publication may block on
 /// a stopped terminal or a full pipe, so it has its own thread. It delays
-/// neither T0 nor, past [`PUBLICATION_BOUND`], the stop.
+/// neither T0 nor, past [`PUBLICATION_BOUND`], the stop. It does keep both
+/// locks until it has ended, so that no READY follows their release.
 async fn publish_ready(
     control: &Arc<StopControl>,
+    custody: &Custody,
     signals: &mut impl StopSignals,
     publish: impl FnOnce() -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let running = Publishing(control.clone());
+    let custody = custody.clone();
     let mut publication = tokio::task::spawn_blocking(move || {
+        // Locals go in reverse: the locks after the end of the publication.
+        let _custody = custody;
         let _running = running;
         publish()
     });
@@ -1258,7 +1341,7 @@ mod tests {
         Witness, assert_persisted, contend, held_write, until_entered, witness,
     };
     use crate::start_locks::tests::{Entry, tree};
-    use orch_core::store::{Caller, Principal};
+    use orch_core::store::{Caller, EntityKind, Principal, Storage, StoreError};
     use orch_engine::container::EngineSeams;
     use orch_engine::maintenance::dispatch::DispatchReason;
     use orch_infra::{
@@ -1277,8 +1360,12 @@ mod tests {
     };
     use orch_proto::path::WirePath;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{
+        AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+        DuplexStream, ReadBuf,
+    };
     use tokio::net::UnixStream;
     use tokio::sync::mpsc;
     use tokio::time::sleep;
@@ -2812,45 +2899,212 @@ mod tests {
         fixture.assert_no_socket();
     }
 
-    /// Once the locks are released the old process answers the callers already
-    /// connected and writes nothing: a replacement holds both locks while the
-    /// final reply is still owed, and the whole tree stays as it was to the
-    /// end. Covers a built runtime, a held build that succeeds, one that fails
-    /// and a publication of READY that outlives the stop.
+    /// Holds the next pass of `hook`: the receiver says that it has been
+    /// reached, and the sender lets it go on.
+    fn arm(
+        hook: &Mutex<Option<Pause>>,
+    ) -> (
+        oneshot::Receiver<Option<std::net::SocketAddr>>,
+        oneshot::Sender<()>,
+    ) {
+        let (arrive, arrived) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *hook.lock().expect("supervisor hook") = Some((arrive, resumed));
+        (arrived, resume)
+    }
+
+    fn intake_of(startup: &Startup) -> Arc<Intake> {
+        startup
+            .control
+            .intake
+            .get()
+            .and_then(Weak::upgrade)
+            .expect("the intake of this start")
+    }
+
+    fn admit_stream(
+        intake: &Arc<Intake>,
+        config: &ServerConfig,
+        daemon: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    ) {
+        intake.admit(
+            daemon,
+            Peer {
+                uid: Some(config.euid),
+                pid: None,
+            },
+        );
+    }
+
+    fn dial(startup: &Startup, config: &ServerConfig, buffer: usize) -> BufReader<DuplexStream> {
+        let (client, daemon) = tokio::io::duplex(buffer);
+        admit_stream(&intake_of(startup), config, daemon);
+        BufReader::new(client)
+    }
+
+    /// Stop inside the first backpressured write poll. The acknowledgement
+    /// follows the partial write and keeps the task in that poll even if close
+    /// aborts it or a reply timer becomes ready on another worker.
+    struct HeldReply {
+        stream: DuplexStream,
+        gate: Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    impl AsyncRead for HeldReply {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for HeldReply {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+            if written.is_pending()
+                && let Some((entered, release)) = self.gate.take()
+            {
+                entered.send(()).expect("observe the blocked write");
+                release
+                    .recv_timeout(PROOF_BOUND)
+                    .expect("release the blocked write poll");
+            }
+            written
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
+
+    fn dial_held_reply(
+        intake: &Arc<Intake>,
+        config: &ServerConfig,
+    ) -> (
+        BufReader<DuplexStream>,
+        oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (client, stream) = tokio::io::duplex(8);
+        let (entered, arrival) = oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        admit_stream(
+            intake,
+            config,
+            HeldReply {
+                stream,
+                gate: Some((entered, resume)),
+            },
+        );
+        (BufReader::new(client), arrival, release)
+    }
+
+    async fn read_reply_prefix(
+        client: &mut BufReader<DuplexStream>,
+        blocked: oneshot::Receiver<()>,
+    ) {
+        within(blocked).await.expect("reply write is backpressured");
+        let mut byte = [0];
+        within(client.read_exact(&mut byte))
+            .await
+            .expect("partial reply reached the peer");
+        assert_eq!(byte, [b'{'], "each handshake reply is a JSON object");
+    }
+
+    async fn wait_for_later_observer(control: &StopControl) {
+        within(async {
+            while control.observers().later.receiver_count() == 0 {
+                sleep(POLL).await;
+            }
+        })
+        .await;
+    }
+
+    /// What is left of a stream that has ended already, in one look: a writer
+    /// that is still there would leave it pending. For a stream of [`dial`].
+    async fn ended_now(client: &mut BufReader<tokio::io::DuplexStream>) -> Vec<u8> {
+        let mut sent = Vec::new();
+        {
+            let mut read = pin!(tokio::task::coop::unconstrained(
+                client.read_to_end(&mut sent)
+            ));
+            let end = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+            assert!(
+                matches!(end, Poll::Ready(Ok(_))),
+                "a writer of the intake is still there"
+            );
+        }
+        sent
+    }
+
+    /// Both locks are released last. While the final reply is owed, and after
+    /// it has been given, each lock refuses a replacement: it opens only once
+    /// the intake has closed and a publication of READY that still runs has
+    /// ended. Nothing of the old start writes after that. Covers a built
+    /// runtime, a held build that succeeds, one that fails, and a publication
+    /// of READY that outlives the stop and then returns or panics.
     #[tokio::test]
-    async fn nothing_is_written_once_the_locks_are_released() {
+    async fn a_replacement_is_refused_while_a_reply_is_owed() {
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Way {
             Ready,
             HeldBuild,
             FailedHeldBuild,
             DetachedPublication,
+            PanickedPublication,
         }
         for way in [
             Way::Ready,
             Way::HeldBuild,
             Way::FailedHeldBuild,
             Way::DetachedPublication,
+            Way::PanickedPublication,
         ] {
+            let held_build = matches!(way, Way::HeldBuild | Way::FailedHeldBuild);
+            let detached = matches!(way, Way::DetachedPublication | Way::PanickedPublication);
             let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
             let project = fixture.project.clone();
             let (reached, build_reached) = oneshot::channel();
             let (open, opened) = oneshot::channel::<()>();
             let (entered, publishing) = oneshot::channel();
             let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+            // What a publication that outlived the stop still does.
+            let late = fixture.root().join("published-late");
+            let effect = late.clone();
+            let published = Arc::new(AtomicUsize::new(0));
+            let count = published.clone();
             let publish = move |_: StartupDispatch| {
+                count.fetch_add(1, Ordering::SeqCst);
                 entered.send(()).expect("report the publication");
-                if way == Way::DetachedPublication {
+                if detached {
                     blocked
                         .recv_timeout(STOP_BOUND + PROOF_BOUND)
                         .expect("the test releases the publication");
+                    std::fs::write(&effect, b"invented").expect("the late effect");
+                    assert!(
+                        way != Way::PanickedPublication,
+                        "invented publication panic"
+                    );
                 }
                 Ok(())
             };
             let control = Arc::new(StopControl::new());
-            let (arrive, arrival) = oneshot::channel();
-            let (resume, resumed) = oneshot::channel();
-            *control.hooks.after_release.lock().expect("release hook") = Some((arrive, resumed));
+            let (settled, settlement_end) = arm(&control.hooks.after_settlement);
+            let (closed, close_end) = arm(&control.hooks.after_close);
             let mut startup = Startup::begin(
                 control,
                 fixture.locks(),
@@ -2871,7 +3125,7 @@ mod tests {
             );
             within(build_reached).await.expect("the build began");
             let mut open = Some(open);
-            if !matches!(way, Way::HeldBuild | Way::FailedHeldBuild) {
+            if !held_build {
                 let open = open.take().expect("the build gate");
                 open.send(()).expect("let the build end");
                 within(publishing).await.expect("the publication began");
@@ -2880,21 +3134,21 @@ mod tests {
                 within(startup.wait_ready()).await.expect("READY");
             }
             let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
-            if way != Way::DetachedPublication {
+            if !detached {
                 assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
             }
             if let Some(open) = open {
                 open.send(()).expect("the build is still owned");
             }
-            within(arrival).await.expect("the engine's stop ended");
 
-            // Taking both locks panics if the old start still holds one.
-            let replacement = fixture.locks();
+            // The engine's stop has ended and the outcome is not given yet.
+            within(settled).await.expect("the engine's stop ended");
             fixture.assert_no_socket();
-            let before = tree(fixture.root());
             assert!(quiet(&mut stop).await, "{way:?}: the final reply is owed");
-            resume.send(()).expect("the supervisor waits");
-            let incomplete = matches!(way, Way::FailedHeldBuild | Way::DetachedPublication);
+            fixture.assert_both_held(&legacy_before).await;
+            settlement_end.send(()).expect("the supervisor waits");
+
+            let incomplete = way == Way::FailedHeldBuild || detached;
             match reply(&mut stop).await {
                 Reply::Welcome(welcome) => {
                     assert!(!incomplete, "{way:?}: {welcome:?}");
@@ -2906,6 +3160,12 @@ mod tests {
                 }
             }
             assert!(rest(&mut stop).await.is_empty());
+
+            // Given and closed, and still the old start's.
+            within(closed).await.expect("the intake closed");
+            fixture.assert_both_held(&legacy_before).await;
+            close_end.send(()).expect("the supervisor waits");
+
             let outcome = within(startup.wait_stopped()).await;
             if way == Way::FailedHeldBuild {
                 assert!(
@@ -2915,18 +3175,303 @@ mod tests {
             } else {
                 assert_clean(outcome);
             }
-            if way == Way::DetachedPublication {
+            if detached {
+                // Stopped and answered: the publication alone keeps both locks.
+                fixture.assert_both_held(&legacy_before).await;
+                assert!(!late.try_exists().expect("the late effect"));
                 unblock.send(()).expect("the publication is still blocked");
+            }
+            fixture.released().await;
+            // What the publication did, it did before the release.
+            assert_eq!(late.try_exists().expect("the late effect"), detached);
+            assert_eq!(
+                published.load(Ordering::SeqCst),
+                usize::from(!held_build),
+                "{way:?}"
+            );
+
+            let replacement = fixture.locks();
+            let before = tree(fixture.root());
+            sleep(QUIET).await;
+            assert_eq!(tree(fixture.root()), before, "{way:?}");
+            fixture.assert_no_socket();
+            drop(replacement);
+        }
+    }
+
+    /// One custody from the entered write to the release: the write, the owed
+    /// outcome and the close of the intake each keep both locks, the native one
+    /// goes first, and what a replacement then reads is what the write left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn both_locks_cover_settlement_reply_and_intake_close() {
+        for commit in [true, false] {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let mut locks = fixture.locks();
+            let release = witness(&mut locks.data);
+            let (mut held, end_write) = held_write();
+            if !commit {
+                let entered = held.work;
+                held.work = Box::new(move |unit| {
+                    entered(unit)?;
+                    Err(StoreError::Backend(Error::other("invented rollback")))
+                });
+            }
+            let (mut startup, open) = fixture.start_gated(locks);
+            let control = startup.control.clone();
+            *control.hooks.after_start.lock().expect("write hook") = Some((caller(), held));
+            let (settled, settlement_end) = arm(&control.hooks.after_settlement);
+            let (answered, outcome_end) = arm(&control.hooks.after_outcome);
+            let (closed, close_end) = arm(&control.hooks.after_close);
+            open.send(()).expect("let the build run");
+            within(startup.wait_ready())
+                .await
+                .expect("READY with an entered write");
+            fixture.listener_published().await;
+
+            let config = fixture.config();
+            let mut stop = connect(&fixture, Some(stop_hello(&config))).await;
+            assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+            // A later caller, owed only the final reply, over a narrow stream.
+            let (mut slow, reply_blocked, release_reply) =
+                dial_held_reply(&intake_of(&startup), &config);
+            send_hello(&mut slow, stop_hello(&config)).await;
+            wait_for_later_observer(&startup.control).await;
+
+            settlement_reached(&startup.control).await;
+            pending(startup.wait_stopped()).await;
+            assert!(quiet(&mut stop).await, "no outcome over an entered write");
+            fixture.assert_both_held(&legacy_before).await;
+            end_write.send(()).expect("the write is still held");
+
+            within(settled).await.expect("the engine's stop ended");
+            assert!(quiet(&mut stop).await, "the final reply is owed");
+            fixture.assert_both_held(&legacy_before).await;
+            settlement_end.send(()).expect("the supervisor waits");
+
+            within(answered).await.expect("the outcome is fixed");
+            read_reply_prefix(&mut slow, reply_blocked).await;
+            fixture.assert_held();
+            assert_eq!(stop_state(&mut stop).await, Some(StopState::Completed));
+            assert!(rest(&mut stop).await.is_empty());
+            fixture.assert_both_held(&legacy_before).await;
+            outcome_end.send(()).expect("the supervisor waits");
+            release_reply
+                .send(())
+                .expect("the final reply is still held");
+
+            within(closed).await.expect("the intake closed");
+            assert!(!ended_now(&mut slow).await.contains(&b'\n'));
+            fixture.assert_both_held(&legacy_before).await;
+            close_end.send(()).expect("the supervisor waits");
+
+            // The supervisor drops the last share, so it waits in the witness.
+            release
+                .ordered_release(
+                    fixture.root(),
+                    &fixture.project,
+                    &fixture.lock_file(),
+                    &legacy_before,
+                )
+                .await;
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.assert_no_socket();
+            let data = fixture.locks().data;
+            if commit {
+                assert_persisted(data, caller()).await;
+            } else {
+                let reopened = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                    .expect("reopen the settled native database");
+                let snapshot = reopened.read(caller()).await.expect("read after reopen");
+                let row = snapshot
+                    .get(EntityKind::Context, "lock-lifetime")
+                    .await
+                    .expect("look up the write rolled back before shutdown");
+                assert!(row.is_none(), "the rolled back write left a row");
+                drop(snapshot);
+                reopened.close().await.expect("close the reopened database");
+            }
+        }
+    }
+
+    /// An unwind owes two things before a release, the removal of the socket
+    /// and the close of the intake. Either one alone releases nothing, in
+    /// either order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unwind_waits_for_removal_and_intake_in_either_completion_order() {
+        /// How long the retained locks are watched.
+        const HELD_WINDOW: Duration = Duration::from_secs(1);
+        for removal_first in [true, false] {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let control = Arc::new(StopControl::new());
+            let (arrived, release_removal) = held_removal(&control);
+            let (closed, close_end) = arm(&control.hooks.after_close);
+            let (entered, entry) = oneshot::channel();
+            let (unwind, unwound) = std::sync::mpsc::channel::<()>();
+            let mut front = fixture.front();
+            front.serve = Box::new(move |_: &NativeRuntime| -> Option<Arc<Server>> {
+                entered.send(()).expect("report the session layer");
+                let _ = unwound.recv_timeout(PROOF_BOUND);
+                panic!("invented session layer panic")
+            });
+            let project = fixture.project.clone();
+            let mut startup = Startup::begin(
+                control,
+                fixture.locks(),
+                fixture.listener(),
+                front,
+                injected().1,
+                |_| Ok(()),
+                move |data| build(project, data, false),
+            );
+            within(entry).await.expect("the session layer is asked for");
+            let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+            assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+
+            unwind.send(()).expect("the session layer waits");
+            within(arrived).await.expect("the removal is held");
+            assert_stop_failed(reply(&mut stop).await);
+            within(closed).await.expect("the intake closed");
+            fixture.assert_both_held(&legacy_before).await;
+
+            let close_left = if removal_first {
+                release_removal.send(()).expect("the removal is held");
                 within(async {
-                    while startup.control.publishing.load(Ordering::SeqCst) {
+                    while fixture.socket().try_exists().expect("the socket path") {
                         sleep(POLL).await;
                     }
                 })
                 .await;
+                Some(close_end)
+            } else {
+                close_end.send(()).expect("the close waits");
+                None
+            };
+            assert!(
+                timeout(HELD_WINDOW, fixture.released()).await.is_err(),
+                "removal first {removal_first}: released with one obligation left"
+            );
+            fixture.assert_both_held(&legacy_before).await;
+            match close_left {
+                Some(close_end) => close_end.send(()).expect("the close waits"),
+                None => release_removal.send(()).expect("the removal is held"),
             }
-            assert_eq!(tree(fixture.root()), before, "{way:?}");
-            drop(replacement);
+
+            fixture.released().await;
+            fixture.assert_no_socket();
+            contend(&fixture.project, "legacy-free").await;
+            contend(fixture.root(), "native-free").await;
+            assert!(matches!(
+                within(startup.wait_stopped()).await,
+                Err(StopFailure::Supervisor(_))
+            ));
         }
+    }
+
+    /// The close owner can vanish while a writer is in its last poll. Run
+    /// both the normal close and the unwind close destroyed before first poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_intake_close_keeps_both_locks_through_the_last_writer_poll() {
+        for unwind in [false, true] {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let control = Arc::new(StopControl::new());
+            let mut bound = Bound::open(fixture.front(), control, Arc::new(fixture.locks().data))
+                .await
+                .expect("bind the fixture intake");
+            let intake = bound.intake.as_ref().expect("the bound intake").clone();
+            let (mut refused, blocked, release) = dial_held_reply(&intake, &fixture.config());
+            within(refused.write_all(b"not a hello\n"))
+                .await
+                .expect("send the bad frame");
+            read_reply_prefix(&mut refused, blocked).await;
+
+            if unwind {
+                let first = RemoveFirst::new(&bound.endpoint, Box::new(()));
+                within(bound.control.remove_endpoint(first))
+                    .await
+                    .expect("finish removal before isolating the unwind close");
+                let close = bound.unwind_close().expect("cut the intake on unwind");
+                drop(close);
+                drop(bound);
+            } else {
+                let finish = tokio::spawn(bound.finish(true));
+                within(intake.wait_closed()).await;
+                finish.abort();
+                assert!(
+                    within(finish)
+                        .await
+                        .expect_err("finish was cancelled")
+                        .is_cancelled()
+                );
+            }
+            within(intake.wait_closed()).await;
+            fixture.assert_no_socket();
+            fixture.assert_both_held(&legacy_before).await;
+            release.send(()).expect("finish the last writer poll");
+            fixture.released().await;
+            assert!(!ended_now(&mut refused).await.contains(&b'\n'));
+            fixture.assert_no_socket();
+            drop(fixture.locks());
+            drop(intake);
+        }
+    }
+
+    /// Every writer the intake owns has ended when the locks are free. The
+    /// final reply and the refusal both reached backpressure, and the other
+    /// two clients registered as waiting and silent before Stop was admitted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn intake_cutoff_terminates_every_old_writer_before_unlock() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let legacy_before = fixture.legacy_lock();
+        let (start, release) = held(&fixture).await;
+        let mut startup = start.startup;
+        let config = fixture.config();
+        let intake = intake_of(&startup);
+        let mut session = dial(&startup, &config, 1024);
+        send_hello(&mut session, session_hello(&config)).await;
+        within(async {
+            while intake.registrations() != (0, 1) {
+                sleep(POLL).await;
+            }
+        })
+        .await;
+        let (mut refused, refusal_blocked, release_refusal) = dial_held_reply(&intake, &config);
+        within(refused.write_all(b"not a hello\n"))
+            .await
+            .expect("send the bad frame");
+        read_reply_prefix(&mut refused, refusal_blocked).await;
+        let mut silent = dial(&startup, &config, 1024);
+        assert_eq!(
+            intake.registrations(),
+            (1, 1),
+            "silent and waiting registrations"
+        );
+
+        let mut first = connect(&fixture, Some(stop_hello(&config))).await;
+        assert_eq!(stop_state(&mut first).await, Some(StopState::Accepted));
+        let (mut slow, reply_blocked, release_reply) = dial_held_reply(&intake, &config);
+        send_hello(&mut slow, stop_hello(&config)).await;
+        wait_for_later_observer(&startup.control).await;
+        release.send(()).expect("the build is still owned");
+        read_reply_prefix(&mut slow, reply_blocked).await;
+        within(intake.wait_closed()).await;
+        fixture.assert_both_held(&legacy_before).await;
+        release_refusal.send(()).expect("finish the refusal poll");
+        release_reply.send(()).expect("finish the final reply poll");
+        drop(intake);
+
+        fixture.released().await;
+        assert!(
+            !ended_now(&mut slow).await.contains(&b'\n'),
+            "the final reply was completed"
+        );
+        assert!(!ended_now(&mut refused).await.contains(&b'\n'));
+        assert!(ended_now(&mut session).await.is_empty());
+        assert!(ended_now(&mut silent).await.is_empty());
+        fixture.assert_no_socket();
+        assert_clean(within(startup.wait_stopped()).await);
     }
 
     /// The expired held build: the engine's stop gives up at its bound, the
@@ -2948,6 +3493,7 @@ mod tests {
         });
         let control = Arc::new(StopControl::new());
         *control.hooks.removal.lock().expect("removal hook") = Some(gate.clone());
+        let (closed, close_end) = arm(&control.hooks.after_close);
         let project = fixture.project.clone();
         let (reached, build_reached) = oneshot::channel();
         let (open, opened) = oneshot::channel::<()>();
@@ -3005,6 +3551,15 @@ mod tests {
         assert!(fixture.socket().try_exists().expect("the socket path"));
 
         release_removal.send(()).expect("the removal is held");
+        // The removal and the begun build have ended: the intake's close and
+        // the composer's share still keep both locks.
+        within(closed).await.expect("the intake closed");
+        assert!(
+            timeout(HELD_WINDOW, fixture.released()).await.is_err(),
+            "the engine released a directory it was to give back"
+        );
+        fixture.assert_both_held(&legacy_before).await;
+        close_end.send(()).expect("the supervisor waits");
         fixture.released().await;
         fixture.assert_no_socket();
         contend(&fixture.project, "legacy-free").await;
@@ -3094,7 +3649,7 @@ mod tests {
         let fixture = Fixture::new();
         let config = fixture.config();
         let control = Arc::new(StopControl::new());
-        let intake = Intake::new(config.clone(), control.clone());
+        let intake = Intake::new(config.clone(), control.clone(), None);
         control.hold(&intake);
         tokio::spawn(control.clone().expire());
         // As `publish_ready` marks a publication that is running.

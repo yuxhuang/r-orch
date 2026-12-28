@@ -27,16 +27,12 @@
 //! Owed by the composer before first use: a bound on refusals and handovers
 //! that does not depend on Stop.
 //!
-//! On every way out the composer ends the removal of the endpoint before either
-//! lock is released. After a begun build the engine releases them in its own
-//! stop, also when that build fails, so the order there is: the endpoint
-//! removed, the locks released, the outcome published where a reply is owed (to
-//! callers already connected) and [`Intake::close`]. From that release the
-//! process only answers those callers and writes no state. Where nothing was
-//! begun, or the build failed on its own, the composer holds the locks itself
-//! and releases them after the close. While a removal is still running past the
-//! bound of the replies, or anything else past the stop's bound from T0, the
-//! callers are told that the stop failed, and the locks stay held.
+//! On every way out the composer releases both locks last: the endpoint
+//! removed and the engine's stop ended, the outcome published where a reply is
+//! owed (to callers already connected), then [`Intake::close_within`], and only
+//! then the release. While a removal is still running past the bound of the
+//! replies, or anything else past the stop's bound from T0, the callers are
+//! told that the stop failed, and the locks stay held.
 
 #![allow(
     dead_code,
@@ -47,6 +43,7 @@ use super::{
     Peer, Server, ServerConfig, TrackerToken, bounded, codec_category, lock, reply_frame,
     until_set, wire_path,
 };
+use crate::composition::Custody;
 use crate::listener::peer_of;
 use orch_proto::frame::limits;
 use orch_proto::handshake::{
@@ -128,6 +125,15 @@ struct State {
     /// Sessions that await READY. Dropping a sender closes its connection.
     waiting: BTreeMap<u64, oneshot::Sender<TrackerToken>>,
     tasks: JoinSet<()>,
+    custody: Option<Custody>,
+}
+
+// The tuple drops the listener or stream future first even if Tokio cancels
+// before the first poll. Once polled, the awaited future drops before custody.
+async fn under_custody(work: (impl Future<Output = ()>, Option<Custody>)) {
+    let (task, custody) = work;
+    task.await;
+    drop(custody);
 }
 
 pub(crate) struct Intake {
@@ -145,11 +151,18 @@ pub(crate) struct Intake {
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 impl Intake {
-    pub(crate) fn new(config: ServerConfig, admission: Arc<dyn StopAdmission>) -> Arc<Self> {
+    pub(crate) fn new(
+        config: ServerConfig,
+        admission: Arc<dyn StopAdmission>,
+        custody: Option<Custody>,
+    ) -> Arc<Self> {
         Arc::new(Intake {
             config,
             admission,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                custody,
+                ..State::default()
+            }),
             closed: watch::channel(false).0,
             #[cfg(test)]
             before_claim: Mutex::default(),
@@ -160,7 +173,12 @@ impl Intake {
     pub(crate) fn listen(self: &Arc<Self>, listener: UnixListener) {
         let intake = Arc::clone(self);
         let mut closed = self.closed.subscribe();
-        lock(&self.state).tasks.spawn(async move {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return;
+        }
+        let custody = state.custody.clone();
+        let accept = async move {
             loop {
                 tokio::select! {
                     biased;
@@ -178,7 +196,8 @@ impl Intake {
                     },
                 }
             }
-        });
+        };
+        state.tasks.spawn(under_custody((accept, custody)));
     }
 
     /// Mount one connection. The kernel peer uid is checked before any byte
@@ -203,9 +222,9 @@ impl Intake {
         let (place, evicted) = oneshot::channel();
         state.places.insert(id, place);
         while state.tasks.try_join_next().is_some() {}
-        state
-            .tasks
-            .spawn(Arc::clone(self).first_frame(id, stream, peer, evicted));
+        let task = Arc::clone(self).first_frame(id, stream, peer, evicted);
+        let custody = state.custody.clone();
+        state.tasks.spawn(under_custody((task, custody)));
     }
 
     /// A Stop is admitted, whatever its source: nobody gets a session.
@@ -240,16 +259,38 @@ impl Intake {
     /// observers. A caller of a Stop settled before this call still gets its
     /// reply; an outcome published later reaches nobody.
     pub(crate) async fn close(&self) {
-        let mut tasks = {
+        let mut tasks = self.cut();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// [`Self::close`], but what has not ended within `bound` is aborted and
+    /// joined. On return no task of the intake is left, so nothing of it writes
+    /// to a connection or listens any more.
+    /// The cut is synchronous so dropping an unpolled close still aborts all
+    /// tasks. Each task holds custody until its listener or stream is dropped.
+    pub(crate) fn close_within(&self, bound: Duration) -> impl Future<Output = ()> + use<> {
+        let mut tasks = self.cut();
+        async move {
+            let ended = timeout(bound, async { while tasks.join_next().await.is_some() {} }).await;
+            if ended.is_err() {
+                tasks.shutdown().await;
+            }
+        }
+    }
+
+    /// Admits nothing more and tells every task to end. The caller joins them.
+    fn cut(&self) -> JoinSet<()> {
+        let tasks = {
             let mut state = lock(&self.state);
             state.closed = true;
             state.phase = Phase::Stopped;
             state.places.clear();
             state.waiting.clear();
+            state.custody = None;
             std::mem::take(&mut state.tasks)
         };
         self.closed.send_replace(true);
-        while tasks.join_next().await.is_some() {}
+        tasks
     }
 
     async fn first_frame<S>(
@@ -478,6 +519,17 @@ impl Intake {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn registrations(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        (state.places.len(), state.waiting.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_closed(&self) {
+        until_set(&mut self.closed.subscribe()).await;
+    }
+
     /// Holds the next whole first frame, read and not yet claimed: the receiver
     /// says that it has been read, and the sender lets the claim happen.
     #[cfg(test)]
@@ -666,7 +718,7 @@ mod tests {
 
     fn intake_with(composer: Composer) -> (Arc<Intake>, Arc<Composer>) {
         let composer = Arc::new(composer);
-        (Intake::new(config(), composer.clone()), composer)
+        (Intake::new(config(), composer.clone(), None), composer)
     }
 
     fn intake() -> (Arc<Intake>, Arc<Composer>) {
@@ -1107,6 +1159,38 @@ mod tests {
         assert_eq!(composer.admissions(), 1);
     }
 
+    /// A reply that is still being written when the bound of the close ends:
+    /// its task has ended, and so dropped the connection, by the time the call
+    /// returns. The one look below yields to no task, so an aborted writer that
+    /// had not yet ended would leave it pending.
+    #[tokio::test]
+    async fn close_within_ends_a_blocked_writer_before_it_returns() {
+        let (intake, composer) = intake();
+        let mut client = connect_as(&intake, owner(), 8);
+        send(&mut client, stop_hello(PROJECT)).await;
+        composer.accept();
+        let mut begun = [0u8; 1];
+        timeout(BOUND, client.read_exact(&mut begun))
+            .await
+            .expect("`Accepted` is being written")
+            .expect("its first byte");
+
+        intake.close_within(Duration::from_millis(10)).await;
+
+        let mut sent = Vec::new();
+        let mut read = std::pin::pin!(tokio::task::coop::unconstrained(
+            client.read_to_end(&mut sent)
+        ));
+        let end = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
+        })
+        .await;
+        assert!(
+            matches!(end, std::task::Poll::Ready(Ok(_))),
+            "a writer of the intake is still there"
+        );
+    }
+
     /// A caller that holds its writer up, and a Stop accepted just before the
     /// cutoff: the connection it is left with, and the cutoff.
     async fn accepted_near_the_cutoff(
@@ -1390,7 +1474,7 @@ mod tests {
         let daemon = start(false, None).await;
         let server = server(&daemon);
         let composer = Arc::new(Composer::default());
-        let intake = Intake::new(server.config.clone(), composer);
+        let intake = Intake::new(server.config.clone(), composer, None);
         let project = server.config.project_id;
 
         // One sends a request ahead, one sends more than is read ahead. No
@@ -1464,7 +1548,7 @@ mod tests {
         let daemon = start(false, None).await;
         let server = server(&daemon);
         let composer = Arc::new(Composer::default());
-        let intake = Intake::new(server.config.clone(), composer.clone());
+        let intake = Intake::new(server.config.clone(), composer.clone(), None);
         let project = server.config.project_id;
         let mut waiting = connect(&intake);
         send(&mut waiting, session_hello(project)).await;

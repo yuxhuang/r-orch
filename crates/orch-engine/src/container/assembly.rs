@@ -565,7 +565,9 @@ pub struct NativeStopError {
     /// A prune drain or storage close error, loss of the stop driver, a failed
     /// begun build, or, at the stop's bound, what the stop still waits for.
     pub storage: Option<String>,
-    /// Whether the stop proved it released the data directory lock.
+    /// Whether the stop proved that it left no other owner of the data
+    /// directory: the lock is released, or, where the caller asked for the
+    /// directory, that caller now has the only share.
     pub directory_free: bool,
 }
 
@@ -661,6 +663,39 @@ async fn bounded_stop(
     }
 }
 
+/// The stop's share of the data directory, and where its caller wants it sent.
+/// Without a caller to send it to, dropping the share releases it. With one, the
+/// share is sent however the stop ends, a panic included, so that the lock
+/// stays until that caller lets go as well.
+struct StopDirectory {
+    data: Option<Arc<DataDir>>,
+    give_back: Option<oneshot::Sender<Arc<DataDir>>>,
+}
+
+impl StopDirectory {
+    /// Ends the share: whether no other owner was found.
+    fn end(mut self) -> bool {
+        let Some(data) = self.data.take() else {
+            return false;
+        };
+        let (data, alone) = match Arc::try_unwrap(data) {
+            Ok(data) => (Arc::new(data), true),
+            Err(shared) => (shared, false),
+        };
+        self.data = Some(data);
+        alone
+    }
+}
+
+impl Drop for StopDirectory {
+    fn drop(&mut self) {
+        if let (Some(data), Some(give_back)) = (self.data.take(), self.give_back.take()) {
+            // A receiver that is gone drops it here, which releases it.
+            let _ = give_back.send(data);
+        }
+    }
+}
+
 /// A receipt for the owned native stop. Dropping it leaves the stop running.
 #[must_use]
 pub struct NativeStop {
@@ -682,9 +717,9 @@ impl NativeStop {
         }
     }
 
-    /// Wait for settlement, worker joins and directory release, or for the
-    /// stop's bound. An interrupted wait can be retried. Every completed wait
-    /// returns the same outcome.
+    /// Wait for settlement, worker joins and directory release or return, or
+    /// for the stop's bound. An interrupted wait can be retried. Every
+    /// completed wait returns the same outcome.
     pub async fn wait(&mut self) -> &std::result::Result<NativeShutdown, NativeStopError> {
         if self.outcome.is_none() {
             self.outcome = Some(
@@ -1525,10 +1560,33 @@ impl NativeRuntime {
     /// keeps the data directory. A retained directory owner is reported as an
     /// error.
     pub fn stop_admitted(self, admitted: tokio::time::Instant) -> NativeStop {
+        self.start_stop(admitted, None)
+    }
+
+    /// [`Self::stop_admitted`] for a caller that keeps both locks past the
+    /// stop. The stop does not release the data directory: once it has ended,
+    /// which can be long after its bound, it sends the directory through
+    /// `give_back`, and the lock stays until the receiver is dropped too. The
+    /// caller drops its own share before this call, so that
+    /// [`NativeStopError::directory_free`] speaks of the other owners. Where
+    /// one was found, what is sent is shared with it.
+    pub fn stop_admitted_giving_back(
+        self,
+        admitted: tokio::time::Instant,
+        give_back: oneshot::Sender<Arc<DataDir>>,
+    ) -> NativeStop {
+        self.start_stop(admitted, Some(give_back))
+    }
+
+    fn start_stop(
+        self,
+        admitted: tokio::time::Instant,
+        give_back: Option<oneshot::Sender<Arc<DataDir>>>,
+    ) -> NativeStop {
         self.seal_stop(admitted);
         let progress = Arc::new(StopProgress::default());
         // Boxed, here and after a begun build: the whole stop is a large future.
-        let settlement = Box::pin(self.join_stop(admitted, progress.clone()));
+        let settlement = Box::pin(self.join_stop(admitted, progress.clone(), give_back));
         NativeStop::start(settlement, progress, admitted)
     }
 
@@ -1544,20 +1602,53 @@ impl NativeRuntime {
     where
         B: Future<Output = Result<Self>> + Send + 'static,
     {
+        Self::start_begun_stop(data, admitted, build, None)
+    }
+
+    /// [`Self::stop_begun_build`] for a caller that keeps both locks past the
+    /// stop, as [`Self::stop_admitted_giving_back`] does. `data` is the
+    /// caller's own share, which it hands to the stop here.
+    pub fn stop_begun_build_giving_back<B>(
+        data: Arc<DataDir>,
+        admitted: tokio::time::Instant,
+        build: B,
+        give_back: oneshot::Sender<Arc<DataDir>>,
+    ) -> NativeStop
+    where
+        B: Future<Output = Result<Self>> + Send + 'static,
+    {
+        Self::start_begun_stop(data, admitted, build, Some(give_back))
+    }
+
+    fn start_begun_stop<B>(
+        data: Arc<DataDir>,
+        admitted: tokio::time::Instant,
+        build: B,
+        give_back: Option<oneshot::Sender<Arc<DataDir>>>,
+    ) -> NativeStop
+    where
+        B: Future<Output = Result<Self>> + Send + 'static,
+    {
         let progress = Arc::new(StopProgress::default());
         progress.reached("the begun build");
         let reached = progress.clone();
+        let mut directory = StopDirectory {
+            data: Some(data),
+            give_back,
+        };
         let settlement = async move {
             match build.await {
                 Ok(runtime) => {
-                    drop(data);
+                    // The runtime has its own share; the stop takes that one.
+                    let give_back = directory.give_back.take();
+                    drop(directory);
                     runtime.seal_stop(admitted);
-                    Box::pin(runtime.join_stop(admitted, reached)).await
+                    Box::pin(runtime.join_stop(admitted, reached, give_back)).await
                 }
                 Err(error) => NativeStopError::outcome(
                     None,
                     Some(format!("the begun build failed: {error}")),
-                    Arc::try_unwrap(data).is_ok(),
+                    directory.end(),
                 ),
             }
         };
@@ -1595,6 +1686,7 @@ impl NativeRuntime {
         self,
         admitted: tokio::time::Instant,
         progress: Arc<StopProgress>,
+        give_back: Option<oneshot::Sender<Arc<DataDir>>>,
     ) -> std::result::Result<NativeShutdown, NativeStopError> {
         let Self {
             inner,
@@ -1602,9 +1694,13 @@ impl NativeRuntime {
         } = self;
         // Nothing else sets it in a stop.
         let _ = progress.storage.set(Arc::downgrade(&inner.storage));
-        // Keep the directory through every join, then release it on this task
-        // before reporting success. Reading the strong count cannot prove that.
-        let directory = inner.directory.upgrade();
+        // Keep the directory through every join, then release or return it on
+        // this task before reporting success. Reading the strong count cannot
+        // prove that no other owner is left.
+        let directory = StopDirectory {
+            data: inner.directory.upgrade(),
+            give_back,
+        };
         let drain_by = admitted + STOP_DRAIN;
         let (settled, prune) = {
             let owners = async {
@@ -1661,9 +1757,7 @@ impl NativeRuntime {
         let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
         while reads.join_next().await.is_some() {}
         drop(inner);
-        let directory_free = directory
-            .and_then(|data| Arc::try_unwrap(data).ok())
-            .is_some();
+        let directory_free = directory.end();
         NativeStopError::outcome(settled, storage, directory_free)
     }
 }

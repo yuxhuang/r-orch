@@ -495,6 +495,53 @@ async fn retained_data_guard_reports_incomplete_stop_until_released() {
     fixture.assert_immediate_reopen().await;
 }
 
+/// A caller that keeps both locks past the stop gives its own share up and
+/// gets the directory back. A guard somebody else retains is still reported.
+#[tokio::test]
+async fn a_caller_given_the_directory_back_is_told_of_a_retained_guard() {
+    for retained in [false, true] {
+        let fixture = Fixture::new().await;
+        let spare = fixture.data_lock();
+        let Joined {
+            transport,
+            owner,
+            legacy_guard,
+        } = fixture.start(fixture.legacy_guard(), spare.clone()).await;
+        let spare = retained.then_some(spare);
+        within("transport shutdown", transport.shutdown()).await;
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = owner.stop_admitted_giving_back(tokio::time::Instant::now(), give_back);
+        match within("stop", stop.wait()).await {
+            Ok(report) => assert!(!retained && report.failed == 0, "{report:?}"),
+            Err(error) => assert!(
+                retained
+                    && !error.directory_free
+                    && error.settled.is_some()
+                    && error.storage.is_none(),
+                "{error}"
+            ),
+        }
+        let returned = within("the directory back", returned)
+            .await
+            .expect("the stop sends the directory back");
+        assert!(matches!(
+            DataDir::acquire(&fixture.data, &contender()),
+            Err(DataDirError::Held(_))
+        ));
+        fixture.assert_legacy_held();
+        drop(returned);
+        if let Some(spare) = spare {
+            assert!(matches!(
+                DataDir::acquire(&fixture.data, &contender()),
+                Err(DataDirError::Held(_))
+            ));
+            drop(spare);
+        }
+        drop(legacy_guard);
+        fixture.assert_immediate_reopen().await;
+    }
+}
+
 /// Covers a lost read reply, cancellation and retry of the stop wait, callback
 /// settlement and eventual reacquisition.
 ///

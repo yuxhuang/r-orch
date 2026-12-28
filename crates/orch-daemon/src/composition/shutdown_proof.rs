@@ -652,7 +652,9 @@ fn assert_clean_stop(outcome: &StopResult) {
 }
 
 // The paired cases below differ only in whether the test keeps the directory or
-// only watches it. Both take it from the composer's own build seam.
+// only watches it. Both take it from the composer's own build seam. The
+// composer's own share outlives the engine's stop too, until the intake has
+// closed; the stop finds only the foreign one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_extra_directory_owner_after_settlement_keeps_both_locks_until_it_drops() {
     let fixture = Invented::new();

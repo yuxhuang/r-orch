@@ -309,89 +309,181 @@ fn native_stop_refuses_queued_writes_even_when_its_timer_cannot_run() {
 #[test]
 fn a_begun_build_past_the_stop_bound_is_incomplete_and_keeps_the_lock() {
     within_bound(EXPORT_BOUND, || async {
-        let root = tempfile::tempdir().expect("create the invented project");
-        std::fs::create_dir(root.path().join(".orchestry"))
-            .expect("create the invented project metadata");
-        let path = root.path().join("data");
-        let data = Arc::new(
-            DataDir::acquire(&path, &tests::holder()).expect("lock the invented data directory"),
-        );
-        let (entered, entry) = oneshot::channel();
-        let (release, released) = oneshot::channel::<()>();
-        let mut build = Box::pin(NativeRuntime::build_checked(
-            root.path().to_path_buf(),
-            data.clone(),
-            caller(),
-            super::tests::image(root.path()),
-            super::tests::environment(root.path()),
-            super::tests::seams(root.path()),
-            move |_| async move {
-                entered
-                    .send(())
-                    .expect("report that the build reached its check");
-                released.await.expect("release the held build");
-                Ok(())
-            },
-        ));
-        tokio::select! {
-            _ = &mut build => panic!("the build passed its held check"),
-            reached = entry => reached.expect("the build reports that it reached its check"),
+        // `None`: the standalone stop. `Some`: a caller that asks for the
+        // directory back, and whether it lets go before the build has ended.
+        // The lock is kept until both have, in either order.
+        for caller_first in [None, Some(true), Some(false)] {
+            let root = tempfile::tempdir().expect("create the invented project");
+            std::fs::create_dir(root.path().join(".orchestry"))
+                .expect("create the invented project metadata");
+            let path = root.path().join("data");
+            let data = Arc::new(
+                DataDir::acquire(&path, &tests::holder())
+                    .expect("lock the invented data directory"),
+            );
+            let (entered, entry) = oneshot::channel();
+            let (release, released) = oneshot::channel::<()>();
+            let mut build = Box::pin(NativeRuntime::build_checked(
+                root.path().to_path_buf(),
+                data.clone(),
+                caller(),
+                super::tests::image(root.path()),
+                super::tests::environment(root.path()),
+                super::tests::seams(root.path()),
+                move |_| async move {
+                    entered
+                        .send(())
+                        .expect("report that the build reached its check");
+                    released.await.expect("release the held build");
+                    Ok(())
+                },
+            ));
+            tokio::select! {
+                _ = &mut build => panic!("the build passed its held check"),
+                reached = entry => reached.expect("the build reports that it reached its check"),
+            }
+
+            let (give_back, returned) = oneshot::channel();
+            let mut stop = if caller_first.is_some() {
+                NativeRuntime::stop_begun_build_giving_back(
+                    data,
+                    admitted_ago(17),
+                    build,
+                    give_back,
+                )
+            } else {
+                NativeRuntime::stop_begun_build(data, admitted_ago(17), build)
+            };
+            assert_eq!(
+                stop.wait().await,
+                &Err(NativeStopError {
+                    settled: None,
+                    storage: Some(
+                        "stop incomplete at its bound, still waiting for the begun build".into()
+                    ),
+                    directory_free: false,
+                })
+            );
+            let held = || {
+                matches!(
+                    DataDir::acquire(&path, &tests::holder()),
+                    Err(DataDirError::Held(_))
+                )
+            };
+            assert!(held());
+
+            match caller_first {
+                None => release.send(()).expect("release the held build"),
+                Some(true) => {
+                    drop(returned);
+                    assert!(held(), "released under a build that still runs");
+                    release.send(()).expect("release the held build");
+                }
+                Some(false) => {
+                    release.send(()).expect("release the held build");
+                    let returned = returned.await.expect("sent once the stop has ended");
+                    assert_eq!(Arc::strong_count(&returned), 1);
+                    assert!(held(), "released under a caller that still holds it");
+                    drop(returned);
+                }
+            }
+            drop(freed(&path).await);
         }
-
-        let mut stop = NativeRuntime::stop_begun_build(data, admitted_ago(17), build);
-        assert_eq!(
-            stop.wait().await,
-            &Err(NativeStopError {
-                settled: None,
-                storage: Some(
-                    "stop incomplete at its bound, still waiting for the begun build".into()
-                ),
-                directory_free: false,
-            })
-        );
-        assert!(matches!(
-            DataDir::acquire(&path, &tests::holder()),
-            Err(DataDirError::Held(_))
-        ));
-
-        release.send(()).expect("release the held build");
-        drop(freed(&path).await);
     });
 }
 
 #[test]
 fn native_stop_reports_a_retained_owner() {
     with_stop_test_runtime(|| async {
-        let root = tempfile::tempdir().unwrap();
-        let runtime = open(root.path()).await;
-        assert_last_tick_reads_the_held_sample(&runtime);
-        let drain = runtime.shutdown().await;
-        assert!(matches!(
-            runtime.follow_events(&caller()),
-            Err(NativeReadError::Stopping)
-        ));
-        // With a sample held, the seal is still an error and never `None`.
-        assert!(matches!(
-            runtime.last_tick(&caller()),
-            Err(NativeReadError::Stopping)
-        ));
-        let owner = runtime.owner();
-        let mut stop = runtime.stop();
+        // The standalone stop releases the directory itself. A caller that asks
+        // for it back holds it afterwards, and is not an owner the stop reports.
+        for (given_back, retained) in [(false, true), (true, true), (true, false)] {
+            let root = tempfile::tempdir().expect("invented retained-owner directory");
+            let runtime = open(root.path()).await;
+            assert_last_tick_reads_the_held_sample(&runtime);
+            let drain = runtime.shutdown().await;
+            assert!(matches!(
+                runtime.follow_events(&caller()),
+                Err(NativeReadError::Stopping)
+            ));
+            // With a sample held, the seal is still an error and never `None`.
+            assert!(matches!(
+                runtime.last_tick(&caller()),
+                Err(NativeReadError::Stopping)
+            ));
+            let owner = retained.then(|| runtime.owner());
+            let (give_back, returned) = oneshot::channel();
+            let mut stop = if given_back {
+                runtime.stop_admitted_giving_back(tokio::time::Instant::now(), give_back)
+            } else {
+                runtime.stop()
+            };
+            let expected = if retained {
+                Err(NativeStopError {
+                    settled: Some(drain),
+                    storage: None,
+                    directory_free: false,
+                })
+            } else {
+                Ok(drain)
+            };
+            assert_eq!(stop.wait().await, &expected);
+            let returned = if given_back {
+                let returned = returned.await.expect("the stop sends the directory back");
+                assert_eq!(Arc::strong_count(&returned) > 1, retained);
+                Some(returned)
+            } else {
+                None
+            };
+            let data = root.path().join("data");
+            assert!(matches!(
+                DataDir::acquire(&data, &tests::holder()),
+                Err(DataDirError::Held(found)) if found.contains("synthetic")
+            ));
+            drop(returned);
+            if let Some(owner) = owner {
+                assert!(matches!(
+                    DataDir::acquire(&data, &tests::holder()),
+                    Err(DataDirError::Held(_))
+                ));
+                drop(owner);
+            }
+            DataDir::acquire(&data, &tests::holder()).expect("the last share releases");
+        }
+    });
+}
+
+/// A begun build that fails gives the directory back too.
+#[test]
+fn a_failed_begun_build_gives_the_directory_back() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let path = root.path().join("data");
+        let data = Arc::new(
+            DataDir::acquire(&path, &tests::holder()).expect("lock the invented data directory"),
+        );
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = NativeRuntime::stop_begun_build_giving_back(
+            data,
+            tokio::time::Instant::now(),
+            async { Err::<NativeRuntime, _>(Error::other("invented build failure")) },
+            give_back,
+        );
         assert_eq!(
             stop.wait().await,
             &Err(NativeStopError {
-                settled: Some(drain),
-                storage: None,
-                directory_free: false,
+                settled: None,
+                storage: Some("the begun build failed: invented build failure".into()),
+                directory_free: true,
             })
         );
-        let data = root.path().join("data");
+        let returned = returned.await.expect("the stop sends the directory back");
         assert!(matches!(
-            DataDir::acquire(&data, &tests::holder()),
-            Err(DataDirError::Held(found)) if found.contains("synthetic")
+            DataDir::acquire(&path, &tests::holder()),
+            Err(DataDirError::Held(_))
         ));
-        drop(owner);
-        DataDir::acquire(&data, &tests::holder()).expect("retained owner released the directory");
+        drop(returned);
+        DataDir::acquire(&path, &tests::holder()).expect("the last share releases");
     });
 }
 
