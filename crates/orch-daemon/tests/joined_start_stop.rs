@@ -22,7 +22,7 @@ use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt, StoreError,
 };
 use orch_domain::{Agent, AgentStatus, Run, RunStatus, Task, TaskStatus};
-use orch_engine::container::{EngineSeams, NativeRuntime, NativeShutdown};
+use orch_engine::container::{EngineSeams, NativeRuntime, NativeShutdown, NativeStop};
 use orch_infra::data_dir::{DataDir, DataDirError, Holder, LegacyGuard, LockKind};
 use orch_infra::process::EnvSnapshot;
 use orch_infra::process::gate::SpawnWork;
@@ -35,6 +35,7 @@ use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_peer::NativePeerRuntime;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// Longer than the 19 s bound of one stop.
 const BOUND: Duration = Duration::from_secs(40);
@@ -74,6 +75,21 @@ WHEN (SELECT count(*) FROM leases) = 0
 BEGIN
     INSERT INTO test_cut_pages SELECT zeroblob(1048576) FROM test_cut_rows WHERE i <= 16;
     SELECT count(*) FROM test_cut_rows a, test_cut_rows b, test_cut_rows c;
+END;
+";
+
+/// The shape of [`HOLD_LAST_RELEASE`] with a statement that ends, after a time
+/// that is long beside the admission of a stop and short beside its bound.
+const SLOW_LAST_RELEASE: &str = "
+CREATE TABLE test_cut_rows(i INTEGER);
+WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 10000)
+INSERT INTO test_cut_rows SELECT i FROM r;
+CREATE TABLE test_cut_pages(b BLOB);
+CREATE TRIGGER test_cut AFTER DELETE ON leases
+WHEN (SELECT count(*) FROM leases) = 0
+BEGIN
+    INSERT INTO test_cut_pages SELECT zeroblob(1048576) FROM test_cut_rows WHERE i <= 16;
+    SELECT count(*) FROM test_cut_rows a, test_cut_rows b WHERE b.i <= 4000;
 END;
 ";
 
@@ -497,6 +513,56 @@ impl Project {
         Inspection(
             SqliteStorage::open(data, StorageOptions::default()).expect("open the fixture data"),
         )
+    }
+
+    /// The data lock as a composed start holds it: it carries the 1.0 guard,
+    /// so both locks last as long as its last holder.
+    async fn linked_lock(&self) -> Arc<DataDir> {
+        drop(self.released_lock().await);
+        let guard = self.released_guard().await;
+        Arc::new(
+            DataDir::acquire_linked_for_start(&self.data(), &holder(), Some(guard))
+                .expect("acquire both start locks"),
+        )
+    }
+
+    /// Undo the newest step and record a project, so that the next start
+    /// upgrades the database and copies it first.
+    async fn age_by_one_step(&self) {
+        assert!(
+            SHIPPED_STEPS[SCHEMA_VERSION - 1].contains("CREATE TABLE maintenance_jobs"),
+            "the newest step changed: undo that one here"
+        );
+        let data = self.released_lock().await;
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open the database")
+            .execute_batch(
+                "DROP TABLE maintenance_jobs;
+                 DELETE FROM schema_migrations WHERE version = 13;
+                 PRAGMA user_version = 12;
+                 INSERT OR IGNORE INTO projects(project_id,id,name,status,created_at,revision)
+                 VALUES('synthetic-joined-whole','synthetic-joined-whole','synthetic','active',0,1);",
+            )
+            .expect("age the invented database");
+    }
+
+    /// Whether an upgrade has finished its copy of the old database. Only the
+    /// migration path makes one, after its checks and before its first write.
+    fn pre_migration_copy_exists(&self) -> bool {
+        std::fs::read_dir(self.data().join("backups"))
+            .expect("list the backups")
+            .map(|entry| entry.expect("read a backup entry"))
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("pre-migration-v")
+                    && entry
+                        .path()
+                        .join("manifest.json")
+                        .try_exists()
+                        .expect("check the copy")
+            })
     }
 
     /// The stored schema version and whether the table of a cut step exists.
@@ -925,6 +991,169 @@ async fn stop_over_a_held_begun_build_is_incomplete_and_the_next_start_serves() 
             .is_some()
     );
     assert_eq!(whole.stop().await, clean_stop(0));
+}
+
+/// Builds as the composer does, on a blocking thread, so that a build that
+/// waits for the database does not hold the test.
+fn begin_build(
+    project: &Project,
+    data: Arc<DataDir>,
+) -> JoinHandle<orch_core::error::Result<NativeRuntime>> {
+    let build = NativeRuntime::build(
+        project.dir(),
+        data,
+        caller(),
+        project.image(),
+        project.environment(),
+        project.seams(),
+    );
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || handle.block_on(build))
+}
+
+/// Admits a stop for a build that has begun, which keeps it.
+fn stop_begun(
+    data: Arc<DataDir>,
+    begun: JoinHandle<orch_core::error::Result<NativeRuntime>>,
+) -> NativeStop {
+    NativeRuntime::stop_begun_build(data, tokio::time::Instant::now(), async move {
+        begun.await.expect("the begun build is not dropped")
+    })
+}
+
+/// The stop has no outcome while its build is held.
+async fn assert_stop_pending(stop: &mut NativeStop) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stop.wait())
+            .await
+            .is_err(),
+        "the stop ended beside a held build"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_a_held_migration_finishes_it_and_then_stops() {
+    let root = tempfile::tempdir().expect("private fixture root");
+    let project = Project::invent(root.path());
+    project.seed(&[FIRST]).await;
+    project.age_by_one_step().await;
+    assert!(
+        !project.pre_migration_copy_exists(),
+        "control: no upgrade has begun"
+    );
+
+    let data = project.linked_lock().await;
+    // Another writer, so that the step cannot begin its transaction. It gives
+    // up after the busy timeout of 5 s, which the hold stays far below.
+    let holding = data.clone();
+    let writer = open_connection(&holding, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the holding writer");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let begun = begin_build(&project, data.clone());
+    within("the migration to be entered", async {
+        while !project.pre_migration_copy_exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let mut stop = stop_begun(data, begun);
+    assert_stop_pending(&mut stop).await;
+    project.assert_both_locks_held();
+    let version = writer
+        .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+        .expect("read the schema version");
+    assert_eq!(
+        usize::try_from(version).expect("schema version fits"),
+        SCHEMA_VERSION - 1
+    );
+    // Both at once: a directory still shared would fail the stop.
+    drop(writer);
+    drop(holding);
+
+    let report = within("the stop after the migration", stop.wait())
+        .await
+        .as_ref()
+        .expect("a clean stop")
+        .clone();
+    assert_eq!(report, clean_stop(0));
+    assert!(!project.listener_is_published());
+    let steps = i64::try_from(SCHEMA_VERSION).expect("schema version fits");
+    assert_eq!(project.schema().await, (SCHEMA_VERSION, steps, 0));
+
+    let whole = project.start().await;
+    assert!(
+        served_record(&whole.owner, EntityKind::Task, FIRST.task)
+            .await
+            .is_some()
+    );
+    assert_eq!(whole.stop().await, clean_stop(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_a_held_recovery_finishes_it_and_then_stops() {
+    let root = tempfile::tempdir().expect("private fixture root");
+    let project = Project::invent(root.path());
+    assert_eq!(project.start().await.stop().await, clean_stop(0));
+    project.seed(&[FIRST]).await;
+    project.leave_running(FIRST, 4242, None).await;
+    let inspection = project.inspect().await;
+    let session = inspection.session().await;
+    inspection.close().await;
+    let data = project.released_lock().await;
+    open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the database")
+        .execute_batch(SLOW_LAST_RELEASE)
+        .expect("slow the last release");
+    drop(data);
+
+    let data = project.linked_lock().await;
+    let watching = data.clone();
+    // The release is inside its transaction once its rows reach the files.
+    let written = project.database_bytes() + SPILLED_BY_TRIGGER;
+    let begun = begin_build(&project, data.clone());
+    within("recovery to be inside its release", async {
+        while project.database_bytes() < written {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let mut stop = stop_begun(data, begun);
+    // Read after T0: a lease still there was not released before it.
+    let reader = open_connection(&watching, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open a reader");
+    let leases = reader
+        .query_row("SELECT count(*) FROM leases", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("count the leases");
+    assert_eq!(leases, 1, "the release ended before the stop");
+    drop(reader);
+    drop(watching);
+    assert_stop_pending(&mut stop).await;
+    project.assert_both_locks_held();
+
+    let report = within("the stop after recovery", stop.wait())
+        .await
+        .as_ref()
+        .expect("a clean stop")
+        .clone();
+    assert_eq!(report, clean_stop(0));
+    assert!(!project.listener_is_published());
+    let inspection = project.inspect().await;
+    assert_eq!(inspection.leases().await, []);
+    assert_recovered(&inspection.stored(FIRST).await);
+    let recovered = inspection.session().await;
+    assert_next_session(&session, &recovered);
+    inspection.close().await;
+
+    assert_eq!(project.start().await.stop().await, clean_stop(0));
+    let inspection = project.inspect().await;
+    assert_next_session(&recovered, &inspection.session().await);
+    inspection.close().await;
 }
 
 #[tokio::test]

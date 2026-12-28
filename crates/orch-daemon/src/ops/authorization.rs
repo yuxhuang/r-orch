@@ -43,7 +43,7 @@ mod intents;
 #[allow(dead_code, reason = "the joined writes are inactive until T24")]
 mod joined_changes;
 #[allow(dead_code, reason = "stop and dispatch rules are inactive until T24")]
-mod joined_controls;
+pub(crate) mod joined_controls;
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "the joined reads are inactive until T24")]
 mod joined_reads;
