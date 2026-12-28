@@ -20,6 +20,7 @@ use orch_core::{
     },
 };
 use orch_domain::{LinkState, Message, MessageStatus, RemoteConfig, RemotePhase, RemoteStatus};
+use orch_engine::joined_controls::{Acceptance, Accepted};
 use orch_infra::storage::remote::{metadata_text, validate_snapshot};
 
 /// A peer's display name and OS, as they appear in `orch remote status`.
@@ -129,10 +130,12 @@ impl LinkHub {
         }
     }
     pub(crate) fn stop_native(&self) {
+        // Serialize the end of admission with synchronous stream registration:
+        // an acceptance holds this lock, so it ends wholly before the close or
+        // sees it.
+        let _queues = self.queues();
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
-        // Serialize the end of admission with synchronous stream registration.
-        let _queues = self.queues();
         self.stop_authority();
     }
     pub(crate) fn rehydrate_uncertain(
@@ -765,6 +768,17 @@ impl LinkHub {
         request: RemoteSubmit,
         authority: bool,
     ) -> Result<RemoteExecuteHandle> {
+        self.submit_permitted(request, authority, &|| true)
+    }
+
+    /// `permit` is asked under the queue lock, as the last step before the
+    /// request takes the pin and joins the queue.
+    fn submit_permitted(
+        &self,
+        request: RemoteSubmit,
+        authority: bool,
+        permit: &dyn Fn() -> bool,
+    ) -> Result<RemoteExecuteHandle> {
         self.admit()?;
         let (tx, rx) = mpsc::channel(1024);
         let mut queues = self.queues();
@@ -807,6 +821,9 @@ impl LinkHub {
                     })
                 })),
             });
+        }
+        if !permit() {
+            return Err(Error::other("The start's second permission was refused"));
         }
         if authority {
             self.authority
@@ -1840,6 +1857,41 @@ impl Drop for ObservationWait<'_> {
                 .unwrap_or_else(|e| e.into_inner())
                 .abandon(&self.alias, &self.key, &self.nonce);
         }
+    }
+}
+
+impl Acceptance for LinkHub {
+    fn accept_original(&self, request: RemoteSubmit, permit: &dyn Fn() -> bool) -> Accepted {
+        let held = request.clone();
+        match self.submit_permitted(request, true, permit) {
+            Ok(handle) => {
+                if let Some(q) = self.queues().get(&held.alias) {
+                    q.wake.notify_one();
+                }
+                Accepted::Accepted(handle)
+            }
+            Err(refused) => Accepted::Returned {
+                request: Box::new(held),
+                reason: refused.to_string(),
+            },
+        }
+    }
+
+    fn discard_unsent(&self, alias: &str, exec_key: &str) -> bool {
+        // The writer takes a Submit only under this lock and marks it first, so
+        // an unmarked native one has no byte out, and removing it ends its one
+        // send path.
+        let mut queues = self.queues();
+        let Some(queue) = queues.get_mut(alias) else {
+            return false;
+        };
+        let unsent = queue.executions.get(exec_key).is_some_and(|e| {
+            e.native && !e.attempted && e.submit.is_some() && e.terminal.is_none()
+        });
+        if unsent {
+            queue.executions.remove(exec_key);
+        }
+        unsent
     }
 }
 
@@ -3406,6 +3458,91 @@ mod tests {
         assert!(authority.pin_selected("w1", "run2", "worker-a").is_err());
         authority.original_submit("w1", "run2").unwrap();
         assert!(authority.tracked("w1", "run2"));
+    }
+
+    /// A ready native link with one selected pin for `run1`. Nothing is
+    /// connected, so no frame can leave.
+    #[cfg(target_os = "linux")]
+    fn pinned_hub() -> LinkHub {
+        use orch_core::remote::RemoteExecutionAuthority;
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        {
+            let mut authority = hub.authority.lock().expect("authority lock");
+            authority
+                .install(Box::new(ready::Issuer))
+                .expect("an issuer installs");
+            authority
+                .connect("w1", "controller", "worker-a", true)
+                .expect("a link connects");
+            authority.ready("w1");
+        }
+        hub.pin_selected("w1", "run1", "worker-a")
+            .expect("a ready link pins");
+        hub
+    }
+
+    /// The Submit came back, nothing is queued and the pin is where it was.
+    #[cfg(target_os = "linux")]
+    fn returned_whole(hub: &LinkHub, answer: Accepted) {
+        let Accepted::Returned { request: back, .. } = answer else {
+            panic!("accepted");
+        };
+        assert_eq!(
+            (back.exec_key.as_str(), back.prompt.as_str()),
+            ("run1", "p")
+        );
+        nothing_queued(hub);
+        let authority = hub.authority.lock().expect("authority lock");
+        assert!(!authority.tracked("w1", "run1"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_acceptance_the_permit_or_the_close_refuses_returns_the_submit() {
+        let hub = pinned_hub();
+        let answer = hub.accept_original(request(), &|| false);
+        returned_whole(&hub, answer);
+
+        let hub = pinned_hub();
+        hub.stop_native();
+        let answer = hub.accept_original(request(), &|| panic!("asked after the close"));
+        returned_whole(&hub, answer);
+    }
+
+    /// The permit is asked under the lock that orders the close.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_permit_is_asked_under_the_queue_lock() {
+        let hub = pinned_hub();
+        let held = std::cell::Cell::new(false);
+        let answer = hub.accept_original(request(), &|| {
+            held.set(hub.queues.try_lock().is_err());
+            true
+        });
+        assert!(matches!(answer, Accepted::Accepted(_)));
+        assert!(held.get());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_a_submit_the_writer_never_took_is_discarded_with_proof() {
+        let hub = pinned_hub();
+        assert!(!hub.discard_unsent("w1", "run1"), "nothing to prove about");
+        let answer = hub.accept_original(request(), &|| true);
+        assert!(matches!(answer, Accepted::Accepted(_)));
+        assert!(hub.discard_unsent("w1", "run1"));
+        nothing_queued(&hub);
+        // No send path is left, and the proof is given once.
+        assert!(hub.submits("w1").is_empty());
+        assert!(!hub.discard_unsent("w1", "run1"));
+
+        // Taken by the writer: zero bytes written so far proves nothing.
+        let hub = pinned_hub();
+        let answer = hub.accept_original(request(), &|| true);
+        assert!(matches!(answer, Accepted::Accepted(_)));
+        assert_eq!(hub.submits("w1").len(), 1);
+        assert!(!hub.discard_unsent("w1", "run1"));
+        assert_eq!(hub.queues().get("w1").expect("a queue").executions.len(), 1);
     }
 
     #[tokio::test]
