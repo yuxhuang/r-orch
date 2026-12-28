@@ -1954,9 +1954,25 @@ async fn a_refused_finish_releases_no_retained_run() {
                 lease.lineage.clone(),
             );
             let full = owner.fill_queue().await;
-            let submitted = owner
-                .submit_collected(bound_finish_record(&lease), collector)
-                .await;
+            // The record has to fit the claim: the shared one says attempt 1 of
+            // a task that counts none, at a time without the milliseconds that
+            // a task row requires.
+            let mut record = bound_finish_record(&lease);
+            record.outcome.finished_at = "2026-01-01T00:00:00.000Z".into();
+            let attempt = record.policy.attempt;
+            held.storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let row = unit.get(EntityKind::Task, TASK)?.expect("the claimed task");
+                    let Entity::Task(mut task) = row.entity else {
+                        panic!("expected task");
+                    };
+                    task.attempts = attempt;
+                    unit.update(Entity::Task(task), row.revision)?;
+                    Ok(())
+                })
+                .await
+                .expect("count the claimed attempt");
+            let submitted = owner.submit_collected(record, collector).await;
             assert_eq!(submitted, Err(Failure::Full), "{kind}");
             drop(full);
             owner.recover().await.unwrap();
