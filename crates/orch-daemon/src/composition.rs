@@ -941,6 +941,8 @@ struct Hooks {
     seals: Mutex<Vec<(Phase, bool)>>,
     before_save: Mutex<Option<Pause>>,
     startup_receipt: Mutex<Option<StartupReceipt>>,
+    /// When the composer's branch for an undecided startup save was taken.
+    undecided_taken: Mutex<Option<oneshot::Sender<Instant>>>,
     before_install: Mutex<Option<Pause>>,
     /// Between the activation and the use of the READY permit.
     before_ready: Mutex<Option<Pause>>,
@@ -984,6 +986,12 @@ impl Hooks {
         if let Some((arrived, resume)) = hook {
             arrived.send(prepared).expect("the test waits to arrive");
             resume.await.expect("the test resumes the supervisor");
+        }
+    }
+
+    fn took_undecided(&self) {
+        if let Some(taken) = self.undecided_taken.lock().expect("undecided hook").take() {
+            let _ = taken.send(Instant::now());
         }
     }
 
@@ -1140,6 +1148,8 @@ async fn complete_build(
                     // has not returned. This start cannot serve: it admits its
                     // Stop if none is, and only the build's limit ends it.
                     let t0 = control.admit(Instant::now());
+                    #[cfg(test)]
+                    control.hooks.took_undecided();
                     sleep_until(t0 + Line::Build.bound()).await;
                 }
                 at = Instant::now();
@@ -4455,6 +4465,8 @@ mod tests {
 
     /// Past the writer's cutoff, which is 10 s after T0 (R139).
     const PAST_CUT: Duration = Duration::from_millis(10_500);
+    /// The storage sweep has run by then, well before the exit guard.
+    const PAST_SWEEP: Duration = Duration::from_millis(15_500);
 
     /// A project that an earlier start left with dispatch saved as off.
     async fn saved_off() -> Fixture {
@@ -5015,9 +5027,10 @@ mod tests {
         ByTheStart,
     }
 
-    /// W10: an entered startup save whose answer proves no effect, before cut.
-    /// The same ticket stays outstanding through cut, the build is parked with
-    /// both locks, and nothing is drained or closed.
+    /// W10: an entered startup save whose answer does not establish the effect,
+    /// before cut. The composer takes that answer before cut, the same ticket
+    /// stays outstanding through cut, the build is parked with both locks,
+    /// nothing is drained or closed, and the sweep misses the storage lines.
     async fn undecided_startup_save_is_parked_at_cut(admitted: Admitted) {
         const STORAGE: [Line; 4] = [
             Line::Reads,
@@ -5035,6 +5048,19 @@ mod tests {
         let project = fixture.project.clone();
         let control = Arc::new(StopControl::new());
         let (receipt, release) = hold_startup_receipt_answering(&control, Some(SaveEnd::Undecided));
+        let (taken, consumed) = oneshot::channel();
+        *control
+            .hooks
+            .undecided_taken
+            .lock()
+            .expect("undecided hook") = Some(taken);
+        let (arrived, swept) = oneshot::channel();
+        let (finish, finishing) = oneshot::channel();
+        *control
+            .hooks
+            .after_settlement
+            .lock()
+            .expect("settlement hook") = Some((arrived, finishing));
         let (opened, data) = oneshot::channel();
         let (open, held) = oneshot::channel::<()>();
         let mut front = fixture.front();
@@ -5077,8 +5103,18 @@ mod tests {
         assert_eq!(control.t0().is_none(), admitted == Admitted::ByTheStart);
         release.send(()).expect("deliver the undecided answer");
         let t0 = within(control.admitted()).await;
-        // Time for the answer to be consumed: a known failure would report
-        // the build and the save here.
+        // The composer's own branch for the typed answer. A receipt that is
+        // still held at cut answers as outstanding and never reaches it.
+        let consumed = within(consumed)
+            .await
+            .expect("the composer took the undecided answer");
+        assert!(
+            consumed < t0 + Line::Build.bound(),
+            "{admitted:?}: taken at {:?}",
+            consumed.duration_since(t0)
+        );
+        // Time for a report: a known failure would report the build and the
+        // save here.
         sleep(QUIET).await;
         let entered = || {
             control.book_step(|_, book, _| {
@@ -5120,6 +5156,26 @@ mod tests {
             );
         }
         assert!(control.ledger.outcome().is_none());
+        assert!(entered(), "{admitted:?}: the same ticket after cut");
+
+        // The supervisor is held after its sweep and before `finish`, whose
+        // settlement would mark an open line missed too.
+        within(swept)
+            .await
+            .expect("the supervisor passed its sweep");
+        let at = t0.elapsed();
+        assert!(
+            (STORAGE_BOUND..PAST_SWEEP).contains(&at),
+            "{admitted:?}: swept at {at:?}"
+        );
+        let at_sweep = control
+            .ledger
+            .outcome()
+            .expect("the sweep left no line open");
+        for line in STORAGE {
+            assert!(at_sweep.missed.contains(&line), "{line:?}: {at_sweep:?}");
+        }
+        finish.send(()).expect("the supervisor is still held");
 
         if let Some(owner) = &mut stop {
             assert_stop_failed(reply_within(owner, STORAGE_BOUND).await);
@@ -5132,6 +5188,7 @@ mod tests {
         for line in [Line::Build, Line::SaveInFlight].into_iter().chain(STORAGE) {
             assert!(settled.missed.contains(&line), "{line:?}: {settled:?}");
         }
+        assert_eq!(settled, at_sweep, "{admitted:?}: nothing changes it later");
         assert!(entered(), "nothing settles the parked ticket");
     }
 

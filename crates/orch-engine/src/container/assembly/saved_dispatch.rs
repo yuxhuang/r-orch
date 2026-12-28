@@ -18,8 +18,8 @@ use crate::maintenance::dispatch::{self, DataOrigin, SavedDispatch, StartupDispa
 
 /// An optional step over the startup ticket's own storage answer, before the
 /// switch writer consumes it. It answers the end that the writer gets. The
-/// composer uses this in proofs, also to stand for an answer that proves no
-/// effect.
+/// composer uses this in proofs, also to stand for an answer that does not
+/// establish the effect.
 pub type StartupReceipt = Box<dyn FnOnce(SaveEnd) -> BoxFuture<'static, SaveEnd> + Send>;
 
 /// The build must distinguish a known error from a receipt still in custody
@@ -30,7 +30,8 @@ pub enum StartupSaveError {
     Failed(#[from] StoreError),
     #[error("the start's dispatch save had no answer at the drain deadline")]
     Outstanding,
-    /// The entered save ended and proved no effect. The build has not returned.
+    /// The entered save ended and does not establish the effect. The build has
+    /// not returned.
     #[error("the start's dispatch save ended with its effect unknown: {0}")]
     Undecided(StoreError),
 }
@@ -69,9 +70,10 @@ impl super::NativeRuntime {
     /// fresh `on` loses to a Stop admitted before it enters storage and is then
     /// not saved, also with `Ok`: the caller looks at its stop before it lets
     /// anything be given out. An owed `off` is still saved before the cut. A
-    /// save with no answer at the cut, or with an answer that proves no effect,
-    /// stays in the runtime for exit custody. The second is answered at once:
-    /// the caller keeps the build outstanding. Once per runtime.
+    /// save with no answer at the cut, or with an answer that does not establish
+    /// the effect, stays in the runtime for exit custody. The second is
+    /// answered at once: the caller keeps the build outstanding. Once per
+    /// runtime.
     pub async fn serve_dispatch(
         &self,
         controls: Arc<Controls>,
