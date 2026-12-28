@@ -76,6 +76,7 @@ use health::{
     FailureCause, FailureConnection, FailureSide, FatalKind, LatchedFailure, StorageHealth,
     ToolFailure, ToolFailures,
 };
+pub use stop_report::{StopPart, StopReporter};
 pub use task_cancel::{CancelTask, TaskCancelled};
 
 type DatabaseOwner = NativeRuntime;
@@ -195,6 +196,8 @@ pub(crate) struct Inactive {
     switch: std::sync::OnceLock<switch_writer::SwitchWriter>,
     /// A start's save with no known end, for which no writer serves.
     outstanding_save: Mutex<Option<Box<switch_writer::OutstandingSave>>>,
+    /// The book a switch writer was started over, also one that never served.
+    switch_book: std::sync::OnceLock<Arc<crate::joined_controls::Controls>>,
     deletion_exclusion: DeletionExclusion,
     clock: Arc<dyn Clock>,
     backup_failure: Arc<Mutex<Option<BackupToolFailure>>>,
@@ -427,10 +430,10 @@ impl Inactive {
     #[cfg(test)]
     async fn shutdown(&self) -> Report {
         assert!(self.stop_workspace().await.is_empty());
-        self.drain_shutdown().await
+        self.drain_shutdown(None).await
     }
 
-    async fn drain_shutdown(&self) -> Report {
+    async fn drain_shutdown(&self, to: Option<&StopReporter>) -> Report {
         // Inbound admission stops here whether or not a transport still serves
         // it. The owner drains the transport cleanups it retained; the worker's
         // own shutdown callback must not.
@@ -449,6 +452,9 @@ impl Inactive {
         report.include_peer(peer);
         report.include_messages(messages);
         report.include_cleanup(cleanup);
+        if let Some(to) = to {
+            stop_report::lifecycle(to, &report);
+        }
         self.scratch.shutdown();
         self.work.wait_idle().await;
         self.writes.drain().await;
@@ -491,15 +497,19 @@ impl Inactive {
         initial: Setting,
         choice: switch_writer::StartChoice,
         activation: switch_writer::Activation,
+        receipt: Option<StartupReceipt>,
     ) -> orch_core::store::Result<switch_writer::Installed> {
         let port =
-            saved_dispatch::SavedRow::bind(self.storage.clone(), self.caller.clone(), policy)?;
+            saved_dispatch::SavedRow::bind(self.storage.clone(), self.caller.clone(), policy)?
+                .with_startup_receipt(receipt);
         let lifecycle = self.lifecycle.clone();
         let gate: switch_writer::ClaimGate = Arc::new(move || {
             let lifecycle = lifecycle.clone();
             Box::pin(async move { lifecycle.switch_gate().await })
         });
         self.lifecycle.ask_controls(controls.clone());
+        // `ask_controls` takes one book for a runtime.
+        let _ = self.switch_book.set(controls.clone());
         Ok(switch_writer::SwitchWriter::install(
             controls,
             Arc::new(port),
@@ -511,6 +521,14 @@ impl Inactive {
         .await)
     }
 
+    /// The stop lines of the book, or `None` where no switch writer was
+    /// started.
+    fn book_lines(&self) -> Option<BookLines> {
+        self.switch_book
+            .get()
+            .map(|controls| controls.step(|book, seen| book.lines(false, seen)))
+    }
+
     fn keep_outstanding_save(&self, save: Box<switch_writer::OutstandingSave>) {
         *self
             .outstanding_save
@@ -518,11 +536,39 @@ impl Inactive {
             .unwrap_or_else(PoisonError::into_inner) = Some(save);
     }
 
-    fn spawn_drain(self: &Arc<Self>) -> JoinHandle<Report> {
+    fn observe_switch_debt(&self, to: Option<&StopReporter>) {
+        if let (Some(writer), Some(to)) = (self.switch.get(), to) {
+            writer.observe_debt(to.clone());
+        }
+    }
+
+    /// Tell of the saved switch once its writer has ended. It does nothing
+    /// for a stop that tells nobody.
+    async fn report_switch(&self, to: Option<&StopReporter>) {
+        let Some(to) = to else { return };
+        let writer = self.switch.get();
+        if let Some(writer) = writer {
+            writer.join().await;
+        }
+        stop_report::switch(to, self.book_lines(), writer.is_none());
+    }
+
+    /// Tell of the timer and the event prune once both have ended.
+    async fn report_maintenance(&self, to: Option<&StopReporter>) {
+        let Some(to) = to else { return };
+        self.timers.settled().await;
+        let pruned = self.storage.drain_event_prune(&self.caller.project).await;
+        stop_report::maintenance(to, pruned.is_ok());
+    }
+
+    fn spawn_drain(self: &Arc<Self>, to: Option<StopReporter>) -> JoinHandle<Report> {
         let owner = self.clone();
         tokio::spawn(async move {
-            let report = owner.drain_shutdown().await;
+            let report = owner.drain_shutdown(to.as_ref()).await;
             owner.workspace.wait_for_custody().await;
+            if let Some(to) = &to {
+                stop_report::disposals(to, &report);
+            }
             report
         })
     }
@@ -657,6 +703,8 @@ struct StopProgress {
     /// What the drain reported, once it has.
     settled: std::sync::OnceLock<NativeShutdown>,
     storage: std::sync::OnceLock<Weak<SqliteStorage>>,
+    /// Told how each part ends, for a caller that asked.
+    report: Option<StopReporter>,
 }
 
 impl StopProgress {
@@ -883,12 +931,17 @@ impl NativeRuntime {
                 initial,
                 choice,
                 switch_writer::Activation::Standalone,
+                None,
             )
             .await
             .map_err(ServeFailure::Failed)?;
         let writer = match installed {
             switch_writer::Installed::Serving(writer) => writer,
-            switch_writer::Installed::Failed(error) => return Err(ServeFailure::Failed(error)),
+            // A standalone build answers an unknown effect with its error.
+            switch_writer::Installed::Failed(error)
+            | switch_writer::Installed::Undecided(_, error) => {
+                return Err(ServeFailure::Failed(error));
+            }
             switch_writer::Installed::Outstanding(save) => {
                 return Err(ServeFailure::Outstanding {
                     runtime: Box::new(inner),
@@ -1568,7 +1621,7 @@ impl NativeRuntime {
             self.inner.stop_workspace().await
         };
         let report = if !outstanding.is_empty() {
-            drain.get_or_insert_with(|| self.inner.spawn_drain());
+            drain.get_or_insert_with(|| self.inner.spawn_drain(None));
             Report::workspace_pending(outstanding)
         } else if let Some(task) = drain.as_mut() {
             // Await by reference so cancellation leaves the join with the owner.
@@ -1576,7 +1629,7 @@ impl NativeRuntime {
             *drain = None;
             result.expect("retained native shutdown task panicked")
         } else {
-            self.inner.drain_shutdown().await
+            self.inner.drain_shutdown(None).await
         };
         let mut shutdown = NativeShutdown::from(report);
         if shutdown.workspace_outstanding.is_empty() {
@@ -1606,7 +1659,7 @@ impl NativeRuntime {
     /// keeps the data directory. A retained directory owner is reported as an
     /// error.
     pub fn stop_admitted(self, admitted: tokio::time::Instant) -> NativeStop {
-        self.start_stop(admitted, None)
+        self.start_stop(admitted, None, None)
     }
 
     /// [`Self::stop_admitted`] for a caller that keeps both locks past the
@@ -1621,16 +1674,32 @@ impl NativeRuntime {
         admitted: tokio::time::Instant,
         give_back: oneshot::Sender<Arc<DataDir>>,
     ) -> NativeStop {
-        self.start_stop(admitted, Some(give_back))
+        self.start_stop(admitted, Some(give_back), None)
+    }
+
+    /// [`Self::stop_admitted_giving_back`], telling `report` how each part of
+    /// the stop ends.
+    pub fn stop_admitted_reporting(
+        self,
+        admitted: tokio::time::Instant,
+        give_back: oneshot::Sender<Arc<DataDir>>,
+        report: StopReporter,
+    ) -> NativeStop {
+        self.start_stop(admitted, Some(give_back), Some(report))
     }
 
     fn start_stop(
         self,
         admitted: tokio::time::Instant,
         give_back: Option<oneshot::Sender<Arc<DataDir>>>,
+        report: Option<StopReporter>,
     ) -> NativeStop {
+        self.inner.observe_switch_debt(report.as_ref());
         self.seal_stop(admitted);
-        let progress = Arc::new(StopProgress::default());
+        let progress = Arc::new(StopProgress {
+            report,
+            ..Default::default()
+        });
         // Boxed, here and after a begun build: the whole stop is a large future.
         let settlement = Box::pin(self.join_stop(admitted, progress.clone(), give_back));
         NativeStop::start(settlement, progress, admitted)
@@ -1638,8 +1707,11 @@ impl NativeRuntime {
 
     /// The stop of a runtime whose build had begun when the stop was admitted.
     /// The build is not dropped: it runs on, over the directory also held here,
-    /// and the ordinary stop follows it. The bound still counts from `admitted`,
-    /// so a build that outlasts it gives an incomplete stop.
+    /// and the ordinary stop follows it. The bound still counts from `admitted`.
+    /// A build that returns, or fails, at or past the drain deadline, 10 s
+    /// after `admitted`, is parked: no part is drained and storage is not
+    /// closed, what it holds and the directory stay until the process ends, and
+    /// nothing is sent to `give_back`.
     pub fn stop_begun_build<B>(
         data: Arc<DataDir>,
         admitted: tokio::time::Instant,
@@ -1648,7 +1720,7 @@ impl NativeRuntime {
     where
         B: Future<Output = Result<Self>> + Send + 'static,
     {
-        Self::start_begun_stop(data, admitted, build, None)
+        Self::start_begun_stop(data, admitted, time_build(build), None, None)
     }
 
     /// [`Self::stop_begun_build`] for a caller that keeps both locks past the
@@ -1663,7 +1735,42 @@ impl NativeRuntime {
     where
         B: Future<Output = Result<Self>> + Send + 'static,
     {
-        Self::start_begun_stop(data, admitted, build, Some(give_back))
+        Self::start_begun_stop(data, admitted, time_build(build), Some(give_back), None)
+    }
+
+    /// [`Self::stop_begun_build_giving_back`], telling `report` how each part
+    /// of the stop ends. A parked build tells it nothing.
+    pub fn stop_begun_build_reporting<B>(
+        data: Arc<DataDir>,
+        admitted: tokio::time::Instant,
+        build: B,
+        give_back: oneshot::Sender<Arc<DataDir>>,
+        report: StopReporter,
+    ) -> NativeStop
+    where
+        B: Future<Output = Result<Self>> + Send + 'static,
+    {
+        Self::start_begun_stop(
+            data,
+            admitted,
+            time_build(build),
+            Some(give_back),
+            Some(report),
+        )
+    }
+
+    /// Stop a begun composed build. Its future gives the build's own return
+    /// instant separately from the subsequent transport cleanup.
+    pub fn stop_begun_build_with_return_time<B>(
+        data: Arc<DataDir>,
+        admitted: tokio::time::Instant,
+        build: B,
+        give_back: oneshot::Sender<Arc<DataDir>>,
+    ) -> NativeStop
+    where
+        B: Future<Output = (tokio::time::Instant, Result<Self>)> + Send + 'static,
+    {
+        Self::start_begun_stop(data, admitted, build, Some(give_back), None)
     }
 
     fn start_begun_stop<B>(
@@ -1671,11 +1778,15 @@ impl NativeRuntime {
         admitted: tokio::time::Instant,
         build: B,
         give_back: Option<oneshot::Sender<Arc<DataDir>>>,
+        report: Option<StopReporter>,
     ) -> NativeStop
     where
-        B: Future<Output = Result<Self>> + Send + 'static,
+        B: Future<Output = (tokio::time::Instant, Result<Self>)> + Send + 'static,
     {
-        let progress = Arc::new(StopProgress::default());
+        let progress = Arc::new(StopProgress {
+            report,
+            ..Default::default()
+        });
         progress.reached("the begun build");
         let reached = progress.clone();
         let mut directory = StopDirectory {
@@ -1683,11 +1794,16 @@ impl NativeRuntime {
             give_back,
         };
         let settlement = async move {
-            match build.await {
+            let (returned_at, built) = build.await;
+            if returned_at >= admitted + STOP_DRAIN {
+                return Err(Self::park(built, directory, admitted));
+            }
+            match built {
                 Ok(runtime) => {
                     // The runtime has its own share; the stop takes that one.
                     let give_back = directory.give_back.take();
                     drop(directory);
+                    runtime.inner.observe_switch_debt(reached.report.as_ref());
                     runtime.seal_stop(admitted);
                     Box::pin(runtime.join_stop(admitted, reached, give_back)).await
                 }
@@ -1699,6 +1815,29 @@ impl NativeRuntime {
             }
         };
         NativeStop::start(settlement, progress, admitted)
+    }
+
+    /// Keep a begun build that returned past the drain deadline until the
+    /// process ends. It is sealed and nothing else is done with it.
+    fn park(
+        built: Result<Self>,
+        directory: StopDirectory,
+        admitted: tokio::time::Instant,
+    ) -> NativeStopError {
+        let storage = match &built {
+            Ok(runtime) => {
+                runtime.seal_stop(admitted);
+                "the begun build returned past the drain deadline and is parked".to_owned()
+            }
+            Err(error) => format!("the begun build failed past the drain deadline: {error}"),
+        };
+        // Dropping either would release the data directory, or send it back.
+        std::mem::forget((built, directory));
+        NativeStopError {
+            settled: None,
+            storage: Some(storage),
+            directory_free: false,
+        }
     }
 
     /// The synchronous seal of an admitted stop (T24 6.5), for its owner to
@@ -1748,21 +1887,39 @@ impl NativeRuntime {
             give_back,
         };
         let drain_by = admitted + STOP_DRAIN;
+        let to = progress.report.clone();
         let (settled, prune) = {
             let owners = async {
                 progress.reached("workspace custody");
-                let drain = match retained_drain.into_inner() {
-                    Some(drain) => drain,
+                // A drain retained from an earlier call tells nobody.
+                let (drain, untold) = match retained_drain.into_inner() {
+                    Some(drain) => (drain, to.as_ref()),
                     None => {
                         inner.stop_workspace().await;
-                        inner.spawn_drain()
+                        (inner.spawn_drain(to.clone()), None)
                     }
                 };
                 progress.reached("the lifecycle and message drain");
-                let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
-                let settled = settled
-                    .ok()
-                    .map(|report| inner.count_switch(NativeShutdown::from(report)));
+                let drained = async {
+                    let (report, ()) = tokio::join!(drain, inner.outbound.drain());
+                    let report = report.ok()?;
+                    if let Some(to) = untold {
+                        stop_report::lifecycle(to, &report);
+                        stop_report::disposals(to, &report);
+                    }
+                    let clean = stop_report::clean(&report);
+                    let settled = inner.count_switch(NativeShutdown::from(report));
+                    if let Some(to) = &to {
+                        stop_report::seats(to, clean, inner.book_lines());
+                    }
+                    Some(settled)
+                };
+                // Each of these is told of as soon as it has ended itself.
+                let (settled, (), ()) = tokio::join!(
+                    drained,
+                    inner.report_switch(to.as_ref()),
+                    inner.report_maintenance(to.as_ref()),
+                );
                 if let Some(report) = &settled {
                     let _ = progress.settled.set(report.clone());
                 }
@@ -1792,6 +1949,10 @@ impl NativeRuntime {
         };
         progress.reached("storage close");
         let close = inner.storage.close().await;
+        let closed_at = std::time::Instant::now();
+        if let Some(to) = &to {
+            stop_report::storage(to, close.is_ok(), closed_at);
+        }
         progress.reached("staging");
         let staging = inner.staging.stop();
         let storage = prune
@@ -1806,6 +1967,11 @@ impl NativeRuntime {
         let directory_free = directory.end();
         NativeStopError::outcome(settled, storage, directory_free)
     }
+}
+
+async fn time_build<T>(build: impl Future<Output = T>) -> (tokio::time::Instant, T) {
+    let built = build.await;
+    (tokio::time::Instant::now(), built)
 }
 
 #[cfg(test)]
@@ -2219,6 +2385,7 @@ async fn build_gated(
         timers,
         switch: Default::default(),
         outstanding_save: Default::default(),
+        switch_book: Default::default(),
         deletion_exclusion: DeletionExclusion::default(),
         clock,
         backup_failure: Default::default(),
@@ -4895,8 +5062,10 @@ mod restart_debt_tests {
 
 mod retention;
 mod saved_dispatch;
+pub use saved_dispatch::{StartupReceipt, StartupSaveError};
 pub(crate) mod saved_off;
 mod start_check;
+mod stop_report;
 mod stop_seal;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
 mod sweep;
@@ -4906,8 +5075,9 @@ mod switch_writer;
 
 #[cfg(test)]
 mod served_switch_tests {
+    use super::stop_report::tests::{Told, done_but};
     use super::*;
-    use crate::joined_controls::{Cause, Certainty};
+    use crate::joined_controls::{Cause, Certainty, LineEnd};
     use orch_core::test_support::assert_hermetic;
     use orch_infra::sqlite::{ConnectionRole, StorageOptions, Synchronous, open_connection};
     use std::path::Path;
@@ -5185,6 +5355,48 @@ mod served_switch_tests {
         );
     }
 
+    /// The stuck `off` of the case above, as a reporting stop tells of it.
+    #[tokio::test]
+    async fn a_reporting_stop_fails_the_owed_off_that_is_stuck() {
+        let root = super::tests::fixture_root();
+        let (runtime, caller, data) = served_fixture(root.path()).await;
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("an invented database connection");
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE daemon_config SET revision = ?1 WHERE key = 'dispatch'",
+                    [i64::MAX],
+                )
+                .expect("exhaust the saved row"),
+            1,
+        );
+        drop(connection);
+        drop(data);
+        let off = runtime
+            .set_dispatch(&caller, Setting::Off)
+            .await
+            .expect("owner");
+        assert!(off.expect("an admitted set").0.final_off);
+        let gate = runtime.inner.lifecycle.switch_gate().await;
+        let told = Told::default();
+        let (give_back, returned) = tokio::sync::oneshot::channel();
+        let mut stop = runtime.stop_admitted_reporting(
+            tokio::time::Instant::now(),
+            give_back,
+            told.reporter(),
+        );
+        assert_eq!(told.parts().get(&StopPart::OwedOff), Some(&LineEnd::Failed));
+        drop(gate);
+        let report = stop.wait().await.clone().expect("the stop finishes");
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            told.parts(),
+            done_but(&[(StopPart::OwedOff, Some(LineEnd::Failed))])
+        );
+        drop(returned.await.expect("the stop sends the directory back"));
+    }
+
     /// Publication of the revision only: no selection reads this provider and
     /// no claim route runs here.
     #[tokio::test]
@@ -5326,9 +5538,10 @@ async fn refused_checked_start_leaves_no_copy_generation() {
 /// The bound of the stop over invented settlements and builds. No owner is built.
 #[cfg(test)]
 mod stop_bound_tests {
+    use super::stop_report::tests::Told;
     use super::{
-        DataDir, DataDirError, Error, NativeRuntime, NativeShutdown, NativeStopError, StopProgress,
-        bounded_stop,
+        DataDir, DataDirError, Error, NativeRuntime, NativeShutdown, NativeStopError, STOP_DRAIN,
+        StopProgress, bounded_stop,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -5450,20 +5663,67 @@ mod stop_bound_tests {
 
         release.send(()).expect("the build was dropped");
         finish.await.expect("the build runs on");
-        // The Tokio clock is paused. Bound this wait with the real clock.
-        let release_by = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match DataDir::acquire(&path, &holder) {
-                Ok(_) => break,
-                Err(DataDirError::Held(_)) => {
-                    assert!(
-                        std::time::Instant::now() < release_by,
-                        "the settled build did not release its directory"
-                    );
-                    tokio::task::yield_now().await;
-                }
-                Err(error) => panic!("reacquire the invented directory: {error}"),
+        // It ended past the drain deadline, so it is parked with its directory.
+        assert!(
+            matches!(DataDir::acquire(&path, &holder), Err(DataDirError::Held(_))),
+            "a parked build released its directory"
+        );
+    }
+
+    /// A begun build is parked from the drain deadline on, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_begun_build_that_ends_at_the_drain_deadline_is_parked() {
+        const EARLY: Duration = Duration::from_millis(5);
+        for (ends_after, parked) in [(STOP_DRAIN - EARLY, false), (STOP_DRAIN, true)] {
+            let root = tempfile::tempdir().expect("an invented project");
+            let path = root.path().join("data");
+            let holder = super::tests::holder();
+            let data = Arc::new(DataDir::acquire(&path, &holder).expect("the invented directory"));
+            let (give_back, mut returned) = oneshot::channel();
+            let told = Told::default();
+            let admitted = Instant::now();
+            let build = async move {
+                tokio::time::sleep_until(admitted + ends_after).await;
+                Err(Error::other("synthetic build failure"))
+            };
+            let mut stop = NativeRuntime::stop_begun_build_reporting(
+                data,
+                admitted,
+                build,
+                give_back,
+                told.reporter(),
+            );
+            let past = if parked {
+                " past the drain deadline"
+            } else {
+                ""
+            };
+            assert_eq!(
+                stop.wait().await,
+                &Err(NativeStopError {
+                    settled: None,
+                    storage: Some(format!(
+                        "the begun build failed{past}: synthetic build failure"
+                    )),
+                    directory_free: !parked,
+                })
+            );
+            assert!(told.parts().is_empty(), "a build that made no runtime");
+            if parked {
+                assert!(
+                    matches!(
+                        returned.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ),
+                    "a parked build keeps the way back too"
+                );
+            } else {
+                drop(returned.try_recv().expect("the directory is sent back"));
             }
+            assert_eq!(
+                matches!(DataDir::acquire(&path, &holder), Err(DataDirError::Held(_))),
+                parked
+            );
         }
     }
 

@@ -549,7 +549,74 @@ impl Report {
     pub(crate) fn restart_remaining(&self) -> usize {
         self.0.restart_remaining
     }
+    /// Whether a run, or the collector that ends with it, is not known to have
+    /// ended clean. A failed finish shutdown is counted here too.
+    pub(crate) fn runs_unsettled(&self) -> bool {
+        self.0.failed > 0 || self.0.restart_remaining > 0
+    }
+    /// The same for finishes. A failed phase of the coordinator counts against
+    /// them as against the runs: the report does not say whose it was.
+    pub(crate) fn finishes_unsettled(&self) -> bool {
+        let finish = &self.0.finish;
+        self.0.failed > 0 || finish.failed || finish.active > 0 || finish.unspooled > 0
+    }
+    pub(crate) fn disposals_unsettled(&self) -> bool {
+        self.0.pending_disposals > 0
+    }
 }
+#[cfg(test)]
+mod report_tests {
+    use super::Report;
+
+    /// Over made-up counts: which shares a stop may not call done.
+    #[test]
+    fn a_share_is_unsettled_by_its_own_counts_and_by_a_failed_phase() {
+        type Set = fn(&mut Report);
+        let cases: [(&str, Set, [bool; 3]); 7] = [
+            ("nothing", |_| {}, [false, false, false]),
+            ("a failed phase", |r| r.0.failed = 1, [true, true, false]),
+            (
+                "an earlier lease",
+                |r| r.0.restart_remaining = 1,
+                [true, false, false],
+            ),
+            (
+                "a failed finish",
+                |r| r.0.finish.failed = true,
+                [false, true, false],
+            ),
+            (
+                "an active finish",
+                |r| r.0.finish.active = 1,
+                [false, true, false],
+            ),
+            (
+                "an unspooled finish",
+                |r| r.0.finish.unspooled = 1,
+                [false, true, false],
+            ),
+            (
+                "a pending disposal",
+                |r| r.0.pending_disposals = 1,
+                [false, false, true],
+            ),
+        ];
+        for (name, set, unsettled) in cases {
+            let mut report = Report::workspace_pending(vec![]);
+            set(&mut report);
+            assert_eq!(
+                [
+                    report.runs_unsettled(),
+                    report.finishes_unsettled(),
+                    report.disposals_unsettled(),
+                ],
+                unsettled,
+                "{name}"
+            );
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct Error(#[from] coordinator::Error);

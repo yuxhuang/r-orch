@@ -227,6 +227,12 @@ impl Ledger {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn line_is_open(&self, line: Line) -> bool {
+        let word = self.0.load(SeqCst);
+        word & STATE_MASK == OPEN && bits(word, line) == 0
+    }
+
     pub(crate) fn outcome(&self) -> Option<Outcome> {
         let word = self.0.load(SeqCst);
         if word & STATE_MASK != SETTLED {

@@ -1,5 +1,6 @@
 //! The one writer for the joined saved dispatch state.
 
+use super::{StopPart, StopReporter};
 use std::{
     collections::HashMap,
     future::Future,
@@ -75,10 +76,14 @@ pub(super) enum Installed {
     /// Set zero was entered and `cut` came first: the build has not returned,
     /// and this keeps the attempt.
     Outstanding(Box<OutstandingSave>),
+    /// Set zero was entered and its call ended without proving an effect: the
+    /// build has not returned. The ticket stays in the book, and this keeps
+    /// the writer. The error is the diagnostic and proves no rollback.
+    Undecided(Box<OutstandingSave>, StoreError),
 }
 
-/// The custody of a start's save with no known end. Dropping it gives up only
-/// the wait for that end.
+/// The custody of a start's save with no known end or effect. Dropping it
+/// gives up the writer, and with it any wait for that end.
 pub(super) struct OutstandingSave {
     writer: Writer,
 }
@@ -94,6 +99,13 @@ impl OutstandingSave {
 pub(super) fn unresolved(lines: BookLines) -> usize {
     usize::from(lines.owed_off != Some(LineEnd::Done))
         + usize::from(lines.save_in_flight != Some(LineEnd::Done))
+}
+
+/// The start's error where storage gave none.
+fn unsettled() -> StoreError {
+    StoreError::Backend(orch_core::Error::other(
+        "the start's dispatch save did not settle",
+    ))
 }
 
 /// The storage side of the writer.
@@ -130,12 +142,14 @@ struct Shared {
     newest: AtomicU64,
     /// The writer task ended unexpectedly.
     dead: AtomicBool,
+    /// Taken under the book lock when the debt first has a final end.
+    debt_reporter: Mutex<Option<StopReporter>>,
 }
 
 impl Shared {
     /// One book step, which then gives each answer it made to its observer.
     fn step<T>(&self, step: impl FnOnce(&mut Book, Seen, &mut HashMap<u64, Watcher>) -> T) -> T {
-        self.controls.step(|book, seen| {
+        let (out, debt) = self.controls.step(|book, seen| {
             let mut watchers = self.watchers.lock().unwrap_or_else(PoisonError::into_inner);
             let out = step(book, seen, &mut watchers);
             for answer in book.take_answers() {
@@ -143,8 +157,31 @@ impl Shared {
                     let _ = watcher.reply.send((answer, watcher.failure));
                 }
             }
-            out
-        })
+            let debt = if seen.t0().is_some() {
+                let mut reporter = self
+                    .debt_reporter
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if reporter.is_some() {
+                    book.lines(false, seen).owed_off.map(|end| {
+                        (
+                            reporter.take().expect("debt reporter is installed"),
+                            end,
+                            seen.now(),
+                        )
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (out, debt)
+        });
+        if let Some((report, end, at)) = debt {
+            report(StopPart::OwedOff, end, at);
+        }
+        out
     }
 
     /// The stop lines of a book whose start's build has returned.
@@ -271,7 +308,15 @@ impl SwitchWriter {
         if writer.pending.is_some() {
             return Installed::Outstanding(Box::new(OutstandingSave { writer }));
         }
+        // The book alone says whether the end settled the entered ticket.
+        let undecided = writer
+            .shared
+            .step(|book, _, _| book.ticket().is_some_and(|ticket| ticket.entered));
         match writer.start_failure.take() {
+            failure if undecided => Installed::Undecided(
+                Box::new(OutstandingSave { writer }),
+                failure.unwrap_or_else(unsettled),
+            ),
             Some(error) => Installed::Failed(error),
             None => Installed::Serving(Self::start(writer, activation)),
         }
@@ -342,6 +387,18 @@ impl SwitchWriter {
             .publish_stop(admitted.into_std());
         self.shared.step(|book, seen, _| book.seal(seen));
         self.shared.wake();
+    }
+
+    /// Watch the debt from Stop admission through its final book transition.
+    /// The writer's join and the claim gate are independent of this notice.
+    pub(super) fn observe_debt(&self, report: StopReporter) {
+        self.shared.step(|_, _, _| {
+            *self
+                .shared
+                .debt_reporter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(report);
+        });
     }
 
     /// Wait for the writer: it ends once it owes nothing it can still do,
@@ -423,6 +480,7 @@ impl Writer {
             wake: watch::Sender::new(0),
             newest: AtomicU64::new(0),
             dead: AtomicBool::new(false),
+            debt_reporter: Mutex::default(),
         });
         Self {
             woken: shared.wake.subscribe(),
@@ -558,11 +616,7 @@ impl Writer {
         // that carries none came from Stop or a loss and fails nothing.
         let refused = end == SaveEnd::NotEntered && !storage_failed;
         if ticket.number == 0 && !matches!(end, SaveEnd::Durable { .. }) && !refused {
-            self.start_failure = Some(failure.take().unwrap_or_else(|| {
-                StoreError::Backend(orch_core::Error::other(
-                    "the start's dispatch save did not settle",
-                ))
-            }));
+            self.start_failure = Some(failure.take().unwrap_or_else(unsettled));
         }
         self.shared.step(|book, seen, watchers| {
             if let Some(watcher) = watchers.get_mut(&ticket.number) {
@@ -1134,7 +1188,6 @@ mod tests {
                 SaveEnd::Refused {
                     class: ErrorClass::NotExecuted,
                 },
-                SaveEnd::Undecided,
             ] {
                 let controls = manual_controls();
                 let port = scripted([Save::Ends(end)]);
@@ -1142,6 +1195,44 @@ mod tests {
                 assert!(matches!(outcome, Installed::Failed(_)), "{value:?} {end:?}");
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 assert_eq!(port.values().len(), 1, "no writer remains to retry");
+            }
+        }
+    }
+
+    /// An end that proves neither a commit nor a rollback is no returned
+    /// build: the ticket stays entered and the writer stays in custody.
+    #[tokio::test(start_paused = true)]
+    async fn an_undecided_start_save_keeps_its_ticket_and_writer_in_custody() {
+        for value in [Setting::On, Setting::Off] {
+            // An entered ticket cannot prove that it never entered.
+            for end in [SaveEnd::Undecided, SaveEnd::NotEntered] {
+                let controls = manual_controls();
+                let port = scripted([Save::Ends(end)]);
+                let from = Instant::now();
+                let outcome = installed(&controls, &port, value, StartChoice::Automatic).await;
+                let Installed::Undecided(custody, _) = outcome else {
+                    panic!("no proven effect: {value:?} {end:?}");
+                };
+                assert!(from.elapsed() < ANSWER_BOUND, "the answer is not held");
+                let entered = || {
+                    controls.step(|book, _| {
+                        book.ticket()
+                            .is_some_and(|ticket| ticket.number == 0 && ticket.entered)
+                    })
+                };
+                assert!(entered(), "{value:?} {end:?}");
+                assert_eq!(custody.lines().save_in_flight, None);
+                controls.fences().publish_stop(Instant::now().into_std());
+                tokio::time::sleep(DRAIN_BOUND + Duration::from_secs(1)).await;
+                assert!(entered(), "the same ticket through cut");
+                assert_ne!(custody.lines().save_in_flight, Some(LineEnd::Done));
+                if value == Setting::Off {
+                    assert_ne!(custody.lines().owed_off, Some(LineEnd::Done));
+                }
+                assert_eq!(port.values().len(), 1, "nothing is presented again");
+                assert!(Arc::strong_count(&port) > 1, "custody owns the port");
+                drop(custody);
+                assert_eq!(Arc::strong_count(&port), 1);
             }
         }
     }
@@ -1167,7 +1258,9 @@ mod tests {
                         writer.join().await;
                     }
                     Installed::Failed(_) => assert_eq!(ends, NOTHING_WRITTEN),
-                    Installed::Outstanding(_) => panic!("the save has ended: {ends:?}"),
+                    Installed::Outstanding(_) | Installed::Undecided(..) => {
+                        panic!("the save has ended: {ends:?}")
+                    }
                 }
             } else {
                 // The composer publishes on the fences alone during a build.
@@ -1203,6 +1296,129 @@ mod tests {
             assert_eq!(*port.kept.lock().expect("origin choices"), [keeps, false]);
             writer.join().await;
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_replacement_keeps_debt_open_until_settlement() {
+        let stuck = SaveEnd::Refused {
+            class: ErrorClass::NotExecuted,
+        };
+        for (settled, debt) in [(DURABLE, LineEnd::Done), (NOTHING_WRITTEN, LineEnd::Failed)] {
+            let (end, save) = oneshot::channel();
+            let rig = rig([Save::Ends(stuck), Save::Waits(save)]);
+            assert_eq!(rig.set(Setting::Off).await.1, Certainty::NotExecuted);
+            let replacement = rig.ask(Setting::On);
+            idle().await;
+            tokio::time::sleep(FIRST_PAUSE).await;
+            assert_eq!(rig.port.values(), [false, true], "the replacement entered");
+            let (notice, mut notices) = tokio::sync::mpsc::unbounded_channel();
+            rig.writer.observe_debt(Arc::new(move |part, end, _| {
+                notice
+                    .send((part, end))
+                    .expect("the test receives the notice");
+            }));
+            rig.writer.stop(Instant::now());
+            assert_eq!(rig.writer.lines().owed_off, None);
+            assert!(
+                notices.try_recv().is_err(),
+                "live replacement is still Open"
+            );
+            end.send(settled).expect("settle the live replacement");
+            assert_eq!(notices.recv().await, Some((StopPart::OwedOff, debt)));
+            replacement
+                .await
+                .expect("join the request")
+                .expect("admit On");
+            rig.writer.join().await;
+            assert!(notices.try_recv().is_err(), "the debt reports once");
+        }
+    }
+
+    /// Let the real saved-row port enter and commit, then hold its receipt
+    /// away from the startup ticket until after cut.
+    struct HeldReceipt {
+        row: super::super::saved_dispatch::SavedRow,
+        committed: Mutex<Option<oneshot::Sender<()>>>,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SwitchPort for HeldReceipt {
+        async fn present(
+            &self,
+            value: bool,
+            keep_origin: bool,
+            enter: Box<dyn FnOnce() -> bool + Send>,
+        ) -> Ended {
+            let ended = self.row.present(value, keep_origin, enter).await;
+            assert!(matches!(ended.0, SaveEnd::Durable { .. }));
+            self.committed
+                .lock()
+                .expect("receipt handoff")
+                .take()
+                .expect("one write")
+                .send(())
+                .expect("observe the commit");
+            self.release.notified().await;
+            ended
+        }
+
+        async fn sync_on(&self, enter: Box<dyn FnOnce() -> bool + Send>) -> Ended {
+            self.row.sync_on(enter).await
+        }
+
+        async fn refresh(&self, saved: SettledSwitch) -> store::Result<()> {
+            self.row.refresh(saved).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_startup_commit_with_a_held_receipt_earns_no_save_done_at_cut() {
+        let invented = super::super::saved_dispatch::tests::Invented::open();
+        let controls = manual_controls();
+        let (committed, commit) = oneshot::channel();
+        let port = Arc::new(HeldReceipt {
+            row: invented.port("held-startup-receipt"),
+            committed: Mutex::new(Some(committed)),
+            release: tokio::sync::Notify::new(),
+        });
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let build = tokio::spawn(SwitchWriter::install(
+            controls.clone(),
+            port.clone(),
+            Arc::new(move || Box::pin(gate.clone().lock_owned())),
+            Setting::Off,
+            StartChoice::Automatic,
+            Activation::Composer,
+        ));
+        tokio::time::timeout(DRAIN_BOUND, commit)
+            .await
+            .expect("commit bound")
+            .expect("the row committed");
+        assert_eq!(invented.saved().await, Some(false));
+        let admitted = Instant::now() - DRAIN_BOUND + Duration::from_secs(1);
+        controls.fences().publish_stop(admitted.into_std());
+
+        let outcome = tokio::time::timeout(DRAIN_BOUND, build)
+            .await
+            .expect("cut bound")
+            .expect("the build task");
+        let Installed::Outstanding(save) = outcome else {
+            panic!("an entered save with a hidden receipt stays in custody");
+        };
+        assert!(controls.step(|book, _| book.ticket().is_some_and(|ticket| ticket.entered)));
+        assert_eq!(save.lines().save_in_flight, None);
+        assert_eq!(save.lines().owed_off, None);
+        let told = super::super::stop_report::tests::Told::default();
+        super::super::stop_report::switch(&told.reporter(), Some(save.lines()), true);
+        assert!(told.parts().is_empty());
+        assert!(
+            Arc::strong_count(&port) > 1,
+            "the outstanding save owns the port"
+        );
+        drop(save);
+        drop(port);
+        invented.close().await;
     }
 
     /// Rule 5: the line open at `cut` stays open, also when the reply and the

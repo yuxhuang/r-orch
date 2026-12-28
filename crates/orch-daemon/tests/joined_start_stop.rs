@@ -1158,8 +1158,10 @@ async fn stopped_project_starts_again_with_the_same_rows_and_the_next_restart_se
     );
 }
 
+/// The build ends past the drain deadline, so it is parked and keeps the
+/// directory until this process ends.
 #[tokio::test]
-async fn stop_over_a_held_begun_build_is_incomplete_and_the_next_start_serves() {
+async fn stop_over_a_held_begun_build_is_incomplete_and_keeps_the_directory() {
     let root = tempfile::tempdir().expect("private fixture root");
     let project = Project::invent(root.path());
     project.seed(&[FIRST]).await;
@@ -1179,6 +1181,13 @@ async fn stop_over_a_held_begun_build_is_incomplete_and_the_next_start_serves() 
             Ok(())
         },
     );
+    let (ended, build_ended) = oneshot::channel();
+    let build = async move {
+        let built = build.await;
+        // The stop parks in this same poll, before the test goes on.
+        ended.send(()).expect("the test waits for the build");
+        built
+    };
     // Admitted 17 s ago, so the 19 s bound ends about 2 s from now.
     let admitted = tokio::time::Instant::now() - Duration::from_secs(17);
     let mut stop = NativeRuntime::stop_begun_build(data, admitted, build);
@@ -1202,14 +1211,13 @@ async fn stop_over_a_held_begun_build_is_incomplete_and_the_next_start_serves() 
     ));
 
     resume.send(()).expect("the build is still owned");
-    drop(project.released_lock().await);
-    let whole = project.start().await;
-    assert!(
-        served_record(&whole.owner, EntityKind::Task, FIRST.task)
-            .await
-            .is_some()
-    );
-    assert_eq!(whole.stop().await, clean_stop(0));
+    within("the held build to end", build_ended)
+        .await
+        .expect("the build runs on to its end");
+    assert!(matches!(
+        DataDir::acquire(&project.data(), &holder()),
+        Err(DataDirError::Held(_))
+    ));
 }
 
 /// Builds as the composer does, on a blocking thread, so that a build that
