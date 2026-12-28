@@ -1210,6 +1210,15 @@ pub async fn dispatch_get<S: Storage + ?Sized>(
     authority: &Authority<'_>,
     request: &RequestFrame3,
 ) -> Result<Option<Versioned<Value>>, ErrorBody> {
+    dispatch_get_with_clock(storage, authority, request, &SystemClock).await
+}
+
+async fn dispatch_get_with_clock<S: Storage + ?Sized>(
+    storage: &S,
+    authority: &Authority<'_>,
+    request: &RequestFrame3,
+    clock: &dyn Clock,
+) -> Result<Option<Versioned<Value>>, ErrorBody> {
     permit(authority, request)?;
     let (kind, id) = match &request.req {
         Request::TaskGet(args) => (EntityKind::Task, &args.id),
@@ -1220,7 +1229,20 @@ pub async fn dispatch_get<S: Storage + ?Sized>(
         Request::ContextGet(args) => (EntityKind::Context, &args.key),
         _ => return Err(refuse("this operation does not read one entity")),
     };
-    get_versioned(storage, authority.caller.clone(), kind, id).await
+    let mut result = get_versioned(storage, authority.caller.clone(), kind, id).await?;
+    if kind == EntityKind::Context {
+        // Use the same lexical, inclusive cutoff as the framed point read.
+        let now = clock.now_iso();
+        if result
+            .as_ref()
+            .and_then(|row| row.entity.get("expires_at"))
+            .and_then(Value::as_str)
+            .is_some_and(|expiry| expiry < now.as_str())
+        {
+            result = None;
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1601,6 +1623,69 @@ mod tests {
             session: Some(cli),
             lease: None,
         }
+    }
+
+    #[tokio::test]
+    async fn context_point_reads_agree_at_expiry_and_preserve_the_row() {
+        use orch_core::test_support::FixedClock;
+
+        let key = "synthetic";
+        let (storage, _root) = sqlite(vec![context(key, Some(at(0)))]).await;
+        let (caller, cli) = (owner(), cli());
+        let authority = list_authority(&caller, &cli);
+        let request = RequestFrame3::parse(
+            r#"{"id":1,"req":{"op":"context.get","args":{"key":"synthetic"}}}"#,
+        )
+        .expect("parse the synthetic ContextGet request");
+        let snapshot = storage.read(caller.clone()).await.expect("open a snapshot");
+        let before = snapshot
+            .get(EntityKind::Context, key)
+            .await
+            .expect("read the original Context row")
+            .expect("the fixture stores the Context row");
+        let versioned = versioned(&before, &caller.principal).expect("encode the original row");
+
+        for offset in [-1, 0, 1] {
+            let result = dispatch_get_with_clock(
+                &storage,
+                &authority,
+                &request,
+                &FixedClock::at(NOW + offset),
+            )
+            .await
+            .expect("read Context through dispatch_get");
+            let expected = (offset <= 0).then_some(&versioned);
+            assert_eq!(result.as_ref(), expected, "offset {offset}");
+
+            let framed = super::super::get_reply::point_reply(
+                snapshot.as_ref(),
+                &caller.principal,
+                &request,
+                0,
+                &at(offset),
+            )
+            .await
+            .expect("build the framed Context reply");
+            let frame = framed
+                .lines()
+                .next()
+                .expect("the Context reply has a frame");
+            let body: Value = serde_json::from_slice(&frame).expect("decode the Context frame");
+            assert_eq!(
+                body["ok"],
+                serde_json::to_value(expected).expect("encode the expected row or null"),
+                "framed reply at offset {offset}",
+            );
+        }
+        drop(snapshot);
+        let after = storage
+            .read(caller)
+            .await
+            .expect("open a new snapshot after the reads")
+            .get(EntityKind::Context, key)
+            .await
+            .expect("read the retained Context row");
+        assert_eq!(after, Some(before));
     }
 
     pub(super) fn reply_body(reply: ReadReply, request_id: u64, commit_seq: u64) -> Value {
