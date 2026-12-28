@@ -296,6 +296,9 @@ impl IntentRead for Snapshot {
 pub(super) struct SettledAttention<'a> {
     pub(super) jobs: &'a dyn Jobs,
     pub(super) handover: &'a Handover,
+    /// Told when a poll of the pass's wait for its reads does not finish.
+    #[cfg(test)]
+    pub(super) pending: &'a tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -303,7 +306,10 @@ impl Jobs for SettledAttention<'_> {
     async fn run(&self, job: Job) -> std::result::Result<Ran, JobError> {
         let result = self.jobs.run(job).await;
         if job == Job::EvaluateAttention {
-            self.handover.settled().await;
+            let settled = self.handover.settled();
+            #[cfg(test)]
+            let settled = super::noting_pending(settled, self.pending);
+            settled.await;
         }
         result
     }
