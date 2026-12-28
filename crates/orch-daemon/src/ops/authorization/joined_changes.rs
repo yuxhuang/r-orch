@@ -13,6 +13,7 @@ use orch_core::store::{self, Caller, StoreError, UnitOfWork, WriteWork};
 use orch_engine::NativeReadError;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::sqlite::WriteAttempt;
+use orch_infra::storage::Paths;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::OpClass;
 use orch_proto::v3::request::RequestFrame3;
@@ -90,6 +91,44 @@ impl AdmittedChange {
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
         let Some(change) = LocalTaskChange::prepare(&self.request.req).await else {
+            return Ok(None);
+        };
+        let expected = self.request.expected_revision;
+        let (refused, mut detail) = tokio::sync::oneshot::channel();
+        let outcome = self
+            .run(write, move |unit| {
+                reported(change.apply(unit, expected), refused)
+            })
+            .await;
+        diagnosed(outcome, detail.try_recv().ok()).map(Some)
+    }
+
+    /// Inactive assignment for both local and offline peer addresses. Paths
+    /// come from the served runtime, and peer observation precedes the writer.
+    pub(super) async fn run_complete_task_assignment<F>(
+        self,
+        paths: &Paths,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Option<Executed>, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        self.run_prepared_task_assignment(
+            async |request| LocalTaskChange::prepare_complete_assignment(request, paths).await,
+            write,
+        )
+        .await
+    }
+
+    pub(super) async fn run_prepared_task_assignment<F>(
+        self,
+        prepare: impl AsyncFnOnce(&orch_proto::ops::Request) -> Option<LocalTaskChange>,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Option<Executed>, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let Some(change) = prepare(&self.request.req).await else {
             return Ok(None);
         };
         let expected = self.request.expected_revision;
