@@ -6,11 +6,8 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 
-#[allow(
-    dead_code,
-    reason = "final-object reconciliation is inactive until issue 135 integration"
-)]
 mod orphans;
+pub use orphans::{BlobAdoption, BlobAdoptionOutcome, BlobAdoptionPass};
 
 mod temporaries;
 pub use temporaries::TemporarySweep;
@@ -246,6 +243,12 @@ impl DiskBlobStore {
             Ok(self.writable_tmp()?.rename(&scratch.name, &cd_dir, name)?)
         })?;
         self.sync_name(ab, cd, name)
+    }
+
+    /// Makes the name of a stored object durable, as a put of the same bytes does.
+    pub(crate) fn sync_published(&self, hash: &BlobHash) -> Result<()> {
+        let (ab, cd, name) = names(hash);
+        self.sync_name(&ab, &cd, &name)
     }
 
     fn sync_name(&self, ab: &str, cd: &str, name: &str) -> Result<()> {

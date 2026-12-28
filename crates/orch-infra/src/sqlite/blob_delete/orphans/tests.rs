@@ -1,23 +1,56 @@
 #![cfg(target_os = "linux")]
 
+use super::super::{BlobDeleteOutcome, submit_blob_delete, submit_blob_delete_for_test};
 use super::*;
-use crate::blob::{BlobReferences, DiskBlobStore};
-use crate::sqlite::{ConnectionRole, Synchronous, migrations::migrate, open_connection, test_data};
+use crate::blob::{BlobAdoption, BlobAdoptionPass, BlobReferences, DiskBlobStore};
+use crate::data_dir::DataDir;
+use crate::sqlite::intents::Intents;
+use crate::sqlite::test_support::{self, CommitControl, CommitFault};
+use crate::sqlite::{
+    BlobRetirement, ConnectionRole, DeletionExclusion, DueJob, SqliteStorage, StorageOptions,
+    Synchronous, VerifyOptions, WriteOutcome, migrations::migrate, open_connection, test_data,
+};
+use orch_core::store::intents::IntentPayload;
+use orch_core::store::{self, Principal};
 use rusqlite::params;
 use std::fs::{self, File};
-use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+const DAY_MS: i64 = 86_400_000;
+/// The wall clock of day 0, in the milliseconds the storage takes.
+const DAY_0_MS: i64 = 1_000_000_000_000;
+const PATIENCE: Duration = Duration::from_secs(20);
+const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
 
 fn written() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
 }
 
+fn day(n: i64) -> i64 {
+    DAY_0_MS + n * DAY_MS
+}
+
+fn wall(ms: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(ms as u64)
+}
+
+fn set_mtime(path: &Path, time: SystemTime) {
+    File::options()
+        .write(true)
+        .open(path)
+        .expect("open invented file")
+        .set_modified(time)
+        .expect("set synthetic clock");
+}
+
 struct Fixture {
     disk: DiskBlobStore,
-    data: crate::data_dir::DataDir,
+    data: Arc<DataDir>,
     temp: tempfile::TempDir,
 }
 
@@ -29,7 +62,11 @@ impl Fixture {
         migrate(&data, &mut conn).expect("migrate synthetic database");
         drop(conn);
         let disk = DiskBlobStore::open(data.root()).expect("open synthetic object store");
-        Self { disk, data, temp }
+        Self {
+            disk,
+            data: Arc::new(data),
+            temp,
+        }
     }
 
     fn path(&self, hash: BlobHash) -> PathBuf {
@@ -45,20 +82,16 @@ impl Fixture {
 
     fn put(&self, bytes: &[u8]) -> BlobHash {
         let hash = self.disk.put(bytes).expect("publish synthetic bytes");
-        File::options()
-            .write(true)
-            .open(self.path(hash))
-            .expect("open published object")
-            .set_modified(written())
-            .expect("set synthetic clock");
+        set_mtime(&self.path(hash), written());
         hash
     }
 
     fn aged(&self, now: SystemTime) -> Vec<BlobHash> {
         let mut scan = self.disk.scan_orphan_objects(now).expect("start inventory");
         let mut aged = Vec::new();
-        while let Some(page) = scan.page().expect("read disk page") {
-            aged.extend(page);
+        while let Some(page) = scan.page() {
+            assert_eq!(page.errors, 0, "stable inventory");
+            aged.extend(page.aged);
         }
         aged
     }
@@ -120,10 +153,18 @@ fn ignores_wrong_shards_links_special_names_and_keeps_advancing() {
         .expect("start inventory");
     let mut observed = Vec::new();
     let mut pages = 0;
-    while let Some(page) = scan.page().expect("read disk page") {
-        observed.extend(page);
+    let (mut unknown, mut errors) = (0, 0);
+    while let Some(page) = scan.page() {
+        observed.extend(page.aged);
+        unknown += page.unknown;
+        errors += page.errors;
         pages += 1;
     }
+    assert_eq!(
+        (unknown, errors),
+        (2, 0),
+        "the hard-linked object and the symlink are counted"
+    );
     assert!(pages >= 3, "ignored entries consume the listing budget");
     assert_eq!(
         observed,
@@ -233,4 +274,820 @@ fn layout_and_registration_errors_do_not_produce_candidates() {
         fs::read(moved.join(&hex[..2]).join(&hex[2..4]).join(hex)).expect("read retained object"),
         b"still present after failed comparison"
     );
+}
+
+fn owner(project: &str) -> Caller {
+    Caller {
+        project: project.into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    }
+}
+
+/// A storage over the invented data directory of `files`.
+struct Rig {
+    files: Fixture,
+    storage: SqliteStorage,
+    commit: CommitControl,
+}
+
+/// What the steps of one adoption pass added up to.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tally {
+    pages: usize,
+    candidates: usize,
+    registered: usize,
+    recent: usize,
+    unknown: usize,
+    missing: usize,
+    errors: usize,
+    partial: bool,
+    outcomes: Vec<BlobAdoptionOutcome>,
+}
+
+impl Tally {
+    fn count(&self, outcome: BlobAdoptionOutcome) -> usize {
+        self.outcomes.iter().filter(|o| **o == outcome).count()
+    }
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::over(Fixture::new())
+    }
+
+    fn over(files: Fixture) -> Self {
+        let (storage, commit) = Self::open(&files);
+        Self {
+            files,
+            storage,
+            commit,
+        }
+    }
+
+    fn open(files: &Fixture) -> (SqliteStorage, CommitControl) {
+        // A busy test host must not decide whether a read is admitted.
+        let options = StorageOptions {
+            unbounded_read_admission: true,
+            ..StorageOptions::default()
+        };
+        test_support::open(files.data.clone(), options).expect("open invented storage")
+    }
+
+    async fn reopen(&mut self) {
+        self.storage.close().await.expect("close invented storage");
+        (self.storage, self.commit) = Self::open(&self.files);
+    }
+
+    /// One committed unit of the test's own, as a publisher or a consumer would make it.
+    fn write(&self, work: impl FnOnce(&Transaction<'_>) -> Result<()> + Send + 'static) {
+        self.storage
+            .blob_maintenance_writer()
+            .submit(Lane::Maintenance, None, work)
+            .expect("admit fixture write")
+            .wait()
+            .expect("commit fixture write");
+    }
+
+    fn register(&self, project: &'static str, hash: BlobHash) {
+        let size = fs::metadata(self.files.path(hash))
+            .expect("registered object")
+            .len() as i64;
+        self.write(move |tx| {
+            BlobReferences::register_published(tx, project, &hash, size, 0)
+                .expect("register as a publisher does");
+            Ok(())
+        });
+    }
+
+    /// The registrations of `hash` with their marks.
+    fn rows(&self, hash: BlobHash) -> Vec<(String, Option<i64>)> {
+        let conn = open_connection(
+            &self.files.data,
+            ConnectionRole::Reader,
+            Synchronous::Normal,
+        )
+        .expect("open synthetic reader");
+        conn.prepare(
+            "SELECT project_id,unreferenced_since FROM blobs WHERE sha256=?1 ORDER BY project_id",
+        )
+        .expect("prepare registration read")
+        .query_map([hash.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("read registrations")
+        .collect::<rusqlite::Result<_>>()
+        .expect("registration rows")
+    }
+
+    fn pending_deletes(&self) -> Vec<(String, u64)> {
+        let conn = open_connection(
+            &self.files.data,
+            ConnectionRole::Reader,
+            Synchronous::Normal,
+        )
+        .expect("open synthetic reader");
+        conn.prepare(
+            "SELECT project_id,id FROM intents WHERE done_at IS NULL AND kind='blob.delete'
+             ORDER BY project_id,id",
+        )
+        .expect("prepare intent read")
+        .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))
+        .expect("read intents")
+        .collect::<rusqlite::Result<_>>()
+        .expect("intent rows")
+    }
+
+    async fn step(&self, pass: &mut BlobAdoptionPass, now: i64) -> store::Result<BlobAdoption> {
+        self.storage.adopt_blob_step(owner("p"), pass, now).await
+    }
+
+    /// Steps `pass` to the end of its listing.
+    async fn finish(&self, pass: &mut BlobAdoptionPass, now: i64) -> Tally {
+        let mut tally = Tally::default();
+        for _ in 0..2000 {
+            match self.step(pass, now).await.expect("adoption step") {
+                BlobAdoption::Page {
+                    candidates,
+                    registered,
+                    recent,
+                    unknown,
+                    missing,
+                    errors,
+                } => {
+                    tally.pages += 1;
+                    tally.candidates += candidates;
+                    tally.registered += registered;
+                    tally.recent += recent;
+                    tally.unknown += unknown;
+                    tally.missing += missing;
+                    tally.errors += errors;
+                }
+                BlobAdoption::Object(outcome) => tally.outcomes.push(outcome),
+                BlobAdoption::Complete { partial } => {
+                    tally.partial = partial;
+                    return tally;
+                }
+            }
+        }
+        panic!("the invented listing did not end");
+    }
+
+    async fn adopt_all(&self, now: i64) -> Tally {
+        self.finish(&mut BlobAdoptionPass::default(), now).await
+    }
+
+    /// A pass whose first page found exactly one candidate.
+    async fn listed(&self, now: i64) -> BlobAdoptionPass {
+        let mut pass = BlobAdoptionPass::default();
+        for _ in 0..16 {
+            match self.step(&mut pass, now).await.expect("listing step") {
+                BlobAdoption::Page { candidates: 0, .. } => {}
+                BlobAdoption::Page { candidates: 1, .. } => return pass,
+                other => panic!("unexpected listing answer: {other:?}"),
+            }
+        }
+        panic!("the listing did not find the object");
+    }
+
+    async fn object(&self, pass: &mut BlobAdoptionPass, now: i64) -> BlobAdoptionOutcome {
+        match self.step(pass, now).await.expect("candidate step") {
+            BlobAdoption::Object(outcome) => outcome,
+            other => panic!("unexpected candidate answer: {other:?}"),
+        }
+    }
+
+    async fn retire_page(&self, project: &str, now: i64) -> store::Result<BlobRetirement> {
+        self.storage
+            .retire_blob_page(owner(project), DeletionExclusion::default(), None, now)
+            .await
+    }
+
+    /// One whole page of retirements; the invented projects never have a second.
+    async fn retire(&self, project: &str, now: i64) -> usize {
+        match self.retire_page(project, now).await.expect("retirement") {
+            BlobRetirement::Page {
+                retired,
+                next: None,
+            } => retired,
+            other => panic!("unexpected retirement: {other:?}"),
+        }
+    }
+
+    fn perform_one(&self, project: &str, intent: u64, now: i64) -> BlobDeleteOutcome {
+        submit_blob_delete(&self.storage, owner(project), intent, now)
+            .expect("submit deletion")
+            .wait()
+            .expect("deletion outcome")
+    }
+
+    fn perform(&self, now: i64) -> Vec<BlobDeleteOutcome> {
+        self.pending_deletes()
+            .into_iter()
+            .map(|(project, intent)| self.perform_one(&project, intent, now))
+            .collect()
+    }
+
+    /// The daily pass of one project: adoption to the end, then retirement, then the intents.
+    async fn daily(&self, now: i64) -> Tally {
+        let tally = self.adopt_all(now).await;
+        self.retire("p", now).await;
+        self.perform(now);
+        tally
+    }
+
+    fn whole(&self, hash: BlobHash) -> bool {
+        self.files.disk.get(&hash).is_ok()
+    }
+
+    fn gone(&self, hash: BlobHash) -> bool {
+        !self.files.path(hash).exists()
+    }
+}
+
+#[tokio::test]
+async fn orphan_final_recheck_rejects_stale_candidate() {
+    let now = day(10);
+    for case in [
+        "registered elsewhere",
+        "named without a row",
+        "pending deletion",
+        "object tree replaced",
+        "corrupt bytes",
+        "gone",
+        "naming over budget",
+        "too many pending intents",
+        "exactly the pending bound",
+    ] {
+        let f = Rig::new();
+        let bytes = format!("listed before the change: {case}").into_bytes();
+        let hash = f.files.put(&bytes);
+        let path = f.files.path(hash);
+        let text = hash.to_string();
+        let mut pass = f.listed(now).await;
+        let mut kept = path.clone();
+        let mut left = Some(bytes.clone());
+        let mut registrations = Vec::new();
+        let expected = match case {
+            "registered elsewhere" => {
+                f.register("other", hash);
+                registrations.push(("other".to_owned(), None));
+                BlobAdoptionOutcome::Registered
+            }
+            "named without a row" => {
+                f.write(move |tx| {
+                    tx.execute(
+                        "INSERT INTO task_attachments(project_id,task_id,name,sha256)
+                         VALUES('other','t','a',?1)",
+                        [text],
+                    )?;
+                    Ok(())
+                });
+                BlobAdoptionOutcome::Named
+            }
+            "pending deletion" => {
+                f.write(move |tx| {
+                    Intents::new(tx, &owner("other"))
+                        .add_intent(&IntentPayload::BlobDelete { hash: text }, 1)?;
+                    Ok(())
+                });
+                BlobAdoptionOutcome::Pending
+            }
+            "object tree replaced" => {
+                let blobs = f.files.temp.path().join("data/blobs");
+                fs::rename(blobs.join("sha256"), blobs.join("moved")).expect("move the tree");
+                fs::create_dir(blobs.join("sha256")).expect("another tree");
+                let hex = hash.to_string();
+                kept = blobs
+                    .join("moved")
+                    .join(&hex[..2])
+                    .join(&hex[2..4])
+                    .join(hex);
+                BlobAdoptionOutcome::Deferred
+            }
+            "corrupt bytes" => {
+                fs::write(&path, b"other bytes under the name").expect("damage the object");
+                left = Some(b"other bytes under the name".to_vec());
+                BlobAdoptionOutcome::Corrupt
+            }
+            "gone" => {
+                fs::remove_file(&path).expect("remove the invented object");
+                left = None;
+                BlobAdoptionOutcome::Missing
+            }
+            "naming over budget" => {
+                f.write(|tx| {
+                    tx.execute(
+                        "INSERT INTO blobs
+                         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100001)
+                         SELECT 'filler', printf('%064x', i), 1, 'disk', 0, NULL FROM n",
+                        [],
+                    )?;
+                    Ok(())
+                });
+                BlobAdoptionOutcome::Deferred
+            }
+            _ => {
+                let rows = PENDING_ROWS + i64::from(case == "too many pending intents");
+                f.write(move |tx| {
+                    tx.execute(
+                        "INSERT INTO intents(project_id,id,kind,payload,created_at)
+                         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+                         SELECT 'other', i, 'file.delete', '{}', 0 FROM n",
+                        [rows],
+                    )?;
+                    Ok(())
+                });
+                if rows > PENDING_ROWS {
+                    BlobAdoptionOutcome::Deferred
+                } else {
+                    registrations.push(("p".to_owned(), None));
+                    BlobAdoptionOutcome::Adopted
+                }
+            }
+        };
+        assert_eq!(f.object(&mut pass, now).await, expected, "{case}");
+        assert_eq!(f.rows(hash), registrations, "{case}");
+        assert_eq!(fs::read(&kept).ok(), left, "{case}");
+        f.storage.close().await.expect("close invented storage");
+    }
+
+    // After retirement, a registration in either project keeps the file.
+    for project in ["p", "other"] {
+        let f = Rig::new();
+        let hash = f.files.put(b"named again after its retirement");
+        assert_eq!(
+            f.adopt_all(now).await.count(BlobAdoptionOutcome::Adopted),
+            1
+        );
+        assert_eq!(f.retire("p", now).await, 0);
+        assert_eq!(f.retire("p", now + 7 * DAY_MS).await, 1);
+        f.register(project, hash);
+        assert_eq!(
+            f.perform(now + 7 * DAY_MS),
+            [BlobDeleteOutcome::Retained],
+            "{project}"
+        );
+        assert!(f.whole(hash), "{project}");
+        f.storage.close().await.expect("close invented storage");
+    }
+}
+
+#[tokio::test]
+async fn orphan_grace_and_bounded_outcomes() {
+    let f = Rig::new();
+    let now = day(10);
+    let edge = wall(now) - GRACE;
+    let good: Vec<BlobHash> = (0..3)
+        .map(|n| f.files.put(format!("collect {n}").as_bytes()))
+        .collect();
+    let exact = f.files.put(b"exactly seven days old");
+    set_mtime(&f.files.path(exact), edge);
+    let young = f.files.put(b"one nanosecond short");
+    set_mtime(&f.files.path(young), edge + Duration::from_nanos(1));
+    let future = f.files.put(b"dated in the future");
+    set_mtime(&f.files.path(future), wall(now) + Duration::from_secs(1));
+    let registered = f.files.put(b"registered by the other project");
+    f.register("other", registered);
+    let linked = f.files.put(b"linked twice");
+    fs::hard_link(f.files.path(linked), f.files.temp.path().join("alias")).expect("second link");
+    let first = f.files.path(good[0]);
+    let shard = first.parent().expect("object shard");
+    let symlinked = format!("{}{}", &good[0].to_string()[..4], "f".repeat(60));
+    symlink(&first, shard.join(symlinked)).expect("canonical symlink name");
+    for i in 0..259 {
+        fs::write(shard.join(format!("ignore-{i}")), b"synthetic").expect("add listing work");
+    }
+
+    let mut tally = f.adopt_all(now).await;
+    assert!(tally.pages >= 3, "{}", tally.pages);
+    tally.pages = 0;
+    assert_eq!(
+        tally,
+        Tally {
+            pages: 0,
+            candidates: 4,
+            registered: 1,
+            recent: 1,
+            unknown: 3,
+            missing: 0,
+            errors: 0,
+            partial: false,
+            outcomes: vec![BlobAdoptionOutcome::Adopted; 4],
+        }
+    );
+
+    let mine: Vec<BlobHash> = good.iter().copied().chain([exact]).collect();
+    assert_eq!(f.retire("p", now).await, 0, "the first visit only marks");
+    assert_eq!(f.retire("p", now + 7 * DAY_MS - 1).await, 0);
+    assert_eq!(f.retire("p", now + 7 * DAY_MS).await, 4);
+
+    let reader = f
+        .storage
+        .blob_maintenance_writer()
+        .object_lock()
+        .hold()
+        .expect("a reader's custody");
+    assert_eq!(
+        f.perform(now + 7 * DAY_MS),
+        [BlobDeleteOutcome::Deferred; 4]
+    );
+    assert!(mine.iter().all(|hash| f.whole(*hash)));
+    drop(reader);
+    assert_eq!(f.perform(now + 7 * DAY_MS), [BlobDeleteOutcome::Deleted; 4]);
+    assert!(mine.iter().all(|hash| f.gone(*hash)));
+    for hash in [young, future, registered] {
+        assert!(f.whole(hash));
+    }
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn orphan_collected_despite_daily_due_writes() {
+    let f = Rig::new();
+    let hash = f.files.put(b"published and never registered");
+    let due = f.storage.due_times(owner("p")).expect("due times");
+    let revision = || {
+        open_connection(&f.files.data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("open synthetic reader")
+            .query_row(
+                "SELECT coalesce(sum(revision),0) FROM daemon_config",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .expect("due revision")
+    };
+    for n in 0..=16 {
+        let before = revision();
+        due.save(DueJob::ExpireContext, day(n + 1))
+            .await
+            .expect("the day's due write");
+        assert!(revision() > before, "day {n}");
+        f.daily(day(n)).await;
+        // Adopted and marked on day 7, retired and unlinked seven days later.
+        assert_eq!(f.gone(hash), n >= 14, "day {n}");
+    }
+    f.storage.close().await.expect("close invented storage");
+}
+
+/// Attaches `bytes` to a new task through the producer path, then removes the name again.
+async fn attach_then_unname(f: &Rig, project: &str, bytes: &[u8]) {
+    let files = f
+        .storage
+        .publish_attachments(
+            owner(project),
+            vec![("a.png".into(), bytes.to_vec())],
+            &DeletionExclusion::default(),
+        )
+        .expect("publish the invented bytes");
+    let receipt = f
+        .storage
+        .retained_write(owner(project), store::Lane::Entities, None)
+        .attempt_attached(
+            files,
+            Box::new(|unit| {
+                let task = serde_json::from_value(serde_json::json!({
+                    "id": "tsk_t", "title": "Invented", "description": "", "status": "todo",
+                    "priority": 2, "labels": [], "created_at": "2026-01-01T00:00:00.000Z",
+                    "updated_at": "2026-01-01T00:00:00.000Z", "attempts": 0,
+                    "max_attempts": 3, "attachments": ["a.png"]
+                }))
+                .expect("invented task encodes");
+                unit.create(store::Entity::Task(Box::new(task)))?;
+                Ok(Some("tsk_t".into()))
+            }),
+        )
+        .await
+        .expect("writer receipt");
+    assert_eq!(receipt.outcome, WriteOutcome::Committed);
+    f.write(|tx| {
+        assert_eq!(tx.execute("DELETE FROM task_attachments", [])?, 1);
+        Ok(())
+    });
+}
+
+#[tokio::test]
+async fn orphan_transient_name_restarts_grace() {
+    for project in ["p", "other"] {
+        let f = Rig::new();
+        let bytes = b"named for a moment";
+        let hash = f.files.put(bytes);
+        for n in 0..=17 {
+            if n == 10 {
+                // Named and unnamed again between the passes of day 9 and day 10.
+                attach_then_unname(&f, project, bytes).await;
+            }
+            f.adopt_all(day(n)).await;
+            f.retire("p", day(n)).await;
+            f.retire("other", day(n)).await;
+            f.perform(day(n));
+            assert_eq!(f.gone(hash), n >= 17, "{project}, day {n}");
+        }
+        f.storage.close().await.expect("close invented storage");
+    }
+}
+
+#[tokio::test]
+async fn orphan_progress_survives_daily_reopen() {
+    let mut f = Rig::new();
+    let hash = f.files.put(b"collected across restarts");
+    for n in 0..=14 {
+        f.reopen().await;
+        f.daily(day(n)).await;
+        assert_eq!(f.gone(hash), n >= 14, "day {n}");
+    }
+    f.storage.close().await.expect("close invented storage");
+}
+
+/// The pages as the listing gives them, without the storage.
+fn listing(disk: &DiskBlobStore, now: i64) -> Vec<Vec<BlobHash>> {
+    let mut scan = disk
+        .scan_orphan_objects(wall(now))
+        .expect("start inventory");
+    std::iter::from_fn(|| scan.page().map(|page| page.aged)).collect()
+}
+
+#[tokio::test]
+async fn orphan_refusals_do_not_starve_later_objects() {
+    let f = Rig::new();
+    let now = day(10);
+    for n in 0..140 {
+        f.files.put(format!("refused or good {n}").as_bytes());
+    }
+    // A shard that is listed before the good object cannot be read.
+    let first = listing(&f.files.disk, now).concat()[0];
+    let unreadable = f.files.path(first).parent().expect("shard").to_owned();
+    let mode = |bits| {
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(bits)).expect("shard mode");
+    };
+    mode(0o000);
+    let pages = listing(&f.files.disk, now);
+    let listed: usize = pages.iter().map(Vec::len).sum();
+    assert!(listed > 129, "{listed}");
+    // A page's candidates are taken in hash order, so this one is the very last.
+    let good = *pages
+        .iter()
+        .rev()
+        .find_map(|page| page.iter().max_by_key(|hash| hash.to_string()))
+        .expect("a listed object");
+    for hash in pages.concat() {
+        if hash != good {
+            fs::write(f.files.path(hash), b"damaged").expect("damage the object");
+            set_mtime(&f.files.path(hash), written());
+        }
+    }
+    let tally = f.adopt_all(now).await;
+    mode(0o700);
+    assert_eq!(tally.count(BlobAdoptionOutcome::Corrupt), listed - 1);
+    assert_eq!(tally.count(BlobAdoptionOutcome::Adopted), 1);
+    assert_eq!(tally.outcomes.last(), Some(&BlobAdoptionOutcome::Adopted));
+    assert_eq!((tally.errors, tally.partial), (1, true));
+    assert_eq!(f.rows(good), [("p".to_owned(), None)]);
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn orphan_replaced_by_equal_bytes_keeps_its_grace() {
+    let f = Rig::new();
+    let bytes = b"put again while it waits";
+    let hash = f.files.put(bytes);
+    f.daily(day(7)).await;
+    assert_eq!(f.rows(hash), [("p".to_owned(), Some(day(7)))]);
+    // Another file under the same name, as a publisher whose unit rolled back leaves it.
+    fs::remove_file(f.files.path(hash)).expect("remove the first file");
+    f.files.put(bytes);
+    f.daily(day(14) - 1).await;
+    assert!(f.whole(hash));
+    f.daily(day(14)).await;
+    assert!(f.gone(hash));
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn orphan_unsynced_name_is_not_registered() {
+    let f = Rig::new();
+    let bytes = b"published, the directory not synced";
+    let hash = f.files.put(bytes);
+    // A store that may not write fails in the sync, after it has read the object.
+    let unsyncing = Arc::new(
+        DiskBlobStore::open_read_only(f.files.data.root()).expect("disk store that cannot sync"),
+    );
+    let outcome = adopt(
+        f.storage.blob_maintenance_writer(),
+        unsyncing,
+        owner("p"),
+        hash,
+        day(10),
+    )
+    .expect("adoption step");
+    assert_eq!(outcome, BlobAdoptionOutcome::Unsynced);
+    assert!(f.rows(hash).is_empty());
+    assert!(f.whole(hash));
+
+    let tally = f.adopt_all(day(10)).await;
+    assert_eq!(tally.outcomes, [BlobAdoptionOutcome::Adopted]);
+    assert_eq!(f.rows(hash), [("p".to_owned(), None)]);
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn orphan_unknown_commit_and_dropped_waiter() {
+    let now = day(10);
+    // The adoption's COMMIT is unknown, and landed or was rolled back.
+    for fault in [
+        CommitFault::CommittedUnknown,
+        CommitFault::RolledBackUnknown,
+    ] {
+        let mut f = Rig::new();
+        let hash = f.files.put(b"unknown adoption");
+        let mut pass = f.listed(now).await;
+        f.commit.arm(fault).expect("arm the adoption commit");
+        assert!(f.step(&mut pass, now).await.is_err(), "{fault:?}");
+        assert!(f.whole(hash), "{fault:?}");
+        f.reopen().await;
+        let tally = f.adopt_all(now).await;
+        let landed = fault == CommitFault::CommittedUnknown;
+        assert_eq!(tally.registered, usize::from(landed), "{fault:?}");
+        assert_eq!(
+            tally.count(BlobAdoptionOutcome::Adopted),
+            usize::from(!landed),
+            "{fault:?}"
+        );
+        assert_eq!(f.rows(hash), [("p".to_owned(), None)], "{fault:?}");
+        f.storage.close().await.expect("close invented storage");
+    }
+
+    // The waiter leaves while its unit is queued.
+    let f = Rig::new();
+    let hash = f.files.put(b"nobody waits for this");
+    let mut pass = f.listed(now).await;
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let busy = f
+        .storage
+        .blob_maintenance_writer()
+        .submit(Lane::Maintenance, None, move |_| {
+            // A failed assertion drops the sender, so this cannot hang the test.
+            let _ = released
+                .lock()
+                .expect("release lock")
+                .recv_timeout(PATIENCE);
+            Ok(())
+        })
+        .expect("occupy the writer");
+    let waiter = tokio::time::timeout(Duration::from_millis(500), f.step(&mut pass, now)).await;
+    assert!(waiter.is_err(), "the writer is occupied: {waiter:?}");
+    let objects = f.storage.blob_maintenance_writer().object_lock();
+    assert!(
+        objects
+            .unless_held(|| ())
+            .expect("probe the custody")
+            .is_none(),
+        "the queued unit holds the objects"
+    );
+    release.send(()).expect("release the writer");
+    busy.wait().expect("the occupying unit");
+    f.write(|_| Ok(()));
+    assert_eq!(f.rows(hash), [("p".to_owned(), None)]);
+    assert!(f.whole(hash));
+    assert!(objects.unless_held(|| ()).expect("probe").is_some());
+    f.storage.close().await.expect("close invented storage");
+
+    // The retirement's COMMIT is unknown: nothing is removed until a reopen.
+    for fault in [
+        CommitFault::CommittedUnknown,
+        CommitFault::RolledBackUnknown,
+    ] {
+        let mut f = Rig::new();
+        let hash = f.files.put(b"unknown retirement");
+        f.daily(day(7)).await;
+        assert_eq!(f.rows(hash), [("p".to_owned(), Some(day(7)))], "{fault:?}");
+        f.commit.arm(fault).expect("arm the retirement commit");
+        assert!(f.retire_page("p", day(14)).await.is_err(), "{fault:?}");
+        assert_eq!(
+            f.retire_page("p", day(21)).await.expect("same session"),
+            BlobRetirement::Deferred,
+            "{fault:?}"
+        );
+        let landed = fault == CommitFault::CommittedUnknown;
+        assert_eq!(
+            f.perform(day(21)),
+            vec![BlobDeleteOutcome::Deferred; usize::from(landed)],
+            "{fault:?}"
+        );
+        assert!(f.whole(hash), "{fault:?}");
+        f.reopen().await;
+        f.daily(day(21)).await;
+        assert!(f.gone(hash), "{fault:?}");
+        f.storage.close().await.expect("close invented storage");
+    }
+}
+
+#[tokio::test]
+async fn orphan_returns_after_unconfirmed_unlink() {
+    let f = Rig::new();
+    let bytes = b"unlinked and not synced";
+    let hash = f.files.put(bytes);
+    // One pass value for the whole test: it must not remember what it finished.
+    let mut pass = BlobAdoptionPass::default();
+    f.finish(&mut pass, day(7)).await;
+    f.retire("p", day(7)).await;
+    assert_eq!(f.retire("p", day(14)).await, 1);
+    let [(_, intent)] = f.pending_deletes()[..] else {
+        panic!("one pending deletion");
+    };
+    let broken = Arc::new(
+        DiskBlobStore::with_remove_hooks(f.files.data.root(), || Ok(()), true)
+            .expect("disk store whose shard sync fails"),
+    );
+    let failed = submit_blob_delete_for_test(
+        f.storage.blob_maintenance_writer(),
+        broken,
+        DeletionExclusion::default(),
+        owner("p"),
+        intent,
+        day(14),
+    )
+    .expect("submit deletion")
+    .wait();
+    assert!(failed.is_err());
+    assert!(f.gone(hash));
+
+    // The unsynced name comes back.
+    f.files.put(bytes);
+    let tally = f.finish(&mut pass, day(15)).await;
+    assert_eq!(tally.outcomes, [BlobAdoptionOutcome::Pending]);
+    assert!(f.whole(hash));
+    assert_eq!(f.perform(day(15)), [BlobDeleteOutcome::Deleted]);
+
+    // And once more after the intent finished: it is adopted and collected again.
+    f.files.put(bytes);
+    let tally = f.finish(&mut pass, day(16)).await;
+    assert_eq!(tally.outcomes, [BlobAdoptionOutcome::Adopted]);
+    f.retire("p", day(16)).await;
+    assert_eq!(f.retire("p", day(23)).await, 1);
+    assert_eq!(f.perform(day(23)), [BlobDeleteOutcome::Deleted]);
+    assert!(f.gone(hash));
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn orphan_adopted_object_backs_up_and_verifies() {
+    let files = Fixture::new();
+    test_support::seed_backup_generation(&files.temp, &files.data, GENERATION)
+        .expect("seed the generation");
+    let f = Rig::over(files);
+    f.write(|tx| {
+        tx.execute(
+            "INSERT INTO projects VALUES('p','p','synthetic','active',0,1)",
+            [],
+        )?;
+        Ok(())
+    });
+    let good = f.files.put(b"adopted and waiting");
+    let damaged = f.files.put(b"damaged before adoption");
+    fs::write(f.files.path(damaged), b"other bytes").expect("damage the object");
+    set_mtime(&f.files.path(damaged), written());
+    let tally = f.adopt_all(day(8)).await;
+    assert_eq!(tally.count(BlobAdoptionOutcome::Adopted), 1);
+    assert_eq!(tally.count(BlobAdoptionOutcome::Corrupt), 1);
+    assert!(f.rows(damaged).is_empty());
+
+    let storage = f.storage.clone();
+    let name = tokio::task::spawn_blocking(move || {
+        storage.backup(owner("p"), &DeletionExclusion::default(), GENERATION)
+    })
+    .await
+    .expect("backup worker")
+    .expect("backup");
+    let hex = good.to_string();
+    let copied = f
+        .files
+        .temp
+        .path()
+        .join("data/backups")
+        .join(name)
+        .join("blobs/sha256")
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(hex);
+    assert_eq!(
+        fs::read(copied).expect("the backup holds the adopted object"),
+        b"adopted and waiting"
+    );
+    let report = f
+        .storage
+        .verified_status(
+            owner("p"),
+            "p",
+            VerifyOptions {
+                quick: false,
+                blobs: true,
+                deadline: Instant::now() + PATIENCE,
+                rows_per_walk: 1024,
+            },
+        )
+        .await
+        .expect("live verify");
+    assert_eq!(report.verification.findings(), []);
+    f.storage.close().await.expect("close invented storage");
 }

@@ -15,7 +15,9 @@ use std::str::FromStr;
 
 pub use references::{BlobReferences, ReferenceError};
 pub(crate) use scratch::Scratch;
-pub use store::{BlobError, DiskBlobStore, TemporarySweep};
+pub use store::{
+    BlobAdoption, BlobAdoptionOutcome, BlobAdoptionPass, BlobError, DiskBlobStore, TemporarySweep,
+};
 
 /// Text up to this many bytes may live in a column (ADR 0017 decision 11, R97); more goes to the blob store.
 pub const INLINE_TEXT_MAX_BYTES: usize = 64 * 1024;
