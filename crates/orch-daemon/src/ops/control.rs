@@ -2,6 +2,7 @@
 use super::{OpContext, ServiceHandler, invalid, service_error};
 use crate::coordinator::{Lane, OpResult};
 use orch_domain::{Task, is_dispatchable, is_terminal};
+use orch_engine::events::{IncompleteOutput, follow_output};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{Part, PartKind, Store, limits};
 use orch_proto::ops::{args::*, results::*};
@@ -681,7 +682,13 @@ impl ServiceHandler {
         let mut n = 0;
         while !ctx.is_cancelled() && !self.coordinator.is_stopping() {
             tokio::select! {
-                event=events.recv()=> {
+                (event,incomplete)=follow_output(events.recv())=> {
+                    if let Some(run)=incomplete {
+                        if LogEventIds::from_incomplete(&run).matches(&a) {
+                            return Err(incomplete_output(&run));
+                        }
+                        continue;
+                    }
                     let Some(event)=event else {break};
                     if !self.log_event_matches(&a,event.as_ref()).await? {continue;}
                     self.send_part(ctx,&mut n,event.as_ref()).await?;
@@ -829,7 +836,8 @@ impl ServiceHandler {
     }
 }
 /// The fields used by both log followers. A matching run can fill in an
-/// absent task or agent. Keep the wire names in sync with the event variants.
+/// absent task or agent; an [`IncompleteOutput`] carries all three. Keep the
+/// wire names in sync with the event variants.
 pub(super) struct LogEventIds<'a> {
     run: Option<&'a str>,
     task: Option<&'a str>,
@@ -895,6 +903,19 @@ impl<'a> LogEventIds<'a> {
         }
     }
 
+    pub(super) fn from_incomplete(run: &'a IncompleteOutput) -> Self {
+        Self {
+            run: Some(&run.run_id),
+            task: Some(&run.task_id),
+            agent: Some(&run.agent_id),
+        }
+    }
+
+    /// Every filter, for facts that carry all three ids.
+    pub(super) fn matches(&self, args: &LogsFollowArgs) -> bool {
+        self.matches_run(args) && self.matches_task_and_agent(args)
+    }
+
     pub(super) fn matches_run(&self, args: &LogsFollowArgs) -> bool {
         args.run_id.as_deref().is_none_or(|id| self.run == Some(id))
     }
@@ -926,6 +947,15 @@ impl<'a> LogEventIds<'a> {
                 .as_deref()
                 .is_none_or(|id| self.agent == Some(id))
     }
+}
+
+/// Ends a follower that cannot be given all of a run's output, so that the
+/// stream does not pass for complete.
+pub(super) fn incomplete_output(run: &IncompleteOutput) -> ErrorBody {
+    conflict(&format!(
+        "live output of run {0} is incomplete; read the stored logs with `orch logs {0}`",
+        run.run_id
+    ))
 }
 
 fn conflict(message: &str) -> ErrorBody {
@@ -1361,5 +1391,152 @@ mod retry_exhaustion_tests {
         assert_eq!(tasks.lists.load(Ordering::Relaxed), 1);
         assert_eq!(state.writes.load(Ordering::Relaxed), 1);
         fixture.assert_no_task_or_run_effects(before, &tasks).await;
+    }
+}
+
+/// The live follower of a new, empty project. Nothing is ever dispatched.
+#[cfg(test)]
+mod follow_tests {
+    use std::num::NonZeroU64;
+
+    use orch_engine::container::{EngineSeams, build_full_with};
+    use orch_engine::events::IncompleteOutput;
+    use orch_proto::frame::RequestId;
+    use orch_proto::handshake::{Caller, CallerKind, Session, SessionMode};
+    use orch_proto::ops::OpClass;
+    use serde_json::{Value, json};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::coordinator::ProjectCoordinator;
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    fn started() -> orch_domain::OrchestratorEvent {
+        orch_domain::OrchestratorEvent::AgentStarted {
+            run_id: "run_1".into(),
+            task_id: "tsk_1".into(),
+            agent_id: "agt_1".into(),
+        }
+    }
+
+    fn unsent(run: &str, task: &str, agent: &str) -> IncompleteOutput {
+        IncompleteOutput {
+            run_id: run.into(),
+            task_id: task.into(),
+            agent_id: agent.into(),
+        }
+    }
+
+    /// Follow `args`, then `emit`. With `cancel_after_a_part` the client ends
+    /// the stream itself once it has a part; otherwise the daemon must end it.
+    async fn follow(
+        args: Value,
+        cancel_after_a_part: bool,
+        emit: impl FnOnce(&orch_engine::events::EventBus),
+    ) -> (OpResult<()>, Vec<Part>) {
+        let temp = tempfile::tempdir().expect("a new temporary project");
+        std::fs::create_dir(temp.path().join(".orchestry")).expect("the project marker");
+        // A configured peer name keeps the build from asking the host for one.
+        let mut config = orch_domain::default_config();
+        config.peer.name = Some("fixture".into());
+        orch_core::storage::ConfigStore::write(
+            &orch_infra::storage::FileConfigStore::new(orch_infra::storage::Paths::new(
+                temp.path(),
+            )),
+            &config,
+        )
+        .await
+        .expect("write the config");
+        let engine = Arc::new(
+            build_full_with(
+                temp.path(),
+                EngineSeams {
+                    global_config_path: Some(temp.path().join("global.yml")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("build the engine"),
+        );
+        let coordinator = Arc::new(ProjectCoordinator::new(engine.operation_boundary()));
+        let handler = ServiceHandler::new(Arc::clone(&engine), coordinator);
+        let (tx, mut rx) = mpsc::channel(16);
+        let ctx = OpContext::new(Session {
+            caller: Caller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+            mode: SessionMode::Normal,
+        })
+        .for_request(
+            RequestId(NonZeroU64::new(7).expect("a request id")),
+            OpClass::Read,
+            Some(tx),
+        );
+        let args = serde_json::from_value(args).expect("follow arguments");
+        let before = engine.events.subscriber_count();
+        let mut parts = Vec::new();
+        let (result, ()) = tokio::time::timeout(DEADLINE, async {
+            tokio::join!(handler.logs_follow(&ctx, args), async {
+                while engine.events.subscriber_count() == before {
+                    tokio::task::yield_now().await;
+                }
+                emit(&engine.events);
+                if cancel_after_a_part {
+                    parts.push(rx.recv().await.expect("a part"));
+                    ctx.cancel_observation();
+                }
+            })
+        })
+        .await
+        .expect("the follower ends");
+        while let Ok(part) = rx.try_recv() {
+            parts.push(part);
+        }
+        (result, parts)
+    }
+
+    fn filters() -> [Value; 4] {
+        [
+            json!({}),
+            json!({"run_id": "run_1"}),
+            json!({"task_id": "tsk_1"}),
+            json!({"agent_id": "agt_1"}),
+        ]
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_ends_the_follower_with_a_typed_error_after_its_lines() {
+        for args in filters() {
+            let (result, parts) = follow(args.clone(), false, |bus| {
+                bus.emit(started());
+                bus.report_incomplete_output(unsent("run_1", "tsk_1", "agt_1"));
+                bus.emit(started());
+            })
+            .await;
+            let error = result.expect_err("an incomplete stream does not end as a success");
+            assert_eq!(
+                (error.code, error.execution),
+                (ErrorCode::Conflict, Execution::NotExecuted),
+                "{args}"
+            );
+            assert!(error.message.contains("orch logs run_1"), "{error:?}");
+            assert_eq!(parts.len(), 1, "no line after the end and no invented one");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_outside_the_filters_is_not_disclosed() {
+        for args in filters().into_iter().skip(1) {
+            let (result, parts) = follow(args.clone(), true, |bus| {
+                bus.report_incomplete_output(unsent("run_2", "tsk_2", "agt_2"));
+                bus.emit(started());
+            })
+            .await;
+            result.expect("another run's loss does not end this follower");
+            assert_eq!(parts.len(), 1, "{args}");
+        }
     }
 }

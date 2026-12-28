@@ -5,7 +5,7 @@
 //! and the next one starts at what it confirmed. What the followers are sent
 //! has a position of its own, which moves only as stored rows are read back.
 use super::*;
-use crate::events::EventBus;
+use crate::events::{EventBus, IncompleteOutput};
 use crate::orchestrator::lifecycle_v2::start::same_lease;
 use crate::orchestrator::{
     MAX_BUS_DATA_LEN,
@@ -55,6 +55,8 @@ struct Held {
     published: u64,
     /// The followers' bus.
     output: Option<Arc<EventBus>>,
+    /// What the followers know this run by, from its first settlement or drain.
+    run: Option<IncompleteOutput>,
     intake: Intake,
     /// SQLite's initial inventory, kept through any unconfirmed settlement.
     claim: Option<Claim>,
@@ -150,14 +152,24 @@ impl Held {
         }
     }
     /// No attempt follows for the lines not sent yet, so the followers are told
-    /// to read storage themselves.
+    /// to read storage themselves: log followers by run, the rest by the marker.
     fn hand_over(&mut self) {
         if let Some(bus) = &self.output
             && self.published < self.settled
         {
+            if let Some(run) = &self.run {
+                bus.report_incomplete_output(run.clone());
+            }
             read_again(bus);
         }
         self.published = self.settled;
+    }
+    fn name(&mut self, lease: &Lease) {
+        self.run.get_or_insert_with(|| IncompleteOutput {
+            run_id: lease.run.clone(),
+            task_id: lease.task.clone(),
+            agent_id: lease.agent.clone(),
+        });
     }
 }
 /// A release route ends with a settlement and no drain: the last handle that
@@ -340,6 +352,7 @@ impl Collector {
                 settled: high,
                 published: high,
                 output: None,
+                run: None,
                 intake: Intake::Open,
                 claim,
                 numbers,
@@ -535,6 +548,7 @@ impl Collector {
         caller: &Caller,
         lease: &Lease,
     ) -> Result<()> {
+        self.held().name(lease);
         let (collector, caller, lease) = (self.share(), caller.clone(), lease.clone());
         joined(tokio::spawn(async move {
             let _turn = collector.turn.lock().await;
@@ -736,6 +750,7 @@ impl Collector {
             epoch: record.epoch,
             expires_at: 0, // Only the identity participates in readback.
         };
+        self.held().name(&lease);
         let drained = self.account_finish(storage, &caller, &lease, record).await;
         // The final drain is the last attempt to send.
         self.publish(storage, &caller, &lease).await;
@@ -982,6 +997,7 @@ mod output_tests {
     use super::super::{owner_tests::synthetic_sqlite, tests::seed};
     use super::*;
     use crate::container::commit::Publication;
+    use crate::events::{EventSubscription, IncompleteOutput, follow_output};
 
     fn output(data: serde_json::Value) -> orch_domain::RunEvent {
         orch_domain::RunEvent {
@@ -1072,6 +1088,27 @@ mod output_tests {
             .collect()
     }
 
+    /// The runs a log follower is told are incomplete, with no line waiting.
+    async fn reported(follower: &mut EventSubscription) -> Vec<IncompleteOutput> {
+        let mut runs = Vec::new();
+        while let Ok((event, run)) =
+            tokio::time::timeout(Duration::from_millis(100), follow_output(follower.recv())).await
+        {
+            assert!(event.is_none(), "no line may wait: {event:?}");
+            let Some(run) = run else { break };
+            runs.push(run);
+        }
+        runs
+    }
+
+    fn incomplete(lease: &Lease) -> IncompleteOutput {
+        IncompleteOutput {
+            run_id: lease.run.clone(),
+            task_id: lease.task.clone(),
+            agent_id: lease.agent.clone(),
+        }
+    }
+
     async fn stored_texts(storage: &dyn Storage, caller: &Caller, run: &str) -> Vec<String> {
         let view = storage.read(caller.clone()).await.expect("open a snapshot");
         view.read_events(run, 0, 16)
@@ -1130,6 +1167,7 @@ mod output_tests {
             .expect("repeat the settlement");
         assert!(follower.try_drain().is_empty());
         drop((collector, shared));
+        assert_eq!(reported(&mut follower).await, []);
         assert!(
             published_commits(&resyncs).await.is_empty(),
             "everything was sent, so nobody has to read again"
@@ -1182,6 +1220,7 @@ mod output_tests {
             ["before the cut", "after the gap"]
         );
         assert!(published_commits(&resyncs).await.is_empty());
+        assert_eq!(reported(&mut follower).await, []);
         sql.close().await.expect("close synthetic SQLite");
     }
 
@@ -1222,6 +1261,33 @@ mod output_tests {
             .await
             .expect("repeat the settlement");
         assert!(follower.try_drain().is_empty());
+        assert_eq!(reported(&mut follower).await, []);
+        sql.close().await.expect("close synthetic SQLite");
+    }
+
+    /// The first line's handler outlasts the drain's one attempt.
+    #[tokio::test]
+    async fn the_incomplete_run_follows_the_lines_that_did_go_out() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let mut record = seed(&sql).await;
+        let (caller, lease) = fixture_lease(&record);
+        let bus = Arc::new(EventBus::new());
+        let mut follower = bus.subscribe();
+        let _listener = bus.on_any(|_| {
+            std::thread::sleep(PUBLISH_BUDGET + Duration::from_millis(100));
+        });
+        let mut collector = Collector::default().publish_to(bus);
+        for line in ["one", "two"] {
+            collector
+                .push(output(serde_json::json!(line)))
+                .expect("number a line");
+        }
+
+        assert!(collector.drain(&sql, caller.clone(), &mut record).await);
+        let (first, report) = follow_output(follower.recv()).await;
+        assert_eq!(report, None, "the line that went out comes first");
+        assert_eq!(texts(&first.into_iter().collect::<Vec<_>>()), ["one"]);
+        assert_eq!(reported(&mut follower).await, [incomplete(&lease)]);
         sql.close().await.expect("close synthetic SQLite");
     }
 
@@ -1239,10 +1305,22 @@ mod output_tests {
             .push(output(serde_json::json!("never read back")))
             .expect("number the line");
 
+        // Every attempt is refused: the settlement's and then the drain's.
+        sql.fail_next_read();
+        shared
+            .settle(Arc::new(sql.clone()), &caller, &lease)
+            .await
+            .expect("settle the line");
+        assert!(!sql.read_fault_pending(), "the readback was refused");
+        assert_eq!(
+            reported(&mut follower).await,
+            [],
+            "an attempt still follows"
+        );
         sql.fail_next_read();
         assert!(collector.drain(&sql, caller.clone(), &mut record).await);
-        assert!(!sql.read_fault_pending(), "the readback was refused");
-        assert!(follower.try_drain().is_empty());
+        assert!(!sql.read_fault_pending(), "the readback was refused again");
+        assert_eq!(reported(&mut follower).await, [incomplete(&lease)]);
         assert_eq!(published_commits(&resyncs).await, [true]);
         drop(shared);
         assert_eq!(
@@ -1250,6 +1328,7 @@ mod output_tests {
             [true],
             "the followers are told once"
         );
+        assert_eq!(reported(&mut follower).await, []);
         assert_eq!(
             stored_texts(&sql, &caller, &lease.run).await,
             ["never read back"]
@@ -1264,6 +1343,7 @@ mod output_tests {
         let (caller, lease) = fixture_lease(&record);
         let bus = Arc::new(EventBus::new());
         let resyncs = commits(&bus);
+        let mut follower = bus.subscribe();
         let mut collector = Collector::default().publish_to(bus);
 
         let cut = collector.cut();
@@ -1282,6 +1362,7 @@ mod output_tests {
         cut.release();
         drop(collector);
         assert!(published_commits(&resyncs).await.is_empty());
+        assert_eq!(reported(&mut follower).await, []);
         sql.close().await.expect("close synthetic SQLite");
     }
 
@@ -1311,9 +1392,10 @@ mod output_tests {
             published_commits(&resyncs).await.is_empty(),
             "a handle still stands, so a later attempt may send the line"
         );
+        assert_eq!(reported(&mut follower).await, []);
         drop(collector);
+        assert_eq!(reported(&mut follower).await, [incomplete(&lease)]);
         assert_eq!(published_commits(&resyncs).await, [true]);
-        assert!(follower.try_drain().is_empty());
         sql.close().await.expect("close synthetic SQLite");
     }
 
@@ -1341,6 +1423,7 @@ mod output_tests {
         assert!(collector.drain(&sql, caller.clone(), &mut record).await);
         assert_eq!(texts(&follower.try_drain()), ["sent after the release"]);
         assert!(published_commits(&resyncs).await.is_empty());
+        assert_eq!(reported(&mut follower).await, []);
         sql.close().await.expect("close synthetic SQLite");
     }
 
