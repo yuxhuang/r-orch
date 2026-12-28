@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use super::super::claim_v2::{self, ClaimRequest, ClaimResult, Mode, Refusal};
 #[cfg(target_os = "linux")]
 use super::read_open;
+use crate::joined_controls::{self, Effect, Launch, Start};
 use crate::run_cap;
 
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +234,7 @@ pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
     pub(super) control: Option<Arc<super::coordinator::Control>>,
+    gate: Option<Arc<Gate>>,
     /// The runtime's injected clock: supervision and the completion time of
     /// the start intent.
     #[cfg(target_os = "linux")]
@@ -284,6 +286,125 @@ pub(super) enum PrepareOutcome {
     Exhausted(Record),
     /// A replay is a receipt, never fresh authority to prepare another child.
     Replay(Option<String>),
+    /// Final admission of a gated start refused it: nothing was written.
+    Controlled(joined_controls::Refusal),
+}
+
+/// The start controls of one local launch request and the seat its writes are
+/// admitted on. Nothing in production makes one.
+pub(super) struct Gate {
+    launch: Arc<Launch>,
+    seat: std::sync::Mutex<Option<Start>>,
+    /// Why `go` refused the release, once it has.
+    refused: OnceLock<joined_controls::Refusal>,
+}
+
+impl Gate {
+    pub(super) fn new(launch: Arc<Launch>) -> Self {
+        Self {
+            launch,
+            seat: std::sync::Mutex::new(None),
+            refused: OnceLock::new(),
+        }
+    }
+
+    fn seat(&self) -> std::sync::MutexGuard<'_, Option<Start>> {
+        self.seat.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Final admission, directly before a durable write: a new seat for the
+    /// first one, the same seat for a further one.
+    pub(super) fn admit(&self) -> std::result::Result<(), joined_controls::Refusal> {
+        let mut seat = self.seat();
+        match seat.as_mut() {
+            Some(held) => held.admit_next(),
+            None => {
+                *seat = Some(self.launch.admit()?);
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn settle(&self, effect: Effect) {
+        if let Some(seat) = self.seat().as_ref() {
+            seat.settle(effect);
+        }
+    }
+
+    pub(super) fn end(&self, custody_failed: bool) {
+        if let Some(seat) = self.seat().take() {
+            seat.end(custody_failed);
+        }
+    }
+
+    pub(super) fn end_held(&self) {
+        if let Some(seat) = self.seat().take() {
+            seat.end_held();
+        }
+    }
+
+    /// The admitted write returned `error`.
+    pub(super) fn fail(&self, error: &StoreError) {
+        if let Some(seat) = self.seat().take() {
+            seat.fail(error);
+        }
+    }
+
+    pub(super) fn observe(&self, run: &str) {
+        self.launch.observe(run.to_owned());
+    }
+
+    /// The second permission. Without a seat there is none.
+    fn go(&self) -> bool {
+        let permitted = self
+            .seat()
+            .as_ref()
+            .map_or(Err(joined_controls::Refusal::Interrupted), Start::go);
+        match permitted {
+            Ok(()) => true,
+            Err(refusal) => {
+                let _ = self.refused.set(refusal);
+                false
+            }
+        }
+    }
+
+    /// Set once `go` refused the release: the claim then stands with its seat
+    /// open, and recovery judges it.
+    pub(super) fn refused_go(&self) -> Option<joined_controls::Refusal> {
+        self.refused.get().copied()
+    }
+
+    /// What the claim's transaction says about its admitted write. A committed
+    /// claim and a spent retry budget keep the seat: the start goes on.
+    fn claimed(&self, reserved: &Result<Reserved>) {
+        match reserved {
+            Ok(Reserved::Prepared(value)) => self.settle(Effect::Committed {
+                run: value.2.run.clone(),
+            }),
+            Ok(Reserved::Exhausted(_)) => self.settle(Effect::NotCommitted),
+            Ok(Reserved::Replay(run)) => {
+                self.settle(Effect::NotCommitted);
+                if let Some(run) = run {
+                    self.observe(run);
+                }
+                self.end(false);
+            }
+            Ok(Reserved::Refused(_) | Reserved::AtCapacity | Reserved::KeyConflict) => {
+                self.settle(Effect::NotCommitted);
+                self.end(false);
+            }
+            Err(StartError::PrepareUnknown { .. }) => {
+                self.settle(Effect::Undecided);
+                self.end(true);
+            }
+            Err(StartError::Store(error)) => self.fail(error),
+            Err(_) => {
+                self.settle(Effect::Undecided);
+                self.end(true);
+            }
+        }
+    }
 }
 
 enum Reserved {
@@ -336,6 +457,27 @@ where
     F: FnOnce(PreparedStart) -> Fut,
     Fut: std::future::Future<Output = Result<PreparedLaunch>>,
 {
+    start_lifecycle_gated(context, request, admission, consume, prepare, process, None).await
+}
+
+/// [`start_lifecycle`] under the start controls of `gate`: final admission
+/// directly before the claim, and `go` in the step that releases the child.
+async fn start_lifecycle_gated<C, F, Fut>(
+    context: StartContext<'_>,
+    request: StartRequest,
+    admission: Box<dyn SpawnReservation>,
+    consume: C,
+    prepare: F,
+    process: Arc<dyn HeldProcessManager>,
+    gate: Option<Arc<Gate>>,
+) -> Result<LifecycleOutcome>
+where
+    C: FnMut(&mut dyn std::io::Read) -> orch_core::store::retries::stream::Result<()>
+        + Send
+        + 'static,
+    F: FnOnce(PreparedStart) -> Fut,
+    Fut: std::future::Future<Output = Result<PreparedLaunch>>,
+{
     dispatcher(&context.caller)?;
     let snapshot = context.storage.read(context.caller.clone()).await?;
     super::consume_retry_diagnostics(
@@ -347,19 +489,21 @@ where
     )
     .await?;
     drop(snapshot);
-    let outcome = prepare_start_mode(
+    let outcome = prepare_start_gated(
         context.storage,
         context.caller.clone(),
         request,
         admission,
         context.cancellation.clone(),
         context.owned,
+        gate.as_deref(),
     )
     .await?;
-    let prepared = match outcome {
+    let mut prepared = match outcome {
         PrepareOutcome::Prepared(prepared) => *prepared,
         outcome => return Ok(LifecycleOutcome::NotStarted(outcome)),
     };
+    prepared.gate = gate;
     let claim = prepared.identity(context.caller.clone());
     // Keep the native record outside the preparation future cancellation can drop.
     #[cfg(target_os = "linux")]
@@ -418,9 +562,30 @@ async fn prepare_start_mode(
     storage: &dyn Storage,
     caller: Caller,
     request: StartRequest,
+    admission: Box<dyn SpawnReservation>,
+    cancellation: CancellationToken,
+    owned: bool,
+) -> Result<PrepareOutcome> {
+    prepare_start_gated(
+        storage,
+        caller,
+        request,
+        admission,
+        cancellation,
+        owned,
+        None,
+    )
+    .await
+}
+
+async fn prepare_start_gated(
+    storage: &dyn Storage,
+    caller: Caller,
+    request: StartRequest,
     mut admission: Box<dyn SpawnReservation>,
     cancellation: CancellationToken,
     owned: bool,
+    gate: Option<&Gate>,
 ) -> Result<PrepareOutcome> {
     dispatcher(&caller)?;
     if cancellation.is_cancelled() {
@@ -429,22 +594,33 @@ async fn prepare_start_mode(
     if !admission.try_admit() {
         return Err(StartError::Admission);
     }
+    // Final admission, directly before the claim's write.
+    if let Some(gate) = gate
+        && let Err(refusal) = gate.admit()
+    {
+        return Ok(PrepareOutcome::Controlled(refusal));
+    }
     let reserved = if owned {
-        settled_prepare(storage, caller, request).await?
+        settled_prepare(storage, caller, request).await
     } else {
         storage
             .transaction(caller, Lane::Claims, move |unit| {
                 reserve_start(unit, request, false)
             })
-            .await?
+            .await
+            .map_err(StartError::from)
     };
-    Ok(match reserved {
+    if let Some(gate) = gate {
+        gate.claimed(&reserved);
+    }
+    Ok(match reserved? {
         Reserved::Prepared(value) => {
             let (task, run, lease, intent, agent) = *value;
             PrepareOutcome::Prepared(Box::new(PreparedStart {
                 #[cfg(target_os = "linux")]
                 restart: None,
                 control: None,
+                gate: None,
                 #[cfg(target_os = "linux")]
                 supervision_clock: None,
                 #[cfg(target_os = "linux")]
@@ -989,16 +1165,22 @@ pub(super) async fn commit_held_start_mode(
     if let Some(control) = &prepared.control {
         control.before_release().await;
     }
+    // A gated start asks `go` as its last permission before the child starts.
+    // Nothing from it to the release is awaited.
+    let go = || prepared.gate.as_ref().is_none_or(|gate| gate.go());
     #[cfg(target_os = "linux")]
     let release = |child: HeldChild| match &prepared.control {
-        Some(control) => control.release(child, supervision_grace.as_ref()),
+        Some(control) => control.release_when(child, supervision_grace.as_ref(), go),
         None if cancellation.is_cancelled() => Err((child, StartError::Cancelled)),
+        None if !go() => Err((child, StartError::ReleaseRefused)),
         None => super::coordinator::SupervisionGrace::release(supervision_grace.as_ref(), child),
     };
     #[cfg(not(target_os = "linux"))]
     let release = |child: HeldChild| {
         if cancellation.is_cancelled() {
             Err((child, StartError::Cancelled))
+        } else if !go() {
+            Err((child, StartError::ReleaseRefused))
         } else {
             Ok(child.release())
         }
@@ -1107,6 +1289,27 @@ where
     F: FnOnce(PreparedStart) -> Fut,
     Fut: std::future::Future<Output = Result<PreparedAdapterLaunch>>,
 {
+    start_adapter_lifecycle_gated(context, request, admission, consume, prepare, process, None)
+        .await
+}
+
+/// [`start_adapter_lifecycle`] under the start controls of `gate`.
+pub(super) async fn start_adapter_lifecycle_gated<C, F, Fut>(
+    context: StartContext<'_>,
+    request: StartRequest,
+    admission: Box<dyn SpawnReservation>,
+    consume: C,
+    prepare: F,
+    process: Arc<dyn HeldProcessManager>,
+    gate: Option<Arc<Gate>>,
+) -> Result<AdapterLifecycleOutcome>
+where
+    C: FnMut(&mut dyn std::io::Read) -> orch_core::store::retries::stream::Result<()>
+        + Send
+        + 'static,
+    F: FnOnce(PreparedStart) -> Fut,
+    Fut: std::future::Future<Output = Result<PreparedAdapterLaunch>>,
+{
     let caller = context.caller.clone();
     let mut continuation = None;
     let slot = &mut continuation;
@@ -1114,7 +1317,7 @@ where
     let mut delivery_control = None;
     #[cfg(test)]
     let delivery_control_slot = &mut delivery_control;
-    let result = start_lifecycle(
+    let result = start_lifecycle_gated(
         context,
         request,
         admission,
@@ -1137,6 +1340,7 @@ where
             })
         },
         process,
+        gate,
     )
     .await;
     match result {
