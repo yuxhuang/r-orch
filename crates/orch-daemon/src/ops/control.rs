@@ -383,25 +383,46 @@ impl ServiceHandler {
         ctx: &OpContext,
         a: DispatchRunTaskArgs,
     ) -> OpResult<RunOutcome> {
-        let mut started = false;
-        self.launch_and_observe(ctx, a, &mut started)
-            .await
-            .map_err(|error| after_start(error, started))
+        let (mut started, mut possible_save, mut possible_retry_state_write) =
+            (false, false, false);
+        self.launch_and_observe(
+            ctx,
+            a,
+            &mut started,
+            &mut possible_save,
+            &mut possible_retry_state_write,
+        )
+        .await
+        .map_err(|error| {
+            after_start(
+                error,
+                started || possible_save || possible_retry_state_write,
+            )
+        })
     }
     /// `started` is set once this request starts a run, as in
-    /// [`Self::run_all_passes`].
+    /// [`Self::run_all_passes`]. The other flags carry possible task and
+    /// retry-state writes through launch and observation.
     async fn launch_and_observe(
         &self,
         ctx: &OpContext,
         a: DispatchRunTaskArgs,
         started: &mut bool,
+        possible_save: &mut bool,
+        possible_retry_state_write: &mut bool,
     ) -> OpResult<RunOutcome> {
         let events = self.engine.events.subscribe();
         let (_, before, _) = self.read_execution_snapshot().await?;
         *started = self
             .engine
             .orchestrator
-            .daemon_launch_task_with_receipt(&a.task_id, Arc::clone(&ctx.cancelled), true)
+            .daemon_launch_task_with_receipt(
+                &a.task_id,
+                Arc::clone(&ctx.cancelled),
+                true,
+                possible_save,
+                possible_retry_state_write,
+            )
             .await
             .map_err(service_error)?;
         #[cfg(test)]
@@ -460,7 +481,13 @@ impl ServiceHandler {
                 *started |= self
                     .engine
                     .orchestrator
-                    .daemon_launch_task_with_receipt(&id, Arc::clone(&ctx.cancelled), false)
+                    .daemon_launch_task_with_receipt(
+                        &id,
+                        Arc::clone(&ctx.cancelled),
+                        false,
+                        &mut false,
+                        &mut false,
+                    )
                     .await
                     .map_err(service_error)?;
                 #[cfg(test)]
@@ -906,9 +933,10 @@ fn conflict(message: &str) -> ErrorBody {
 }
 
 /// Once a request has started a run, no failure of it may read as
-/// `not_executed`: a client told that could start the same work twice.
-fn after_start(mut error: ErrorBody, started: bool) -> ErrorBody {
-    if started {
+/// `not_executed`: a client told that could start the same work twice. The
+/// standalone request can also report possible writes without starting a run.
+fn after_start(mut error: ErrorBody, changed: bool) -> ErrorBody {
+    if changed {
         error.execution = Execution::Unknown;
     }
     error
@@ -949,3 +977,389 @@ fn run_outcome(
 #[cfg(test)]
 #[path = "tests/control.rs"]
 mod tests;
+
+/// `dispatch.run_task` records an exhausted retry without creating a run, so
+/// its refusal must not read as `not_executed`. Each test calls dispatch, so
+/// they run in hosted CI. The project has no agent: nothing can start.
+#[cfg(test)]
+mod retry_exhaustion_tests {
+    use super::*;
+    use crate::coordinator::ProjectCoordinator;
+    use crate::ops::Handler;
+    use async_trait::async_trait;
+    use orch_core::error::{Error, Result};
+    use orch_core::storage::{ConfigStore, StateStore, TaskFilter, TaskStore};
+    use orch_core::test_support::{FakeProcessManager, FixedClock};
+    use orch_domain::{OrchestratorState, RetryEntry, TaskStatus, calculate_retry_delay};
+    use orch_engine::container::{EngineSeams, FullEngine, build_full_with_processes};
+    use orch_engine::orchestrator::{Orchestrator, OrchestratorDeps};
+    use orch_engine::review_runner::ProcessCommandRunner;
+    use orch_infra::storage::{FileConfigStore, FileStateStore, Paths};
+    use orch_proto::handshake::{Caller, CallerKind, Session, SessionMode};
+    use std::sync::atomic::AtomicUsize;
+
+    const STATE_ACK_ERROR: &str = "retry state write acknowledgement lost";
+
+    struct CascadeListFault {
+        inner: Arc<dyn TaskStore>,
+        lists: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TaskStore for CascadeListFault {
+        async fn list(&self, _: &TaskFilter) -> Result<Vec<Task>> {
+            self.lists.fetch_add(1, Ordering::Relaxed);
+            Err(Error::other("cascade task list unavailable"))
+        }
+
+        async fn get(&self, id: &str) -> Result<Option<Task>> {
+            self.inner.get(id).await
+        }
+
+        async fn save(&self, task: &Task) -> Result<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.save(task).await
+        }
+
+        async fn delete(&self, id: &str) -> Result<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.delete(id).await
+        }
+    }
+
+    struct RetryStateWrites {
+        inner: Arc<dyn StateStore>,
+        writes: AtomicUsize,
+        lose_acknowledgement: bool,
+    }
+
+    #[async_trait]
+    impl StateStore for RetryStateWrites {
+        async fn read(&self) -> Result<OrchestratorState> {
+            self.inner.read().await
+        }
+
+        async fn write(&self, state: &OrchestratorState) -> Result<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.inner.write(state).await?;
+            if self.lose_acknowledgement {
+                return Err(Error::other(STATE_ACK_ERROR));
+            }
+            Ok(())
+        }
+    }
+
+    /// The fault is on the launch's list, so both observation snapshots can
+    /// still read the normal task service. Only launch state writes are counted.
+    fn fault_launch_stores(
+        engine: &mut FullEngine,
+        lose_acknowledgement: bool,
+    ) -> (Arc<CascadeListFault>, Arc<RetryStateWrites>) {
+        let tasks = Arc::new(CascadeListFault {
+            inner: Arc::clone(&engine.tasks),
+            lists: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        });
+        let state = Arc::new(RetryStateWrites {
+            inner: Arc::clone(&engine.state),
+            writes: AtomicUsize::new(0),
+            lose_acknowledgement,
+        });
+        engine.orchestrator = Arc::new(Orchestrator::new(OrchestratorDeps {
+            task_store: tasks.clone(),
+            state_store: state.clone(),
+            agent_store: Arc::clone(&engine.agents),
+            run_store: Arc::clone(&engine.runs),
+            adapters: Arc::clone(&engine.adapters),
+            workspace: Arc::clone(&engine.workspace),
+            templates: Arc::clone(&engine.templates),
+            processes: Arc::clone(&engine.processes),
+            events: Arc::clone(&engine.events),
+            task_service: Arc::clone(&engine.task_service),
+            agent_service: Arc::clone(&engine.agent_service),
+            run_service: Arc::clone(&engine.run_service),
+            clock: Arc::clone(&engine.clock),
+            lock: Arc::clone(&engine.lock),
+            command_runner: Arc::new(ProcessCommandRunner),
+            config: engine.config.clone(),
+            project_root: engine.paths.project_root().to_path_buf(),
+            context_store: Some(Arc::clone(&engine.context)),
+            message_service: Some(Arc::clone(&engine.message_service)),
+            goal_store: Some(Arc::clone(&engine.goals)),
+            skill_loader: Some(Arc::clone(&engine.skills)),
+        }));
+        (tasks, state)
+    }
+
+    /// A new project with a task whose attempts are spent and whose failure is
+    /// still to be recorded, and a task that depends on it.
+    struct Fixture {
+        handler: ServiceHandler,
+        engine: Arc<FullEngine>,
+        task: String,
+        dependent: String,
+        processes: Arc<FakeProcessManager>,
+        _temp: tempfile::TempDir,
+    }
+
+    fn owner() -> OpContext {
+        OpContext::new(Session {
+            caller: Caller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            },
+            mode: SessionMode::Normal,
+        })
+    }
+
+    async fn fixture() -> Fixture {
+        fixture_with(|_| ()).await.0
+    }
+
+    async fn fixture_with<T>(configure: impl FnOnce(&mut FullEngine) -> T) -> (Fixture, T) {
+        let temp = tempfile::tempdir().expect("a temporary project");
+        std::fs::create_dir(temp.path().join(".orchestry")).expect("project directory");
+        // A configured peer name keeps the build from asking the host for one.
+        let mut config = orch_domain::default_config();
+        config.peer.name = Some("fixture".into());
+        FileConfigStore::new(Paths::new(temp.path()))
+            .write(&config)
+            .await
+            .expect("project configuration");
+        let processes = Arc::new(FakeProcessManager::new());
+        let mut engine = build_full_with_processes(
+            temp.path(),
+            EngineSeams {
+                clock: Arc::new(FixedClock::new()),
+                global_config_path: Some(temp.path().join("global.yml")),
+                claude_prompt_directory: Some(temp.path().join("prompts")),
+                ..Default::default()
+            },
+            orch_domain::PeerConfig::default(),
+            processes.clone(),
+        )
+        .await
+        .expect("engine");
+        let configured = configure(&mut engine);
+        let engine = Arc::new(engine);
+        let coordinator = Arc::new(ProjectCoordinator::new(engine.operation_boundary()));
+        let handler = ServiceHandler::new(Arc::clone(&engine), coordinator);
+        let ctx = owner();
+        let task = create(&handler, &ctx, serde_json::json!({"title":"spent"})).await;
+        let dependent = create(
+            &handler,
+            &ctx,
+            serde_json::json!({"title":"dependent","depends_on":[task]}),
+        )
+        .await;
+        let mut spent = engine.task_service.get(&task).await.expect("task");
+        spent.status = TaskStatus::Retrying;
+        spent.attempts = spent.max_attempts;
+        engine.tasks.save(&spent).await.expect("spent attempts");
+        (
+            Fixture {
+                handler,
+                engine,
+                task,
+                dependent,
+                processes,
+                _temp: temp,
+            },
+            configured,
+        )
+    }
+
+    async fn create(handler: &ServiceHandler, ctx: &OpContext, args: serde_json::Value) -> String {
+        let args = serde_json::from_value(args).expect("task arguments");
+        Handler::task_create(handler, ctx, args)
+            .await
+            .expect("task")
+            .id
+    }
+
+    impl Fixture {
+        async fn refusal(&self) -> ErrorBody {
+            let args = DispatchRunTaskArgs {
+                task_id: self.task.clone().try_into().expect("task id"),
+            };
+            Handler::dispatch_run_task(&self.handler, &owner(), args)
+                .await
+                .expect_err("there is no run to report")
+        }
+
+        async fn status(&self, id: &str) -> TaskStatus {
+            self.engine.task_service.get(id).await.expect("task").status
+        }
+
+        async fn task_records(&self) -> [serde_json::Value; 2] {
+            let task = self
+                .engine
+                .task_service
+                .get(&self.task)
+                .await
+                .expect("task");
+            let dependent = self
+                .engine
+                .task_service
+                .get(&self.dependent)
+                .await
+                .expect("dependent");
+            [
+                serde_json::to_value(task).expect("task record"),
+                serde_json::to_value(dependent).expect("dependent record"),
+            ]
+        }
+
+        async fn persisted_state(&self) -> OrchestratorState {
+            FileStateStore::new(self.engine.paths.clone())
+                .read()
+                .await
+                .expect("reopened state")
+        }
+
+        async fn seed_retry(&self) -> (OrchestratorState, RetryEntry) {
+            let task = self
+                .engine
+                .task_service
+                .get(&self.task)
+                .await
+                .expect("task");
+            let queued = RetryEntry {
+                task_id: self.task.clone(),
+                attempt: task.attempts,
+                due_at: self.engine.clock.now_iso(),
+                error: "workspace preparation failed".into(),
+            };
+            let scheduling = &self.engine.config.scheduling;
+            let delay = calculate_retry_delay(
+                task.attempts - 1,
+                scheduling.retry_base_delay_ms,
+                scheduling.retry_max_delay_ms,
+            );
+            let due_at = orch_core::clock::iso_from_epoch_ms(
+                self.engine.clock.now_ms() + i64::try_from(delay).expect("retry delay fits"),
+            );
+            assert_ne!(queued.due_at, due_at);
+            let expected = RetryEntry {
+                due_at,
+                ..queued.clone()
+            };
+            let state = OrchestratorState {
+                retry_queue: vec![queued],
+                ..OrchestratorState::default()
+            };
+            self.engine.state.write(&state).await.expect("seed retry");
+            (state, expected)
+        }
+
+        async fn assert_no_task_or_run_effects(
+            &self,
+            before: [serde_json::Value; 2],
+            tasks: &CascadeListFault,
+        ) {
+            assert_eq!(tasks.writes.load(Ordering::Relaxed), 0);
+            assert_eq!(self.task_records().await, before);
+            assert!(self.processes.spawned().is_empty());
+            assert!(
+                self.engine
+                    .orchestrator
+                    .execution_history()
+                    .await
+                    .expect("history")
+                    .is_empty()
+            );
+        }
+
+        async fn assert_recorded(&self) {
+            assert_eq!(self.status(&self.task).await, TaskStatus::Failed);
+            assert_eq!(self.status(&self.dependent).await, TaskStatus::Failed);
+            assert!(
+                self.engine
+                    .orchestrator
+                    .execution_history()
+                    .await
+                    .expect("history")
+                    .is_empty()
+            );
+        }
+    }
+
+    #[track_caller]
+    fn assert_ineligible(error: &ErrorBody, execution: Execution) {
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.exit_code, 1);
+        assert_eq!(error.message.as_str(), "task is not eligible for launch");
+        assert_eq!(error.execution, execution);
+    }
+
+    #[tokio::test]
+    async fn recording_an_exhausted_retry_is_unknown_and_refusing_it_afterwards_is_not() {
+        let fixture = fixture().await;
+        assert_ineligible(&fixture.refusal().await, Execution::Unknown);
+        fixture.assert_recorded().await;
+        // Nothing is left to record.
+        assert_ineligible(&fixture.refusal().await, Execution::NotExecuted);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_retry_backoff_without_a_task_save_is_unknown() {
+        let (fixture, (tasks, state)) = fixture_with(|e| fault_launch_stores(e, false)).await;
+        let before = fixture.task_records().await;
+        let (mut expected, retry) = fixture.seed_retry().await;
+        expected.retry_queue = vec![retry];
+
+        // Conflict pins a successful post-launch snapshot. A snapshot error
+        // would already report Unknown for a different reason.
+        assert_ineligible(&fixture.refusal().await, Execution::Unknown);
+        assert_eq!(fixture.persisted_state().await, expected);
+        assert_eq!(tasks.lists.load(Ordering::Relaxed), 1);
+        assert_eq!(state.writes.load(Ordering::Relaxed), 1);
+        fixture.assert_no_task_or_run_effects(before, &tasks).await;
+    }
+
+    #[tokio::test]
+    async fn refusing_an_ineligible_task_does_not_write_retry_state() {
+        let (fixture, (tasks, state)) = fixture_with(|e| fault_launch_stores(e, false)).await;
+        let (expected, _) = fixture.seed_retry().await;
+        let mut task = fixture
+            .engine
+            .task_service
+            .get(&fixture.task)
+            .await
+            .expect("task");
+        task.status = TaskStatus::Cancelled;
+        fixture
+            .engine
+            .tasks
+            .save(&task)
+            .await
+            .expect("cancelled task");
+        let before = fixture.task_records().await;
+
+        assert_ineligible(&fixture.refusal().await, Execution::NotExecuted);
+        assert_eq!(fixture.persisted_state().await, expected);
+        assert_eq!(tasks.lists.load(Ordering::Relaxed), 0);
+        assert_eq!(state.writes.load(Ordering::Relaxed), 0);
+        fixture.assert_no_task_or_run_effects(before, &tasks).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_backoff_written_before_a_state_error_is_unknown() {
+        let (fixture, (tasks, state)) = fixture_with(|e| fault_launch_stores(e, true)).await;
+        let before = fixture.task_records().await;
+        let (mut expected, retry) = fixture.seed_retry().await;
+        expected.retry_queue = vec![retry];
+
+        let error = fixture.refusal().await;
+        assert_eq!(error.code, ErrorCode::General);
+        assert_eq!(error.exit_code, 1);
+        assert_eq!(error.message.as_str(), STATE_ACK_ERROR);
+        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(fixture.persisted_state().await, expected);
+        assert_eq!(tasks.lists.load(Ordering::Relaxed), 1);
+        assert_eq!(state.writes.load(Ordering::Relaxed), 1);
+        fixture.assert_no_task_or_run_effects(before, &tasks).await;
+    }
+}
