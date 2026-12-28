@@ -111,6 +111,7 @@ pub mod disk_floor;
 pub mod doctor_service;
 pub mod events;
 pub mod goal_service;
+pub mod joined_controls;
 pub mod lock;
 pub mod maintenance;
 pub mod message_service;
