@@ -434,15 +434,25 @@ impl Project {
             inspection
                 .0
                 .transaction(caller(), Lane::Maintenance, move |unit| {
-                    let granted = unit.claim_lease(
+                    let ClaimOutcome::Granted(lease) = unit.claim_lease(
                         &NewLease {
                             task: claim.task.into(),
                             agent: claim.agent.into(),
                             run: claim.run.into(),
                         },
                         0,
-                    )?;
-                    assert!(matches!(granted, ClaimOutcome::Granted(_)));
+                    )?
+                    else {
+                        panic!("grant the fixture lease");
+                    };
+                    // A live run keeps its lease across restart, so discovery
+                    // needs the original owner's verified local binding.
+                    if process_start.is_some() {
+                        let session = unit.begin_restart_session()?;
+                        let evidence = orch_infra::clock::observe_local_process(pid)
+                            .expect("observe the fixture process for its restart binding");
+                        unit.reserve_restart_binding(&session, &lease, &evidence)?;
+                    }
                     let row = unit
                         .get(EntityKind::Task, claim.task)?
                         .expect("seeded task");
