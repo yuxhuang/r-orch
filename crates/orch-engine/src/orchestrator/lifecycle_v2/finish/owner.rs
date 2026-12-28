@@ -10,6 +10,7 @@ use crate::{
 use orch_core::store::leases::Lease;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
@@ -1287,6 +1288,33 @@ impl Owner {
     /// is as fresh as the recovery pass the claim has just run.
     pub(in crate::orchestrator::lifecycle_v2) async fn removal_pending(&self, task: &str) -> bool {
         self.state.lock().await.unowned_tasks.contains(task)
+    }
+
+    /// E451 disclosure for startup. The project-relative name is only a report:
+    /// deriving it neither opens the workspace nor creates a cleanup ticket.
+    pub(in crate::orchestrator::lifecycle_v2) async fn retained_workspace_paths(
+        &self,
+    ) -> Vec<(String, PathBuf)> {
+        use orch_core::store::intents::IntentPayload;
+
+        let state = self.state.lock().await;
+        let replayed = state.workspace_intents.values().filter_map(|ticket| {
+            let payload = &ticket.intent.payload;
+            match payload {
+                IntentPayload::WorkspaceRemove { task }
+                    if ticket.acknowledged_replay && ticket.handed_off =>
+                {
+                    Some(task)
+                }
+                _ => None,
+            }
+        });
+        let tasks: BTreeSet<_> = state.unowned_tasks.iter().chain(replayed).collect();
+        let root = Path::new(".orchestry/workspaces");
+        tasks
+            .into_iter()
+            .map(|task| (task.clone(), root.join(task)))
+            .collect()
     }
     /// The report a joined caller reads. Once recovery has examined every
     /// finish, the removals written since the last admission are counted first,
