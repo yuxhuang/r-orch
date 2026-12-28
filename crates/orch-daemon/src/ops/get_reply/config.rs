@@ -239,11 +239,9 @@ pub(in crate::ops) fn decode(
             return Ok(Some(json!(cap.limit())));
         }
         Setting::Days(default) => {
-            if row.is_none() {
-                let days = default(Retention::default());
-                return Ok(Some(days.map_or_else(|| json!("never"), Value::from)));
-            }
-            days
+            let days = Retention::decode_row(row, default(Retention::default()))
+                .ok_or_else(|| damaged(name))?;
+            return Ok(Some(days.map_or_else(|| json!("never"), Value::from)));
         }
         Setting::Stored(typed) | Setting::Text(typed) => typed,
     };
@@ -267,10 +265,8 @@ fn typed<T: DeserializeOwned + Serialize>(text: &str) -> Option<Value> {
 
 /// Stored JSON text as whole days or `"never"`.
 fn days(text: &str) -> Option<Value> {
-    match serde_json::from_str(text).ok()? {
-        Value::String(never) if never == "never" => Some(Value::String(never)),
-        days => typed::<u32>(&days.to_string()),
-    }
+    let days = Retention::decode_days(text)?;
+    Some(days.map_or_else(|| json!("never"), Value::from))
 }
 
 pub(in crate::ops) fn unknown(key: &str) -> ErrorBody {
