@@ -16,7 +16,7 @@ use rusqlite::params;
 use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 const GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -921,22 +921,33 @@ async fn orphan_unknown_commit_and_dropped_waiter() {
     let hash = f.files.put(b"nobody waits for this");
     let mut pass = f.listed(now).await;
     let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
-    let busy = f
-        .storage
-        .blob_maintenance_writer()
+    let (entered, writer_entered) = tokio::sync::oneshot::channel();
+    let writer = f.storage.blob_maintenance_writer();
+    let busy = writer
         .submit(Lane::Maintenance, None, move |_| {
+            let _ = entered.send(());
             // A failed assertion drops the sender, so this cannot hang the test.
-            let _ = released
-                .lock()
-                .expect("release lock")
-                .recv_timeout(PATIENCE);
-            Ok(())
+            Ok(released.recv_timeout(PATIENCE).is_ok())
         })
         .expect("occupy the writer");
-    let waiter = tokio::time::timeout(Duration::from_millis(500), f.step(&mut pass, now)).await;
-    assert!(waiter.is_err(), "the writer is occupied: {waiter:?}");
-    let objects = f.storage.blob_maintenance_writer().object_lock();
+    tokio::time::timeout(PATIENCE, writer_entered)
+        .await
+        .expect("writer entered before the deadline")
+        .expect("writer signalled entry");
+    let mut waiter = Box::pin(f.step(&mut pass, now));
+    let observer = writer.clone();
+    // Adoption is the only submission while the occupying callback is held.
+    tokio::select! {
+        biased;
+        result = &mut waiter => panic!("adoption finished before the writer was released: {result:?}"),
+        queued = tokio::task::spawn_blocking(move || {
+            observer.wait_for_queued_lane_for_test(Lane::Maintenance, PATIENCE)
+        }) => {
+            assert!(queued.expect("join the queue observer"), "adoption entered the writer queue");
+        }
+    }
+    drop(waiter);
+    let objects = writer.object_lock();
     assert!(
         objects
             .unless_held(|| ())
@@ -945,7 +956,10 @@ async fn orphan_unknown_commit_and_dropped_waiter() {
         "the queued unit holds the objects"
     );
     release.send(()).expect("release the writer");
-    busy.wait().expect("the occupying unit");
+    assert!(
+        busy.wait().expect("the occupying unit"),
+        "writer was released"
+    );
     f.write(|_| Ok(()));
     assert_eq!(f.rows(hash), [("p".to_owned(), None)]);
     assert!(f.whole(hash));
