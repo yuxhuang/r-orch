@@ -14,8 +14,8 @@
 //! starter supplies. Nothing outside tests implements one.
 //!
 //! Not built here: the performance of pending intents (only finished ones are
-//! deleted), the event prune, the blob sweep and the daemon-wide attention
-//! queue.
+//! deleted), scheduling the event prune, the blob sweep and the daemon-wide
+//! attention queue.
 
 use std::{
     collections::BTreeMap,
@@ -42,6 +42,7 @@ use tokio::{sync::RwLock, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 mod attention_reads;
+mod event_prune;
 
 use self::attention_reads::{AttentionReads, SettledAttention};
 use super::{Inactive, store_error};
@@ -61,7 +62,6 @@ use crate::{
         },
         jobs::wal::WalCheckpoint,
         optimize::Optimizer,
-        prune::Retention,
         timer::Job,
     },
     orchestrator::lifecycle_v2::assembly::TimerExpiry,
@@ -487,13 +487,13 @@ impl Inactive {
             self.storage.clone(),
             self.caller.clone(),
             clock.clone(),
-            Retention::default(),
+            self.timers.event_pruner(self.storage.clone()),
             expiry,
             wal,
             Arc::new(Fenced::new(ports.due, &handover)),
         );
-        // The jobs read and change storage through the fence. The event prune is
-        // given no due time here, so its pruner is never called.
+        // No DueJob exists for event pruning. Keep it out of the schedule until
+        // its due time can be stored and #1304 is qualified.
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
         let attention_handover = handover.attention();
@@ -3054,11 +3054,12 @@ mod row_expiry_passes {
             let due = sql
                 .due_times(caller(TARGET))
                 .expect("the due times of an owner");
+            let timers = Timers::new(clock.clone());
             let mut handlers = super::super::retention::handlers(
                 sql.clone(),
                 caller(TARGET),
                 clock,
-                Retention::default(),
+                timers.event_pruner(sql.clone()),
                 Arc::new(NoLeasePass),
                 wal,
                 Arc::new(SqliteDueTimes(due)),
