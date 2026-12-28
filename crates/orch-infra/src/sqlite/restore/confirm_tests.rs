@@ -7,6 +7,9 @@ use super::super::marker::Confirmation;
 use super::*;
 use rusqlite::config::DbConfig;
 
+#[path = "confirm_tests/archive_comparison.rs"]
+mod archive_comparison;
+
 /// A private staged file with the production daemon_config table shape.
 fn binding_fixture() -> (tempfile::TempDir, Connection, String) {
     let temp = tempfile::tempdir().expect("create a synthetic project root");

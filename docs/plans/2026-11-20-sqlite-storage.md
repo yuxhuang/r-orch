@@ -4109,7 +4109,19 @@ proofs. See the [archive recovery contract](../specs/2026-11-20-sqlite-storage.m
 | `archive_import_recovery_refuses_identity_drift` | Check destination, archive or installed-state binding, workspace adoption and discovery or parent drift with the marker retained at refusal. For entry-only drift before the transition, `--continue` refuses and `--abandon` succeeds leaving both discovery entries as found. After the transition, repeat refusal when discovery drifts, including with staging gone. Include an exclusive publication collision. |
 | Archive marker and writer | On every publication check the archive type, project id and admitted archive digest through `forward`, `discovery` and `back`. The archive writer cannot emit a plain marker. Refuse missing number, unknown number and missing binding with the marker kept. The unknown-number refusal attributes the marker to a newer orch and omits manual recovery guidance. These are the three marker damage cases. |
 | `archive_import_reclaims_unmarked_recovery_scratch` (IR-9) | Use the restart outcomes below in both applicable directions. Keep the cleanup bounds and the ordinary sweep exclusion check. |
-| `export_then_import_reproduces_every_row_and_hash` (G4) | Compare snapshot and unpacked database row for row and every blob hash before staging changes. Allow only the R115 project-directory binding, R77 lineage/generation and R100/R41 lease and closure changes to Runs and their owned tasks and agents in the installed database. Check the installed blobs, repos, spool, generation file and both discovery mappings. Keep G9 fencing and confirmation evidence separate. |
+| `export_then_import_reproduces_every_row_and_hash` (G4) | Complete E1, E2 and E3 from the [G4 comparisons](../specs/2026-11-20-sqlite-storage.md#g4-comparisons). Use the installed database and files for E3. Keep G9 fencing and confirmation evidence separate. |
+
+#### G4 evidence
+
+1. **E1, transport.** Before the restore transition, compare the source backup with the unpacked input. Match member names and the SHA-256 of `orch.db`, `manifest.json` and every blob.
+2. **E2, pre-transition database.** Before migration or stamping, compare `PRAGMA user_version`, the schema definitions in `sqlite_schema` (including table and index SQL), and columns exactly. For every table, compare primary keys and rows in both directions and match each field's SQLite storage class and value. Include cases that distinguish integer `1` from text `'1'` and NULL from empty text.
+3. **E3, installed database.** Repeat the exact version, schema and typed row checks against the baseline. Include a current-schema fixture and an older supported schema fixture. For the latter, migrate a separate copy of the original snapshot independently of restore and compare against that migrated copy. Build the expected rows from the baseline and assert only these changes:
+   - The R115 `project-directory` row holds the confirmed canonical destination. `lineage` and `generation` hold the new R77 values. Check the affected `daemon_config` revisions.
+   - All backup leases are gone. Check R100/R41 closure values for the runs and their owned task and agent rows, including column, detail and revision changes. Check the affected closed task's `retry_queue` and `retry_blob_refs` removals and any replaced `/error` and cleared `/current_task` blob references.
+   - Pending `process.stop` rows have `done_at` equal to the stamp time. Check all other intent rows and fields for equality.
+   - Saved dispatch is `off` with the expected revision. Cover an absent row, a saved `on` row and a saved `off` row.
+
+Require equality everywhere else. The row comparison must detect drift in `identities` and `identity_tokens`. Check the installed blob set and each blob's hash, `repos/`, the empty spool, the generation file against the installed row, and both exact destination discovery mappings. Staged comparator results leave the installed G4 proof pending.
 
 #### IR-9 restart outcomes
 

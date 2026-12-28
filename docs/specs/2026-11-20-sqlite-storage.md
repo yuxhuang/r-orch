@@ -11847,7 +11847,7 @@ line nor a reason to withhold one, and a defect that Linux shows as well is hand
 | G1 Conformance on both backends, with order and rotation | R2, R3, R56: `cargo test -p orch-engine --test storage_conformance` and `cargo test -p orch-engine --test order_conformance`, each run for SQLite and for the file reference; Linux |
 | G2 Importer on a copy of the live project | R71: `cargo xtask import-verify --source <copy> --record <dir>`; recorded check on a Linux host, from the authorized copy |
 | G3 Backup then restore as one restorable point | R75, R76: `db_backup_restore::backup_then_restore_round_trips_database_blobs_and_repos` (the repositories directory is empty and still compared) |
-| G4 Export then import reproduces every row and blob hash of the backup snapshot | R80: `db_export_import::export_then_import_reproduces_every_row_and_hash`. Compare the source backup database with the unpacked import database row by row before the restore transaction and compare every blob hash. Compare the installed database logically against the same snapshot. Allow only the authorized `daemon_config` project-directory binding, the R77 lineage and generation changes, and the R100 lease endings and corresponding R41 closure changes to Runs and their owned tasks and agents. Check the installed blobs and repos against the snapshot, the empty spool and new generation file under R138, and both destination discovery mappings under R115. Prove fencing and confirmation separately under G9. |
+| G4 Export then import reproduces every row and blob hash of the backup snapshot | R80: `db_export_import::export_then_import_reproduces_every_row_and_hash` on Linux. Require all three [G4 comparisons](#g4-comparisons), including the installed database and files. G9 separately requires fencing and confirmation. |
 | G5 Worker and task principals are refused | R53: `ops_authorization::worker_is_refused_what_the_matrix_denies`, `::task_is_refused_what_the_matrix_denies` |
 | G6 A second daemon refuses and names the holder | R30: `daemon_data_dir::second_daemon_refuses_and_names_the_holder` |
 | G8 A dropped and repeated key-eligible change runs once and a changed body under the same live key is refused | R45, R46: `ops_request_keys::a_repeated_change_runs_once`, `::a_reply_lost_before_delivery_is_replayed`, `::same_key_with_a_different_body_is_refused`. Both inline definition apply forms require their own replay and changed-body checks. The two `input_transfer` forms are excluded as stated under [Request keys](#request-keys). |
@@ -11861,6 +11861,21 @@ its FAIL on macOS against the first budget; the revised measurement; and the pat
 line is read against is the one the owner accepts under AP13, and until the owner has accepted the numbers and
 the results the line is unproven. A miss that selects no event path, by the owner's ruling of 2026-11-21,
 proves neither half of the line and goes back to the owner.
+
+### G4 comparisons
+
+- **E1, transport.** Compare the source backup and the unpacked input before the restore transition. Require identical member names and SHA-256 hashes for `orch.db`, `manifest.json` and every blob.
+- **E2, database before the transition.** Compare the source backup database and the unpacked `orch.db` before any migration or stamp. Require exact `PRAGMA user_version`, schema definitions in `sqlite_schema` (including table and index SQL) and columns. Compare every table's rows by primary key in both directions, with the SQLite storage class and value of each field.
+- **E3, installed state.** Require the same exact schema, version and bidirectional typed row comparison against the snapshot. For an older backup, independently migrate a separate copy of that snapshot to the current schema version and use that copy as the E3 baseline. Apply only the migrations to that copy.
+
+For E3, assert the following changes by value. Require equality for all other rows and fields, including `identities` and `identity_tokens`.
+
+- `daemon_config` holds the confirmed canonical destination in `project-directory` (R115) and the new restore lineage and durable copy ID in `lineage` and `generation` (R77). Assert the expected values and revisions.
+- No backup lease remains. Assert the R100 lease endings and corresponding R41 closure values for the runs and the tasks and agents the closure owns, including changed columns, detail rows and revisions. Assert removal of the closed task's `retry_queue` and `retry_blob_refs` rows and the replaced `/error` and cleared `/current_task` blob references where applicable.
+- Each pending `process.stop` intent gets `done_at` equal to the stamp time. Every other intent row and field stays equal.
+- The saved `daemon_config` dispatch value is `off` (R44). Assert its revision for an inserted, changed or already-off row as applicable.
+
+Also require the installed blob name set to match the snapshot, each blob name to equal the hash of its bytes, and `repos/` to match the snapshot. Verify an empty spool, the R138 generation file matching the installed `generation` row, and both exact R115 destination discovery mappings. A staged comparison alone leaves the installed checks pending.
 
 ## Verification
 
