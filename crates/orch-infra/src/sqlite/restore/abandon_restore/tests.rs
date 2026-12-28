@@ -1,8 +1,7 @@
 //! Invented data only. The members are plain bytes, which nothing here gives to
 //! SQLite, and the real swap, stopped where a case says, leaves the layouts.
 use super::super::{
-    Confirmation, Generations, Preconditions, Staged,
-    marker,
+    Confirmation, Generations, Preconditions, Staged, marker,
     swap::{Record, swap_at},
 };
 use super::*;
