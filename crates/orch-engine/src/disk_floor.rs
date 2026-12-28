@@ -4,6 +4,9 @@ use orch_core::store::attention::{AttentionFacts, DiskSubject, ResolutionReason}
 
 use crate::attention::AttentionStep;
 
+#[allow(dead_code, reason = "inactive until a start route is admitted")]
+pub(crate) mod admission;
+
 /// Space available to an unprivileged process and total filesystem capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilesystemSpace {
