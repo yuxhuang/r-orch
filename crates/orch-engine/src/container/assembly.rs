@@ -35,8 +35,8 @@ use orch_infra::{
     sqlite::{
         ActiveClaim, AttachmentRead, BackupRefusal, BackupRefused, DatabaseRecords,
         DeletionExclusion, EventPruneAdmission, EventPrunePass, ExportRefusal, ExportRefused,
-        ExportReport, SqliteStorage, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions,
-        WriteAttempt,
+        ExportReport, Failure, FailureSource, FatalCause, Role, SqliteStorage, StorageOptions,
+        Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -61,10 +61,15 @@ use tokio::{
 
 mod attachment_read;
 mod database;
+mod health;
 mod settings;
 mod task_cancel;
 mod write;
 
+use health::{
+    FailureCause, FailureConnection, FailureSide, FatalKind, LatchedFailure, StorageHealth,
+    ToolFailure, ToolFailures,
+};
 pub use task_cancel::{CancelTask, TaskCancelled};
 
 type DatabaseOwner = NativeRuntime;
@@ -173,16 +178,13 @@ pub(crate) struct Inactive {
 }
 
 /// The backup sample for storage health.
-#[allow(
-    dead_code,
-    reason = "the inactive storage health projection is separate"
-)]
 struct BackupToolFailure {
     at_ms: i64,
     code: BackupFailureCode,
 }
 
-enum BackupFailureCode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupFailureCode {
     Unavailable,
     Generation,
     Project,
@@ -214,6 +216,41 @@ impl BackupFailureCode {
             BackupRefusal::Failed => Self::Failed,
         })
     }
+}
+
+fn latched_health(failure: Failure) -> LatchedFailure {
+    let connection = match failure.source {
+        FailureSource::Writer => FailureConnection::Writer,
+        FailureSource::Reader => FailureConnection::Reader,
+        FailureSource::Checkpoint => FailureConnection::Checkpoint,
+        FailureSource::Tool => FailureConnection::Tool,
+        FailureSource::Artifact => FailureConnection::Artifact,
+    };
+    let mut causes = Vec::new();
+    for (role, cause) in failure.causes {
+        let pair = FailureCause {
+            side: match role {
+                Role::Operation => FailureSide::Operation,
+                Role::Rollback => FailureSide::Rollback,
+            },
+            cause: match cause {
+                FatalCause::SqliteCorrupt => FatalKind::SqliteCorrupt,
+                FatalCause::SqliteNotADatabase => FatalKind::SqliteNotADatabase,
+                FatalCause::ConsecutiveIoErrors => FatalKind::ConsecutiveIoErrors,
+                FatalCause::RetryWithoutCommit => FatalKind::RetryWithoutCommit,
+                FatalCause::SettlementFailed => FatalKind::SettlementFailed,
+                FatalCause::LogicalCorruption => FatalKind::LogicalCorruption,
+                FatalCause::RollbackLeftTransactionOpen => FatalKind::RollbackLeftTransactionOpen,
+                FatalCause::SynchronousNotRestored => FatalKind::SynchronousNotRestored,
+            },
+        };
+        // Repeated rollback leaves can repeat a pair. Keep every distinct pair
+        // in observation order while bounding the result by the closed enums.
+        if !causes.contains(&pair) {
+            causes.push(pair);
+        }
+    }
+    LatchedFailure { connection, causes }
 }
 
 /// The export sample for storage health.
@@ -674,6 +711,65 @@ impl NativeRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        Ok(sample)
+    }
+
+    /// Check runtime admission before the inactive doctor route runs probes.
+    /// The transport has already authorized the caller, including callers that
+    /// may run probes but cannot see storage health.
+    pub fn admit_health_read(&self, caller: &Caller) -> std::result::Result<(), NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        Ok(())
+    }
+
+    /// The inactive protocol 3 health object. Only the owner's CLI session may
+    /// receive it, as decided by the daemon.
+    pub async fn health_report(
+        &self,
+        caller: &Caller,
+    ) -> std::result::Result<serde_json::Value, NativeReadError> {
+        Ok(self.health(caller).await?.report())
+    }
+
+    /// Sample the served project's storage health without opening a snapshot or
+    /// taking the writer. The caller is already authorized by the transport.
+    pub(crate) async fn health(
+        &self,
+        caller: &Caller,
+    ) -> std::result::Result<StorageHealth, NativeReadError> {
+        self.admit_health_read(caller)?;
+
+        let finishes = health::bounded_finishes(self.inner.lifecycle.finish_report()).await;
+        let state = self.inner.storage.failure_state();
+        let backup = self
+            .inner
+            .backup_failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|sample| ToolFailure {
+                at_ms: sample.at_ms,
+                code: health::ToolCode::Backup(sample.code),
+            });
+        let sample = StorageHealth {
+            writer: state.failure().map(latched_health),
+            pooled_read_failures: health::reported_streak(state.pool_failure_streak()),
+            checkpoint: None,
+            finishes,
+            last_tool_failure: ToolFailures {
+                backup,
+                export: None,
+                query: None,
+            },
+        };
         if self.inner.work.is_sealed() {
             return Err(NativeReadError::Stopping);
         }
@@ -3744,6 +3840,348 @@ defaults:
         assert!(view.read_leases().await.unwrap().is_empty());
         drop(view);
         let _report = engine.shutdown().await;
+    }
+
+    #[test]
+    fn health_maps_every_fatal_name_and_preserves_distinct_pairs_in_order() {
+        let causes = [
+            (FatalCause::SqliteCorrupt, FatalKind::SqliteCorrupt),
+            (
+                FatalCause::SqliteNotADatabase,
+                FatalKind::SqliteNotADatabase,
+            ),
+            (
+                FatalCause::ConsecutiveIoErrors,
+                FatalKind::ConsecutiveIoErrors,
+            ),
+            (
+                FatalCause::RetryWithoutCommit,
+                FatalKind::RetryWithoutCommit,
+            ),
+            (FatalCause::SettlementFailed, FatalKind::SettlementFailed),
+            (FatalCause::LogicalCorruption, FatalKind::LogicalCorruption),
+            (
+                FatalCause::RollbackLeftTransactionOpen,
+                FatalKind::RollbackLeftTransactionOpen,
+            ),
+            (
+                FatalCause::SynchronousNotRestored,
+                FatalKind::SynchronousNotRestored,
+            ),
+        ];
+        for (source, connection) in [
+            (FailureSource::Writer, FailureConnection::Writer),
+            (FailureSource::Reader, FailureConnection::Reader),
+            (FailureSource::Checkpoint, FailureConnection::Checkpoint),
+            (FailureSource::Tool, FailureConnection::Tool),
+            (FailureSource::Artifact, FailureConnection::Artifact),
+        ] {
+            let report = latched_health(Failure {
+                source,
+                causes: causes
+                    .iter()
+                    .flat_map(|&(cause, _)| {
+                        [
+                            (Role::Operation, cause),
+                            (Role::Rollback, cause),
+                            (Role::Operation, cause),
+                        ]
+                    })
+                    .collect(),
+            });
+            let expected: Vec<_> = causes
+                .iter()
+                .flat_map(|&(_, cause)| {
+                    [
+                        FailureCause {
+                            side: FailureSide::Operation,
+                            cause,
+                        },
+                        FailureCause {
+                            side: FailureSide::Rollback,
+                            cause,
+                        },
+                    ]
+                })
+                .collect();
+            assert_eq!(
+                report,
+                LatchedFailure {
+                    connection,
+                    causes: expected
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn health_answers_from_memory_after_writer_failure_and_reopens_clear() {
+        let root = fixture_root();
+        let runtime = shutdown_runtime(root.path()).await;
+        let clear = runtime.health(&caller()).await.expect("clean sample");
+        assert_eq!(
+            clear,
+            StorageHealth {
+                writer: None,
+                pooled_read_failures: None,
+                checkpoint: None,
+                finishes: Some(health::FinishCounts {
+                    unspooled: 0,
+                    counter_exhausted: false
+                }),
+                last_tool_failure: ToolFailures::default(),
+            }
+        );
+        runtime.inner.storage.fail_next_read();
+        let state = runtime.inner.storage.failure_state();
+        state.latch(FailureSource::Writer, FatalCause::LogicalCorruption);
+        assert!(state.ensure_available().is_err());
+
+        let degraded = runtime.health(&caller()).await.expect("memory sample");
+        assert_eq!(
+            degraded.writer,
+            Some(LatchedFailure {
+                connection: FailureConnection::Writer,
+                causes: vec![FailureCause {
+                    side: FailureSide::Operation,
+                    cause: FatalKind::LogicalCorruption,
+                }],
+            })
+        );
+        assert_eq!(degraded.finishes, clear.finishes);
+        assert!(
+            runtime.inner.storage.read_fault_pending(),
+            "health opened a snapshot"
+        );
+
+        let _report = runtime.shutdown().await;
+        drop(runtime);
+        let data = reacquire(&root.path().join("data")).await;
+        let reopened = Box::pin(NativeRuntime::build(
+            root.path().into(),
+            data,
+            caller(),
+            image(root.path()),
+            environment(root.path()),
+            seams(root.path()),
+        ))
+        .await
+        .expect("reopen the invented project");
+        assert_eq!(
+            reopened.health(&caller()).await.expect("reopened sample"),
+            clear
+        );
+        let _report = reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn health_reports_each_fatal_latch_and_the_writer_refuses_work() {
+        for (cause, kind) in [
+            (FatalCause::SqliteCorrupt, FatalKind::SqliteCorrupt),
+            (
+                FatalCause::SqliteNotADatabase,
+                FatalKind::SqliteNotADatabase,
+            ),
+            (
+                FatalCause::ConsecutiveIoErrors,
+                FatalKind::ConsecutiveIoErrors,
+            ),
+            (
+                FatalCause::RetryWithoutCommit,
+                FatalKind::RetryWithoutCommit,
+            ),
+            (FatalCause::SettlementFailed, FatalKind::SettlementFailed),
+            (FatalCause::LogicalCorruption, FatalKind::LogicalCorruption),
+            (
+                FatalCause::RollbackLeftTransactionOpen,
+                FatalKind::RollbackLeftTransactionOpen,
+            ),
+            (
+                FatalCause::SynchronousNotRestored,
+                FatalKind::SynchronousNotRestored,
+            ),
+        ] {
+            // Only the first cause is retained, so each case owns a fresh project.
+            let root = fixture_root();
+            let runtime = Box::pin(shutdown_runtime(root.path())).await;
+            runtime
+                .inner
+                .storage
+                .failure_state()
+                .latch(FailureSource::Writer, cause);
+            let sample = runtime
+                .health(&caller())
+                .await
+                .expect("health answers after a fatal latch");
+            assert_eq!(
+                sample.writer,
+                Some(LatchedFailure {
+                    connection: FailureConnection::Writer,
+                    causes: vec![FailureCause {
+                        side: FailureSide::Operation,
+                        cause: kind
+                    }],
+                }),
+                "{cause:?}",
+            );
+            let result = runtime
+                .write(
+                    caller(),
+                    Box::new(|_| panic!("a latched writer must not run the write callback")),
+                )
+                .await;
+            let error = match result {
+                Ok(attempt) => attempt.result.expect_err("the latched writer refused"),
+                Err(NativeReadError::Store(error)) => error,
+                Err(error) => panic!("unexpected write refusal: {error:?}"),
+            };
+            assert!(
+                matches!(error, StoreError::Backend(error) if error.to_string().starts_with("storage_unavailable")),
+                "{cause:?}",
+            );
+            let _report = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn health_times_out_on_a_held_finish_lock_and_reports_exhaustion_alone() {
+        let root = fixture_root();
+        let runtime = shutdown_runtime(root.path()).await;
+        let mut exhaustion = runtime.inner.lifecycle.lock_finish_exhaustion().await;
+        *exhaustion = true;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let delayed = runtime.health(&caller()).await.expect("memory sample");
+        assert!((250..260).contains(&started.elapsed().as_millis()));
+        assert_eq!(delayed.finishes, None);
+        drop(exhaustion);
+        assert_eq!(
+            runtime
+                .health(&caller())
+                .await
+                .expect("finish sample")
+                .finishes,
+            Some(health::FinishCounts {
+                unspooled: 0,
+                counter_exhausted: true
+            })
+        );
+        tokio::time::resume();
+        let _report = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn health_refuses_a_different_project_and_a_sealed_runtime() {
+        let root = fixture_root();
+        let runtime = shutdown_runtime(root.path()).await;
+        let other = Caller {
+            project: "synthetic-other".into(),
+            ..caller()
+        };
+        let held = runtime.inner.lifecycle.lock_finish_exhaustion().await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            runtime.health(&other).await,
+            Err(NativeReadError::NotPermitted)
+        ));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let owner = caller();
+        let (answer, ()) = tokio::join!(biased;
+            runtime.health(&owner),
+            async { runtime.inner.work.seal() },
+        );
+        assert!(matches!(answer, Err(NativeReadError::Stopping)));
+        let sealed = tokio::time::Instant::now();
+        assert!(matches!(
+            runtime.health(&caller()).await,
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(sealed.elapsed(), Duration::ZERO);
+        drop(held);
+        tokio::time::resume();
+        let _report = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn health_keeps_a_backup_failure_until_a_backup_succeeds() {
+        use orch_infra::sqlite::test_support::seed_backup_generation;
+
+        let root = fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).expect("create fixture state root");
+        let data = reacquire(&root.path().join("data")).await;
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("initialize fixture database");
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open fixture writer")
+            .execute(
+                "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+                 VALUES (?1, ?1, ?1, 'active', 0, 1)",
+                [caller().project.as_str()],
+            )
+            .expect("create the invented project");
+        seed_backup_generation(&root, &data, "Ab_-0Ab_-0Ab_-0Ab_-0z").expect("seed copy identity");
+        storage.close().await.expect("close fixture storage");
+        drop(storage);
+        let runtime = Box::pin(NativeRuntime::build(
+            root.path().into(),
+            data,
+            caller(),
+            image(root.path()),
+            environment(root.path()),
+            seams(root.path()),
+        ))
+        .await
+        .expect("open the invented project");
+
+        let generation = root.path().join("data/generation");
+        let aside = root.path().join("data/generation.fixture");
+        std::fs::rename(&generation, &aside).expect("temporarily hide the synthetic copy identity");
+        let storage = runtime.inner.storage.clone();
+        let exclusion = runtime.inner.deletion_exclusion.clone();
+        let standalone = tokio::task::spawn_blocking(move || {
+            storage.backup_current_generation(caller(), &exclusion)
+        })
+        .await
+        .expect("standalone backup returned")
+        .expect_err("standalone backup refuses the missing generation");
+        let before = runtime.inner.clock.now_ms();
+        let refused = runtime
+            .back_up(caller())
+            .await
+            .expect("admitted backup")
+            .expect_err("runtime backup refuses the missing generation");
+        assert!(matches!(standalone.why, BackupRefusal::Generation));
+        assert!(matches!(refused.why, BackupRefusal::Generation));
+        let after = runtime.inner.clock.now_ms();
+        let sample = runtime
+            .health(&caller())
+            .await
+            .expect("health after refusal")
+            .last_tool_failure;
+        let backup = sample.backup.expect("sampled failure");
+        assert_eq!(
+            backup.code,
+            health::ToolCode::Backup(BackupFailureCode::Generation)
+        );
+        assert!((before..=after).contains(&backup.at_ms));
+        assert_eq!((sample.export, sample.query), (None, None));
+
+        std::fs::rename(&aside, &generation).expect("restore the synthetic copy identity");
+        runtime
+            .back_up(caller())
+            .await
+            .expect("admitted backup")
+            .expect("successful backup");
+        assert_eq!(
+            runtime
+                .health(&caller())
+                .await
+                .expect("health after success")
+                .last_tool_failure,
+            ToolFailures::default()
+        );
+        let _report = runtime.shutdown().await;
     }
 }
 

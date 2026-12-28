@@ -1712,6 +1712,15 @@ impl Runtime {
             .unwrap_or_else(|e| e.into_inner())
             .snapshot()
     }
+    pub(super) async fn finish_report(&self) -> FinishReport {
+        self.finish.report().await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lock_finish_exhaustion(&self) -> tokio::sync::MappedMutexGuard<'_, bool> {
+        self.finish.lock_exhaustion().await
+    }
+
     pub(super) async fn drain(&self) -> Report {
         let mut workers = self.workers.lock().await;
         while let Some(result) = workers.tasks.join_next().await {

@@ -423,6 +423,17 @@ impl Owner {
         state.report.clone()
     }
 
+    /// Hold the same lock that the report awaits, with access to the independent
+    /// exhaustion bit so a fixture needs no finish submission.
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) async fn lock_exhaustion(
+        &self,
+    ) -> tokio::sync::MappedMutexGuard<'_, bool> {
+        tokio::sync::MutexGuard::map(self.state.lock().await, |state| {
+            &mut state.report.counter_exhausted
+        })
+    }
+
     /// The error a protected record was refused with.
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn refusal(
