@@ -1,8 +1,9 @@
 //! R115's restart of `--continue` for an archive import, up to its first
-//! restore action. Nothing calls it. It takes the data directory lock, publishes
-//! the holder, verifies, removes the temporary marker files and rewrites the
-//! recovery record. It moves no member and publishes no marker and no discovery
-//! entry, and it opens no database.
+//! restore action. Nothing calls it. It takes the data directory lock and
+//! publishes the holder, or is handed the lock that the import's first run has
+//! held since before its marker. Then it verifies, removes the temporary marker
+//! files and rewrites the recovery record. It moves no member, publishes no
+//! marker and no discovery entry, and opens no database.
 use super::{
     super::{remove_temporaries, temporaries},
     Command, LayoutRead,
@@ -51,6 +52,19 @@ pub(super) enum Step<'a> {
 
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
+/// [`resume`] from its first read of the restore on, for the first run of an
+/// import: it published its marker under `data`, which is not let go in between,
+/// and both run the same checks from here.
+pub(in crate::sqlite::restore) fn resume_held(
+    data: DataDir,
+    data_home: &Path,
+    project_dir: &Path,
+) -> std::result::Result<Option<Resumed>, ResumeError> {
+    held_at(data, data_home, project_dir, BootId::current, &mut |_| {
+        Ok(())
+    })
+}
+
 /// None means nothing has the standing marker's name, and then nothing but the
 /// holder record was written: the scratch directory is the importer's. The
 /// destination comes from the owner's own selection, not from the record. An
@@ -81,6 +95,17 @@ pub(super) fn resume_at(
 ) -> std::result::Result<Option<Resumed>, ResumeError> {
     // The holder stands before anything of the restore is read.
     let data = StoppedGuard::acquire(data_dir)?.recover(holder)?;
+    held_at(data, data_home, project_dir, boot, gate)
+}
+
+fn held_at(
+    data: DataDir,
+    data_home: &Path,
+    project_dir: &Path,
+    boot: impl FnOnce() -> Result<BootId>,
+    gate: Gate<'_>,
+) -> std::result::Result<Option<Resumed>, ResumeError> {
+    data.check_lock_names()?;
     let root = data.root();
     if !root
         .has_entry(OsStr::new(marker::NAME))

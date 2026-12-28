@@ -1,5 +1,4 @@
-//! An archive import's recovery (R115 at the R138 boundary), which nothing
-//! calls. [`read_layout`] reads the marker and where the members lie;
+//! An archive import's recovery (R115 at the R138 boundary). [`read_layout`] reads the marker and where the members lie;
 //! [`binding::verify`] adds the checks of the destination, the recovery record,
 //! the retained input and the discovery entries. These reads write nothing and
 //! admit nothing. A caller that acts on them still owes, under the data
@@ -7,7 +6,9 @@
 //! any change. [`writer`] writes the recovery record and nothing else.
 //! [`resume`] keeps that order for a restart of `--continue`, up to its first
 //! restore action.
+pub(in crate::sqlite::restore) mod abandon;
 pub(in crate::sqlite::restore) mod binding;
+pub(in crate::sqlite::restore) mod publish;
 pub(in crate::sqlite::restore) mod record;
 pub(in crate::sqlite::restore) mod resume;
 mod retained;
@@ -17,7 +18,10 @@ pub(in crate::sqlite::restore) mod writer;
 
 use super::{Command, Inventory, Route, mount_refusal, observe, refused, standing};
 use crate::{
-    data_dir::confined::{ConfinedDir, ConfinedError, FileAccess},
+    data_dir::{
+        DataDir,
+        confined::{ConfinedDir, ConfinedError, FileAccess},
+    },
     sqlite::{
         Result,
         restore::{
@@ -34,7 +38,33 @@ use std::{
     ffi::{OsStr, OsString},
     io,
     os::unix::ffi::OsStrExt,
+    path::Path,
 };
+
+/// Continue a fresh import after its first marker was published. A missing
+/// marker here is a failure, unlike an explicit recovery with no marker.
+pub(in crate::sqlite::restore) fn resume_published(
+    data: DataDir,
+    data_home: &Path,
+    project_dir: &Path,
+) -> std::result::Result<DataDir, resume::ResumeError> {
+    let resumed = resume::resume_held(data, data_home, project_dir)?
+        .ok_or_else(|| refused("the published archive marker disappeared"))?;
+    Ok(complete(resumed, data_home, project_dir)?)
+}
+
+/// Finish either the first run or a restart with its original lock, including
+/// retirement after discovery and marker removal are durable.
+pub(in crate::sqlite::restore) fn complete(
+    resumed: resume::Resumed,
+    data_home: &Path,
+    project_dir: &Path,
+) -> Result<DataDir> {
+    let finished = transfer::finish_members(resumed, data_home, project_dir)?;
+    let data = publish::publish_discovery(finished, data_home, project_dir)?;
+    retire::retire_held(&data)?;
+    Ok(data)
+}
 
 fn member_present(parent: &ConfinedDir, member: &Member) -> Result<bool> {
     let opened = if member.directory {

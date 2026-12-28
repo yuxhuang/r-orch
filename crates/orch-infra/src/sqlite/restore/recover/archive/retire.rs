@@ -2,7 +2,7 @@
 use super::{record, refused};
 use crate::{
     data_dir::{
-        DataDirError, RESTORE_MARKER,
+        DataDir, DataDirError, RESTORE_MARKER,
         confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess, identity_changed},
         stopped::StoppedGuard,
     },
@@ -39,17 +39,40 @@ fn retire_at(
     max_entries: usize,
     gate: &mut dyn FnMut(Step) -> io::Result<()>,
 ) -> Result<()> {
+    retire_from(|| guard.root(), max_entries, gate)
+}
+
+/// Reclaim scratch while the completing operation still holds its lock.
+pub(in crate::sqlite::restore) fn retire_held(data: &DataDir) -> Result<()> {
+    retire_from(
+        || {
+            data.check_lock_names()?;
+            Ok(data.root())
+        },
+        MAX_ENTRIES,
+        &mut |_| Ok(()),
+    )
+}
+
+fn retire_from<'a>(
+    checked_root: impl Fn() -> std::result::Result<&'a ConfinedDir, DataDirError>,
+    max_entries: usize,
+    gate: &mut dyn FnMut(Step) -> io::Result<()>,
+) -> Result<()> {
     let parent_name = OsStr::new(".");
     let marker_name = OsStr::new(RESTORE_MARKER);
     let scratch_name = OsStr::new(record::SCRATCH);
     let record_name = OsStr::new(record::NAME);
-    let root = guard.root().map_err(|error| match error {
-        DataDirError::Io(source) | DataDirError::Confined(ConfinedError::Io(source)) => {
-            named_io(parent_name, source)
-        }
-        DataDirError::Confined(error) => error.into(),
-        error => named_io(parent_name, io::Error::other(error)),
-    })?;
+    let check_custody = || {
+        checked_root().map_err(|error| match error {
+            DataDirError::Io(source) | DataDirError::Confined(ConfinedError::Io(source)) => {
+                named_io(parent_name, source)
+            }
+            DataDirError::Confined(error) => error.into(),
+            error => named_io(parent_name, io::Error::other(error)),
+        })
+    };
+    let root = check_custody()?;
     gate(Step::LookupMarker).map_err(|error| named_io(marker_name, error))?;
     if root
         .has_entry(marker_name)
@@ -74,6 +97,7 @@ fn retire_at(
         })
         .transpose()?;
     gate(Step::GuardSync).map_err(|error| named_io(parent_name, error))?;
+    check_custody()?;
     root.sync()
         .map_err(|error| entry_error(parent_name, error))?;
 
