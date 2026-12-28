@@ -7,8 +7,8 @@
 //! an admitted expiry pass and every admitted operation have ended. Storage
 //! closes after that. No bound is applied here: the bound of a stop is its
 //! owner's. A page of row expiry is one operation: it is handed over once and
-//! ends when its read transaction has ended. The attention evaluation still
-//! asks an open snapshot for pages without passing the fence again.
+//! ends when its read transaction has ended. Each read on an attention
+//! snapshot also crosses the fence, without opening a different snapshot.
 //!
 //! The attention evaluation measures the machine through a probe that the
 //! starter supplies. Nothing outside tests implements one.
@@ -41,6 +41,9 @@ use orch_infra::sqlite::{DueJob, DueTimeStore, SqliteStorage};
 use tokio::{sync::RwLock, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+mod attention_reads;
+
+use self::attention_reads::{AttentionReads, SettledAttention};
 use super::{Inactive, store_error};
 use crate::{
     attention::{
@@ -102,6 +105,16 @@ struct Handover {
 }
 
 impl Handover {
+    /// Share the stop boundary while tracking the attention job's operations
+    /// separately from checkpointing and the other maintenance jobs.
+    fn attention(&self) -> Self {
+        Self {
+            fence: self.fence.clone(),
+            stop: self.stop.clone(),
+            admitted: Arc::new(RwLock::new(())),
+        }
+    }
+
     /// Hand `submission` to storage unless the fence is up. Its first poll is
     /// where storage takes the operation over: a write, a page of row expiry
     /// or the opening of a snapshot is queued, a daemon-owned write and a due
@@ -462,7 +475,7 @@ impl Inactive {
             .chain([(Job::LeaseExpiry, now)])
             .collect();
 
-        let storage: Arc<dyn Storage> = Arc::new(Fenced::new(ports.storage, &handover));
+        let storage: Arc<dyn Storage> = Arc::new(Fenced::new(ports.storage.clone(), &handover));
         let wal = WalCheckpoint::new(
             Arc::new(Fenced::new(ports.wal, &handover)),
             self.caller.clone(),
@@ -483,7 +496,10 @@ impl Inactive {
         // given no due time here, so its pruner is never called.
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
-        let switch: Fenced<dyn SavedDispatch> = Fenced::new(ports.saved, &handover);
+        let attention_handover = handover.attention();
+        let switch: Fenced<dyn SavedDispatch> = Fenced::new(ports.saved, &attention_handover);
+        let storage: Arc<dyn Storage> =
+            Arc::new(AttentionReads::new(ports.storage, &attention_handover));
         let evaluator = Arc::new(Evaluator::new(
             storage.clone(),
             self.caller.principal.clone(),
@@ -524,8 +540,12 @@ impl Inactive {
                 jobs: &rows,
                 evaluation: &evaluation,
             };
-            let jobs = WithOptimize {
+            let settled = SettledAttention {
                 jobs: &evaluated,
+                handover: &attention_handover,
+            };
+            let jobs = WithOptimize {
+                jobs: &settled,
                 optimizer: &optimizer,
                 clock: clock.as_ref(),
                 caller,
@@ -542,6 +562,7 @@ impl Inactive {
                 .await;
             // The settlement waits for this task, and so for the probes.
             evaluation.retire().await;
+            attention_handover.settled().await;
             stopped
         }));
         Ok(())
@@ -2443,6 +2464,53 @@ mod tests {
     }
 
     #[test]
+    fn attention_snapshot_reads_cross_the_fence_again() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let runtime = open(root.path()).await;
+            let engine = runtime.inner.clone();
+            let handover = Handover::default();
+            let attention = handover.attention();
+            let storage = AttentionReads::new(engine.storage.clone(), &attention);
+            let snapshot = storage.read(caller()).await.expect("an admitted snapshot");
+            let filter = Filter::Tasks {
+                status: None,
+                goal: None,
+            };
+            let page = PageRequest::default();
+            snapshot
+                .list(&filter, &page)
+                .await
+                .expect("an admitted task page");
+            snapshot
+                .read_attention_page(AttentionFilter::All, None, 1)
+                .await
+                .expect("an admitted attention page");
+
+            let tasks = snapshot.list(&filter, &page);
+            let items = snapshot.read_attention_page(AttentionFilter::All, None, 1);
+            let retry = snapshot.read_retry("tsk_waiting");
+            let lease = snapshot.read_lease("tsk_waiting");
+            handover.close(|| {});
+            for result in [
+                tasks.await.err(),
+                items.await.err(),
+                retry.await.err(),
+                lease.await.err(),
+            ] {
+                assert_eq!(
+                    result.expect("a late read is refused").to_string(),
+                    stopping().to_string(),
+                );
+            }
+            drop(snapshot);
+            attention.settled().await;
+            drop(engine);
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
     fn an_evaluation_held_before_the_switch_read_asks_nothing_of_storage_after_the_fence() {
         with_stop_test_runtime(|| async {
             let root = fixture_root();
@@ -2682,7 +2750,7 @@ mod tests {
             let landed = Arc::new(Mutex::new(Vec::new()));
             let (_, due, ports) = real_ports(&engine).await;
             let handover = Handover::default();
-            let storage: Arc<dyn Storage> = Arc::new(Fenced::new(ports.storage, &handover));
+            let storage: Arc<dyn Storage> = Arc::new(Fenced::new(ports.storage.clone(), &handover));
             let wal: Fenced<dyn WalStore> = Fenced::new(
                 Arc::new(HeldWal {
                     real: ports.wal,
