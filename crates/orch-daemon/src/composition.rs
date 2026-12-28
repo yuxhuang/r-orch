@@ -33,7 +33,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use orch_core::error::{Error, Result};
-use orch_engine::container::{NativeRuntime, NativeShutdown, NativeStopError};
+use orch_engine::container::{
+    NativeRuntime, NativeShutdown, NativeStopError, StartupReceipt, StartupSaveError,
+};
 use orch_engine::joined_controls::{Book, Controls, LineEnd, Seen};
 use orch_engine::maintenance::dispatch::StartupDispatch;
 use orch_infra::{data_dir::DataDir, storage::remote::FileRemoteStore};
@@ -48,8 +50,8 @@ use crate::DaemonError;
 use crate::discovery::{self, SocketState};
 use crate::lifecycle::Signals;
 use crate::ops::authorization::joined_controls::{
-    ledger::{Ledger, Line},
-    stop::{Control, Phase, Watch},
+    ledger::{Ledger, Line, STORAGE_BOUND},
+    stop::{Control, Install, Phase, Watch},
 };
 use crate::session::intake::{Attached, Intake, Settled, StopAdmission, StopProgress};
 use crate::session::{Server, ServerConfig};
@@ -864,14 +866,15 @@ impl StopControl {
         }
     }
 
-    fn build_returned<T>(&self, built: &Result<T>) {
-        let end = match built {
-            Ok(_) => LineEnd::Done,
-            Err(_) => LineEnd::Failed,
-        };
-        // A late build is to be parked by the stop steps of 6.6. Until then
-        // every returned build takes the ordinary stop.
-        self.step(|control, seen| control.build_returned(end, &self.ledger, seen));
+    fn may_decide_dispatch(&self) -> bool {
+        self.step(|_, seen| !seen.lost() && !seen.past_cut())
+    }
+
+    fn build_returned(&self, at: Instant, end: LineEnd) -> bool {
+        self.book_step(|control, book, seen| {
+            control.build_returned(end, at.into_std(), book, &self.ledger, seen)
+                == Some(Install::Late)
+        })
     }
 
     async fn admitted(&self) -> Instant {
@@ -936,6 +939,10 @@ struct Hooks {
     unsealed: AtomicBool,
     /// At each seal that ran: the phase, and whether `Accepted` was decided.
     seals: Mutex<Vec<(Phase, bool)>>,
+    before_save: Mutex<Option<Pause>>,
+    startup_receipt: Mutex<Option<StartupReceipt>>,
+    /// When the composer's branch for an undecided startup save was taken.
+    undecided_taken: Mutex<Option<oneshot::Sender<Instant>>>,
     before_install: Mutex<Option<Pause>>,
     /// Between the activation and the use of the READY permit.
     before_ready: Mutex<Option<Pause>>,
@@ -979,6 +986,12 @@ impl Hooks {
         if let Some((arrived, resume)) = hook {
             arrived.send(prepared).expect("the test waits to arrive");
             resume.await.expect("the test resumes the supervisor");
+        }
+    }
+
+    fn took_undecided(&self) {
+        if let Some(taken) = self.undecided_taken.lock().expect("undecided hook").take() {
+            let _ = taken.send(Instant::now());
         }
     }
 
@@ -1083,6 +1096,143 @@ fn driver_error(error: JoinError) -> Error {
     Error::other(format!("native composition task failed: {error}"))
 }
 
+fn build_completion<T>(
+    result: std::result::Result<(Instant, Result<T>), JoinError>,
+) -> (Instant, Result<T>) {
+    result.unwrap_or_else(|error| (Instant::now(), Err(driver_error(error))))
+}
+
+/// The result of construction plus the startup save, sampled before any
+/// endpoint work. The runtime keeps an outstanding or undecided save.
+struct BuildDecision {
+    at: Instant,
+    parked: bool,
+    /// The inner `Ok(None)`: a loss or the cut came before the save, so nothing
+    /// was entered. It is no failure of the build, and nothing may be installed.
+    result: Result<(NativeRuntime, Result<Option<StartupDispatch>>)>,
+}
+
+async fn complete_build(
+    control: &StopControl,
+    (mut at, built): (Instant, Result<(NativeRuntime, bool)>),
+    requested: Option<bool>,
+) -> BuildDecision {
+    let mut outstanding = false;
+    let result = match built {
+        Ok((owner, upgraded)) => {
+            control.hold_seal(&owner);
+            control.reached("the saved dispatch state");
+            #[cfg(test)]
+            Hooks::pause(&control.hooks.before_save, None).await;
+            let receipt: Option<StartupReceipt> = {
+                #[cfg(test)]
+                {
+                    control
+                        .hooks
+                        .startup_receipt
+                        .lock()
+                        .expect("receipt hook")
+                        .take()
+                }
+                #[cfg(not(test))]
+                {
+                    None
+                }
+            };
+            // Even with Stop admitted, the build can owe Off. Fresh On must
+            // still pass the storage ticket and loses to T0 there.
+            let dispatch = if control.may_decide_dispatch() {
+                let save = owner
+                    .serve_dispatch(control.controls.clone(), upgraded, requested, receipt)
+                    .await;
+                if matches!(&save, Err(StartupSaveError::Undecided(_))) {
+                    // Neither a commit nor a rollback is proven, so the build
+                    // has not returned. This start cannot serve: it admits its
+                    // Stop if none is, and only the build's limit ends it.
+                    let t0 = control.admit(Instant::now());
+                    #[cfg(test)]
+                    control.hooks.took_undecided();
+                    sleep_until(t0 + Line::Build.bound()).await;
+                }
+                at = Instant::now();
+                outstanding = matches!(
+                    &save,
+                    Err(StartupSaveError::Outstanding | StartupSaveError::Undecided(_))
+                );
+                save.map(Some)
+                    .map_err(|error| Error::other(format!("the saved dispatch state: {error}")))
+            } else {
+                at = Instant::now();
+                Ok(None)
+            };
+            Ok((owner, dispatch))
+        }
+        Err(error) => Err(error),
+    };
+    let end = match &result {
+        Ok((_, Ok(_))) => LineEnd::Done,
+        _ => LineEnd::Failed,
+    };
+    let parked = control.build_returned(at, end) || outstanding;
+    BuildDecision { at, parked, result }
+}
+
+/// The begun-build stop owns the runtime through removal, then either drains
+/// an on-time build or parks a late one with the directory and its receipt.
+async fn stop_during_build(
+    bound: Bound,
+    admitted: Instant,
+    build: impl Future<Output = BuildDecision> + Send + 'static,
+) -> StopResult {
+    let control = bound.control.clone();
+    let (data, give_back) = bound.custody.hand_to_stop();
+    let endpoint = bound.endpoint.clone();
+    let removal_custody = data.clone();
+    let (answer, mut decision) = oneshot::channel();
+    let returned = control.clone();
+    let build = async move {
+        let BuildDecision { at, parked, result } = build.await;
+        let (runtime, error) = match result {
+            Ok((owner, dispatch)) => (Ok(owner), dispatch.err()),
+            Err(error) => (Err(error), None),
+        };
+        let _ = answer.send((parked, error));
+        // A parked runtime can go straight to exit custody. The bound
+        // intake owns endpoint removal independently.
+        if !parked || runtime.is_err() {
+            let first = RemoveFirst::new(&endpoint, Box::new(removal_custody));
+            let _ = returned.remove_endpoint(first).await;
+        }
+        (at, runtime)
+    };
+    let mut stop =
+        NativeRuntime::stop_begun_build_with_return_time(data, admitted, build, give_back);
+    let drained = stop
+        .wait()
+        .await
+        .clone()
+        .map(Some)
+        .map_err(StopFailure::from);
+    let (parked, error) = decision.try_recv().unwrap_or_default();
+    if parked {
+        // No storage work begins. Its lines keep their own deadline while
+        // the parked runtime and any unobserved receipt remain in custody.
+        sleep_until(admitted + STORAGE_BOUND).await;
+        control
+            .ledger
+            .sweep(admitted.into_std(), Instant::now().into_std());
+    }
+    let outcome = drained.and_then(|report| {
+        error.map_or(Ok(report), |error| {
+            Err(StopFailure::Build(error.to_string()))
+        })
+    });
+    #[cfg(test)]
+    Hooks::pause(&control.hooks.after_settlement, None).await;
+    let removal = bound.finish(clean(&outcome)).await;
+    certified(outcome, removal)
+}
+
 async fn supervise<B, F, P>(
     data: Arc<DataDir>,
     (listener, front): (Listener, Front),
@@ -1116,19 +1266,22 @@ where
     }
     let handle = Handle::current();
     let build_data = bound.custody.data();
-    let mut begun = tokio::task::spawn_blocking(move || -> Result<(NativeRuntime, bool)> {
-        // The build applies the upgrade, so ask before it opens storage.
-        let upgraded = NativeRuntime::upgrade_pending(&build_data)?;
-        handle
-            .block_on(build(build_data))
-            .map(|owner| (owner, upgraded))
+    let mut begun = tokio::task::spawn_blocking(move || {
+        let built = (|| {
+            // The build applies the upgrade, so ask before it opens storage.
+            let upgraded = NativeRuntime::upgrade_pending(&build_data)?;
+            handle
+                .block_on(build(build_data))
+                .map(|owner| (owner, upgraded))
+        })();
+        (Instant::now(), built)
     });
     let built = control
         .watched(&mut signals, async {
             tokio::select! {
                 biased;
                 admitted = control.admitted() => Err(admitted),
-                built = &mut begun => Ok(built.map_err(driver_error).and_then(|built| built)),
+                built = &mut begun => Ok(build_completion(built)),
             }
         })
         .await;
@@ -1136,71 +1289,43 @@ where
         Ok(built) => built,
         Err(admitted) => {
             let returned = control.clone();
-            let (data, give_back) = bound.custody.hand_to_stop();
-            let remove_first = RemoveFirst::new(&bound.endpoint, Box::new(data.clone()));
-            let build = async move {
-                // A start stopped during its build decides no dispatch state.
-                let built = begun
-                    .await
-                    .map_err(driver_error)
-                    .and_then(|built| built)
-                    .map(|(owner, _)| owner);
-                returned.build_returned(&built);
-                // The stop takes the directory on once this returns. How the
-                // removal ended is read by `Bound::finish`.
-                let _ = returned.remove_endpoint(remove_first).await;
-                built
-            };
-            let mut stop =
-                NativeRuntime::stop_begun_build_giving_back(data, admitted, build, give_back);
             let _ = ready.send(Err(Error::other("native startup stopped during build")));
-            let outcome: StopResult = stop
-                .wait()
-                .await
-                .clone()
-                .map(Some)
-                .map_err(StopFailure::from);
-            #[cfg(test)]
-            Hooks::pause(&control.hooks.after_settlement, None).await;
-            let removal = bound.finish(clean(&outcome)).await;
-            return certified(outcome, removal);
+            return stop_during_build(bound, admitted, async move {
+                complete_build(&returned, build_completion(begun.await), requested).await
+            })
+            .await;
         }
     };
     control.look(&mut signals);
-    control.build_returned(&built);
-    let (owner, upgraded) = match built {
+    let decision = control
+        .watched(&mut signals, complete_build(&control, built, requested))
+        .await;
+    if decision.parked {
+        let admitted = control.t0().expect("a parked build has an admitted Stop");
+        let error = match &decision.result {
+            Err(error) | Ok((_, Err(error))) => Error::other(error.to_string()),
+            Ok(_) => Error::other("native startup returned past the drain deadline"),
+        };
+        let _ = ready.send(Err(error));
+        return stop_during_build(bound, admitted, async move { decision }).await;
+    }
+
+    let (owner, dispatch) = match decision.result {
         Ok(built) => built,
         Err(error) => {
             let failure = StopFailure::Build(error.to_string());
             let _ = ready.send(Err(error));
-            // Already a failed start; a socket left is logged and replied.
             let _ = bound.finish(false).await;
             return Err(failure);
         }
     };
+    let build_failure = dispatch.as_ref().err().map(ToString::to_string);
     // Declared after `bound`, so an unwind drops it first.
     let mut composition = Composition::new(owner);
     composition.endpoint = bound.endpoint.clone();
-    // Ahead of the startup save, which a Stop has to be able to cut off.
-    control.hold_seal(composition.owner());
-    control.reached("the saved dispatch state");
-    control.look(&mut signals);
-    let dispatch = if control.step(|_, seen| seen.fresh()) {
-        control
-            .watched(
-                &mut signals,
-                composition.owner().start_dispatch(upgraded, requested),
-            )
-            .await
-            .map_err(|error| Error::other(format!("the saved dispatch state: {error}")))
-    } else {
-        Err(Error::other(
-            "native startup stopped before saving dispatch",
-        ))
-    };
     control.look(&mut signals);
     let prepared = match dispatch {
-        Ok(dispatch) => {
+        Ok(Some(dispatch)) => {
             control.reached("peer transport preparation");
             if control.step(|_, seen| seen.fresh()) {
                 control
@@ -1213,6 +1338,9 @@ where
                 ))
             }
         }
+        Ok(None) => Err(Error::other(
+            "native startup stopped before saving dispatch",
+        )),
         Err(error) => Err(error),
     };
     #[cfg(test)]
@@ -1270,10 +1398,13 @@ where
         }
     };
     bound.end_sessions();
-    let outcome = Box::pin(composition.shutdown(admitted, &control, &bound.custody)).await;
+    let drained = Box::pin(composition.shutdown(admitted, &control, &bound.custody)).await;
     #[cfg(test)]
     Hooks::pause(&control.hooks.after_settlement, None).await;
-    let removal = bound.finish(clean(&outcome)).await;
+    let removal = bound.finish(clean(&drained)).await;
+    let outcome = drained.and_then(|report| {
+        build_failure.map_or(Ok(report), |error| Err(StopFailure::Build(error)))
+    });
     certified(outcome, removal)
 }
 
@@ -3480,7 +3611,7 @@ mod tests {
     /// Neither lock may be released before the removal has ended, and the caller
     /// is answered meanwhile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_expired_held_build_keeps_both_locks_until_the_socket_removal_has_ended() {
+    async fn an_expired_held_build_that_ends_late_keeps_both_locks() {
         /// How long the retained locks are watched.
         const HELD_WINDOW: Duration = Duration::from_secs(1);
         let fixture = Fixture::with_legacy_lock_file();
@@ -3560,14 +3691,74 @@ mod tests {
         );
         fixture.assert_both_held(&legacy_before).await;
         close_end.send(()).expect("the supervisor waits");
-        fixture.released().await;
-        fixture.assert_no_socket();
-        contend(&fixture.project, "legacy-free").await;
-        contend(fixture.root(), "native-free").await;
         within(startup.wait_stopped())
             .await
             .as_ref()
             .expect_err("the stop expired");
+        fixture.assert_no_socket();
+        // The build ended past the drain deadline: the engine parks it, and both
+        // locks stay until the process ends.
+        assert!(
+            timeout(HELD_WINDOW, fixture.released()).await.is_err(),
+            "a parked build released its directory"
+        );
+        fixture.assert_both_held(&legacy_before).await;
+    }
+
+    /// A timely build takes the ordinary drain even if socket removal runs
+    /// past the cut. The removal still owns both locks until it actually ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_timely_build_drains_after_held_removal_crosses_the_cut() {
+        let fixture = Fixture::with_legacy_lock_file();
+        dispatch_start(&fixture, caller(), Some(true))
+            .await
+            .expect("seed a saved On");
+        let mut front = fixture.front();
+        front.dispatch = Some(false);
+        let legacy_before = fixture.legacy_lock();
+        let control = Arc::new(StopControl::new());
+        let (removing, release_removal) = held_removal(&control);
+        let (settled, release_settlement) = arm(&control.hooks.after_settlement);
+        let project = fixture.project.clone();
+        let (reached, build_reached) = oneshot::channel();
+        let (open, opened) = oneshot::channel();
+        let mut startup = Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("Stop won during build"),
+            move |data| async move {
+                let runtime = build(project, data, false).await?;
+                reached.send(()).expect("report the held build");
+                opened.await.expect("let the build return");
+                Ok(runtime)
+            },
+        );
+        within(build_reached).await.expect("the build is held");
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+        let t0 = startup.control.t0().expect("Stop has a T0");
+        open.send(()).expect("return the build");
+        within(removing)
+            .await
+            .expect("removal started after build return");
+        assert!(t0.elapsed() < orch_engine::joined_controls::DRAIN_BOUND);
+        sleep_until(t0 + PAST_CUT).await;
+        fixture.assert_both_held(&legacy_before).await;
+        release_removal.send(()).expect("finish the held removal");
+        within(settled)
+            .await
+            .expect("the ordinary engine stop settled");
+        fixture.assert_both_held(&legacy_before).await;
+        release_settlement.send(()).expect("finish composition");
+        within(startup.wait_stopped())
+            .await
+            .as_ref()
+            .expect("the engine drained");
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:2"));
     }
 
     /// Opens a directory again on every way out, so that the fixture can be
@@ -3888,7 +4079,12 @@ mod tests {
         );
         let ready = within(startup.wait_ready()).await;
         startup.request_stop(Instant::now());
-        assert_clean(within(startup.wait_stopped()).await);
+        let stopped = within(startup.wait_stopped()).await;
+        if ready.is_ok() {
+            assert_clean(stopped);
+        } else {
+            assert!(matches!(stopped, Err(StopFailure::Build(_))), "{stopped:?}");
+        }
         fixture.released().await;
         match ready {
             Ok(()) => Ok(published.try_recv().expect("READY was published")),
@@ -3908,17 +4104,25 @@ mod tests {
     }
 
     /// The stored setting as `value:revision`, or `None` when none was saved.
+    fn dispatch_row(connection: &ConnectionHandle<'_>) -> Option<String> {
+        connection
+            .query_row(
+                "SELECT (SELECT value || ':' || revision FROM daemon_config \
+                 WHERE key = 'dispatch')",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .expect("read the saved dispatch state")
+    }
+
     fn saved_row(fixture: &Fixture) -> Option<String> {
-        database(fixture, |connection| {
-            connection
-                .query_row(
-                    "SELECT (SELECT value || ':' || revision FROM daemon_config \
-                     WHERE key = 'dispatch')",
-                    [],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .expect("read the saved dispatch state")
-        })
+        database(fixture, dispatch_row)
+    }
+
+    fn row_while_held(data: &DataDir) -> Option<String> {
+        let connection = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("read the invented database under the held guard");
+        dispatch_row(&connection)
     }
 
     /// R44 across reopens: a start takes the saved state, `--dispatch`
@@ -4187,7 +4391,7 @@ mod tests {
 
     /// A state that cannot be saved or read fails the start before READY, also
     /// with `--dispatch`, and leaves the row; a later start over the repaired
-    /// database decides again. A start stopped during its build decides nothing.
+    /// database decides again. A fresh On cannot enter after Stop.
     #[tokio::test]
     async fn a_dispatch_state_that_cannot_be_kept_fails_the_start() {
         let fixture = Fixture::new();
@@ -4265,6 +4469,8 @@ mod tests {
 
     /// Past the writer's cutoff, which is 10 s after T0 (R139).
     const PAST_CUT: Duration = Duration::from_millis(10_500);
+    /// The storage sweep has run by then, well before the exit guard.
+    const PAST_SWEEP: Duration = Duration::from_millis(15_500);
 
     /// A project that an earlier start left with dispatch saved as off.
     async fn saved_off() -> Fixture {
@@ -4276,7 +4482,10 @@ mod tests {
         fixture
     }
 
-    /// A start with `--dispatch on` that pauses once its save has answered,
+    /// The start's error for a save with no answer at the drain deadline.
+    const NO_ANSWER: &str = "had no answer at the drain deadline";
+
+    /// A start with `--dispatch` that pauses once its save has answered,
     /// before anything is installed.
     struct Saving {
         startup: Startup,
@@ -4287,7 +4496,7 @@ mod tests {
 
     /// `build` leaves whatever the save then has to wait for. `sealed` false
     /// keeps the runtime's seal out of the Stop.
-    fn saving<B, F>(fixture: &Fixture, sealed: bool, build: B) -> Saving
+    fn saving<B, F>(fixture: &Fixture, dispatch: bool, sealed: bool, build: B) -> Saving
     where
         B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
         F: Future<Output = Result<NativeRuntime>> + Send + 'static,
@@ -4298,7 +4507,7 @@ mod tests {
         let (resume, resumed) = oneshot::channel();
         *control.hooks.before_install.lock().expect("install hook") = Some((arrive, resumed));
         let mut front = fixture.front();
-        front.dispatch = Some(true);
+        front.dispatch = Some(dispatch);
         let published = Arc::new(AtomicUsize::new(0));
         let count = published.clone();
         let publish = move |_: StartupDispatch| {
@@ -4327,23 +4536,28 @@ mod tests {
     /// lets it end.
     fn saving_behind_a_write(
         fixture: &Fixture,
+        dispatch: bool,
         sealed: bool,
-    ) -> (Saving, std::sync::mpsc::Sender<()>) {
+    ) -> (
+        Saving,
+        std::sync::mpsc::Sender<()>,
+        oneshot::Receiver<Arc<DataDir>>,
+    ) {
         let (held, end_write) = held_write();
+        let (send_data, held_data) = oneshot::channel();
         let project = fixture.project.clone();
-        let saving = saving(fixture, sealed, move |data| async move {
-            let owner = build(project, data, false).await?;
+        let saving = saving(fixture, dispatch, sealed, move |data| async move {
+            let owner = build(project, data.clone(), false).await?;
             until_entered(owner.write(caller(), held.work), held.entered).await;
+            let _ = send_data.send(data);
             Ok(owner)
         });
-        (saving, end_write)
+        (saving, end_write, held_data)
     }
 
     /// The supervisor is at its startup save. The wait after the stage gives
-    /// the save time to reach the writer, and nothing observes that it did, so
-    /// no proof claims a queued save. That the save was begun before Stop shows
-    /// in each start's error: a Stop seen first answers "before saving
-    /// dispatch".
+    /// the save time to reach the writer. This helper observes the stage,
+    /// without claiming that a save has queued or entered.
     async fn save_reached(control: &StopControl) {
         within(async {
             while *control.stage.lock().expect("stop stage") != "the saved dispatch state" {
@@ -4403,127 +4617,650 @@ mod tests {
         (end, holder)
     }
 
-    /// R139: a startup save begun before Stop, which cannot run before the cut
-    /// 10 s after T0, is refused. Behind an entered write, the control is a
-    /// start whose Stop does not reach the runtime: it saves the row after the
-    /// same wait, and its preparation gate then refuses.
+    async fn assert_parked_start(startup: &mut Startup) {
+        let Err(StopFailure::Owner(error)) = within(startup.wait_stopped()).await else {
+            panic!("the late startup must use the engine's parking path");
+        };
+        assert!(error.settled.is_none(), "a parked build did not drain");
+        assert!(!error.directory_free);
+        assert!(
+            error
+                .storage
+                .as_deref()
+                .is_some_and(|text| text.contains("is parked"))
+        );
+    }
+
+    /// The save cannot enter behind a held write, even without the runtime
+    /// seal. A build that still has no save result at cut keeps both locks.
     #[tokio::test]
     async fn a_startup_save_begun_before_stop_is_refused_after_the_cut() {
-        for (sealed, stored, reason, stage) in [
-            (
-                true,
-                "off:1",
-                "SQLite writer is closed",
-                "the saved dispatch state",
-            ),
-            (
-                false,
-                "on:2",
-                "before transport preparation",
-                "peer transport preparation",
-            ),
-        ] {
+        for sealed in [true, false] {
             let fixture = saved_off().await;
             let legacy_before = fixture.legacy_lock();
-            let (saving, end_write) = saving_behind_a_write(&fixture, sealed);
-            save_reached(&saving.startup.control).await;
+            let (saving, end_write, data) = saving_behind_a_write(&fixture, true, sealed);
+            let mut startup = saving.startup;
+            save_reached(&startup.control).await;
             let admitted = Instant::now();
-            saving.startup.request_stop(admitted);
+            startup.request_stop(admitted);
             sleep_until(admitted + PAST_CUT).await;
-            fixture.assert_both_held(&legacy_before).await;
             end_write.send(()).expect("the write is still held");
-            let (mut startup, error) = refused_start(saving, stage).await;
-            assert!(error.contains(reason), "sealed {sealed}: {error}");
+            let error = within(startup.wait_ready())
+                .await
+                .expect_err("the save missed cut");
+            assert!(
+                error.to_string().contains(NO_ANSWER),
+                "sealed {sealed}: {error}"
+            );
+            assert_parked_start(&mut startup).await;
+            let data = within(data).await.expect("the invented guard");
+            assert_eq!(row_while_held(&data).as_deref(), Some("off:1"));
+            drop(data);
+            fixture.assert_both_held(&legacy_before).await;
+            fixture.assert_no_socket();
+            assert_eq!(saving.published.load(Ordering::SeqCst), 0);
+        }
+
+        // A foreign transaction can also keep the save from entering. At cut
+        // either the storage refusal or the wait can answer first.
+        let fixture = saved_off().await;
+        let legacy_before = fixture.legacy_lock();
+        let project = fixture.project.clone();
+        let (keep, kept_lock) = oneshot::channel();
+        let (send_data, held_data) = oneshot::channel();
+        let saving = saving(&fixture, true, true, move |data| async move {
+            let owner = build(project, data.clone(), false).await?;
+            assert!(
+                keep.send(foreign_write_lock(data.clone()).await).is_ok(),
+                "the test keeps the lock"
+            );
+            assert!(send_data.send(data).is_ok(), "observe the invented guard");
+            Ok(owner)
+        });
+        let mut startup = saving.startup;
+        let (end_lock, holder) = within(kept_lock).await.expect("the foreign lock");
+        save_reached(&startup.control).await;
+        let admitted = Instant::now();
+        startup.request_stop(admitted);
+        sleep_until(admitted + PAST_CUT).await;
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the save missed cut");
+        let text = error.to_string();
+        assert!(
+            text.contains(NO_ANSWER) || text.contains("SQLite writer is closed"),
+            "{error}"
+        );
+        end_lock.send(()).expect("the foreign lock is still held");
+        holder.join().expect("the foreign writer ends");
+        assert_parked_start(&mut startup).await;
+        let data = within(held_data).await.expect("the invented guard");
+        assert_eq!(row_while_held(&data).as_deref(), Some("off:1"));
+        drop(data);
+        fixture.assert_both_held(&legacy_before).await;
+        fixture.assert_no_socket();
+    }
+
+    /// R139: of the saves that could run before the cut, the owed `off` is
+    /// still made and kept, and the fresh `on` loses to Stop and is not. Either
+    /// start prepares no transport and publishes no READY.
+    #[tokio::test]
+    async fn a_startup_save_that_settles_before_the_cut_is_kept() {
+        for (dispatch, stored) in [(false, "off:2"), (true, "off:1")] {
+            let fixture = Fixture::with_legacy_lock_file();
+            dispatch_start(&fixture, caller(), Some(!dispatch))
+                .await
+                .expect("an earlier start");
+            let (saving, end_write, data) = saving_behind_a_write(&fixture, dispatch, true);
+            drop(data);
+            save_reached(&saving.startup.control).await;
+            saving.startup.request_stop(Instant::now());
+            end_write.send(()).expect("the write is still held");
+            // The preparation gate is reached after Stop, and refuses.
+            let (mut startup, error) = refused_start(saving, "peer transport preparation").await;
+            assert!(error.contains("before transport preparation"), "{error}");
             assert_clean(within(startup.wait_stopped()).await);
             fixture.released().await;
             assert_eq!(saved_row(&fixture).as_deref(), Some(stored));
-            assert!(
-                !fixture
-                    .status()
-                    .try_exists()
-                    .expect("no listener publication"),
-                "sealed {sealed}"
-            );
         }
+    }
 
-        // Another connection's write lock keeps the save from running. It is
-        // given up with that lock still held. Nothing here observes a retry, or
-        // that the answer comes at the cut and not some time after it.
-        let fixture = saved_off().await;
+    #[tokio::test]
+    async fn stop_before_the_startup_save_still_allows_owed_off() {
+        let fixture = Fixture::with_legacy_lock_file();
+        dispatch_start(&fixture, caller(), Some(true))
+            .await
+            .expect("seed a saved On");
         let project = fixture.project.clone();
-        let (keep, kept_lock) = oneshot::channel();
-        let saving = saving(&fixture, true, move |data| async move {
-            let owner = build(project, data.clone(), false).await?;
+        let control = Arc::new(StopControl::new());
+        let (arrived, paused) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *control.hooks.before_save.lock().expect("save hook") = Some((arrived, resumed));
+        let mut front = fixture.front();
+        front.dispatch = Some(false);
+        let mut startup = Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("Stop won before READY"),
+            move |data| build(project, data, false),
+        );
+        within(paused)
+            .await
+            .expect("paused before the startup decision");
+        startup.request_stop(Instant::now());
+        resume.send(()).expect("allow the startup decision");
+        let error = within(startup.wait_ready()).await.expect_err("Stop won");
+        assert!(error.to_string().contains("before transport preparation"));
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:2"));
+    }
+
+    /// Ownership lost after construction and before the startup save: nothing
+    /// is entered, the start is refused and its stop is clean.
+    #[tokio::test]
+    async fn a_loss_before_the_startup_save_saves_nothing_and_stops_cleanly() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new());
+        let (arrived, paused) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *control.hooks.before_save.lock().expect("save hook") = Some((arrived, resumed));
+        let mut front = fixture.front();
+        front.dispatch = Some(true);
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("ownership was lost before READY"),
+            move |data| build(project, data, false),
+        );
+        within(paused)
+            .await
+            .expect("paused before the startup decision");
+        control.lose(Instant::now());
+        resume.send(()).expect("allow the startup decision");
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the start was lost");
+        assert!(
+            error.to_string().contains("before saving dispatch"),
+            "{error}"
+        );
+        assert_clean(within(startup.wait_stopped()).await);
+        assert!(
+            !fixture
+                .status()
+                .try_exists()
+                .expect("no listener publication")
+        );
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture), None);
+    }
+
+    #[tokio::test]
+    async fn only_composer_activation_opens_the_latch_after_install() {
+        for stop_first in [true, false] {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let (send_data, held_data) = oneshot::channel();
+            let mut saving = saving(&fixture, true, true, move |data| async move {
+                let owner = build(project, data.clone(), false).await?;
+                assert!(send_data.send(data).is_ok(), "observe the invented guard");
+                Ok(owner)
+            });
             assert!(
-                keep.send(foreign_write_lock(data).await).is_ok(),
-                "the test keeps the lock"
+                within(saving.answered)
+                    .await
+                    .expect("pre-install pause")
+                    .is_some()
             );
-            Ok(owner)
-        });
-        let (end_lock, holder) = within(kept_lock).await.expect("the foreign lock");
-        save_reached(&saving.startup.control).await;
-        let admitted = Instant::now();
-        saving.startup.request_stop(admitted);
-        sleep_until(admitted + PAST_CUT).await;
-        let (mut startup, error) = refused_start(saving, "the saved dispatch state").await;
-        assert!(error.contains("SQLite writer is closed"), "{error}");
-        end_lock.send(()).expect("the foreign lock is still held");
-        holder.join().expect("the foreign writer ends");
-        assert_clean(within(startup.wait_stopped()).await);
-        fixture.released().await;
-        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+            // The start still holds its directory, so the row is read under
+            // that guard. The share goes at once: it would outlast the stop.
+            fixture.assert_held();
+            let data = within(held_data).await.expect("the invented guard");
+            assert_eq!(row_while_held(&data).as_deref(), Some("on:1"));
+            drop(data);
+            let control = saving.startup.control.clone();
+            let latch = || control.book_step(|_, book, seen| book.sample(seen).dispatch_on);
+            assert!(!latch(), "the save alone must leave the latch closed");
+            if stop_first {
+                saving.startup.request_stop(Instant::now());
+            }
+            saving.resume.send(()).expect("resume installation");
+            let ready = within(saving.startup.wait_ready()).await;
+            if stop_first {
+                ready.expect_err("Stop won before install");
+                assert!(!latch());
+            } else {
+                ready.expect("installation and activation finished");
+                assert!(latch());
+                saving.startup.request_stop(Instant::now());
+                assert!(!latch());
+            }
+            assert_eq!(
+                saving.published.load(Ordering::SeqCst),
+                usize::from(!stop_first)
+            );
+            assert_clean(within(saving.startup.wait_stopped()).await);
+            fixture.released().await;
+        }
     }
 
-    /// R139: a save that settles before the cut is kept. The start still
-    /// prepares no transport and publishes no READY.
+    /// Split W10 evidence: the held write belongs to the build fixture, and
+    /// the startup save itself cannot enter while that write is held.
     #[tokio::test]
-    async fn a_startup_save_that_settles_before_the_cut_is_kept() {
-        let fixture = saved_off().await;
-        let (saving, end_write) = saving_behind_a_write(&fixture, true);
-        save_reached(&saving.startup.control).await;
-        saving.startup.request_stop(Instant::now());
-        end_write.send(()).expect("the write is still held");
-        // The preparation gate is reached after Stop, and refuses.
-        let (mut startup, error) = refused_start(saving, "peer transport preparation").await;
-        assert!(error.contains("before transport preparation"), "{error}");
-        assert_clean(within(startup.wait_stopped()).await);
-        fixture.released().await;
-        assert_eq!(saved_row(&fixture).as_deref(), Some("on:2"));
-    }
-
-    /// R139: a Stop whose startup save has not answered, behind a write that
-    /// has not ended, answers its caller at the bound. Both locks stay until
-    /// that write ends, and the save is then refused. The write held here was
-    /// entered before the save was begun: nothing here holds the save's own
-    /// callback or COMMIT, or observes that the save was queued before Stop.
-    #[tokio::test]
-    async fn a_startup_save_unanswered_behind_an_entered_write_outlives_the_reply_not_the_locks() {
+    async fn a_startup_save_unanswered_behind_an_entered_write_keeps_both_locks() {
         let fixture = saved_off().await;
         let legacy_before = fixture.legacy_lock();
-        let (mut saving, end_write) = saving_behind_a_write(&fixture, true);
-        save_reached(&saving.startup.control).await;
+        let (saving, end_write, data) = saving_behind_a_write(&fixture, true, true);
+        let mut startup = saving.startup;
+        save_reached(&startup.control).await;
 
         let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
         assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
-        let t0 = saving.startup.control.t0().expect("the Stop was admitted");
+        let t0 = startup.control.t0().expect("the Stop was admitted");
+        let error = timeout(STOP_BOUND, startup.wait_ready())
+            .await
+            .expect("ready answer")
+            .expect_err("the save missed cut");
+        assert!(error.to_string().contains(NO_ANSWER), "{error}");
         assert_stop_failed(reply_within(&mut stop, STOP_BOUND + PROOF_BOUND).await);
-        assert!(t0.elapsed() >= STOP_BOUND, "{:?}", t0.elapsed());
-        assert!(
-            t0.elapsed() < STOP_BOUND + REPLY_BOUND,
-            "{:?}",
-            t0.elapsed()
+        assert!(t0.elapsed() >= STORAGE_BOUND, "{:?}", t0.elapsed());
+        assert_parked_start(&mut startup).await;
+        end_write
+            .send(())
+            .expect("the separate write was still held");
+        let data = within(data).await.expect("the invented guard");
+        assert_eq!(row_while_held(&data).as_deref(), Some("off:1"));
+        drop(data);
+        fixture.assert_no_socket();
+        fixture.assert_both_held(&legacy_before).await;
+    }
+
+    use orch_engine::joined_controls::SaveEnd;
+
+    /// Hold the startup ticket's own storage result before its book can learn
+    /// it. A read of the row can independently witness the commit.
+    fn hold_startup_receipt(
+        control: &StopControl,
+    ) -> (oneshot::Receiver<SaveEnd>, oneshot::Sender<()>) {
+        hold_startup_receipt_answering(control, None)
+    }
+
+    /// [`hold_startup_receipt`], whose release gives the book `instead` of the
+    /// storage result.
+    fn hold_startup_receipt_answering(
+        control: &StopControl,
+        instead: Option<SaveEnd>,
+    ) -> (oneshot::Receiver<SaveEnd>, oneshot::Sender<()>) {
+        let (answer, observed) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *control.hooks.startup_receipt.lock().expect("receipt hook") = Some(Box::new(move |end| {
+            Box::pin(async move {
+                answer.send(end).expect("observe the ticket end");
+                released.await.expect("release the receipt");
+                instead.unwrap_or(end)
+            })
+        }));
+        (observed, release)
+    }
+
+    #[tokio::test]
+    async fn a_composed_startup_ticket_with_a_hidden_receipt_is_parked_at_cut() {
+        const STORAGE: [Line; 4] = [
+            Line::Reads,
+            Line::Checkpoint,
+            Line::WriterLanes,
+            Line::StorageClose,
+        ];
+        let fixture = saved_off().await;
+        let legacy_before = fixture.legacy_lock();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new());
+        let (receipt, release) = hold_startup_receipt(&control);
+        let (opened, data) = oneshot::channel();
+        let mut front = fixture.front();
+        front.dispatch = Some(true);
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("the startup save never became known"),
+            move |data| async move {
+                let owner = build(project, data.clone(), false).await?;
+                assert!(opened.send(data).is_ok(), "observe the invented database");
+                Ok(owner)
+            },
         );
         assert!(matches!(
-            within(saving.startup.wait_stopped()).await,
-            Err(StopFailure::Incomplete("the saved dispatch state"))
+            within(receipt).await.expect("the startup write committed"),
+            SaveEnd::Durable { .. }
         ));
-        fixture.assert_both_held(&legacy_before).await;
+        let data = within(data).await.expect("the invented database opened");
+        assert_eq!(row_while_held(&data).as_deref(), Some("on:2"));
+        drop(data);
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+        let t0 = control.t0().expect("the Stop was admitted");
+        let entered = || {
+            control.book_step(|_, book, _| {
+                book.ticket()
+                    .is_some_and(|ticket| ticket.number == 0 && ticket.entered)
+            })
+        };
+        assert!(
+            entered(),
+            "the held answer is for the entered startup ticket"
+        );
+        for line in [Line::Build, Line::SaveInFlight].into_iter().chain(STORAGE) {
+            assert!(control.ledger.line_is_open(line), "{line:?}");
+        }
 
-        end_write.send(()).expect("the write is still held");
-        let (_startup, error) = refused_start(saving, "the saved dispatch state").await;
-        assert!(error.contains("SQLite writer is closed"), "{error}");
-        fixture.released().await;
-        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+        sleep_until(t0 + PAST_CUT).await;
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the save missed cut");
+        assert!(error.to_string().contains(NO_ANSWER), "{error}");
+        for line in [Line::Build, Line::SaveInFlight] {
+            assert!(
+                !control.ledger.line_is_open(line),
+                "{line:?} should have missed cut"
+            );
+        }
+        for line in STORAGE {
+            assert!(
+                control.ledger.line_is_open(line),
+                "{line:?} before its own deadline"
+            );
+        }
+        assert!(control.ledger.outcome().is_none());
+        assert!(entered());
+
+        assert_stop_failed(reply_within(&mut stop, STORAGE_BOUND).await);
+        assert_parked_start(&mut startup).await;
+        fixture.assert_no_socket();
+        fixture.assert_both_held(&legacy_before).await;
+        let settled = control.ledger.outcome().expect("the stop outcome");
+        assert!(t0.elapsed() >= STORAGE_BOUND);
+        for line in [Line::Build, Line::SaveInFlight].into_iter().chain(STORAGE) {
+            assert!(settled.missed.contains(&line), "{line:?}: {settled:?}");
+        }
+
+        release
+            .send(())
+            .expect("the parked runtime still owns the receipt waiter");
+        assert!(entered(), "a late answer cannot settle the parked ticket");
+        assert_eq!(control.ledger.outcome(), Some(settled));
+        fixture.assert_both_held(&legacy_before).await;
+    }
+
+    #[tokio::test]
+    async fn a_timely_startup_receipt_reports_success_or_failure_and_drains() {
+        for fails in [false, true] {
+            let fixture = saved_off().await;
+            if fails {
+                database(&fixture, |db| {
+                    db.execute_batch(
+                        "CREATE TRIGGER refuse_dispatch BEFORE INSERT ON daemon_config
+                         WHEN NEW.key = 'dispatch'
+                         BEGIN SELECT RAISE(ABORT, 'synthetic dispatch refusal'); END;",
+                    )
+                    .expect("refuse the invented startup write");
+                });
+            }
+            let control = Arc::new(StopControl::new());
+            let (receipt, release) = hold_startup_receipt(&control);
+            let project = fixture.project.clone();
+            let mut front = fixture.front();
+            front.dispatch = Some(true);
+            let mut startup = Startup::begin(
+                control.clone(),
+                fixture.locks(),
+                fixture.listener(),
+                front,
+                injected().1,
+                |_| panic!("Stop won before transport installation"),
+                move |data| build(project, data, false),
+            );
+            let end = within(receipt)
+                .await
+                .expect("the entered startup save ended");
+            if fails {
+                assert!(
+                    matches!(end, SaveEnd::NotCommitted { .. } | SaveEnd::Refused { .. }),
+                    "{end:?}"
+                );
+            } else {
+                assert!(matches!(end, SaveEnd::Durable { .. }), "{end:?}");
+            }
+            startup.request_stop(Instant::now());
+            assert!(control.ledger.line_is_open(Line::Build));
+            assert!(control.ledger.line_is_open(Line::SaveInFlight));
+            release.send(()).expect("deliver the timely result");
+            let error = within(startup.wait_ready())
+                .await
+                .expect_err("Stop preceded READY");
+            let outcome = within(startup.wait_stopped()).await;
+            if fails {
+                assert!(
+                    error.to_string().contains("the saved dispatch state"),
+                    "{error}"
+                );
+                assert!(matches!(outcome, Err(StopFailure::Build(_))), "{outcome:?}");
+            } else {
+                assert_clean(outcome);
+            }
+            fixture.released().await;
+            assert_eq!(
+                saved_row(&fixture).as_deref(),
+                Some(if fails { "off:1" } else { "on:2" })
+            );
+            let settled = control.ledger.outcome().expect("the stop outcome");
+            assert_eq!(settled.failed.contains(&Line::Build), fails);
+            for line in [Line::Build, Line::SaveInFlight, Line::StorageClose] {
+                assert!(!settled.missed.contains(&line), "{settled:?}");
+            }
+            assert!(!settled.failed.contains(&Line::SaveInFlight), "{settled:?}");
+        }
+    }
+
+    /// When the Stop of an undecided startup save is admitted.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Admitted {
+        /// While construction is pending.
+        BeforeTheBuild,
+        /// While the entered save has not answered.
+        BeforeTheAnswer,
+        /// Not before the answer: the start admits its own.
+        ByTheStart,
+    }
+
+    /// W10: an entered startup save whose answer does not establish the effect,
+    /// before cut. The composer takes that answer before cut, the same ticket
+    /// stays outstanding through cut, the build is parked with both locks,
+    /// nothing is drained or closed, and the sweep misses the storage lines.
+    async fn undecided_startup_save_is_parked_at_cut(admitted: Admitted) {
+        const STORAGE: [Line; 4] = [
+            Line::Reads,
+            Line::Checkpoint,
+            Line::WriterLanes,
+            Line::StorageClose,
+        ];
+        // Only an owed Off can still enter once Stop is admitted.
+        let dispatch = admitted != Admitted::BeforeTheBuild;
+        let fixture = Fixture::with_legacy_lock_file();
+        dispatch_start(&fixture, caller(), Some(!dispatch))
+            .await
+            .expect("an earlier start");
+        let legacy_before = fixture.legacy_lock();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new());
+        let (receipt, release) = hold_startup_receipt_answering(&control, Some(SaveEnd::Undecided));
+        let (taken, consumed) = oneshot::channel();
+        *control
+            .hooks
+            .undecided_taken
+            .lock()
+            .expect("undecided hook") = Some(taken);
+        let (arrived, swept) = oneshot::channel();
+        let (finish, finishing) = oneshot::channel();
+        *control
+            .hooks
+            .after_settlement
+            .lock()
+            .expect("settlement hook") = Some((arrived, finishing));
+        let (opened, data) = oneshot::channel();
+        let (open, held) = oneshot::channel::<()>();
+        let mut front = fixture.front();
+        front.dispatch = Some(dispatch);
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("the effect of the startup save never became known"),
+            move |data| async move {
+                assert!(opened.send(data.clone()).is_ok(), "observe the database");
+                held.await.expect("the test lets the build run");
+                build(project, data, false).await
+            },
+        );
+        let data = within(data).await.expect("the build began");
+        let mut stop = None;
+        if admitted == Admitted::BeforeTheBuild {
+            let mut owner = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+            assert_eq!(stop_state(&mut owner).await, Some(StopState::Accepted));
+            stop = Some(owner);
+        }
+        open.send(()).expect("let the build run");
+        assert!(matches!(
+            within(receipt).await.expect("the startup write committed"),
+            SaveEnd::Durable { .. }
+        ));
+        assert_eq!(
+            row_while_held(&data).as_deref(),
+            Some(if dispatch { "on:2" } else { "off:2" })
+        );
+        drop(data);
+        if admitted == Admitted::BeforeTheAnswer {
+            let mut owner = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+            assert_eq!(stop_state(&mut owner).await, Some(StopState::Accepted));
+            stop = Some(owner);
+        }
+        assert_eq!(control.t0().is_none(), admitted == Admitted::ByTheStart);
+        release.send(()).expect("deliver the undecided answer");
+        let t0 = within(control.admitted()).await;
+        // The composer's own branch for the typed answer. A receipt that is
+        // still held at cut answers as outstanding and never reaches it.
+        let consumed = within(consumed)
+            .await
+            .expect("the composer took the undecided answer");
+        assert!(
+            consumed < t0 + Line::Build.bound(),
+            "{admitted:?}: taken at {:?}",
+            consumed.duration_since(t0)
+        );
+        // Time for a report: a known failure would report the build and the
+        // save here.
+        sleep(QUIET).await;
+        let entered = || {
+            control.book_step(|_, book, _| {
+                book.ticket()
+                    .is_some_and(|ticket| ticket.number == 0 && ticket.entered)
+            })
+        };
+        assert!(entered(), "{admitted:?}");
+        for line in [Line::Build, Line::SaveInFlight].into_iter().chain(STORAGE) {
+            assert!(control.ledger.line_is_open(line), "{admitted:?}: {line:?}");
+        }
+        // A Stop during construction answers the start at once. Otherwise the
+        // start is answered only once its build is decided.
+        if admitted != Admitted::BeforeTheBuild {
+            pending(startup.wait_ready()).await;
+        }
+
+        sleep_until(t0 + PAST_CUT).await;
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the effect stayed unknown")
+            .to_string();
+        let expected = if admitted == Admitted::BeforeTheBuild {
+            "stopped during build"
+        } else {
+            "effect unknown"
+        };
+        assert!(error.contains(expected), "{admitted:?}: {error}");
+        for line in [Line::Build, Line::SaveInFlight] {
+            assert!(
+                !control.ledger.line_is_open(line),
+                "{admitted:?}: {line:?} should have missed cut"
+            );
+        }
+        for line in STORAGE {
+            assert!(
+                control.ledger.line_is_open(line),
+                "{admitted:?}: {line:?} before its own deadline"
+            );
+        }
+        assert!(control.ledger.outcome().is_none());
+        assert!(entered(), "{admitted:?}: the same ticket after cut");
+
+        // The supervisor is held after its sweep and before `finish`, whose
+        // settlement would mark an open line missed too.
+        within(swept)
+            .await
+            .expect("the supervisor passed its sweep");
+        let at = t0.elapsed();
+        assert!(
+            (STORAGE_BOUND..PAST_SWEEP).contains(&at),
+            "{admitted:?}: swept at {at:?}"
+        );
+        let at_sweep = control
+            .ledger
+            .outcome()
+            .expect("the sweep left no line open");
+        for line in STORAGE {
+            assert!(at_sweep.missed.contains(&line), "{line:?}: {at_sweep:?}");
+        }
+        finish.send(()).expect("the supervisor is still held");
+
+        if let Some(owner) = &mut stop {
+            assert_stop_failed(reply_within(owner, STORAGE_BOUND).await);
+        }
+        assert_parked_start(&mut startup).await;
+        assert!(t0.elapsed() >= STORAGE_BOUND, "{admitted:?}");
+        fixture.assert_no_socket();
+        fixture.assert_both_held(&legacy_before).await;
+        let settled = control.ledger.outcome().expect("the stop outcome");
+        for line in [Line::Build, Line::SaveInFlight].into_iter().chain(STORAGE) {
+            assert!(settled.missed.contains(&line), "{line:?}: {settled:?}");
+        }
+        assert_eq!(settled, at_sweep, "{admitted:?}: nothing changes it later");
+        assert!(entered(), "nothing settles the parked ticket");
+    }
+
+    #[tokio::test]
+    async fn an_undecided_startup_save_after_stop_during_build_is_parked_at_cut() {
+        undecided_startup_save_is_parked_at_cut(Admitted::BeforeTheBuild).await;
+    }
+
+    #[tokio::test]
+    async fn an_undecided_startup_save_answered_after_stop_is_parked_at_cut() {
+        undecided_startup_save_is_parked_at_cut(Admitted::BeforeTheAnswer).await;
+    }
+
+    #[tokio::test]
+    async fn an_undecided_startup_save_without_a_stop_admits_one_and_is_parked_at_cut() {
+        undecided_startup_save_is_parked_at_cut(Admitted::ByTheStart).await;
     }
 
     /// With its handle stored before T0, the runtime is sealed while the locked

@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use orch_engine::joined_controls::{Book, LineEnd, Seen};
+use orch_engine::joined_controls::{Book, DRAIN_BOUND, LineEnd, Seen};
 
 use super::ledger::{Ledger, Line, Outcome};
 
@@ -87,14 +87,16 @@ impl Control {
     pub(crate) fn build_returned(
         &mut self,
         end: LineEnd,
+        at: Instant,
+        book: &mut Book,
         ledger: &Ledger,
         seen: Seen,
     ) -> Option<Install> {
         if self.build != Build::Outstanding {
             return None;
         }
-        let at = seen.now();
-        self.build = if seen.past_cut() {
+        let late = seen.t0().is_some_and(|t0| at >= t0 + DRAIN_BOUND);
+        self.build = if late {
             Build::Late { at }
         } else {
             Build::Returned { end, at }
@@ -102,11 +104,18 @@ impl Control {
         // No effect before the ledger is open; the opener reports it then.
         if let Some(t0) = seen.t0() {
             ledger.report(Line::Build, end, t0, at);
+            if self.phase == Phase::Stopping {
+                if late {
+                    ledger.report(Line::SaveInFlight, LineEnd::Done, t0, at);
+                } else {
+                    report_startup_switch(book, ledger, seen, t0);
+                }
+            }
         }
-        Some(if end == LineEnd::Failed {
-            Install::Failed
-        } else if seen.past_cut() {
+        Some(if late {
             Install::Late
+        } else if end == LineEnd::Failed {
+            Install::Failed
         } else if seen.t0().is_some() {
             Install::Stop
         } else if seen.lost() {
@@ -162,9 +171,13 @@ impl Control {
             }
             Build::Returned { end, at } => {
                 ledger.report(Line::Build, end, t0, at);
+                if end == LineEnd::Failed {
+                    report_startup_switch(book, ledger, seen, t0);
+                }
             }
             Build::Late { at } => {
                 ledger.report(Line::Build, LineEnd::Done, t0, at);
+                ledger.report(Line::SaveInFlight, LineEnd::Done, t0, at);
             }
             Build::Outstanding => {}
         }
@@ -196,6 +209,20 @@ impl Control {
     /// Storage is not told to stop beside a begun build, nor for a late one.
     pub(crate) fn storage_may_stop(&self) -> bool {
         !matches!(self.build, Build::Outstanding | Build::Late { .. })
+    }
+}
+
+/// Ticket settlement and build completion are both required for these R5
+/// lines. A debt with a live replacement still has no final result.
+fn report_startup_switch(book: &mut Book, ledger: &Ledger, seen: Seen, t0: Instant) {
+    let lines = book.lines(false, seen);
+    for (line, end) in [
+        (Line::SaveInFlight, lines.save_in_flight),
+        (Line::OwedOff, lines.owed_off),
+    ] {
+        if let Some(end) = end {
+            ledger.report(line, end, t0, seen.now());
+        }
     }
 }
 
@@ -244,7 +271,8 @@ mod tests {
 
         fn returns(&mut self, end: LineEnd, after: Duration) -> Option<Install> {
             let seen = self.at(after);
-            self.control.build_returned(end, &self.ledger, seen)
+            self.control
+                .build_returned(end, seen.now(), &mut self.book, &self.ledger, seen)
         }
 
         /// Settles what the limits leave and answers the outcome's missed and
@@ -393,7 +421,11 @@ mod tests {
             process.stop();
             assert_eq!(
                 process.returns(LineEnd::Failed, after),
-                Some(Install::Failed)
+                Some(if in_failed {
+                    Install::Failed
+                } else {
+                    Install::Late
+                })
             );
             assert_eq!(process.returns(LineEnd::Done, after), None, "once");
             let (missed, failed) = process.swept();

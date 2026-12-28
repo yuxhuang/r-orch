@@ -1,8 +1,9 @@
 //! SQLite binding for the saved dispatch state. T24 owns its first use.
 
-use crate::joined_controls::{ErrorClass, SaveEnd};
+use crate::joined_controls::{Controls, ErrorClass, SaveEnd, Setting};
 use crate::scheduler::stored::{AdmissionPolicy, Provider, Refresh};
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use orch_core::error::{Error, Result};
 use orch_core::store::{self, Caller, StoreError};
 use orch_infra::data_dir::DataDir;
@@ -11,11 +12,31 @@ use orch_infra::sqlite::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::switch_writer::{Ended, SettledSwitch, SwitchPort};
+use super::switch_writer::{Activation, Ended, Installed, SettledSwitch, StartChoice, SwitchPort};
 
 use crate::maintenance::dispatch::{self, DataOrigin, SavedDispatch, StartupDispatch};
 
-/// R44 for a start of the inactive runtime. Only the uncalled composer uses it.
+/// An optional step over the startup ticket's own storage answer, before the
+/// switch writer consumes it. It answers the end that the writer gets. The
+/// composer uses this in proofs, also to stand for an answer that does not
+/// establish the effect.
+pub type StartupReceipt = Box<dyn FnOnce(SaveEnd) -> BoxFuture<'static, SaveEnd> + Send>;
+
+/// The build must distinguish a known error from a receipt still in custody
+/// and from an effect that is not known.
+#[derive(Debug, thiserror::Error)]
+pub enum StartupSaveError {
+    #[error(transparent)]
+    Failed(#[from] StoreError),
+    #[error("the start's dispatch save had no answer at the drain deadline")]
+    Outstanding,
+    /// The entered save ended and does not establish the effect. The build has
+    /// not returned.
+    #[error("the start's dispatch save ended with its effect unknown: {0}")]
+    Undecided(StoreError),
+}
+
+/// R44 for a start of the inactive runtime. No production path calls these.
 impl super::NativeRuntime {
     /// Whether building over `data` upgrades an existing database. Ask before
     /// the build, which applies the upgrade.
@@ -35,6 +56,79 @@ impl super::NativeRuntime {
         upgraded: bool,
         requested: Option<bool>,
     ) -> store::Result<StartupDispatch> {
+        let (saved, startup) = self.decide_dispatch(upgraded, requested).await?;
+        if requested.is_some() {
+            saved.save(startup.enabled).await?;
+        } else {
+            saved.save_for_start(startup.enabled).await?;
+        }
+        Ok(startup)
+    }
+
+    /// The composed form of [`Self::start_dispatch`]: the same decision, saved
+    /// by the one switch writer under a ticket of the caller's `controls`. A
+    /// fresh `on` loses to a Stop admitted before it enters storage and is then
+    /// not saved, also with `Ok`: the caller looks at its stop before it lets
+    /// anything be given out. An owed `off` is still saved before the cut. A
+    /// save with no answer at the cut, or with an answer that does not establish
+    /// the effect, stays in the runtime for exit custody. The second is
+    /// answered at once: the caller keeps the build outstanding. Once per
+    /// runtime.
+    pub async fn serve_dispatch(
+        &self,
+        controls: Arc<Controls>,
+        upgraded: bool,
+        requested: Option<bool>,
+        receipt: Option<StartupReceipt>,
+    ) -> std::result::Result<StartupDispatch, StartupSaveError> {
+        let (_, startup) = self.decide_dispatch(upgraded, requested).await?;
+        let initial = if startup.enabled {
+            Setting::On
+        } else {
+            Setting::Off
+        };
+        let choice = if requested.is_some() {
+            StartChoice::Explicit
+        } else {
+            StartChoice::Automatic
+        };
+        let policy = AdmissionPolicy::new();
+        match self
+            .inner
+            .install_switch(
+                controls,
+                policy,
+                initial,
+                choice,
+                Activation::Composer,
+                receipt,
+            )
+            .await?
+        {
+            Installed::Serving(writer) => {
+                assert!(
+                    self.inner.switch.set(writer).is_ok(),
+                    "a runtime is served once"
+                );
+                Ok(startup)
+            }
+            Installed::Failed(error) => Err(error.into()),
+            Installed::Outstanding(save) => {
+                self.inner.keep_outstanding_save(save);
+                Err(StartupSaveError::Outstanding)
+            }
+            Installed::Undecided(save, error) => {
+                self.inner.keep_outstanding_save(save);
+                Err(StartupSaveError::Undecided(error))
+            }
+        }
+    }
+
+    async fn decide_dispatch(
+        &self,
+        upgraded: bool,
+        requested: Option<bool>,
+    ) -> store::Result<(SavedDispatchStore, StartupDispatch)> {
         let saved = self
             .inner
             .storage
@@ -52,12 +146,7 @@ impl super::NativeRuntime {
             upgraded,
             requested,
         );
-        if requested.is_some() {
-            saved.save(startup.enabled).await?;
-        } else {
-            saved.save_for_start(startup.enabled).await?;
-        }
-        Ok(startup)
+        Ok((saved, startup))
     }
 }
 
@@ -89,6 +178,7 @@ pub(super) struct SavedRow {
     provider: Provider<Arc<SqliteStorage>>,
     policy: AdmissionPolicy,
     unsynced_on: Mutex<Option<StoredRow>>,
+    startup_receipt: Mutex<Option<StartupReceipt>>,
 }
 
 impl SavedRow {
@@ -108,12 +198,18 @@ impl SavedRow {
             provider,
             policy,
             unsynced_on: Mutex::default(),
+            startup_receipt: Mutex::default(),
         })
     }
 
     #[cfg(test)]
     pub(super) fn provider_revision(&self) -> Option<(bool, u64)> {
         self.provider.dispatch_revision()
+    }
+
+    pub(super) fn with_startup_receipt(mut self, receipt: Option<StartupReceipt>) -> Self {
+        self.startup_receipt = Mutex::new(receipt);
+        self
     }
 
     fn settle(&self, end: DispatchEnd) -> Ended {
@@ -173,7 +269,16 @@ impl SwitchPort for SavedRow {
         } else {
             self.saved.save_entered(value, enter).await
         };
-        self.settle(end)
+        let receipt = self
+            .startup_receipt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut ended = self.settle(end);
+        if let Some(observe) = receipt {
+            ended.0 = observe(ended.0).await;
+        }
+        ended
     }
 
     async fn sync_on(&self, enter: Box<dyn FnOnce() -> bool + Send>) -> Ended {
