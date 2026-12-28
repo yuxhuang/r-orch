@@ -31,7 +31,8 @@
   of the fence of an unknown commit, adds one parameter to the write entry (a `CommitEvidence`), a registration in the
   writer for every unknown outcome, and a closure unit for a permanently refused run. Nothing in it is built, and it
   releases no hold.
-- Amended: decision 12 (2026-12-28) records the R41 closure exception for a proven assignment transfer (PR #1595 D1).
+- Amended: decision 12 (2026-12-28) records the R41 closure exception for a proven assignment transfer (PR #1595 D1),
+  and the one case where the closure of a restore (R100) differs from R41.
 - Amended: decision 13 requires paged retry deadlines, point write metadata and an atomic attention fact
   for deletion of a retry diagnostic whose readability was unproved. This amendment records the contract.
 - Scope of the original decision: contracts, and the memory and file references that meet them. The change that carries this
@@ -695,6 +696,15 @@ reference conformance reconciliation (#196) landed and #130 closed:
       explicit R37 task cancellation and ordinary V25 successful finish still apply. The
       [R41 exception](../specs/2026-11-20-sqlite-storage.md#proven-assignment-transfer-exception)
       specifies Linux proof of both the transfer and the genuinely missing ownership pair.
+    - *The same judgement at a restore (2026-12-28, PR #1595).* R100 closes each leased run of a backup as R41
+      closes a run whose process is gone, on stored metadata, in a function of its own because it opens no object
+      store. It writes the task, its retry row and the agent only while the run owns them, applies the exception
+      above, and treats any other lease of the original agent as a newer claim, as the live closure does. It ends a
+      lease of any lineage as its run's own, and requires the backup's lineage only for a transfer. It differs in
+      one case: a leased agent with no row, as a peer's has none, keeps the restore's cancellation of the task and
+      removal of its retry row. Preserving those rows would leave every task that ran on another machine in
+      progress with no run and no lease after each restore, which no start finds. A task that the ownership test
+      preserves can be left in that state too; the restore's report counts the runs it ended and names no task.
     - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
