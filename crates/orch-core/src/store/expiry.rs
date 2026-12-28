@@ -1,8 +1,8 @@
-//! Durable step evidence and due time for the project-scoped lease expiry job.
+//! Page reads for row expiry and durable evidence for the lease expiry job.
 
 use async_trait::async_trait;
 
-use super::{Result, StoreError};
+use super::{Caller, Record, Result, StoreError};
 
 /// The effect committed with the evidence for one roster member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +41,56 @@ pub struct ExpiryJob {
     pub step: ExpiryStepKind,
     /// UTC milliseconds sampled inside the serialized writer.
     pub at: i64,
+}
+
+/// Families visited by the daemon's row expiry jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowExpiryFamily {
+    Context,
+    Message,
+}
+
+/// Internal checkpoint for one project's physical scan. Callers may retain
+/// and replay it between pages and should treat its fields as opaque.
+#[derive(Clone)]
+pub struct RowExpiryCursor {
+    #[doc(hidden)]
+    pub project: String,
+    #[doc(hidden)]
+    pub family: RowExpiryFamily,
+    #[doc(hidden)]
+    pub form: i64,
+    #[doc(hidden)]
+    pub key: String,
+}
+
+pub struct RowExpiryPage {
+    /// Fully checked records with their original expiry and delivery text.
+    pub rows: Vec<Record>,
+    /// Exclusive continuation after a full page. A short page ends the pass.
+    /// The next scan may be empty, and the checkpoint's row may be gone.
+    pub next: Option<RowExpiryCursor>,
+}
+
+/// One page of the row expiry walk as an operation of its own.
+#[async_trait]
+pub trait RowExpiryStore: Send + Sync {
+    /// Read at most `limit` physical rows (1 through 100) of `family` in the
+    /// caller's project, in backend key order, from a snapshot made for this
+    /// page. Eligibility remains with the caller.
+    ///
+    /// The first poll makes the only queue transfer, or refuses. Either answer
+    /// comes only when that snapshot's transaction has ended or can no longer
+    /// begin, so a caller may then write what it was given.
+    async fn read_expiry_page(
+        &self,
+        _caller: Caller,
+        _family: RowExpiryFamily,
+        _after: Option<&RowExpiryCursor>,
+        _limit: usize,
+    ) -> Result<RowExpiryPage> {
+        Err(StoreError::Unrepresentable)
+    }
 }
 
 #[async_trait]
@@ -83,11 +133,13 @@ pub trait ExpiryWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Principal;
 
     struct Unsupported;
 
     impl ExpiryRead for Unsupported {}
     impl ExpiryWrite for Unsupported {}
+    impl RowExpiryStore for Unsupported {}
 
     #[tokio::test]
     async fn unsupported_snapshot_cannot_report_an_absent_job() {
@@ -97,6 +149,25 @@ mod tests {
             snapshot.read_expiry_job().await,
             Err(StoreError::Unrepresentable)
         ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_row_expiry_scan_fails_closed() {
+        let store: &dyn RowExpiryStore = &Unsupported;
+        let caller = Caller {
+            project: "project".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        for family in [RowExpiryFamily::Context, RowExpiryFamily::Message] {
+            assert!(matches!(
+                store
+                    .read_expiry_page(caller.clone(), family, None, 1)
+                    .await,
+                Err(StoreError::Unrepresentable)
+            ));
+        }
     }
 
     #[test]

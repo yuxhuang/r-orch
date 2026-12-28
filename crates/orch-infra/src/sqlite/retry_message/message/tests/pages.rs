@@ -463,3 +463,77 @@ fn a_digest_is_never_an_identity_and_a_long_identity_is_found_by_its_original_by
     );
     assert_eq!((all.len(), total), (2, 2));
 }
+
+#[test]
+fn row_expiry_message_index_seek_and_bounded_hydrations() {
+    use super::super::{MESSAGE_EXPIRY_AFTER, MESSAGE_EXPIRY_FIRST, RowExpiryCursor, expiry_probe};
+    use rusqlite::{StatementStatus, params_from_iter, types::Value};
+
+    let mut db = rig();
+    db.commit("expiry-project", |writer| {
+        for i in 0..256 {
+            writer
+                .create(&message(&format!("key-{i:03}")), 7)
+                .expect("seed message row");
+        }
+    });
+    let reader = db.reader("expiry-project");
+    let first = reader.expiry_page(None, 2).expect("scan message start");
+    assert_eq!(expiry_probe::take(), (2, 2));
+    assert_eq!(first.rows[0].entity.id(), "key-000");
+    let after = RowExpiryCursor {
+        key: "key-252".into(),
+        ..first.next.expect("full message page continues")
+    };
+    let tail = reader
+        .expiry_page(Some(&after), 2)
+        .expect("seek deep into message keys");
+    assert_eq!(expiry_probe::take(), (2, 2));
+    assert_eq!(tail.rows[0].entity.id(), "key-253");
+    let last = tail.next.expect("continue to short message page");
+    let tail = reader
+        .expiry_page(Some(&last), 2)
+        .expect("finish the message range");
+    assert_eq!(expiry_probe::take(), (1, 1));
+    assert_eq!(tail.rows[0].entity.id(), "key-255");
+    assert!(tail.next.is_none());
+
+    for (query, bindings) in [
+        (
+            MESSAGE_EXPIRY_FIRST,
+            vec![Value::Text("expiry-project".into()), Value::Integer(2)],
+        ),
+        (
+            MESSAGE_EXPIRY_AFTER,
+            vec![
+                Value::Text("expiry-project".into()),
+                Value::Integer(2),
+                Value::Integer(after.form),
+                Value::Text(after.key),
+            ],
+        ),
+    ] {
+        let plan: String = db
+            .conn
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {query}"),
+                params_from_iter(&bindings),
+                |row| row.get(3),
+            )
+            .expect("explain message locator query");
+        assert!(
+            plan.contains("SEARCH messages USING COVERING INDEX"),
+            "{plan}"
+        );
+        assert!(plan.contains("project_id=?"), "{plan}");
+        let mut stmt = db.conn.prepare(query).expect("prepare locator query");
+        let mut rows = stmt
+            .query(params_from_iter(&bindings))
+            .expect("bind locator query");
+        while rows.next().expect("step message locator").is_some() {}
+        drop(rows);
+        let steps = stmt.get_status(StatementStatus::VmStep);
+        assert!(steps < 80, "{plan}, {steps} VM steps");
+        assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+    }
+}

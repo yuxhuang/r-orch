@@ -17,6 +17,7 @@ use crate::blob::{
     ReferenceError,
 };
 use orch_core::storage::ContextEntry;
+use orch_core::store::expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryPage};
 use orch_core::store::{
     ConfigEntry, Entity, EntityKind, Filter, Principal, Record, Revision, Sort, StoreError,
     TemplateEntry,
@@ -1011,6 +1012,54 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         }))
     }
 
+    pub(super) fn expiry_page(
+        &self,
+        after: Option<&RowExpiryCursor>,
+        limit: usize,
+    ) -> NativeResult<RowExpiryPage> {
+        let family = Family::Context;
+        let mut stmt = self.tx.prepare(if after.is_some() {
+            CONTEXT_EXPIRY_AFTER
+        } else {
+            CONTEXT_EXPIRY_FIRST
+        })?;
+        let mut keys = match after {
+            Some(after) => {
+                stmt.query(params![self.project, limit as i64, after.form, after.key])?
+            }
+            None => stmt.query(params![self.project, limit as i64])?,
+        };
+        let mut rows = Vec::with_capacity(limit);
+        let mut next = None;
+        while let Some(row) = keys.next()? {
+            #[cfg(any(test, feature = "test-support"))]
+            expiry_probe::locator();
+            let ValueRef::Integer(form @ (0 | 1)) = row.get_ref(0)? else {
+                return Err(native_corrupt(family, -1, "identity metadata", "id"));
+            };
+            let ValueRef::Text(stored) = row.get_ref(1)? else {
+                return Err(native_corrupt(family, form, "identity metadata", "id"));
+            };
+            let stored = std::str::from_utf8(stored)
+                .map_err(|_| native_corrupt(family, form, "text encoding", "native/id"))?;
+            rows.push(
+                self.row(family, form, stored)?
+                    .ok_or_else(|| native_corrupt(family, form, "selected row missing", "id"))?,
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            expiry_probe::hydration();
+            if rows.len() == limit {
+                next = Some(RowExpiryCursor {
+                    project: self.project.into(),
+                    family: RowExpiryFamily::Context,
+                    form,
+                    key: stored.into(),
+                });
+            }
+        }
+        Ok(RowExpiryPage { rows, next })
+    }
+
     /// Hydrate every candidate in this selecting transaction and compare the
     /// originals. No digest or index order can exclude a row whose original key
     /// takes part in the total order, and no record escapes if any candidate is
@@ -1536,6 +1585,36 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
             }
         }
         Ok(())
+    }
+}
+
+// The project-first primary key covers both scans. Test the same SQL
+// statements, including the tuple seek used after an anchor disappears.
+const CONTEXT_EXPIRY_FIRST: &str = "SELECT key_form,key FROM context_entries
+    WHERE project_id=?1 ORDER BY key_form,key LIMIT ?2";
+const CONTEXT_EXPIRY_AFTER: &str = "SELECT key_form,key FROM context_entries
+    WHERE project_id=?1 AND (key_form,key)>(?3,?4) ORDER BY key_form,key LIMIT ?2";
+
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::sqlite) mod expiry_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn locator() {
+        let (locators, hydrations) = COUNTS.get();
+        COUNTS.set((locators + 1, hydrations));
+    }
+
+    pub(super) fn hydration() {
+        let (locators, hydrations) = COUNTS.get();
+        COUNTS.set((locators, hydrations + 1));
+    }
+
+    pub(in crate::sqlite) fn take() -> (usize, usize) {
+        COUNTS.take()
     }
 }
 

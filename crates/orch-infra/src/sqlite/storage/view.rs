@@ -7,11 +7,17 @@ use super::super::{
     cctg,
     entity_router::{EntityRead, EntityWrite, Family, Payload},
     events::{self, array},
-    expiry, leases, task_page,
+    expiry, leases,
+    retry_message::message::MessageReader,
+    task_page,
     task_sql::TaskSql,
 };
 use super::*;
-use orch_core::store::expiry::{ExpiryJob, ExpiryStepKind};
+#[cfg(any(test, feature = "test-support"))]
+use crate::sqlite::test_support::ExpiryScan;
+use orch_core::store::expiry::{
+    ExpiryJob, ExpiryStepKind, RowExpiryCursor, RowExpiryFamily, RowExpiryPage,
+};
 use rusqlite::Transaction;
 use std::ops::ControlFlow;
 use tokio::sync::OwnedSemaphorePermit;
@@ -273,6 +279,88 @@ impl store::UnitOfWork for Unit<'_, '_> {
             }
         });
         self.observed(result)
+    }
+}
+
+/// One native page of `family` in the view's project.
+fn native_expiry_page(
+    view: &ReadView<'_, '_>,
+    family: RowExpiryFamily,
+    after: Option<&RowExpiryCursor>,
+    limit: usize,
+) -> Result<RowExpiryPage> {
+    match family {
+        RowExpiryFamily::Context => cctg::NativeSql::new(
+            view.tx,
+            &view.shared.disk,
+            &view.caller.project,
+            None,
+            view.shared.clock.now_ms(),
+        )
+        .expiry_page(after, limit)
+        .map_err(Into::into),
+        RowExpiryFamily::Message => {
+            MessageReader::new(view.tx, &view.caller.project, &view.shared.disk)
+                .expiry_page(after, limit)
+        }
+    }
+}
+
+/// `(locators, hydrations)` of this thread's native pages of `family` since the
+/// last call.
+#[cfg(any(test, feature = "test-support"))]
+fn expiry_marks(family: RowExpiryFamily) -> (usize, usize) {
+    match family {
+        RowExpiryFamily::Context => cctg::expiry_probe::take(),
+        RowExpiryFamily::Message => crate::sqlite::retry_message::message::expiry_probe::take(),
+    }
+}
+
+#[async_trait]
+impl store::expiry::RowExpiryStore for SqliteStorage {
+    async fn read_expiry_page(
+        &self,
+        caller: Caller,
+        family: RowExpiryFamily,
+        after: Option<&RowExpiryCursor>,
+        limit: usize,
+    ) -> store::Result<RowExpiryPage> {
+        if !(1..=100).contains(&limit) {
+            return Err(StoreError::InvalidPage(
+                "expiry limit must be 1..=100".into(),
+            ));
+        }
+        if after.is_some_and(|cursor| {
+            cursor.project != caller.project
+                || cursor.family != family
+                || !matches!(cursor.form, 0 | 1)
+        }) {
+            return Err(StoreError::InvalidCursor);
+        }
+        let after = after.cloned();
+        #[cfg(any(test, feature = "test-support"))]
+        let observer = self.expiry_observer();
+        let page = move |view: &ReadView<'_, '_>| {
+            // Whatever an earlier page left on this thread is not this one's.
+            #[cfg(any(test, feature = "test-support"))]
+            let _ = expiry_marks(family);
+            let page = native_expiry_page(view, family, after.as_ref(), limit);
+            // Taken for a failed page too, which says how far it went.
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observer) = observer {
+                let (locators, hydrations) = expiry_marks(family);
+                observer(ExpiryScan {
+                    project: view.caller.project.clone(),
+                    family,
+                    resumed: after.is_some(),
+                    locators,
+                    hydrations,
+                    failed: page.is_err(),
+                });
+            }
+            page
+        };
+        self.read_settled(caller, page).await
     }
 }
 
@@ -629,5 +717,535 @@ impl ReadSnapshot for Snapshot {
         let f = f.clone();
         let p = p.clone();
         self.call(move |view| view.list(&f, &p)).await
+    }
+}
+
+#[cfg(test)]
+mod row_expiry_tests {
+    use super::super::tests::without_admission_expiry;
+    use super::*;
+    use orch_core::storage::ContextEntry;
+    use orch_core::store::expiry::RowExpiryStore;
+    use orch_core::store::{Lane, Principal, Storage, StorageExt};
+    use orch_domain::{Message, MessageChannel, MessageStatus};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::{Mutex, mpsc};
+
+    const FAMILIES: [RowExpiryFamily; 2] = [RowExpiryFamily::Context, RowExpiryFamily::Message];
+    const PROJECT: &str = "expiry-target";
+    /// A bound for what should happen at once. No test waits it out when it passes.
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    const LEGACY_EXPIRY: &str = "2000-not-a-date";
+    const LEGACY_DELIVERY: &str = "2026-01-02T00:00:00+01:00";
+
+    fn caller(project: &str) -> Caller {
+        Caller {
+            project: project.into(),
+            principal: Principal::Owner {
+                identity: "synthetic-owner".into(),
+            },
+        }
+    }
+
+    fn entities(id: &str, expired: bool) -> [Entity; 2] {
+        let expires_at = expired.then(|| LEGACY_EXPIRY.to_owned());
+        [
+            Entity::Context(ContextEntry {
+                key: id.into(),
+                value: "synthetic".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                ttl_ms: None,
+                expires_at: expires_at.clone(),
+            }),
+            Entity::Message(Box::new(Message {
+                id: id.into(),
+                channel: MessageChannel::Direct,
+                from_agent_id: "synthetic-sender".into(),
+                to_agent_id: Some("synthetic-recipient".into()),
+                subject: "synthetic".into(),
+                body: "synthetic".into(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                expires_at,
+                status: MessageStatus::Pending,
+                delivered_at: expired.then(|| LEGACY_DELIVERY.to_owned()),
+                team_id: None,
+                reply_to: None,
+            })),
+        ]
+    }
+
+    fn ids(page: &RowExpiryPage) -> Vec<&str> {
+        page.rows.iter().map(|row| row.entity.id()).collect()
+    }
+
+    fn expiry_text(entity: &Entity) -> Option<&str> {
+        match entity {
+            Entity::Context(entry) => entry.expires_at.as_deref(),
+            Entity::Message(message) => message.expires_at.as_deref(),
+            _ => panic!("row expiry returned another family"),
+        }
+    }
+
+    async fn page(
+        storage: &SqliteStorage,
+        project: &str,
+        family: RowExpiryFamily,
+        after: Option<&RowExpiryCursor>,
+        limit: usize,
+    ) -> store::Result<RowExpiryPage> {
+        storage
+            .read_expiry_page(caller(project), family, after, limit)
+            .await
+    }
+
+    /// New storage in a folder made for one test, with one reader so that a test
+    /// can hold it, and with no clock on admission.
+    fn one_reader(
+        setup: impl Fn(&mut rusqlite::Connection) + Send + 'static,
+    ) -> (tempfile::TempDir, SqliteStorage) {
+        let (temp, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                read_connections: 1,
+                reader_setup: Some(Box::new(setup)),
+                ..without_admission_expiry()
+            },
+        )
+        .expect("open isolated SQLite storage");
+        (temp, storage)
+    }
+
+    fn entity(family: RowExpiryFamily, id: &str, text: &str) -> Entity {
+        let [context, message] = entities(id, false);
+        match family {
+            RowExpiryFamily::Context => {
+                let Entity::Context(mut entry) = context else {
+                    panic!("a context entry");
+                };
+                entry.value = text.into();
+                Entity::Context(entry)
+            }
+            RowExpiryFamily::Message => {
+                let Entity::Message(mut mail) = message else {
+                    panic!("a message");
+                };
+                mail.body = text.into();
+                Entity::Message(mail)
+            }
+        }
+    }
+
+    async fn seed(storage: &SqliteStorage, rows: Vec<Entity>) {
+        storage
+            .transaction(caller(PROJECT), Lane::Entities, move |unit| {
+                for row in rows {
+                    unit.create(row)?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed the invented rows");
+    }
+
+    async fn two_rows(storage: &SqliteStorage, family: RowExpiryFamily) {
+        let rows = ["r0", "r1"].map(|id| entity(family, id, "synthetic"));
+        seed(storage, rows.to_vec()).await;
+    }
+
+    type Scans = Arc<Mutex<Vec<ExpiryScan>>>;
+
+    fn observe(storage: &SqliteStorage) -> Scans {
+        let scans = Scans::default();
+        let seen = scans.clone();
+        storage.observe_expiry_pages(move |scan| {
+            seen.lock().expect("the recorded scans").push(scan);
+        });
+        scans
+    }
+
+    fn taken(scans: &Scans) -> Vec<ExpiryScan> {
+        std::mem::take(&mut *scans.lock().expect("the recorded scans"))
+    }
+
+    fn first_page(family: RowExpiryFamily, locators: usize, hydrations: usize) -> ExpiryScan {
+        ExpiryScan {
+            project: PROJECT.into(),
+            family,
+            resumed: false,
+            locators,
+            hydrations,
+            failed: false,
+        }
+    }
+
+    async fn bounded<T>(what: &str, work: impl Future<Output = T>) -> T {
+        tokio::time::timeout(LIMIT, work)
+            .await
+            .unwrap_or_else(|_| panic!("never: {what}"))
+    }
+
+    /// A first page asked for again while the reader's one-place queue still
+    /// holds a request that nobody waits for.
+    async fn following_page(storage: &SqliteStorage, family: RowExpiryFamily) -> RowExpiryPage {
+        bounded("the following page", async {
+            loop {
+                match page(storage, PROJECT, family, None, 100).await {
+                    Ok(rows) => return rows,
+                    Err(error) => assert!(error.to_string().contains("overloaded"), "{error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_page_answers_only_after_its_transaction_has_ended() {
+        for family in FAMILIES {
+            let (started, at_commit) = tokio::sync::oneshot::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(Some((started, released))));
+            let (_temp, storage) = one_reader(move |connection| {
+                let held = held.clone();
+                connection
+                    .trace_v2(
+                        TraceEventCodes::SQLITE_TRACE_STMT,
+                        Some(move |event: TraceEvent<'_>| {
+                            if let TraceEvent::Stmt(_, "COMMIT") = event
+                                && let Some((started, released)) =
+                                    held.lock().expect("the gate").take()
+                            {
+                                let _ = started.send(());
+                                // A dropped sender releases it too.
+                                let _ = released.recv_timeout(LIMIT);
+                            }
+                        }),
+                    )
+                    .expect("trace the reader");
+            });
+            two_rows(&storage, family).await;
+            let scans = observe(&storage);
+
+            let reader = storage.clone();
+            let mut answer =
+                tokio::spawn(async move { page(&reader, PROJECT, family, None, 100).await });
+            bounded("the read's COMMIT", at_commit)
+                .await
+                .expect("the read is committing");
+            // The native page has returned, and its transaction is still open.
+            assert_eq!(taken(&scans), [first_page(family, 2, 2)]);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut answer)
+                    .await
+                    .is_err(),
+                "{family:?} answered before its transaction ended"
+            );
+            release.send(()).expect("a held COMMIT");
+            let rows = bounded("the page", answer)
+                .await
+                .expect("the page task")
+                .expect("the page");
+            assert_eq!(ids(&rows), ["r0", "r1"]);
+            storage.close().await.expect("close isolated storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_is_one_queue_transfer() {
+        for family in FAMILIES {
+            let (_temp, storage) = one_reader(|_| {});
+            two_rows(&storage, family).await;
+            let (seen, mut scans) = tokio::sync::mpsc::unbounded_channel();
+            storage.observe_expiry_pages(move |scan| {
+                let _ = seen.send(scan);
+            });
+            let holder = storage.read(caller(PROJECT)).await.expect("the reader");
+
+            let mut answer = pin!(page(&storage, PROJECT, family, None, 100));
+            assert!(futures::poll!(&mut answer).is_pending());
+            drop(holder);
+            // Not polled again: the one transfer carries the whole page.
+            assert_eq!(
+                bounded("the page's scan", scans.recv()).await,
+                Some(first_page(family, 2, 2))
+            );
+            let rows = answer.await.expect("the page");
+            assert_eq!(ids(&rows), ["r0", "r1"]);
+            storage.close().await.expect("close isolated storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_waiter_leaves_no_open_read() {
+        for family in FAMILIES {
+            let (_temp, storage) = one_reader(|_| {});
+            two_rows(&storage, family).await;
+            let scans = observe(&storage);
+
+            // Dropped before a worker takes it: it is never read.
+            let holder = storage.read(caller(PROJECT)).await.expect("the reader");
+            let mut waiter = Box::pin(page(&storage, PROJECT, family, None, 100));
+            assert!(futures::poll!(&mut waiter).is_pending());
+            drop(waiter);
+            drop(holder);
+            following_page(&storage, family).await;
+            assert_eq!(taken(&scans), [first_page(family, 2, 2)]);
+
+            // Dropped while its page is held: it runs to its end.
+            let (entered, mut at_scan) = tokio::sync::mpsc::unbounded_channel();
+            let (release, released) = mpsc::channel::<()>();
+            let released = Mutex::new(released);
+            let record = scans.clone();
+            storage.observe_expiry_pages(move |scan| {
+                record.lock().expect("the recorded scans").push(scan);
+                let _ = entered.send(());
+                let _ = released.lock().expect("the gate").recv_timeout(LIMIT);
+            });
+            let reader = storage.clone();
+            let waiter =
+                tokio::spawn(async move { page(&reader, PROJECT, family, None, 100).await });
+            bounded("the held page", at_scan.recv()).await;
+            waiter.abort();
+            assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
+            drop(release);
+            following_page(&storage, family).await;
+            assert_eq!(
+                taken(&scans),
+                [first_page(family, 2, 2), first_page(family, 2, 2)]
+            );
+            storage.close().await.expect("close isolated storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_whose_end_cannot_be_shown_is_an_error() {
+        for family in FAMILIES {
+            // SQLite's authorizer names COMMIT neither BEGIN nor ROLLBACK.
+            let (_temp, storage) = one_reader(|connection| {
+                connection
+                    .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                        AuthAction::Transaction { operation }
+                            if !matches!(
+                                operation,
+                                TransactionOperation::Begin | TransactionOperation::Rollback
+                            ) =>
+                        {
+                            Authorization::Deny
+                        }
+                        _ => Authorization::Allow,
+                    }))
+                    .expect("refuse the reader's COMMIT");
+            });
+            two_rows(&storage, family).await;
+            let scans = observe(&storage);
+
+            let answer = page(&storage, PROJECT, family, None, 100).await;
+            assert_eq!(taken(&scans), [first_page(family, 2, 2)]);
+            assert!(
+                matches!(answer, Err(StoreError::Backend(_))),
+                "{family:?} gave a page whose transaction did not end"
+            );
+            // The pool opens a new connection, which refuses nothing.
+            let rows = page(&storage, PROJECT, family, None, 100)
+                .await
+                .expect("a following page");
+            assert_eq!(ids(&rows), ["r0", "r1"]);
+            storage.close().await.expect("close isolated storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_page_counts_as_far_as_it_went() {
+        for family in FAMILIES {
+            let (temp, storage) = one_reader(|_| {});
+            let long = "x".repeat(crate::blob::INLINE_TEXT_MAX_BYTES + 1);
+            let rows = (0..5)
+                .map(|n| {
+                    let text = if n == 2 { long.as_str() } else { "synthetic" };
+                    entity(family, &format!("r{n}"), text)
+                })
+                .collect();
+            seed(&storage, rows).await;
+            let scans = observe(&storage);
+
+            // Move the third row's one object aside, inside the test's folder.
+            let hash = crate::blob::BlobHash::of(long.as_bytes()).to_string();
+            let object = temp
+                .path()
+                .join("data/blobs/sha256")
+                .join(&hash[0..2])
+                .join(&hash[2..4])
+                .join(&hash);
+            std::fs::rename(&object, temp.path().join("aside")).expect("move the object aside");
+
+            let answer = page(&storage, PROJECT, family, None, 100).await;
+            let Err(error) = answer else {
+                panic!("{family:?} read a damaged row");
+            };
+            assert_eq!(
+                taken(&scans),
+                [ExpiryScan {
+                    failed: true,
+                    ..first_page(family, 3, 2)
+                }]
+            );
+            let latched = storage.failure_state().ensure_available().is_err();
+            assert_eq!(latched, family == RowExpiryFamily::Context, "{family:?}");
+            assert_eq!(
+                error.to_string().contains("storage_unavailable"),
+                latched,
+                "{family:?}: {error}"
+            );
+            storage.close().await.expect("close isolated storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_queued_when_storage_stops_is_answered_without_a_read() {
+        for family in FAMILIES {
+            let (_temp, storage) = one_reader(|_| {});
+            two_rows(&storage, family).await;
+            let scans = observe(&storage);
+            let holder = storage.read(caller(PROJECT)).await.expect("the reader");
+            let mut answer = pin!(page(&storage, PROJECT, family, None, 100));
+            assert!(futures::poll!(&mut answer).is_pending());
+
+            bounded("the close", storage.close())
+                .await
+                .expect("close isolated storage");
+            assert!(matches!(
+                bounded("the answer", answer).await,
+                Err(StoreError::Backend(_))
+            ));
+            assert!(taken(&scans).is_empty());
+            drop(holder);
+        }
+    }
+
+    #[tokio::test]
+    async fn row_expiry_snapshot_advances_past_live_rows_and_removed_anchors() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+            .expect("open isolated SQLite storage");
+        let long = "x".repeat(crate::blob::INLINE_TEXT_MAX_BYTES + 1);
+        let digest = crate::blob::BlobHash::of(long.as_bytes()).to_string();
+        let seed = ["!a", "!b", "!c", "!d", &digest, &long]
+            .into_iter()
+            .flat_map(|id| entities(id, id == long))
+            .collect::<Vec<_>>();
+        storage
+            .transaction(caller("expiry-target"), Lane::Entities, move |unit| {
+                for entity in seed {
+                    unit.create(entity)?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed target project");
+        storage
+            .transaction(caller("expiry-other"), Lane::Entities, |unit| {
+                for id in ["!a", "!z"] {
+                    for entity in entities(id, true) {
+                        unit.create(entity)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed second project");
+
+        for (family, other_family) in [
+            (RowExpiryFamily::Context, RowExpiryFamily::Message),
+            (RowExpiryFamily::Message, RowExpiryFamily::Context),
+        ] {
+            let first = page(&storage, "expiry-target", family, None, 2)
+                .await
+                .expect("read first physical page");
+            assert_eq!(ids(&first), ["!a", "!b"]);
+            assert!(first.rows.iter().all(|r| expiry_text(&r.entity).is_none()));
+            let anchor = &first.rows[1];
+            let kind = anchor.entity.kind();
+            let revision = anchor.revision;
+            let after = first.next.expect("advance even after zero expired rows");
+            assert!(matches!(
+                page(&storage, "expiry-target", other_family, Some(&after), 2).await,
+                Err(StoreError::InvalidCursor)
+            ));
+            for limit in [0, 101] {
+                assert!(matches!(
+                    page(&storage, "expiry-target", family, None, limit).await,
+                    Err(StoreError::InvalidPage(_))
+                ));
+            }
+
+            storage
+                .transaction(caller("expiry-target"), Lane::Entities, move |unit| {
+                    unit.delete(kind, "!b", revision)
+                })
+                .await
+                .expect("delete the inline anchor between snapshots");
+
+            let middle = page(&storage, "expiry-target", family, Some(&after), 2)
+                .await
+                .expect("seek after removed anchor");
+            assert_eq!(ids(&middle), ["!c", "!d"]);
+            assert!(middle.rows.iter().all(|r| expiry_text(&r.entity).is_none()));
+            let after_middle = middle
+                .next
+                .expect("continue after another page with zero expired rows");
+            let last = page(&storage, "expiry-target", family, Some(&after_middle), 2)
+                .await
+                .expect("reach the digest-backed row");
+            assert_eq!(ids(&last), [digest.as_str(), long.as_str()]);
+            assert_eq!(expiry_text(&last.rows[0].entity), None);
+            assert_eq!(expiry_text(&last.rows[1].entity), Some(LEGACY_EXPIRY));
+            if let Entity::Message(message) = &last.rows[1].entity {
+                assert_eq!(message.delivered_at.as_deref(), Some(LEGACY_DELIVERY));
+                assert_eq!(message.status, MessageStatus::Pending);
+            }
+            let revision = last.rows[1].revision;
+            let after_last = last
+                .next
+                .expect("full page continues at the digest-backed anchor");
+
+            let remove = long.clone();
+            storage
+                .transaction(caller("expiry-target"), Lane::Entities, move |unit| {
+                    unit.delete(kind, &remove, revision)
+                })
+                .await
+                .expect("delete the digest-backed anchor between snapshots");
+            let end = page(&storage, "expiry-target", family, Some(&after_last), 2)
+                .await
+                .expect("seek after removed digest-backed anchor");
+            assert!(end.rows.is_empty() && end.next.is_none());
+            let wrap = page(&storage, "expiry-target", family, None, 2)
+                .await
+                .expect("wrap to earliest physical row");
+            assert_eq!(ids(&wrap), ["!a", "!c"]);
+
+            assert!(matches!(
+                page(&storage, "expiry-other", family, Some(&after), 2).await,
+                Err(StoreError::InvalidCursor)
+            ));
+            let untouched = page(&storage, "expiry-other", family, None, 3)
+                .await
+                .expect("read only second project");
+            assert_eq!(ids(&untouched), ["!a", "!z"]);
+            assert!(
+                untouched
+                    .rows
+                    .iter()
+                    .all(|r| expiry_text(&r.entity) == Some(LEGACY_EXPIRY))
+            );
+            assert!(untouched.next.is_none());
+        }
+        storage.close().await.expect("close isolated storage");
     }
 }

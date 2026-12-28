@@ -18,12 +18,13 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use orch_core::store::expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryPage};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Principal, Record, Revision, Sort, StoreError,
 };
 use orch_domain::{Message, MessageStatus};
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, params_from_iter, types::Value as SqlValue,
+    Connection, OptionalExtension, Transaction, params, params_from_iter, types::Value as SqlValue,
 };
 
 use super::{publish_error, reference_error_for};
@@ -87,6 +88,35 @@ mod probe {
 mod tests;
 #[cfg(test)]
 mod time_tests;
+
+// The range and order match the existing project-first primary key.
+const MESSAGE_EXPIRY_FIRST: &str = "SELECT id_form,id FROM messages
+    WHERE project_id=?1 ORDER BY id_form,id LIMIT ?2";
+const MESSAGE_EXPIRY_AFTER: &str = "SELECT id_form,id FROM messages
+    WHERE project_id=?1 AND (id_form,id)>(?3,?4) ORDER BY id_form,id LIMIT ?2";
+
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::sqlite) mod expiry_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn locator() {
+        let (locators, hydrations) = COUNTS.get();
+        COUNTS.set((locators + 1, hydrations));
+    }
+
+    pub(super) fn hydration() {
+        let (locators, hydrations) = COUNTS.get();
+        COUNTS.set((locators, hydrations + 1));
+    }
+
+    pub(in crate::sqlite) fn take() -> (usize, usize) {
+        COUNTS.take()
+    }
+}
 
 const FAMILY: &str = "message";
 const POSITION: &str = "position:message";
@@ -616,6 +646,52 @@ impl<'a> MessageReader<'a> {
             return Err(corrupt(form, "blob registration", "refs"));
         }
         Ok(())
+    }
+
+    pub(in crate::sqlite) fn expiry_page(
+        &self,
+        after: Option<&RowExpiryCursor>,
+        limit: usize,
+    ) -> Result<RowExpiryPage> {
+        let mut stmt = self.conn.prepare(if after.is_some() {
+            MESSAGE_EXPIRY_AFTER
+        } else {
+            MESSAGE_EXPIRY_FIRST
+        })?;
+        let mut keys = match after {
+            Some(after) => {
+                stmt.query(params![self.project, limit as i64, after.form, after.key])?
+            }
+            None => stmt.query(params![self.project, limit as i64])?,
+        };
+        let mut rows = Vec::with_capacity(limit);
+        let mut next = None;
+        while let Some(row) = keys.next()? {
+            #[cfg(any(test, feature = "test-support"))]
+            expiry_probe::locator();
+            let SqlValue::Integer(form @ (0 | 1)) = row.get::<_, SqlValue>(0)? else {
+                return Err(corrupt(-1, "identity metadata", "id"));
+            };
+            let stored = row.get::<_, SqlValue>(1).map_err(|e| read_error(form, e))?;
+            let SqlValue::Text(stored) = stored else {
+                return Err(corrupt(form, "identity metadata", "id"));
+            };
+            rows.push(
+                self.read(form, &stored)?
+                    .ok_or_else(|| corrupt(form, "selected row missing", "id"))?,
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            expiry_probe::hydration();
+            if rows.len() == limit {
+                next = Some(RowExpiryCursor {
+                    project: self.project.into(),
+                    family: RowExpiryFamily::Message,
+                    form,
+                    key: stored,
+                });
+            }
+        }
+        Ok(RowExpiryPage { rows, next })
     }
 
     /// A page of matches. Candidates are narrowed by the schema's own columns,

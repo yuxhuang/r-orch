@@ -32,9 +32,27 @@
 //! ```
 use super::{Result, SqliteError, SqliteStorage, StorageOptions};
 use crate::data_dir::DataDir;
+use orch_core::store::expiry::RowExpiryFamily;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+
+/// What one page of row expiry did, as the observer of
+/// [`SqliteStorage::observe_expiry_pages`] is told it: once for every page
+/// whose native scan ran, a failed one included, while its read transaction is
+/// still open. A writer's recheck of a row is no page and is not counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiryScan {
+    pub project: String,
+    pub family: RowExpiryFamily,
+    /// The page went on from a place in the walk, not from the first row.
+    pub resumed: bool,
+    /// Rows that the locator statement produced.
+    pub locators: usize,
+    /// Rows read whole and checked.
+    pub hydrations: usize,
+    pub failed: bool,
+}
 
 /// Durable settlement hidden from the writer's receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
