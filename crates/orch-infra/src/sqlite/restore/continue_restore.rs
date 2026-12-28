@@ -6,7 +6,8 @@
 //! the temporary marker files, finishes every move out and only then every move
 //! in, and ends with step 5, also where the staging directory is already gone.
 //! `orch.db` and the `generation` file are read as files and SQLite opens
-//! nothing. A step that fails leaves the marker for the next `--continue`.
+//! nothing. A step that fails before marker removal leaves it for the next
+//! `--continue`.
 //!
 //! [`recover::admit`] decides what is refused: an abandonment, a layout no step
 //! leaves, a marker of a newer orch and an archive import's marker, since none of
@@ -17,7 +18,7 @@ use super::{
     layout::MemberState,
     marker::{self, MEMBERS, Marker},
     read_generation_file,
-    recover::{self, Admitted, Command, Route, admit, clear_at},
+    recover::{self, Admitted, Boundary, Command, Route, admit, clear_at},
     swap::{self, Phase, move_member},
     sweep::{is_temporary, own_file},
 };
@@ -27,7 +28,6 @@ use crate::data_dir::{
     stopped::StoppedGuard,
 };
 use std::{
-    ffi::OsStr,
     io,
     os::fd::{AsFd, BorrowedFd},
     path::Path,
@@ -77,33 +77,48 @@ pub(super) fn continue_at(
     gate: Gate<'_>,
 ) -> std::result::Result<Option<Continued>, ContinueError> {
     let guard = StoppedGuard::acquire(data_dir)?;
-    continue_held(guard, holder, &mut |_| Ok(()), gate)
+    let (data, marker) =
+        continue_held(guard, holder, &mut |_| Ok(()), &mut |_, step| gate(step))?;
+    Ok(marker.map(|marker| Continued { data, marker }))
 }
 
 /// [`continue_at`] under a lock that the caller already holds. `judge` sees what
 /// was admitted before the first effect and may refuse it. The marker has to
-/// keep the bytes that it saw until the end.
+/// keep the bytes that it saw until the end. The data directory stays locked
+/// for the caller's last custody check, even when there was no marker.
 pub(super) fn continue_held(
     guard: StoppedGuard,
     holder: &Holder,
     judge: &mut dyn FnMut(&Admitted<'_>) -> io::Result<()>,
-    gate: Gate<'_>,
-) -> std::result::Result<Option<Continued>, ContinueError> {
+    gate: &mut dyn FnMut(Boundary, Step<'_>) -> io::Result<()>,
+) -> std::result::Result<(DataDir, Option<Marker>), ContinueError> {
     // The holder stands before anything of the restore is read.
     let data = guard.recover(holder)?;
     let Some(admitted) = admit(data.root(), Command::Continue)? else {
-        return Ok(None);
+        return Ok((data, None));
     };
     judge(&admitted).map_err(SqliteError::from)?;
     let bytes = admitted.bytes.clone();
+    let before_unlink: Gate<'_> = &mut |step| gate(Boundary::BeforeUnlink, step);
     if let Route::MoveForward(states) = admitted.route {
         let marker = admitted.marker.clone();
         check_names(&data)?;
-        clear_at(&data, admitted, &mut |step| gate(Step::Cleanup(step)))?;
-        finish_moves(data.root(), &marker, states, gate)?;
+        clear_at(&data, admitted, &mut |step| {
+            before_unlink(Step::Cleanup(step))
+        })?;
+        finish_moves(data.root(), &marker, states, before_unlink)?;
     }
-    let marker = conclude(&data, &bytes, gate)?;
-    Ok(Some(Continued { data, marker }))
+    let marker = conclude(&data, &bytes, before_unlink)?;
+    sync(data.root().as_fd(), &mut |step| {
+        gate(Boundary::FinalSync, step)
+    })
+    .map_err(|error| {
+        io::Error::other(format!(
+            "restore continue: the marker is removed, but its removal may not be durable: {error}"
+        ))
+    })
+    .map_err(SqliteError::from)?;
+    Ok((data, Some(marker)))
 }
 
 /// R138's swap from where it stopped: every replaced member that is still live
@@ -181,15 +196,7 @@ fn conclude(data: &DataDir, bytes: &[u8], gate: Gate<'_>) -> Result<Marker> {
     }
     gate(Step::End(finish::Step::RemoveMarker))?;
     check_names(data)?;
-    if !root.remove_recorded_file(OsStr::new(marker::NAME), identity)? {
-        return Err(refused("the marker changed after it was read"));
-    }
-    // Nothing is refused by now: the restore is in place.
-    sync(root.as_fd(), gate).map_err(|error| {
-        io::Error::other(format!(
-            "restore continue: the marker is removed, but its removal may not be durable: {error}"
-        ))
-    })?;
+    recover::remove_marker(root, identity, bytes)?;
     Ok(marker)
 }
 

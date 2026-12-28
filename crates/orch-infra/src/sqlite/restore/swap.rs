@@ -15,7 +15,7 @@
 use super::{
     Confirmation, PRE_RESTORE, Preconditions, Result, STAGING, Staged,
     marker::{self, Direction, MEMBERS, Marker, Member},
-    random_hex,
+    random_hex, recover,
 };
 use crate::data_dir::{
     DataDir,
@@ -127,7 +127,7 @@ pub(super) fn swap_at(
         marker.replaced[index] = present(root, member)? && !kept;
     }
 
-    publish(root, &marker, gate)?;
+    publish(root, &marker, None, gate)?;
     for (member, _) in MEMBERS.iter().zip(marker.replaced).filter(|(_, r)| *r) {
         move_member(Phase::Out, member, root, &replaced, gate)?;
     }
@@ -158,8 +158,14 @@ pub(super) fn present(dir: &ConfinedDir, member: &Member) -> Result<bool> {
 }
 
 /// Written under a name of its own, synced and renamed onto the marker's name,
-/// so the marker is absent or whole.
-pub(super) fn publish(root: &ConfinedDir, marker: &Marker, gate: Gate<'_>) -> Result<()> {
+/// so the marker is absent or whole. Back publication replaces only the
+/// admitted bytes. Return the bytes that were published and synced.
+pub(super) fn publish(
+    root: &ConfinedDir,
+    marker: &Marker,
+    expected: Option<&[u8]>,
+    gate: Gate<'_>,
+) -> Result<Vec<u8>> {
     let bytes = marker.encode()?;
     // What is published is what a reader accepts, the size included.
     Marker::decode(&bytes)?;
@@ -169,8 +175,12 @@ pub(super) fn publish(root: &ConfinedDir, marker: &Marker, gate: Gate<'_>) -> Re
     file.write_all(&bytes)?;
     sync(file.as_fd(), gate)?;
     gate(Step::PublishMarker)?;
+    if let Some(expected) = expected {
+        recover::verify_marker(root, expected)?;
+    }
     root.rename(&temporary, root, marker::NAME)?;
-    sync(root.as_fd(), gate)
+    sync(root.as_fd(), gate)?;
+    Ok(bytes)
 }
 
 pub(super) fn move_member(

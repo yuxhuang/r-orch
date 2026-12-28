@@ -22,8 +22,9 @@ use super::{
     confirm::{self, Consent},
     continue_restore::{self, ContinueError},
     finish,
-    marker::{self, Direction, MAX_BYTES, Marker},
+    marker::{self, Marker},
     process_check::{Alive, RecordedBy, RecordedRun, Scan},
+    recover::Boundary,
     stage_bound, swap, sweep,
 };
 use crate::{
@@ -53,7 +54,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::RefCell,
     fmt::Debug,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -142,7 +143,10 @@ pub enum RestorePreview<'a> {
     /// would own, also when there is none.
     Workspaces(&'a [String]),
     /// R133: whether agent tasks are preapproved, after the restore and now.
-    Preapproval { restored: bool, replaced: bool },
+    Preapproval {
+        restored: bool,
+        replaced: bool,
+    },
     /// Run records with a pid and no start identity, which R100 cannot judge.
     UncheckedRuns(u64),
     /// All of it has been shown.
@@ -642,6 +646,15 @@ pub struct Recovery {
     destination: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryPoint {
+    Admitted,
+    PublishBack,
+    RemoveMarker,
+    SyncRemoval,
+    VerifyLegacy,
+}
+
 impl Recovery {
     /// 1.0's lock and then `orch.lock`, both before the caller asks any
     /// endpoint. Nothing of the restore is read.
@@ -666,16 +679,13 @@ impl Recovery {
 
     /// R138 `--continue`. `None` means that no restore is unfinished.
     pub fn resume(self, place: &Place<'_>) -> Result<Option<Done>> {
-        self.resume_with(place, &mut |_| {}, &mut |_| {})
+        self.resume_with(place, &mut |_, _| Ok(()))
     }
 
-    /// `admitted` runs once the marker has been admitted and `removing` before
-    /// the last comparison of it.
     fn resume_with(
         self,
         place: &Place<'_>,
-        admitted: &mut dyn FnMut(&Path),
-        removing: &mut dyn FnMut(&Path),
+        observe: &mut dyn FnMut(RecoveryPoint, &Path) -> io::Result<()>,
     ) -> Result<Option<Done>> {
         let Self {
             legacy,
@@ -684,54 +694,49 @@ impl Recovery {
             destination,
         } = self;
         legacy.verify()?;
-        // A continuation never rewrites the marker: the admitted bytes still
-        // stand when it is removed.
-        let bytes = OnceCell::new();
-        let continued = continue_restore::continue_held(
+        let observe = RefCell::new(observe);
+        let (_data, marker) = continue_restore::continue_held(
             guard,
             place.holder,
             &mut |found| {
                 destined(&found.marker, &destination)?;
-                let _ = bytes.set(found.bytes.clone());
-                admitted(&directory);
-                Ok(())
+                observe.borrow_mut()(RecoveryPoint::Admitted, &directory)
             },
-            &mut |step| {
-                let last = matches!(
+            &mut |boundary, step| {
+                if matches!(boundary, Boundary::FinalSync) {
+                    return observe.borrow_mut()(RecoveryPoint::SyncRemoval, &directory);
+                }
+                if matches!(
                     step,
                     continue_restore::Step::End(finish::Step::RemoveMarker)
-                );
-                if last {
-                    removing(&directory);
+                ) {
+                    observe.borrow_mut()(RecoveryPoint::RemoveMarker, &directory)?;
                 }
-                // Every effect waits on 1.0 still being kept out.
-                legacy.verify_step()?;
-                if last {
-                    unchanged(&directory, bytes.get().map(Vec::as_slice))?;
-                }
-                Ok(())
+                legacy.verify_step()
             },
         )?;
+        observe.into_inner()(RecoveryPoint::VerifyLegacy, &directory)?;
         legacy.verify_after("the restore is as it was left")?;
-        Ok(continued.map(|held| Done {
-            lineage: held.marker.lineage.clone(),
-            generation: held.marker.generation.clone(),
-            pre_restore: held.marker.pre_restore_directory(),
-            ended_leases: None,
+        Ok(marker.map(|marker| {
+            let pre_restore = marker.pre_restore_directory();
+            Done {
+                lineage: marker.lineage,
+                generation: marker.generation,
+                pre_restore,
+                ended_leases: None,
+            }
         }))
     }
 
     /// R138 `--abandon`. `false` means that no restore is unfinished.
     pub fn abandon(self, place: &Place<'_>) -> Result<bool> {
-        self.abandon_with(place, &mut |_| {}, &mut |_| {})
+        self.abandon_with(place, &mut |_, _| Ok(()))
     }
 
-    /// The hooks of [`Self::resume_with`].
     fn abandon_with(
         self,
         place: &Place<'_>,
-        admitted: &mut dyn FnMut(&Path),
-        removing: &mut dyn FnMut(&Path),
+        observe: &mut dyn FnMut(RecoveryPoint, &Path) -> io::Result<()>,
     ) -> Result<bool> {
         let Self {
             legacy,
@@ -740,30 +745,32 @@ impl Recovery {
             destination,
         } = self;
         legacy.verify()?;
-        // The bytes that may still stand when the marker is removed.
-        let bytes = OnceCell::new();
+        let observe = RefCell::new(observe);
         // The data directory stays locked until 1.0's lock was looked at again.
         let (done, _data) = abandon_restore::abandon_held(
             guard,
             place.holder,
             &mut |found| {
                 destined(&found.marker, &destination)?;
-                let _ = bytes.set(turned_back(&found.bytes)?);
-                admitted(&directory);
-                Ok(())
+                observe.borrow_mut()(RecoveryPoint::Admitted, &directory)
             },
-            &mut |step| {
-                let last = matches!(step, abandon_restore::Step::RemoveMarker);
-                if last {
-                    removing(&directory);
+            &mut |boundary, step| {
+                if matches!(boundary, Boundary::FinalSync) {
+                    return observe.borrow_mut()(RecoveryPoint::SyncRemoval, &directory);
                 }
-                legacy.verify_step()?;
-                if last {
-                    unchanged(&directory, bytes.get().map(Vec::as_slice))?;
+                match step {
+                    abandon_restore::Step::Swap(swap::Step::PublishMarker) => {
+                        observe.borrow_mut()(RecoveryPoint::PublishBack, &directory)?;
+                    }
+                    abandon_restore::Step::RemoveMarker => {
+                        observe.borrow_mut()(RecoveryPoint::RemoveMarker, &directory)?;
+                    }
+                    _ => {}
                 }
-                Ok(())
+                legacy.verify_step()
             },
         )?;
+        observe.into_inner()(RecoveryPoint::VerifyLegacy, &directory)?;
         legacy.verify_after("the abandonment has run")?;
         Ok(done)
     }
@@ -834,37 +841,6 @@ fn check_staged(database: &Path, disclosed: &Disclosed<'_>) -> Result<()> {
         return Err(refused("the staged copy does not hold what was disclosed"));
     }
     Ok(())
-}
-
-fn standing_bytes(directory: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    ConfinedDir::open(directory)
-        .and_then(|root| root.open_file(marker::NAME, FileAccess::Untrusted))
-        .map_err(io::Error::other)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// The marker still holds `expected`, looked at before it is removed.
-fn unchanged(directory: &Path, expected: Option<&[u8]>) -> io::Result<()> {
-    if Some(standing_bytes(directory)?.as_slice()) != expected {
-        return Err(io::Error::other(
-            "the marker's bytes changed after it was admitted",
-        ));
-    }
-    Ok(())
-}
-
-/// The marker as an abandonment leaves it standing: as it is once its direction
-/// is `back`, and otherwise as the one publication of that writes it.
-fn turned_back(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let mut marker = Marker::decode(bytes).map_err(io::Error::other)?;
-    if marker.direction == Direction::Back {
-        return Ok(bytes.to_vec());
-    }
-    marker.direction = Direction::Back;
-    marker.encode().map_err(io::Error::other)
 }
 
 fn now_ms() -> Result<i64> {
@@ -1609,11 +1585,7 @@ mod tests {
         let mut fixture = Fixture::new().await;
         fixture.change_backup("DROP INDEX tasks_id_ascii_case");
         let before = fs::read(fixture.live()).expect("the live database");
-        fixture.assert_refused(
-            &before,
-            fixture.restore(Consent::Flag).0,
-            "lacks the index",
-        );
+        fixture.assert_refused(&before, fixture.restore(Consent::Flag).0, "lacks the index");
     }
 
     #[tokio::test]
@@ -1729,19 +1701,18 @@ mod tests {
             let place = fixture.place(&holder);
             let marker = fixture.data_dir.join(marker::NAME);
             let mut stood = Vec::new();
-            let mut change = |_: &Path| {
-                stood = fs::read(&marker).expect("the standing marker");
-                write_file(&marker, &[stood.as_slice(), b" "].concat());
+            let mut change = |point, _: &Path| {
+                if point == RecoveryPoint::RemoveMarker {
+                    stood = fs::read(&marker).expect("the standing marker");
+                    write_file(&marker, &[stood.as_slice(), b" "].concat());
+                }
+                Ok(())
             };
             let recovery = Recovery::open(&place).expect("1.0's lock");
             let refusal = if back {
-                recovery
-                    .abandon_with(&place, &mut |_| {}, &mut change)
-                    .map(drop)
+                recovery.abandon_with(&place, &mut change).map(drop)
             } else {
-                recovery
-                    .resume_with(&place, &mut |_| {}, &mut change)
-                    .map(drop)
+                recovery.resume_with(&place, &mut change).map(drop)
             };
             let message = refusal.expect_err("changed bytes").to_string();
             assert!(message.contains("marker's bytes changed"), "{message}");
@@ -1767,19 +1738,18 @@ mod tests {
             fixture.stop_a_swap(&holder);
             let place = fixture.place(&holder);
             let marker = fixture.data_dir.join(marker::NAME);
-            let mut change = |_: &Path| {
-                let stood = fs::read(&marker).expect("the standing marker");
-                write_file(&marker, &[stood.as_slice(), b" "].concat());
+            let mut change = |point, _: &Path| {
+                if point == RecoveryPoint::Admitted {
+                    let stood = fs::read(&marker).expect("the standing marker");
+                    write_file(&marker, &[stood.as_slice(), b" "].concat());
+                }
+                Ok(())
             };
             let recovery = Recovery::open(&place).expect("both locks");
             let refusal = if back {
-                recovery
-                    .abandon_with(&place, &mut change, &mut |_| {})
-                    .map(drop)
+                recovery.abandon_with(&place, &mut change).map(drop)
             } else {
-                recovery
-                    .resume_with(&place, &mut change, &mut |_| {})
-                    .map(drop)
+                recovery.resume_with(&place, &mut change).map(drop)
             };
             let message = refusal.expect_err("changed bytes").to_string();
             assert!(
@@ -1789,6 +1759,88 @@ mod tests {
             assert!(place.marker_stands().expect("the marker can be looked for"));
             assert!(!fixture.live().exists(), "a member was moved");
         }
+    }
+
+    #[tokio::test]
+    async fn recovery_checks_legacy_custody_before_unlink_and_after_the_final_sync() {
+        for back in [false, true] {
+            for (disagreement, sync_fails) in [
+                (RecoveryPoint::RemoveMarker, false),
+                (RecoveryPoint::SyncRemoval, false),
+                (RecoveryPoint::SyncRemoval, true),
+            ] {
+                let fixture = Fixture::new().await;
+                let holder = holder();
+                fixture.stop_a_swap(&holder);
+                let place = fixture.place(&holder);
+                let marker = fixture.data_dir.join(marker::NAME);
+                let lock = fixture.project.join(STATE).join(LEGACY_LOCK);
+                fs::remove_file(&lock).expect("a lockless fixture");
+
+                let mut sync_attempted = false;
+                let mut verified = false;
+                let mut observe = |point, _: &Path| {
+                    if point == disagreement {
+                        write_file(&lock, b"");
+                    }
+                    if point == RecoveryPoint::SyncRemoval {
+                        assert!(!marker.exists());
+                        assert!(StoppedGuard::acquire(&fixture.data_dir).is_err());
+                        sync_attempted = true;
+                        if sync_fails {
+                            return Err(io::Error::other("synthetic final sync failure"));
+                        }
+                    }
+                    if point == RecoveryPoint::VerifyLegacy {
+                        assert!(sync_attempted);
+                        assert!(StoppedGuard::acquire(&fixture.data_dir).is_err());
+                        verified = true;
+                    }
+                    Ok(())
+                };
+                let recovery = Recovery::open(&place).expect("native custody");
+                let refusal = if back {
+                    recovery.abandon_with(&place, &mut observe).map(drop)
+                } else {
+                    recovery.resume_with(&place, &mut observe).map(drop)
+                };
+                let message = refusal
+                    .expect_err("recovery must report an error")
+                    .to_string();
+                let before_unlink = disagreement == RecoveryPoint::RemoveMarker;
+                assert_eq!(marker.exists(), before_unlink);
+                assert_eq!(sync_attempted, !before_unlink);
+                assert_eq!(verified, !before_unlink && !sync_fails);
+                let expected = if before_unlink {
+                    "appeared or disappeared"
+                } else if sync_fails {
+                    assert!(message.contains("synthetic final sync failure"), "{message}");
+                    "its removal may not be durable"
+                } else {
+                    "1.0 was not kept out throughout"
+                };
+                assert!(message.contains(expected), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_continuation_keeps_native_custody_through_legacy_verification() {
+        let fixture = Fixture::new().await;
+        let holder = holder();
+        let place = fixture.place(&holder);
+        let recovery = Recovery::open(&place).expect("both locks");
+        let mut checked = false;
+        let done = recovery
+            .resume_with(&place, &mut |point, _| {
+                assert!(point == RecoveryPoint::VerifyLegacy);
+                assert!(StoppedGuard::acquire(&fixture.data_dir).is_err());
+                checked = true;
+                Ok(())
+            })
+            .expect("an empty continuation");
+        assert!(done.is_none());
+        assert!(checked);
     }
 
     #[tokio::test]
@@ -1925,7 +1977,10 @@ mod tests {
         check_staged(&database, &disclosed).expect("what was disclosed");
 
         // The hash is the credential. It is not shown and still has to be the one.
-        change(&database, "UPDATE identity_tokens SET token_sha256='second'");
+        change(
+            &database,
+            "UPDATE identity_tokens SET token_sha256='second'",
+        );
         let message = check_staged(&database, &disclosed)
             .expect_err("another token")
             .to_string();
@@ -2099,31 +2154,34 @@ mod tests {
         assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
     }
 
-    #[test]
-    fn a_marker_turned_back_is_the_one_publication_of_that() {
-        let forward = Marker {
-            format: 1,
-            staging: "0".repeat(32),
-            replaced_at: "20260101T000000.000000000Z".into(),
-            backup: "synthetic".into(),
-            manifest_sha256: "0".repeat(64),
-            destination_sha256: "0".repeat(64),
-            lineage: "0".repeat(32),
-            generation: "a".repeat(21),
-            confirmation: marker::Confirmation::Yes,
-            direction: Direction::Forward,
-            database_sha256: "0".repeat(64),
-            replaced: [true, false, false, false, false, false, false],
-            staged: [true, false, false, false, false, true, true],
-        };
-        let back = Marker {
-            direction: Direction::Back,
-            ..forward.clone()
-        };
-        let back = back.encode().expect("a sound marker");
-        let forward = forward.encode().expect("a sound marker");
-        assert_eq!(turned_back(&forward).expect("turned"), back);
-        assert_eq!(turned_back(&back).expect("kept"), back);
-        turned_back(b"{}").expect_err("not a marker");
+    #[tokio::test]
+    async fn back_publication_requires_the_original_marker_bytes() {
+        let fixture = Fixture::new().await;
+        let holder = holder();
+        fixture.stop_a_swap(&holder);
+        let place = fixture.place(&holder);
+        let marker = fixture.data_dir.join(marker::NAME);
+        let admitted = fs::read(&marker).expect("the forward marker");
+        // Change only the encoding of the fixture's marker.
+        let changed = [admitted.as_slice(), b" "].concat();
+        let refusal = Recovery::open(&place)
+            .expect("both locks")
+            .abandon_with(&place, &mut |point, _| {
+                if point == RecoveryPoint::PublishBack {
+                    assert_eq!(fs::read(&marker).expect("the standing marker"), admitted);
+                    write_file(&marker, &changed);
+                }
+                Ok(())
+            })
+            .expect_err("changed bytes");
+        let message = refusal.to_string();
+        assert!(message.contains("marker's bytes changed"), "{message}");
+        assert_eq!(fs::read(&marker).expect("the marker stays"), changed);
+        assert!(!fixture.live().exists(), "a member was moved");
+
+        // The next admission can use the valid bytes that now stand.
+        assert!(abandon(&place).expect("an abandonment"));
+        assert!(fixture.live().exists());
+        assert!(!marker.exists());
     }
 }

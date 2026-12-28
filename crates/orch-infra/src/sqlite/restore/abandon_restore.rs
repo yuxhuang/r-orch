@@ -18,7 +18,7 @@ use super::{
     Result, SqliteError, finish,
     layout::MemberState,
     marker::{self, Direction, MEMBERS, Marker},
-    recover::{self, Admitted, Command, Route, admit, clear_at},
+    recover::{self, Admitted, Boundary, Command, Route, admit, clear_at},
     swap::{self, Phase, move_member},
     sweep::open_backups,
 };
@@ -28,7 +28,6 @@ use crate::data_dir::{
     stopped::StoppedGuard,
 };
 use std::{
-    ffi::OsStr,
     io,
     os::fd::{AsFd, BorrowedFd},
 };
@@ -56,7 +55,8 @@ pub(crate) fn abandon(guard: StoppedGuard, holder: &Holder) -> Result<bool> {
 }
 
 pub(super) fn abandon_at(guard: StoppedGuard, holder: &Holder, gate: Gate<'_>) -> Result<bool> {
-    abandon_held(guard, holder, &mut |_| Ok(()), gate).map(|(done, _)| done)
+    let (done, _data) = abandon_held(guard, holder, &mut |_| Ok(()), &mut |_, step| gate(step))?;
+    Ok(done)
 }
 
 /// [`abandon_at`] that hands the still locked data directory back. `judge` sees
@@ -65,10 +65,23 @@ pub(super) fn abandon_held(
     guard: StoppedGuard,
     holder: &Holder,
     judge: &mut dyn FnMut(&Admitted<'_>) -> io::Result<()>,
-    gate: Gate<'_>,
+    gate: &mut dyn FnMut(Boundary, Step<'_>) -> io::Result<()>,
 ) -> Result<(bool, DataDir)> {
     let data = guard.recover(holder).map_err(refused)?;
-    let done = abandon_locked(&data, judge, gate)?;
+    let done = abandon_locked(&data, judge, &mut |step| {
+        gate(Boundary::BeforeUnlink, step)
+    })?;
+    if done {
+        sync(data.root().as_fd(), &mut |step| {
+            gate(Boundary::FinalSync, step)
+        })
+        .map_err(|error| {
+            io::Error::other(format!(
+                "restore abandonment: the replaced state is back and the marker is removed, \
+                 but its removal may not be durable: {error}"
+            ))
+        })?;
+    }
     Ok((done, data))
 }
 
@@ -89,8 +102,9 @@ fn abandon_locked(
     clear_at(data, admitted, &mut |step| gate(Step::Cleanup(step)))?;
     if marker.direction == Direction::Forward {
         marker.direction = Direction::Back;
-        swap::publish(root, &marker, &mut |step| gate(Step::Swap(step)))?;
-        bytes = marker.encode()?;
+        bytes = swap::publish(root, &marker, Some(&bytes), &mut |step| {
+            gate(Step::Swap(step))
+        })?;
     }
 
     let staging = directory(root, &marker.staging_directory())?;
@@ -140,17 +154,8 @@ fn abandon_locked(
         sync(backups.as_fd(), gate)?;
     }
     gate(Step::RemoveMarker)?;
-    // Only the file that was read: another one by this name stays.
-    if !root.remove_recorded_file(OsStr::new(marker::NAME), identity)? {
-        return Err(refused("the marker changed after it was read"));
-    }
-    // Nothing is refused by now: the replaced state is in place.
-    sync(root.as_fd(), gate).map_err(|error| {
-        io::Error::other(format!(
-            "restore abandonment: the replaced state is back and the marker is removed, \
-             but its removal may not be durable: {error}"
-        ))
-    })?;
+    data.check_lock_names().map_err(refused)?;
+    recover::remove_marker(root, identity, &bytes)?;
     Ok(true)
 }
 

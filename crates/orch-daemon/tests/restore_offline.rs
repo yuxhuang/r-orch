@@ -69,8 +69,8 @@ impl Project {
 
         let data_dir = base.join("data");
         let data = Arc::new(DataDir::acquire(&data_dir, &holder()).expect("a new directory"));
-        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
-            .expect("a writer");
+        let mut conn =
+            open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).expect("a writer");
         migrate(&data, &mut conn).expect("the schema");
         conn.execute(
             "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
