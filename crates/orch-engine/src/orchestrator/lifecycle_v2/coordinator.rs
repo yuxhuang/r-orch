@@ -2,6 +2,7 @@
 //! the daemon owns admission, native supervision and finish through shutdown.
 #![allow(dead_code, reason = "T12 acceptance and T24 activation remain held")]
 use super::{
+    assembly::admission::{DiskAdmission, Held, Refusal as Floor},
     finish::{
         collector::Collector,
         owner::{Disposition, Failure as FinishFailure, Handoff, Owner, Report as FinishReport},
@@ -130,6 +131,10 @@ pub(super) enum Blocked {
     Recovery,
     /// The start controls of a gated dispatch refused it.
     Controls(joined_controls::Refusal),
+    /// A filesystem is under the disk floor (R85).
+    DiskFloor,
+    /// The disk floor's filesystems could not both be measured (R85).
+    DiskUnavailable,
 }
 impl Blocked {
     /// The kind's name, for an owner that must tell the kinds apart without
@@ -153,6 +158,8 @@ impl Blocked {
                 joined_controls::Refusal::Unreadable => "switch_unreadable",
                 joined_controls::Refusal::SeatMismatch => "seat_mismatch",
             },
+            Blocked::DiskFloor => "disk_floor",
+            Blocked::DiskUnavailable => "disk_unavailable",
         }
     }
 }
@@ -1076,6 +1083,9 @@ struct Continuations {
     /// A runtime without one asks nothing.
     switch: std::sync::OnceLock<Arc<dyn SavedDispatch>>,
     switch_controls: std::sync::OnceLock<Arc<joined_controls::Controls>>,
+    /// The disk floor that a local start is held to (R85). Only an inactive
+    /// composition installs one, and a runtime without one measures nothing.
+    disk: std::sync::OnceLock<Arc<DiskAdmission>>,
     /// Workers whose failed supervision may have lost the lease before proving reap.
     reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -1867,6 +1877,12 @@ impl Runtime {
         assert!(installed, "one controls book per lifecycle");
     }
 
+    /// Every local start that reaches its claim from here on measures `disk`
+    /// first (R85). The first call decides.
+    pub(super) fn ask_disk(&self, disk: Arc<DiskAdmission>) {
+        let _ = self.continuations.disk.set(disk);
+    }
+
     /// What the saved switch refuses a start of `origin` with, for a route that
     /// claims outside this coordinator; `None` lets it go on, as does a runtime
     /// that asks no switch. Ask under [`Self::admit_task_claim_unless`] and
@@ -2369,6 +2385,58 @@ async fn execute(
         .map(|authority| authority.fence(deps.storage.clone()));
     let completions_waiting = &continuations.completions_waiting;
     let retainer = continuations.retainer.get().cloned();
+    // The spawn reservation is the last wait before the claim's write.
+    let reservation = deps.admission.reserve().await;
+    // R85: measured under the claim gate, after every replay and before the
+    // final seat, so it precedes each write of this start. A refusal is a start
+    // not made. Whatever stops starts is asked again after the sample.
+    if let Some(disk) = continuations.disk.get() {
+        let book = continuations.switch_controls.get();
+        let stopped = async {
+            let published = async {
+                match book {
+                    Some(book) => book.fences().stopped().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = token.cancelled() => {}
+                () = published => {}
+            }
+        };
+        let fences = async {
+            if token.is_cancelled() {
+                return Some(Ok(Outcome::Cancelled));
+            }
+            let refusal = if deps.admission.is_closed() {
+                Some(joined_controls::Refusal::ShuttingDown)
+            } else {
+                continuations.switch_refusal(origin).await
+            };
+            if let Some(refusal) = refusal {
+                return Some(Ok(Outcome::Blocked(Blocked::Controls(refusal))));
+            }
+            authority
+                .as_deref()
+                .and_then(|authority| sampled(authority).err())
+                .map(Err)
+        };
+        match disk.hold(stopped, fences).await {
+            None => {}
+            Some(Held::Fence(outcome)) => return outcome,
+            Some(Held::Floor(floor)) => {
+                return Ok(Outcome::Blocked(match floor {
+                    Floor::Low => Blocked::DiskFloor,
+                    Floor::Unavailable => Blocked::DiskUnavailable,
+                }));
+            }
+            Some(Held::Stopped) => {
+                return Ok(Outcome::Blocked(Blocked::Controls(
+                    joined_controls::Refusal::ShuttingDown,
+                )));
+            }
+        }
+    }
     let gate = StartingChild {
         _gate: gate,
         control: &control,
@@ -2400,7 +2468,7 @@ async fn execute(
             request_sha256: hash,
         },
         Box::new(NewStart {
-            reservation: deps.admission.reserve().await,
+            reservation,
             provider: deps.admission.clone(),
             admitted: false,
         }),

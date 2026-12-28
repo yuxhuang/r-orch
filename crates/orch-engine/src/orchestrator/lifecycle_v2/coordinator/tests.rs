@@ -5863,6 +5863,331 @@ async fn e709_local_batch_starts_one_child_with_dispatch_off() {
     fixture.close(owner).await;
 }
 
+// R85 (T24 7.7): the disk floor on the actual local route, both origins.
+mod disk_floor_route {
+    use super::*;
+    use crate::attention::inputs::DiskProbe;
+    use crate::container::assembly::Inactive;
+    use crate::disk_floor::FilesystemSpace;
+    use crate::orchestrator::lifecycle_v2::assembly::admission::DiskAdmission;
+    use std::path::{Path, PathBuf};
+
+    const DATA: &str = "/invented/data";
+    const WORKSPACES: &str = "/invented/workspaces";
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const AT_FLOOR: u64 = 5 * GIB;
+    const SHORT: u64 = 5 * GIB - 1;
+
+    /// What each filesystem answers next: free bytes, no answer, or never.
+    #[derive(Clone, Copy)]
+    enum Reading {
+        Free(u64),
+        Denied,
+        Hung,
+    }
+
+    struct Probe {
+        readings: std::sync::Mutex<[Reading; 2]>,
+        samples: AtomicUsize,
+        entered: tokio::sync::Notify,
+        dropped: AtomicUsize,
+    }
+
+    struct Dropped<'a>(&'a AtomicUsize);
+
+    impl Drop for Dropped<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Probe {
+        fn read(&self, data: Reading, workspaces: Reading) {
+            *self.readings.lock().expect("readings") = [data, workspaces];
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DiskProbe for Probe {
+        async fn space(&self, path: &Path) -> std::io::Result<FilesystemSpace> {
+            self.samples.fetch_add(1, Ordering::SeqCst);
+            let index = usize::from(path == Path::new(WORKSPACES));
+            let reading = self.readings.lock().expect("readings")[index];
+            match reading {
+                Reading::Free(available_bytes) => Ok(FilesystemSpace {
+                    available_bytes,
+                    total_bytes: 10 * GIB,
+                }),
+                Reading::Denied => Err(std::io::ErrorKind::PermissionDenied.into()),
+                Reading::Hung => {
+                    let _dropped = Dropped(&self.dropped);
+                    self.entered.notify_one();
+                    std::future::pending().await
+                }
+            }
+        }
+    }
+
+    struct Held {
+        fixture: BoundFixture,
+        owner: Inactive,
+        probe: Arc<Probe>,
+    }
+
+    /// One invented project with one task and one fake agent, its runtime held
+    /// to a scripted disk floor.
+    async fn held(status: TaskStatus, attempts: u32) -> Held {
+        let fixture = BoundFixture::new();
+        fixture.init_git();
+        let (owner, _) = fixture.build(None).await;
+        owner
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = ORIGINAL_TASK.into();
+                task.status = status;
+                task.assignee = None;
+                task.attempts = attempts;
+                task.max_attempts = 3;
+                task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+                unit.create(Entity::Task(Box::new(task)))?;
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = child_request(ORIGINAL_TASK).agent;
+                agent.adapter = "shell".into();
+                agent.status = orch_domain::AgentStatus::Idle;
+                agent.current_task = None;
+                agent.config.command = Some("printf x >> \"$HOME/r85.starts\"".into());
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                Ok(())
+            })
+            .await
+            .expect("seed local task and fake agent");
+        let probe = Arc::new(Probe {
+            readings: std::sync::Mutex::new([Reading::Free(AT_FLOOR); 2]),
+            samples: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            dropped: AtomicUsize::new(0),
+        });
+        owner.lifecycle.ask_disk(Arc::new(DiskAdmission::new(
+            probe.clone(),
+            PathBuf::from(DATA),
+            PathBuf::from(WORKSPACES),
+        )));
+        Held {
+            fixture,
+            owner,
+            probe,
+        }
+    }
+
+    fn request(key: &str) -> Dispatch {
+        Dispatch {
+            task: ORIGINAL_TASK.into(),
+            agent: child_request(ORIGINAL_TASK).agent,
+            key: format!("r85-{key}-0123456789"),
+            explicit: false,
+        }
+    }
+
+    impl Held {
+        /// The tick's entry, or with `by_owner` the one a task run asks through.
+        async fn start(&self, by_owner: bool, request: Dispatch) -> Result<Job> {
+            let runtime = self.owner.lifecycle.runtime();
+            if by_owner {
+                runtime.dispatch_for_owner(&caller(), request).await
+            } else {
+                runtime.dispatch(request).await
+            }
+        }
+
+        async fn settled(&self, job: Job) -> Completion {
+            tokio::time::timeout(HANG_GUARD, job.wait())
+                .await
+                .expect("the start settles")
+                .expect("local response")
+        }
+
+        /// Every row a local start writes, and the fake agent's own mark.
+        async fn state(&self) -> (Option<Record>, Option<Record>, usize, usize, bool) {
+            let view = self.owner.storage.read(caller()).await.expect("state");
+            let agent = child_request(ORIGINAL_TASK).agent;
+            let runs = Filter::Runs {
+                task: Some(ORIGINAL_TASK.into()),
+                agent: None,
+                finished_since: None,
+            };
+            (
+                view.get(EntityKind::Task, ORIGINAL_TASK)
+                    .await
+                    .expect("task row"),
+                view.get(EntityKind::Agent, &agent)
+                    .await
+                    .expect("agent row"),
+                view.read_leases().await.expect("leases").len(),
+                rows(view.as_ref(), runs).await.expect("runs").len(),
+                self.fixture.root.path().join("r85.starts").exists(),
+            )
+        }
+
+        async fn close(self) {
+            self.owner.lifecycle.shutdown().await;
+            self.fixture.close(self.owner).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn r85_local_starts_of_both_origins_are_refused_and_write_nothing() {
+        for by_owner in [false, true] {
+            let held = held(TaskStatus::Todo, 0).await;
+            let before = held.state().await;
+            assert_eq!((before.2, before.3, before.4), (0, 0, false));
+            for (data, workspaces, low) in [
+                (Reading::Free(SHORT), Reading::Free(AT_FLOOR), true),
+                (Reading::Free(AT_FLOOR), Reading::Free(SHORT), true),
+                (Reading::Denied, Reading::Free(AT_FLOOR), false),
+                (Reading::Free(SHORT), Reading::Denied, false),
+            ] {
+                held.probe.read(data, workspaces);
+                let job = held.start(by_owner, request("one")).await.expect("job");
+                let result = held.settled(job).await;
+                let refused = match result.as_ref() {
+                    Ok(Outcome::Blocked(Blocked::DiskFloor)) => Some(true),
+                    Ok(Outcome::Blocked(Blocked::DiskUnavailable)) => Some(false),
+                    _ => None,
+                };
+                assert_eq!(refused, Some(low), "{by_owner} {result:?}");
+                assert_eq!(held.state().await, before, "a refused start wrote");
+            }
+            // The same key starts once both are at their floor, so no refusal
+            // stored it.
+            held.probe
+                .read(Reading::Free(AT_FLOOR), Reading::Free(AT_FLOOR));
+            let job = held.start(by_owner, request("one")).await.expect("job");
+            let result = held.settled(job).await;
+            assert!(
+                matches!(result.as_ref(), Ok(Outcome::Finished(_))),
+                "{by_owner} {result:?}"
+            );
+            let after = held.state().await;
+            assert_eq!((after.3, after.4), (1, true));
+            assert_ne!(after.0, before.0);
+            held.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn r85_a_spent_retry_budget_is_not_written_under_the_floor() {
+        let held = held(TaskStatus::Retrying, 3).await;
+        let before = held.state().await;
+        held.probe
+            .read(Reading::Free(SHORT), Reading::Free(AT_FLOOR));
+        let job = held.start(false, request("spent")).await.expect("job");
+        let result = held.settled(job).await;
+        assert!(
+            matches!(result.as_ref(), Ok(Outcome::Blocked(Blocked::DiskFloor))),
+            "{result:?}"
+        );
+        assert_eq!(held.state().await, before);
+
+        held.probe
+            .read(Reading::Free(AT_FLOOR), Reading::Free(AT_FLOOR));
+        let job = held.start(false, request("spent")).await.expect("job");
+        let result = held.settled(job).await;
+        assert!(
+            matches!(result.as_ref(), Ok(Outcome::Exhausted(1))),
+            "{result:?}"
+        );
+        assert_ne!(held.state().await.0, before.0);
+        held.close().await;
+    }
+
+    #[tokio::test]
+    async fn r85_a_stored_receipt_and_a_changed_body_precede_the_floor() {
+        for by_owner in [false, true] {
+            let held = held(TaskStatus::Todo, 0).await;
+            let job = held.start(by_owner, request("kept")).await.expect("job");
+            let result = held.settled(job).await;
+            assert!(
+                matches!(result.as_ref(), Ok(Outcome::Finished(_))),
+                "{result:?}"
+            );
+            let started = held.state().await;
+            let samples = held.probe.samples.load(Ordering::SeqCst);
+            held.probe.read(Reading::Free(SHORT), Reading::Denied);
+
+            let job = held.start(by_owner, request("kept")).await.expect("job");
+            let replayed = held.settled(job).await;
+            assert!(
+                matches!(replayed.as_ref(), Ok(Outcome::Replay(Some(_)))),
+                "{replayed:?}"
+            );
+            let changed = Dispatch {
+                explicit: true,
+                ..request("kept")
+            };
+            let conflict = held.start(by_owner, changed).await.map(drop);
+            assert!(
+                matches!(
+                    &conflict,
+                    Err(Error::Start(error)) if matches!(**error, StartError::RequestKeyConflict)
+                ),
+                "{conflict:?}"
+            );
+            assert_eq!(held.probe.samples.load(Ordering::SeqCst), samples);
+            assert_eq!(held.state().await, started);
+            held.close().await;
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        Task,
+        Daemon,
+        Loss,
+    }
+
+    #[tokio::test]
+    async fn r85_a_stop_or_loss_during_a_sample_refuses_without_a_write() {
+        for stop in [Stop::Task, Stop::Daemon, Stop::Loss] {
+            let held = held(TaskStatus::Todo, 0).await;
+            let (controls, _) = e709_controls(&held.owner).await;
+            let before = held.state().await;
+            held.probe.read(Reading::Hung, Reading::Free(AT_FLOOR));
+            let job = held.start(true, request("stopped")).await.expect("job");
+            tokio::time::timeout(HANG_GUARD, held.probe.entered.notified())
+                .await
+                .expect("the sample is waiting");
+            match stop {
+                Stop::Task => {
+                    assert!(held.owner.lifecycle.cancel(ORIGINAL_TASK).await);
+                }
+                Stop::Daemon => {
+                    controls.fences().publish_stop(std::time::Instant::now());
+                }
+                Stop::Loss => {
+                    controls.fences().publish_loss();
+                    controls.fences().publish_stop(std::time::Instant::now());
+                }
+            }
+            let result = held.settled(job).await;
+            let expected = match (stop, result.as_ref()) {
+                (Stop::Task, Ok(Outcome::Cancelled)) => true,
+                (Stop::Daemon, Ok(Outcome::Blocked(Blocked::Controls(refusal)))) => {
+                    *refusal == joined_controls::Refusal::ShuttingDown
+                }
+                (Stop::Loss, Ok(Outcome::Blocked(Blocked::Controls(refusal)))) => {
+                    *refusal == joined_controls::Refusal::OwnershipLost
+                }
+                _ => false,
+            };
+            assert!(expected, "{stop:?} {result:?}");
+            assert_eq!(held.probe.dropped.load(Ordering::SeqCst), 1);
+            assert_eq!(held.state().await, before, "{stop:?} wrote");
+            held.close().await;
+        }
+    }
+}
+
 mod peer_contest {
     use super::*;
     use crate::{
