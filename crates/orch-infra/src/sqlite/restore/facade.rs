@@ -1909,8 +1909,8 @@ mod tests {
         let stated = fs::read(&database).expect("the backup's database");
         change(
             &database,
-            "INSERT INTO project_config(project_id,key,value,revision)
-             VALUES('p','preapproval','true',1)",
+            "INSERT INTO project_config(project_id,key,value,position,revision)
+             VALUES('p','preapproval','true',1,1)",
         );
         let other = fs::read(&database).expect("the other bytes");
         let before = fs::read(fixture.live()).expect("the live database");
