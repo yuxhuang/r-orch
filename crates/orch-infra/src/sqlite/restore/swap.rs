@@ -1,6 +1,11 @@
 //! Switched-off T23 restore swap: R138 step 3 and step 4, forward only. Nothing
 //! calls this.
 //!
+//! [`prepare`] is step 3's checks, which write nothing, and [`swap`] publishes
+//! the marker that they allow and moves the members. An archive import takes the
+//! same checks and publishes a marker of its own through [`archive`], which
+//! moves no member.
+//!
 //! The marker is published whole before anything moves. Then every replaced
 //! member goes to `backups/pre-restore-<time>/`, and only then every staged
 //! member comes to its live name, with both directories synced after each move.
@@ -46,6 +51,8 @@ pub(super) enum Step<'a> {
 
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
+pub(super) mod archive;
+
 /// What the marker keeps of step 1 beside what [`Preconditions`] holds.
 pub(crate) struct Record<'a> {
     /// The backup directory's name. It is shown and never opened.
@@ -74,6 +81,37 @@ pub(super) fn swap_at(
     staged: &Staged,
     gate: Gate<'_>,
 ) -> Result<()> {
+    let Prepared {
+        marker,
+        staging,
+        replaced,
+    } = prepare(data, pre, record, staged)?;
+    let root = data.root();
+    publish(root, &marker, None, gate)?;
+    for (member, _) in MEMBERS.iter().zip(marker.replaced).filter(|(_, r)| *r) {
+        move_member(Phase::Out, member, root, &replaced, gate)?;
+    }
+    for (member, _) in MEMBERS.iter().zip(marker.staged).filter(|(_, s)| *s) {
+        move_member(Phase::In, member, &staging, root, gate)?;
+    }
+    Ok(())
+}
+
+/// What step 3's checks allow: the marker, not yet published, and the two
+/// directories that its members move between.
+struct Prepared {
+    marker: Marker,
+    staging: ConfinedDir,
+    replaced: ConfinedDir,
+}
+
+/// Every check of step 3. It writes nothing.
+fn prepare(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    record: &Record<'_>,
+    staged: &Staged,
+) -> Result<Prepared> {
     pre.established()?;
     let full = pre.kind == Kind::Full;
     let part = |name: &str, start: &str| name.strip_prefix(start).unwrap_or_default().to_owned();
@@ -126,15 +164,11 @@ pub(super) fn swap_at(
         // A kept member is held to its type all the same.
         marker.replaced[index] = present(root, member)? && !kept;
     }
-
-    publish(root, &marker, None, gate)?;
-    for (member, _) in MEMBERS.iter().zip(marker.replaced).filter(|(_, r)| *r) {
-        move_member(Phase::Out, member, root, &replaced, gate)?;
-    }
-    for (member, _) in MEMBERS.iter().zip(marker.staged).filter(|(_, s)| *s) {
-        move_member(Phase::In, member, &staging, root, gate)?;
-    }
-    Ok(())
+    Ok(Prepared {
+        marker,
+        staging,
+        replaced,
+    })
 }
 
 /// Whether anything at all has this name.
@@ -157,8 +191,7 @@ pub(super) fn present(dir: &ConfinedDir, member: &Member) -> Result<bool> {
     }
 }
 
-/// Written under a name of its own, synced and renamed onto the marker's name,
-/// so the marker is absent or whole. Back publication replaces only the
+/// [`publish_whole`] for a plain marker. Back publication replaces only the
 /// admitted bytes. Return the bytes that were published and synced.
 pub(super) fn publish(
     root: &ConfinedDir,
@@ -169,18 +202,31 @@ pub(super) fn publish(
     let bytes = marker.encode()?;
     // What is published is what a reader accepts, the size included.
     Marker::decode(&bytes)?;
+    publish_whole(root, &bytes, gate, || match expected {
+        Some(expected) => recover::verify_marker(root, expected),
+        None => Ok(()),
+    })?;
+    Ok(bytes)
+}
+
+/// R138's whole-file sequence, for a marker of either format: written under a
+/// name of its own, synced and, once `admit` has passed, renamed onto the
+/// marker's name, so the marker is absent or whole.
+fn publish_whole(
+    root: &ConfinedDir,
+    bytes: &[u8],
+    gate: Gate<'_>,
+    admit: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let temporary = format!("{}.tmp-{}", marker::NAME, random_hex());
     gate(Step::WriteMarker)?;
     let mut file = root.create_file(&temporary)?;
-    file.write_all(&bytes)?;
+    file.write_all(bytes)?;
     sync(file.as_fd(), gate)?;
     gate(Step::PublishMarker)?;
-    if let Some(expected) = expected {
-        recover::verify_marker(root, expected)?;
-    }
+    admit()?;
     root.rename(&temporary, root, marker::NAME)?;
-    sync(root.as_fd(), gate)?;
-    Ok(bytes)
+    sync(root.as_fd(), gate)
 }
 
 pub(super) fn move_member(

@@ -1,6 +1,6 @@
 //! The marker of an unfinished archive import (R115 at the R138 boundary):
-//! format 2, a document and a writer of its own. Nothing publishes it, and
-//! archive recovery is not built.
+//! format 2, a document and a writer of its own. Its one writer to the disk is
+//! the swap's archive form, which nothing calls.
 use super::{
     CommonFields, Confirmation, Direction, Marker, is_hex, number, outside_bounds, refused,
 };
