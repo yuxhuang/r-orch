@@ -377,8 +377,9 @@ type Stamp = (String, String, Vec<(String, Lease)>);
 
 /// In one transaction: every lease ended and its run closed, backup stop intents
 /// completed, a new lineage and generation, an archive import's project
-/// directory, and dispatch saved off with a restore origin. Then checks and a
-/// close that leaves no log.
+/// directory, and dispatch saved off with a restore origin. A database-only
+/// restore also clears every blob's unnamed mark and completes its pending blob
+/// deletions. Then checks and a close that leaves no log.
 fn stamp(
     database: &Path,
     now_ms: i64,
@@ -400,6 +401,20 @@ fn stamp(
         "UPDATE intents SET done_at=?1 WHERE kind='process.stop' AND done_at IS NULL",
         [now_ms],
     )?;
+    // A database-only restore keeps the live object files (R124), and the copy
+    // cannot know what was named after it was made. So unnamed days start again
+    // and no deletion decided before is carried out. An object left without a
+    // registration is one that nothing registers, for the sweep to adopt.
+    if full.is_none() {
+        tx.execute(
+            "UPDATE blobs SET unreferenced_since=NULL WHERE unreferenced_since IS NOT NULL",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE intents SET done_at=?1 WHERE kind='blob.delete' AND done_at IS NULL",
+            [now_ms],
+        )?;
+    }
     let lineage: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     let replaced = tx.execute(
         "UPDATE daemon_config SET value=?1, revision=revision+1 WHERE key='lineage'",
@@ -573,6 +588,182 @@ mod tests;
 #[cfg(test)]
 #[path = "restore/preview/reader_limits_tests.rs"]
 mod reader_limits_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod database_only_blob_tests {
+    use super::*;
+    use crate::blob::{BlobAdoption, BlobAdoptionOutcome, BlobAdoptionPass, DiskBlobStore};
+    use crate::sqlite::{
+        BlobDeleteOutcome, BlobRetirement, DeletionExclusion, SqliteStorage, StorageOptions,
+        intents::Intents, submit_blob_delete, test_support,
+    };
+    use orch_core::store::{Caller, Principal, intents::IntentPayload};
+    use rusqlite::params;
+    use std::sync::Arc;
+
+    const DAY_MS: i64 = 86_400_000;
+    /// The mark that the restored copy holds, long before the restore.
+    const MARKED_MS: i64 = 1_000;
+    /// Later than any file written here by more than the seven days of adoption.
+    const RESTORED_MS: i64 = 4_000_000_000_000;
+
+    fn owner() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    /// An older copy of a database beside the live object files: one object is
+    /// registered and marked, the other was retired and waits for its deletion.
+    struct Copied {
+        _temp: tempfile::TempDir,
+        data: Arc<DataDir>,
+        disk: DiskBlobStore,
+        marked: BlobHash,
+        retired: BlobHash,
+        intent: u64,
+    }
+
+    const MARKED: &[u8] = b"registered and marked in the copy";
+
+    impl Copied {
+        fn new() -> Self {
+            let (temp, data) = crate::sqlite::test_data();
+            orch_core::test_support::assert_hermetic(temp.path());
+            let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Full)
+                .expect("open a synthetic database");
+            migrate(&data, &mut conn).expect("initialize the synthetic database");
+            let disk = DiskBlobStore::open(data.root()).expect("open synthetic object store");
+            let marked = disk.put(MARKED).expect("publish invented bytes");
+            let retired = disk
+                .put(b"retired before the copy was made")
+                .expect("publish invented bytes");
+            let tx = conn.transaction().expect("start the seed");
+            tx.execute(
+                "INSERT INTO blobs VALUES('p',?1,?2,'disk',0,?3)",
+                params![marked.to_string(), MARKED.len() as i64, MARKED_MS],
+            )
+            .expect("seed a marked registration");
+            let intent = Intents::new(&tx, &owner())
+                .add_intent(
+                    &IntentPayload::BlobDelete {
+                        hash: retired.to_string(),
+                    },
+                    MARKED_MS,
+                )
+                .expect("seed a pending deletion")
+                .id;
+            tx.commit().expect("commit the seed");
+            drop(conn);
+            Self {
+                _temp: temp,
+                data: Arc::new(data),
+                disk,
+                marked,
+                retired,
+                intent,
+            }
+        }
+
+        /// The mark of the registration and whether the deletion is pending.
+        fn state(&self) -> (Option<i64>, bool) {
+            let conn = Connection::open(self.data.database_path()).expect("open the stamped copy");
+            conn.query_row(
+                "SELECT (SELECT unreferenced_since FROM blobs WHERE sha256=?1),
+                        EXISTS(SELECT 1 FROM intents WHERE id=?2 AND done_at IS NULL)",
+                params![self.marked.to_string(), self.intent as i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the stamped rows")
+        }
+
+        fn open(&self) -> SqliteStorage {
+            let options = StorageOptions {
+                unbounded_read_admission: true,
+                ..StorageOptions::default()
+            };
+            test_support::open(self.data.clone(), options)
+                .expect("open the restored copy")
+                .0
+        }
+    }
+
+    #[tokio::test]
+    async fn database_only_restore_restarts_blob_grace() {
+        let copy = Copied::new();
+        stamp(&copy.data.database_path(), RESTORED_MS, None, None).expect("stamp the restore");
+        assert_eq!(copy.state().0, None);
+        let storage = copy.open();
+        for (now, retired) in [
+            (RESTORED_MS, 0),
+            (RESTORED_MS + 7 * DAY_MS - 1, 0),
+            (RESTORED_MS + 7 * DAY_MS, 1),
+        ] {
+            let page = storage
+                .retire_blob_page(owner(), DeletionExclusion::default(), None, now)
+                .await
+                .expect("retirement");
+            assert_eq!(
+                page,
+                BlobRetirement::Page {
+                    retired,
+                    next: None
+                },
+                "{now}"
+            );
+        }
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn database_only_restore_drops_pending_blob_deletions() {
+        let copy = Copied::new();
+        stamp(&copy.data.database_path(), RESTORED_MS, None, None).expect("stamp the restore");
+        assert!(!copy.state().1);
+        let storage = copy.open();
+        let outcome = submit_blob_delete(&storage, owner(), copy.intent, RESTORED_MS)
+            .expect("submit the restored deletion")
+            .wait()
+            .expect("deletion outcome");
+        assert_eq!(outcome, BlobDeleteOutcome::AlreadyDone);
+        assert!(copy.disk.get(&copy.retired).is_ok(), "the file stays");
+
+        // It is now an object that nothing registers, and is adopted like any other.
+        let mut pass = BlobAdoptionPass::default();
+        let mut outcomes = Vec::new();
+        for _ in 0..16 {
+            match storage
+                .adopt_blob_step(owner(), &mut pass, RESTORED_MS)
+                .await
+                .expect("adoption step")
+            {
+                BlobAdoption::Page { .. } => {}
+                BlobAdoption::Object(outcome) => outcomes.push(outcome),
+                BlobAdoption::Complete { .. } => break,
+            }
+        }
+        assert_eq!(outcomes, [BlobAdoptionOutcome::Adopted]);
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[test]
+    fn full_restore_keeps_marks_and_pending_blob_deletions() {
+        let copy = Copied::new();
+        let text = copy.marked.to_string();
+        // What a full restore checks its registrations against.
+        let files = [Entry {
+            name: "blobs/sha256/invented",
+            size: MARKED.len() as u64,
+            sha256: &text,
+        }];
+        stamp(&copy.data.database_path(), RESTORED_MS, Some(&files), None)
+            .expect("stamp the restore");
+        assert_eq!(copy.state(), (Some(MARKED_MS), true));
+    }
+}
 
 #[cfg(test)]
 mod dispatch_origin_tests {
