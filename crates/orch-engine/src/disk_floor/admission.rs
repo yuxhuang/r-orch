@@ -4,8 +4,7 @@
 //! The caller owns the trusted paths, the probe and what each answer means to
 //! a request. An observation reserves no space and is not kept.
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tokio::time::{Instant, timeout_at};
 
@@ -25,8 +24,8 @@ pub(crate) enum Floor {
 /// the caller can neither admit on this nor report the floor as breached.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unavailable {
-    #[error("disk measurement of {} failed: {source}", .path.display())]
-    Failed { path: PathBuf, source: io::Error },
+    #[error("disk measurement unavailable")]
+    Failed,
     #[error("disk measurement timed out")]
     TimedOut,
 }
@@ -37,9 +36,9 @@ pub(crate) enum Unavailable {
 ///
 /// The first failure ends the attempt, so a short filesystem beside one that
 /// cannot be measured is [`Unavailable`], not [`Floor::Below`], whichever
-/// answers first. Nothing is spawned: returning or dropping this future drops
-/// what is still outstanding. That relies on [`DiskProbe`] yielding while it
-/// waits and stopping its work when dropped.
+/// answers first, provided the deadline has not expired. Returning or
+/// dropping this future discards its private answers. The probe keeps any
+/// outstanding filesystem calls bounded and owned until they return.
 pub(crate) async fn observe(
     probe: &dyn DiskProbe,
     data: &Path,
@@ -47,13 +46,14 @@ pub(crate) async fn observe(
 ) -> Result<Floor, Unavailable> {
     let deadline = Instant::now() + SAMPLE_LIMIT;
     let both = async { tokio::try_join!(measure(probe, data), measure(probe, workspaces)) };
-    let (data, workspaces) = timeout_at(deadline, both)
+    let measured = timeout_at(deadline, both)
         .await
-        .map_err(|_| Unavailable::TimedOut)??;
+        .map_err(|_| Unavailable::TimedOut)?;
     if Instant::now() >= deadline {
         // The timer may observe ready answers and the deadline in the same poll.
         return Err(Unavailable::TimedOut);
     }
+    let (data, workspaces) = measured?;
     Ok(if below_disk_floor(data, workspaces) {
         Floor::Below
     } else {
@@ -62,18 +62,14 @@ pub(crate) async fn observe(
 }
 
 async fn measure(probe: &dyn DiskProbe, path: &Path) -> Result<FilesystemSpace, Unavailable> {
-    probe
-        .space(path)
-        .await
-        .map_err(|source| Unavailable::Failed {
-            path: path.to_owned(),
-            source,
-        })
+    probe.space(path).await.map_err(|_| Unavailable::Failed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io;
+    use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::task::Poll;
@@ -242,12 +238,10 @@ mod tests {
 
             answer(answers[failing].take().expect("unused"), denied());
 
-            let Poll::Ready(Err(Unavailable::Failed { path, source })) = poll!(running.as_mut())
-            else {
+            let Poll::Ready(Err(failure @ Unavailable::Failed)) = poll!(running.as_mut()) else {
                 panic!("a failure must end the attempt at once, side {failing}");
             };
-            assert_eq!(path, Path::new(BOTH[failing]));
-            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(failure.to_string(), "disk measurement unavailable");
             let peer = answers[1 - failing].take().expect("unused");
             assert!(peer.is_closed(), "the outstanding measurement was kept");
         }
@@ -268,8 +262,7 @@ mod tests {
 
                 let observed = running.await;
                 assert!(
-                    matches!(&observed, Err(Unavailable::Failed { path, .. })
-                        if path == Path::new(BOTH[failing])),
+                    matches!(&observed, Err(Unavailable::Failed)),
                     "{first:?} then side {failing} failing gave {observed:?}"
                 );
             }
@@ -310,6 +303,21 @@ mod tests {
         answer(workspaces, Ok(HEALTHY));
 
         assert!(matches!(running.await, Err(Unavailable::TimedOut)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_at_deadline_equality_are_timed_out() {
+        for failing in [false, true] {
+            let probe = Probe::default();
+            let [data, workspaces] = probe.queue_both();
+            let running = begin(&probe).await;
+
+            tokio::time::advance(SAMPLE_LIMIT).await;
+            answer(data, if failing { denied() } else { Ok(HEALTHY) });
+            answer(workspaces, Ok(HEALTHY));
+
+            assert!(matches!(running.await, Err(Unavailable::TimedOut)));
+        }
     }
 
     #[tokio::test]

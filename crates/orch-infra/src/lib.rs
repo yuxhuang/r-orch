@@ -19,6 +19,8 @@ pub mod adapters;
 pub mod blob;
 pub mod clock;
 pub mod data_dir;
+#[cfg(target_os = "linux")]
+pub mod disk_sampler;
 pub mod ids;
 pub mod models;
 pub mod process;

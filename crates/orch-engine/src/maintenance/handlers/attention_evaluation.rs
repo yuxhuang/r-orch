@@ -45,10 +45,11 @@ impl AttentionSubjects {
         let (data, workspaces, dispatch) = futures::join!(
             self.evaluator
                 .disk_floor(DiskSubject::DataDirectory, async || {
-                    self.data.sample(clock).await
+                    self.data.sample(clock, &DiskSubject::DataDirectory).await
                 }),
-            self.evaluator
-                .disk_floor(workspaces, async || { self.workspaces.sample(clock).await }),
+            self.evaluator.disk_floor(workspaces.clone(), async || {
+                self.workspaces.sample(clock, &workspaces).await
+            }),
             self.evaluator.dispatch_off(&self.project, async || {
                 self.waiting.lock().await.sample().await
             }),
