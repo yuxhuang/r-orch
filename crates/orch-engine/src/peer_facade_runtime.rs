@@ -447,9 +447,10 @@ impl PeerRuns {
         self.claim_gated(request, worker, body, None)
     }
     /// [`Self::claim`] under the start controls of `gate`: final admission
-    /// directly before the claims transaction, then the second permission and
-    /// the transport's own ordered acceptance with nothing awaited between. A
-    /// refusal of either after the commit is [`Error::Unsent`].
+    /// before retaining the selected link and entering the claims transaction.
+    /// After the claim, the second permission and the transport's own ordered
+    /// acceptance have nothing awaited between them. Either refusal after the
+    /// commit is [`Error::Unsent`].
     pub(crate) fn claim_gated(
         self: &Arc<Self>,
         request: RemoteSubmit,
@@ -491,7 +492,7 @@ impl PeerRuns {
                 if let Err(refused) = transport.authority.preflight_original(&request) {
                     return Ok(Phase::Claimed(Claimed::Unsendable(refused.to_string())));
                 }
-                // The key is admitted here, before the pin, under both locks,
+                // Mark the key as claiming under both locks,
                 // so a concurrent claim or an earlier attempt excludes it.
                 {
                     let attempted = owner.attempted.lock().unwrap_or_else(|e| e.into_inner());
@@ -500,22 +501,8 @@ impl PeerRuns {
                         return Err(Error::Association);
                     }
                 }
-                if let Err(refused) =
-                    transport
-                        .authority
-                        .pin_selected(&request.alias, &request.exec_key, &worker)
-                {
-                    // Refused before any commit: the key was never sent.
-                    owner
-                        .claiming
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key);
-                    return Ok(Phase::Claimed(Claimed::LinkRefused(refused.to_string())));
-                }
-                let session = owner.authority.session.clone();
-                // Final admission, directly before the claims transaction. A
-                // refusal writes and sends nothing, so the key is released.
+                // Final admission before retaining the link. A refusal leaves
+                // neither a pin nor a claims transaction behind.
                 let start = match gate.map(|gate| gate.launch.admit().map(|start| (start, gate))) {
                     None => None,
                     Some(Ok(admitted)) => Some(admitted),
@@ -528,6 +515,23 @@ impl PeerRuns {
                         return Ok(Phase::Claimed(Claimed::Controlled(refusal)));
                     }
                 };
+                if let Err(refused) =
+                    transport
+                        .authority
+                        .pin_selected(&request.alias, &request.exec_key, &worker)
+                {
+                    if let Some((start, _)) = start {
+                        start.settle(Effect::NotCommitted);
+                        start.end(false);
+                    }
+                    owner
+                        .claiming
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    return Ok(Phase::Claimed(Claimed::LinkRefused(refused.to_string())));
+                }
+                let session = owner.authority.session.clone();
                 let claimed = owner
                     .storage
                     .transaction(owner.caller.clone(), Lane::Claims, move |u| {

@@ -1123,7 +1123,7 @@ impl Continuations {
                     Some(joined_controls::Refusal::OwnershipLost)
                 } else if seen.t0().is_some() {
                     Some(joined_controls::Refusal::ShuttingDown)
-                } else if origin != Origin::Owner && !sample.dispatch_on {
+                } else if origin == Origin::Automatic && !sample.dispatch_on {
                     Some(joined_controls::Refusal::SwitchedOff)
                 } else {
                     None
