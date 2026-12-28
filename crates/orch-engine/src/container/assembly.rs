@@ -5414,7 +5414,9 @@ mod remote_entry {
     /// pending, on the local and the remote public entry.
     mod gate_wait {
         use super::*;
-        use crate::orchestrator::lifecycle_v2::assembly::typed::{Failure, Settled, Start};
+        use crate::orchestrator::lifecycle_v2::assembly::typed::{
+            Core, Failure, Finish, Settled, Start, Store,
+        };
         use orch_core::store::request_keys::{KEY_TTL_MS, RequestScope};
 
         const LOCAL: &str = "local-agent";
@@ -5591,13 +5593,21 @@ mod remote_entry {
             assert_eq!(refused.block_kind(), Some("switched_off"));
             served.assert_nothing_given_out(&before).await;
 
-            // The control: the same wait with dispatch left on starts it.
+            // The control: the same wait with dispatch left on runs it through
+            // to a committed finish.
             served.save(true).await;
             let started = served.start_behind_gate("raced", async {}).await;
-            assert!(!started.blocked() && !started.failed(), "{started:?}");
+            assert_eq!(
+                started.typed(),
+                Settled::Finished(Finish::Committed),
+                "{started:?}"
+            );
             served.runtime.shutdown().await;
         }
 
+        /// The absence of a launch is read from the rows, the lease and the link:
+        /// a replay or a refusal returns ahead of preparation, and no spawn is
+        /// counted here. Retry rows are not compared apart from the task row.
         #[tokio::test]
         async fn a_receipt_committed_during_a_local_wait_outranks_the_refusals() {
             for case @ (stored, obstacle, answer) in CASES {
@@ -5609,7 +5619,9 @@ mod remote_entry {
                 let meanwhile = served.obstruct(stored, obstacle, LOCAL);
                 let got = served.start_behind_gate("waited", meanwhile).await;
                 match answer {
-                    Answer::Replay => assert!(got.replayed(), "{case:?}: {got:?}"),
+                    Answer::Replay => {
+                        assert_eq!(got.replay_receipt(), Some(Some(RUN)), "{case:?}: {got:?}")
+                    }
                     Answer::Conflict => assert_eq!(
                         got.typed(),
                         Settled::Failed(Failure::Start(Start::RequestKeyConflict)),
@@ -5618,15 +5630,15 @@ mod remote_entry {
                     Answer::Refused => {
                         assert_eq!(got.block_kind(), Some("recovery"), "{case:?}: {got:?}")
                     }
-                    Answer::Unknown => assert!(
-                        matches!(
-                            got.typed(),
-                            Settled::Failed(Failure::Start(Start::Store(_)))
-                        ),
-                        "{case:?}: {got:?}"
+                    Answer::Unknown => assert_eq!(
+                        got.typed(),
+                        Settled::Failed(Failure::Start(Start::Store(Store::Backend(
+                            Core::DomainOther("SQLite writer is closed".into())
+                        )))),
+                        "{case:?}"
                     ),
                 }
-                // No claim, retry or launch.
+                // Nothing claimed or given out.
                 served.assert_nothing_given_out(&task).await;
                 assert_eq!(served.local_agent().await, agent, "{case:?}");
                 if obstacle != Obstacle::Cut {
@@ -5660,7 +5672,7 @@ mod remote_entry {
                     Answer::Refused => failed_with("lifecycle stopped or full"),
                     Answer::Unknown => failed_with("SQLite writer is closed"),
                 }
-                // No pin, claim, retry or send.
+                // No pin, claim or send.
                 served.assert_nothing_given_out(&task).await;
                 if obstacle != Obstacle::Cut {
                     served.runtime.inner.lifecycle.hold_claims(false);

@@ -652,8 +652,29 @@ enum Entry<G> {
     Replay(Option<String>),
     /// A fresh key, and the gate refuses new claims.
     Blocked(&'static str),
-    /// A fresh key and the claim gate; the holder may start a claim.
+    /// A fresh key got past the gate, with what the gate gave: the claim gate,
+    /// whose holder may start a claim, or the answer it found there.
     Admitted(G),
+}
+
+/// What the claim gate gives a fresh key.
+trait GateGrant {
+    /// The gate found the request answered and was given back (SR-1).
+    fn answered(&self) -> bool;
+}
+
+impl<T> GateGrant for coordinator::AtGate<T> {
+    fn answered(&self) -> bool {
+        matches!(self, Self::Answered(_))
+    }
+}
+
+/// A test's stand-in gate, which only admits.
+#[cfg(test)]
+impl GateGrant for () {
+    fn answered(&self) -> bool {
+        false
+    }
 }
 
 /// The stored receipt for the request key comes before the claim gate: a
@@ -663,12 +684,13 @@ enum Entry<G> {
 /// `Blocked`. A fresh key stays blocked. Dispatcher authorization comes first
 /// of all; the lookup refuses any other principal. The lookup repeats once
 /// the gate is held so that a same-key request which committed while this one
-/// waited replays before it pins a link; `gate` itself also looks before it
-/// refuses (SR-1), and the claims transaction still repeats the check for the
-/// writer. Each lookup reads the clock itself: a key that expires while this
-/// request waits for the gate is no longer a receipt, and a retained row past
-/// its expiry must not supply a replay or a conflict.
-async fn enter<G>(
+/// waited replays before it pins a link. `gate` itself also looks before it
+/// refuses (SR-1), and an answer it found is final: nothing is asked after it,
+/// since a later lookup could only lose it. The claims transaction still
+/// repeats the check for the writer. Each lookup reads the clock itself: a key
+/// that expires while this request waits for the gate is no longer a receipt,
+/// and a retained row past its expiry must not supply a replay or a conflict.
+async fn enter<G: GateGrant>(
     storage: &dyn Storage,
     receipts: Option<&dyn start::Receipts>,
     caller: &Caller,
@@ -694,6 +716,9 @@ async fn enter<G>(
         Ok(gate) => gate,
         Err(blocked) => return Ok(Entry::Blocked(blocked.as_str())),
     };
+    if gate.answered() {
+        return Ok(Entry::Admitted(gate));
+    }
     Ok(match replay().await? {
         Some(receipt) => Entry::Replay(receipt),
         None => Entry::Admitted(gate),
@@ -810,3 +835,94 @@ fn reserve_remote_start(
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// SR-1: an answer found under the claim gate is not looked up again. The
+/// entry checks only: nothing here dispatches.
+#[cfg(test)]
+mod answered_at_the_gate {
+    use super::{
+        tests::{caller, fixture, full},
+        *,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    /// The committed-snapshot lookup, counted and failing. It is asked only
+    /// once the writer has refused a lookup.
+    #[derive(Default)]
+    struct Unanswering(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl start::Receipts for Unanswering {
+        async fn receipt(
+            &self,
+            _: Caller,
+            _: RequestScope,
+            _: &'static str,
+            _: String,
+            _: i64,
+        ) -> orch_core::store::Result<KeyCheck> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::Unrepresentable)
+        }
+    }
+
+    type Answer = std::result::Result<Option<String>, StartError>;
+
+    /// The entry checks with a gate that gives `granted`. The first lookup
+    /// misses; while the gate is waited for, the writer is cut, so that any
+    /// later lookup asks `receipts` and fails.
+    async fn enter_then_cut(
+        granted: impl std::future::Future<Output = coordinator::AtGate<Answer>>,
+        receipts: &Unanswering,
+    ) -> Result<Entry<coordinator::AtGate<Answer>>> {
+        let f = fixture().await;
+        enter(
+            f.storage.as_ref(),
+            Some(receipts),
+            &caller(),
+            &full("key-a"),
+            &crate::container::held_launch::request_hash(b"body"),
+            &orch_core::test_support::FixedClock::at(1_000),
+            async {
+                let granted = granted.await;
+                f.storage
+                    .set_write_drain_deadline(std::time::Instant::now());
+                Ok(Ok(granted))
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_answer_found_at_the_gate_is_final() {
+        let receipts = Unanswering::default();
+        let replay = async { coordinator::AtGate::Answered(Ok(Some("run_a".to_owned()))) };
+        let entry = enter_then_cut(replay, &receipts).await;
+        assert!(matches!(
+            entry,
+            Ok(Entry::Admitted(coordinator::AtGate::Answered(Ok(Some(run))))) if run == "run_a"
+        ));
+        let conflict = async { coordinator::AtGate::Answered(Err(StartError::RequestKeyConflict)) };
+        let entry = enter_then_cut(conflict, &receipts).await;
+        assert!(matches!(
+            entry,
+            Ok(Entry::Admitted(coordinator::AtGate::Answered(Err(
+                StartError::RequestKeyConflict
+            ))))
+        ));
+        assert_eq!(receipts.0.load(Ordering::SeqCst), 0);
+
+        // The control: a held gate is looked up again, and that lookup fails.
+        let held = async {
+            let serial = Arc::new(tokio::sync::Mutex::new(()));
+            coordinator::AtGate::Held(serial.lock_owned().await)
+        };
+        assert!(matches!(
+            enter_then_cut(held, &receipts).await,
+            Err(Error(coordinator::Error::Start(start)))
+                if matches!(&*start, StartError::Store(error)
+                    if error.to_string().contains("SQLite writer is closed"))
+        ));
+        assert_eq!(receipts.0.load(Ordering::SeqCst), 1);
+    }
+}

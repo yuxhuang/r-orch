@@ -214,7 +214,7 @@ impl Completion {
 
     /// The returned replay receipt, including a replay with no retained result.
     #[cfg(test)]
-    pub(super) fn replay_receipt(&self) -> Option<Option<&str>> {
+    pub(crate) fn replay_receipt(&self) -> Option<Option<&str>> {
         match self.0.as_ref() {
             Ok(coordinator::Outcome::Replay(receipt)) => Some(receipt.as_deref()),
             _ => None,

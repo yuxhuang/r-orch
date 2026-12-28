@@ -1477,7 +1477,8 @@ mod owner {
             .await
             .unwrap();
         // Dispatch on: a new database has no saved state, which is off (R44).
-        // Every caller of this seed expects the owner to serve a dispatch.
+        // A fixture seed only. Callers that dispatch need it served; the setup
+        // is shared with a negative that fails at the link, before any dispatch.
         storage
             .saved_dispatch(caller())
             .expect("the owner may open its own saved switch")
