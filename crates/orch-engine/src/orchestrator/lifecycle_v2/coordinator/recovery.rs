@@ -8,7 +8,7 @@ use orch_core::{
     process::HeldProcessManager,
     store::{
         Caller, Entity, EntityKind, Filter, PageRequest, Revision, Storage, StoreError, UnitOfWork,
-        intents::{Intent, IntentPayload, MAX_ROWS},
+        intents::{Intent, IntentKind, IntentPayload, MAX_ROWS},
         leases::{
             Lease,
             restart::{ExecutionIdentity, PeerReservationState, RestartBinding, RestartSession},
@@ -93,6 +93,13 @@ impl<'a> PendingStarts<'a> {
         }
         if startup {
             owner.note_parked().await;
+            for (task, path) in owner.retained_workspace_paths().await {
+                tracing::warn!(
+                    %task,
+                    workspace = %path.display(),
+                    "pending workspace removal retained (path relative to project root)"
+                );
+            }
             self.replay_stops().await?;
         }
         if finish.claims_allowed() && owner.only_parked_pending().await {
@@ -110,6 +117,9 @@ impl<'a> PendingStarts<'a> {
     /// once; a stop left pending, as unconfirmed or for a run that still holds
     /// its lease, waits for a later restart.
     async fn replay_stops(&self) -> Result<()> {
+        if !IntentKind::ProcessStop.repeats_after_restart() {
+            return Ok(());
+        }
         let mut after = 0;
         loop {
             let page = process_stop::replay_page(
