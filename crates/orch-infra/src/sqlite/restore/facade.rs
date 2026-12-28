@@ -399,6 +399,9 @@ impl Session {
                 replaced_database: 0,
                 backup: 0,
             },
+            // A restore keeps what the backup records, which `check` holds to
+            // this place.
+            project_directory: None,
         };
 
         let show = RefCell::new(show);
@@ -1387,6 +1390,7 @@ mod tests {
                     replaced_database: 0,
                     backup: 0,
                 },
+                project_directory: None,
             };
             let staged = super::super::stage(&data, &pre, NOW).expect("a staged copy");
             let record = swap::Record {

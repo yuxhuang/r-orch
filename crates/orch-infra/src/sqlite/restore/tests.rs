@@ -407,6 +407,7 @@ impl Fixture {
                 replaced_database: 7,
                 backup: 5,
             },
+            project_directory: None,
         };
         adjust(&mut pre);
         stage_at(&self.data, &pre, NOW, name.into(), fsync, probe)
@@ -950,6 +951,7 @@ fn two_stagings_draw_two_scratch_names() {
             replaced_database: 0,
             backup: 0,
         },
+        project_directory: None,
     };
     let first = stage(&fixture.data, &pre, NOW).unwrap();
     let second = stage(&fixture.data, &pre, NOW + 1).unwrap();
