@@ -436,19 +436,35 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
         assert!(jobs.run(Job::SweepBlobs).await.is_err(), "{fault:?}");
         assert!(!left.exists(), "{fault:?}");
         let committed = fault == CommitFault::CommittedUnknown;
-        assert_eq!(rig.marks().len(), if committed { 0 } else { 2 });
-        assert_eq!(rig.pending().await.len(), if committed { 2 } else { 0 });
+        let hashes = vec![format!("{:064x}", 0), format!("{:064x}", 1)];
+        let (marks, pending) = if committed {
+            (Vec::new(), hashes.clone())
+        } else {
+            (vec![Some(T0 - WEEK); 2], Vec::new())
+        };
+        assert_eq!(rig.marks(), marks, "{fault:?}");
+        assert_eq!(rig.pending().await, pending, "{fault:?}");
 
-        assert_eq!(due(&jobs).await, T0 + DAY);
-        assert!(rig.marks().is_empty());
-        let settled = rig.pending().await;
-        assert_eq!(settled.len(), 2, "{fault:?}");
+        // An unknown commit defers retirement until the storage is reopened.
+        assert_eq!(due(&jobs).await, T0 + RETRY, "{fault:?}");
+        assert_eq!(rig.marks(), marks, "{fault:?}");
+        assert_eq!(rig.pending().await, pending, "{fault:?}");
+        drop(sweeper);
+
+        // Reopened, a page that rolled back is retired, and one that committed
+        // gets no second intent.
+        let rig = rig.restart().await;
+        let sweeper = rig.sweeper();
+        assert_eq!(due(&rig.jobs(&sweeper)).await, T0 + DAY, "{fault:?}");
+        assert!(rig.marks().is_empty(), "{fault:?}");
+        assert_eq!(rig.pending().await, hashes, "{fault:?}");
         drop(sweeper);
 
         let rig = rig.restart().await;
         let sweeper = rig.sweeper();
-        assert_eq!(due(&rig.jobs(&sweeper)).await, T0 + DAY);
-        assert_eq!(rig.pending().await, settled);
+        assert_eq!(due(&rig.jobs(&sweeper)).await, T0 + DAY, "{fault:?}");
+        assert!(rig.marks().is_empty(), "{fault:?}");
+        assert_eq!(rig.pending().await, hashes, "{fault:?}");
     }
 }
 

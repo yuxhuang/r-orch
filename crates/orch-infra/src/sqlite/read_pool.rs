@@ -148,6 +148,9 @@ impl<'a> ReadPool<'a> {
         read: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut lease = self.acquire(deadline)?;
+        // A pinned snapshot retains no file bytes (issue 135): hold from before the pin, on
+        // this thread, until the transaction has ended.
+        let _reading = super::blob_delete::ObjectLock::hold_of(self.data)?;
         let observed = self.state.fatal_observations();
         let result = (|| {
             if lease.connection.is_none() {
@@ -187,6 +190,8 @@ impl<'a> ReadPool<'a> {
                 .expect("read slot opened")
                 .transaction()?;
             let registration = self.active.register(&transaction, expired.clone());
+            #[cfg(test)]
+            self.active.pause_pinned_reader(&transaction)?;
             let result = read(&transaction);
             if registration.finish() {
                 // Preserve any raw error before the typed retirement result.

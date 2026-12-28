@@ -4,7 +4,7 @@ use super::*;
 use crate::blob::{BlobReferences, DiskBlobStore};
 use crate::data_dir::DataDir;
 use crate::sqlite::{
-    ConnectionRole, Synchronous, Writer, migrations::migrate, open_connection, test_data,
+    ConnectionRole, Lane, Synchronous, Writer, migrations::migrate, open_connection, test_data,
 };
 use orch_core::store::Principal;
 use orch_core::store::intents::DONE_RETENTION_MS;
@@ -191,18 +191,15 @@ impl Fixture {
         .unwrap()
     }
 
-    fn submit_delete<S>(
+    fn submit_delete(
         &self,
         writer: &WriterHandle,
-        blobs: Arc<S>,
+        blobs: Arc<DiskBlobStore>,
         exclusion: &DeletionExclusion,
         project: &str,
         intent: u64,
-    ) -> WriteReceipt<BlobDeleteOutcome>
-    where
-        S: BlobStore<Hash = BlobHash, Error = BlobError> + 'static,
-    {
-        submit_blob_delete(
+    ) -> WriteReceipt<BlobDeleteOutcome> {
+        submit_blob_delete_for_test(
             writer,
             blobs,
             exclusion.clone(),
@@ -270,29 +267,6 @@ impl Fixture {
                 .unwrap(),
             Some(self.bytes.clone())
         );
-    }
-}
-
-type Remove =
-    dyn Fn(&DiskBlobStore, &BlobHash) -> std::result::Result<bool, BlobError> + Send + Sync;
-
-/// The real disk store with one step around its unlink.
-struct Hooked {
-    disk: Arc<DiskBlobStore>,
-    remove: Box<Remove>,
-}
-
-impl BlobStore for Hooked {
-    type Hash = BlobHash;
-    type Error = BlobError;
-    fn put(&self, bytes: &[u8]) -> std::result::Result<BlobHash, BlobError> {
-        self.disk.put(bytes)
-    }
-    fn get(&self, hash: &BlobHash) -> std::result::Result<Vec<u8>, BlobError> {
-        self.disk.get(hash)
-    }
-    fn remove(&self, hash: &BlobHash) -> std::result::Result<bool, BlobError> {
-        (self.remove)(&self.disk, hash)
     }
 }
 
@@ -519,15 +493,20 @@ fn a_removal_that_fails_or_is_interrupted_leaves_the_intent_pending() {
         f.with_writer(|writer| {
             let intent = f.pending_delete(&writer);
             // With the unlink done, the error stands for a stop before the commit.
-            let broken = Arc::new(Hooked {
-                disk: f.disk.clone(),
-                remove: Box::new(move |disk, hash| {
-                    if unlinked_first {
-                        disk.remove(hash)?;
-                    }
-                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
-                }),
-            });
+            let broken = Arc::new(
+                DiskBlobStore::with_remove_hooks(
+                    f.data.root(),
+                    move || {
+                        if unlinked_first {
+                            Ok(())
+                        } else {
+                            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+                        }
+                    },
+                    unlinked_first,
+                )
+                .expect("disk store with a removal failure"),
+            );
             let failed = f
                 .submit_delete(&writer, broken, &DeletionExclusion::default(), OLD, intent)
                 .wait();
@@ -621,15 +600,22 @@ fn neither_a_registration_nor_a_hold_enters_between_the_recheck_and_the_unlink()
         let (entered, at_unlink) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let released = Mutex::new(released);
-        let paused = Arc::new(Hooked {
-            disk: f.disk.clone(),
-            remove: Box::new(move |disk, hash| {
-                entered.send(()).unwrap();
-                // A failed assertion drops the sender, so this cannot hang the test.
-                let _ = released.lock().unwrap().recv_timeout(PATIENCE);
-                disk.remove(hash)
-            }),
-        });
+        let paused = Arc::new(
+            DiskBlobStore::with_remove_hooks(
+                f.data.root(),
+                move || {
+                    entered.send(()).expect("the test waits for the unlink");
+                    // A failed assertion drops the sender, so this cannot hang the test.
+                    let _ = released
+                        .lock()
+                        .expect("release lock")
+                        .recv_timeout(PATIENCE);
+                    Ok(())
+                },
+                false,
+            )
+            .expect("disk store with a paused unlink"),
+        );
         let exclusion = DeletionExclusion::default();
         let deletion = f.submit_delete(&writer, paused, &exclusion, OLD, intent);
         at_unlink.recv_timeout(PATIENCE).unwrap();
@@ -650,6 +636,14 @@ fn neither_a_registration_nor_a_hold_enters_between_the_recheck_and_the_unlink()
             exclusion.0.try_lock(),
             Err(TryLockError::WouldBlock)
         ));
+        assert_eq!(
+            f.data
+                .root()
+                .lock(nix::fcntl::FlockArg::LockSharedNonblock)
+                .expect_err("no holder enters during the unlink")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         f.assert_file_whole();
 
         release.send(()).unwrap();
