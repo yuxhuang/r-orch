@@ -139,7 +139,8 @@ pub(crate) struct Intake {
     before_claim: Mutex<Option<Pause>>,
 }
 
-/// Reports arrival, then waits for the test.
+/// Reports that a whole first frame has been read, then waits for the test
+/// before the claim.
 #[cfg(test)]
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
@@ -271,7 +272,8 @@ impl Intake {
             ) => line,
         };
         #[cfg(test)]
-        self.pause_before_claim().await;
+        self.pause_before_claim(matches!(line, Ok(Ok(Some(_)))))
+            .await;
         // A whole frame and an eviction are decided by the same mutex:
         // whichever takes the place first wins.
         if lock(&self.state).places.remove(&id).is_none() {
@@ -476,8 +478,22 @@ impl Intake {
         })
     }
 
+    /// Holds the next whole first frame, read and not yet claimed: the receiver
+    /// says that it has been read, and the sender lets the claim happen.
     #[cfg(test)]
-    async fn pause_before_claim(&self) {
+    pub(crate) fn pause_before_next_claim(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, arrival) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *lock(&self.before_claim) = Some((arrived, resumed));
+        (arrival, resume)
+    }
+
+    #[cfg(test)]
+    async fn pause_before_claim(&self, whole_frame: bool) {
+        // A read that failed or timed out leaves the pause for a later frame.
+        if !whole_frame {
+            return;
+        }
         let pause = lock(&self.before_claim).take();
         if let Some((arrived, resume)) = pause {
             arrived.send(()).expect("the test waits to arrive");
@@ -863,6 +879,29 @@ mod tests {
         resume.send(()).expect("the intake waits");
         assert!(rest(&mut stop).await.is_empty());
         assert_eq!(composer.admissions(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_whole_first_frame_pauses_before_the_claim() {
+        let (intake, composer) = intake();
+        let (mut arrival, resume) = intake.pause_before_next_claim();
+        let mut timed_out = connect(&intake);
+        assert_eq!(
+            reject_code(reply(&mut timed_out).await),
+            RejectCode::HandshakeFailed,
+            "a first frame that timed out is refused without a pause"
+        );
+        assert!(arrival.try_recv().is_err(), "no frame was read");
+
+        let _stop = hello(&intake, stop_hello(PROJECT)).await;
+        timeout(BOUND, arrival)
+            .await
+            .expect("the frame is read")
+            .expect("the hook reports");
+        assert_eq!(composer.admissions(), 0, "held before the claim");
+        resume.send(()).expect("the intake waits");
+        settle().await;
+        assert_eq!(composer.admissions(), 1);
     }
 
     #[tokio::test(start_paused = true)]

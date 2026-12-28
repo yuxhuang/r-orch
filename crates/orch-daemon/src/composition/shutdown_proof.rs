@@ -558,9 +558,10 @@ async fn ended(events: &mut NativeEvents) -> bool {
     }
 }
 
-/// The stop is at the transport join: the owner is not sealed, so its
-/// settlement has not begun, and both locks are held. Only settlement seals the
-/// owner today. A seal at Stop admission (6.5) replaces the two stream checks.
+/// The stop is at the transport join: the owner's settlement has not begun, so
+/// its event stream has not ended, and both locks are held. The seal of Stop
+/// admission closes claims and sets the writer's cutoff, and leaves the stream
+/// open.
 async fn assert_at_transport_join(
     fixture: &Invented,
     control: &StopControl,
@@ -573,7 +574,7 @@ async fn assert_at_transport_join(
     );
     assert!(
         !ended(events).await,
-        "the owner was sealed under a held transport join"
+        "the owner was settled under a held transport join"
     );
     assert!(
         fixture.socket_present(),
@@ -588,7 +589,7 @@ async fn assert_sealed(mut events: NativeEvents) {
 }
 
 #[tokio::test]
-async fn a_wait_cancelled_on_a_held_transport_join_leaves_the_owner_unsealed_until_release() {
+async fn a_wait_cancelled_on_a_held_transport_join_leaves_the_owner_unsettled_until_release() {
     let fixture = Invented::new();
     let legacy_before = fixture.legacy_lock();
     let (mut startup, mut events, facade) =
@@ -619,7 +620,7 @@ async fn a_wait_cancelled_on_a_held_transport_join_leaves_the_owner_unsealed_unt
 }
 
 #[tokio::test]
-async fn a_dropped_startup_still_joins_the_held_transport_before_it_seals_the_owner() {
+async fn a_dropped_startup_still_joins_the_held_transport_before_it_settles_the_owner() {
     let fixture = Invented::new();
     let legacy_before = fixture.legacy_lock();
     let (startup, mut events, facade) =
