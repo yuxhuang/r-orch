@@ -744,6 +744,7 @@ const SITES: &[(&str, &[&str])] = &[
             CRATE_ROOT,
             // The private, uncalled T24 composer and its inline proofs.
             "orch-daemon/src/composition.rs",
+            "orch-daemon/src/composition/shutdown_proof.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/agent.rs",
