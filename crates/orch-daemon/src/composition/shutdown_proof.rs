@@ -143,6 +143,7 @@ impl Invented {
                 euid: nix::unistd::geteuid().as_raw(),
             },
             serve: Box::new(|_: &NativeRuntime| None),
+            dispatch: None,
         }
     }
 
@@ -282,7 +283,7 @@ where
         listener,
         front,
         NoSignals,
-        || Ok(()),
+        |_| Ok(()),
         build,
     )
 }

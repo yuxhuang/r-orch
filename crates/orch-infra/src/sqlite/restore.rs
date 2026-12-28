@@ -377,8 +377,8 @@ type Stamp = (String, String, Vec<(String, Lease)>);
 
 /// In one transaction: every lease ended and its run closed, backup stop intents
 /// completed, a new lineage and generation, an archive import's project
-/// directory, and dispatch saved off. Then checks and a close that leaves no
-/// log.
+/// directory, and dispatch saved off with a restore origin. Then checks and a
+/// close that leaves no log.
 fn stamp(
     database: &Path,
     now_ms: i64,
@@ -415,7 +415,7 @@ fn stamp(
         [&generation],
     )?;
     confirm::bind_archive_destination(&tx, project_directory)?;
-    super::storage::save_dispatch_off(&tx)?;
+    super::storage::save_dispatch_off(&tx, Some("restore"))?;
     if tx
         .prepare("SELECT 1 FROM intents WHERE kind='process.stop' AND done_at IS NULL")?
         .exists([])?
@@ -573,3 +573,60 @@ mod tests;
 #[cfg(test)]
 #[path = "restore/preview/reader_limits_tests.rs"]
 mod reader_limits_tests;
+
+#[cfg(test)]
+mod dispatch_origin_tests {
+    use super::*;
+
+    #[test]
+    fn restore_stamp_commits_the_pair_with_lineage_or_rolls_it_all_back() {
+        let (temp, data) = crate::sqlite::test_data();
+        orch_core::test_support::assert_hermetic(temp.path());
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Full)
+            .expect("open a synthetic staged database");
+        migrate(&data, &mut conn).expect("initialize the synthetic database");
+        conn.execute_batch(
+            "INSERT INTO daemon_config VALUES('dispatch', 'on', 1);
+             CREATE TRIGGER refuse_restore_reason BEFORE INSERT ON daemon_config
+             WHEN NEW.key = 'dispatch-reason' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;",
+        )
+        .expect("seed a switch and a restore failure");
+        let rows = |conn: &Connection| {
+            conn.prepare("SELECT key, value, revision FROM daemon_config ORDER BY key")
+                .expect("prepare raw state readback")
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })
+                .expect("read all daemon settings")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("decode all daemon settings")
+        };
+        let before = rows(&conn);
+        drop(conn);
+        let path = data.database_path();
+        let error = stamp(&path, 1, None, None).expect_err("the origin write must fail");
+        assert!(error.to_string().contains("synthetic failure"), "{error}");
+        let conn = Connection::open(&path).expect("reopen after rollback");
+        assert_eq!(rows(&conn), before);
+        conn.execute_batch("DROP TRIGGER refuse_restore_reason")
+            .expect("remove synthetic failure");
+        drop(conn);
+
+        let (lineage, generation, _) = stamp(&path, 1, None, None).expect("stamp the restore");
+        let conn = Connection::open(&path).expect("reopen the stamped database");
+        let after = rows(&conn);
+        assert_eq!(after.len(), before.len() + 2);
+        for row in [
+            ("dispatch".to_owned(), "off".to_owned(), 2),
+            ("dispatch-reason".to_owned(), "restore".to_owned(), 1),
+            ("generation".to_owned(), generation, 1),
+            ("lineage".to_owned(), lineage, 2),
+        ] {
+            assert!(after.contains(&row), "{row:?}");
+        }
+    }
+}

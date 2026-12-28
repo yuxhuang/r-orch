@@ -734,6 +734,8 @@ const SITES: &[(&str, &[&str])] = &[
             ASSEMBLY,
             // The inactive attachment read of the runtime, an `impl` block.
             "orch-engine/src/container/assembly/attachment_read.rs",
+            // The inactive startup dispatch decision, an `impl` block (R44).
+            "orch-engine/src/container/assembly/saved_dispatch.rs",
             "orch-engine/src/container/assembly/settings.rs",
             "orch-engine/src/container/assembly/timers.rs",
             "orch-engine/src/container/assembly/task_cancel.rs",

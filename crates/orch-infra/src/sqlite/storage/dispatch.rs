@@ -1,5 +1,6 @@
 //! The saved dispatch state (R44), the `dispatch` row of `daemon_config`, whose
-//! value is the text `on` or `off`. The daemon's dispatch binding is inactive.
+//! value is the text `on` or `off`. The optional `dispatch-reason` row records
+//! why it was turned off. The daemon's dispatch binding is inactive.
 //!
 //! The row is daemon-wide, and no diagnostic view shows it (R74). The policy
 //! that decides what to save is the engine's `maintenance::dispatch`.
@@ -9,6 +10,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use std::sync::OnceLock;
 
 const KEY: &str = "dispatch";
+const REASON_KEY: &str = "dispatch-reason";
 
 /// The bytes of the longest canonical value, `off`.
 const VALUE_BYTES: i64 = 3;
@@ -24,12 +26,29 @@ struct Row {
     enabled: bool,
 }
 
-/// What one save found and what it leaves. They are equal when the state was
-/// already stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OriginRow {
+    reason: &'static str,
+    revision: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct State {
+    switch: Row,
+    origin: Option<OriginRow>,
+}
+
+#[derive(Clone, Copy)]
+enum OriginChange {
+    Preserve,
+    Set(Option<&'static str>),
+}
+
+/// What one save found and what it leaves, including the optional origin.
 #[derive(Debug, Clone, Copy)]
 struct Change {
-    before: Option<Row>,
-    after: Row,
+    before: Option<State>,
+    after: State,
 }
 
 /// The read-back of one save after an unknown COMMIT.
@@ -83,16 +102,26 @@ impl SavedDispatchStore {
     /// Whether dispatch was saved as on. `None` only when no state was ever
     /// saved: a damaged row is an error.
     pub async fn load(&self) -> store::Result<Option<bool>> {
+        Ok(self.load_with_origin().await?.map(|(enabled, _)| enabled))
+    }
+
+    /// Load the switch and its optional canonical import or restore origin
+    /// from the same snapshot.
+    pub async fn load_with_origin(&self) -> store::Result<Option<(bool, Option<&'static str>)>> {
         self.storage
             .snapshot(self.caller.clone())
             .await?
-            .call(|view| Ok(read(view.tx)?.map(|row| row.enabled)))
+            .call(|view| {
+                Ok(read(view.tx)?
+                    .map(|state| (state.switch.enabled, state.origin.map(|row| row.reason))))
+            })
             .await
     }
 
     /// Replace the saved state in one settled Maintenance transaction. A first
     /// save stores revision 1 and the other state increments it. The state
-    /// already stored is written again at its revision.
+    /// already stored is written again at its revision. An explicit save clears
+    /// the origin even when the switch value is unchanged.
     ///
     /// The COMMIT syncs the log whatever `synchronous` is configured, and open
     /// readers do not hold it back.
@@ -100,6 +129,16 @@ impl SavedDispatchStore {
     /// An error does not prove that nothing was stored: load again, or save the
     /// same state again.
     pub async fn save(&self, enabled: bool) -> store::Result<()> {
+        self.save_with_origin(enabled, OriginChange::Set(None))
+            .await
+    }
+
+    /// Durably settle an automatic startup choice without clearing its origin.
+    pub async fn save_for_start(&self, enabled: bool) -> store::Result<()> {
+        self.save_with_origin(enabled, OriginChange::Preserve).await
+    }
+
+    async fn save_with_origin(&self, enabled: bool, origin: OriginChange) -> store::Result<()> {
         let change = Arc::new(OnceLock::new());
         let staged = change.clone();
         let (result, _) = self
@@ -109,7 +148,7 @@ impl SavedDispatchStore {
                 store::Lane::Maintenance,
                 Box::new(move |unit| {
                     // The writer runs a unit once, so nothing is staged twice.
-                    let _ = staged.set(unit.replace_dispatch(enabled)?);
+                    let _ = staged.set(unit.replace_dispatch(enabled, origin)?);
                     Ok(())
                 }),
                 Arc::new(DispatchEvidence { change }),
@@ -121,14 +160,9 @@ impl SavedDispatchStore {
 
 impl Unit<'_, '_> {
     /// Damage and an exhausted revision refuse the replacement and keep the row.
-    fn replace_dispatch(&mut self, enabled: bool) -> store::Result<Change> {
+    fn replace_dispatch(&mut self, enabled: bool, origin: OriginChange) -> store::Result<Change> {
         port(self.ensure_committable())?;
-        let result = replace(self.tx, enabled).and_then(|change| {
-            if change.before == Some(change.after) {
-                rewrite(self.tx, change.after)?;
-            }
-            Ok(change)
-        });
+        let result = replace(self.tx, enabled, origin, true);
         self.observed(result)
     }
 }
@@ -145,59 +179,132 @@ fn rewrite(tx: &Transaction<'_>, row: Row) -> Result<()> {
     Ok(())
 }
 
-/// Persist the R44 reset inside the caller's completion transaction.
-pub(in crate::sqlite) fn save_dispatch_off(tx: &Transaction<'_>) -> Result<()> {
-    let change = replace(tx, false)?;
-    if change.before != Some(change.after) && read(tx)? != Some(change.after) {
-        return Err(backend("dispatch reset did not persist in the transaction").into());
-    }
+/// Persist an R44 reset inside the caller's completion transaction. Import and
+/// restore supply their origin. A migration keeps any existing origin.
+pub(in crate::sqlite) fn save_dispatch_off(
+    tx: &Transaction<'_>,
+    reason: Option<&'static str>,
+) -> Result<()> {
+    let origin = match reason {
+        Some(reason) => OriginChange::Set(Some(canonical_origin(reason)?)),
+        None => OriginChange::Preserve,
+    };
+    replace(tx, false, origin, false)?;
     Ok(())
 }
 
-fn replace(tx: &Transaction<'_>, enabled: bool) -> Result<Change> {
+fn replace(
+    tx: &Transaction<'_>,
+    enabled: bool,
+    origin: OriginChange,
+    sync_equal: bool,
+) -> Result<Change> {
     let before = read(tx)?;
-    if let Some(row) = before
-        && row.enabled == enabled
-    {
-        return Ok(Change { before, after: row });
-    }
-    let revision = match before {
-        None => 1,
-        Some(row) => row
-            .revision
-            .checked_add(1)
-            .ok_or(SqliteError::Store(StoreError::CounterExhausted))?,
+    let prior_switch = before.map(|state| state.switch);
+    let switch = match prior_switch {
+        Some(row) if row.enabled == enabled => {
+            if sync_equal {
+                rewrite(tx, row)?;
+            }
+            row
+        }
+        previous => {
+            let revision = next_revision(previous.map(|row| row.revision))?;
+            write_row(tx, KEY, encode(enabled), revision)?;
+            Row { revision, enabled }
+        }
     };
+
+    let prior_origin = before.and_then(|state| state.origin);
+    let reason = match origin {
+        OriginChange::Preserve => prior_origin.map(|row| row.reason),
+        OriginChange::Set(reason) => reason,
+    };
+    let origin = match (prior_origin, reason) {
+        (Some(row), Some(reason)) if row.reason == reason => Some(row),
+        (previous, Some(reason)) => {
+            let revision = next_revision(previous.map(|row| row.revision))?;
+            write_row(tx, REASON_KEY, reason, revision)?;
+            Some(OriginRow { reason, revision })
+        }
+        (Some(_), None) => {
+            tx.execute("DELETE FROM daemon_config WHERE key = ?1", [REASON_KEY])?;
+            None
+        }
+        (None, None) => None,
+    };
+    let after = State { switch, origin };
+    if read(tx)? != Some(after) {
+        return Err(backend("dispatch state did not persist in the transaction").into());
+    }
+    Ok(Change { before, after })
+}
+
+fn next_revision(previous: Option<i64>) -> Result<i64> {
+    previous
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or(SqliteError::Store(StoreError::CounterExhausted))
+}
+
+fn write_row(tx: &Transaction<'_>, key: &str, value: &str, revision: i64) -> Result<()> {
     tx.execute(
         "INSERT INTO daemon_config(key, value, revision) VALUES(?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, revision = excluded.revision",
-        params![KEY, encode(enabled), revision],
+        params![key, value, revision],
     )?;
-    Ok(Change {
-        before,
-        after: Row { revision, enabled },
-    })
+    Ok(())
 }
 
-/// `None` only when the row is absent. Anything but `on` or `off` at a positive
-/// revision is damage.
-fn read(tx: &Transaction<'_>) -> Result<Option<Row>> {
-    let stored = tx
+fn canonical_origin(value: &str) -> Result<&'static str> {
+    match value {
+        "import" => Ok("import"),
+        "restore" => Ok("restore"),
+        _ => Err(backend("damaged saved dispatch origin").into()),
+    }
+}
+
+fn read_value(
+    tx: &Transaction<'_>,
+    key: &str,
+    max_bytes: i64,
+) -> Result<Option<(Option<String>, i64)>> {
+    Ok(tx
         .query_row(
             "SELECT CASE WHEN octet_length(value) <= ?2 THEN value END, revision
                FROM daemon_config WHERE key = ?1",
-            params![KEY, VALUE_BYTES],
-            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
+            params![key, max_bytes],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
-    let Some((value, revision)) = stored else {
-        return Ok(None);
+        .optional()?)
+}
+
+/// Both keys are read in one transaction. An origin requires a saved off
+/// switch. A legacy switch with no origin remains a valid saved state.
+fn read(tx: &Transaction<'_>) -> Result<Option<State>> {
+    let switch = match read_value(tx, KEY, VALUE_BYTES)? {
+        None => None,
+        Some((value, revision)) => {
+            let enabled = match (value.as_deref(), revision) {
+                (Some("on"), 1..) => true,
+                (Some("off"), 1..) => false,
+                _ => return Err(backend("damaged saved dispatch state").into()),
+            };
+            Some(Row { revision, enabled })
+        }
     };
-    value
-        .and_then(|text| [false, true].into_iter().find(|&on| encode(on) == text))
-        .filter(|_| revision >= 1)
-        .map(|enabled| Some(Row { revision, enabled }))
-        .ok_or_else(|| SqliteError::Store(backend("damaged saved dispatch state")))
+    let origin = match read_value(tx, REASON_KEY, 7)? {
+        None => None,
+        Some((Some(value), revision)) if revision >= 1 => Some(OriginRow {
+            reason: canonical_origin(&value)?,
+            revision,
+        }),
+        _ => return Err(backend("damaged saved dispatch origin").into()),
+    };
+    if origin.is_some() && !matches!(switch, Some(Row { enabled: false, .. })) {
+        return Err(backend("saved dispatch origin requires dispatch off").into());
+    }
+    Ok(switch.map(|switch| State { switch, origin }))
 }
 
 #[cfg(test)]
@@ -335,6 +442,105 @@ mod tests {
             fixture.saved.save(enabled).await.unwrap();
             assert_eq!(fixture.row(), stored(value, revision));
             assert_eq!(fixture.saved.load().await.unwrap(), Some(enabled));
+        }
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn equal_explicit_save_reconciles_origin_removal() {
+        use CommitFault::{CommittedUnknown, RolledBackUnknown};
+        for (fault, commits) in [(CommittedUnknown, true), (RolledBackUnknown, false)] {
+            let fixture = fixture();
+            orch_core::test_support::assert_hermetic(fixture._temp.path());
+            {
+                let mut conn = fixture.raw();
+                let tx = conn.transaction().expect("begin synthetic import reset");
+                save_dispatch_off(&tx, Some("import")).expect("write the pair");
+                tx.commit().expect("commit the import reset");
+            }
+            fixture
+                .saved
+                .save_for_start(false)
+                .await
+                .expect("settle startup");
+            assert_eq!(
+                fixture
+                    .saved
+                    .load_with_origin()
+                    .await
+                    .expect("load imported state"),
+                Some((false, Some("import")))
+            );
+            fixture
+                .control
+                .arm(fault)
+                .expect("inject an uncertain commit");
+            let saved = await_test_result(
+                &fixture.storage,
+                "an equal save with origin removal",
+                fixture.saved.save(false),
+            )
+            .await;
+            assert_eq!(saved.is_ok(), commits, "{saved:?}");
+            assert_eq!(fixture.row(), stored("off", 1));
+            assert_eq!(
+                fixture
+                    .saved
+                    .load_with_origin()
+                    .await
+                    .expect("load settled pair"),
+                Some((false, if commits { None } else { Some("import") }))
+            );
+            fixture.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn damages_in_dispatch_origin_refuse_reads_and_saves() {
+        let fixture = fixture();
+        orch_core::test_support::assert_hermetic(fixture._temp.path());
+        for (switch, reason, revision) in [
+            (Some("off"), "unknown", 1),
+            (Some("off"), "RESTORE", 1),
+            (Some("off"), "restore", 0),
+            (Some("off"), "restore ", 1),
+            (Some("on"), "import", 1),
+            (None, "restore", 1),
+        ] {
+            let conn = fixture.raw();
+            conn.execute("DELETE FROM daemon_config WHERE key = ?1", [KEY])
+                .expect("remove the previous synthetic switch");
+            if let Some(value) = switch {
+                fixture.put(value, 1);
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO daemon_config(key, value, revision) VALUES(?1, ?2, ?3)",
+                params![REASON_KEY, reason, revision],
+            )
+            .expect("inject a malformed pair");
+            for error in [
+                fixture
+                    .saved
+                    .load()
+                    .await
+                    .expect_err("refuse a damaged load"),
+                fixture
+                    .saved
+                    .save(false)
+                    .await
+                    .expect_err("refuse a damaged save"),
+            ] {
+                assert!(error.to_string().contains("dispatch origin"), "{error}");
+            }
+            let retained: (String, i64) = conn
+                .query_row(
+                    "SELECT value, revision FROM daemon_config WHERE key = ?1",
+                    [REASON_KEY],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("read the unchanged raw origin");
+            assert_eq!(retained, (reason.into(), revision));
+            assert_eq!(fixture.row(), switch.and_then(|value| stored(value, 1)));
         }
         fixture.close().await;
     }
