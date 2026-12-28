@@ -6,6 +6,7 @@
 //! again as the process they kill.
 #![cfg(target_os = "linux")]
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -14,15 +15,21 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use orch_core::RunUsage;
 use orch_core::process::HeldProcessManager;
+use orch_core::store::events::EventGap;
+use orch_core::store::finish::{ProjectTotals, RunResult};
 use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::restart::RestartSession;
-use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
+use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt, StoreError,
 };
-use orch_domain::{Agent, AgentStatus, Run, RunStatus, Task, TaskStatus};
+use orch_domain::{
+    Agent, AgentStats, AgentStatus, Run, RunStatus, Task, TaskProof, TaskStatus, TokenUsage,
+};
 use orch_engine::container::{EngineSeams, NativeRuntime, NativeShutdown, NativeStop};
+use orch_infra::data_dir::spool::{FinishPolicy, FinishRecordV2, FinishSpool, FinishUsage};
 use orch_infra::data_dir::{DataDir, DataDirError, Holder, LegacyGuard, LockKind};
 use orch_infra::process::EnvSnapshot;
 use orch_infra::process::gate::SpawnWork;
@@ -110,6 +117,25 @@ const SECOND: Claim = Claim {
     task: "tsk_whole_second",
     agent: "agt_whole_second",
     run: "run_whole_second",
+};
+
+/// What the parked finish of the spool case says happened. Recovery can only
+/// cancel a run, so success and these values can only come from that record.
+const PARKED_AT: &str = "2026-01-01T00:01:00.000Z";
+const PARKED_SUMMARY: &str = "invented parked summary";
+const PARKED_RUNTIME_MS: u64 = 1_500;
+const PARKED_TOKENS: TokenUsage = TokenUsage {
+    input: 7,
+    output: 5,
+    reasoning: 0,
+    total: 12,
+    cache_read: 0,
+    cache_write: 0,
+};
+/// Output lines that the parked finish knows were never stored.
+const PARKED_LOSS: EventGap = EventGap {
+    after_seq: 0,
+    dropped: 3,
 };
 
 fn caller() -> Caller {
@@ -507,6 +533,185 @@ impl Project {
         inspection.close().await;
     }
 
+    /// Store a claimed run in progress: its lease, the run bound to the
+    /// claim's epoch, and the task and agent that point at each other. Only a
+    /// run bound this way takes a parked finish; the rows of `leave_running`
+    /// are refused it and closed by recovery.
+    async fn leave_claimed(&self, claim: Claim) -> Lease {
+        let workspace = self.dir().display().to_string();
+        let inspection = self.inspect().await;
+        let lease = within(
+            "claimed run transaction",
+            inspection
+                .0
+                .transaction(caller(), Lane::Maintenance, move |unit| {
+                    let run = Run {
+                        id: claim.run.into(),
+                        task_id: claim.task.into(),
+                        agent_id: claim.agent.into(),
+                        attempt: 1,
+                        status: RunStatus::Running,
+                        started_at: "2026-01-01T00:00:00.000Z".into(),
+                        finished_at: None,
+                        workspace_path: workspace,
+                        prompt: "invented".into(),
+                        pid: Some(4242),
+                        process_start: None,
+                        error: None,
+                        error_kind: None,
+                        tokens: None,
+                    };
+                    let ClaimedRunOutcome::Granted { lease, .. } =
+                        unit.allocate_claimed_run(run, 0)?
+                    else {
+                        panic!("grant the fixture claim");
+                    };
+                    let row = unit
+                        .get(EntityKind::Task, claim.task)?
+                        .expect("seeded task");
+                    let mut claimed = task_of(&row).clone();
+                    claimed.status = TaskStatus::InProgress;
+                    claimed.assignee = Some(claim.agent.into());
+                    claimed.attempts = 1;
+                    unit.update(Entity::Task(Box::new(claimed)), row.revision)?;
+                    let row = unit
+                        .get(EntityKind::Agent, claim.agent)?
+                        .expect("seeded agent");
+                    let mut busy = agent_of(&row).clone();
+                    busy.status = AgentStatus::Running;
+                    busy.current_task = Some(claim.task.into());
+                    unit.update(Entity::Agent(Box::new(busy)), row.revision)?;
+                    Ok(lease)
+                }),
+        )
+        .await
+        .expect("store the invented claimed run");
+        inspection.close().await;
+        lease
+    }
+
+    /// Leave a successful finish of `claim` parked as its owner leaves one:
+    /// synced to the spool under the run's name and not yet in the database.
+    async fn park_finish(&self, claim: Claim, lease: &Lease) {
+        let data = self.released_lock().await;
+        let spool = FinishSpool::open(data.root()).expect("open the finish spool");
+        spool
+            .write_checked(&FinishRecordV2 {
+                project: caller().project,
+                run: claim.run.into(),
+                task: lease.task.clone(),
+                agent: lease.agent.clone(),
+                lineage: lease.lineage.clone(),
+                epoch: lease.epoch,
+                status: RunStatus::Succeeded,
+                finished_at: PARKED_AT.into(),
+                result: Some(PARKED_SUMMARY.into()),
+                error: None,
+                error_kind: None,
+                tokens: Some(PARKED_TOKENS),
+                usage: FinishUsage {
+                    tokens_input: Some(7),
+                    tokens_output: Some(5),
+                    model: Some("invented-model".into()),
+                    ..Default::default()
+                },
+                last_event_number: Some(PARKED_LOSS.dropped),
+                event_gaps: vec![(PARKED_LOSS.after_seq, PARKED_LOSS.dropped)],
+                policy: FinishPolicy {
+                    attempt: 1,
+                    max_attempts: 3,
+                    task_autonomous: false,
+                    remote_controlled: false,
+                    approval_policy: None,
+                    completion_override: None,
+                    local_accounting: true,
+                    runtime_ms: PARKED_RUNTIME_MS,
+                    remove_workspace: false,
+                    now_ms: 1_767_225_660_000,
+                    retry: None,
+                },
+            })
+            .expect("park the finish");
+    }
+
+    /// The names left in the finish spool.
+    fn spooled_finishes(&self) -> Vec<OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(self.data().join("spool/finish"))
+            .expect("list the finish spool")
+            .map(|entry| entry.expect("a finish spool entry").file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Read what these claims have settled to, and the restart session of the
+    /// latest start.
+    async fn settlement(&self, claims: &[Claim]) -> (Settlement, RestartSession) {
+        let spooled = self.spooled_finishes();
+        let inspection = self.inspect().await;
+        let mut rows = Vec::new();
+        for &claim in claims {
+            rows.push(inspection.stored(claim).await);
+        }
+        let mut gaps = Vec::new();
+        let mut usage = Vec::new();
+        let mut results = Vec::new();
+        let view = within("snapshot", inspection.0.read(caller()))
+            .await
+            .expect("read the fixture data");
+        for claim in claims {
+            gaps.push(
+                within("gap read", view.read_event_gaps(claim.run))
+                    .await
+                    .expect("read the run gaps"),
+            );
+            usage.push(
+                within("usage read", view.read_run_usage(claim.run))
+                    .await
+                    .expect("read the run usage"),
+            );
+            results.push(
+                within("result read", view.read_run_result(claim.run))
+                    .await
+                    .expect("read the run result"),
+            );
+        }
+        let totals = within("totals read", view.read_totals())
+            .await
+            .expect("read the project totals");
+        drop(view);
+        let settlement = Settlement {
+            rows,
+            gaps,
+            usage,
+            results,
+            totals,
+            leases: inspection.leases().await,
+            pending: inspection.pending().await,
+            spooled,
+        };
+        let session = inspection.session().await;
+        inspection.close().await;
+        (settlement, session)
+    }
+
+    /// One more clean start and stop of a settled project. It begins the next
+    /// restart session, changes no row, gap or total, and owes nothing before
+    /// or after. Returns what it found.
+    async fn restart_settled(&self, claims: &[Claim]) -> Settlement {
+        let (settled, earlier) = self.settlement(claims).await;
+        assert_eq!(settled.leases, []);
+        assert_eq!(settled.pending, []);
+        assert_eq!(settled.spooled, Vec::<OsString>::new());
+
+        assert_eq!(self.start().await.stop().await, clean_stop(0));
+
+        let (again, later) = self.settlement(claims).await;
+        assert_eq!(again, settled, "another start changed a settled project");
+        assert_next_session(&earlier, &later);
+        settled
+    }
+
     /// Open the database while nothing else serves it.
     async fn inspect(&self) -> Inspection {
         let data = self.released_lock().await;
@@ -599,6 +804,20 @@ struct Stored {
     task: Record,
     agent: Record,
     run: Option<Record>,
+}
+
+/// What a project holds for some claims: every row and record a finish writes,
+/// and everything that could still be owed.
+#[derive(Debug, PartialEq)]
+struct Settlement {
+    rows: Vec<Stored>,
+    gaps: Vec<Vec<EventGap>>,
+    usage: Vec<Option<RunUsage>>,
+    results: Vec<Option<RunResult>>,
+    totals: ProjectTotals,
+    leases: Vec<Lease>,
+    pending: Vec<Intent>,
+    spooled: Vec<OsString>,
 }
 
 impl Inspection {
@@ -1203,6 +1422,9 @@ async fn refused_start_leaves_a_dead_run_unrecovered_and_the_next_start_recovers
     assert_recovered(&inspection.stored(FIRST).await);
     assert_eq!(inspection.leases().await, []);
     inspection.close().await;
+
+    let settled = project.restart_settled(&[FIRST]).await;
+    assert_eq!(settled.gaps, [Vec::new()]);
 }
 
 #[tokio::test]
@@ -1483,6 +1705,117 @@ async fn kept_run_is_closed_by_the_first_start_after_its_process_ends() {
     assert_recovered(&inspection.stored(FIRST).await);
     assert_eq!(inspection.leases().await, []);
     inspection.close().await;
+
+    let settled = project.restart_settled(&[FIRST]).await;
+    assert_eq!(settled.gaps, [Vec::new()]);
+}
+
+#[tokio::test]
+async fn parked_finish_is_applied_by_the_next_start_and_not_again_by_the_one_after() {
+    let root = tempfile::tempdir().expect("private fixture root");
+    let project = Project::invent(root.path());
+    assert_eq!(project.start().await.stop().await, clean_stop(0));
+    project.seed(&[FIRST]).await;
+    let lease = project.leave_claimed(FIRST).await;
+    project.park_finish(FIRST, &lease).await;
+    let (before, session) = project.settlement(&[FIRST]).await;
+    assert_eq!(before.spooled.len(), 1);
+    assert_eq!(before.leases, [lease]);
+    assert_eq!(before.totals, ProjectTotals::default());
+
+    assert_eq!(project.start().await.stop().await, clean_stop(0));
+
+    let (applied, later) = project.settlement(&[FIRST]).await;
+    assert_next_session(&session, &later);
+    let seeded = &before.rows[0];
+    let finished = &applied.rows[0];
+
+    let mut task = task_of(&seeded.task).clone();
+    task.status = TaskStatus::Review;
+    task.updated_at = PARKED_AT.into();
+    task.proof = Some(TaskProof {
+        agent_summary: Some(PARKED_SUMMARY.into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        finished.task,
+        Record {
+            entity: Entity::Task(Box::new(task)),
+            revision: seeded.task.revision.next().expect("next revision"),
+            position: seeded.task.position,
+        }
+    );
+
+    // The agent is written and then moved to the end of the rotation.
+    let mut agent = agent_of(&seeded.agent).clone();
+    agent.status = AgentStatus::Idle;
+    agent.current_task = None;
+    agent.stats = AgentStats {
+        tasks_completed: 1,
+        tasks_failed: 0,
+        total_runs: 1,
+        total_runtime_ms: PARKED_RUNTIME_MS,
+        tokens_used: Some(PARKED_TOKENS.total),
+    };
+    assert!(finished.agent.position > seeded.agent.position);
+    assert_eq!(
+        finished.agent,
+        Record {
+            entity: Entity::Agent(Box::new(agent)),
+            revision: seeded
+                .agent
+                .revision
+                .next()
+                .and_then(|revision| revision.next())
+                .expect("second revision"),
+            position: finished.agent.position,
+        }
+    );
+
+    let seeded_run = seeded.run.as_ref().expect("seeded run");
+    let mut run = run_of(seeded_run).clone();
+    run.status = RunStatus::Succeeded;
+    run.finished_at = Some(PARKED_AT.into());
+    run.tokens = Some(PARKED_TOKENS);
+    assert_eq!(
+        finished.run,
+        Some(Record {
+            entity: Entity::Run(Box::new(run)),
+            revision: seeded_run.revision.next().expect("next revision"),
+            position: seeded_run.position,
+        })
+    );
+
+    assert_eq!(applied.gaps, [vec![PARKED_LOSS]]);
+    assert_eq!(
+        applied.usage,
+        [Some(RunUsage {
+            tokens_input: Some(7),
+            tokens_output: Some(5),
+            model: Some("invented-model".into()),
+            ..Default::default()
+        })]
+    );
+    assert_eq!(
+        applied.results,
+        [Some(RunResult {
+            summary: PARKED_SUMMARY.into()
+        })]
+    );
+    assert_eq!(
+        applied.totals,
+        ProjectTotals {
+            runs: 1,
+            tasks_completed: 1,
+            runtime_ms: PARKED_RUNTIME_MS,
+            tokens_input: Some(7),
+            tokens_output: Some(5),
+            ..Default::default()
+        }
+    );
+
+    // Still the applied state, with no lease, intent or spooled finish left.
+    assert_eq!(project.restart_settled(&[FIRST]).await, applied);
 }
 
 #[tokio::test]
@@ -1585,4 +1918,7 @@ async fn recovery_killed_inside_its_second_release_is_finished_by_the_next_start
     assert_eq!(inspection.leases().await, []);
     assert_next_session(&killed_session, &inspection.session().await);
     inspection.close().await;
+
+    let settled = project.restart_settled(&[FIRST, SECOND]).await;
+    assert_eq!(settled.gaps, [Vec::new(), Vec::new()]);
 }
