@@ -146,6 +146,8 @@ fn mark_read(
         if message.to_agent_id.as_deref() != Some(args.agent_id.as_str()) {
             return Err(refuse("message belongs to another recipient").into());
         }
+        // As in 1.0, an explicit acknowledgement can mark any retained row
+        // addressed to this recipient, including one past its expiry.
         message.status = MessageStatus::Delivered;
         message.delivered_at = Some(delivered_at.clone());
         let record = unit.update(Entity::Message(message.clone()), row.revision)?;
@@ -235,4 +237,88 @@ fn versioned(message: Message, revision: store::Revision) -> Result<Versioned<Me
 
 fn reply(messages: &[Versioned<Message>]) -> Result<String, Refusal> {
     serde_json::to_string(messages).map_err(|_| StoreError::Unrepresentable.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::authorization::tests::{PROJECT, owner, storages};
+    use orch_core::store::{Lane, StorageExt};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn mark_read_accepts_retained_messages_at_and_past_expiry_as_in_1_0() {
+        const NOW: i64 = 1_768_003_200_000;
+        let root = tempfile::tempdir().expect("create a temporary project root");
+        for storage in storages(&root) {
+            for (id, expiry_offset) in [("msg_past", -1), ("msg_equal", 0), ("msg_future", 1)] {
+                let pending = Message {
+                    id: id.into(),
+                    channel: MessageChannel::Direct,
+                    from_agent_id: CLI_SENDER.into(),
+                    to_agent_id: Some("agt_recipient".into()),
+                    subject: "synthetic".into(),
+                    body: "synthetic body".into(),
+                    created_at: iso_from_epoch_ms(NOW - 60_000),
+                    expires_at: Some(iso_from_epoch_ms(NOW + expiry_offset)),
+                    status: MessageStatus::Pending,
+                    delivered_at: None,
+                    team_id: None,
+                    reply_to: None,
+                };
+                let entity = Entity::Message(Box::new(pending.clone()));
+                storage
+                    .transaction(owner(PROJECT), Lane::Entities, move |unit| {
+                        unit.create(entity)
+                    })
+                    .await
+                    .expect("store the pending message");
+
+                let mut expected = pending;
+                expected.status = MessageStatus::Delivered;
+                // Repeat the acknowledgement of the already delivered, expired row.
+                let instants: &[i64] = if expiry_offset < 0 {
+                    &[NOW, NOW + 1]
+                } else {
+                    &[NOW]
+                };
+                for &now in instants {
+                    let args = serde_json::from_value(json!({
+                        "ids": [id], "agent_id": "agt_recipient",
+                    }))
+                    .expect("build the explicit acknowledgement");
+                    let reply = storage
+                        .transaction(owner(PROJECT), Lane::Entities, move |unit| match mark_read(
+                            unit, args, now,
+                        ) {
+                            Ok(reply) => Ok(reply),
+                            Err(Refusal::Store(error)) => Err(error),
+                            Err(Refusal::Handler(error)) => {
+                                panic!("retained message acknowledgement refused: {error:?}")
+                            }
+                        })
+                        .await
+                        .expect("commit the acknowledgement");
+                    let snapshot = storage.read(owner(PROJECT)).await.expect("open a snapshot");
+                    let stored = snapshot
+                        .get(EntityKind::Message, id)
+                        .await
+                        .expect("read the message")
+                        .expect("the delivered row is retained");
+                    expected.delivered_at = Some(iso_from_epoch_ms(now));
+                    assert_eq!(stored.entity, Entity::Message(Box::new(expected.clone())));
+                    let reply: Vec<Versioned<Message>> =
+                        serde_json::from_str(&reply).expect("decode the acknowledgement");
+                    assert_eq!(
+                        reply,
+                        vec![
+                            versioned(expected.clone(), stored.revision)
+                                .ok()
+                                .expect("the stored revision fits the reply")
+                        ],
+                    );
+                }
+            }
+        }
+    }
 }
