@@ -1,6 +1,12 @@
 //! Offline stopped restore. No daemon, protocol operation or storage handle
 //! escapes, and no command is registered.
 
+#[allow(
+    dead_code,
+    reason = "archive routing has no caller until the stopped storage façade is joined"
+)]
+mod archive_route;
+
 use crate::discovery::classify_socket;
 use crate::restore_listener::{ListenerRefusal, require_no_listener};
 use orch_engine::disk_floor::floor_bytes;
