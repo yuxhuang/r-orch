@@ -26,6 +26,12 @@
 mod bootstrap;
 pub use bootstrap::is_initialized;
 
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "inactive until the T24 startup and stop boundaries are wired"
+)]
+mod composition;
 pub mod coordinator;
 mod detach;
 mod diagnostics;
