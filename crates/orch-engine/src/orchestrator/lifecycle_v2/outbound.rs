@@ -45,7 +45,7 @@ use super::{
 mod drain;
 
 use crate::{
-    joined_controls::{self, Acceptance, Effect, Launch},
+    joined_controls::{self, Acceptance, Effect, Launch, Origin},
     orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
     peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
 };
@@ -250,6 +250,9 @@ impl Outbound {
     /// [`Self::dispatch`] under the start controls of one launch request and
     /// the transport's ordered acceptance. Nothing in production passes them.
     /// A refused admission answers [`Dispatched::Blocked`] and writes nothing.
+    /// The launch also says who asked: without one the start is automatic,
+    /// which a saved switch that is off refuses (R44). `explicit` says nothing
+    /// about who asked.
     pub(crate) async fn dispatch_controlled(
         &self,
         request: Request,
@@ -257,7 +260,26 @@ impl Outbound {
     ) -> Result<Dispatched> {
         start::dispatcher(&self.caller)?;
         let hash = request_hash(&request)?;
-        let gate = match enter(
+        // SR-1: looked up as soon as the gate is held, so that no refusal that
+        // follows the wait outranks a receipt. Only an answer ends the request
+        // there: a lookup that could not tell leaves the refusals in place.
+        let committed = async {
+            let answer = start::retrieve_start(
+                self.storage.as_ref(),
+                self.receipts.as_deref(),
+                self.caller.clone(),
+                request.key.clone(),
+                hash.clone(),
+                self.clock.now_ms(),
+            )
+            .await;
+            match answer {
+                Ok(Some(receipt)) => Some(Ok(receipt)),
+                Err(error @ StartError::RequestKeyConflict) => Some(Err(error)),
+                _ => None,
+            }
+        };
+        let entered = enter(
             self.storage.as_ref(),
             self.receipts.as_deref(),
             &self.caller,
@@ -266,20 +288,22 @@ impl Outbound {
             self.clock.as_ref(),
             async {
                 self.lifecycle
-                    .admit_task_claim(&request.task)
+                    .admit_task_claim_unless(&request.task, committed)
                     .await
                     .map_err(Error)
             },
         )
-        .await?
-        {
-            Entry::Admitted(gate) => gate,
-            Entry::Replay(receipt) => {
-                if let (Some((launch, _)), Some(run)) = (&controls, &receipt) {
-                    launch.observe(run.clone());
-                }
-                return Ok(Dispatched::Replay(receipt));
+        .await?;
+        let replayed = |receipt: Option<String>| {
+            if let (Some((launch, _)), Some(run)) = (&controls, &receipt) {
+                launch.observe(run.clone());
             }
+            Ok(Dispatched::Replay(receipt))
+        };
+        let gate = match entered {
+            Entry::Admitted(coordinator::AtGate::Held(gate)) => gate,
+            Entry::Admitted(coordinator::AtGate::Answered(answer)) => return replayed(answer?),
+            Entry::Replay(receipt) => return replayed(receipt),
             Entry::Blocked(reason) => return Ok(Dispatched::Blocked(reason)),
         };
         // Taken under the claim gate, so a queued dispatch holds no place.
@@ -289,6 +313,16 @@ impl Outbound {
             }
             return Err(Error(coordinator::Error::Stopped));
         };
+        // R44: a receipt replays first, then the seal refuses, then the saved
+        // switch. It is read under the claim gate, held from here through the
+        // claim's commit, so a save made under that gate cannot fall in between.
+        // A refusal is a start not made: nothing is pinned, written or sent.
+        let origin = controls
+            .as_ref()
+            .map_or(Origin::Automatic, |(launch, _)| launch.origin());
+        if let Some(refusal) = self.lifecycle.switch_refusal(origin).await {
+            return blocked(Blocked::Controls(refusal));
+        }
         let view = self.storage.read(self.caller.clone()).await?;
         let Some(task_row) = view.get(EntityKind::Task, &request.task).await? else {
             return blocked(Blocked::Unavailable);
@@ -629,10 +663,11 @@ enum Entry<G> {
 /// `Blocked`. A fresh key stays blocked. Dispatcher authorization comes first
 /// of all; the lookup refuses any other principal. The lookup repeats once
 /// the gate is held so that a same-key request which committed while this one
-/// waited replays before it pins a link; the claims transaction still repeats
-/// the check for the writer. Each lookup reads the clock itself: a key that
-/// expires while this request waits for the gate is no longer a receipt, and a
-/// retained row past its expiry must not supply a replay or a conflict.
+/// waited replays before it pins a link; `gate` itself also looks before it
+/// refuses (SR-1), and the claims transaction still repeats the check for the
+/// writer. Each lookup reads the clock itself: a key that expires while this
+/// request waits for the gate is no longer a receipt, and a retained row past
+/// its expiry must not supply a replay or a conflict.
 async fn enter<G>(
     storage: &dyn Storage,
     receipts: Option<&dyn start::Receipts>,

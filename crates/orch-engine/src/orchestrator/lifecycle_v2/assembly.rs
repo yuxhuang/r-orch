@@ -851,7 +851,17 @@ impl Lifecycle {
         }
     }
     /// The serial claim gate for the outbound path's claim of `task`; see the
-    /// coordinator's `admit_task_claim`.
+    /// coordinator's `admit_task_claim_unless`.
+    pub(super) async fn admit_task_claim_unless<T>(
+        &self,
+        task: &str,
+        answered: impl std::future::Future<Output = Option<T>>,
+    ) -> Result<std::result::Result<coordinator::AtGate<T>, coordinator::Blocked>, coordinator::Error>
+    {
+        self.inner.admit_task_claim_unless(task, answered).await
+    }
+    /// [`Self::admit_task_claim_unless`] with nothing to answer.
+    #[cfg(test)]
     pub(super) async fn admit_task_claim(
         &self,
         task: &str,
@@ -860,6 +870,30 @@ impl Lifecycle {
         coordinator::Error,
     > {
         self.inner.admit_task_claim(task).await
+    }
+    /// Runs `start`, telling `pending` the first time it waits for the claim
+    /// gate on either route.
+    #[cfg(test)]
+    pub(crate) async fn observing_gate_wait<F: std::future::Future>(
+        pending: tokio::sync::oneshot::Sender<()>,
+        start: F,
+    ) -> F::Output {
+        coordinator::WORKER_GATE_PENDING
+            .scope(std::cell::Cell::new(Some(pending)), start)
+            .await
+    }
+    /// See the coordinator's `hold_claims`.
+    #[cfg(test)]
+    pub(crate) fn hold_claims(&self, held: bool) {
+        self.inner.hold_claims(held);
+    }
+    /// The saved switch for the outbound path; see the coordinator's
+    /// `switch_refusal`.
+    pub(super) async fn switch_refusal(
+        &self,
+        origin: crate::joined_controls::Origin,
+    ) -> Option<crate::joined_controls::Refusal> {
+        self.inner.switch_refusal(origin).await
     }
     /// What this lifecycle supervises for `task` right now: none before its
     /// child is released, once a cancel has been asked, after the child is
