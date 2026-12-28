@@ -423,6 +423,9 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
             let mut task = orch_core::test_support::make_task();
             task.id = "task".into();
             task.status = orch_domain::TaskStatus::InProgress;
+            // A claim sets the task's count and the run's attempt together,
+            // and the closing transaction compares them.
+            task.attempts = 1;
             unit.create(Entity::Task(Box::new(task)))?;
             let mut run = orch_core::test_support::make_run();
             run.id = "run".into();
@@ -484,6 +487,37 @@ async fn normal_native_original_ack_correlates_and_shutdown_revokes_retained_han
         }
     }).await.unwrap();
     assert!(bridge.submit(request("fresh")).is_err());
+
+    // A worker's result closes only a bound row. The pinned `Submitted` alone
+    // allows the one `Reserve`, sent as a plain Attach.
+    authority
+        .observe(PeerTransition {
+            project: native_caller().project,
+            current: current.clone(),
+            prior: None,
+            lease: reservation.lease.clone(),
+            evidence: binding.clone(),
+            action: PeerAction::Reserve,
+        })
+        .await
+        .expect("Submitted allows one Reserve");
+    assert!(matches!(
+        tokio::time::timeout(HANG_LIMIT, read_frame(&mut io))
+            .await
+            .expect("a plain Attach in time")
+            .expect("readable frame"),
+        Some(Frame::Attach {
+            authority_challenge: None,
+            ..
+        })
+    ));
+    let (session_row, original, evidence) = (current.clone(), reservation.clone(), binding.clone());
+    storage
+        .transaction(native_caller(), Lane::Entities, move |unit| {
+            unit.bind_peer(&session_row, &original, &evidence)
+        })
+        .await
+        .expect("bind the original execution");
 
     let hint = Frame::Finished {
         exec_key: "fresh".into(),
@@ -1674,6 +1708,7 @@ mod owner {
                 let mut task = orch_core::test_support::make_task();
                 task.id = CLOSED_TASK.into();
                 task.status = orch_domain::TaskStatus::InProgress;
+                task.attempts = 1;
                 let task = u.create(Entity::Task(Box::new(task)))?;
                 let mut run = orch_core::test_support::make_run();
                 run.id = "run_closed".into();

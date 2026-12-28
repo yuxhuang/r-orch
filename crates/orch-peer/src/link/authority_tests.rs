@@ -226,6 +226,10 @@ async fn fresh_observation_of_original_execution_allows_one_transition() {
         evidence: binding.clone(),
         action: PeerAction::Reserve,
     };
+    // The pinned `Submitted` alone allows one `Reserve`, unconsumed here.
+    hub.observe(transition.clone())
+        .await
+        .expect("Submitted allows one Reserve");
     assert!(
         hub.observe(transition.clone()).await.is_err(),
         "queued mirror has no owned stream"
