@@ -1608,6 +1608,36 @@ async fn claimed(storage: &dyn Storage) -> Lease {
         .unwrap()
 }
 
+/// [`claimed`], with the claim made by the store's allocation. Only that records
+/// a claim for the run: without one the store answers the run's finish with
+/// `NotTheClaim`, and the run is closed instead of finished.
+async fn allocated(storage: &dyn Storage) -> Lease {
+    use orch_core::store::leases::ClaimedRunOutcome;
+
+    storage
+        .transaction(caller(), Lane::Claims, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = TASK.into();
+            task.status = TaskStatus::InProgress;
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = AGENT.into();
+            agent.current_task = Some(TASK.into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = RUN.into();
+            run.task_id = TASK.into();
+            run.agent_id = AGENT.into();
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+            else {
+                panic!("the claim was refused");
+            };
+            Ok(lease)
+        })
+        .await
+        .expect("allocate the claimed run")
+}
+
 /// How a direct R37 cancel goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Release {
@@ -1925,12 +1955,18 @@ async fn an_unconfirmed_settlement_releases_nothing() {
 /// A finish refused by a full queue drops its collector. A replay releases
 /// nothing over a retained claim that still owes rows. Over the port it
 /// releases the run with the loss the refusal recorded, so the check can fail.
+///
+/// The shared record says attempt 1 of a task that counts none, at a time
+/// without the milliseconds that a task row requires. The replay refuses that
+/// finish and the closure ends the run. A record fitted to the claim, of a run
+/// whose claim the store allocated, takes the ordinary finish.
 #[tokio::test]
 async fn a_refused_finish_releases_no_retained_run() {
     use super::super::super::finish::owner::{Failure, Owner};
 
     for kind in BACKENDS {
-        for retained in [true, false] {
+        for (retained, fitted) in [(true, false), (false, false), (true, true), (false, true)] {
+            let label = format!("{kind}, retained: {retained}, fitted: {fitted}");
             let root = tempfile::tempdir().unwrap();
             orch_core::test_support::assert_hermetic(root.path());
             std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -1938,7 +1974,11 @@ async fn a_refused_finish_releases_no_retained_run() {
                 crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
             let f = Fixture::new(kind).await;
             let held = steady_authority(&f, kind).await;
-            let lease = claimed(held.storage.as_ref()).await;
+            let lease = if fitted {
+                allocated(held.storage.as_ref()).await
+            } else {
+                claimed(held.storage.as_ref()).await
+            };
             let collector = if retained {
                 unconfirmed(&lease)
             } else {
@@ -1954,17 +1994,54 @@ async fn a_refused_finish_releases_no_retained_run() {
                 lease.lineage.clone(),
             );
             let full = owner.fill_queue().await;
-            let submitted = owner
-                .submit_collected(bound_finish_record(&lease), collector)
-                .await;
+            let mut record = bound_finish_record(&lease);
+            if fitted {
+                record.outcome.finished_at = "2026-01-01T00:00:00.000Z".into();
+                let attempt = record.policy.attempt;
+                held.storage
+                    .transaction(caller(), Lane::Entities, move |unit| {
+                        let row = unit.get(EntityKind::Task, TASK)?.expect("the claimed task");
+                        let Entity::Task(mut task) = row.entity else {
+                            panic!("expected task");
+                        };
+                        task.attempts = attempt;
+                        unit.update(Entity::Task(task), row.revision)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("count the claimed attempt");
+            }
+            let submitted = owner.submit_collected(record, collector).await;
             assert_eq!(submitted, Err(Failure::Full), "{kind}");
             drop(full);
             owner.recover().await.unwrap();
             assert_eq!(
                 held_leases(held.storage.as_ref()).await,
                 usize::from(retained),
-                "{kind}, retained: {retained}"
+                "{label}"
             );
+            if !retained {
+                let view = held.storage.read(caller()).await.expect("after the replay");
+                let row = view.get(EntityKind::Run, RUN).await.expect("read run");
+                let Some(Entity::Run(run)) = row.map(|row| row.entity) else {
+                    panic!("expected run");
+                };
+                let row = view.get(EntityKind::Task, TASK).await.expect("read task");
+                let Some(Entity::Task(task)) = row.map(|row| row.entity) else {
+                    panic!("expected task");
+                };
+                // Only the closure cancels a run whose record says it
+                // succeeded. Its task time keeps the record's instant.
+                let ended = if fitted {
+                    RunStatus::Succeeded
+                } else {
+                    RunStatus::Cancelled
+                };
+                assert_eq!(run.status, ended, "{label}");
+                if !fitted {
+                    assert_eq!(task.updated_at, "2026-01-01T00:00:00.000Z", "{label}");
+                }
+            }
             owner.shutdown().await.unwrap();
         }
     }
@@ -2215,5 +2292,709 @@ async fn a_dropped_cancel_wait_opens_no_intake() {
             }],
             "{kind}"
         );
+    }
+}
+
+/// R41 and R129 at a real start: two spooled finishes, the troubled one first in
+/// the checked traversal and an independent good one after it, on both stores.
+#[cfg(target_os = "linux")]
+mod ordered_startup {
+    use super::*;
+    use crate::container::restart_authority::Authority;
+    use crate::orchestrator::lifecycle_v2::finish::owner::Failure;
+    use crate::orchestrator::lifecycle_v2::{
+        assembly::recovery_fixture, finish::disposal_record_for,
+    };
+    use orch_core::store::finish::{ProjectTotals, RunResult};
+    use orch_core::store::{leases::Lease, retries::Retry};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::Mutex;
+    use tracing::instrument::WithSubscriber;
+
+    const REPLACEMENT: &str = "agt_d2_replacement";
+    const CLOSED: &str = "supervised process ended; finish requires recovery";
+
+    #[derive(Default)]
+    struct CustodyWarning {
+        message: String,
+        parked_finishes: Option<u64>,
+        kept_runs: Option<u64>,
+    }
+
+    impl tracing::field::Visit for CustodyWarning {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.message = format!("{value:?}");
+            }
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            match field.name() {
+                "parked_finishes" => self.parked_finishes = Some(value),
+                "kept_runs" => self.kept_runs = Some(value),
+                _ => {}
+            }
+        }
+    }
+
+    struct CaptureCustody(Arc<Mutex<Vec<(String, u64)>>>);
+
+    impl tracing::Subscriber for CaptureCustody {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.is_event() && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut warning = CustodyWarning::default();
+            event.record(&mut warning);
+            let count = match warning.message.as_str() {
+                "startup left finishes parked" => warning.parked_finishes,
+                "startup recovery kept unfinished runs" => warning.kept_runs,
+                _ => return,
+            }
+            .expect("startup custody warning reports its count");
+            self.0
+                .lock()
+                .expect("record startup custody warning")
+                .push((warning.message, count));
+        }
+    }
+
+    /// What is wrong with the first record.
+    #[derive(Clone, Copy, Debug)]
+    enum First {
+        /// The task is on another attempt: the finish is refused and the owned
+        /// run is closed with the ordinary cancellation.
+        AttemptMismatch,
+        /// The task was assigned to another agent and the finish is refused, its
+        /// retry observation being absent: the closure frees the task (D1).
+        Transfer,
+        /// A valid finish of a reassigned task settles as usual (V25).
+        Reassigned,
+        /// An earlier lineage: the record and its rows stay in custody.
+        Retained,
+        /// The traversal itself fails before it selects anything.
+        TraversalUnavailable,
+    }
+
+    /// Records the checked traversal's selections and, at each retirement,
+    /// whether the store already held the run finished and unleased.
+    struct ObservedScan {
+        inner: Arc<dyn FinishSpool>,
+        storage: Arc<dyn Storage>,
+        unavailable: bool,
+        seen: Mutex<Vec<String>>,
+        retired: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    struct ObservedFinish {
+        inner: Arc<dyn spool_port::SelectedFinish>,
+        storage: Arc<dyn Storage>,
+        retired: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl spool_port::SelectedFinish for ObservedFinish {
+        fn record(&self) -> &spool_port::StoredFinish {
+            self.inner.record()
+        }
+
+        async fn acknowledge(&self) -> spool_port::Result<()> {
+            let spool_port::StoredFinish::V2(record) = self.inner.record() else {
+                panic!("the fixture publishes checked records");
+            };
+            let view = self
+                .storage
+                .read(caller())
+                .await
+                .expect("read at retirement");
+            let finished = matches!(
+                view.get(EntityKind::Run, &record.run)
+                    .await
+                    .expect("read run at retirement")
+                    .expect("run exists")
+                    .entity,
+                Entity::Run(run) if !matches!(
+                    run.status,
+                    RunStatus::Preparing | RunStatus::Running
+                )
+            );
+            let unleased = view
+                .read_lease(&record.task)
+                .await
+                .expect("read lease at retirement")
+                .is_none();
+            drop(view);
+            self.retired
+                .lock()
+                .expect("record retirement")
+                .push((record.run.clone(), finished && unleased));
+            self.inner.acknowledge().await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FinishSpool for ObservedScan {
+        async fn persist(&self, record: FinishRecord) -> spool_port::Result<()> {
+            self.inner.persist(record).await
+        }
+
+        async fn select(&self) -> spool_port::Result<spool_port::Selection> {
+            self.inner.select().await
+        }
+
+        async fn traverse(
+            &self,
+            cursor: &spool_port::FinishTraversal,
+        ) -> spool_port::Result<spool_port::TraversalStep> {
+            if self.unavailable {
+                return Err(spool_port::SpoolError::Unavailable);
+            }
+            let mut step = self.inner.traverse(cursor).await?;
+            step.entry = step.entry.take().map(|entry| {
+                entry.map(|selected| {
+                    let spool_port::StoredFinish::V2(record) = selected.record() else {
+                        panic!("the fixture publishes checked records");
+                    };
+                    self.seen
+                        .lock()
+                        .expect("record scan order")
+                        .push(record.run.clone());
+                    Arc::new(ObservedFinish {
+                        inner: selected,
+                        storage: self.storage.clone(),
+                        retired: self.retired.clone(),
+                    }) as Arc<dyn spool_port::SelectedFinish>
+                })
+            });
+            Ok(step)
+        }
+
+        async fn select_exact(
+            &self,
+            record: FinishRecord,
+        ) -> spool_port::Result<Option<Arc<dyn spool_port::SelectedFinish>>> {
+            self.inner.select_exact(record).await
+        }
+    }
+
+    /// Every durable row that one finish may write.
+    #[derive(Debug, PartialEq)]
+    struct Rows {
+        run: Record,
+        task: Record,
+        agent: Record,
+        lease: Option<Lease>,
+        retry: Option<Retry>,
+        result: Option<RunResult>,
+        usage: Option<orch_core::RunUsage>,
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Stored {
+        first: Rows,
+        good: Rows,
+        replacement: Option<Record>,
+        totals: ProjectTotals,
+        leases: Vec<Lease>,
+    }
+
+    async fn rows(view: &dyn ReadSnapshot, record: &FinishRecord) -> Rows {
+        Rows {
+            run: view
+                .get(EntityKind::Run, &record.run)
+                .await
+                .expect("read run")
+                .expect("run exists"),
+            task: view
+                .get(EntityKind::Task, &record.task)
+                .await
+                .expect("read task")
+                .expect("task exists"),
+            agent: view
+                .get(EntityKind::Agent, &record.agent)
+                .await
+                .expect("read agent")
+                .expect("agent exists"),
+            lease: view.read_lease(&record.task).await.expect("read lease"),
+            retry: view.read_retry(&record.task).await.expect("read retry"),
+            result: view
+                .read_run_result(&record.run)
+                .await
+                .expect("read result"),
+            usage: view.read_run_usage(&record.run).await.expect("read usage"),
+        }
+    }
+
+    async fn stored(storage: &dyn Storage, first: &FinishRecord, good: &FinishRecord) -> Stored {
+        let view = storage.read(caller()).await.expect("open snapshot");
+        Stored {
+            first: rows(view.as_ref(), first).await,
+            good: rows(view.as_ref(), good).await,
+            replacement: view
+                .get(EntityKind::Agent, REPLACEMENT)
+                .await
+                .expect("read replacement"),
+            totals: view.read_totals().await.expect("read totals"),
+            leases: view.read_leases().await.expect("read leases"),
+        }
+    }
+
+    fn entities(rows: &Rows) -> (orch_domain::Run, orch_domain::Task, orch_domain::Agent) {
+        let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) = (
+            rows.run.entity.clone(),
+            rows.task.entity.clone(),
+            rows.agent.entity.clone(),
+        ) else {
+            panic!("expected a run, its task and its agent");
+        };
+        (*run, *task, *agent)
+    }
+
+    /// The whole finish applied once: outcome, result, usage, retry, the
+    /// agent's accounting and no lease.
+    fn assert_settled(before: &Rows, after: &Rows, record: &FinishRecord) {
+        let (_, mut task, mut agent) = entities(before);
+        let (run, after_task, after_agent) = entities(after);
+        assert_eq!(run.status, record.outcome.status);
+        assert_eq!(run.finished_at.as_ref(), Some(&record.outcome.finished_at));
+        assert_eq!(run.error, record.outcome.error);
+        task.status = TaskStatus::Retrying;
+        task.updated_at.clone_from(&record.outcome.finished_at);
+        assert_eq!(after_task, task);
+        agent.status = orch_domain::AgentStatus::Idle;
+        agent.current_task = None;
+        agent.stats.total_runs += 1;
+        agent.stats.total_runtime_ms += record.policy.runtime_ms;
+        agent.stats.tasks_failed += 1;
+        agent.last_error =
+            record
+                .outcome
+                .error
+                .clone()
+                .map(|message| orch_domain::AgentLastError {
+                    message,
+                    kind: orch_domain::AdapterErrorKind::Unknown.as_str().into(),
+                    timestamp: record.outcome.finished_at.clone(),
+                });
+        assert_eq!(after_agent, agent);
+        assert_eq!(after.lease, None);
+        assert_eq!(
+            after.retry,
+            record.outcome.error.clone().map(|error| Retry {
+                task: record.task.clone(),
+                attempt: 2,
+                due_at: 1020,
+                error,
+            })
+        );
+        assert_eq!(
+            after.result,
+            record.result.clone().map(|summary| RunResult { summary })
+        );
+        assert_eq!(after.usage, Some(record.usage.clone()));
+    }
+
+    /// The no-result closure of a refused finish: the run ends once, its lease
+    /// goes and the original agent is idle.
+    fn assert_closed(before: &Rows, after: &Rows, record: &FinishRecord, status: TaskStatus) {
+        let (_, mut task, mut agent) = entities(before);
+        let (run, after_task, after_agent) = entities(after);
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.finished_at.as_ref(), Some(&record.outcome.finished_at));
+        assert_eq!(run.error.as_deref(), Some(CLOSED));
+        task.status = status;
+        task.updated_at.clone_from(&record.outcome.finished_at);
+        assert_eq!(after_task, task);
+        agent.status = orch_domain::AgentStatus::Idle;
+        agent.current_task = None;
+        assert_eq!(after_agent, agent);
+        assert_eq!(after.lease, None);
+        assert_eq!(after.retry, None);
+        assert_eq!(after.result, None);
+        assert_eq!(after.usage, before.usage);
+    }
+
+    /// The accounting of `runs` settled finishes of the seeded record.
+    fn settled_totals(runs: u64) -> ProjectTotals {
+        ProjectTotals {
+            runs,
+            runtime_ms: 13 * runs,
+            tokens_input: Some(0),
+            tokens_reasoning: Some(7 * runs),
+            tokens_cache_write: Some(2 * runs),
+            ..ProjectTotals::default()
+        }
+    }
+
+    async fn ordered(kind: &str, case: First) {
+        let root = tempfile::tempdir().expect("create private project");
+        orch_core::test_support::assert_hermetic(root.path());
+        let data_path = root.path().join("d2-data");
+        let open = async || {
+            let data = recovery_fixture::reacquired(&data_path).await;
+            if kind == "sqlite" {
+                let (store, _) = recovery_fixture::sqlite(&data);
+                let authority = Authority::begin(store.clone(), caller())
+                    .await
+                    .expect("establish SQLite generation");
+                (authority, Some(store), data)
+            } else {
+                (recovery_fixture::file(&data, caller()).await, None, data)
+            }
+        };
+        let (prior, prior_sql, prior_data) = open().await;
+        let lineage = prior.session.lineage.clone();
+        let mut generation = prior.session.sequence;
+        let project = caller().project;
+        let storage = prior.storage(&caller()).expect("seed storage");
+        // The traversal is by file name, so the first record takes the lesser.
+        let mut ids = [
+            ("run_d2_a", "tsk_d2_a", "agt_d2_a"),
+            ("run_d2_b", "tsk_d2_b", "agt_d2_b"),
+        ];
+        ids.sort_by_key(|(run, _, _)| finish_file_name(&project, run));
+        let [(run_a, task_a, agent_a), (run_b, task_b, agent_b)] = ids;
+        let mut first =
+            disposal_record_for(storage.as_ref(), &project, run_a, task_a, agent_a).await;
+        let mut good =
+            disposal_record_for(storage.as_ref(), &project, run_b, task_b, agent_b).await;
+        first.outcome.error = Some("synthetic first finish".into());
+        good.outcome.error = Some("synthetic good finish".into());
+        if matches!(
+            case,
+            First::AttemptMismatch | First::Transfer | First::Reassigned
+        ) {
+            storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let row = unit.get(EntityKind::Task, task_a)?.expect("first task");
+                    let Entity::Task(mut task) = row.entity else {
+                        panic!("expected task");
+                    };
+                    if matches!(case, First::AttemptMismatch) {
+                        task.attempts = 2;
+                    } else {
+                        let mut replacement = orch_core::test_support::make_agent();
+                        replacement.id = REPLACEMENT.into();
+                        replacement.name = "Replacement".into();
+                        replacement.status = orch_domain::AgentStatus::Idle;
+                        replacement.current_task = None;
+                        unit.create(Entity::Agent(Box::new(replacement)))?;
+                        task.assignee = Some(REPLACEMENT.into());
+                        task.title = "edited while the run held it".into();
+                    }
+                    unit.update(Entity::Task(task), row.revision)?;
+                    Ok(())
+                })
+                .await
+                .expect("commit the task edit");
+        }
+        if matches!(case, First::Transfer) {
+            first.policy.retry = None;
+        }
+        if matches!(case, First::Retained) {
+            first.lineage = "synthetic-earlier-lineage".into();
+        }
+        let before = stored(storage.as_ref(), &first, &good).await;
+        for (record, rows) in [(&first, &before.first), (&good, &before.good)] {
+            let lease = rows.lease.as_ref().expect("each run starts leased");
+            assert_eq!(
+                (&lease.run, &lease.task, &lease.agent, lease.epoch),
+                (&record.run, &record.task, &record.agent, record.epoch)
+            );
+            assert_eq!(entities(rows).0.status, RunStatus::Running);
+        }
+        assert_eq!(before.totals, ProjectTotals::default());
+
+        let spool_root = root.path().join("d2-spool");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&spool_root)
+            .expect("create private spool root");
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(&spool_root).await;
+        // Published in reverse: the checked traversal picks by name.
+        ports
+            .spool
+            .persist(good.clone())
+            .await
+            .expect("publish good");
+        ports
+            .spool
+            .persist(first.clone())
+            .await
+            .expect("publish first");
+        let mut cursor = spool_port::FinishTraversal::default();
+        for record in [&first, &good] {
+            let step = ports
+                .spool
+                .traverse(&cursor)
+                .await
+                .expect("inspect scan order");
+            let selected = step
+                .entry
+                .expect("expected a finish")
+                .expect("finish passed checks");
+            assert!(matches!(
+                selected.record(),
+                spool_port::StoredFinish::V2(actual) if actual.as_ref() == record
+            ));
+            cursor = step.cursor;
+        }
+        drop(cursor);
+        let files = [&first, &good].map(|record| {
+            spool_root
+                .join("finish-data/spool/finish")
+                .join(finish_file_name(&record.project, &record.run))
+        });
+        let published = files
+            .clone()
+            .map(|file| std::fs::read(file).expect("read published finish"));
+        if let Some(store) = prior_sql {
+            store.close().await.expect("join seed SQLite worker");
+        }
+        drop((storage, prior, prior_data, ports));
+
+        // A failed traversal recovers nothing, so its case needs one start more
+        // to show that the recovery is not repeated.
+        let recovering = if matches!(case, First::TraversalUnavailable) {
+            2
+        } else {
+            1
+        };
+        let mut recovered: Option<Stored> = None;
+        for start in 1..=recovering + 1 {
+            let (authority, sqlite, data) = open().await;
+            let authority = Arc::new(authority);
+            assert_eq!(authority.session.previous, Some(generation));
+            assert_eq!(authority.session.lineage, lineage);
+            assert!(authority.session.sequence > generation);
+            generation = authority.session.sequence;
+            let storage = authority.storage(&caller()).expect("startup storage");
+            let ports =
+                crate::container::diagnostic_fixture::native_runtime_ports(&spool_root).await;
+            let retired = Arc::new(Mutex::new(Vec::new()));
+            let scan = Arc::new(ObservedScan {
+                inner: ports.spool.clone(),
+                storage: storage.clone(),
+                unavailable: start < recovering,
+                seen: Default::default(),
+                retired: retired.clone(),
+            });
+            let fixture = Fixture::new("memory").await;
+            let deps = cascade_dependencies(&fixture, fixture.root.path()).await;
+            let observed = Arc::new(Mutex::new(None));
+            let capture = observed.clone();
+            let probe = BoundProbe::installing(
+                |_, spool| spool,
+                move |rt| {
+                    *capture.lock().expect("capture startup owner") = Some(rt.finish.clone());
+                },
+            );
+            let warnings = Arc::new(Mutex::new(Vec::new()));
+            let result = BOUND_TEST
+                .scope(
+                    probe,
+                    Box::pin(Runtime::new_bound_r41(deps, scan.clone(), authority)),
+                )
+                .with_subscriber(CaptureCustody(warnings.clone()))
+                .await;
+            let owner = observed
+                .lock()
+                .expect("read startup owner")
+                .take()
+                .expect("startup constructed an owner");
+            let report = owner.joined_report().await;
+            let seen = scan.seen.lock().expect("read selections").clone();
+            let retired = retired.lock().expect("read retirements").clone();
+            let after = stored(storage.as_ref(), &first, &good).await;
+            let label = format!("{kind} {case:?} start {start}");
+
+            // Both diagnostics carry counts only. The exact remaining lease and
+            // spool bytes below identify the single run behind those counts.
+            let expected_warnings = if matches!(case, First::Retained) {
+                vec![
+                    ("startup left finishes parked".to_owned(), 1),
+                    ("startup recovery kept unfinished runs".to_owned(), 1),
+                ]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                *warnings.lock().expect("read startup custody warnings"),
+                expected_warnings,
+                "{label}"
+            );
+
+            assert_eq!(report.unspooled, 0, "{label}");
+            assert_eq!(report.held_acknowledgements, 0, "{label}");
+            if start < recovering {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(Error::Finish {
+                            failure: Failure::Spool(spool_port::SpoolError::Unavailable),
+                            primary: None
+                        })
+                    ),
+                    "{label}"
+                );
+                assert_eq!(after, before, "{label}");
+                assert_eq!((seen.len(), retired.len(), report.removed), (0, 0, 0));
+                assert!(report.recovery_required, "{label}");
+                assert_eq!(
+                    report.last_error,
+                    Some(Failure::Spool(spool_port::SpoolError::Unavailable)),
+                    "{label}"
+                );
+            } else {
+                assert!(result.is_ok(), "{label}");
+                assert_eq!(report.last_error, None, "{label}");
+                let kept = usize::from(matches!(case, First::Retained));
+                assert_eq!(report.recovery_required, kept == 1, "{label}");
+                assert_eq!(report.kept_runs, kept, "{label}");
+                assert_eq!(report.pending, kept, "{label}");
+                let (expected_seen, expected_retired) = if start == recovering {
+                    let gone = if kept == 1 {
+                        vec![good.run.clone()]
+                    } else {
+                        vec![first.run.clone(), good.run.clone()]
+                    };
+                    (vec![first.run.clone(), good.run.clone()], gone)
+                } else if kept == 1 {
+                    (vec![first.run.clone()], vec![])
+                } else {
+                    (vec![], vec![])
+                };
+                assert_eq!(seen, expected_seen, "{label}");
+                assert_eq!(report.removed, expected_retired.len(), "{label}");
+                // Each entry was retired only after its rows had committed.
+                assert_eq!(
+                    retired,
+                    expected_retired
+                        .into_iter()
+                        .map(|run| (run, true))
+                        .collect::<Vec<_>>(),
+                    "{label}"
+                );
+            }
+
+            if let Some(recovered) = &recovered {
+                // No second effect and no revision churn.
+                assert_eq!(&after, recovered, "{label}");
+            } else if start == recovering {
+                match case {
+                    First::AttemptMismatch => {
+                        assert_closed(&before.first, &after.first, &first, TaskStatus::Cancelled);
+                    }
+                    First::Transfer => {
+                        assert_closed(&before.first, &after.first, &first, TaskStatus::Todo);
+                    }
+                    First::Reassigned | First::TraversalUnavailable => {
+                        assert_settled(&before.first, &after.first, &first);
+                    }
+                    First::Retained => assert_eq!(after.first, before.first, "{label}"),
+                }
+                assert_settled(&before.good, &after.good, &good);
+                assert_eq!(after.replacement, before.replacement, "{label}");
+                let settled = if matches!(case, First::Reassigned | First::TraversalUnavailable) {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(after.totals, settled_totals(settled), "{label}");
+                let leases: Vec<_> = after.first.lease.iter().cloned().collect();
+                assert_eq!(after.leases, leases, "{label}");
+            }
+
+            // Custody: a kept entry has its published bytes, a retired one is gone.
+            for (index, file) in files.iter().enumerate() {
+                let keeps = start < recovering || (index == 0 && matches!(case, First::Retained));
+                if keeps {
+                    assert_eq!(
+                        std::fs::read(file).expect("read kept finish"),
+                        published[index],
+                        "{label}"
+                    );
+                } else {
+                    assert!(!file.exists(), "{label}");
+                }
+            }
+            if start >= recovering && recovered.is_none() {
+                recovered = Some(after);
+            }
+
+            match result {
+                Ok(runtime) => {
+                    let stopped = runtime.shutdown().await;
+                    assert_eq!(stopped.failed, 0, "{label}");
+                }
+                Err(_) => {
+                    owner.shutdown().await.expect("join failed startup owner");
+                }
+            }
+            if let Some(store) = sqlite {
+                store.close().await.expect("join startup SQLite worker");
+            }
+            drop((owner, storage, scan, ports, fixture, data));
+        }
+    }
+
+    #[tokio::test]
+    async fn d2_file_attempt_mismatch() {
+        Box::pin(ordered("file", First::AttemptMismatch)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_sqlite_attempt_mismatch() {
+        Box::pin(ordered("sqlite", First::AttemptMismatch)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_file_proven_transfer() {
+        Box::pin(ordered("file", First::Transfer)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_sqlite_proven_transfer() {
+        Box::pin(ordered("sqlite", First::Transfer)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_file_reassigned_finish() {
+        Box::pin(ordered("file", First::Reassigned)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_sqlite_reassigned_finish() {
+        Box::pin(ordered("sqlite", First::Reassigned)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_file_retained_earlier_lineage() {
+        Box::pin(ordered("file", First::Retained)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_sqlite_retained_earlier_lineage() {
+        Box::pin(ordered("sqlite", First::Retained)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_file_global_traversal_failure() {
+        Box::pin(ordered("file", First::TraversalUnavailable)).await;
+    }
+
+    #[tokio::test]
+    async fn d2_sqlite_global_traversal_failure() {
+        Box::pin(ordered("sqlite", First::TraversalUnavailable)).await;
     }
 }

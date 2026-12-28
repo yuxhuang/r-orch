@@ -6,8 +6,8 @@ use super::{
 };
 use orch_core::{
     store::{
-        Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, StoreError,
-        leases::Lease,
+        Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, Revision,
+        StoreError, leases::Lease,
     },
     workspace::LocalWorkspace,
 };
@@ -22,8 +22,7 @@ pub(super) struct Effects {
 }
 struct ProofEvidence {
     caller: Caller,
-    before: Record,
-    after: Mutex<Option<Record>>,
+    staged: Mutex<Option<(Record, Record)>>,
 }
 #[async_trait::async_trait]
 impl CommitEvidence for ProofEvidence {
@@ -31,13 +30,18 @@ impl CommitEvidence for ProofEvidence {
         if view.caller() != &self.caller {
             return Err(StoreError::StaleEpoch);
         }
-        let Some(expected) = self.after.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        let Some((before, expected)) = self
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
             return Ok(false);
         };
         let actual = view.get(EntityKind::Task, expected.entity.id()).await?;
         if actual.as_ref() == Some(&expected) {
             Ok(true)
-        } else if actual.as_ref() == Some(&self.before) {
+        } else if actual.as_ref() == Some(&before) {
             Ok(false)
         } else {
             Err(StoreError::StaleEpoch)
@@ -149,14 +153,20 @@ pub(super) async fn workspace(
         .workspace
         .changed_files_for_task(&lease.task, &branch)
         .await?;
-    let mut expected = before.clone();
-    let Entity::Task(task) = &mut expected.entity else {
-        unreachable!()
-    };
-    task.proof
-        .get_or_insert_with(Default::default)
-        .files_changed = files;
-    save_task(deps, run, lease, before, expected).await?;
+    let observed_branch = branch.clone();
+    update_task(deps, run, lease, None, move |current| {
+        let Entity::Task(mut task) = current.entity else {
+            return Err(StoreError::StaleEpoch);
+        };
+        if task.proof.as_ref().and_then(|proof| proof.branch.as_ref()) != Some(&observed_branch) {
+            return Err(StoreError::StaleEpoch);
+        }
+        task.proof
+            .get_or_insert_with(Default::default)
+            .files_changed = files;
+        Ok(Entity::Task(task))
+    })
+    .await?;
     let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     if approve {
         let current = authorized(deps, run, lease, "merge", cancellation).await?;
@@ -308,19 +318,71 @@ pub(super) async fn save_task(
     before: Record,
     expected: Record,
 ) -> Result<()> {
+    // Criteria observation and invalidation still require the exact task
+    // they observed. The workspace file list is the sole live-row update.
+    update_task(deps, run, lease, Some(before.revision), move |current| {
+        if current != before {
+            return Err(StoreError::StaleEpoch);
+        }
+        Ok(expected.entity)
+    })
+    .await
+}
+
+async fn update_task(
+    deps: &Dependencies,
+    run: &Record,
+    lease: &Lease,
+    expected_revision: Option<Revision>,
+    edit: impl FnOnce(Record) -> orch_core::store::Result<Entity> + Send + 'static,
+) -> Result<()> {
+    let Entity::Run(observed) = &run.entity else {
+        return Err(StoreError::StaleEpoch.into());
+    };
+    let attempt = observed.attempt;
     let evidence = Arc::new(ProofEvidence {
         caller: deps.caller.clone(),
-        before: before.clone(),
-        after: Mutex::new(None),
+        staged: Mutex::new(None),
     });
-    let proof = evidence.clone();
-    let current_run = run.clone();
-    let token = lease.clone();
-    deps.storage.write_daemon_owned(deps.caller.clone(),Lane::Entities,Box::new(move|u|{
-  let current=super::super::claim_v2::selected(u,EntityKind::Task,&token.task,before.revision)?;
-  if current!=before || u.get(EntityKind::Run,&token.run)?.as_ref()!=Some(&current_run) || u.get_lease(&token.task)?.as_ref().is_none_or(|current|!super::start::same_lease(current,&token)) || !matches!(u.get(EntityKind::Agent,&token.agent)?,Some(Record{entity:Entity::Agent(agent),..}) if agent.current_task.as_deref()==Some(token.task.as_str())){return Err(StoreError::StaleEpoch)}
-  let row=u.update(expected.entity,before.revision)?;
-  *proof.after.lock().unwrap_or_else(|e|e.into_inner())=Some(row);Ok(())
- }),evidence).await?;
+    let staged = evidence.clone();
+    let run = run.clone();
+    let lease = lease.clone();
+    deps.storage
+        .write_daemon_owned(
+            deps.caller.clone(),
+            Lane::Entities,
+            Box::new(move |unit| {
+                let current = match expected_revision {
+                    Some(revision) => super::super::claim_v2::selected(
+                        unit,
+                        EntityKind::Task,
+                        &lease.task,
+                        revision,
+                    )?,
+                    None => unit
+                        .get(EntityKind::Task, &lease.task)?
+                        .ok_or(StoreError::StaleEpoch)?,
+                };
+                if !matches!(&current.entity, Entity::Task(task)
+                    if task.status == TaskStatus::InProgress && task.attempts == attempt)
+                    || unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&run)
+                    || unit
+                        .get_lease(&lease.task)?
+                        .as_ref()
+                        .is_none_or(|current| !super::start::same_lease(current, &lease))
+                    || !matches!(unit.get(EntityKind::Agent, &lease.agent)?,
+                        Some(Record { entity: Entity::Agent(agent), .. })
+                            if agent.current_task.as_deref() == Some(lease.task.as_str()))
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                let next = edit(current.clone())?;
+                let after = unit.update(next, current.revision)?;
+                *staged.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some((current, after));
+                Ok(())
+            }),
+            evidence,
+        )
+        .await?;
     Ok(())
 }

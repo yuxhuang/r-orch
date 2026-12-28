@@ -31,6 +31,8 @@
   of the fence of an unknown commit, adds one parameter to the write entry (a `CommitEvidence`), a registration in the
   writer for every unknown outcome, and a closure unit for a permanently refused run. Nothing in it is built, and it
   releases no hold.
+- Amended: decision 12 (2026-12-28) records the R41 closure exception for a proven assignment transfer (PR #1595 D1),
+  and the one case where the closure of a restore (R100) differs from R41.
 - Amended: decision 13 requires paged retry deadlines, point write metadata and an atomic attention fact
   for deletion of a retry diagnostic whose readability was unproved. This amendment records the contract.
 - Scope of the original decision: contracts, and the memory and file references that meet them. The change that carries this
@@ -654,15 +656,17 @@ reference conformance reconciliation (#196) landed and #130 closed:
       finish goes through it, and the engine depends on the core port alone. The spec's "The daemon-owned write entry"
       holds the contract, its tests (D1 to D6, S1 to S16) and the evidence table of the finish.
     - *A permanently refused finish in a running daemon (O-2, O-6, O-7, O-8, O-9).* The supervisor closes the run by one
-      more unit through the same entry, with its own evidence: R41's cancellation of that one run (the run and the task
-      `cancelled`, the task's retry row removed, the agent idle), without an automatic retry, and the spool file is removed
+      more unit through the same entry, with its own evidence. The ordinary owned closure cancels the run and task,
+      removes the task's retry row and idles the agent. The proven assignment transfer exception below frees the task.
+      The closure schedules no automatic retry, and the spool file is removed
       only after that unit commits. R41's judgement of one run and the closure are one function. That the process has ended
       is a precondition of building the unit, since a transaction cannot observe a process; inside the transaction the unit
       binds the trusted handle's identities to the stored run, task, agent and lease. A newer claim protects its task, agent
       and lease; a task mismatch authorizes no change of a related row; for a missing run only a lease that the trusted
       supervisor handle identifies positively is released. The task, its retry row and the agent are written only when the
-      stored task is in progress and the stored agent's current task names it, all three together, so a task that lease
-      expiry or an operator requeued, and one that was deleted or reassigned, keeps its rows. `Refused(EarlierLineage)`
+      stored task is in progress and the stored original agent's current task names it. The ordinary cancellation
+      writes all three together. A task requeued by lease expiry or by an operator, or a deleted task, keeps its
+      existing protection. `Refused(EarlierLineage)`
       gets no closure, and a valid file of that answer takes precedence over every removal at a start, whether the token is
       the stale one of a replaced state or a current one against a lease of another lineage, and whether or not the run is
       finished: it is discarded and counted only when the run is stored finished and no lease names it (the footprint of a
@@ -679,6 +683,28 @@ reference conformance reconciliation (#196) landed and #130 closed:
       Three states leave rows that the closure does not end (a lease that names a finished run; a task in progress that no run
       and no lease names, after an absent run; and the same after a run that was not owned); T15, T13 with R41 (a start
       included) and with T14 (the tick), and T22 own what ends and what reports them.
+    - *Proven assignment transfer during old-run closure (2026-12-28, PR #1595 D1).* The draft RQ-12
+      expectation strands the in-progress task and its original busy agent after releasing the old lease. The
+      draft implementation instead cancels the reassigned task. Preserve the reassignment and clear the old
+      claim in one transaction. Require a matching active attempt, exact fence, intact original task/agent pair,
+      no newer claim and proof of a different canonical assignee. An alias of the original agent, an absent
+      assignment or an unresolved identity gives no such proof. Close the old run once, release only its lease,
+      idle and clear only its original agent, and free the task as `todo` with its current assignment, edits and
+      attempt history. Preserve unrelated rows, including the new agent. Create no result, increment no attempt,
+      schedule no retry and perform no second merge. Retain custody and record a diagnostic before redispatch
+      if the effects or ownership are uncertain. Existing unleased, stale, superseded and terminal protections,
+      explicit R37 task cancellation and ordinary V25 successful finish still apply. The
+      [R41 exception](../specs/2026-11-20-sqlite-storage.md#proven-assignment-transfer-exception)
+      specifies Linux proof of both the transfer and the genuinely missing ownership pair.
+    - *The same judgement at a restore (2026-12-28, PR #1595).* R100 closes each leased run of a backup as R41
+      closes a run whose process is gone, on stored metadata, in a function of its own because it opens no object
+      store. It writes the task, its retry row and the agent only while the run owns them, applies the exception
+      above, and treats any other lease of the original agent as a newer claim, as the live closure does. It ends a
+      lease of any lineage as its run's own, and requires the backup's lineage only for a transfer. It differs in
+      one case: a leased agent with no row, as a peer's has none, keeps the restore's cancellation of the task and
+      removal of its retry row. Preserving those rows would leave every task that ran on another machine in
+      progress with no run and no lease after each restore, which no start finds. A task that the ownership test
+      preserves can be left in that state too; the restore's report counts the runs it ended and names no task.
     - *Prerequisite.* The claimed-run allocation of decision 10 (PR #573). The finish reads the claim that allocation
       writes, so the producer's base contains it.
     - *What it releases.* Nothing. The engine's finish and replay need a verified producer commit with its parity
