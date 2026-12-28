@@ -20,18 +20,24 @@
 //!   emission cannot lose an event. The channel is sized generously and
 //!   `Lagged` is surfaced as a `tracing::warn`, never silently ignored. A
 //!   subscriber that must not miss events consumes on a dedicated task.
+//! - A stream subscriber is also told of each run whose output will not all
+//!   arrive ([`EventBus::report_incomplete_output`]). Those reports wait in a
+//!   queue of their own, so a lag drops none, and each keeps its place among the
+//!   events. Only [`follow_output`] hands them out.
 //! - `emit` snapshots the handler list before dispatching, so a handler that
 //!   subscribes during dispatch does not receive the in-flight event. JS `Set`
 //!   iteration *would* visit it. Snapshotting is what makes [`EventBus::once`]
 //!   able to unsubscribe itself from inside its own call, and nothing in the
 //!   suite depends on the other reading.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use orch_domain::{OrchestratorEvent, OrchestratorEventType};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// Channel capacity. Generous because the lossy case is the thing to avoid
 /// (ARCHITECTURE §6.5).
@@ -57,6 +63,10 @@ struct Registry {
     /// Which event types have already produced a leak warning. `"*"` stands
     /// for the wildcard bucket.
     warned: HashSet<String>,
+    /// Events sent on the stream channel so far: the place of the next report.
+    sent: u64,
+    /// One queue of reports for each stream subscriber, with the place of each.
+    reports: Vec<mpsc::UnboundedSender<(u64, IncompleteOutput)>>,
 }
 
 impl Registry {
@@ -161,10 +171,11 @@ impl EventBus {
 
     pub(crate) fn emit_immediate(&self, event: OrchestratorEvent) {
         let event = Arc::new(event);
-        let _ = self.tx.send(Arc::clone(&event));
-
         let (typed, wildcard) = {
-            let registry = lock(&self.registry);
+            let mut registry = lock(&self.registry);
+            // Sent and counted under one lock, so a report's place is exact.
+            registry.sent += 1;
+            let _ = self.tx.send(Arc::clone(&event));
             let typed: Vec<EventHandler> = registry
                 .typed
                 .get(&event.event_type())
@@ -315,9 +326,16 @@ impl EventBus {
 
     /// A streaming receiver. Independent of the synchronous handlers.
     pub fn subscribe(&self) -> EventSubscription {
+        let (sender, reports) = mpsc::unbounded_channel();
+        let mut registry = lock(&self.registry);
+        registry.reports.retain(|queue| !queue.is_closed());
+        registry.reports.push(sender);
         EventSubscription {
             rx: self.tx.subscribe(),
+            seen: registry.sent,
             skipped: 0,
+            reports,
+            due: None,
         }
     }
 
@@ -325,6 +343,43 @@ impl EventBus {
     pub fn subscriber_count(&self) -> usize {
         self.tx.receiver_count()
     }
+
+    /// Tell every stream subscriber that some of a run's stored output will not
+    /// reach it. This is not an event: it has no wire form and no handler sees
+    /// it, only a log follower inside [`follow_output`].
+    pub fn report_incomplete_output(&self, run: IncompleteOutput) {
+        let mut registry = lock(&self.registry);
+        let at = registry.sent;
+        registry
+            .reports
+            .retain(|queue| queue.send((at, run.clone())).is_ok());
+    }
+}
+
+/// A run whose stored output will not all reach the stream subscribers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteOutput {
+    pub run_id: String,
+    pub task_id: String,
+    pub agent_id: String,
+}
+
+tokio::task_local! {
+    /// Present while a log follower receives: where `recv` leaves a report.
+    static FOLLOWER: Cell<Option<IncompleteOutput>>;
+}
+
+/// Run one receive for a log follower. An [`EventSubscription::recv`] reached
+/// inside it, directly or through a wrapper in the same task, answers `None`
+/// when a report is due, and the run comes back beside that answer. Without a
+/// report the second value is `None` and the answer means what it always did.
+pub async fn follow_output<T>(receive: impl Future<Output = T>) -> (T, Option<IncompleteOutput>) {
+    FOLLOWER
+        .scope(Cell::new(None), async {
+            let received = receive.await;
+            (received, FOLLOWER.with(Cell::take))
+        })
+        .await
 }
 
 /// Run one handler, containing a panic so it cannot break the chain. The
@@ -390,31 +445,59 @@ impl Unsubscribe {
 #[derive(Debug)]
 pub struct EventSubscription {
     rx: broadcast::Receiver<Arc<OrchestratorEvent>>,
+    /// Events sent before the next one this receiver gets.
+    seen: u64,
     skipped: u64,
+    reports: mpsc::UnboundedReceiver<(u64, IncompleteOutput)>,
+    /// A report taken from the queue and not yet due.
+    due: Option<(u64, IncompleteOutput)>,
 }
 
 impl EventSubscription {
-    /// The next event, or `None` once the bus is dropped.
+    /// The next event, or `None` once the bus is dropped. Inside
+    /// [`follow_output`], also `None` when a report is due.
     ///
     /// A lag is logged and counted, and the stream continues from the oldest
     /// retained event, which is what a lossy fan-out means in practice.
     pub async fn recv(&mut self) -> Option<Arc<OrchestratorEvent>> {
         loop {
-            match self.rx.recv().await {
-                Ok(event) => return Some(event),
-                Err(broadcast::error::RecvError::Lagged(skipped)) => self.note_lag(skipped),
-                Err(broadcast::error::RecvError::Closed) => return None,
+            if self.due.is_none() {
+                self.due = self.reports.try_recv().ok();
+            }
+            if let Some((_, run)) = self.due.take_if(|(at, _)| *at <= self.seen) {
+                // A receive that follows no log passes the report by.
+                if FOLLOWER.try_with(|slot| slot.set(Some(run))).is_ok() {
+                    return None;
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                Some(report) = self.reports.recv(), if self.due.is_none() => {
+                    self.due = Some(report);
+                }
+                received = self.rx.recv() => match received {
+                    Ok(event) => {
+                        self.seen += 1;
+                        return Some(event);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => self.note_lag(skipped),
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
             }
         }
     }
 
     /// Drain everything buffered without waiting. Used by the CLI, which
-    /// emits and then reports in one process.
+    /// emits and then reports in one process. It hands out no reports.
     pub fn try_drain(&mut self) -> Vec<Arc<OrchestratorEvent>> {
         let mut events = Vec::new();
         loop {
             match self.rx.try_recv() {
-                Ok(event) => events.push(event),
+                Ok(event) => {
+                    self.seen += 1;
+                    events.push(event);
+                }
                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => self.note_lag(skipped),
                 Err(_) => return events,
             }
@@ -435,6 +518,7 @@ impl EventSubscription {
     }
 
     fn note_lag(&mut self, skipped: u64) {
+        self.seen = self.seen.saturating_add(skipped);
         self.skipped = self.skipped.saturating_add(skipped);
         tracing::warn!(
             skipped,
@@ -941,5 +1025,96 @@ mod tests {
                 .listener_count(OrchestratorEventType::TaskCreated),
             1
         );
+    }
+
+    // ── incomplete output ────────────────────────────────────────────────
+
+    fn unsent(run: &str) -> IncompleteOutput {
+        IncompleteOutput {
+            run_id: run.into(),
+            task_id: "tsk_1".into(),
+            agent_id: "agt_1".into(),
+        }
+    }
+
+    /// The task of the next event a follower gets, or the run it is told about.
+    async fn step(sub: &mut EventSubscription) -> String {
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(5), follow_output(sub.recv()))
+                .await
+                .expect("the follower has something to read");
+        match received {
+            (None, Some(run)) => format!("incomplete {}", run.run_id),
+            (Some(event), None) => match event.as_ref() {
+                OrchestratorEvent::TaskStatusChanged { task_id, .. } => task_id.clone(),
+                other => panic!("an unexpected event: {other:?}"),
+            },
+            other => panic!("an event or a report, never both or neither: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_reaches_a_follower_between_the_events_around_it() {
+        let bus = EventBus::new();
+        bus.report_incomplete_output(unsent("run_before_it_subscribed"));
+        let mut first = bus.subscribe();
+        let mut second = bus.subscribe();
+        bus.emit(status_changed("tsk_before"));
+        bus.report_incomplete_output(unsent("run_1"));
+        bus.emit(status_changed("tsk_after"));
+        for sub in [&mut first, &mut second] {
+            assert_eq!(step(sub).await, "tsk_before");
+            assert_eq!(step(sub).await, "incomplete run_1");
+            assert_eq!(step(sub).await, "tsk_after");
+        }
+    }
+
+    #[tokio::test]
+    async fn lag_does_not_swallow_an_incomplete_run() {
+        let bus = EventBus::with_capacity(2);
+        let mut sub = bus.subscribe();
+        bus.emit(status_changed("tsk_dropped"));
+        bus.report_incomplete_output(unsent("run_1"));
+        for n in 0..5 {
+            bus.emit(status_changed(&format!("tsk_{n}")));
+        }
+        assert_eq!(step(&mut sub).await, "incomplete run_1");
+        assert_eq!(step(&mut sub).await, "tsk_3");
+        assert_eq!(step(&mut sub).await, "tsk_4");
+        assert_eq!(sub.skipped(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_wakes_a_follower_that_waits() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe();
+        let (got, ()) = tokio::join!(step(&mut sub), async {
+            tokio::task::yield_now().await;
+            bus.report_incomplete_output(unsent("run_1"));
+        });
+        assert_eq!(got, "incomplete run_1");
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_does_not_end_a_receive_that_follows_no_log() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe();
+        bus.report_incomplete_output(unsent("run_1"));
+        bus.emit(status_changed("tsk_next"));
+        assert!(sub.recv().await.is_some());
+        drop(bus);
+        assert!(sub.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_run_is_told_before_the_dropped_bus_ends_the_follower() {
+        let bus = EventBus::new();
+        let mut sub = bus.subscribe();
+        bus.emit(status_changed("tsk_last"));
+        bus.report_incomplete_output(unsent("run_1"));
+        drop(bus);
+        assert_eq!(step(&mut sub).await, "tsk_last");
+        assert_eq!(step(&mut sub).await, "incomplete run_1");
+        assert_eq!(follow_output(sub.recv()).await, (None, None));
     }
 }
