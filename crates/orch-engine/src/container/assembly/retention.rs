@@ -2,49 +2,33 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use orch_core::{
-    clock::Clock,
-    store::{self, Caller},
-};
+use orch_core::{clock::Clock, store::Caller};
 use orch_infra::sqlite::SqliteStorage;
+pub(super) use orch_infra::sqlite::{FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY};
 
 use crate::maintenance::{
     handlers::{DueTimes, Handlers, LeaseExpiry},
     jobs::wal::WalCheckpoint,
-    prune::{EventPruner, Pruned, Retention},
+    prune::{EventPruner, Retention},
 };
 
-struct SqliteEventPruner(Arc<SqliteStorage>);
-
-#[async_trait]
-impl EventPruner for SqliteEventPruner {
-    async fn prune(&self, caller: Caller, retention: Retention) -> store::Result<Pruned> {
-        let (runs, events) = self
-            .0
-            .prune_retained_run_events(caller, retention.success_days, retention.failed_days)
-            .await?;
-        Ok(Pruned { runs, events })
-    }
-}
-
-/// Build the handlers using the served project's trusted owner and configured
-/// retention. A daily pass takes neither value from a request.
+/// The timer supplies the served project owner. The pruner reads that
+/// project's retention at each pass, using these defaults for absent rows.
 pub(super) fn handlers(
     storage: Arc<SqliteStorage>,
     owner: Caller,
     clock: Arc<dyn Clock>,
-    configured: Retention,
+    pruner: Arc<dyn EventPruner>,
     expiry: Arc<dyn LeaseExpiry>,
     wal: WalCheckpoint,
     due: Arc<dyn DueTimes>,
 ) -> Handlers {
     Handlers {
-        pruner: Arc::new(SqliteEventPruner(storage.clone())),
+        pruner,
         storage,
         caller: owner,
         clock,
-        retention: configured,
+        retention: Retention::default(),
         expiry,
         wal,
         due,

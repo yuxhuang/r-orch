@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use orch_core::{
     RunUsage,
-    clock::iso_from_epoch_ms,
+    clock::{Clock, iso_from_epoch_ms},
     store::{
-        Caller, EntityKind, Lane, Principal, Storage, StorageExt,
+        self, Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, Storage, StorageExt,
         events::SequencedEvent,
         finish::{RunFinish, RunOutcome, RunResult, TotalsDelta},
         leases::ClaimedRunOutcome,
@@ -13,17 +14,21 @@ use orch_core::{
 };
 use orch_domain::{RunEvent, RunEventType, RunStatus};
 use orch_infra::{
-    data_dir::{DataDir, Holder, LockKind},
+    blob::{BlobHash, DiskBlobStore},
+    data_dir::{DataDir, Holder, LockKind, confined::ConfinedDir},
     sqlite::{
-        StorageOptions,
+        SqliteStorage, StorageOptions,
         test_support::{self, CommitControl, CommitFault},
     },
 };
 use tokio_util::sync::CancellationToken;
 
-use super::*;
+use super::{FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY, handlers};
+use crate::container::assembly::timers::Timers;
 use crate::maintenance::{
-    driver::{JobError, Jobs, Ran},
+    driver::{Driver, JobError, Jobs, Ran},
+    handlers::{DueTimes, Handlers, LeaseExpiry},
+    jobs::wal::WalCheckpoint,
     prune::PruneError,
     timer::Job,
 };
@@ -33,6 +38,8 @@ const FOREIGN: &str = "foreign";
 const DAY: i64 = 86_400_000;
 const NOW: i64 = 1_775_088_000_000;
 const JOB: Job = Job::PruneEvents;
+const BOUND: Duration = Duration::from_secs(5);
+const PROMPT: &str = "synthetic retained run prompt";
 
 struct At;
 
@@ -82,7 +89,7 @@ fn open(path: &Path) -> (Arc<SqliteStorage>, CommitControl) {
             executable: "/synthetic/orch".into(),
         },
     )
-    .unwrap();
+    .expect("synthetic fixture operation succeeds");
     let (storage, control) = test_support::open(
         Arc::new(data),
         StorageOptions {
@@ -90,16 +97,16 @@ fn open(path: &Path) -> (Arc<SqliteStorage>, CommitControl) {
             ..StorageOptions::default()
         },
     )
-    .unwrap();
+    .expect("synthetic fixture operation succeeds");
     (Arc::new(storage), control)
 }
 
-fn daily(storage: &Arc<SqliteStorage>, configured: Retention) -> Handlers {
+fn daily(storage: &Arc<SqliteStorage>, timers: &Timers) -> Handlers {
     handlers(
         storage.clone(),
         owner(PROJECT),
         Arc::new(At),
-        configured,
+        timers.event_pruner(storage.clone()),
         Arc::new(Unused),
         WalCheckpoint::new(
             storage.clone(),
@@ -110,6 +117,42 @@ fn daily(storage: &Arc<SqliteStorage>, configured: Retention) -> Handlers {
         ),
         Arc::new(Unused),
     )
+}
+
+async fn policy(
+    storage: &SqliteStorage,
+    project: &str,
+    success: &'static str,
+    failed: &'static str,
+) {
+    storage
+        .transaction(owner(project), Lane::Entities, move |unit| {
+            for (key, value) in [
+                (SUCCESS_RETENTION_KEY, success),
+                (FAILED_RETENTION_KEY, failed),
+            ] {
+                let row = Entity::Config(ConfigEntry {
+                    key: key.into(),
+                    value: value.into(),
+                });
+                if let Some(previous) = unit.get(EntityKind::Config, key)? {
+                    unit.update(row, previous.revision)?;
+                } else {
+                    unit.create(row)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .expect("store synthetic retention settings");
+}
+
+fn usage() -> RunUsage {
+    RunUsage {
+        tokens_input: Some(11),
+        model: Some("synthetic-model".into()),
+        ..RunUsage::default()
+    }
 }
 
 fn event(project: &str, run: &str) -> SequencedEvent {
@@ -141,6 +184,9 @@ async fn seed(
     run.task_id = format!("tsk_{id}");
     run.agent_id = format!("agt_{id}");
     run.started_at = iso_from_epoch_ms(finished_at - 1_000);
+    if id == "run_old_ok" {
+        run.prompt = PROMPT.into();
+    }
     storage
         .transaction(owner(project), Lane::Claims, move |unit| {
             // Seed through storage. This never reaches an execution caller.
@@ -163,7 +209,7 @@ async fn seed(
                         error_kind: None,
                         tokens: None,
                     },
-                    usage: RunUsage::default(),
+                    usage: usage(),
                     result: Some(result(project, id)),
                     task: None,
                     agent: None,
@@ -176,14 +222,35 @@ async fn seed(
             Ok(())
         })
         .await
-        .unwrap();
+        .expect("synthetic fixture operation succeeds");
 }
 
 async fn assert_run(storage: &SqliteStorage, project: &str, run: &str, kept: bool) {
-    let view = storage.read(owner(project)).await.unwrap();
-    assert!(view.get(EntityKind::Run, run).await.unwrap().is_some());
+    let view = storage
+        .read(owner(project))
+        .await
+        .expect("synthetic fixture operation succeeds");
+    let record = view
+        .get(EntityKind::Run, run)
+        .await
+        .expect("read the synthetic run")
+        .expect("pruning preserves the run");
+    if run == "run_old_ok" {
+        let Entity::Run(stored) = record.entity else {
+            panic!("expected a run");
+        };
+        assert_eq!(stored.prompt, PROMPT);
+    }
     assert_eq!(
-        view.read_run_result(run).await.unwrap(),
+        view.read_run_usage(run)
+            .await
+            .expect("read preserved usage"),
+        Some(usage())
+    );
+    assert_eq!(
+        view.read_run_result(run)
+            .await
+            .expect("synthetic fixture operation succeeds"),
         Some(result(project, run))
     );
     let expected = if kept {
@@ -191,12 +258,20 @@ async fn assert_run(storage: &SqliteStorage, project: &str, run: &str, kept: boo
     } else {
         vec![]
     };
-    assert_eq!(view.read_events(run, 0, 2).await.unwrap(), expected);
+    assert_eq!(
+        view.read_events(run, 0, 2)
+            .await
+            .expect("synthetic fixture operation succeeds"),
+        expected
+    );
 }
 
 async fn completed(handlers: &Handlers) {
     assert_eq!(
-        handlers.run(JOB).await.unwrap(),
+        handlers
+            .run(JOB)
+            .await
+            .expect("synthetic fixture operation succeeds"),
         Ran::Completed {
             next_due_at: NOW + DAY,
         }
@@ -205,7 +280,7 @@ async fn completed(handlers: &Handlers) {
 
 #[tokio::test]
 async fn daily_sqlite_retention_uses_both_strict_cutoffs_and_survives_reopen() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("synthetic fixture operation succeeds");
     assert_hermetic(root.path());
     let path = root.path().join("data");
     let (storage, _) = open(&path);
@@ -237,17 +312,29 @@ async fn daily_sqlite_retention_uses_both_strict_cutoffs_and_survives_reopen() {
         NOW - 30 * DAY,
     )
     .await;
-    let policy = Retention {
-        success_days: Some(7),
-        failed_days: Some(20),
-    };
-    completed(&daily(&storage, policy)).await;
+    policy(&storage, PROJECT, "7", "20").await;
+    policy(&storage, FOREIGN, r#""never""#, r#""never""#).await;
+    let data_root = ConfinedDir::open(&path).expect("open the synthetic data root");
+    let disk = DiskBlobStore::open(&data_root).expect("open the synthetic blob store");
+    let bytes = PROMPT.as_bytes();
+    let hash = BlobHash::of(bytes);
+    assert_eq!(disk.get(&hash).expect("read the referenced blob"), bytes);
+    let timers = Timers::new(Arc::new(At));
+    completed(&daily(&storage, &timers)).await;
+    assert_eq!(
+        disk.get(&hash)
+            .expect("the referenced blob survives pruning"),
+        bytes
+    );
     for (id, _, _, kept) in cases {
         assert_run(&storage, PROJECT, id, kept).await;
     }
     assert_run(&storage, FOREIGN, "run_old_ok", true).await;
     assert_run(&storage, FOREIGN, "run_old_fail", true).await;
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("synthetic fixture operation succeeds");
     drop(storage);
 
     let (storage, _) = open(&path);
@@ -256,12 +343,16 @@ async fn daily_sqlite_retention_uses_both_strict_cutoffs_and_survives_reopen() {
     }
     assert_run(&storage, FOREIGN, "run_old_ok", true).await;
     assert_run(&storage, FOREIGN, "run_old_fail", true).await;
-    storage.close().await.unwrap();
+    assert_eq!(disk.get(&hash).expect("the blob survives reopening"), bytes);
+    storage
+        .close()
+        .await
+        .expect("synthetic fixture operation succeeds");
 }
 
 #[tokio::test]
 async fn daily_sqlite_retention_accepts_never_independently_for_each_class() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("synthetic fixture operation succeeds");
     assert_hermetic(root.path());
     let (storage, _) = open(&root.path().join("data"));
     seed(
@@ -280,17 +371,13 @@ async fn daily_sqlite_retention_accepts_never_independently_for_each_class() {
         NOW - 500 * DAY,
     )
     .await;
-    for failed_days in [None, Some(1)] {
-        completed(&daily(
-            &storage,
-            Retention {
-                success_days: None,
-                failed_days,
-            },
-        ))
-        .await;
+    let timers = Timers::new(Arc::new(At));
+    let daily = daily(&storage, &timers);
+    for (failed_days, keeps_failed) in [(r#""never""#, true), ("1", false)] {
+        policy(&storage, PROJECT, r#""never""#, failed_days).await;
+        completed(&daily).await;
         assert_run(&storage, PROJECT, "run_ok", true).await;
-        assert_run(&storage, PROJECT, "run_fail", failed_days.is_none()).await;
+        assert_run(&storage, PROJECT, "run_fail", keeps_failed).await;
     }
     seed(
         &storage,
@@ -300,22 +387,19 @@ async fn daily_sqlite_retention_accepts_never_independently_for_each_class() {
         NOW - 500 * DAY,
     )
     .await;
-    completed(&daily(
-        &storage,
-        Retention {
-            success_days: Some(1),
-            failed_days: None,
-        },
-    ))
-    .await;
+    policy(&storage, PROJECT, "1", r#""never""#).await;
+    completed(&daily).await;
     assert_run(&storage, PROJECT, "run_ok", false).await;
     assert_run(&storage, PROJECT, "run_fail_again", true).await;
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("synthetic fixture operation succeeds");
 }
 
 #[tokio::test]
 async fn daily_sqlite_retention_propagates_a_rolled_back_write_and_can_retry() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("synthetic fixture operation succeeds");
     assert_hermetic(root.path());
     let path = root.path().join("data");
     let (storage, fault) = open(&path);
@@ -327,11 +411,13 @@ async fn daily_sqlite_retention_propagates_a_rolled_back_write_and_can_retry() {
         NOW - 500 * DAY,
     )
     .await;
-    fault.arm(CommitFault::RolledBackUnknown).unwrap();
-    let error = daily(&storage, Retention::default())
+    fault
+        .arm(CommitFault::RolledBackUnknown)
+        .expect("synthetic fixture operation succeeds");
+    let error = daily(&storage, &Timers::new(Arc::new(At)))
         .run(JOB)
         .await
-        .unwrap_err();
+        .expect_err("the rolled-back prune must fail");
     assert!(
         matches!(
             error.downcast_ref::<PruneError>(),
@@ -340,12 +426,133 @@ async fn daily_sqlite_retention_propagates_a_rolled_back_write_and_can_retry() {
         "{error}"
     );
     assert_run(&storage, PROJECT, "run_retry", true).await;
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("synthetic fixture operation succeeds");
     drop(storage);
 
     let (storage, _) = open(&path);
     assert_run(&storage, PROJECT, "run_retry", true).await;
-    completed(&daily(&storage, Retention::default())).await;
+    completed(&daily(&storage, &Timers::new(Arc::new(At)))).await;
     assert_run(&storage, PROJECT, "run_retry", false).await;
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("synthetic fixture operation succeeds");
+}
+
+#[tokio::test]
+async fn invalid_daily_policy_preserves_events_from_both_classes() {
+    let root = tempfile::tempdir().expect("create a synthetic project");
+    assert_hermetic(root.path());
+    let (storage, _) = open(&root.path().join("data"));
+    for (id, status) in [
+        ("run_ok", RunStatus::Succeeded),
+        ("run_fail", RunStatus::Failed),
+    ] {
+        seed(&storage, PROJECT, id, status, NOW - 500 * DAY).await;
+    }
+    let timers = Timers::new(Arc::new(At));
+    let daily = daily(&storage, &timers);
+    for invalid in ["null", "-1", "1.0", "4294967296", r#""1""#, "never"] {
+        policy(&storage, PROJECT, "1", invalid).await;
+        let error = daily
+            .run(JOB)
+            .await
+            .expect_err("invalid policy refuses the pass");
+        assert!(
+            matches!(
+                error.downcast_ref::<PruneError>(),
+                Some(PruneError::Store(_))
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains(FAILED_RETENTION_KEY), "{error}");
+        assert_run(&storage, PROJECT, "run_ok", true).await;
+        assert_run(&storage, PROJECT, "run_fail", true).await;
+    }
+    storage.close().await.expect("close the synthetic store");
+}
+
+#[tokio::test]
+async fn stopped_daily_pass_settles_its_batch_and_retries_after_reopen() {
+    let root = tempfile::tempdir().expect("create a synthetic project");
+    assert_hermetic(root.path());
+    let path = root.path().join("data");
+    let (storage, _) = open(&path);
+    seed(
+        &storage,
+        PROJECT,
+        "run_first",
+        RunStatus::Succeeded,
+        NOW - 500 * DAY,
+    )
+    .await;
+
+    let timers = Timers::new(Arc::new(At));
+    let jobs = daily(&storage, &timers);
+    let (entered, release) = storage.hold_next_event_prune_receipt(PROJECT);
+    let stop = CancellationToken::new();
+    let driver_stop = stop.clone();
+    let due = BTreeMap::from([(JOB, NOW - 1)]);
+    let driver = tokio::spawn(async move {
+        Driver::new(due)
+            .run(&jobs, &At, driver_stop, Duration::ZERO)
+            .await
+    });
+
+    tokio::time::timeout(BOUND, entered)
+        .await
+        .expect("the daily batch enters storage")
+        .expect("the receipt rendezvous remains open");
+    // This run appears after the first selection. Its events must remain
+    // available for the next pass if the current one is interrupted.
+    seed(
+        &storage,
+        PROJECT,
+        "run_later",
+        RunStatus::Succeeded,
+        NOW - 500 * DAY,
+    )
+    .await;
+
+    storage.seal_event_prune(PROJECT);
+    timers.close();
+    stop.cancel();
+    let stopped = tokio::time::timeout(BOUND, driver)
+        .await
+        .expect("stop ends the timer driver without the held receipt")
+        .expect("the synthetic driver returns");
+    assert_eq!(stopped.due, BTreeMap::from([(JOB, NOW - 1)]));
+    assert!(stopped.interrupted.contains(&JOB));
+
+    {
+        let drain = storage.drain_event_prune(PROJECT);
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        release.send(()).expect("release the admitted batch");
+        tokio::time::timeout(BOUND, drain)
+            .await
+            .expect("the admitted batch settles")
+            .expect("settlement is known");
+    }
+    assert_run(&storage, PROJECT, "run_first", false).await;
+    assert_run(&storage, PROJECT, "run_later", true).await;
+    storage.close().await.expect("close the synthetic store");
+    drop(storage);
+
+    let (storage, _) = open(&path);
+    daily(&storage, &timers)
+        .run(JOB)
+        .await
+        .expect_err("the closed timer refuses a pass even against the reopened store");
+    assert_run(&storage, PROJECT, "run_later", true).await;
+    completed(&daily(&storage, &Timers::new(Arc::new(At)))).await;
+    assert_run(&storage, PROJECT, "run_first", false).await;
+    assert_run(&storage, PROJECT, "run_later", false).await;
+    storage
+        .close()
+        .await
+        .expect("close the reopened synthetic store");
 }
