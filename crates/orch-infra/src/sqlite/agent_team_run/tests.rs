@@ -875,6 +875,11 @@ fn native_process_start_keeps_exact_text_and_rejects_unpaired_or_malformed_value
             .map(|code| (format!("a{}b", char::from_u32(code).unwrap()), false)),
     );
     for (text, valid) in cases {
+        let held = orch_core::process::ProcessStart::from_recorded(&text);
+        assert_eq!(held.is_ok(), valid, "held: {text:?}");
+        if valid {
+            assert_eq!(held.expect("valid recorded process start").as_str(), text);
+        }
         assert_eq!(
             orch_domain::run::is_valid_process_start(&text),
             valid,

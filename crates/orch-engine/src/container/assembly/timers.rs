@@ -358,12 +358,40 @@ impl DiskProbe for OrParent {
     }
 }
 
+/// What a test sees of one runtime's attention read that outlives its sample.
+#[cfg(test)]
+#[derive(Default)]
+struct Observed {
+    /// The sample's waiter returned at its time limit.
+    timed_out: Arc<tokio::sync::Notify>,
+    /// The ordinary pass's wait for the read was polled and did not finish.
+    ordinary_pending: tokio::sync::Notify,
+    /// The driver's last wait, after the evaluation retired, did not finish.
+    stop_pending: tokio::sync::Notify,
+}
+
+/// `wait`, telling `pending` whenever a poll of it does not finish.
+#[cfg(test)]
+async fn noting_pending(wait: impl Future<Output = ()>, pending: &tokio::sync::Notify) {
+    let mut wait = std::pin::pin!(wait);
+    std::future::poll_fn(|context| {
+        let polled = wait.as_mut().poll(context);
+        if polled.is_pending() {
+            pending.notify_one();
+        }
+        polled
+    })
+    .await;
+}
+
 /// The timer of one inactive runtime.
 pub(super) struct Timers {
     clock: Arc<dyn Clock>,
     handover: Handover,
     expiry: OnceLock<Arc<TimerExpiry>>,
     driver: tokio::sync::Mutex<Option<JoinHandle<Stopped>>>,
+    #[cfg(test)]
+    observed: Arc<Observed>,
 }
 
 impl Timers {
@@ -373,6 +401,8 @@ impl Timers {
             handover: Handover::default(),
             expiry: OnceLock::new(),
             driver: Default::default(),
+            #[cfg(test)]
+            observed: Arc::default(),
         }
     }
 
@@ -504,6 +534,17 @@ impl Inactive {
             storage.clone(),
             self.caller.principal.clone(),
         ));
+        let waiting = WaitingInput::new(
+            storage,
+            Arc::new(switch),
+            self.caller.clone(),
+            // No remote controller is served here.
+            None,
+            clock.clone(),
+            senses.monotonic,
+        );
+        #[cfg(test)]
+        let waiting = waiting.noting_timeout(self.timers.observed.timed_out.clone());
         let evaluation = AttentionEvaluation::new(AttentionSubjects {
             evaluator: evaluator.clone(),
             project: self.caller.project.clone(),
@@ -513,19 +554,13 @@ impl Inactive {
                 Arc::new(OrParent(senses.disk)),
                 self.state_root.join("workspaces"),
             ),
-            waiting: tokio::sync::Mutex::new(WaitingInput::new(
-                storage,
-                Arc::new(switch),
-                self.caller.clone(),
-                // No remote controller is served here.
-                None,
-                clock.clone(),
-                senses.monotonic,
-            )),
+            waiting: tokio::sync::Mutex::new(waiting),
         });
         let optimizer: Fenced<dyn Optimizer> = Fenced::new(ports.optimizer, &handover);
         let caller = self.caller.clone();
         let stop = handover.stop.clone();
+        #[cfg(test)]
+        let observed = self.timers.observed.clone();
         *driver = Some(tokio::spawn(async move {
             let attention = handlers.with_attention_expiry(&evaluator, ATTENTION_RETENTION);
             // Built once, so each expiry keeps its place from pass to pass.
@@ -543,6 +578,8 @@ impl Inactive {
             let settled = SettledAttention {
                 jobs: &evaluated,
                 handover: &attention_handover,
+                #[cfg(test)]
+                pending: &observed.ordinary_pending,
             };
             let jobs = WithOptimize {
                 jobs: &settled,
@@ -562,7 +599,10 @@ impl Inactive {
                 .await;
             // The settlement waits for this task, and so for the probes.
             evaluation.retire().await;
-            attention_handover.settled().await;
+            let last_read = attention_handover.settled();
+            #[cfg(test)]
+            let last_read = noting_pending(last_read, &observed.stop_pending);
+            last_read.await;
             stopped
         }));
         Ok(())
@@ -2851,6 +2891,563 @@ mod tests {
             assert_eq!(runs(&engine.storage).await, before);
             Box::pin(runtime.shutdown()).await;
         });
+    }
+
+    /// Attention snapshot reads that are still running when the time limit of
+    /// their sample has dropped the waiter (R83, R139).
+    mod timed_out_sample {
+        use super::*;
+        use crate::attention::waiting::SAMPLE_LIMIT;
+        use orch_core::{
+            RunUsage,
+            store::{
+                Page, Record,
+                attention::{AttentionCursor, AttentionPage, AttentionRead},
+                events::{EventGap, EventRead, SequencedEvent},
+                expiry::{ExpiryJob, ExpiryRead},
+                finish::{FinishRead, ProjectTotals, RunResult},
+                intents::{Intent, IntentRead},
+                leases::{
+                    Lease, LeaseRead,
+                    restart::{PeerDiscovery, PeerReservationRecord},
+                },
+                outbound::OutboundIdentityMatch,
+                retries::{
+                    Retry, RetryCursor, RetryPage, RetryRead,
+                    stream::{self, RetryTextPage, RetryTextRead, RetryTextSink},
+                },
+            },
+        };
+
+        /// Older than the attention retention at `T0`, so expiry deletes it.
+        const LONG_RESOLVED: i64 = T0 - 100 * 24 * 60 * 60 * 1_000;
+        const EVALUATION_DUE: i64 = T0 - 100;
+        const EXPIRY_DUE: i64 = T0 - 50;
+
+        /// The real storage, whose snapshots wait at `gate` before they list
+        /// the agents. Only the dispatch sample lists them, inside its time
+        /// limit.
+        struct HeldRoster {
+            real: Arc<dyn Storage>,
+            gate: Arc<Gate>,
+            /// Whether each listing that passed the gate then succeeded.
+            answered: Arc<Mutex<Vec<bool>>>,
+        }
+
+        #[async_trait]
+        impl Storage for HeldRoster {
+            async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+                Ok(Box::new(HeldRosterSnapshot {
+                    real: self.real.read(caller).await?,
+                    gate: self.gate.clone(),
+                    answered: self.answered.clone(),
+                }))
+            }
+
+            async fn write(
+                &self,
+                caller: Caller,
+                lane: Lane,
+                work: WriteWork,
+            ) -> store::Result<()> {
+                self.real.write(caller, lane, work).await
+            }
+
+            async fn write_daemon_owned(
+                &self,
+                caller: Caller,
+                lane: Lane,
+                work: WriteWork,
+                evidence: Arc<dyn CommitEvidence>,
+            ) -> store::Result<()> {
+                self.real
+                    .write_daemon_owned(caller, lane, work, evidence)
+                    .await
+            }
+        }
+
+        struct HeldRosterSnapshot {
+            real: Box<dyn ReadSnapshot>,
+            gate: Arc<Gate>,
+            answered: Arc<Mutex<Vec<bool>>>,
+        }
+
+        #[async_trait]
+        impl ReadSnapshot for HeldRosterSnapshot {
+            fn caller(&self) -> &Caller {
+                self.real.caller()
+            }
+
+            async fn get(&self, kind: EntityKind, id: &str) -> store::Result<Option<Record>> {
+                self.real.get(kind, id).await
+            }
+
+            async fn list(
+                &self,
+                filter: &Filter,
+                page: &PageRequest,
+            ) -> store::Result<Page<Record>> {
+                if !matches!(filter, Filter::Agents) {
+                    return self.real.list(filter, page).await;
+                }
+                self.gate.pass().await;
+                let answer = self.real.list(filter, page).await;
+                self.answered
+                    .lock()
+                    .expect("the answers are not poisoned")
+                    .push(answer.is_ok());
+                answer
+            }
+
+            async fn outbound_identity(
+                &self,
+                message: &Message,
+            ) -> store::Result<OutboundIdentityMatch> {
+                self.real.outbound_identity(message).await
+            }
+        }
+
+        #[async_trait]
+        impl AttentionRead for HeldRosterSnapshot {
+            async fn read_attention(&self, id: u64) -> store::Result<Option<Attention>> {
+                self.real.read_attention(id).await
+            }
+
+            async fn read_attention_page(
+                &self,
+                filter: AttentionFilter,
+                after: Option<&AttentionCursor>,
+                limit: usize,
+            ) -> store::Result<AttentionPage> {
+                self.real.read_attention_page(filter, after, limit).await
+            }
+        }
+
+        #[async_trait]
+        impl LeaseRead for HeldRosterSnapshot {
+            async fn read_lease(&self, task: &str) -> store::Result<Option<Lease>> {
+                self.real.read_lease(task).await
+            }
+
+            async fn read_agent_lease(&self, agent: &str) -> store::Result<Option<Lease>> {
+                self.real.read_agent_lease(agent).await
+            }
+
+            async fn read_leases(&self) -> store::Result<Vec<Lease>> {
+                self.real.read_leases().await
+            }
+
+            async fn read_lease_page(
+                &self,
+                after: Option<&str>,
+                limit: usize,
+            ) -> store::Result<Vec<Lease>> {
+                self.real.read_lease_page(after, limit).await
+            }
+
+            async fn read_peer_reservation(
+                &self,
+                alias: &str,
+                execution_key: &str,
+            ) -> store::Result<Option<PeerReservationRecord>> {
+                self.real.read_peer_reservation(alias, execution_key).await
+            }
+
+            async fn read_peer_discovery(&self) -> store::Result<Vec<PeerDiscovery>> {
+                self.real.read_peer_discovery().await
+            }
+        }
+
+        #[async_trait]
+        impl RetryRead for HeldRosterSnapshot {
+            async fn read_retry(&self, task: &str) -> store::Result<Option<Retry>> {
+                self.real.read_retry(task).await
+            }
+
+            async fn read_due_retries(
+                &self,
+                now_ms: i64,
+                limit: usize,
+            ) -> store::Result<Vec<Retry>> {
+                self.real.read_due_retries(now_ms, limit).await
+            }
+
+            async fn read_retries(
+                &self,
+                after: Option<&RetryCursor>,
+                limit: usize,
+            ) -> store::Result<RetryPage> {
+                self.real.read_retries(after, limit).await
+            }
+        }
+
+        #[async_trait]
+        impl RetryTextRead for HeldRosterSnapshot {
+            async fn read_retry_text(
+                &self,
+                after: Option<&RetryCursor>,
+                limit: usize,
+                sink: Box<dyn RetryTextSink>,
+                cancellation: CancellationToken,
+            ) -> stream::Result<RetryTextPage> {
+                self.real
+                    .read_retry_text(after, limit, sink, cancellation)
+                    .await
+            }
+        }
+
+        #[async_trait]
+        impl FinishRead for HeldRosterSnapshot {
+            async fn read_run_usage(&self, run: &str) -> store::Result<Option<RunUsage>> {
+                self.real.read_run_usage(run).await
+            }
+
+            async fn read_run_result(&self, run: &str) -> store::Result<Option<RunResult>> {
+                self.real.read_run_result(run).await
+            }
+
+            async fn read_totals(&self) -> store::Result<ProjectTotals> {
+                self.real.read_totals().await
+            }
+        }
+
+        #[async_trait]
+        impl EventRead for HeldRosterSnapshot {
+            async fn read_events(
+                &self,
+                run: &str,
+                after_seq: u64,
+                limit: usize,
+            ) -> store::Result<Vec<SequencedEvent>> {
+                self.real.read_events(run, after_seq, limit).await
+            }
+
+            async fn read_events_tail(
+                &self,
+                run: &str,
+                count: usize,
+            ) -> store::Result<Vec<SequencedEvent>> {
+                self.real.read_events_tail(run, count).await
+            }
+
+            async fn read_event_gaps(&self, run: &str) -> store::Result<Vec<EventGap>> {
+                self.real.read_event_gaps(run).await
+            }
+        }
+
+        #[async_trait]
+        impl ExpiryRead for HeldRosterSnapshot {
+            async fn read_expiry_job(&self) -> store::Result<Option<ExpiryJob>> {
+                self.real.read_expiry_job().await
+            }
+        }
+
+        #[async_trait]
+        impl IntentRead for HeldRosterSnapshot {
+            async fn read_intent(&self, id: u64) -> store::Result<Option<Intent>> {
+                self.real.read_intent(id).await
+            }
+
+            async fn read_pending_intents(
+                &self,
+                after: u64,
+                limit: usize,
+            ) -> store::Result<Vec<Intent>> {
+                self.real.read_pending_intents(after, limit).await
+            }
+        }
+
+        /// Bounds a wait for something a fixture must see, so that a missing one
+        /// is named here. [`Held::outlive_the_sample`] has used part of the
+        /// runtime's own limit by then.
+        const UNSEEN: Duration = Duration::from_secs(5);
+
+        async fn seen<T>(what: &str, event: impl Future<Output = T>) -> T {
+            tokio::time::timeout(UNSEEN, event)
+                .await
+                .unwrap_or_else(|_| panic!("never: {what}"))
+        }
+
+        /// A started timer whose first dispatch sample is held in a read of its
+        /// snapshot.
+        struct Held {
+            gate: Arc<Gate>,
+            answered: Arc<Mutex<Vec<bool>>>,
+            disk: Arc<Disk>,
+            observed: Arc<Observed>,
+        }
+
+        impl Held {
+            fn answered(&self) -> Vec<bool> {
+                self.answered
+                    .lock()
+                    .expect("the answers are not poisoned")
+                    .clone()
+            }
+
+            /// Wait for the held read, then move Tokio's time, which times the
+            /// sample, past the sample's limit, and wait until the sample's
+            /// waiter has returned at it. The manual clocks stay.
+            async fn outlive_the_sample(&self) {
+                self.gate.entered.notified().await;
+                tokio::time::pause();
+                tokio::time::advance(SAMPLE_LIMIT + Duration::from_millis(1)).await;
+                tokio::time::resume();
+                seen("the sample's timeout", self.observed.timed_out.notified()).await;
+            }
+        }
+
+        /// Make the evaluation the first ordinary job due and attention expiry,
+        /// with one item to delete, the next one. Then start the timer. None of
+        /// it has run when this returns.
+        async fn start_held(engine: &Inactive, time: &Arc<Manual>) -> Held {
+            engine
+                .storage
+                .transaction(caller(), Lane::Maintenance, |unit| {
+                    let item = unit.open_attention(
+                        &AttentionFacts::DispatchOffWithWork {
+                            waiting_tasks: 1,
+                            oldest_waiting_at: 0,
+                        },
+                        LONG_RESOLVED,
+                    )?;
+                    unit.resolve_attention(
+                        item.id,
+                        item.revision,
+                        ResolutionReason::DispatchEnabled,
+                        LONG_RESOLVED,
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("an old resolved item");
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            due.save(DueJob::EvaluateAttention, EVALUATION_DUE)
+                .await
+                .expect("a saved evaluation time");
+            due.save(DueJob::ExpireAttention, EXPIRY_DUE)
+                .await
+                .expect("a saved expiry time");
+
+            let gate = Arc::new(Gate::default());
+            let answered = Arc::new(Mutex::new(Vec::new()));
+            let disk: Arc<Disk> = Arc::default();
+            let (saved, _, mut ports) = real_ports(engine).await;
+            ports.storage = Arc::new(HeldRoster {
+                real: ports.storage,
+                gate: gate.clone(),
+                answered: answered.clone(),
+            });
+            engine
+                .start_timers_over(saved, ports, senses(disk.clone(), time.clone()))
+                .await
+                .expect("a started timer");
+            Held {
+                gate,
+                answered,
+                disk,
+                observed: engine.timers.observed.clone(),
+            }
+        }
+
+        /// The stored due times of the jobs that share one slot: every job but
+        /// the checkpoint.
+        async fn ordinary_dues(engine: &Inactive) -> BTreeMap<DueJob, i64> {
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let mut saved = due.load().await.expect("the saved due times");
+            saved.remove(&DueJob::CheckpointWal);
+            saved
+        }
+
+        /// What a pass that did not wait for the held read would change.
+        #[derive(Debug, PartialEq)]
+        struct Progress {
+            /// Dispatch samples that reached the agent listing.
+            samples: usize,
+            /// Two for each evaluation.
+            measurements: usize,
+            dues: BTreeMap<DueJob, i64>,
+            resolved_items: usize,
+        }
+
+        async fn progress(engine: &Inactive, held: &Held) -> Progress {
+            Progress {
+                samples: held.gate.entries(),
+                measurements: held.disk.asked().len(),
+                dues: ordinary_dues(engine).await,
+                resolved_items: attention(&engine.storage, &caller().project).await.len(),
+            }
+        }
+
+        fn nothing_past_the_first_sample() -> Progress {
+            Progress {
+                samples: 1,
+                measurements: 2,
+                dues: BTreeMap::from([
+                    (DueJob::EvaluateAttention, EVALUATION_DUE),
+                    (DueJob::ExpireAttention, EXPIRY_DUE),
+                ]),
+                resolved_items: 1,
+            }
+        }
+
+        #[test]
+        fn a_timed_out_attention_read_holds_back_the_next_evaluation_expiry_and_due_times() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                let held = start_held(&engine, &time).await;
+
+                held.outlive_the_sample().await;
+                // The failed evaluation has returned and its pass has not.
+                seen(
+                    "the ordinary pass's wait for the held read",
+                    held.observed.ordinary_pending.notified(),
+                )
+                .await;
+                // A failed pass is tried again after one tick of the driver.
+                two_ticks().await;
+                assert_eq!(
+                    progress(&engine, &held).await,
+                    nothing_past_the_first_sample()
+                );
+
+                held.gate.open();
+                until("the next evaluation", async || {
+                    ordinary_dues(&engine).await.get(&DueJob::EvaluateAttention)
+                        == Some(&(T0 + 30_000))
+                })
+                .await;
+                // The clocks did not move, so the second evaluation shows that
+                // the first one failed on its sample's limit.
+                let after = progress(&engine, &held).await;
+                assert_eq!(
+                    (after.samples, after.measurements, after.resolved_items),
+                    (2, 4, 0)
+                );
+                assert_eq!(
+                    after.dues.get(&DueJob::ExpireAttention),
+                    Some(&(T0 + 24 * 60 * 60 * 1_000))
+                );
+                assert_eq!(held.answered(), [true, true]);
+                drop(engine);
+                stop(runtime).await;
+            });
+        }
+
+        #[test]
+        fn a_timed_out_attention_read_leaves_the_checkpoint_and_lease_expiry_running() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                let held = start_held(&engine, &time).await;
+                held.outlive_the_sample().await;
+
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                let wal_due = async || {
+                    due.load()
+                        .await
+                        .expect("the saved due times")
+                        .get(&DueJob::CheckpointWal)
+                        .copied()
+                };
+                let lease_due = async || {
+                    let view = engine
+                        .storage
+                        .read(caller())
+                        .await
+                        .expect("a read snapshot");
+                    let job = view.read_expiry_job().await.expect("the expiry job");
+                    job.and_then(|job| job.due_at)
+                };
+                seen(
+                    "the first checkpoint",
+                    until("the first checkpoint", async || {
+                        wal_due().await == at(300_000)
+                    }),
+                )
+                .await;
+                seen(
+                    "the first lease pass",
+                    until("the first lease pass", async || lease_due().await.is_some()),
+                )
+                .await;
+                let first_lease = lease_due().await;
+
+                // Both come due again while the read is still held.
+                time.advance_to(300_000);
+                seen(
+                    "the next checkpoint",
+                    until("the next checkpoint", async || {
+                        wal_due().await == at(600_000)
+                    }),
+                )
+                .await;
+                seen(
+                    "the next lease pass",
+                    until("the next lease pass", async || {
+                        lease_due().await > first_lease
+                    }),
+                )
+                .await;
+                assert_eq!(held.answered(), Vec::<bool>::new(), "the read was held");
+
+                held.gate.open();
+                drop((engine, due));
+                stop(runtime).await;
+            });
+        }
+
+        #[test]
+        fn a_stop_waits_for_an_attention_read_that_outlived_its_sample() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                let held = start_held(&engine, &time).await;
+                held.outlive_the_sample().await;
+
+                engine.timers.close();
+                {
+                    let mut settled = pin!(engine.timers.settled());
+                    // The driver's last wait must be seen pending, and first: a
+                    // settlement that ends before it loses.
+                    tokio::select! {
+                        biased;
+                        () = &mut settled => panic!("settled while the timed-out read is held"),
+                        () = seen(
+                            "the Stop wait for the held read",
+                            held.observed.stop_pending.notified(),
+                        ) => {}
+                    }
+                    assert_eq!(held.answered(), Vec::<bool>::new());
+                    held.gate.open();
+                    settled.await;
+                }
+                // The read ran to its end against storage that was still open.
+                assert_eq!(held.answered(), [true]);
+                assert_eq!(
+                    progress(&engine, &held).await,
+                    nothing_past_the_first_sample()
+                );
+                drop(engine);
+                Box::pin(runtime.shutdown()).await;
+            });
+        }
     }
 }
 

@@ -49,6 +49,9 @@ pub struct WaitingInput {
     monotonic: Arc<dyn MonotonicClock>,
     /// The monotonic time at which each waiting task was first seen, by id.
     since: HashMap<String, Duration>,
+    /// Told when a sample's waiter returns at its time limit.
+    #[cfg(test)]
+    timed_out: Arc<tokio::sync::Notify>,
 }
 
 /// What one complete read found.
@@ -85,7 +88,16 @@ impl WaitingInput {
             clock,
             monotonic,
             since: HashMap::new(),
+            #[cfg(test)]
+            timed_out: Arc::default(),
         }
+    }
+
+    /// Tell `seen` when a sample's waiter returns at its time limit.
+    #[cfg(test)]
+    pub(crate) fn noting_timeout(mut self, seen: Arc<tokio::sync::Notify>) -> Self {
+        self.timed_out = seen;
+        self
     }
 
     /// Whether dispatch is on, the work waiting while it is off, and the time.
@@ -98,7 +110,11 @@ impl WaitingInput {
         let started = self.monotonic.now();
         let staged = tokio::time::timeout(SAMPLE_LIMIT, self.stage(started))
             .await
-            .unwrap_or_else(|_| Err(unsampled("attention sample timed out")))?;
+            .unwrap_or_else(|_| {
+                #[cfg(test)]
+                self.timed_out.notify_one();
+                Err(unsampled("attention sample timed out"))
+            })?;
         // The timeout cannot stop a poll that is under way. Nothing fails or
         // waits after this check: the waits change only with a result that is
         // returned.
