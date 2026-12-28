@@ -360,6 +360,46 @@ fn a_refused_intent_restores_every_registration_of_the_page() {
 }
 
 #[test]
+fn a_committed_retirement_cannot_unlink_a_new_registration_in_either_project() {
+    for project in [OLD, NEW] {
+        let f = Fixture::new();
+        f.with_writer(|writer| {
+            let exclusion = DeletionExclusion::default();
+            f.register(&writer, OLD, true)
+                .wait()
+                .expect("commit the original attachment");
+            run_sql(&writer, "DELETE FROM task_attachments");
+            assert_eq!(
+                retire(&f, &writer, &exclusion, OLD, NOW - GRACE_MS).expect("mark the object"),
+                page(&[])
+            );
+            assert_eq!(
+                retire(&f, &writer, &exclusion, OLD, NOW)
+                    .expect("commit retirement and its intent"),
+                page(&[1])
+            );
+            assert!(f.registrations().is_empty());
+            assert_eq!(f.done_at(1), None);
+            f.assert_file_whole();
+
+            f.register(&writer, project, true)
+                .wait()
+                .expect("commit the new attachment before consuming the stale intent");
+            let perform = || {
+                f.submit_delete(&writer, f.disk.clone(), &exclusion, OLD, 1)
+                    .wait()
+                    .expect("settle the delete attempt")
+            };
+            assert_eq!(perform(), BlobDeleteOutcome::Retained, "{project}");
+            assert_eq!(perform(), BlobDeleteOutcome::AlreadyDone, "{project}");
+            assert_eq!(f.done_at(1), Some(NOW + 1));
+            assert_eq!(f.registrations(), [(project.into(), None)]);
+            f.assert_readable(project);
+        });
+    }
+}
+
+#[test]
 fn each_project_retires_its_own_row_and_the_last_delete_unlinks() {
     let f = Fixture::new();
     f.with_writer(|writer| {

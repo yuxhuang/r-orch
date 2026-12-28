@@ -1,11 +1,182 @@
 //! R78's listing and confirmation. Invented data only.
 use super::super::confirm::{
-    Confirmed, Consent, HistoryMark, Identity, Preview, Refusal, ReplacedState, Token, confirm,
-    stage,
+    Confirmed, Consent, HistoryMark, Identity, Preview, Refusal, ReplacedState, Token,
+    bind_archive_destination, check_archive_destination, confirm, stage,
 };
 use super::super::marker::Confirmation;
 use super::*;
 use rusqlite::config::DbConfig;
+
+/// A private staged file with the production daemon_config table shape.
+fn binding_fixture() -> (tempfile::TempDir, Connection, String) {
+    let temp = tempfile::tempdir().expect("create a synthetic project root");
+    let project = temp.path().join("owner's project");
+    fs::create_dir(&project).expect("create the selected project");
+    let destination = project
+        .canonicalize()
+        .expect("resolve the selected project")
+        .into_os_string()
+        .into_string()
+        .expect("the selected project is UTF-8");
+    let conn = Connection::open(temp.path().join("staged.db")).expect("create staged SQLite");
+    conn.execute_batch(
+        "CREATE TABLE daemon_config (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL, revision INTEGER NOT NULL
+         ) STRICT;",
+    )
+    .expect("create staged daemon config");
+    (temp, conn, destination)
+}
+
+fn binding_rows(conn: &Connection) -> Vec<(String, String, i64)> {
+    conn.prepare("SELECT key,value,revision FROM daemon_config ORDER BY key")
+        .expect("prepare staged row inspection")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query staged rows")
+        .collect::<rusqlite::Result<_>>()
+        .expect("read staged rows")
+}
+
+#[test]
+fn archive_destination_binding_inserts_and_survives_read_only_reopen() {
+    let (temp, mut conn, destination) = binding_fixture();
+    let tx = conn.transaction().expect("begin staged stamp");
+    bind_archive_destination(&tx, Some(&destination)).expect("insert destination");
+    tx.commit().expect("commit staged stamp");
+    conn.close().expect("close staged writer");
+
+    let conn = Connection::open_with_flags(
+        temp.path().join("staged.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .expect("reopen staged file read-only");
+    check_archive_destination(&conn, Some(&destination)).expect("verify destination");
+    assert_eq!(
+        binding_rows(&conn),
+        [("project-directory".into(), destination, 1)]
+    );
+}
+
+#[test]
+fn archive_destination_binding_replaces_source_and_increments_revision() {
+    let (temp, mut conn, destination) = binding_fixture();
+    let source = temp.path().join("backup source");
+    fs::create_dir(&source).expect("create synthetic source directory");
+    let canary = source.join(".orch-project");
+    fs::write(&canary, b"prj_synthetic\n").expect("write synthetic source canary");
+    conn.execute(
+        "INSERT INTO daemon_config VALUES('project-directory',?1,7)",
+        [source.to_str().expect("the synthetic source is UTF-8")],
+    )
+    .expect("seed backed-up source directory");
+
+    let tx = conn.transaction().expect("begin staged stamp");
+    bind_archive_destination(&tx, Some(&destination)).expect("replace backed-up source");
+    tx.commit().expect("commit staged stamp");
+
+    check_archive_destination(&conn, Some(&destination)).expect("verify selected destination");
+    assert_eq!(
+        binding_rows(&conn),
+        [("project-directory".into(), destination, 8)]
+    );
+    assert_eq!(
+        fs::read(&canary).expect("read source canary"),
+        b"prj_synthetic\n"
+    );
+}
+
+#[test]
+fn archive_destination_binding_refuses_missing_and_drifted_readback() {
+    let (_temp, mut conn, destination) = binding_fixture();
+    let tx = conn.transaction().expect("begin staged stamp");
+    bind_archive_destination(&tx, Some(&destination)).expect("write confirmed destination");
+    tx.commit().expect("commit staged stamp");
+    check_archive_destination(&conn, Some(&destination)).expect("verify original destination");
+    conn.execute(
+        "UPDATE daemon_config SET value=value || '/'
+         WHERE key='project-directory'",
+        [],
+    )
+    .expect("change the spelling of the bound directory");
+    let drifted = binding_rows(&conn);
+    assert_ne!(drifted[0].1, destination);
+    let error = check_archive_destination(&conn, Some(&destination)).expect_err("refuse drift");
+    assert!(error.to_string().contains("confirmed project directory"));
+    assert_eq!(binding_rows(&conn), drifted);
+
+    conn.execute(
+        "DELETE FROM daemon_config WHERE key='project-directory'",
+        [],
+    )
+    .expect("remove the binding from the synthetic file");
+    let error = check_archive_destination(&conn, Some(&destination)).expect_err("refuse absence");
+    assert!(error.to_string().contains("confirmed project directory"));
+    assert!(binding_rows(&conn).is_empty());
+}
+
+#[test]
+fn archive_destination_binding_none_leaves_plain_restore_unchanged() {
+    let (_temp, mut conn, _destination) = binding_fixture();
+    for has_path in [false, true] {
+        if has_path {
+            conn.execute(
+                "INSERT INTO daemon_config VALUES('project-directory','backed-up source',9)",
+                [],
+            )
+            .expect("seed a plain restore with a backed-up path");
+        }
+        let before = binding_rows(&conn);
+        let tx = conn.transaction().expect("begin plain stamp");
+        bind_archive_destination(&tx, None).expect("skip binding for plain restore");
+        tx.commit().expect("commit plain stamp");
+        check_archive_destination(&conn, None).expect("skip checking for plain restore");
+        assert_eq!(binding_rows(&conn), before);
+    }
+}
+
+#[test]
+fn archive_destination_binding_rolls_back_with_lineage_and_generation() {
+    let (_temp, mut conn, destination) = binding_fixture();
+    conn.execute_batch(
+        "INSERT INTO daemon_config VALUES
+            ('lineage','old-lineage',2), ('generation','old-generation',3),
+            ('project-directory','backed-up source',4);",
+    )
+    .expect("seed the staged stamp rows");
+    let before = binding_rows(&conn);
+
+    {
+        let tx = conn.transaction().expect("begin staged stamp");
+        tx.execute(
+            "UPDATE daemon_config SET value='new-lineage', revision=revision+1 WHERE key='lineage'",
+            [],
+        )
+        .expect("write lineage in the caller's transaction");
+        tx.execute(
+            "UPDATE daemon_config SET value='new-generation', revision=revision+1 WHERE key='generation'",
+            [],
+        )
+        .expect("write generation in the caller's transaction");
+        bind_archive_destination(&tx, Some(&destination))
+            .expect("write destination in the same transaction");
+        assert_eq!(
+            binding_rows(&tx),
+            [
+                ("generation".into(), "new-generation".into(), 4),
+                ("lineage".into(), "new-lineage".into(), 3),
+                ("project-directory".into(), destination, 5),
+            ]
+        );
+        // A later stamp write fails. Return without committing, as stamp does.
+        tx.execute(
+            "INSERT INTO daemon_config VALUES('lineage','duplicate',1)",
+            [],
+        )
+        .expect_err("the later write violates the primary key");
+    }
+
+    assert_eq!(binding_rows(&conn), before);
+}
 
 /// Three identities and four tokens in the backup, of which one identity and two
 /// tokens are not enabled.

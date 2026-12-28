@@ -10,14 +10,17 @@
 //! R133's policy and D-1's held finishes in what the owner agrees to;
 //! [`Preconditions::confirmed`] stays its word for those.
 use super::{Confirmation, Preconditions, Result, SqliteError, Staged, marker};
-use crate::data_dir::{
-    DataDir,
-    backup::restore::{self, Kind},
-    confined::{ConfinedDir, ConfinedError, FileAccess},
+use crate::{
+    data_dir::{
+        DataDir,
+        backup::restore::{self, Kind},
+        confined::{ConfinedDir, ConfinedError, FileAccess},
+    },
+    sqlite::init::PROJECT_DIRECTORY,
 };
 use nix::{fcntl::AtFlags, sys::stat};
 use rusqlite::{
-    Connection, OpenFlags, Row, Statement,
+    Connection, OpenFlags, Row, Statement, Transaction,
     config::DbConfig,
     types::{ToSqlOutput, ValueRef},
 };
@@ -212,6 +215,50 @@ pub(crate) fn stage(
         return Err(Refusal::Stale);
     }
     Ok(super::stage(data, pre, now_ms)?)
+}
+
+/// Bind the confirmed canonical UTF-8 destination in the caller's staged stamp
+/// transaction. Plain restore leaves the recorded directory alone.
+pub(super) fn bind_archive_destination(
+    tx: &Transaction<'_>,
+    destination: Option<&str>,
+) -> Result<()> {
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    let written = tx.execute(
+        "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=revision+1",
+        (PROJECT_DIRECTORY, destination),
+    )?;
+    if written != 1 {
+        return Err(super::refused(
+            "the staged database did not record the project directory",
+        ));
+    }
+    Ok(())
+}
+
+/// Compare the binding on the caller's read-only reopen between the two staged
+/// hashes. A missing or different value refuses archive import.
+pub(super) fn check_archive_destination(
+    conn: &Connection,
+    destination: Option<&str>,
+) -> Result<()> {
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    let matches: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daemon_config WHERE key=?1 AND value=?2 COLLATE BINARY)",
+        (PROJECT_DIRECTORY, destination),
+        |row| row.get(0),
+    )?;
+    if !matches {
+        return Err(super::refused(
+            "the staged database does not hold the confirmed project directory",
+        ));
+    }
+    Ok(())
 }
 
 type PreviewSink<'a> = &'a mut dyn FnMut(Preview) -> io::Result<()>;
