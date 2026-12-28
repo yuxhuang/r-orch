@@ -22,6 +22,7 @@ use orch_core::{
 };
 #[cfg(test)]
 use orch_infra::data_dir::DataDirError;
+use orch_infra::sqlite::{AttachedWork, PublishedAttachments, RetainedWrite};
 #[cfg(test)]
 use orch_infra::sqlite::{ConnectionRole, SavedDispatchStore, open_connection};
 use orch_infra::{
@@ -1072,6 +1073,47 @@ impl NativeRuntime {
         work: WriteWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
         self.inner.write(caller, work).await
+    }
+
+    /// Publish staged bytes outside the writer, with the runtime's deletion exclusion.
+    pub async fn publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> std::result::Result<PublishedAttachments, NativeReadError> {
+        let exclusion = self.inner.deletion_exclusion.clone();
+        self.admit_read(caller, move |storage, caller| async move {
+            tokio::task::spawn_blocking(move || {
+                storage.publish_attachments(caller, files, &exclusion)
+            })
+            .await
+            .map_err(|_| StoreError::Backend(Error::other("attachment publication lost")))?
+        })
+        .await
+    }
+
+    /// Use the retained unit to verify attachment-name availability before publication.
+    pub async fn check_attachment_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> std::result::Result<WriteAttempt, NativeReadError> {
+        self.inner
+            .write_job(caller, |mut write| async move {
+                write.check_attachment_names(names, work).await
+            })
+            .await
+    }
+
+    /// Settle attachment registration in the same retained unit as the task.
+    pub async fn write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+    ) -> std::result::Result<WriteAttempt, NativeReadError> {
+        self.inner.write_attached(caller, files, work).await
     }
 
     /// Inactive agent.stop. Keep the exact execution and its receipt in the

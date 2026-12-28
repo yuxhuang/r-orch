@@ -75,6 +75,20 @@ pub(in crate::ops::authorization) async fn run<F>(
 where
     F: Future<Output = Result<WriteAttempt, NativeReadError>>,
 {
+    run_with_staging(served, connection, authenticated, request, None, write).await
+}
+
+pub(in crate::ops::authorization) async fn run_with_staging<F>(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    request: &RequestFrame3,
+    staging: Option<&super::staging::StagingChanges>,
+    write: impl FnOnce(Caller, WriteWork) -> F,
+) -> Result<Executed, ErrorBody>
+where
+    F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+{
     let admitted = AdmittedChange::admit(served, connection, authenticated, request)?;
     let expected = request.expected_revision;
     let change = match request.req.clone() {
@@ -91,6 +105,13 @@ where
                         error.execution = Execution::NotExecuted;
                         error
                     }),
+                (None, Some(token)) if staging.is_some() => {
+                    crate::ops::protocol3::change_key(&admitted.caller, request)?;
+                    let bytes = staging
+                        .expect("staging supplied")
+                        .take_document(connection.session_id, token)?;
+                    parse_document(input.format, &bytes).await
+                }
                 _ => Err(invalid("supply an inline definition document")),
             };
             Change::Apply(args.id.into_inner(), args.definition, document)

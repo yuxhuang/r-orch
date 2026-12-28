@@ -1,4 +1,5 @@
 //! Session custody for the inactive transfer and clipboard operations.
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use orch_core::store::{Caller, StoreError, attention::DiskSubject};
@@ -7,6 +8,7 @@ use orch_infra::data_dir::staging::Staging;
 use orch_proto::error::ErrorBody;
 use orch_proto::ops::{
     Request,
+    args::{TransferPurpose, TransferToken},
     results::{StagedAttachment, TransferHandle},
 };
 
@@ -23,7 +25,9 @@ use super::super::{
 };
 
 #[derive(Default)]
-pub(in crate::ops::authorization) struct StagingChanges(Mutex<Transfers>);
+pub(in crate::ops::authorization) struct StagingChanges {
+    transfers: Mutex<Transfers>,
+}
 
 pub(in crate::ops::authorization) enum StagingReply {
     Transfer(TransferHandle),
@@ -62,7 +66,7 @@ impl StagingChanges {
         };
         // Even chunk and finish must pass the runtime's project and seal checks.
         let root = open(caller).map_err(native_error)?;
-        let mut table = self.0.lock().expect("native session transfers");
+        let mut table = self.transfers.lock().expect("native session transfers");
         match request {
             Request::TransferBegin(args) => table
                 .begin(session, args.clone(), TransferRoot::Native(&root))
@@ -86,9 +90,46 @@ impl StagingChanges {
         }
     }
 
+    pub(super) fn reserve_images(
+        &self,
+        session: u64,
+        paths: &[PathBuf],
+        names: Vec<String>,
+    ) -> Result<Vec<(String, Vec<u8>)>, ErrorBody> {
+        self.transfers
+            .lock()
+            .expect("native session transfers")
+            .reserve_images(session, paths, names)
+    }
+
+    pub(super) fn release_images(&self, session: u64, paths: &[PathBuf]) {
+        self.transfers
+            .lock()
+            .expect("native session transfers")
+            .release_images(session, paths);
+    }
+
+    pub(super) fn retire_images(&self, session: u64, paths: &[PathBuf]) {
+        self.transfers
+            .lock()
+            .expect("native session transfers")
+            .retire_images(session, paths);
+    }
+
+    pub(in crate::ops::authorization) fn take_document(
+        &self,
+        session: u64,
+        token: &TransferToken,
+    ) -> Result<Vec<u8>, ErrorBody> {
+        self.transfers
+            .lock()
+            .expect("native session transfers")
+            .take_transfer_for(session, token, TransferPurpose::Document)
+    }
+
     /// Called by the connection owner at retirement.
     pub(in crate::ops::authorization) fn remove_session(&self, session: u64) {
-        self.0
+        self.transfers
             .lock()
             .expect("native session transfers")
             .remove_session(session);
@@ -96,6 +137,9 @@ impl StagingChanges {
 
     /// Called by the transport maintenance tick.
     pub(in crate::ops::authorization) fn expire(&self) {
-        self.0.lock().expect("native session transfers").expire();
+        self.transfers
+            .lock()
+            .expect("native session transfers")
+            .expire();
     }
 }

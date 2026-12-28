@@ -1755,3 +1755,392 @@ async fn exercise_dropped_cancel() {
 fn stopping_drains_an_admitted_joined_cancel_after_its_reply_is_dropped() {
     within(exercise_dropped_cancel);
 }
+
+async fn stage_call(
+    fixture: &Fixture,
+    staging: &crate::ops::authorization::joined_changes::staging::StagingChanges,
+    request: Request,
+) -> crate::ops::authorization::joined_changes::staging::StagingReply {
+    let facts = Served {
+        project: &fixture.served.key,
+        lease: None,
+        now_ms: NOW,
+    };
+    staging
+        .apply(
+            &facts,
+            &fixture.connection,
+            Some(&fixture.authenticated),
+            &request,
+            async |_| Ok(ROOMY),
+            |caller| fixture.runtime.open_staging(caller),
+        )
+        .await
+        .expect("the synthetic staged operation succeeds")
+}
+
+async fn fixture_transfer(
+    fixture: &Fixture,
+    staging: &crate::ops::authorization::joined_changes::staging::StagingChanges,
+    purpose: &str,
+    bytes: &[u8],
+) -> orch_proto::ops::args::TransferToken {
+    use crate::ops::authorization::joined_changes::staging::StagingReply;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+
+    let stage = unkeyed(
+        "transfer.begin",
+        json!({
+            "purpose": purpose, "total_bytes": bytes.len(),
+        }),
+    );
+    let StagingReply::Transfer(transfer) = stage_call(fixture, staging, stage.req).await else {
+        panic!("begin replies with a transfer token");
+    };
+    stage_call(
+        fixture,
+        staging,
+        unkeyed(
+            "transfer.chunk",
+            json!({
+                "token": transfer.token, "n": 0, "data_base64": STANDARD.encode(bytes),
+            }),
+        )
+        .req,
+    )
+    .await;
+    stage_call(
+        fixture,
+        staging,
+        unkeyed(
+            "transfer.finish",
+            json!({
+                "token": transfer.token, "sha256": format!("{:x}", Sha256::digest(bytes)),
+            }),
+        )
+        .req,
+    )
+    .await;
+    transfer.token
+}
+
+async fn stage_fixture_image(
+    fixture: &Fixture,
+    staging: &crate::ops::authorization::joined_changes::staging::StagingChanges,
+    bytes: &[u8],
+) -> orch_proto::path::WirePath {
+    use crate::ops::authorization::joined_changes::staging::StagingReply;
+    let token = fixture_transfer(fixture, staging, "clipboard_image", bytes).await;
+    let StagingReply::Image(image) = stage_call(
+        fixture,
+        staging,
+        unkeyed(
+            "attachment.stage_image",
+            json!({
+                "input_transfer": token, "format": "png",
+            }),
+        )
+        .req,
+    )
+    .await
+    else {
+        panic!("image promotion returns its ticket");
+    };
+    image.path
+}
+
+#[test]
+fn attached_task_replays_after_ticket_retirement_and_rechecks_concurrent_changes() {
+    within(exercise_attached_task_replay);
+}
+
+async fn exercise_attached_task_replay() {
+    use crate::ops::authorization::joined_changes::staging::StagingChanges;
+    use orch_infra::sqlite::AttachmentRead;
+
+    let fixture = Box::pin(Fixture::new(vec![task_row("tsk_shared", "todo")])).await;
+    let staging = StagingChanges::default();
+    let image = b"\x89PNG\r\n\x1a\ninvented-family-15";
+    let path = stage_fixture_image(&fixture, &staging, image).await;
+    let run = async |request: &RequestFrame3| {
+        Box::pin(fixture.admit(request).run_attached_task(
+            &staging,
+            Scripted::new(["tsk_attached"]),
+            async |_| Ok(ROOMY),
+            |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
+            |caller, images| fixture.runtime.publish_attachments(caller, images),
+            |caller, images, work| fixture.runtime.write_attached(caller, images, work),
+        ))
+        .await
+    };
+    let create = request(
+        "task.create",
+        "attached-create",
+        json!({
+            "title": "Invented attached task", "attachments": [path],
+        }),
+    );
+    let Some(Executed::Applied(result)) = run(&create).await.expect("attached create settles")
+    else {
+        panic!("attached create must apply");
+    };
+    let task = decoded(&result).entity;
+    let names = task.attachments.expect("created task names one attachment");
+    assert_eq!(names.len(), 1);
+    assert!(!path.as_path().exists(), "proven commit retires its ticket");
+    assert_eq!(
+        run(&create).await.expect("retired ticket can be replayed"),
+        Some(Executed::Replayed(Some(result)))
+    );
+    let mismatch = request(
+        "task.create",
+        "attached-create",
+        json!({
+            "title": "Different request", "attachments": [path],
+        }),
+    );
+    assert_eq!(
+        run(&mismatch)
+            .await
+            .expect_err("original key wins over the missing ticket")
+            .code,
+        ErrorCode::Conflict
+    );
+
+    let path = stage_fixture_image(&fixture, &staging, image).await;
+    let update = RequestFrame3::parse(&json!({
+        "id": 7, "key": "joined-attachment-raced-revision",
+        "req": {"op": "task.update_fields", "args": {"id": "tsk_shared", "expected_revision": 1, "attachments": [path]}},
+    }).to_string()).expect("wire-path update request");
+    let stale = Box::pin(fixture.admit(&update).run_attached_task(
+        &staging,
+        Scripted::new([]),
+        async |_| Ok(ROOMY),
+        |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
+        |caller, images| async {
+            let published = fixture.runtime.publish_attachments(caller, images).await?;
+            fixture
+                .write(|unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_shared")?
+                        .expect("seeded task exists");
+                    unit.update(row.entity, row.revision)?;
+                    Ok(())
+                })
+                .await;
+            Ok(published)
+        },
+        |caller, images, work| fixture.runtime.write_attached(caller, images, work),
+    ))
+    .await
+    .expect_err("the transactional revision recheck refuses a race");
+    assert_eq!(stale.code, ErrorCode::StaleRevision);
+    assert_eq!(stale.execution, Execution::NotExecuted);
+    assert!(path.as_path().exists(), "noncommit keeps scratch");
+
+    let update = request(
+        "task.update_fields",
+        "attached-update",
+        json!({
+            "id": "tsk_shared", "attachments": [path],
+        }),
+    );
+    let scope = RequestScope::of(
+        &fixture.authenticated.caller,
+        "joined-task-fixture-attached-update",
+    )
+    .expect("same owner scope");
+    let hash = request_hash(&update).expect("same body hash");
+    let replay = Box::pin(fixture.admit(&update).run_attached_task(
+        &staging,
+        Scripted::new([]),
+        async |_| Ok(ROOMY),
+        |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
+        |caller, images| async {
+            let published = fixture.runtime.publish_attachments(caller, images).await?;
+            fixture
+                .write(move |unit| {
+                    unit.store_request_key(&scope, "task.update_fields", &hash, "null", NOW)?;
+                    Ok(())
+                })
+                .await;
+            Ok(published)
+        },
+        |caller, images, work| fixture.runtime.write_attached(caller, images, work),
+    ))
+    .await
+    .expect("first result wins a concurrent key race");
+    assert_eq!(replay, Some(Executed::Replayed(Some("null".into()))));
+    assert!(
+        fixture
+            .task("tsk_shared")
+            .await
+            .expect("seed task")
+            .0
+            .attachments
+            .is_none()
+    );
+    let update = request(
+        "task.update_fields",
+        "attached-update-fresh",
+        json!({
+            "id": "tsk_shared", "attachments": [path],
+        }),
+    );
+    assert!(matches!(
+        run(&update).await.expect("fresh update commits"),
+        Some(Executed::Applied(_))
+    ));
+    assert!(!path.as_path().exists(), "proven update retires its ticket");
+    let added = fixture
+        .task("tsk_shared")
+        .await
+        .expect("updated task")
+        .0
+        .attachments
+        .expect("update records its name");
+    let (_root, data, project) = Box::pin(fixture.finish()).await;
+    assert_work(&data, &project, 0, 0, 0);
+    assert_work(&data, OTHER, 0, 0, 0);
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM blobs WHERE project_id=?1",
+            &project
+        ),
+        1
+    );
+    let storage = open_storage(&data);
+    for (id, name) in [("tsk_attached", &names[0]), ("tsk_shared", &added[0])] {
+        assert_eq!(
+            storage
+                .read_attachment(owner(&project), id, name)
+                .await
+                .expect("read after reopen")
+                .0,
+            AttachmentRead::Found(image.to_vec())
+        );
+    }
+    storage
+        .close()
+        .await
+        .expect("close reopened attachment reader");
+}
+
+#[test]
+fn transferred_definitions_refuse_keys_before_consuming_the_session_token() {
+    within(exercise_transferred_definitions);
+}
+
+async fn exercise_transferred_definitions() {
+    use crate::ops::authorization::joined_changes::{agent_changes, staging::StagingChanges};
+
+    let Entity::Agent(mut agent) = agent_row("agt_edit", None) else {
+        panic!("the fixture creates an agent");
+    };
+    agent.adapter = "claude".into();
+    let fixture = Box::pin(Fixture::new(vec![
+        task_row("tsk_shared", "todo"),
+        Entity::Agent(agent),
+    ]))
+    .await;
+    let staging = StagingChanges::default();
+    let task = fixture_transfer(
+        &fixture,
+        &staging,
+        "document",
+        br#"{"title":"From transfer"}"#,
+    )
+    .await;
+    let task_args = json!({
+        "id": "tsk_shared", "definition": {
+            "kind": "patch", "input": {"format": "json", "input_transfer": task},
+        },
+    });
+    let keyed = request("task.definition.apply", "task-document", task_args.clone());
+    let error = Box::pin(
+        fixture
+            .admit(&keyed)
+            .run_task_definition_transfer(&staging, unexpected_writer),
+    )
+    .await
+    .expect_err("a transferred task definition cannot carry a key");
+    assert_eq!(error.code, ErrorCode::InvalidArguments);
+    let request = unkeyed("task.definition.apply", task_args);
+    let result = Box::pin(
+        fixture
+            .admit(&request)
+            .run_task_definition_transfer(&staging, |caller, work| {
+                fixture.runtime.write(caller, work)
+            }),
+    )
+    .await
+    .expect("key refusal left custody intact");
+    assert!(matches!(result, Some(Executed::Applied(_))));
+    assert_eq!(
+        fixture
+            .task("tsk_shared")
+            .await
+            .expect("task remains")
+            .0
+            .title,
+        "From transfer"
+    );
+
+    let agent = fixture_transfer(
+        &fixture,
+        &staging,
+        "document",
+        br#"{"name":"Transferred agent"}"#,
+    )
+    .await;
+    let args = json!({
+        "id": "agt_edit", "definition": {
+            "kind": "patch", "input": {"format": "json", "input_transfer": agent},
+        },
+    });
+    let key = RequestFrame3::parse(
+        &json!({"id": 7, "key": "joined-agent-document",
+            "req": {"op": "agent.definition.apply", "args": args},
+        })
+        .to_string(),
+    )
+    .expect("decode a keyed agent transfer");
+    let facts = Served {
+        project: &fixture.served.key,
+        lease: None,
+        now_ms: NOW,
+    };
+    let error = Box::pin(agent_changes::run_with_staging(
+        &facts,
+        &fixture.connection,
+        Some(&fixture.authenticated),
+        &key,
+        Some(&staging),
+        unexpected_writer,
+    ))
+    .await
+    .expect_err("a transferred agent definition cannot carry a key");
+    assert_eq!(error.code, ErrorCode::InvalidArguments);
+    let request = unkeyed("agent.definition.apply", args);
+    let result = Box::pin(agent_changes::run_with_staging(
+        &facts,
+        &fixture.connection,
+        Some(&fixture.authenticated),
+        &request,
+        Some(&staging),
+        |caller, work| fixture.runtime.write(caller, work),
+    ))
+    .await
+    .expect("key refusal left agent custody intact");
+    assert!(matches!(result, Executed::Applied(_)));
+    let Some((Entity::Agent(agent), _)) = fixture.stored(EntityKind::Agent, "agt_edit").await
+    else {
+        panic!("updated agent remains");
+    };
+    assert_eq!(agent.name, "Transferred agent");
+    let (_root, data, project) = Box::pin(fixture.finish()).await;
+    assert_work(&data, &project, 0, 0, 0);
+    assert_work(&data, OTHER, 0, 0, 0);
+}

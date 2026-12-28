@@ -57,7 +57,10 @@ mod wal;
 #[cfg(test)]
 mod wal_tests;
 pub(in crate::sqlite) use retained::UnitWork;
-pub use retained::{RetainedWrite, WriteAttempt};
+pub use retained::{
+    AttachedWork, MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_WRITE_BYTES, PublishedAttachments,
+    RetainedWrite, WriteAttempt,
+};
 
 #[cfg(test)]
 use super::open_connection;

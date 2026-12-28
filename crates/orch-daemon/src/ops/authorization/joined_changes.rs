@@ -25,6 +25,7 @@ use crate::ops::protocol3::{
 use crate::ops::task_changes::{EditError, LocalTaskChange, LocalTaskCreate};
 use crate::ops::write_evidence;
 
+mod attachments;
 mod cancel;
 mod registry;
 pub(super) mod staging;
@@ -51,6 +52,7 @@ pub(super) struct AdmittedChange {
     request: RequestFrame3,
     now_ms: i64,
     cancelled: Arc<AtomicBool>,
+    session: u64,
 }
 
 impl AdmittedChange {
@@ -73,6 +75,7 @@ impl AdmittedChange {
                 request: request.clone(),
                 now_ms: served.now_ms,
                 cancelled: Arc::clone(&connection.cancelled),
+                session: connection.session_id,
             },
         )
     }
@@ -97,6 +100,47 @@ impl AdmittedChange {
             })
             .await;
         diagnosed(outcome, detail.try_recv().ok()).map(Some)
+    }
+
+    /// Consume a transferred task definition only after session admission and
+    /// the transfer-key exclusion. The authored edit still runs in its own unit.
+    pub(super) async fn run_task_definition_transfer<F>(
+        self,
+        staging: &staging::StagingChanges,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Option<Executed>, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        use crate::ops::authored::parse_document;
+        use crate::ops::protocol3::change_key;
+
+        let orch_proto::ops::Request::TaskDefinitionApply(args) = &self.request.req else {
+            return Ok(None);
+        };
+        let input = &args.definition.input;
+        let Some(token) = &input.input_transfer else {
+            return Ok(None);
+        };
+        change_key(&self.caller, &self.request)?;
+        if input.document.is_some() {
+            return Err(refuse("supply exactly one document or input_transfer"));
+        }
+        let bytes = staging.take_document(self.session, token)?;
+        let document = parse_document(input.format, &bytes).await?;
+        let change = LocalTaskChange::transferred_definition(
+            args.id.clone(),
+            args.definition.clone(),
+            Ok(document),
+        );
+        let expected = self.request.expected_revision;
+        let (refused, mut detail) = tokio::sync::oneshot::channel();
+        let result = self
+            .run(write, move |unit| {
+                reported(change.apply(unit, expected), refused)
+            })
+            .await;
+        diagnosed(result, detail.try_recv().ok()).map(Some)
     }
 
     /// `task.create`, with the same `None` for a request outside the cut.
