@@ -13,6 +13,7 @@ use orch_core::{
 use orch_domain::{AgentStatus, RunEvent, RunEventType, RunStatus, TaskStatus, WorkspaceMode};
 use orch_infra::sqlite::{
     ConnectionHandle, ExportRefusal, ExportRefused, FailureSource, FatalCause, Role,
+    test_support::hook_next_export,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -166,6 +167,195 @@ fn native_stop_reports_a_lost_driver_once() {
         });
         assert_eq!(stop.wait().await, &expected);
         assert_eq!(stop.wait().await, &expected);
+    });
+}
+
+/// A stop admitted this long ago, so no case here waits out the whole bound:
+/// its drain deadline is 10 s after that moment and its bound 19 s after it.
+fn admitted_ago(seconds: u64) -> tokio::time::Instant {
+    tokio::time::Instant::now() - Duration::from_secs(seconds)
+}
+
+/// Waits until the unsettled work of an incomplete stop has released `data`.
+async fn freed(data: &Path) -> DataDir {
+    loop {
+        match DataDir::acquire(data, &tests::holder()) {
+            Ok(data) => return data,
+            Err(DataDirError::Held(_)) => tokio::time::sleep(Duration::from_millis(10)).await,
+            Err(error) => panic!("acquire the invented data directory: {error}"),
+        }
+    }
+}
+
+#[test]
+fn native_stop_is_incomplete_at_its_bound_over_a_held_backup_and_keeps_the_lock() {
+    within_bound(EXPORT_BOUND, || async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open(root.path()).await;
+        let data = root.path().join("data");
+        let (entered, entry) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut hold = Some((entered, released));
+        hook_next_export(&data, move |point| {
+            if point.at == "setting up the keeper"
+                && let Some((entered, released)) = hold.take()
+            {
+                let _ = entered.send(());
+                released
+                    .recv_timeout(EXPORT_BOUND)
+                    .map_err(std::io::Error::other)?;
+                return Err(std::io::Error::other("synthetic end of the backup"));
+            }
+            Ok(())
+        })
+        .expect("install the backup hook");
+        let backup = tokio::spawn(runtime.back_up(caller()));
+        entry.await.expect("the backup reaches the keeper");
+
+        // The drain deadline is still ahead, so the idle owner drains as usual.
+        let mut stop = runtime.stop_admitted(admitted_ago(9));
+        let failure = stop
+            .wait()
+            .await
+            .clone()
+            .expect_err("the stop is not finished");
+        assert_eq!(
+            failure.storage.as_deref(),
+            Some(
+                "stop incomplete at its bound, still waiting for storage close \
+                 (backup: checking the write-ahead log)"
+            )
+        );
+        assert!(failure.settled.is_some() && !failure.directory_free);
+        assert!(matches!(
+            DataDir::acquire(&data, &tests::holder()),
+            Err(DataDirError::Held(_))
+        ));
+
+        release.send(()).expect("release the held backup");
+        backup
+            .await
+            .expect("join the backup task")
+            .expect("the backup was admitted")
+            .expect_err("the hook ends the backup");
+        drop(freed(&data).await);
+        assert_eq!(stop.wait().await, &Err(failure), "the answer stands");
+    });
+}
+
+#[test]
+fn native_stop_refuses_queued_writes_even_when_its_timer_cannot_run() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open(root.path()).await;
+        let storage = runtime.inner.storage.clone();
+        let (entered, entry) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // Admitted to the runtime, so the stop waits for it. The reply is
+        // dropped after the poll that admits it.
+        {
+            let held = runtime.write(
+                caller(),
+                Box::new(move |_| {
+                    entered.send(()).expect("report that the writer entered");
+                    released
+                        .recv_timeout(BOUND)
+                        .expect("release the held writer before the watchdog");
+                    Ok(())
+                }),
+            );
+            tokio::pin!(held);
+            assert!(futures::poll!(held.as_mut()).is_pending());
+        }
+        entry.await.expect("the writer enters its transaction");
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stop = {
+            let seen = ran.clone();
+            // Retain a queued request without its own deadline so only the
+            // stop cutoff can refuse it.
+            let mut write = storage.retained_write(caller(), Lane::Maintenance, None);
+            let queued = write.attempt(Box::new(move |_| {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }));
+            tokio::pin!(queued);
+            assert!(futures::poll!(queued.as_mut()).is_pending());
+            // The writer gets the already-due cutoff synchronously. Drive
+            // only the receipt on this thread so neither stop task can run
+            // before the independent SQLite worker settles the queued write.
+            let stop = runtime.stop_admitted(admitted_ago(STOP_DRAIN.as_secs()));
+            release.send(()).expect("release the held writer");
+            let refused = futures::executor::block_on(queued)
+                .expect("receive the queued write outcome")
+                .result
+                .expect_err("queued past the drain deadline");
+            assert!(
+                refused.to_string().contains("SQLite writer is closed"),
+                "{refused}"
+            );
+            stop
+        };
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        drop(storage);
+        if let Err(failure) = stop.wait().await {
+            assert!(failure.directory_free, "{failure}");
+        }
+        DataDir::acquire(&root.path().join("data"), &tests::holder())
+            .expect("the stop finished inside its bound");
+    });
+}
+
+#[test]
+fn a_begun_build_past_the_stop_bound_is_incomplete_and_keeps_the_lock() {
+    within_bound(EXPORT_BOUND, || async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        std::fs::create_dir(root.path().join(".orchestry"))
+            .expect("create the invented project metadata");
+        let path = root.path().join("data");
+        let data = Arc::new(
+            DataDir::acquire(&path, &tests::holder()).expect("lock the invented data directory"),
+        );
+        let (entered, entry) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let mut build = Box::pin(NativeRuntime::build_checked(
+            root.path().to_path_buf(),
+            data.clone(),
+            caller(),
+            super::tests::image(root.path()),
+            super::tests::environment(root.path()),
+            super::tests::seams(root.path()),
+            move |_| async move {
+                entered
+                    .send(())
+                    .expect("report that the build reached its check");
+                released.await.expect("release the held build");
+                Ok(())
+            },
+        ));
+        tokio::select! {
+            _ = &mut build => panic!("the build passed its held check"),
+            reached = entry => reached.expect("the build reports that it reached its check"),
+        }
+
+        let mut stop = NativeRuntime::stop_begun_build(data, admitted_ago(17), build);
+        assert_eq!(
+            stop.wait().await,
+            &Err(NativeStopError {
+                settled: None,
+                storage: Some(
+                    "stop incomplete at its bound, still waiting for the begun build".into()
+                ),
+                directory_free: false,
+            })
+        );
+        assert!(matches!(
+            DataDir::acquire(&path, &tests::holder()),
+            Err(DataDirError::Held(_))
+        ));
+
+        release.send(()).expect("release the held build");
+        drop(freed(&path).await);
     });
 }
 

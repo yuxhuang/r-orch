@@ -207,6 +207,12 @@ impl SqliteStorage {
         self.seal_exports();
     }
 
+    /// The export or backup that was admitted and has not settled, and the step
+    /// it is on, for a stop that has to say what it still waits for.
+    pub fn pending_copy(&self) -> Option<(&'static str, &'static str)> {
+        self.owner.exports.pending()
+    }
+
     /// Make one backup below `backups/` and give the new directory's name. This
     /// blocks until the attempt has settled, so an async caller runs it on a
     /// blocking thread. It takes the turn that an export takes: a second copy of
