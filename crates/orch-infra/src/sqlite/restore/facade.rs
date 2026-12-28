@@ -68,6 +68,12 @@ const OLDEST_RUNS: i64 = 4;
 /// The longest run id and `local` value that are read.
 const RECORD_BYTES: i64 = 65_536;
 
+#[cfg(test)]
+thread_local! {
+    /// Runs in each pass of the checks, between the backup's verification and the read by name.
+    static VERIFIED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
 /// Where one command runs. The caller has refused an agent context before this.
 pub struct Place<'a> {
     /// The canonical project directory.
@@ -535,6 +541,12 @@ impl Session {
             return Err(refused("the database changed while it was read"));
         }
 
+        #[cfg(test)]
+        VERIFIED.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
         let database = confirm::open_alone(&backup.join("orch.db"))?;
         let transaction = database.unchecked_transaction()?;
         bound_to(&transaction, "backup", &id, directory)?;
@@ -1902,9 +1914,9 @@ mod tests {
         assert!(done.is_some());
     }
 
-    /// The backup's file holds other bytes whenever it is read by name before
-    /// the answer, and the stated bytes whenever it is verified or copied. Its
-    /// run records, and so their digest, are the same in both.
+    /// The backup's file holds other bytes whenever a pass of the checks reads it
+    /// by name, and the stated bytes whenever it is verified or copied. Its run
+    /// records, and so their digest, are the same in both.
     #[tokio::test]
     async fn a_consent_read_from_other_bytes_than_the_staged_ones_installs_nothing() {
         let fixture = Fixture::new().await;
@@ -1916,19 +1928,19 @@ mod tests {
              VALUES('p','preapproval','true',1,1)",
         );
         let other = fs::read(&database).expect("the other bytes");
+        write_file(&database, &stated);
         let before = fs::read(fixture.live()).expect("the live database");
 
         let holder = holder();
         let place = fixture.place(&holder);
-        // The last call of each pass of the checks, and the question between them.
+        let path = database.clone();
+        VERIFIED.set(Some(Box::new(move || write_file(&path, &other))));
+        // The last call of each pass of the checks.
         let mut room = |_: &Path, _: u64| -> io::Result<bool> {
             write_file(&database, &stated);
             Ok(true)
         };
-        let mut typed = || -> io::Result<bool> {
-            write_file(&database, &other);
-            Ok(true)
-        };
+        let mut typed = || -> io::Result<bool> { Ok(true) };
         let mut disclosed = Vec::new();
         let result = Session::open(&place).and_then(|session| {
             session.restore_agreed(
@@ -1944,7 +1956,7 @@ mod tests {
                 &mut room,
             )
         });
-        assert_eq!(disclosed, [true]);
+        assert_eq!(disclosed, [true], "{result:?}");
         let message = result.expect_err("another copy").to_string();
         assert!(
             message.contains("does not hold what was disclosed"),
