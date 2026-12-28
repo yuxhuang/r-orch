@@ -11,7 +11,10 @@ pub(crate) mod relocation;
 
 use crate::DaemonError;
 use crate::gitignore::{GitignoreError, ensure_runtime_gitignore};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat};
 use nix::libc;
+use nix::sys::stat::Mode;
 use orch_proto::discovery::{
     DISCOVERY_FILE, DaemonRecord, MAX_DISCOVERY_BYTES, MAX_SOCKET_PATH_BYTES,
 };
@@ -28,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `.orchestry/run`: the daemon-owned private directory (socket, transfers, discovery stage).
 pub(crate) const RUN_DIR: &str = "run";
 pub(crate) const SOCKET_NAME: &str = "orch.sock";
-const STATE_DIR: &str = ".orchestry";
+pub(crate) const STATE_DIR: &str = ".orchestry";
 
 /// The project root a daemon start serves (D4 rows 2–3): an explicit
 /// `ORCH_PROJECT_ROOT` wins and never falls back to the cwd; otherwise the
@@ -539,7 +542,7 @@ pub(crate) fn write_stage(
 /// a FIFO, regular file owned by the euid with no group/world bits, bounded.
 pub(crate) fn read_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonError> {
     let path = discovery_path(root);
-    let mut file = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
@@ -548,6 +551,12 @@ pub(crate) fn read_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonErr
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(io_error(&format!("open {}", path.display()), source)),
     };
+    Ok(private_record_bytes(file, &path)?.and_then(|bytes| DaemonRecord::decode(&bytes).ok()))
+}
+
+/// The bounded bytes of an opened `daemon.json`, or `None` unless it is a
+/// regular file of the euid with no group/world bits, within the limit.
+fn private_record_bytes(mut file: File, path: &Path) -> Result<Option<Vec<u8>>, DaemonError> {
     let meta = file
         .metadata()
         .map_err(|source| io_error(&format!("stat {}", path.display()), source))?;
@@ -563,7 +572,50 @@ pub(crate) fn read_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonErr
         .take(MAX_DISCOVERY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|source| io_error(&format!("read {}", path.display()), source))?;
-    Ok(DaemonRecord::decode(&bytes).ok())
+    Ok(Some(bytes))
+}
+
+/// [`read_record`] for a stopped restore (R138 step 1), which has to tell an
+/// absent record from one it cannot trust. Open its state relative to the
+/// checked destination and return that directory for the caller to hold
+/// through endpoint observation. No directory means only that nothing has its
+/// name, and then there is no record. No record means only that it is absent.
+pub(crate) fn read_restore_record(
+    root: &Path,
+    destination: &File,
+) -> Result<(Option<File>, Option<DaemonRecord>), DaemonError> {
+    let dir = root.join(STATE_DIR);
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let state = match openat(destination, STATE_DIR, flags, Mode::empty()) {
+        Ok(state) => File::from(state),
+        Err(Errno::ENOENT) => return Ok((None, None)),
+        Err(errno) => {
+            return Err(io_error(&format!("open {}", dir.display()), errno.into()));
+        }
+    };
+    let meta = state
+        .metadata()
+        .map_err(|source| io_error(&format!("stat {}", dir.display()), source))?;
+    check_state_dir_owner(root, &meta)?;
+    let path = discovery_path(root);
+    // Relative to the checked directory: a swapped `.orchestry` redirects nothing.
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(&state, DISCOVERY_FILE, flags, Mode::empty()) {
+        Ok(file) => File::from(file),
+        Err(Errno::ENOENT) => return Ok((Some(state), None)),
+        Err(errno) => return Err(io_error(&format!("open {}", path.display()), errno.into())),
+    };
+    let destination = ProjectId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
+    let record = private_record_bytes(file, &path)?
+        .and_then(|bytes| DaemonRecord::decode(&bytes).ok())
+        .filter(|record| record.project_id == destination)
+        .ok_or_else(|| {
+            DaemonError::InvalidArguments(format!("{} cannot be trusted", path.display()))
+        })?;
+    Ok((Some(state), Some(record)))
 }
 
 /// Remove `daemon.json` only when it is this daemon's generation, so a stop
@@ -1511,5 +1563,224 @@ mod tests {
         staged.publish().unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_record(temp.path()).unwrap().is_none());
+    }
+
+    fn read_fixture_restore_record(root: &Path) -> Result<Option<DaemonRecord>, DaemonError> {
+        let destination = open_dir_nofollow(root).expect("open the invented destination");
+        read_restore_record(root, &destination).map(|(_, record)| record)
+    }
+
+    fn private_restore_temp() -> tempfile::TempDir {
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create the invented project");
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set the fixture root mode independently of the umask");
+        temp
+    }
+
+    fn make_private_restore_dir(path: &Path) {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .expect("create a private fixture directory");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("set the fixture directory mode independently of the umask");
+    }
+
+    fn private_state_dir() -> tempfile::TempDir {
+        let temp = private_restore_temp();
+        make_private_restore_dir(&temp.path().join(STATE_DIR));
+        temp
+    }
+
+    fn own_record(root: &Path) -> DaemonRecord {
+        let mut own = record(root, "i1");
+        own.project_id = project_identity(root)
+            .expect("identify the fixture state")
+            .0;
+        own
+    }
+
+    fn put_record(root: &Path, bytes: &[u8]) {
+        let path = discovery_path(root);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .expect("create the fixture record");
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .expect("make the fixture record private");
+        file.write_all(bytes).expect("write the discovery fixture");
+    }
+
+    #[test]
+    fn restore_read_tells_an_absent_record_from_a_sound_one() {
+        let temp = private_state_dir();
+        let root = temp.path();
+        assert_eq!(
+            read_fixture_restore_record(root).expect("no record stands"),
+            None
+        );
+        let own = own_record(root);
+        put_record(
+            root,
+            &serde_json::to_vec(&own).expect("encode a sound record"),
+        );
+        assert_eq!(
+            read_fixture_restore_record(root).expect("a sound record"),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn restore_read_uses_the_open_destination_after_rename() {
+        let temp = private_restore_temp();
+        let root = temp.path().join("original");
+        make_private_restore_dir(&root);
+        make_private_restore_dir(&root.join(STATE_DIR));
+        let own = own_record(&root);
+        put_record(
+            &root,
+            &serde_json::to_vec(&own).expect("encode the original record"),
+        );
+        let destination = open_dir_nofollow(&root).expect("hold the original destination");
+
+        std::fs::rename(&root, temp.path().join("moved")).expect("move the original destination");
+        make_private_restore_dir(&root);
+        make_private_restore_dir(&root.join(STATE_DIR));
+        put_record(&root, b"{");
+
+        let (_, record) = read_restore_record(&root, &destination)
+            .expect("read the record from the opened destination");
+        assert_eq!(record, Some(own));
+    }
+
+    #[test]
+    fn restore_read_refuses_what_a_client_would_ignore() {
+        let mut other_project = record(Path::new("/elsewhere"), "i1");
+        other_project.project_id = ProjectId { dev: 1, ino: 2 };
+        let mut schema = other_project.clone();
+        schema.schema += 1;
+        type Plant = Box<dyn Fn(&Path)>;
+        let bytes = |bytes: Vec<u8>| -> Plant { Box::new(move |root| put_record(root, &bytes)) };
+        let sound_but = |change: fn(&Path)| -> Plant {
+            Box::new(move |root| {
+                put_record(
+                    root,
+                    &serde_json::to_vec(&own_record(root))
+                        .expect("encode a sound record before changing it"),
+                );
+                change(&discovery_path(root));
+            })
+        };
+        let cases: [(&str, Plant); 6] = [
+            ("malformed", bytes(b"{".to_vec())),
+            (
+                "schema",
+                bytes(
+                    serde_json::to_vec(&schema)
+                        .expect("encode a record with an unsupported schema"),
+                ),
+            ),
+            (
+                "another project",
+                bytes(
+                    serde_json::to_vec(&other_project)
+                        .expect("encode a record for a different project"),
+                ),
+            ),
+            (
+                "oversize",
+                sound_but(|path| {
+                    let mut bytes =
+                        std::fs::read(path).expect("read the record before making it oversized");
+                    bytes.resize(MAX_DISCOVERY_BYTES + 1, b' ');
+                    std::fs::write(path, bytes).expect("write the oversized record");
+                }),
+            ),
+            (
+                "public",
+                sound_but(|path| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640))
+                        .expect("make the record group-readable");
+                }),
+            ),
+            (
+                "fifo",
+                Box::new(|root| {
+                    nix::unistd::mkfifo(
+                        &discovery_path(root),
+                        nix::sys::stat::Mode::from_bits_truncate(0o600),
+                    )
+                    .expect("create the fixture FIFO");
+                }),
+            ),
+        ];
+        for (name, plant) in cases {
+            let temp = private_state_dir();
+            plant(temp.path());
+            let refused = read_fixture_restore_record(temp.path());
+            assert!(
+                matches!(refused, Err(DaemonError::InvalidArguments(_))),
+                "{name}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_read_follows_no_link_and_needs_a_state_dir_of_its_own() {
+        let source = private_state_dir();
+        let sound =
+            serde_json::to_vec(&own_record(source.path())).expect("encode the source record");
+        put_record(source.path(), &sound);
+
+        // A linked record.
+        let temp = private_state_dir();
+        std::os::unix::fs::symlink(discovery_path(source.path()), discovery_path(temp.path()))
+            .expect("link the discovery record");
+        assert!(
+            read_fixture_restore_record(temp.path()).is_err(),
+            "a linked record"
+        );
+
+        // A linked `.orchestry`, whose record is sound where it lies.
+        let linked = private_restore_temp();
+        std::os::unix::fs::symlink(
+            source.path().join(".orchestry"),
+            linked.path().join(".orchestry"),
+        )
+        .expect("link the fixture state directory");
+        assert!(
+            read_fixture_restore_record(linked.path()).is_err(),
+            "a linked state dir"
+        );
+
+        // No `.orchestry` at all holds no record, and reading makes none.
+        let bare = private_restore_temp();
+        assert_eq!(
+            read_fixture_restore_record(bare.path()).expect("no state dir"),
+            None
+        );
+        assert!(!bare.path().join(STATE_DIR).exists());
+
+        // A `.orchestry` that is not a directory, and one that others can write.
+        let file = private_restore_temp();
+        std::fs::write(file.path().join(STATE_DIR), b"").expect("write a file in its place");
+        assert!(
+            read_fixture_restore_record(file.path()).is_err(),
+            "a file for a state dir"
+        );
+        std::fs::set_permissions(
+            source.path().join(".orchestry"),
+            std::fs::Permissions::from_mode(0o770),
+        )
+        .expect("make the fixture state group-writable");
+        assert!(
+            read_fixture_restore_record(source.path()).is_err(),
+            "a writable state dir"
+        );
     }
 }

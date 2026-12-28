@@ -2429,7 +2429,7 @@ fn prepare(
         faults: None,
     })
 }
-fn kernel_start(pid: u32) -> Result<Option<ProcessStart>> {
+pub(crate) fn kernel_start(pid: u32) -> Result<Option<ProcessStart>> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Ok(None);
     }

@@ -1087,6 +1087,16 @@ const CLI_DAEMON_SITES: &[(&str, &[&str])] = &[
         "commands/import.rs",
         &["import_offline", "ImportRequest", "ImportOutcome"],
     ),
+    (
+        "commands/db/restore.rs",
+        &[
+            "restore_offline",
+            "OfflinePlace",
+            "RestoreRequest",
+            "RestorePreview",
+            "RestoreOutcome",
+        ],
+    ),
 ];
 const CLI_TEST_ROOTS: &[(&str, &str, &str)] = &[
     (

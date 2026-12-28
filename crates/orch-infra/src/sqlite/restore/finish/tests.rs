@@ -100,6 +100,7 @@ impl Swapped {
         let record = Record {
             backup: "synthetic-backup",
             manifest_sha256: &"ab".repeat(32),
+            destination_sha256: &"12".repeat(32),
             confirmation: Confirmation::Yes,
         };
         let staged = Staged {
@@ -541,6 +542,7 @@ async fn a_real_backup_is_staged_swapped_finished_and_opened_again() {
     let record = Record {
         backup: &copy.directory,
         manifest_sha256: &BlobHash::of(&manifest).to_string(),
+        destination_sha256: &"12".repeat(32),
         confirmation: Confirmation::Typed,
     };
     swap(&data, &pre, &record, &staged).unwrap();

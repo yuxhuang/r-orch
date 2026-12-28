@@ -1,7 +1,7 @@
 //! Invented data only. The members are plain bytes, which nothing here gives to
 //! SQLite, and the real swap, stopped where a case says, leaves the layouts.
 use super::super::{
-    Confirmation, Generations, Preconditions, Staged,
+    Confirmation, Generations, Preconditions, Staged, marker,
     swap::{Record, swap_at},
 };
 use super::*;
@@ -135,6 +135,7 @@ impl Stopped {
         let record = Record {
             backup: "synthetic-backup",
             manifest_sha256: &"ab".repeat(32),
+            destination_sha256: &"12".repeat(32),
             confirmation: Confirmation::Yes,
         };
         let staged = Staged {

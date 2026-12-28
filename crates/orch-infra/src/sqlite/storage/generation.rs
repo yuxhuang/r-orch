@@ -642,6 +642,7 @@ mod restore_lifecycle {
         let record = Record {
             backup: name,
             manifest_sha256: &digest,
+            destination_sha256: &"12".repeat(32),
             confirmation: Confirmation::Typed,
         };
         swap(data, &pre, &record, &staged).expect("swap the synthetic staged state");
