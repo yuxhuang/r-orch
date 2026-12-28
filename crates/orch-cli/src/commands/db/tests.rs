@@ -43,6 +43,7 @@ fn the_group_is_not_registered() {
     for args in [
         &["orch", "db", "query", "SELECT 1"][..],
         &["orch", "db", "prune", "--dry-run"],
+        &["orch", "db", "restore", "/x"],
     ] {
         assert_eq!(
             crate::tree::Cli::try_parse_from(args).unwrap_err().kind(),

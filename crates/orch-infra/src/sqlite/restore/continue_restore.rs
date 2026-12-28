@@ -71,7 +71,7 @@ pub(crate) fn continue_restore(
     continue_at(data_dir, holder, &mut |_| Ok(()))
 }
 
-fn continue_at(
+pub(super) fn continue_at(
     data_dir: &Path,
     holder: &Holder,
     gate: Gate<'_>,

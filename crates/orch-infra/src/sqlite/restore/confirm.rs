@@ -5,10 +5,9 @@
 //! [`confirm`] shows the list and takes the answer. [`stage`] reads it all again
 //! and stages only what was confirmed. Neither writes anything before that.
 //!
-//! The command that connects this stages through [`stage`], since
-//! [`super::stage`] does not look at the list. It also owes R117's workspaces,
-//! R133's policy and D-1's held finishes in what the owner agrees to;
-//! [`Preconditions::confirmed`] stays its word for those.
+//! [`super::facade`] stages through this, since [`super::stage`] does not look at
+//! the list. What it judged beside the list it binds into the same [`Plan`] with
+//! [`confirm_bound`]; [`Preconditions::confirmed`] stays its word for that.
 use super::{Confirmation, Preconditions, Result, SqliteError, Staged, marker};
 use crate::{
     data_dir::{
@@ -128,6 +127,8 @@ struct Plan {
     /// The verified manifest binds the rows and their order. Bind the marks
     /// separately to check consent without retaining any displayed rows.
     marks: Option<[u8; 32]>,
+    /// The digest of what the caller judged beside the list.
+    evidence: [u8; 32],
 }
 
 /// How the owner can agree (R78).
@@ -189,7 +190,22 @@ pub(crate) fn confirm(
     show: &mut dyn FnMut(Preview) -> io::Result<()>,
     consent: Consent<'_>,
 ) -> std::result::Result<Confirmed, Refusal> {
-    let plan = read_plan(data, pre, backup, Some(show))?;
+    confirm_bound(data, pre, backup, show, [0; 32], &mut || Ok(()), consent)
+}
+
+/// [`confirm`] for a caller with more to disclose. `after` shows it, after the
+/// list and before the one answer, and `evidence` is bound into the plan.
+pub(super) fn confirm_bound(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    backup: &Path,
+    show: &mut dyn FnMut(Preview) -> io::Result<()>,
+    evidence: [u8; 32],
+    after: &mut dyn FnMut() -> io::Result<()>,
+    consent: Consent<'_>,
+) -> std::result::Result<Confirmed, Refusal> {
+    let plan = read_plan(data, pre, backup, evidence, Some(show))?;
+    after().map_err(Refusal::Answer)?;
     let how = match consent {
         Consent::Flag => Confirmation::Yes,
         Consent::Typed(typed) => {
@@ -211,10 +227,22 @@ pub(crate) fn stage(
     confirmed: Confirmed,
     now_ms: i64,
 ) -> std::result::Result<Staged, Refusal> {
-    if read_plan(data, pre, backup, None)? != confirmed.plan {
+    held_to(data, pre, backup, confirmed, [0; 32])?;
+    Ok(super::stage(data, pre, now_ms)?)
+}
+
+/// The plan still reads as it was confirmed, with `evidence` as it is now.
+pub(super) fn held_to(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    backup: &Path,
+    confirmed: Confirmed,
+    evidence: [u8; 32],
+) -> std::result::Result<(), Refusal> {
+    if read_plan(data, pre, backup, evidence, None)? != confirmed.plan {
         return Err(Refusal::Stale);
     }
-    Ok(super::stage(data, pre, now_ms)?)
+    Ok(())
 }
 
 /// Bind the confirmed canonical UTF-8 destination in the caller's staged stamp
@@ -267,6 +295,7 @@ fn read_plan(
     data: &DataDir,
     pre: &Preconditions<'_>,
     backup: &Path,
+    evidence: [u8; 32],
     show: Option<PreviewSink<'_>>,
 ) -> std::result::Result<Plan, Refusal> {
     let root = data.root();
@@ -321,6 +350,7 @@ fn read_plan(
             .collect(),
         replaced,
         marks,
+        evidence,
     })
 }
 
@@ -434,7 +464,7 @@ fn mark(replaced: ReplacedState, off: Option<rusqlite::Result<bool>>) -> Result<
     })
 }
 
-fn open_replaced(data: &DataDir) -> Result<(ReplacedState, Option<Connection>)> {
+pub(super) fn open_replaced(data: &DataDir) -> Result<(ReplacedState, Option<Connection>)> {
     let root = data.root();
     // A link or another type under one of these names refuses the restore.
     for name in ["orch.db-wal", "orch.db-shm", "orch.db-journal"] {
@@ -524,7 +554,7 @@ fn member_size(dir: &ConfinedDir, name: &str) -> Result<i64> {
 
 /// Read `database` as a file that nothing changes: SQLite takes no lock and
 /// makes no log or shared memory beside it, whatever its journal mode.
-fn open_alone(database: &Path) -> rusqlite::Result<Connection> {
+pub(super) fn open_alone(database: &Path) -> rusqlite::Result<Connection> {
     let conn = open_uri(database, "immutable=1")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)

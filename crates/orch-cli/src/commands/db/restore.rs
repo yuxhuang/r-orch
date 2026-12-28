@@ -1,4 +1,5 @@
-//! Offline restore arguments and the R78 disclosure and consent front end.
+//! Offline restore arguments, the R78 disclosure and consent front end and the
+//! typed bootstrap of the offline restore, which no command reaches yet.
 //!
 //! The offline owner boundary supplies the verified preview from the restore
 //! backend. The backend owns the lock, the plan binding and its recheck before
@@ -7,16 +8,30 @@
 use super::{escaped, escaped_in_strings};
 use crate::output::StructuredFormat;
 use clap::Args;
+use orch_daemon::OfflinePlace;
+use orch_daemon::RestoreOutcome;
+use orch_daemon::RestorePreview;
+use orch_daemon::RestoreRequest;
+use orch_daemon::restore_offline;
 use serde::Serialize;
 use std::{
     fmt,
     io::{self, BufRead, IsTerminal, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::ExitCode,
 };
 
 const PHRASE: &str = "confirm restore";
 const HISTORY_WARNING: &str =
     "Warning: the replaced database's disabling and revocation history could not be read.";
+/// R117: what agreeing to the list of workspaces means.
+const TRUST: &str = "A restore trusts the backup as this project's own state: a folder that a \
+     restored task's id names exactly becomes that task's workspace.";
+const RISK: &str = "Nothing shows who wrote a backup. A backup made elsewhere can name a folder \
+     that already stands here; the task's next run enters it and its cleanup removes it.";
+/// R133's trust statement.
+const PREAPPROVAL: &str = "Preapproval is implicit trust of the agents: an agent whose approval \
+     policy is auto may complete a task without your review.";
 
 #[derive(Debug, Args)]
 pub struct RestoreArgs {
@@ -94,6 +109,19 @@ pub(super) enum Preview<'a> {
         expires_at: Option<i64>,
         mark: HistoryMark,
     },
+    Workspaces {
+        names: &'a [String],
+        trust: &'static str,
+        risk: &'static str,
+    },
+    Preapproval {
+        restored: bool,
+        replaced: bool,
+        statement: Option<&'static str>,
+    },
+    UncheckedRuns {
+        runs: u64,
+    },
 }
 
 enum Phase {
@@ -101,6 +129,8 @@ enum Phase {
     FirstWarning,
     Rows(ReplacedState),
     LastWarning,
+    /// The identities and tokens are complete.
+    More,
 }
 
 /// Writes one preview event at a time. JSON and YAML each form one sequence
@@ -144,6 +174,13 @@ impl<'a> PreviewWriter<'a> {
             {
                 Phase::Rows(*state)
             }
+            (
+                Phase::Rows(ReplacedState::Read | ReplacedState::Absent) | Phase::LastWarning,
+                Preview::Workspaces { .. },
+            )
+            | (Phase::More, Preview::Preapproval { .. } | Preview::UncheckedRuns { .. }) => {
+                Phase::More
+            }
             _ => return Err(malformed()),
         };
 
@@ -175,7 +212,11 @@ impl<'a> PreviewWriter<'a> {
     pub(super) fn finish(mut self) -> io::Result<ShownPreview> {
         if !matches!(
             self.phase.take(),
-            Some(Phase::Rows(ReplacedState::Read | ReplacedState::Absent) | Phase::LastWarning)
+            Some(
+                Phase::Rows(ReplacedState::Read | ReplacedState::Absent)
+                    | Phase::LastWarning
+                    | Phase::More
+            )
         ) {
             return Err(malformed());
         }
@@ -239,6 +280,39 @@ fn show_text(output: &mut dyn Write, event: Preview<'_>) -> io::Result<()> {
             }
             writeln!(output, "{}", mark.suffix())
         }
+        Preview::Workspaces { names, trust, risk } => {
+            writeln!(output, "Workspaces the backup's tasks would own")?;
+            if names.is_empty() {
+                writeln!(output, "  none")?;
+            }
+            for name in names {
+                writeln!(output, "  {:?}", escaped(name))?;
+            }
+            writeln!(output, "{trust}")?;
+            writeln!(output, "{risk}")
+        }
+        Preview::Preapproval {
+            restored,
+            replaced,
+            statement,
+        } => {
+            let state = |on: bool| if on { "on" } else { "off" };
+            writeln!(
+                output,
+                "Preapproval: {} after the restore, {} now",
+                state(restored),
+                state(replaced),
+            )?;
+            if let Some(statement) = statement {
+                writeln!(output, "{statement}")?;
+            }
+            Ok(())
+        }
+        Preview::UncheckedRuns { runs } => writeln!(
+            output,
+            "Run records with a process id and no start identity: {runs}. \
+             Whether those processes still run cannot be checked."
+        ),
     }
 }
 
@@ -326,6 +400,187 @@ impl ShownPreview {
             Err(Refusal::Declined)
         }
     }
+}
+
+/// The offline form of `orch db restore`. Nothing dispatches to it: the group is
+/// not registered.
+pub(super) async fn run(cli: &crate::tree::Cli, args: &RestoreArgs, cwd: &Path) -> ExitCode {
+    // R54: an agent context is refused before any path is read.
+    if cli.agent.is_some()
+        || std::env::var_os("ORCH_AGENT_ID").is_some()
+        || std::env::var_os("ORCH_TASK_ID").is_some()
+    {
+        return usage("db restore is owner-only");
+    }
+    if args.stop_runs || !args.assume_stopped.is_empty() {
+        return usage("--stop-runs and --assume-stopped are not available yet");
+    }
+    let request = match (&args.backup, args.continue_restore, args.abandon) {
+        (Some(backup), false, false) => RestoreRequest::Restore {
+            backup: cwd.join(backup),
+            yes: args.yes,
+        },
+        (None, true, false) => RestoreRequest::Continue,
+        (None, false, true) => RestoreRequest::Abandon,
+        _ => return usage("db restore takes a backup, --continue or --abandon"),
+    };
+    let home = std::env::var_os("ORCH_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".orchestry/daemons")));
+    let Some(data_home) = home else {
+        return usage("db restore needs HOME or ORCH_DATA_HOME");
+    };
+    let place = OfflinePlace {
+        project: cwd.to_owned(),
+        data_home,
+        data_dir: std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from),
+        tmp_dir: std::env::temp_dir(),
+        socket: std::env::var_os("ORCH_SOCKET").map(PathBuf::from),
+    };
+
+    let format = StructuredFormat::from_flags(cli.json, cli.yaml);
+    let mut stdout = io::stdout();
+    let mut disclosure = Disclosure {
+        writer: Some(PreviewWriter::new(&mut stdout, format)),
+        shown: None,
+        unasked: None,
+    };
+    let mut show = |preview: RestorePreview<'_>| disclosure.take(preview);
+    let mut outcome = restore_offline(place, request, &mut show).await;
+    if let Some(refusal) = disclosure.unasked {
+        outcome.exit_code = refusal.exit_code();
+        outcome.detail = refusal.to_string();
+    }
+    // A structured stdout stays the one document of the disclosure.
+    let written = if format.is_some() || outcome.exit_code != 0 {
+        report(&outcome, &mut io::stderr())
+    } else {
+        report(&outcome, &mut io::stdout())
+    };
+    match written {
+        Ok(()) => ExitCode::from(outcome.exit_code),
+        Err(_) => ExitCode::from(1),
+    }
+}
+
+fn usage(reason: &str) -> ExitCode {
+    eprintln!("{reason}");
+    ExitCode::from(2)
+}
+
+/// The disclosure of one run and the answer to it.
+struct Disclosure<'a> {
+    writer: Option<PreviewWriter<'a>>,
+    /// Set once the whole disclosure is written and flushed.
+    shown: Option<ShownPreview>,
+    /// Why the question could not be asked or its answer read.
+    unasked: Option<Refusal>,
+}
+
+impl Disclosure<'_> {
+    /// True, but for a question that is not answered with the phrase.
+    fn take(&mut self, preview: RestorePreview<'_>) -> io::Result<bool> {
+        match preview {
+            RestorePreview::Shown => {
+                let writer = self.writer.take().ok_or_else(malformed)?;
+                self.shown = Some(writer.finish()?);
+            }
+            RestorePreview::Question => {
+                let shown = self.shown.take().ok_or_else(malformed)?;
+                return match shown.confirm(false) {
+                    Ok(_) => Ok(true),
+                    Err(Refusal::Declined) => Ok(false),
+                    Err(refusal) => {
+                        let error = io::Error::other(refusal.to_string());
+                        self.unasked = Some(refusal);
+                        Err(error)
+                    }
+                };
+            }
+            event => self
+                .writer
+                .as_mut()
+                .ok_or_else(malformed)?
+                .show(row(event)?)?,
+        }
+        Ok(true)
+    }
+}
+
+/// The front end's row for one row of the disclosure.
+fn row(preview: RestorePreview<'_>) -> io::Result<Preview<'_>> {
+    let mark = |marked_off: Option<bool>| match marked_off {
+        Some(false) => HistoryMark::Unmarked,
+        Some(true) => HistoryMark::DisabledOrRevoked,
+        None => HistoryMark::Unknown,
+    };
+    Ok(match preview {
+        RestorePreview::ReplacedRead => Preview::State {
+            replaced: ReplacedState::Read,
+        },
+        RestorePreview::ReplacedAbsent => Preview::State {
+            replaced: ReplacedState::Absent,
+        },
+        RestorePreview::ReplacedUnreadable => Preview::State {
+            replaced: ReplacedState::Unreadable,
+        },
+        RestorePreview::Warning(message) => Preview::Warning { message },
+        RestorePreview::Identity {
+            id,
+            kind,
+            name,
+            marked_off,
+        } => Preview::Identity {
+            id,
+            kind,
+            name,
+            mark: mark(marked_off),
+        },
+        RestorePreview::Token {
+            id,
+            identity_id,
+            label,
+            allows_destructive,
+            expires_at,
+            marked_off,
+        } => Preview::Token {
+            id,
+            identity_id,
+            label,
+            allows_destructive,
+            expires_at,
+            mark: mark(marked_off),
+        },
+        RestorePreview::Workspaces(names) => Preview::Workspaces {
+            names,
+            trust: TRUST,
+            risk: RISK,
+        },
+        RestorePreview::Preapproval { restored, replaced } => Preview::Preapproval {
+            restored,
+            replaced,
+            statement: restored.then_some(PREAPPROVAL),
+        },
+        RestorePreview::UncheckedRuns(runs) => Preview::UncheckedRuns { runs },
+        RestorePreview::Shown | RestorePreview::Question => return Err(malformed()),
+    })
+}
+
+fn report(outcome: &RestoreOutcome, output: &mut dyn Write) -> io::Result<()> {
+    writeln!(output, "{}", escaped(&outcome.detail))?;
+    for (name, value) in [
+        ("lineage", &outcome.lineage),
+        ("generation", &outcome.generation),
+        ("replaced state", &outcome.pre_restore),
+    ] {
+        if let Some(value) = value {
+            writeln!(output, "  {name}: {}", escaped(value))?;
+        }
+    }
+    if let Some(ended) = outcome.ended_leases {
+        writeln!(output, "  runs ended: {ended}")?;
+    }
+    output.flush()
 }
 
 #[cfg(test)]

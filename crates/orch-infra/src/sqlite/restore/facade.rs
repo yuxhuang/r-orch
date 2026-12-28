@@ -1,0 +1,1763 @@
+//! Switched-off stopped restore: the offline forms of `orch db restore` over the
+//! storage steps. Only the daemon crate's `restore_offline` calls this, and no
+//! command is registered.
+//!
+//! Every form takes 1.0's lock before it looks at anything of the project and
+//! holds it until it returns. Where the project has no such file, keeping 1.0
+//! out is a procedure and not a lock (R31): the caller has to find no listener,
+//! and the file must still be missing wherever the lock is looked at again.
+//!
+//! A fresh restore is a [`Session`], which holds `orch.lock` too, so that the
+//! caller can look for a listener (R106) under both before a database is read.
+//! A [`Recovery`] is `--continue` or `--abandon`. A refusal writes nothing but
+//! the holder text of `orch.lock`, up to staging, whose leftovers the next run
+//! sweeps.
+//!
+//! What the restore cannot yet judge it refuses: a database it cannot read, a
+//! held finish (D-1) and an open peer reservation of the replaced database (D8).
+use super::{
+    Preconditions, Result as SqliteResult, SqliteError, abandon_restore, close,
+    confirm::{self, Consent},
+    continue_restore::{self, ContinueError},
+    finish,
+    marker::{self, Direction, MAX_BYTES, Marker},
+    process_check::{Alive, RecordedBy, RecordedRun, Scan},
+    stage_bound, swap, sweep,
+};
+use crate::{
+    data_dir::{
+        DataDir, DataDirError, Holder, LegacyGuard,
+        backup::{
+            restore::{
+                Kind,
+                manifest::{
+                    self, FullManifest, Limits,
+                    admission::{MAX_ARCHIVE_FILES, MAX_ARCHIVE_MANIFEST_BYTES},
+                },
+            },
+            workspaces,
+        },
+        confined::{ConfinedDir, ConfinedError, FileAccess},
+        paths,
+        stopped::{Database, StoppedGuard},
+    },
+    sqlite::{
+        init::PROJECT_DIRECTORY, migrations::SCHEMA_VERSION, task_format::codec::UniqueValue,
+    },
+};
+use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
+use orch_core::process::ProcessStart;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    cell::RefCell,
+    fmt::Debug,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+const STATE: &str = ".orchestry";
+const LEGACY_LOCK: &str = ".daemon-owner.lock";
+const POINTER: &str = ".orch-project";
+/// The oldest schema whose run records are read here.
+const OLDEST_RUNS: i64 = 4;
+/// The longest run id and `local` value that are read.
+const RECORD_BYTES: i64 = 65_536;
+
+/// Where one command runs. The caller has refused an agent context before this.
+pub struct Place<'a> {
+    /// The canonical project directory.
+    pub project: &'a Path,
+    pub data_home: &'a Path,
+    /// `ORCH_DATA_DIR`, when set. It chooses the folder and nothing else.
+    pub data_dir: Option<&'a Path>,
+    pub holder: &'a Holder,
+}
+
+impl Place<'_> {
+    /// The id in the project's pointer file.
+    fn project_id(&self) -> Result<String> {
+        let project = ConfinedDir::open(self.project)?;
+        let mut bytes = Vec::new();
+        project
+            .open_file(POINTER, FileAccess::Untrusted)?
+            .take(65)
+            .read_to_end(&mut bytes)?;
+        let id = String::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n').map(str::to_owned))
+            .ok_or_else(|| refused("the project's pointer file holds no project id"))?;
+        paths::validate_project_id(&id)?;
+        Ok(id)
+    }
+
+    fn resolve(&self) -> Result<PathBuf> {
+        Ok(paths::resolve(
+            self.data_dir,
+            self.data_home,
+            &self.project_id()?,
+        )?)
+    }
+
+    /// Whether an unfinished restore stands, for the report of a refusal.
+    pub fn marker_stands(&self) -> Result<bool> {
+        let root = ConfinedDir::open(&self.resolve()?)?;
+        Ok(root.has_entry(marker::NAME.as_ref())?)
+    }
+}
+
+/// What a person is shown before the one question, in this order, and the
+/// question itself. Texts of the backup are escaped already.
+#[derive(Debug, Clone, Copy)]
+pub enum RestorePreview<'a> {
+    /// R78's list begins, with what could be learnt of the database that the
+    /// restore replaces.
+    ReplacedRead,
+    ReplacedAbsent,
+    ReplacedUnreadable,
+    /// R78's warning, shown as it is.
+    Warning(&'static str),
+    /// An identity that the backup holds enabled.
+    Identity {
+        id: &'a str,
+        kind: &'a str,
+        name: &'a str,
+        /// Whether the replaced database disabled or revoked it; `None` when
+        /// that could not be read.
+        marked_off: Option<bool>,
+    },
+    /// A token that the backup holds enabled. Its hash is not listed.
+    Token {
+        id: &'a str,
+        identity_id: &'a str,
+        label: Option<&'a str>,
+        allows_destructive: bool,
+        expires_at: Option<i64>,
+        marked_off: Option<bool>,
+    },
+    /// R117: the names below `.orchestry/workspaces/` that the backup's tasks
+    /// would own, also when there is none.
+    Workspaces(&'a [String]),
+    /// R133: whether agent tasks are preapproved, after the restore and now.
+    Preapproval { restored: bool, replaced: bool },
+    /// Run records with a pid and no start identity, which R100 cannot judge.
+    UncheckedRuns(u64),
+    /// All of it has been shown.
+    Shown,
+    /// Asked only without `--yes`: true when the owner typed the confirmation.
+    Question,
+}
+
+/// A restore that is in place.
+#[derive(Debug)]
+pub struct Done {
+    pub lineage: String,
+    pub generation: String,
+    /// The directory below `backups/` that holds the replaced state.
+    pub pre_restore: String,
+    /// `None` after a continuation, which does not count them again.
+    pub ended_leases: Option<usize>,
+}
+
+/// Why a form did not complete: its text and its exit status.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct Refusal(Cause);
+
+#[derive(Debug, thiserror::Error)]
+enum Cause {
+    #[error(transparent)]
+    Location(DataDirError),
+    #[error(transparent)]
+    Restore(SqliteError),
+    #[error(transparent)]
+    Confirm(confirm::Refusal),
+    #[error(transparent)]
+    Workspaces(workspaces::Refusal),
+    #[error("restore refused: {0}")]
+    Refused(String),
+}
+
+impl From<DataDirError> for Refusal {
+    fn from(error: DataDirError) -> Self {
+        Self(Cause::Location(error))
+    }
+}
+
+impl From<ConfinedError> for Refusal {
+    fn from(error: ConfinedError) -> Self {
+        Self(Cause::Location(error.into()))
+    }
+}
+
+impl From<io::Error> for Refusal {
+    fn from(error: io::Error) -> Self {
+        Self(Cause::Location(error.into()))
+    }
+}
+
+impl From<SqliteError> for Refusal {
+    fn from(error: SqliteError) -> Self {
+        Self(Cause::Restore(error))
+    }
+}
+
+impl From<rusqlite::Error> for Refusal {
+    fn from(error: rusqlite::Error) -> Self {
+        Self(Cause::Restore(error.into()))
+    }
+}
+
+impl From<confirm::Refusal> for Refusal {
+    fn from(error: confirm::Refusal) -> Self {
+        Self(Cause::Confirm(error))
+    }
+}
+
+impl From<workspaces::Refusal> for Refusal {
+    fn from(error: workspaces::Refusal) -> Self {
+        Self(Cause::Workspaces(error))
+    }
+}
+
+impl From<ContinueError> for Refusal {
+    fn from(error: ContinueError) -> Self {
+        match error {
+            ContinueError::Custody(error) => error.into(),
+            ContinueError::Restore(error) => error.into(),
+        }
+    }
+}
+
+impl Refusal {
+    /// A held directory keeps the lock's status and R117 its own. Every refusal
+    /// without a status of its own is 1.
+    pub fn exit_code(&self) -> i32 {
+        match &self.0 {
+            Cause::Location(error) => error.exit_code(),
+            Cause::Confirm(error) => error.exit_code().unwrap_or(1),
+            Cause::Workspaces(error) => error.exit_code().unwrap_or(1),
+            Cause::Restore(_) | Cause::Refused(_) => 1,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, Refusal>;
+
+fn refused(reason: impl Into<String>) -> Refusal {
+    Refusal(Cause::Refused(reason.into()))
+}
+
+/// R31: 1.0's lock, where the project has its file. Where it has none, that
+/// absence is looked at again wherever the lock would be. Nothing is ever
+/// created.
+struct Legacy {
+    project: PathBuf,
+    held: Option<LegacyGuard>,
+}
+
+impl Legacy {
+    fn take(project: &Path) -> Result<Self> {
+        let held = match state_directory(project)? {
+            None => None,
+            Some(state) => LegacyGuard::acquire_from(&state)?,
+        };
+        Ok(Self {
+            project: project.to_owned(),
+            held,
+        })
+    }
+
+    /// The name still leads to the file that is held, or to nothing as before.
+    fn verify(&self) -> Result<()> {
+        match (&self.held, state_directory(&self.project)?) {
+            (Some(held), Some(state)) => Ok(held.verify(&state)?),
+            (None, None) => Ok(()),
+            (None, Some(state)) if named(&state, LEGACY_LOCK)?.is_none() => Ok(()),
+            _ => Err(refused(format!(
+                "{STATE}/{LEGACY_LOCK} appeared or disappeared during the restore"
+            ))),
+        }
+    }
+
+    /// [`Self::verify`] as a step of a recovery takes it.
+    fn verify_step(&self) -> io::Result<()> {
+        self.verify()
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    /// The last look, when `done` already holds.
+    fn verify_after(&self, done: &str) -> Result<()> {
+        self.verify().map_err(|error| {
+            refused(format!(
+                "{done}, but 1.0 was not kept out throughout: {error}"
+            ))
+        })
+    }
+}
+
+fn state_directory(project: &Path) -> Result<Option<ConfinedDir>> {
+    match ConfinedDir::open(project)?.open_dir(STATE) {
+        Ok(state) => Ok(Some(state)),
+        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Both locks of a fresh restore.
+pub struct Session {
+    legacy: Legacy,
+    data: DataDir,
+}
+
+impl Session {
+    /// Lock and refuse a standing marker. Neither folder nor lock is made.
+    pub fn open(place: &Place<'_>) -> Result<Self> {
+        let legacy = Legacy::take(place.project)?;
+        let data =
+            StoppedGuard::acquire(&place.resolve()?)?.admit(place.holder, Database::Required)?;
+        Ok(Self { legacy, data })
+    }
+
+    /// The caller has found no listener. `yes` is `--yes`; without it `show` is
+    /// asked [`RestorePreview::Question`]. `room` answers whether that many bytes
+    /// fit on the data directory's filesystem above the disk floor (B11).
+    pub fn restore(
+        &self,
+        place: &Place<'_>,
+        backup: &Path,
+        yes: bool,
+        show: &mut dyn FnMut(RestorePreview<'_>) -> io::Result<bool>,
+        room: &mut dyn FnMut(&Path, u64) -> io::Result<bool>,
+    ) -> Result<Done> {
+        let show = RefCell::new(show);
+        let mut typed = || (show.borrow_mut())(RestorePreview::Question);
+        let consent = if yes {
+            Consent::Flag
+        } else {
+            Consent::Typed(&mut typed)
+        };
+        self.restore_agreed(
+            place,
+            backup,
+            &mut |preview| (show.borrow_mut())(preview).map(drop),
+            consent,
+            room,
+        )
+    }
+
+    fn restore_agreed(
+        &self,
+        place: &Place<'_>,
+        backup: &Path,
+        show: &mut dyn FnMut(RestorePreview<'_>) -> io::Result<()>,
+        consent: Consent<'_>,
+        room: &mut dyn FnMut(&Path, u64) -> io::Result<bool>,
+    ) -> Result<Done> {
+        self.legacy.verify()?;
+        let backup = std::fs::canonicalize(backup)?;
+        let checked = self.check(place, &backup, room)?;
+        let entries = checked.manifest.entries();
+        let mut pre = Preconditions {
+            backup: &checked.root,
+            kind: Kind::Full,
+            schema_version: checked.manifest.schema_version,
+            files: &entries,
+            task_ids_and_workspaces_checked: true,
+            no_recorded_process_alive: true,
+            confirmed: false,
+            space_checked: true,
+            // Neither a database nor a file of this release records a number.
+            generations: super::Generations {
+                replaced_file: 0,
+                replaced_database: 0,
+                backup: 0,
+            },
+        };
+
+        let show = RefCell::new(show);
+        let confirmed = confirm::confirm_bound(
+            &self.data,
+            &pre,
+            &backup,
+            &mut |row| (show.borrow_mut())(listed(&row)),
+            checked.evidence,
+            &mut || {
+                let mut show = show.borrow_mut();
+                show(RestorePreview::Workspaces(&checked.workspaces))?;
+                show(RestorePreview::Preapproval {
+                    restored: checked.restored_preapproval,
+                    replaced: checked.replaced_preapproval,
+                })?;
+                if checked.unchecked_runs > 0 {
+                    show(RestorePreview::UncheckedRuns(checked.unchecked_runs))?;
+                }
+                show(RestorePreview::Shown)
+            },
+            consent,
+        )?;
+        let confirmation = confirmed.confirmation();
+        pre.confirmed = true;
+
+        // Everything again, the processes included, and compared once.
+        let again = self.check(place, &backup, room)?;
+        self.legacy.verify()?;
+        sweep::sweep(&self.data)?;
+        let staged = stage_bound(
+            &self.data,
+            &pre,
+            &backup,
+            confirmed,
+            again.evidence,
+            &checked.backup_runs,
+            now_ms()?,
+        )?;
+
+        self.legacy.verify()?;
+        self.data.check_lock_names()?;
+        let name = backup
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| refused("the backup directory's name is not text"))?;
+        swap::swap(
+            &self.data,
+            &pre,
+            &swap::Record {
+                backup: name,
+                manifest_sha256: &checked.manifest_sha256,
+                confirmation,
+            },
+            &staged,
+        )?;
+        finish::finish(&self.data)?;
+        self.legacy.verify_after("the restore is in place")?;
+        Ok(Done {
+            lineage: staged.lineage,
+            generation: staged.generation,
+            pre_restore: staged.pre_restore,
+            ended_leases: Some(staged.ended.len()),
+        })
+    }
+
+    /// Every check of R138 step 1 that asks nothing. It writes nothing.
+    fn check(
+        &self,
+        place: &Place<'_>,
+        backup: &Path,
+        room: &mut dyn FnMut(&Path, u64) -> io::Result<bool>,
+    ) -> Result<Checked> {
+        let data = &self.data;
+        let root = data.root();
+        data.check_lock_names()?;
+        // SR-2: nothing is mounted over where the replaced state goes.
+        sweep::open_backups(root, "backups", &mut |_| Ok(()))?;
+
+        let held_backup = ConfinedDir::open(backup)?;
+        let manifest_sha256 = manifest_digest(&held_backup)?;
+        let manifest = manifest::read(
+            &held_backup,
+            Limits {
+                bytes: MAX_ARCHIVE_MANIFEST_BYTES as u64,
+                files: MAX_ARCHIVE_FILES,
+            },
+        )?;
+        if manifest_digest(&held_backup)? != manifest_sha256 {
+            return Err(refused("the backup's manifest changed while it was read"));
+        }
+
+        let id = place.project_id()?;
+        let directory = place
+            .project
+            .to_str()
+            .ok_or_else(|| refused("the project directory's path is not text"))?;
+        no_held_finishes(root)?;
+
+        let mut scan = Scan::default();
+        let mut alive = None;
+        let mut observe = observe;
+        let before = file_record(root)?;
+        let (replaced_runs, replaced_preapproval) = {
+            let (state, connection) = confirm::open_replaced(data)?;
+            // An unreadable database records processes that cannot be checked.
+            let (confirm::ReplacedState::Read, Some(connection)) = (state, connection) else {
+                return Err(refused(
+                    "the database to be replaced cannot be read, so the processes \
+                     it records cannot be checked",
+                ));
+            };
+            if connection.is_autocommit() {
+                connection.execute_batch("BEGIN")?;
+            }
+            bound_to(&connection, "database to be replaced", &id, directory)?;
+            if open_reservations(&connection)? {
+                return Err(refused(
+                    "the database to be replaced holds an open peer reservation",
+                ));
+            }
+            let runs = read_runs(
+                &connection,
+                RecordedBy::Replaced,
+                Some((&mut scan, &mut alive, &mut observe)),
+            )?;
+            (runs, preapproval(&connection, &id)?)
+        };
+        if file_record(root)? != before {
+            return Err(refused("the database changed while it was read"));
+        }
+
+        let database = confirm::open_alone(&backup.join("orch.db"))?;
+        let transaction = database.unchecked_transaction()?;
+        bound_to(&transaction, "backup", &id, directory)?;
+        let backup_runs = read_runs(
+            &transaction,
+            RecordedBy::Backup,
+            Some((&mut scan, &mut alive, &mut observe)),
+        )?;
+        let workspaces = adopted_workspaces(&transaction, place.project)?;
+        close::check_closable(&transaction)?;
+        let restored_preapproval = preapproval(&transaction, &id)?;
+        drop(transaction);
+
+        if let Some(alive) = alive {
+            return Err(refused(alive));
+        }
+        scan.finish().map_err(|error| refused(error.to_string()))?;
+
+        let size = manifest
+            .files
+            .iter()
+            .try_fold(0_u64, |total, row| total.checked_add(row.size))
+            .ok_or_else(|| refused("the backup's size cannot be added up"))?;
+        if !room(data.database_path().as_path(), size)? {
+            return Err(refused("the backup does not fit above the disk floor"));
+        }
+
+        let mut evidence = Sha256::new();
+        note(&mut evidence, (replaced_runs.digest, replaced_runs.count));
+        note(&mut evidence, (backup_runs.digest, backup_runs.count));
+        note(&mut evidence, before);
+        note(&mut evidence, &manifest_sha256);
+        note(&mut evidence, identities(data, place.project)?);
+        note(&mut evidence, (&id, directory));
+        note(&mut evidence, (restored_preapproval, replaced_preapproval));
+        note(&mut evidence, &workspaces);
+        Ok(Checked {
+            root: held_backup,
+            manifest,
+            manifest_sha256,
+            backup_runs: backup_runs.digest,
+            unchecked_runs: replaced_runs.unchecked + backup_runs.unchecked,
+            workspaces,
+            restored_preapproval,
+            replaced_preapproval,
+            evidence: evidence.finalize().into(),
+        })
+    }
+}
+
+/// What one pass of the checks found.
+struct Checked {
+    root: ConfinedDir,
+    manifest: FullManifest,
+    manifest_sha256: String,
+    backup_runs: [u8; 32],
+    unchecked_runs: u64,
+    workspaces: Vec<String>,
+    restored_preapproval: bool,
+    replaced_preapproval: bool,
+    /// Everything that was judged, apart from R78's rows, which the plan binds.
+    evidence: [u8; 32],
+}
+
+fn listed(row: &confirm::Preview) -> RestorePreview<'_> {
+    use confirm::{Preview, ReplacedState};
+    match row {
+        Preview::State(ReplacedState::Read) => RestorePreview::ReplacedRead,
+        Preview::State(ReplacedState::Absent) => RestorePreview::ReplacedAbsent,
+        Preview::State(ReplacedState::Unreadable) => RestorePreview::ReplacedUnreadable,
+        Preview::Warning(message) => RestorePreview::Warning(*message),
+        Preview::Identity(row) => RestorePreview::Identity {
+            id: &row.id,
+            kind: &row.kind,
+            name: &row.name,
+            marked_off: marked_off(row.mark),
+        },
+        Preview::Token(row) => RestorePreview::Token {
+            id: &row.id,
+            identity_id: &row.identity_id,
+            label: row.label.as_deref(),
+            allows_destructive: row.allows_destructive,
+            expires_at: row.expires_at,
+            marked_off: marked_off(row.mark),
+        },
+    }
+}
+
+fn marked_off(mark: confirm::HistoryMark) -> Option<bool> {
+    match mark {
+        confirm::HistoryMark::Unmarked => Some(false),
+        confirm::HistoryMark::DisabledOrRevoked => Some(true),
+        confirm::HistoryMark::Unknown => None,
+    }
+}
+
+/// 1.0's lock of `--continue` or `--abandon`.
+pub struct Recovery {
+    legacy: Legacy,
+}
+
+impl Recovery {
+    pub fn open(place: &Place<'_>) -> Result<Self> {
+        Ok(Self {
+            legacy: Legacy::take(place.project)?,
+        })
+    }
+
+    /// No 1.0 lock file was there to take: the caller has to find no listener.
+    pub fn lockless(&self) -> bool {
+        self.legacy.held.is_none()
+    }
+
+    /// R138 `--continue`. `None` means that no restore is unfinished.
+    pub fn resume(self, place: &Place<'_>) -> Result<Option<Done>> {
+        self.resume_with(place, &mut |_| {})
+    }
+
+    /// `removing` runs before the last comparison of the marker.
+    fn resume_with(
+        self,
+        place: &Place<'_>,
+        removing: &mut dyn FnMut(&Path),
+    ) -> Result<Option<Done>> {
+        let directory = place.resolve()?;
+        self.legacy.verify()?;
+        // A continuation never rewrites the marker: these bytes still stand when
+        // it is removed.
+        let mut admitted = None;
+        let continued = continue_restore::continue_at(&directory, place.holder, &mut |step| {
+            if admitted.is_none() {
+                admitted = Some(standing_bytes(&directory)?);
+            }
+            if matches!(
+                step,
+                continue_restore::Step::End(finish::Step::RemoveMarker)
+            ) {
+                removing(&directory);
+                self.legacy.verify_step()?;
+                unchanged(&directory, admitted.as_deref())?;
+            }
+            Ok(())
+        })?;
+        self.legacy.verify_after("the restore is as it was left")?;
+        Ok(continued.map(|held| Done {
+            lineage: held.marker.lineage.clone(),
+            generation: held.marker.generation.clone(),
+            pre_restore: held.marker.pre_restore_directory(),
+            ended_leases: None,
+        }))
+    }
+
+    /// R138 `--abandon`. `false` means that no restore is unfinished.
+    pub fn abandon(self, place: &Place<'_>) -> Result<bool> {
+        self.abandon_with(place, &mut |_| {})
+    }
+
+    fn abandon_with(self, place: &Place<'_>, removing: &mut dyn FnMut(&Path)) -> Result<bool> {
+        let directory = place.resolve()?;
+        let guard = StoppedGuard::acquire(&directory)?;
+        self.legacy.verify()?;
+        // The bytes that may still stand when the marker is removed.
+        let mut last = None;
+        let done = abandon_restore::abandon_at(guard, place.holder, &mut |step| {
+            // The first effect comes after admission and before the marker changes.
+            if last.is_none() {
+                last = Some(turned_back(&standing_bytes(&directory)?)?);
+            }
+            if matches!(step, abandon_restore::Step::RemoveMarker) {
+                removing(&directory);
+                self.legacy.verify_step()?;
+                unchanged(&directory, last.as_deref())?;
+            }
+            Ok(())
+        })?;
+        self.legacy.verify_after("the abandonment has run")?;
+        Ok(done)
+    }
+}
+
+fn standing_bytes(directory: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    ConfinedDir::open(directory)
+        .and_then(|root| root.open_file(marker::NAME, FileAccess::Untrusted))
+        .map_err(io::Error::other)?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The marker still holds `expected`, looked at before it is removed.
+fn unchanged(directory: &Path, expected: Option<&[u8]>) -> io::Result<()> {
+    if Some(standing_bytes(directory)?.as_slice()) != expected {
+        return Err(io::Error::other(
+            "the marker's bytes changed after it was admitted",
+        ));
+    }
+    Ok(())
+}
+
+/// The marker as an abandonment leaves it standing: as it is once its direction
+/// is `back`, and otherwise as the one publication of that writes it.
+fn turned_back(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut marker = Marker::decode(bytes).map_err(io::Error::other)?;
+    if marker.direction == Direction::Back {
+        return Ok(bytes.to_vec());
+    }
+    marker.direction = Direction::Back;
+    marker.encode().map_err(io::Error::other)
+}
+
+fn now_ms() -> Result<i64> {
+    Ok(jiff::Timestamp::now().as_millisecond())
+}
+
+fn observe(pid: u32) -> orch_core::Result<Option<ProcessStart>> {
+    #[cfg(target_os = "linux")]
+    return crate::process::held::kernel_start(pid);
+    #[cfg(not(target_os = "linux"))]
+    Err(orch_core::Error::other(format!(
+        "process {pid} cannot be looked at on this system"
+    )))
+}
+
+fn manifest_digest(backup: &ConfinedDir) -> Result<String> {
+    let mut file = backup.open_file("manifest.json", FileAccess::Untrusted)?;
+    let mut digest = Sha256::new();
+    io::copy(
+        &mut file.by_ref().take(MAX_ARCHIVE_MANIFEST_BYTES as u64 + 1),
+        &mut digest,
+    )?;
+    Ok(crate::blob::BlobHash::from_digest(digest.finalize().into()).to_string())
+}
+
+fn note(evidence: &mut Sha256, fact: impl Debug) {
+    let fact = format!("{fact:?}");
+    evidence.update((fact.len() as u64).to_le_bytes());
+    evidence.update(fact);
+}
+
+/// Each database name that stands, with its identity, size and times.
+fn file_record(root: &ConfinedDir) -> Result<Vec<Option<[i128; 7]>>> {
+    ["orch.db", "orch.db-wal", "orch.db-shm", "orch.db-journal"]
+        .into_iter()
+        .map(|name| named(root, name))
+        .collect()
+}
+
+fn named(dir: &ConfinedDir, name: &str) -> Result<Option<[i128; 7]>> {
+    match fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(found) => Ok(Some([
+            found.st_dev.into(),
+            found.st_ino.into(),
+            found.st_size.into(),
+            found.st_mtime.into(),
+            found.st_mtime_nsec.into(),
+            found.st_ctime.into(),
+            found.st_ctime_nsec.into(),
+        ])),
+        Err(Errno::ENOENT) => Ok(None),
+        Err(error) => Err(io::Error::from(error).into()),
+    }
+}
+
+/// The data directory, `orch.lock` and 1.0's lock, by device and inode.
+fn identities(data: &DataDir, project: &Path) -> Result<Vec<Option<[i128; 2]>>> {
+    let state = state_directory(project)?;
+    let pair = |dir: &ConfinedDir, name: &str| -> Result<Option<[i128; 2]>> {
+        Ok(named(dir, name)?.map(|found| [found[0], found[1]]))
+    };
+    Ok(vec![
+        pair(data.root(), ".")?,
+        pair(data.root(), "orch.lock")?,
+        match &state {
+            Some(state) => pair(state, LEGACY_LOCK)?,
+            None => None,
+        },
+    ])
+}
+
+/// R117: the backup's database keeps task ids apart by case, and these are the
+/// names below `.orchestry/workspaces/` that its tasks would own. A name that
+/// differs from a task's id only in case refuses.
+fn adopted_workspaces(connection: &Connection, project: &Path) -> Result<Vec<String>> {
+    let indexed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+            WHERE type='index' AND name='tasks_id_ascii_case')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !indexed {
+        return Err(refused(
+            "the backup lacks the index that keeps task ids apart by case",
+        ));
+    }
+    no_twin_task_ids(connection)?;
+    let Some(state) = state_directory(project)? else {
+        return Ok(Vec::new());
+    };
+    let ids = connection
+        .prepare("SELECT id FROM tasks ORDER BY project_id, id")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(workspaces::owned_workspaces(
+        &state,
+        workspaces::Source::Backup,
+        &ids,
+    )?)
+}
+
+/// D-1: a held finish cannot yet be listed, so none may stand.
+fn no_held_finishes(root: &ConfinedDir) -> Result<()> {
+    let held = root
+        .open_dir("spool")
+        .and_then(|spool| spool.open_dir("finish"));
+    match held {
+        Ok(held) if held.list()?.is_empty() => Ok(()),
+        Ok(_) => Err(refused(
+            "finishes are held in spool/finish, which this restore cannot list yet",
+        )),
+        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The database holds exactly this project, at this directory.
+fn bound_to(connection: &Connection, which: &str, id: &str, directory: &str) -> Result<()> {
+    let projects = connection
+        .prepare("SELECT project_id,id FROM projects LIMIT 2")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if projects != [(id.to_owned(), id.to_owned())] {
+        return Err(refused(format!("the {which} is not of this project")));
+    }
+    let recorded: Option<String> = connection
+        .query_row(
+            "SELECT value FROM daemon_config WHERE key=?1",
+            [PROJECT_DIRECTORY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if recorded.as_deref() != Some(directory) {
+        return Err(refused(format!(
+            "the {which} records another project directory"
+        )));
+    }
+    Ok(())
+}
+
+/// No row means off, as the engine reads it.
+fn preapproval(connection: &Connection, id: &str) -> Result<bool> {
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT value FROM project_config WHERE project_id=?1 AND key='preapproval'",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match stored.as_deref() {
+        Some("true") => Ok(true),
+        Some("false") | None => Ok(false),
+        Some(_) => Err(refused("a stored preapproval policy cannot be read")),
+    }
+}
+
+fn open_reservations(connection: &Connection) -> Result<bool> {
+    let table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+            WHERE type='table' AND name='peer_reservations')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(table
+        && connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_reservations WHERE state<>'closed')",
+            [],
+            |r| r.get(0),
+        )?)
+}
+
+/// R117: no two task ids of one project differ only in case.
+fn no_twin_task_ids(connection: &Connection) -> Result<()> {
+    let twins: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks
+            GROUP BY project_id, id COLLATE NOCASE HAVING count(*)>1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if twins {
+        return Err(refused(
+            "the backup holds task ids that differ only in case",
+        ));
+    }
+    Ok(())
+}
+
+/// One state's run records as they were read.
+struct Runs {
+    digest: [u8; 32],
+    count: u64,
+    /// A pid with no start identity: not counted alive and never observed.
+    unchecked: u64,
+}
+
+type Observe<'a> = &'a mut dyn FnMut(u32) -> orch_core::Result<Option<ProcessStart>>;
+type Judge<'a> = (&'a mut Scan, &'a mut Option<String>, Observe<'a>);
+
+/// The digest of the backup's run records as `database` holds them, for the
+/// read of the staged copy. No process is looked at.
+pub(super) fn run_digest(database: &Path) -> SqliteResult<[u8; 32]> {
+    let connection = confirm::open_alone(database)?;
+    let transaction = connection.unchecked_transaction()?;
+    read_runs(&transaction, RecordedBy::Backup, None)
+        .map(|runs| runs.digest)
+        .map_err(|error| io::Error::other(error.to_string()).into())
+}
+
+/// Every run record, in key order, inside the caller's read transaction. A
+/// record that cannot be read in full refuses; none is taken as ended.
+fn read_runs(
+    connection: &Connection,
+    source: RecordedBy,
+    mut judge: Option<Judge<'_>>,
+) -> Result<Runs> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(OLDEST_RUNS..=SCHEMA_VERSION as i64).contains(&version) {
+        return Err(refused(format!(
+            "the run records of schema version {version} cannot be read"
+        )));
+    }
+    let expected: i64 = connection.query_row("SELECT count(*) FROM runs", [], |r| r.get(0))?;
+    let mut statement = connection.prepare(
+        "SELECT project_id, id_form,
+            CASE WHEN length(CAST(id AS BLOB))<=?1 THEN id END,
+            CASE WHEN length(CAST(local AS BLOB))<=?1 THEN local END
+         FROM runs ORDER BY project_id, id_form, id",
+    )?;
+    let mut rows = statement.query([RECORD_BYTES])?;
+    let mut digest = Sha256::new();
+    let (mut count, mut unchecked) = (0_u64, 0);
+    while let Some(row) = rows.next()? {
+        let project: String = row.get(0)?;
+        let (0, Some(run)) = (row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?) else {
+            return Err(refused("a run id is too long to be named"));
+        };
+        let damaged = || refused(format!("the record of run {run:?} cannot be read"));
+        // `NULL` is what an oversize value reads as too: the product always
+        // stores an object.
+        let local: String = row.get::<_, Option<String>>(3)?.ok_or_else(damaged)?;
+        let Ok(UniqueValue(Value::Object(local))) = serde_json::from_str(&local) else {
+            return Err(damaged());
+        };
+        let pid = match local.get("pid") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|pid| u32::try_from(pid).ok())
+                    .ok_or_else(damaged)?,
+            ),
+        };
+        let start = match local.get("process_start") {
+            None => None,
+            Some(value) => Some(value.as_str().ok_or_else(damaged)?),
+        };
+        unchecked += u64::from(pid.is_some() && start.is_none());
+        count += 1;
+        note(&mut digest, (&project, &run, pid, start));
+        if let Some((scan, alive, observe)) = &mut judge {
+            let record = RecordedRun {
+                source,
+                run: &run,
+                pid,
+                start,
+            };
+            let found = scan
+                .record(&record, observe)
+                .map_err(|_| refused(format!("the process of run {run:?} cannot be checked")))?;
+            if let Some(found) = found {
+                alive.get_or_insert_with(|| alive_text(found));
+            }
+        }
+    }
+    if i64::try_from(count).ok() != Some(expected) {
+        return Err(refused("not every run record was read"));
+    }
+    if let Some((scan, ..)) = judge {
+        scan.read_whole(source);
+    }
+    Ok(Runs {
+        digest: digest.finalize().into(),
+        count,
+        unchecked,
+    })
+}
+
+fn alive_text(found: Alive<'_>) -> String {
+    let origin = match found.source {
+        RecordedBy::Replaced => "database to be replaced",
+        RecordedBy::Backup => "backup",
+    };
+    format!(
+        "process {} of run {:?}, recorded in the {origin}, is alive",
+        found.pid, found.run
+    )
+}
+
+/// Invented data only. No agent or process is started and nothing is dispatched.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{
+        data_dir::LockKind,
+        process::held::kernel_start,
+        sqlite::{
+            ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions, Synchronous, backup,
+            migrations::migrate, open_connection,
+        },
+    };
+    use orch_core::{
+        store::{
+            Caller, Entity, EntityKind, Lane, Principal, Storage, UnitOfWork,
+            leases::ClaimedRunOutcome, retries::Retry,
+        },
+        test_support::{make_agent, make_run, make_task},
+    };
+    use orch_domain::{AgentStatus, RunStatus, TaskStatus};
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+        sync::Arc,
+    };
+
+    const NOW: i64 = 1_767_225_600_000;
+
+    fn holder() -> Holder {
+        Holder {
+            kind: LockKind::Restore,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        }
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).expect("a synthetic file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("its mode");
+    }
+
+    async fn write(
+        storage: &SqliteStorage,
+        work: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send + 'static,
+    ) {
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+        };
+        storage
+            .write(caller, Lane::Maintenance, Box::new(work))
+            .await
+            .expect("a synthetic write");
+    }
+
+    fn shown_as(preview: RestorePreview<'_>) -> &'static str {
+        match preview {
+            RestorePreview::Workspaces(_) => "workspaces",
+            RestorePreview::Preapproval { .. } => "preapproval",
+            RestorePreview::UncheckedRuns(_) => "unchecked",
+            RestorePreview::Shown => "shown",
+            RestorePreview::Question => "question",
+            _ => "account",
+        }
+    }
+
+    fn abandon(place: &Place<'_>) -> Result<bool> {
+        Recovery::open(place)?.abandon(place)
+    }
+
+    fn resume(place: &Place<'_>) -> Result<Option<Done>> {
+        Recovery::open(place)?.resume(place)
+    }
+
+    type Work = Box<dyn FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send>;
+
+    /// One project with a leased running run, a full backup of it, and the same
+    /// state live.
+    struct Fixture {
+        temp: tempfile::TempDir,
+        project: PathBuf,
+        data_dir: PathBuf,
+        backup: PathBuf,
+        files: Vec<(String, u64, String)>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            Self::with(None).await
+        }
+
+        async fn with(more: Option<Work>) -> Self {
+            let temp = tempfile::tempdir().expect("a temporary directory");
+            let base = temp.path().canonicalize().expect("its canonical path");
+            let project = base.join("project");
+            fs::create_dir(&project).expect("the project directory");
+            write_file(&project.join(POINTER), b"p\n");
+            let state = ConfinedDir::create(&project.join(STATE)).expect("the state directory");
+            state.create_file(LEGACY_LOCK).expect("1.0's lock file");
+
+            let data_dir = base.join("data");
+            let data = Arc::new(DataDir::acquire(&data_dir, &holder()).expect("a new directory"));
+            let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("a writer");
+            migrate(&data, &mut conn).expect("the schema");
+            conn.execute(
+                "INSERT INTO projects VALUES ('p','p','synthetic','active',0,1)",
+                [],
+            )
+            .expect("the project row");
+            conn.execute(
+                "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",
+                (PROJECT_DIRECTORY, project.to_str().expect("a text path")),
+            )
+            .expect("the recorded directory");
+            drop(conn);
+            let storage =
+                SqliteStorage::open(data.clone(), StorageOptions::default()).expect("the storage");
+            write(&storage, |u| {
+                let mut agent = make_agent();
+                agent.status = AgentStatus::Running;
+                agent.current_task = Some("tsk_test1".into());
+                u.create(Entity::Agent(Box::new(agent)))?;
+                let mut task = make_task();
+                task.status = TaskStatus::InProgress;
+                task.assignee = Some("agt_test1".into());
+                u.create(Entity::Task(Box::new(task)))?;
+                let ClaimedRunOutcome::Granted { record, .. } =
+                    u.allocate_claimed_run(make_run(), 0)?
+                else {
+                    panic!("the run was not claimed");
+                };
+                let Entity::Run(mut run) = record.entity else {
+                    panic!("not a run");
+                };
+                run.status = RunStatus::Running;
+                u.update(Entity::Run(run), record.revision)?;
+                u.put_retry(&Retry {
+                    task: "tsk_test1".into(),
+                    attempt: 1,
+                    due_at: 0,
+                    error: "synthetic".into(),
+                })
+            })
+            .await;
+            if let Some(work) = more {
+                write(&storage, work).await;
+            }
+            storage.close().await.expect("a closed storage");
+            let copy = backup::copy(
+                &data,
+                &DeletionExclusion::default(),
+                "p",
+                "synthetic-generation1",
+            )
+            .expect("a full backup");
+            let fixture = Self {
+                backup: data_dir.join("backups").join(&copy.directory),
+                files: copy
+                    .files
+                    .into_iter()
+                    .map(|file| (file.name, file.size, file.sha256))
+                    .collect(),
+                temp,
+                project,
+                data_dir,
+            };
+            fixture.write_manifest();
+            fixture
+        }
+
+        fn write_manifest(&self) {
+            let files: Vec<_> = self
+                .files
+                .iter()
+                .map(|(name, size, sha256)| {
+                    serde_json::json!({"name":name,"size":size,"sha256":sha256})
+                })
+                .collect();
+            let manifest = serde_json::json!({
+                "kind":"full","schema_version":SCHEMA_VERSION,"files":files
+            });
+            write_file(
+                &self.backup.join("manifest.json"),
+                &serde_json::to_vec(&manifest).expect("a manifest"),
+            );
+        }
+
+        fn live(&self) -> PathBuf {
+            self.data_dir.join("orch.db")
+        }
+
+        fn change_live(&self, sql: &str) {
+            change(&self.live(), sql);
+        }
+
+        /// Change the backup's database and state the changed file in the manifest.
+        fn change_backup(&mut self, sql: &str) {
+            let path = self.backup.join("orch.db");
+            change(&path, sql);
+            let bytes = fs::read(&path).expect("the backup's database");
+            let entry = self
+                .files
+                .iter_mut()
+                .find(|file| file.0 == "orch.db")
+                .expect("its row");
+            (entry.1, entry.2) = (
+                bytes.len() as u64,
+                crate::blob::BlobHash::of(&bytes).to_string(),
+            );
+            self.write_manifest();
+        }
+
+        /// Stage the fixture's own state and stop the swap at its first move in.
+        fn stop_a_swap(&self, holder: &Holder) {
+            let data = DataDir::acquire(&self.data_dir, holder).expect("the lock");
+            let backup = ConfinedDir::open(&self.backup).expect("the backup");
+            let files: Vec<_> = self
+                .files
+                .iter()
+                .map(
+                    |(name, size, sha256)| crate::data_dir::backup::restore::Entry {
+                        name,
+                        size: *size,
+                        sha256,
+                    },
+                )
+                .collect();
+            let pre = Preconditions {
+                backup: &backup,
+                kind: Kind::Full,
+                schema_version: SCHEMA_VERSION as u32,
+                files: &files,
+                task_ids_and_workspaces_checked: true,
+                no_recorded_process_alive: true,
+                confirmed: true,
+                space_checked: true,
+                generations: super::super::Generations {
+                    replaced_file: 0,
+                    replaced_database: 0,
+                    backup: 0,
+                },
+            };
+            let staged = super::super::stage(&data, &pre, NOW).expect("a staged copy");
+            let record = swap::Record {
+                backup: "synthetic",
+                manifest_sha256: &"0".repeat(64),
+                confirmation: marker::Confirmation::Yes,
+            };
+            swap::swap_at(&data, &pre, &record, &staged, &mut |step| {
+                if matches!(step, swap::Step::Move(swap::Phase::In, _)) {
+                    return Err(io::Error::other("synthetic stop"));
+                }
+                Ok(())
+            })
+            .expect_err("the swap was stopped");
+            drop(data);
+        }
+
+        fn workspace(&self, name: &str) {
+            let dir = self.project.join(STATE).join("workspaces").join(name);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .expect("a workspace");
+            write_file(&dir.join("canary"), name.as_bytes());
+        }
+
+        fn place<'a>(&'a self, holder: &'a Holder) -> Place<'a> {
+            Place {
+                project: &self.project,
+                data_home: self.temp.path(),
+                data_dir: Some(&self.data_dir),
+                holder,
+            }
+        }
+
+        fn restore(&self, consent: Consent<'_>) -> (Result<Done>, Vec<&'static str>) {
+            self.restore_with(consent, true)
+        }
+
+        fn restore_with(
+            &self,
+            consent: Consent<'_>,
+            fits: bool,
+        ) -> (Result<Done>, Vec<&'static str>) {
+            let holder = holder();
+            let place = self.place(&holder);
+            let mut shown = Vec::new();
+            let result = Session::open(&place).and_then(|session| {
+                session.restore_agreed(
+                    &place,
+                    &self.backup,
+                    &mut |preview| {
+                        shown.push(shown_as(preview));
+                        Ok(())
+                    },
+                    consent,
+                    &mut |_, _| Ok(fits),
+                )
+            });
+            (result, shown)
+        }
+
+        /// The refusal holds `reason`, and the live database, the marker's name
+        /// and the data directory's scratch are as they were.
+        #[track_caller]
+        fn assert_refused(&self, before: &[u8], result: Result<Done>, reason: &str) {
+            let message = result.expect_err(reason).to_string();
+            assert!(message.contains(reason), "{reason}: {message}");
+            assert_eq!(fs::read(self.live()).expect("the live database"), before);
+            for entry in fs::read_dir(&self.data_dir).expect("the data directory") {
+                let name = entry.expect("an entry").file_name();
+                let name = name.to_string_lossy();
+                assert!(
+                    name != marker::NAME && !name.starts_with("restore-staging-"),
+                    "{reason}: {name}"
+                );
+            }
+        }
+
+        fn read(&self, sql: &str) -> String {
+            let conn = Connection::open(self.live()).expect("the live database");
+            conn.query_row(sql, [], |r| r.get(0)).expect("one text")
+        }
+    }
+
+    fn change(database: &Path, sql: &str) {
+        let conn = Connection::open(database).expect("a synthetic database");
+        conn.execute_batch(sql).expect("a synthetic change");
+        conn.close().expect("a closed database");
+    }
+
+    /// The run records the process `pid` with `start`.
+    fn records(pid: u32, start: &str) -> String {
+        format!("UPDATE runs SET local=json_set(local,'$.pid',{pid},'$.process_start','{start}')")
+    }
+
+    fn own_start() -> String {
+        kernel_start(std::process::id())
+            .expect("this process can be read")
+            .expect("this process is alive")
+            .as_str()
+            .to_owned()
+    }
+
+    const RESERVED: &str = "
+        INSERT INTO restart_sessions(identity,lineage,previous)
+            SELECT lower(hex(randomblob(16))),value,NULL
+            FROM daemon_config WHERE key='lineage';
+        INSERT INTO restart_head(singleton,session)
+            SELECT 1,max(sequence) FROM restart_sessions;
+        INSERT INTO peer_reservations(project_id,task_id,agent_id,run_id,lineage,epoch,
+                expires_at,session,controller_id,alias,execution_key,state)
+            SELECT project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,
+                (SELECT session FROM restart_head),'controller','alias','key','uncertain'
+            FROM leases;";
+
+    const STATES: &str = "SELECT
+        (SELECT group_concat(status) FROM tasks) || '/' ||
+        (SELECT group_concat(status) FROM runs) || '/' ||
+        (SELECT group_concat(status) FROM agents) || '/' ||
+        (SELECT count(*) FROM leases) || '/' ||
+        (SELECT count(*) FROM retry_queue) || '/' ||
+        (SELECT value FROM daemon_config WHERE key='dispatch')";
+
+    const LINEAGE: &str = "SELECT value FROM daemon_config WHERE key='lineage'";
+
+    #[tokio::test]
+    async fn a_fresh_restore_installs_the_backup_closed_and_with_dispatch_off() {
+        let fixture = Fixture::new().await;
+        let lineage = fixture.read(LINEAGE);
+        let (result, shown) = fixture.restore(Consent::Flag);
+        let done = result.expect("a restore");
+        assert_eq!(done.ended_leases, Some(1));
+        assert_eq!(
+            shown[shown.len() - 3..],
+            ["workspaces", "preapproval", "shown"],
+            "{shown:?}"
+        );
+        assert_eq!(fixture.read(STATES), "cancelled/cancelled/idle/0/0/off");
+        assert_eq!(fixture.read(LINEAGE), done.lineage);
+        assert_ne!(done.lineage, lineage);
+        assert!(!fixture.data_dir.join(marker::NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn a_recorded_live_process_refuses_by_run_and_pid() {
+        let pid = std::process::id();
+        let alive = format!("process {pid} of run \"run_test1\"");
+        for in_backup in [false, true] {
+            let mut fixture = Fixture::new().await;
+            if in_backup {
+                fixture.change_backup(&records(pid, &own_start()));
+            } else {
+                fixture.change_live(&records(pid, &own_start()));
+            }
+            let before = fs::read(fixture.live()).expect("the live database");
+            fixture.assert_refused(&before, fixture.restore(Consent::Flag).0, &alive);
+        }
+        // The same pid under another start identity is another process.
+        let fixture = Fixture::new().await;
+        fixture.change_live(&records(pid, "linux:synthetic:1"));
+        fixture.restore(Consent::Flag).0.expect("a restore");
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_judged_is_refused_with_nothing_changed() {
+        type Arrange = fn(&Fixture);
+        let cases: [(&str, Arrange); 5] = [
+            ("workspace_alias", |f| f.workspace("tsk_TEST1")),
+            ("held in spool/finish", |f| {
+                let held = f.data_dir.join("spool/finish");
+                fs::create_dir_all(&held).expect("the spool");
+                for dir in [&f.data_dir.join("spool"), &held] {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("its mode");
+                }
+                write_file(&held.join("synthetic"), b"{}");
+            }),
+            ("is not of this project", |f| {
+                write_file(&f.project.join(POINTER), b"q\n");
+            }),
+            ("records another project directory", |f| {
+                f.change_live(
+                    "UPDATE daemon_config SET value='/synthetic/elsewhere'
+                     WHERE key='project-directory'",
+                );
+            }),
+            ("record of run", |f| {
+                f.change_live("UPDATE runs SET local=NULL");
+            }),
+        ];
+        for (reason, arrange) in cases {
+            let fixture = Fixture::new().await;
+            arrange(&fixture);
+            let before = fs::read(fixture.live()).expect("the live database");
+            fixture.assert_refused(&before, fixture.restore(Consent::Flag).0, reason);
+        }
+
+        let fixture = Fixture::new().await;
+        let before = fs::read(fixture.live()).expect("the live database");
+        fixture.assert_refused(
+            &before,
+            fixture.restore_with(Consent::Flag, false).0,
+            "disk floor",
+        );
+
+        let mut fixture = Fixture::new().await;
+        fixture.change_backup("DROP INDEX tasks_id_ascii_case");
+        let before = fs::read(fixture.live()).expect("the live database");
+        fixture.assert_refused(
+            &before,
+            fixture.restore(Consent::Flag).0,
+            "lacks the index",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workspace_at_its_tasks_exact_name_is_listed_and_left_alone() {
+        let fixture = Fixture::new().await;
+        for name in ["tsk_test1", "tsk_unrelated"] {
+            fixture.workspace(name);
+        }
+        let holder = holder();
+        let place = fixture.place(&holder);
+        let mut listed = Vec::new();
+        Session::open(&place)
+            .and_then(|session| {
+                session.restore_agreed(
+                    &place,
+                    &fixture.backup,
+                    &mut |preview| {
+                        if let RestorePreview::Workspaces(names) = preview {
+                            listed.extend_from_slice(names);
+                        }
+                        Ok(())
+                    },
+                    Consent::Flag,
+                    &mut |_, _| Ok(true),
+                )
+            })
+            .expect("a restore");
+        assert_eq!(listed, ["tsk_test1"]);
+        for name in ["tsk_test1", "tsk_unrelated"] {
+            let canary = fixture.project.join(STATE).join("workspaces").join(name);
+            assert_eq!(
+                fs::read(canary.join("canary")).expect("the canary"),
+                name.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_question_is_asked_once_and_only_without_yes() {
+        for yes in [false, true] {
+            let fixture = Fixture::new().await;
+            let holder = holder();
+            let place = fixture.place(&holder);
+            let mut shown = Vec::new();
+            let session = Session::open(&place).expect("both locks");
+            session
+                .restore(
+                    &place,
+                    &fixture.backup,
+                    yes,
+                    &mut |preview| {
+                        shown.push(shown_as(preview));
+                        Ok(true)
+                    },
+                    &mut |_, _| Ok(true),
+                )
+                .expect("a restore");
+            let asked = shown.iter().filter(|name| **name == "question").count();
+            assert_eq!(asked, usize::from(!yes), "{shown:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_10_lock_file_a_restore_goes_on_and_makes_none() {
+        let fixture = Fixture::new().await;
+        let lock = fixture.project.join(STATE).join(LEGACY_LOCK);
+        fs::remove_file(&lock).expect("removed");
+        let holder = holder();
+        let place = fixture.place(&holder);
+        assert!(Recovery::open(&place).expect("nothing held").lockless());
+        assert!(!abandon(&place).expect("nothing to abandon"));
+        assert!(resume(&place).expect("nothing to continue").is_none());
+        fixture.restore(Consent::Flag).0.expect("a restore");
+        assert!(!lock.exists());
+
+        // A file that appears while the question stands refuses.
+        let fixture = Fixture::new().await;
+        let lock = fixture.project.join(STATE).join(LEGACY_LOCK);
+        fs::remove_file(&lock).expect("removed");
+        let before = fs::read(fixture.live()).expect("the live database");
+        let mut appears = || -> io::Result<bool> {
+            write_file(&lock, b"");
+            Ok(true)
+        };
+        let (result, _) = fixture.restore(Consent::Typed(&mut appears));
+        fixture.assert_refused(&before, result, "appeared or disappeared");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_swap_is_continued_once() {
+        let fixture = Fixture::new().await;
+        let lineage = fixture.read(LINEAGE);
+        let holder = holder();
+        fixture.stop_a_swap(&holder);
+
+        let place = fixture.place(&holder);
+        let done = resume(&place)
+            .expect("a continuation")
+            .expect("an unfinished restore");
+        assert_eq!(done.ended_leases, None);
+        assert!(!place.marker_stands().expect("the marker can be looked for"));
+        assert_eq!(fixture.read(LINEAGE), done.lineage);
+        assert_ne!(done.lineage, lineage);
+        assert!(resume(&place).expect("nothing to continue").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_marker_that_changes_under_a_recovery_is_not_removed() {
+        for back in [false, true] {
+            let fixture = Fixture::new().await;
+            let holder = holder();
+            fixture.stop_a_swap(&holder);
+            let place = fixture.place(&holder);
+            let marker = fixture.data_dir.join(marker::NAME);
+            let mut stood = Vec::new();
+            let mut change = |_: &Path| {
+                stood = fs::read(&marker).expect("the standing marker");
+                write_file(&marker, &[stood.as_slice(), b" "].concat());
+            };
+            let recovery = Recovery::open(&place).expect("1.0's lock");
+            let refusal = if back {
+                recovery.abandon_with(&place, &mut change).map(drop)
+            } else {
+                recovery.resume_with(&place, &mut change).map(drop)
+            };
+            let message = refusal.expect_err("changed bytes").to_string();
+            assert!(message.contains("marker's bytes changed"), "{message}");
+            assert!(place.marker_stands().expect("the marker can be looked for"));
+
+            // With the bytes that stood, the same form runs to its end.
+            write_file(&marker, &stood);
+            if back {
+                assert!(abandon(&place).expect("an abandonment"));
+            } else {
+                assert!(resume(&place).expect("a continuation").is_some());
+            }
+            assert!(!place.marker_stands().expect("the marker can be looked for"));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_plan_that_was_answered_is_staged() {
+        let fixture = Fixture::new().await;
+        let before = fs::read(fixture.live()).expect("the live database");
+        let (missing, _) = fixture.restore(Consent::Missing);
+        assert_eq!(missing.as_ref().map_err(Refusal::exit_code).err(), Some(2));
+        fixture.assert_refused(&before, missing, "--yes is needed");
+
+        let mut declined = || Ok(false);
+        let (result, _) = fixture.restore(Consent::Typed(&mut declined));
+        assert_eq!(result.as_ref().map_err(Refusal::exit_code).err(), Some(1));
+        fixture.assert_refused(&before, result, "not confirmed");
+
+        // The policy that was disclosed changes while the question stands.
+        let database = fixture.live();
+        let mut changes = || {
+            change(&database, "UPDATE daemon_config SET revision=revision+1");
+            Ok(true)
+        };
+        let (result, _) = fixture.restore(Consent::Typed(&mut changes));
+        let after = fs::read(fixture.live()).expect("the live database");
+        fixture.assert_refused(&after, result, "changed after it was confirmed");
+    }
+
+    #[tokio::test]
+    async fn a_held_directory_keeps_its_lock_exit() {
+        let fixture = Fixture::new().await;
+        let _held = DataDir::acquire(&fixture.data_dir, &holder()).expect("the lock");
+        let (result, shown) = fixture.restore(Consent::Flag);
+        assert_eq!(result.map_err(|e| e.exit_code()).err(), Some(4));
+        assert!(shown.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_attempt_of_the_backup_ends_with_its_lease() {
+        // Assigned again after it was claimed: the task ends and keeps the new
+        // assignee, and the old agent is left as it is.
+        let mut fixture = Fixture::with(Some(Box::new(|u| {
+            let record = u.get(EntityKind::Task, "tsk_test1")?.expect("the task");
+            let Entity::Task(mut task) = record.entity else {
+                panic!("not a task");
+            };
+            task.assignee = Some("agt_other".into());
+            u.update(Entity::Task(task), record.revision)?;
+            Ok(())
+        })))
+        .await;
+        fixture.change_backup(RESERVED);
+        fixture.restore(Consent::Flag).0.expect("a restore");
+        assert_eq!(fixture.read(STATES), "cancelled/cancelled/running/0/0/off");
+        assert_eq!(
+            fixture.read("SELECT state FROM peer_reservations"),
+            "closed"
+        );
+        assert_eq!(
+            fixture.read("SELECT json_extract(detail,'$.assignee') FROM task_details"),
+            "agt_other"
+        );
+
+        // A peer's agent may have no row. A local one has to.
+        for (reserved, admitted) in [(RESERVED, true), ("", false)] {
+            let mut fixture = Fixture::new().await;
+            fixture.change_backup(&format!("{reserved} DELETE FROM agents;"));
+            let before = fs::read(fixture.live()).expect("the live database");
+            let (result, _) = fixture.restore(Consent::Flag);
+            if admitted {
+                result.expect("a restore of a peer's attempt");
+                assert_eq!(fixture.read("SELECT status FROM tasks"), "cancelled");
+            } else {
+                fixture.assert_refused(&before, result, "no agent record");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_reservation_that_does_not_agree_refuses() {
+        for (sql, reason) in [
+            (
+                "UPDATE peer_reservations SET state='bound';",
+                "its restart binding",
+            ),
+            ("DELETE FROM leases;", "its lease"),
+            ("UPDATE runs SET status='succeeded';", "its unfinished run"),
+            ("DELETE FROM restart_head;", "restart head is missing"),
+        ] {
+            let mut fixture = Fixture::new().await;
+            fixture.change_backup(&format!("{RESERVED} {sql}"));
+            let before = fs::read(fixture.live()).expect("the live database");
+            fixture.assert_refused(&before, fixture.restore(Consent::Flag).0, reason);
+        }
+        // In the database to be replaced any open one refuses.
+        let fixture = Fixture::new().await;
+        fixture.change_live(RESERVED);
+        let before = fs::read(fixture.live()).expect("the live database");
+        fixture.assert_refused(
+            &before,
+            fixture.restore(Consent::Flag).0,
+            "open peer reservation",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abandonment_puts_back_the_replaced_state_of_a_stopped_swap() {
+        let fixture = Fixture::new().await;
+        let holder = holder();
+        assert!(!abandon(&fixture.place(&holder)).expect("nothing to abandon"));
+        let before = fs::read(fixture.live()).expect("the live database");
+
+        fixture.stop_a_swap(&holder);
+
+        let place = fixture.place(&holder);
+        assert!(place.marker_stands().expect("the marker can be looked for"));
+        assert!(matches!(
+            Session::open(&place).err(),
+            Some(Refusal(Cause::Location(DataDirError::UnfinishedRestore)))
+        ));
+        assert!(abandon(&place).expect("an abandonment"));
+        assert!(!place.marker_stands().expect("the marker can be looked for"));
+        assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+    }
+
+    #[test]
+    fn a_marker_turned_back_is_the_one_publication_of_that() {
+        let forward = Marker {
+            format: 1,
+            staging: "0".repeat(32),
+            replaced_at: "20260101T000000.000000000Z".into(),
+            backup: "synthetic".into(),
+            manifest_sha256: "0".repeat(64),
+            lineage: "0".repeat(32),
+            generation: "a".repeat(21),
+            confirmation: marker::Confirmation::Yes,
+            direction: Direction::Forward,
+            database_sha256: "0".repeat(64),
+            replaced: [true, false, false, false, false, false, false],
+            staged: [true, false, false, false, false, true, true],
+        };
+        let back = Marker {
+            direction: Direction::Back,
+            ..forward.clone()
+        };
+        let back = back.encode().expect("a sound marker");
+        let forward = forward.encode().expect("a sound marker");
+        assert_eq!(turned_back(&forward).expect("turned"), back);
+        assert_eq!(turned_back(&back).expect("kept"), back);
+        turned_back(b"{}").expect_err("not a marker");
+    }
+}

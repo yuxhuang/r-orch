@@ -28,7 +28,7 @@ use std::io;
 
 /// Where the task ids come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Backup,
 }
 
@@ -43,7 +43,7 @@ pub(super) enum Consent<'a> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     #[error("not a task id: {0:?}")]
     InvalidId(String),
     #[error("id_alias: the task ids {0} and {1} differ only in ASCII case")]
@@ -63,7 +63,7 @@ pub(super) enum Refusal {
 impl Refusal {
     /// The exit status where the spec gives one (R78; R117 as the import has
     /// it). The command that connects this chooses the others.
-    pub(super) fn exit_code(&self) -> Option<i32> {
+    pub(crate) fn exit_code(&self) -> Option<i32> {
         match self {
             Self::InvalidId(_)
             | Self::IdAlias(..)
@@ -90,7 +90,7 @@ fn is_task_id(id: &str) -> bool {
 /// R117's fold key (`A` to `Z` read as `a` to `z`) is only ever compared. Two
 /// ids of one key are refused, and so is a name with a task's key that the task
 /// may not own: any spelling other than the id itself.
-pub(super) fn owned_workspaces(
+pub(crate) fn owned_workspaces(
     orchestry: &ConfinedDir,
     Source::Backup: Source,
     task_ids: &[String],

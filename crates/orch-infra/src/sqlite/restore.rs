@@ -10,7 +10,8 @@
 //! temporary marker files. [`continue_restore`] finishes a stopped restore and
 //! [`abandon_restore`] undoes one. No command reaches either.
 //! [`confirm`] lists what R78 names, takes the answer and stages only the plan
-//! that was answered.
+//! that was answered. [`facade`] joins these into the offline command's forms.
+//! Only the daemon crate's typed entry calls it, and no command is registered.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -42,6 +43,7 @@ pub(crate) mod abandon_restore;
 mod close;
 pub(crate) mod confirm;
 pub(crate) mod continue_restore;
+pub(crate) mod facade;
 pub(crate) mod finish;
 mod layout;
 mod marker;
@@ -186,6 +188,51 @@ fn stage_at(
     fsync: Fsync<'_>,
     #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
 ) -> Result<Staged> {
+    stage_checked(
+        data,
+        pre,
+        now_ms,
+        directory,
+        None,
+        fsync,
+        #[cfg(test)]
+        probe,
+    )
+}
+
+/// [`confirm::stage`] for [`facade`]: `evidence` is bound into the plan, and the
+/// staged copy has to hold the run records whose digest is `runs`.
+fn stage_bound(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    backup: &Path,
+    confirmed: confirm::Confirmed,
+    evidence: [u8; 32],
+    runs: &[u8; 32],
+    now_ms: i64,
+) -> std::result::Result<Staged, confirm::Refusal> {
+    confirm::held_to(data, pre, backup, confirmed, evidence)?;
+    Ok(stage_checked(
+        data,
+        pre,
+        now_ms,
+        format!("{STAGING}{}", random_hex()),
+        Some(runs),
+        &mut |fd| nix::unistd::fsync(fd).map_err(io::Error::from),
+        #[cfg(test)]
+        &mut |_, _| Ok(()),
+    )?)
+}
+
+fn stage_checked(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    now_ms: i64,
+    directory: String,
+    runs: Option<&[u8; 32]>,
+    fsync: Fsync<'_>,
+    #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
+) -> Result<Staged> {
     pre.established()?;
     let number = pre.generations.next()?;
     let at = Timestamp::from_millisecond(now_ms).map_err(|e| refused(e.to_string()))?;
@@ -200,6 +247,14 @@ fn stage_at(
     probe(Point::Verified, &path)?;
     restore::copy_into(pre.backup, pre.kind, pre.files, &staging)
         .map_err(|e| refused(e.to_string()))?;
+    // The third read of the run records, from the bytes that will be installed.
+    if let Some(runs) = runs
+        && facade::run_digest(&path.join("orch.db"))? != *runs
+    {
+        return Err(refused(
+            "the staged copy's run records are not the ones that were checked",
+        ));
+    }
     upgrade(&staging, &path, now_ms)?;
 
     let full = pre.kind == Kind::Full;
@@ -350,6 +405,7 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
             "the staged database still holds pending stop intents",
         ));
     }
+    close::read_back_closure(&tx, &ended, &lineage)?;
     tx.commit()?;
     check(&conn, full)?;
     conn.close().map_err(|(_, error)| error)?;
