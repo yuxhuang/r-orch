@@ -522,8 +522,9 @@ impl Inactive {
             wal,
             Arc::new(Fenced::new(ports.due, &handover)),
         );
-        // No DueJob exists for event pruning. Keep it out of the schedule until
-        // its due time can be stored and #1304 is qualified.
+        // Event pruning stays out of the schedule until the engine and daemon
+        // share retention decoding and the expiry caller qualifies for #1304.
+        // Blob sweeping stays out until #135 supplies the shared exclusion.
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
         let attention_handover = handover.attention();

@@ -31,10 +31,14 @@ pub enum DueJob {
     /// `attention.evaluate` as the daemon of the caller's project makes it,
     /// the daemon-wide disk floor included.
     EvaluateAttention,
+    /// `events.prune` of the caller's project.
+    PruneEvents,
+    /// `blobs.sweep`, one row for the data directory.
+    SweepBlobs,
 }
 
 impl DueJob {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::ExpireRequestKeys,
         Self::PerformIntents,
         Self::ExpireAttention,
@@ -43,6 +47,8 @@ impl DueJob {
         Self::ExpireContext,
         Self::ExpireMessages,
         Self::EvaluateAttention,
+        Self::PruneEvents,
+        Self::SweepBlobs,
     ];
 
     fn key(self, project: &str) -> std::borrow::Cow<'static, str> {
@@ -62,6 +68,8 @@ impl DueJob {
             Self::ExpireContext => of_project("maintenance/context.expire"),
             Self::ExpireMessages => of_project("maintenance/messages.expire"),
             Self::EvaluateAttention => of_project("maintenance/attention.evaluate"),
+            Self::PruneEvents => of_project("maintenance/events.prune"),
+            Self::SweepBlobs => "maintenance/blobs.sweep".into(),
         }
     }
 }
@@ -610,6 +618,52 @@ mod tests {
             assert_eq!(loaded, own, "{project:?}");
         }
         fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn prune_and_sweep_deadlines_reopen_with_independent_scopes() {
+        let (temp, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let bind = |storage: &SqliteStorage, project: &str| {
+            storage
+                .due_times(Caller {
+                    project: project.into(),
+                    ..owner()
+                })
+                .expect("the due times of an owner")
+        };
+
+        let (storage, _) =
+            test_support::open(data.clone(), StorageOptions::default()).expect("open storage");
+        for (project, job, due_at) in [
+            ("p", DueJob::PruneEvents, 10),
+            ("other", DueJob::PruneEvents, 30),
+            ("p", DueJob::SweepBlobs, 5),
+            ("other", DueJob::SweepBlobs, 20),
+        ] {
+            bind(&storage, project)
+                .save(job, due_at)
+                .await
+                .expect("save one deadline");
+        }
+        storage.close().await.expect("close the first storage");
+        drop(storage);
+
+        let (storage, _) = test_support::open(data, StorageOptions::default()).expect("reopen");
+        for (project, prune) in [("p", Some(10)), ("other", Some(30)), ("new", None)] {
+            let mut expected = BTreeMap::from([(DueJob::SweepBlobs, 20)]);
+            if let Some(prune) = prune {
+                expected.insert(DueJob::PruneEvents, prune);
+            }
+            assert_eq!(
+                bind(&storage, project).load().await.expect("load deadlines"),
+                expected,
+                "{project}"
+            );
+        }
+        storage.close().await.expect("close the reopened storage");
+        drop(storage);
+        drop(temp);
     }
 
     #[tokio::test]
