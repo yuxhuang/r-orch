@@ -355,6 +355,16 @@ impl Client {
                 NoDaemonDetail::Timeout
             })
         })??;
+        if welcome.project_id != project.id {
+            return Err(
+                if intent == Intent::Stop && welcome.stop_state == Some(StopState::Completed) {
+                    project.failure(NoDaemonDetail::RequestOutcomeUnknown)
+                } else {
+                    project.wrong_project(&welcome.project_root)
+                }
+                .into(),
+            );
+        }
         if intent == Intent::Session {
             if welcome.protocol != protocol || welcome.binary.as_str() != orch_proto::BINARY_VERSION
             {
@@ -374,10 +384,22 @@ impl Client {
             if !welcome.compatible || welcome.stop_state.is_some() {
                 return Err(project.failure(NoDaemonDetail::HandshakeFailed).into());
             }
-        } else if welcome.stop_state != Some(StopState::Accepted) {
-            return Err(project
-                .failure(NoDaemonDetail::RequestOutcomeUnknown)
-                .into());
+        } else {
+            match welcome.stop_state {
+                Some(StopState::Accepted) => {}
+                // A late caller may receive only the final reply. With no
+                // Accepted to match, bind the owner PID to the socket peer.
+                Some(StopState::Completed)
+                    if intent == Intent::Stop
+                        && pid == Some(welcome.pid)
+                        && welcome.pid != 0
+                        && !welcome.instance.as_str().is_empty() => {}
+                _ => {
+                    return Err(project
+                        .failure(NoDaemonDetail::RequestOutcomeUnknown)
+                        .into());
+                }
+            }
         }
         Ok((io, writer, welcome))
     }
@@ -435,21 +457,28 @@ pub async fn stop(config: &ClientConfig) -> Result<results::StopOutcome, ClientE
     // One deadline covers both the terminal frame and release of ownership.
     let deadline = tokio::time::Instant::now() + handshake::STOP_COMPLETION_TIMEOUT;
     let owner_pid = client.welcome.pid;
-    let completed = tokio::time::timeout_at(
-        deadline,
-        read_reply(&mut client.io, &client.project, pid, Intent::Stop),
-    )
-    .await
-    .map_err(|_| stop_timeout(&client.project, owner_pid))?
-    .map_err(|error| unknown_outcome(error, &client.project, NoDaemonDetail::StopOutcomeUnknown))?;
-    if completed.instance != client.welcome.instance
-        || completed.pid != owner_pid
-        || completed.stop_state != Some(StopState::Completed)
-    {
-        return Err(client
-            .project
-            .failure(NoDaemonDetail::StopOutcomeUnknown)
-            .into());
+    if client.welcome.stop_state == Some(StopState::Accepted) {
+        let completed = tokio::time::timeout_at(
+            deadline,
+            read_reply(&mut client.io, &client.project, pid, Intent::Stop),
+        )
+        .await
+        .map_err(|_| stop_timeout(&client.project, owner_pid))?
+        .map_err(|error| {
+            unknown_outcome(error, &client.project, NoDaemonDetail::StopOutcomeUnknown)
+        })?;
+        if completed.project_id != client.project.id {
+            return Err(client.project.wrong_project(&completed.project_root).into());
+        }
+        if completed.instance != client.welcome.instance
+            || completed.pid != owner_pid
+            || completed.stop_state != Some(StopState::Completed)
+        {
+            return Err(client
+                .project
+                .failure(NoDaemonDetail::StopOutcomeUnknown)
+                .into());
+        }
     }
     let project = client.project;
     // Closing both halves lets the daemon drain this session before it drops
@@ -617,12 +646,7 @@ async fn read_reply(
         Ok(None) | Err(_) => return Err(project.failure(NoDaemonDetail::HandshakeFailed).into()),
     };
     match reply.into_reply() {
-        Some(Reply::Welcome(welcome)) => {
-            if welcome.project_id != project.id {
-                return Err(project.wrong_project(&welcome.project_root).into());
-            }
-            Ok(welcome)
-        }
+        Some(Reply::Welcome(welcome)) => Ok(welcome),
         Some(Reply::Reject(reject)) => {
             use handshake::RejectCode;
             Err(match reject.code {
