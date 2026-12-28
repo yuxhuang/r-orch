@@ -90,3 +90,8 @@ pub(super) fn confirm_destination<Plan: Eq>(
 #[cfg(test)]
 #[path = "archive_route_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[path = "archive_route_s8_tests.rs"]
+mod s8_tests;
