@@ -9,6 +9,60 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::PathBuf,
 };
+use tracing::instrument::WithSubscriber;
+
+const RETAINED_WARNING: &str = "pending workspace removal retained (path relative to project root)";
+
+#[derive(Default)]
+struct WorkspaceWarning {
+    message: String,
+    task: String,
+    workspace: String,
+}
+
+impl tracing::field::Visit for WorkspaceWarning {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let slot = match field.name() {
+            "message" => &mut self.message,
+            "task" => &mut self.task,
+            "workspace" => &mut self.workspace,
+            _ => return,
+        };
+        *slot = format!("{value:?}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct WorkspaceWarnings(Arc<Mutex<Vec<(String, PathBuf)>>>);
+
+impl tracing::Subscriber for WorkspaceWarnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !self.enabled(event.metadata()) {
+            return;
+        }
+        let mut fields = WorkspaceWarning::default();
+        event.record(&mut fields);
+        if fields.message == RETAINED_WARNING {
+            self.0
+                .lock()
+                .expect("capture startup warning")
+                .push((fields.task, PathBuf::from(fields.workspace)));
+        }
+    }
+}
 
 const MAIN: &str = "prj_test1";
 const ALTERNATE: &str = "prj_test";
@@ -73,6 +127,19 @@ fn vectors(project: &str) -> impl Iterator<Item = &'static Vector> {
     VECTORS.iter().filter(move |v| v.project == project)
 }
 
+fn reported_workspaces(project: &str) -> Vec<(String, PathBuf)> {
+    let mut expected: Vec<_> = vectors(project)
+        .map(|v| {
+            (
+                v.task.into(),
+                PathBuf::from(".orchestry/workspaces").join(v.task),
+            )
+        })
+        .collect();
+    expected.sort();
+    expected
+}
+
 fn owner_of(project: &str) -> Caller {
     Caller {
         project: project.into(),
@@ -116,7 +183,7 @@ impl Lifetime {
     }
 
     /// A start of this daemon, through the callback `startup` recovery uses.
-    async fn start(&self) -> (Arc<Owner>, FinishReport) {
+    async fn start(&self, phase: &str) -> (Arc<Owner>, FinishReport) {
         let caller = owner_of(self.project);
         let owner = Owner::new_runtime(
             self.storage.clone(),
@@ -124,6 +191,10 @@ impl Lifetime {
             caller.clone(),
             self.authority.session.lineage.clone(),
         );
+        // Keep another dispatcher registered so a concurrent test cannot cache
+        // this callsite as disabled before this fixture reaches it.
+        let _other = tracing::Dispatch::new(WorkspaceWarnings::default());
+        let captured = WorkspaceWarnings::default();
         let report = startup(
             &self.authority,
             &Processes::new(None),
@@ -131,8 +202,17 @@ impl Lifetime {
             &FixedClock::at(100),
         )
         .recover(&owner)
+        .with_subscriber(captured.clone())
         .await
         .unwrap();
+        let mut actual = captured.0.lock().expect("read startup warnings");
+        actual.sort();
+        assert_eq!(
+            *actual,
+            reported_workspaces(self.project),
+            "{} {phase}",
+            self.project
+        );
         (owner, report)
     }
 
@@ -311,6 +391,25 @@ async fn a_start_recovers_the_seven_ids(sqlite: bool) {
     std::fs::write(&outside, b"unchanged").unwrap();
     let untouched = canary(&outside);
 
+    // H5 shapes left by an earlier daemon: an unexplained empty directory,
+    // a partial removal with contents and an admin entry, and a ref alone.
+    std::fs::create_dir_all(base.join(".orchestry/workspaces/task-plain"))
+        .expect("create empty workspace canary");
+    let protected = [
+        ".orchestry/workspaces/task-traversal/remaining",
+        ".git/worktrees/task-traversal/gitdir",
+        ".git/refs/heads/orchestry/task-traversal",
+        ".git/refs/heads/orchestry/task-absolute",
+    ]
+    .map(|name| {
+        let path = base.join(name);
+        std::fs::create_dir_all(path.parent().expect("canary has a parent"))
+            .expect("create canary parent");
+        std::fs::write(&path, name.as_bytes()).expect("seed canary bytes");
+        let original = canary(&path);
+        (path, original)
+    });
+
     let mut records = BTreeMap::new();
     for project in [MAIN, ALTERNATE] {
         let lifetime = Lifetime::open(&base, sqlite, project).await;
@@ -356,7 +455,7 @@ async fn a_start_recovers_the_seven_ids(sqlite: bool) {
         }
         drop(view);
 
-        let (owner, report) = lifetime.start().await;
+        let (owner, report) = lifetime.start("startup").await;
         assert_eq!(
             (report.removed, report.pending, report.unexamined),
             (removed, retained, 0),
@@ -386,6 +485,11 @@ async fn a_start_recovers_the_seven_ids(sqlite: bool) {
             .map(|v| (v.task.into(), v.run.into(), v.task.into()))
             .collect();
         assert_eq!(tickets, named, "{project}");
+        assert_eq!(
+            owner.retained_workspace_paths().await,
+            reported_workspaces(project),
+            "{project}"
+        );
         // This start refuses the removals and settles no pending start; the
         // next one does.
         let settled = expected(project, false, &["process.start", "workspace.remove"]);
@@ -411,12 +515,15 @@ async fn a_start_recovers_the_seven_ids(sqlite: bool) {
     retired.retain(|name, _| !spooled.contains(name));
     assert_eq!(after, retired);
     assert_eq!(canary(&outside), untouched);
+    for (path, original) in &protected {
+        assert_eq!(canary(path), *original, "{path:?}");
+    }
 
     // The second start: no ticket is left, so the removals count as unowned.
     for project in [MAIN, ALTERNATE] {
         let lifetime = Lifetime::open(&base, sqlite, project).await;
         let storage = lifetime.storage.clone();
-        let (owner, report) = lifetime.start().await;
+        let (owner, report) = lifetime.start("reopen").await;
         assert_eq!(
             (report.removed, report.pending, report.unexamined),
             (0, 0, 0),
@@ -429,6 +536,11 @@ async fn a_start_recovers_the_seven_ids(sqlite: bool) {
         );
         assert_eq!(report.kept_runs, 0, "{project}");
         assert!(report.claims_allowed(), "{project}");
+        assert_eq!(
+            owner.retained_workspace_paths().await,
+            reported_workspaces(project),
+            "{project}"
+        );
         for v in &VECTORS {
             let held = owner.removal_pending(v.task).await;
             assert_eq!(held, v.project == project, "{project} {}", v.task);
@@ -446,6 +558,9 @@ async fn a_start_recovers_the_seven_ids(sqlite: bool) {
 
     assert_eq!(inventory(root.path()), after);
     assert_eq!(canary(&outside), untouched);
+    for (path, original) in &protected {
+        assert_eq!(canary(path), *original, "{path:?}");
+    }
 }
 
 #[tokio::test]
