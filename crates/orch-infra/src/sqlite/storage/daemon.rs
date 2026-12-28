@@ -5,7 +5,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-use crate::sqlite::{WriteAccounting, WriteOutcome};
+use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
 use futures::FutureExt;
 use orch_core::store::CommitEvidence;
 use std::panic::AssertUnwindSafe;
@@ -27,6 +27,24 @@ impl Evidence for Arc<dyn CommitEvidence> {
     }
 }
 
+/// What one daemon write proved, kept apart from its public answer.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Settlement {
+    pub accounting: WriteAccounting,
+    /// The executor's own outcome of the attempt, before any read-back.
+    pub attempted: WriteOutcome,
+    pub retry_code: Option<RetryCode>,
+    pub commit_attempted: bool,
+    /// The outcome after reconciliation. `Unknown` while nothing settled it.
+    pub settled: WriteOutcome,
+}
+
+fn accounted(
+    (result, settlement): (store::Result<()>, Option<Settlement>),
+) -> (store::Result<()>, Option<WriteAccounting>) {
+    (result, settlement.map(|settlement| settlement.accounting))
+}
+
 impl SqliteStorage {
     pub(super) async fn daemon_write(
         &self,
@@ -35,8 +53,10 @@ impl SqliteStorage {
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
     ) -> (store::Result<()>, Option<WriteAccounting>) {
-        self.spawn_daemon_write(caller, lane, work, evidence, false, None)
-            .await
+        accounted(
+            self.spawn_daemon_write(caller, lane, work, evidence, false, None)
+                .await,
+        )
     }
 
     /// `daemon_write`, with a COMMIT that syncs the log whatever `synchronous`
@@ -48,6 +68,21 @@ impl SqliteStorage {
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
     ) -> (store::Result<()>, Option<WriteAccounting>) {
+        accounted(
+            self.daemon_write_settled(caller, lane, work, evidence)
+                .await,
+        )
+    }
+
+    /// `daemon_write_synced`, answering what was proven. No `Settlement` means
+    /// that no receipt of the attempt arrived: the unit may still be queued.
+    pub(super) async fn daemon_write_settled(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+    ) -> (store::Result<()>, Option<Settlement>) {
         self.spawn_daemon_write(caller, lane, work, evidence, true, None)
             .await
     }
@@ -60,8 +95,10 @@ impl SqliteStorage {
         evidence: Arc<dyn Evidence>,
     ) -> (store::Result<()>, Option<WriteAccounting>) {
         let lane = store::Lane::Maintenance;
-        self.spawn_daemon_write(caller, lane, work, evidence, false, Some(pass))
-            .await
+        accounted(
+            self.spawn_daemon_write(caller, lane, work, evidence, false, Some(pass))
+                .await,
+        )
     }
 
     async fn spawn_daemon_write(
@@ -72,7 +109,7 @@ impl SqliteStorage {
         evidence: Arc<dyn Evidence>,
         sync_commit: bool,
         prune: Option<Arc<PruneLease>>,
-    ) -> (store::Result<()>, Option<WriteAccounting>) {
+    ) -> (store::Result<()>, Option<Settlement>) {
         let storage = self.clone();
         // Dropping the wait loses only the answer. The child keeps the
         // retained token and, for prune, the pass registration.
@@ -100,8 +137,8 @@ impl SqliteStorage {
         evidence: Arc<dyn Evidence>,
         sync_commit: bool,
         prune: Option<Arc<PruneLease>>,
-    ) -> (store::Result<()>, Option<WriteAccounting>) {
-        let mut accounting = None;
+    ) -> (store::Result<()>, Option<Settlement>) {
+        let mut attempted = None;
         let mut guard = SettlementGuard {
             write: self.retained_write(caller.clone(), lane, None),
             shared: self.owner.shared.clone(),
@@ -114,7 +151,7 @@ impl SqliteStorage {
             &caller,
             work,
             evidence.as_ref(),
-            &mut accounting,
+            &mut attempted,
             guard.prune.as_deref(),
         ))
         .catch_unwind()
@@ -146,7 +183,14 @@ impl SqliteStorage {
                 Err(backend("storage_unavailable"))
             }
         };
-        (result, accounting)
+        let settlement = attempted.map(|(accounting, attempted, retry_code)| Settlement {
+            accounting,
+            attempted,
+            retry_code,
+            commit_attempted: guard.write.episode.commit_attempted(),
+            settled: guard.write.episode.snapshot().0,
+        });
+        (result, settlement)
     }
 
     async fn run_daemon_operation(
@@ -155,11 +199,11 @@ impl SqliteStorage {
         caller: &Caller,
         work: UnitWork,
         evidence: &dyn Evidence,
-        accounting: &mut Option<WriteAccounting>,
+        attempted: &mut Option<(WriteAccounting, WriteOutcome, Option<RetryCode>)>,
         prune: Option<&PruneLease>,
     ) -> store::Result<()> {
         let attempt = write.attempt_with_prune_lease(work, prune).await?;
-        *accounting = Some(attempt.accounting);
+        *attempted = Some((attempt.accounting, attempt.outcome, attempt.retry_code));
         if attempt.result.is_ok() {
             assert_eq!(attempt.outcome, WriteOutcome::Committed);
         }

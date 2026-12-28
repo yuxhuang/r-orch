@@ -82,6 +82,7 @@ impl AdmissionPolicy {
 pub(super) struct Context {
     pub(super) caller: Caller,
     pub(super) policy: AdmissionPolicy,
+    pub(super) dispatch_revision: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -163,6 +164,7 @@ where
             current: Some(Arc::new(Context {
                 caller: caller.clone(),
                 policy,
+                dispatch_revision: None,
             })),
             asked: 0,
             retired: false,
@@ -205,6 +207,15 @@ where
         caller: Caller,
         policy: AdmissionPolicy,
     ) -> Result<(), StoreError> {
+        self.replace_at(caller, policy, None).await
+    }
+
+    pub(super) async fn replace_at(
+        &self,
+        caller: Caller,
+        policy: AdmissionPolicy,
+        dispatch_revision: Option<u64>,
+    ) -> Result<(), StoreError> {
         let asked = {
             let mut slot = lock(&self.slot);
             slot.current = None;
@@ -215,7 +226,11 @@ where
         self.fence(caller.clone()).await?;
         let mut slot = lock(&self.slot);
         if slot.asked == asked && !slot.retired {
-            slot.current = Some(Arc::new(Context { caller, policy }));
+            slot.current = Some(Arc::new(Context {
+                caller,
+                policy,
+                dispatch_revision,
+            }));
         }
         Ok(())
     }

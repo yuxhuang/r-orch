@@ -790,6 +790,10 @@ impl Lifecycle {
     pub(in crate::orchestrator) fn retain_in(&self, storage: SqliteStorage) {
         self.inner.retain_through(retainer(storage));
     }
+    pub(crate) fn ask_controls(&self, controls: Arc<crate::joined_controls::Controls>) {
+        self.inner.ask_controls(controls);
+    }
+
     /// Every start from here on asks `switch` under the claim gate (R44).
     pub(crate) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
         self.inner.ask_switch(switch);
@@ -832,6 +836,10 @@ impl Lifecycle {
             )
             .await?)
     }
+    pub(crate) async fn switch_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inner.switch_gate().await
+    }
+
     /// The serial claim gate alone, for tests that hold or contend it.
     #[cfg(test)]
     pub(super) async fn admit_claim(
@@ -889,7 +897,7 @@ impl Lifecycle {
     }
     /// The saved switch for the outbound path; see the coordinator's
     /// `switch_refusal`.
-    pub(super) async fn switch_refusal(
+    pub(crate) async fn switch_refusal(
         &self,
         origin: crate::joined_controls::Origin,
     ) -> Option<crate::joined_controls::Refusal> {

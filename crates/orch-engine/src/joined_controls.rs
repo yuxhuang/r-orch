@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use orch_core::remote::{RemoteExecuteHandle, RemoteSubmit};
 use orch_core::store::StoreError;
+use tokio_util::sync::CancellationToken;
 
 /// The end of a stop's drain, counted from T0.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(10);
@@ -36,6 +37,8 @@ pub struct Fences {
     /// admitted.
     t0: AtomicU64,
     lost: AtomicBool,
+    /// Cancelled after T0 is stored, for a waiter that has no step to take.
+    stopped: CancellationToken,
 }
 
 impl Fences {
@@ -45,6 +48,7 @@ impl Fences {
             origin,
             t0: AtomicU64::new(0),
             lost: AtomicBool::new(false),
+            stopped: CancellationToken::new(),
         }
     }
 
@@ -53,7 +57,16 @@ impl Fences {
     pub fn publish_stop(&self, now: Instant) -> bool {
         let since = now.saturating_duration_since(self.origin).as_nanos();
         let stored = u64::try_from(since).unwrap_or(u64::MAX - 1) + 1;
-        self.t0.compare_exchange(0, stored, SeqCst, SeqCst).is_ok()
+        let first = self.t0.compare_exchange(0, stored, SeqCst, SeqCst).is_ok();
+        if first {
+            self.stopped.cancel();
+        }
+        first
+    }
+
+    /// Returns once T0 is published, whoever published it.
+    pub(crate) async fn stopped(&self) {
+        self.stopped.cancelled().await;
     }
 
     /// Records that ownership is lost. The publisher calls this first and
@@ -239,6 +252,8 @@ pub struct Answer {
     pub cause: Cause,
     pub certainty: Certainty,
     pub sample: Sample,
+    /// This `off` was refused for good: it is never presented again (3.4).
+    pub final_off: bool,
 }
 
 /// Why a `dispatch.set` was not admitted.
@@ -471,6 +486,7 @@ pub struct Book {
     /// Value and revision of the last durable save.
     settled: Option<(Setting, u64)>,
     latch_open: bool,
+    switch_writer_ended: bool,
     batch: Batch,
     batches: u64,
     /// The guard of the ending batch has run; its seats may not have settled.
@@ -484,6 +500,9 @@ pub struct Book {
     /// Only the requests that still owe something: see `retire_request`.
     requests: BTreeMap<RequestId, Request>,
     answers: Vec<Answer>,
+    /// The stop lines as they stood at `cut`, fixed by the first step that
+    /// reads it, before that step's own change (rule 5).
+    at_cut: Option<BookLines>,
 }
 
 impl Book {
@@ -541,6 +560,11 @@ impl Book {
             }
         }
         if seen.past_cut() {
+            // What is open here stays open: an end that comes later is kept as
+            // evidence of the save and earns the stop no credit.
+            if self.at_cut.is_none() {
+                self.at_cut = Some(self.judged(seen, !self.lost));
+            }
             self.drop_picked(|_| true);
         }
         if loss || seal {
@@ -590,14 +614,17 @@ impl Book {
         }
         let certainty = self.certainty_at(number, cause, seen);
         let sample = self.snapshot();
+        let mut final_off = false;
         if let Some(set) = self.sets.get_mut(&number) {
             set.watched = false;
+            final_off = set.refused && set.value == Setting::Off;
         }
         self.answers.push(Answer {
             number,
             cause,
             certainty,
             sample,
+            final_off,
         });
     }
 
@@ -623,7 +650,12 @@ impl Book {
     /// another candidate that comes first, does not change this. It applies no
     /// pending event, so only a step that has applied its own may ask.
     fn selectable(&self, number: u64, seen: Seen) -> bool {
-        seen.common() && (self.fresh(number, seen) || self.retry(number) || self.debt(number))
+        seen.common() && self.candidate(number, seen)
+    }
+
+    /// The three tests of rule 1, without the common condition.
+    fn candidate(&self, number: u64, seen: Seen) -> bool {
+        self.fresh(number, seen) || self.retry(number) || self.debt(number)
     }
 
     /// Rule 1: the first line that is true decides. A caller outside the book
@@ -660,6 +692,21 @@ impl Book {
     /// The book's part of the locked step of Stop. T0 is already published.
     pub fn seal(&mut self, seen: Seen) {
         self.apply(seen);
+    }
+
+    /// Closes automatic admission after unexpected switch writer termination.
+    /// The guard calls this through `Controls::step` before waking waiters.
+    /// The caller answers later sets Unknown and reports an incomplete stop
+    /// if debt remains. This step neither settles storage nor ends a watch
+    /// on behalf of the writer.
+    #[allow(
+        dead_code,
+        reason = "the inactive switch writer guard is not wired yet"
+    )]
+    pub(crate) fn switch_writer_ended(&mut self, seen: Seen) {
+        self.apply(seen);
+        self.switch_writer_ended = true;
+        self.latch_open = false;
     }
 
     /// Records the one decision of this start as number 0, before its first
@@ -869,6 +916,7 @@ impl Book {
     fn try_open(&mut self) {
         if self.phase == Phase::Active
             && !self.lost
+            && !self.switch_writer_ended
             && self
                 .sets
                 .get(&self.last)
@@ -892,31 +940,46 @@ impl Book {
         }
     }
 
-    /// Rule 5: a line is final only when nothing can change it.
-    /// `build_outstanding` is true from an admitted build until it returns.
+    /// Rule 5: a line is final only when nothing can change it, and from `cut`
+    /// on as it stood there. `build_outstanding` is true from an admitted build
+    /// until it returns.
     pub fn lines(&mut self, build_outstanding: bool, seen: Seen) -> BookLines {
         self.apply(seen);
-        let settled = self.phase == Phase::Sealed && !build_outstanding;
-        let selectable = [
-            Some(self.last),
-            self.unsynced_on,
-            self.owed.map(|d| d.number),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|number| self.selectable(number, seen));
+        let mut lines = self
+            .at_cut
+            .unwrap_or_else(|| self.judged(seen, seen.common()));
+        if build_outstanding {
+            // Only a stuck debt can be final: it has failed.
+            lines.save_in_flight = None;
+            lines.owed_off = lines.owed_off.filter(|end| *end == LineEnd::Failed);
+            lines.seats = None;
+        }
+        lines
+    }
+
+    /// The lines for what the book holds now, with no build outstanding.
+    /// `may_select` is the common condition at the instant that is judged.
+    fn judged(&self, seen: Seen, may_select: bool) -> BookLines {
+        let sealed = self.phase == Phase::Sealed;
+        let selectable = may_select
+            && [
+                Some(self.last),
+                self.unsynced_on,
+                self.owed.map(|d| d.number),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|number| self.candidate(number, seen));
         let owed_off = match self.owed {
-            None => settled.then_some(LineEnd::Done),
-            Some(debt) => (self.phase == Phase::Sealed
-                && debt.stuck
-                && !self.live_replacement(debt.number, seen))
-            .then_some(LineEnd::Failed),
+            None => sealed.then_some(LineEnd::Done),
+            Some(debt) => (sealed && debt.stuck && !self.live_replacement(debt.number, may_select))
+                .then_some(LineEnd::Failed),
         };
         BookLines {
-            save_in_flight: (settled && self.ticket.is_none() && !selectable)
+            save_in_flight: (sealed && self.ticket.is_none() && !selectable)
                 .then_some(LineEnd::Done),
             owed_off,
-            seats: (settled && self.seats.is_empty()).then_some(if self.drain_failed {
+            seats: (sealed && self.seats.is_empty()).then_some(if self.drain_failed {
                 LineEnd::Failed
             } else {
                 LineEnd::Done
@@ -925,14 +988,14 @@ impl Book {
     }
 
     /// An `on` newer than the stuck `off` that can still clear it.
-    fn live_replacement(&self, stuck: u64, seen: Seen) -> bool {
+    fn live_replacement(&self, stuck: u64, may_select: bool) -> bool {
         let presented = self.ticket.is_some_and(|t| {
             t.value == Setting::On && t.number > stuck && (t.entered || t.kind == TicketKind::Retry)
         });
         presented
             || self
                 .unsynced_on
-                .is_some_and(|number| seen.common() && self.retry(number))
+                .is_some_and(|number| may_select && self.retry(number))
     }
 
     /// Takes the identity of one launch request, before anything is asked for
@@ -2029,6 +2092,110 @@ mod tests {
     }
 
     #[test]
+    fn switch_writer_death_closes_an_open_latch_without_admitting_a_set() {
+        let now = Instant::now();
+        let controls = Controls::new(move || now);
+        controls.step(Book::activate);
+        let on = controls
+            .step(|book, seen| book.admit_set(Setting::On, seen))
+            .expect("admit on");
+        let ticket = controls.step(Book::pick).expect("pick on");
+        assert!(controls.step(|book, seen| book.enter(ticket.serial, seen)));
+        controls.step(|book, seen| book.end(ticket.serial, DURABLE, seen));
+        controls.step(|book, seen| book.refreshed(on, Some(1), seen));
+        assert!(controls.step(Book::sample).dispatch_on);
+
+        controls.step(Book::switch_writer_ended);
+        controls.step(Book::switch_writer_ended);
+        controls.step(|book, seen| {
+            assert!(!book.sample(seen).dispatch_on);
+            assert_eq!(book.last, on);
+            assert_eq!(book.want, None);
+            assert_eq!(book.settled, Some((Setting::On, 1)));
+            assert_eq!(book.phase, Phase::Active);
+            assert!(!book.lost);
+            assert!(seen.fresh());
+            assert_eq!(book.owed_off(), None);
+            assert_eq!(told(book), [(on, Cause::OwnEnd, Certainty::Done)]);
+        });
+    }
+
+    #[test]
+    fn switch_writer_death_preserves_debt_and_ticket_evidence() {
+        for handoff in [false, true] {
+            let clock = Clock::new();
+            let mut book = active(&clock);
+            let off = set(&mut book, &clock, Setting::Off);
+            let ticket = book.pick(clock.at(0)).expect("pick owed off");
+            if handoff {
+                assert!(book.enter(ticket.serial, clock.at(0)));
+                book.end(ticket.serial, SaveEnd::Undecided, clock.at(0));
+            }
+            let evidence = book.ticket();
+
+            book.switch_writer_ended(clock.at(1));
+            assert_eq!(book.ticket(), evidence);
+            assert_eq!(book.owed_off(), Some((off, false)));
+            assert_eq!(book.last, off);
+            assert_eq!(book.want, Some(off));
+            assert!(!book.snapshot().dispatch_on);
+            assert_eq!(would_tell(&book, off, clock.at(1)), Certainty::Unknown);
+            assert_eq!(book.sets[&off].marked, handoff);
+            assert_eq!(book.sets[&off].watched, !handoff);
+        }
+    }
+
+    #[test]
+    fn an_unsynced_on_has_no_retry_without_older_debt() {
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        let on = set(&mut book, &clock, Setting::On);
+        save(&mut book, &clock, SaveEnd::Unsynced);
+        assert_eq!(told(&mut book), [(on, Cause::OwnEnd, Certainty::Unknown)]);
+        assert_eq!(book.owed_off(), None);
+        assert_eq!(book.pick(clock.at(0)), None);
+    }
+
+    #[test]
+    fn switch_writer_death_blocks_a_late_refresh_and_orders_pending_fences() {
+        for (stop, loss, cause) in [
+            (false, false, Cause::OwnEnd),
+            (true, false, Cause::Sealed),
+            (false, true, Cause::OwnershipLost),
+            (true, true, Cause::OwnershipLost),
+        ] {
+            let clock = Clock::new();
+            let mut book = active(&clock);
+            let on = set(&mut book, &clock, Setting::On);
+            save(&mut book, &clock, DURABLE);
+            if loss {
+                clock.lose();
+            }
+            if stop {
+                clock.stop(0);
+            }
+
+            book.switch_writer_ended(clock.at(1));
+            let prior_answer = if stop || loss {
+                vec![(on, cause, Certainty::Unknown)]
+            } else {
+                vec![]
+            };
+            assert_eq!(told(&mut book), prior_answer);
+            assert_eq!(book.phase == Phase::Sealed, stop);
+            assert_eq!(book.lost, loss);
+            book.refreshed(on, Some(1), clock.at(2));
+            assert!(book.sets[&on].refreshed);
+            assert!(!book.snapshot().dispatch_on);
+            if stop || loss {
+                assert!(told(&mut book).is_empty());
+            } else {
+                assert_eq!(told(&mut book), [(on, cause, Certainty::Done)]);
+            }
+        }
+    }
+
+    #[test]
     fn k61_a_fresh_startup_on_loses_to_stop_and_to_loss() {
         let clock = Clock::new();
         let mut book = Book::default();
@@ -2058,9 +2225,6 @@ mod tests {
         let ticket = entered(&mut book, &clock);
         clock.stop(0);
         book.seal(clock.at(1));
-        // K-64: still in COMMIT at `cut`.
-        assert_eq!(book.lines(true, clock.at(CUT)).save_in_flight, None);
-        assert_eq!(book.lines(false, clock.at(CUT)).save_in_flight, None);
         // K-63: a proven rollback leaves the line open while the build runs.
         book.end(ticket.serial, FAILED, clock.at(2));
         assert_eq!(book.lines(true, clock.at(3)).save_in_flight, None);
@@ -2069,6 +2233,61 @@ mod tests {
             book.lines(false, clock.at(3)).save_in_flight,
             Some(LineEnd::Done)
         );
+
+        // K-64: still in COMMIT at `cut`.
+        let clock = Clock::new();
+        let mut book = Book::default();
+        book.start_decision(Setting::On, clock.at(0));
+        let ticket = entered(&mut book, &clock);
+        clock.stop(0);
+        book.seal(clock.at(1));
+        assert_eq!(book.lines(true, clock.at(CUT)).save_in_flight, None);
+        assert_eq!(book.lines(false, clock.at(CUT)).save_in_flight, None);
+        book.end(ticket.serial, FAILED, clock.at(CUT + 1));
+        assert_eq!(book.lines(false, clock.at(CUT + 1)).save_in_flight, None);
+    }
+
+    /// Rule 5 at `cut`: a line open there stays open, whatever settles later.
+    #[test]
+    fn a_line_open_at_cut_stays_open_after_a_late_end() {
+        for (at, line) in [(CUT - 1, Some(LineEnd::Done)), (CUT, None), (CUT + 1, None)] {
+            let clock = Clock::new();
+            let mut book = active(&clock);
+            set(&mut book, &clock, Setting::Off);
+            let ticket = entered(&mut book, &clock);
+            clock.stop(0);
+            book.seal(clock.at(1));
+            book.end(ticket.serial, DURABLE, clock.at(at));
+            // The evidence of the save stands either way.
+            assert_eq!(book.owed_off(), None, "at {at}");
+            let lines = book.lines(false, clock.at(CUT + 2));
+            assert_eq!(
+                (lines.save_in_flight, lines.owed_off),
+                (line, line),
+                "at {at}"
+            );
+        }
+
+        // A debt that still waits to enter is open at `cut`, although `cut`
+        // drops its ticket.
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        set(&mut book, &clock, Setting::Off);
+        book.pick(clock.at(0)).expect("a ticket");
+        clock.stop(0);
+        book.seal(clock.at(1));
+        let lines = book.lines(false, clock.at(CUT));
+        assert_eq!((lines.save_in_flight, lines.owed_off), (None, None));
+        assert_eq!(book.ticket(), None);
+
+        // The same for a seat that ends late.
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        let start = admitted(&mut book, &clock, R);
+        clock.stop(0);
+        book.seal(clock.at(1));
+        book.end_seat(start.seat, false, clock.at(CUT));
+        assert_eq!(book.lines(false, clock.at(CUT + 1)).seats, None);
     }
 
     #[test]
