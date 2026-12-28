@@ -1030,6 +1030,71 @@ async fn a_held_peers_run_leaves_the_stored_scheduler_its_local_place() {
     assert_eq!(held, ["run_local", "run_remote"]);
 }
 
+/// Whether a limit of one is full when its only lease is for a peer's agent that
+/// the store holds no row of, with or without the peer association the outbound
+/// claim writes beside the lease (#1377). Storage writes only: nothing is sent.
+async fn full_with_a_sent_lease(associated: bool) -> bool {
+    use orch_core::store::leases::{
+        ClaimOutcome, NewLease,
+        restart::{PeerReservation, ReservationOutcome},
+    };
+
+    let f = fixture_open(None).await;
+    let session = f.session.clone();
+    f.storage
+        .transaction(caller(), Lane::Claims, move |unit| {
+            unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                key: crate::run_cap::KEY.into(),
+                value: "1".into(),
+            }))?;
+            unit.create(Entity::Task(Box::new(Task {
+                id: "tsk_sent".into(),
+                status: TaskStatus::InProgress,
+                ..orch_core::test_support::make_task()
+            })))?;
+            unit.create(Entity::Run(Box::new(orch_domain::Run {
+                id: "run_sent".into(),
+                task_id: "tsk_sent".into(),
+                agent_id: REMOTE.into(),
+                status: orch_domain::RunStatus::Running,
+                ..orch_core::test_support::make_run()
+            })))?;
+            let new = NewLease {
+                task: "tsk_sent".into(),
+                agent: REMOTE.into(),
+                run: "run_sent".into(),
+            };
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(&new, 0)? else {
+                panic!("the peer's claim was refused");
+            };
+            if associated {
+                let reservation = PeerReservation {
+                    lease,
+                    session: session.sequence,
+                    controller_id: CONTROLLER.into(),
+                    alias: ALIAS.into(),
+                    execution_key: "run_sent".into(),
+                };
+                let outcome = unit.reserve_peer(&session, &reservation)?;
+                assert_eq!(outcome, ReservationOutcome::Created);
+            }
+            assert!(unit.get(EntityKind::Agent, REMOTE)?.is_none());
+            crate::run_cap::full_on_writer(unit)
+        })
+        .await
+        .expect("the limit is read")
+}
+
+#[tokio::test]
+async fn a_peers_lease_with_no_agent_row_does_not_fill_the_limit() {
+    assert!(!full_with_a_sent_lease(true).await);
+}
+
+#[tokio::test]
+async fn the_same_lease_without_its_association_fills_the_limit() {
+    assert!(full_with_a_sent_lease(false).await);
+}
+
 #[tokio::test]
 async fn concurrent_claims_for_one_remote_id_admit_exactly_one() {
     let f = Arc::new(fixture().await);

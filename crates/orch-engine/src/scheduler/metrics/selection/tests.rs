@@ -1,14 +1,16 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use orch_core::store::fake::FakeStorage;
 use orch_core::store::retries::Retry;
-use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, StorageExt};
+use orch_core::store::{Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, StorageExt};
 use orch_core::test_support::{FixedClock, make_agent, make_task};
 use orch_domain::TaskStatus::{InProgress, Retrying, Review, Todo};
 
 use super::*;
+use crate::joined_controls::Origin;
 use crate::scheduler::LegacyScheduler;
-use crate::scheduler::stored::{AdmissionPolicy, ClaimAttempt};
+use crate::scheduler::stored::{AdmissionPolicy, ClaimAttempt, Pass, Planned};
 
 const DUE: i64 = 5_000;
 
@@ -46,6 +48,129 @@ fn owner() -> Caller {
             identity: "test".into(),
         },
     }
+}
+
+/// Store the project's run cap as `value`, whether or not it has one.
+async fn put_cap(storage: &dyn Storage, value: &'static str) {
+    storage
+        .transaction(owner(), Lane::Entities, move |unit| {
+            let entry = Entity::Config(ConfigEntry {
+                key: "run_cap".into(),
+                value: value.into(),
+            });
+            match unit.get(EntityKind::Config, "run_cap")? {
+                Some(row) => unit.update(entry, row.revision)?,
+                None => unit.create(entry)?,
+            };
+            Ok(())
+        })
+        .await
+        .expect("the cap is stored");
+}
+
+#[tokio::test]
+async fn a_pass_records_its_first_decided_plan_alone() {
+    let store = FakeStorage::default();
+    let storage: &dyn Storage = &store;
+    storage
+        .transaction(owner(), Lane::Entities, |unit| {
+            unit.create(Entity::Task(Box::new(make_task())))?;
+            unit.create(Entity::Agent(Box::new(make_agent())))?;
+            Ok(())
+        })
+        .await
+        .expect("seeded");
+    let provider = Provider::bind(storage, owner(), AdmissionPolicy::new()).expect("an owner");
+    let witness = Witness::default();
+    let mut recorder = TickRecorder::new(witness.clone());
+    let none = BTreeSet::new();
+    let facts = Pass {
+        origin: Origin::Automatic,
+        controller: None,
+        below_disk_floor: false,
+        skip_tasks: &none,
+        skip_agents: &none,
+    };
+
+    // Planning again within a pass, as after a refused pair, is not another tick.
+    let mut pass = recorder.pass();
+    for now_ms in [DUE, DUE - 1] {
+        let planned = pass
+            .plan(&provider, witness.clone(), 1, Request::Tick, &facts, now_ms)
+            .await
+            .expect("complete inputs");
+        assert!(matches!(planned, Planned::Decided(_)), "{planned:?}");
+    }
+    let first = recorder.last().expect("the pass was measured").clone();
+    assert_eq!(first.duration, Duration::from_millis(7));
+    let mut touches = vec![
+        Touch::Read(0),
+        Touch::Decide(DUE),
+        Touch::Read(7),
+        Touch::Decide(DUE - 1),
+    ];
+    let seen = witness.0.lock().expect("an unpoisoned witness").1.clone();
+    assert_eq!(seen, touches);
+
+    // A pass with no tick decision keeps the last good sample: a failed read,
+    // a refusal and a launch.
+    put_cap(storage, "not a number").await;
+    let mut pass = recorder.pass();
+    let failed = pass
+        .plan(
+            &provider,
+            witness.clone(),
+            1,
+            Request::Tick,
+            &facts,
+            DUE - 1,
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    put_cap(storage, "6").await;
+    let full = Pass {
+        below_disk_floor: true,
+        ..facts.clone()
+    };
+    let refused = pass
+        .plan(&provider, witness.clone(), 1, Request::Tick, &full, DUE - 1)
+        .await
+        .expect("complete inputs");
+    assert_eq!(refused, Planned::NotAdmitted);
+    let launch = Request::Launch {
+        task_id: make_task().id,
+        override_retry_wait: false,
+    };
+    pass.plan(&provider, witness.clone(), 1, launch, &facts, DUE - 1)
+        .await
+        .expect("complete inputs");
+    assert_eq!(recorder.last(), Some(&first));
+    touches.push(Touch::Decide(DUE - 1));
+    let seen = witness.0.lock().expect("an unpoisoned witness").1.clone();
+    assert_eq!(seen, touches);
+
+    // The first plan that is decided is the one measured, also after a failure.
+    put_cap(storage, "not a number").await;
+    let mut pass = recorder.pass();
+    let failed = pass
+        .plan(
+            &provider,
+            witness.clone(),
+            1,
+            Request::Tick,
+            &facts,
+            DUE - 1,
+        )
+        .await;
+    assert!(failed.is_err(), "{failed:?}");
+    put_cap(storage, "6").await;
+    for now_ms in [DUE - 1, DUE] {
+        pass.plan(&provider, witness.clone(), 1, Request::Tick, &facts, now_ms)
+            .await
+            .expect("complete inputs");
+    }
+    let next = recorder.last().expect("the pass was measured");
+    assert_eq!(next.duration, Duration::from_millis(11));
 }
 
 #[tokio::test]

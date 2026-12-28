@@ -19,7 +19,10 @@ use orch_core::scheduler::{Request, Scheduler};
 use orch_core::store::attention::DiskSubject;
 use orch_core::store::{Caller, Principal, Storage, StoreError};
 
-use super::{Admission, AdmissionPolicy, ClaimAttempt, Selection, StoredInputError, select};
+use super::{
+    Admission, AdmissionPolicy, ClaimAttempt, Pass, Planned, Selection, StoredInputError, claim,
+    select,
+};
 use crate::disk_floor::{FilesystemSpace, below_disk_floor};
 
 /// What a refresh came to.
@@ -113,6 +116,28 @@ where
         now_ms: i64,
     ) -> Result<Option<Selection<S>>, StoredInputError> {
         select(scheduler, &self.admission, page_limit, request, now_ms).await
+    }
+
+    /// Every pair and hold `scheduler` gives for `request` with the facts of
+    /// `pass`, over one snapshot of the bound store. Read-only: it claims
+    /// nothing, and a planned pair is only a proposal.
+    pub async fn plan<S: Scheduler>(
+        &self,
+        scheduler: S,
+        page_limit: usize,
+        request: Request,
+        pass: &Pass<'_>,
+        now_ms: i64,
+    ) -> Result<Planned, StoredInputError> {
+        claim::plan(
+            scheduler,
+            &self.admission,
+            page_limit,
+            request,
+            pass,
+            now_ms,
+        )
+        .await
     }
 
     /// [`Selection::claim`] on the bound admission. A caller other than the
