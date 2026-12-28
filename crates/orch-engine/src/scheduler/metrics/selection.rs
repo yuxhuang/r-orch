@@ -5,13 +5,16 @@ use orch_core::scheduler::{Decision, Request, Scheduler, SchedulerView};
 use orch_core::store::Storage;
 
 use super::{MonotonicClock, TickRecorder};
-use crate::scheduler::stored::{Provider, Selection, StoredInputError};
+use crate::scheduler::stored::{Pass, Planned, Provider, Selection, StoredInputError};
+
+/// Where one decision is measured until the recorder takes it.
+type Staged<C> = Arc<Mutex<Option<TickRecorder<C>>>>;
 
 /// Carries the same scheduler into the writer recheck and measures only the
 /// decision taken while selecting from the complete stored view.
 pub(crate) struct RecordedScheduler<S, C> {
     scheduler: S,
-    measurement: Arc<Mutex<Option<TickRecorder<C>>>>,
+    measurement: Staged<C>,
 }
 
 impl<S: Scheduler, C: MonotonicClock> Scheduler for RecordedScheduler<S, C> {
@@ -46,6 +49,27 @@ impl<C: MonotonicClock> TickRecorder<C> {
         T: Storage + ?Sized,
         S: Scheduler,
     {
+        let (scheduler, measurement) = self.staged(scheduler);
+        let selection = provider
+            .select(scheduler, page_limit, request, now_ms)
+            .await?;
+        // Before handing out the selection, detach the recorder so its writer
+        // recheck cannot read the monotonic clock or replace the initial sample.
+        self.adopt(&measurement);
+        Ok(selection)
+    }
+
+    /// The recorder of one pass, which may plan several times.
+    #[cfg_attr(not(test), expect(dead_code, reason = "inactive until T14 wiring"))]
+    pub(crate) fn pass(&mut self) -> RecordedPass<'_, C> {
+        RecordedPass {
+            recorder: self,
+            recorded: false,
+        }
+    }
+
+    /// `scheduler`, measured apart until [`TickRecorder::adopt`] takes it.
+    fn staged<S>(&self, scheduler: S) -> (RecordedScheduler<S, C>, Staged<C>) {
         let measurement = Arc::new(Mutex::new(Some(Self {
             clock: Arc::clone(&self.clock),
             last: None,
@@ -54,19 +78,59 @@ impl<C: MonotonicClock> TickRecorder<C> {
             scheduler,
             measurement: Arc::clone(&measurement),
         };
-        let selection = provider
-            .select(scheduler, page_limit, request, now_ms)
-            .await?;
-        // Before handing out the selection, detach the recorder so its writer
-        // recheck cannot read the monotonic clock or replace the initial sample.
+        (scheduler, measurement)
+    }
+
+    /// Detach the staged recorder and keep its sample, if it decided a tick.
+    /// Says whether it did.
+    fn adopt(&mut self, measurement: &Staged<C>) -> bool {
         let staged = measurement
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(sample) = staged.and_then(|recorder| recorder.last) {
-            self.last = Some(sample);
+        let Some(sample) = staged.and_then(|recorder| recorder.last) else {
+            return false;
+        };
+        self.last = Some(sample);
+        true
+    }
+}
+
+/// One pass of a tick. It plans again after a refused pair and is measured once.
+pub(crate) struct RecordedPass<'a, C> {
+    recorder: &'a mut TickRecorder<C>,
+    recorded: bool,
+}
+
+impl<C: MonotonicClock> RecordedPass<'_, C> {
+    /// [`Provider::plan`], recording the first tick decision of the pass. A
+    /// failed read, a refusal and a launch leave the last sample as it was.
+    #[cfg_attr(not(test), expect(dead_code, reason = "inactive until T14 wiring"))]
+    pub(crate) async fn plan<H, T, S>(
+        &mut self,
+        provider: &Provider<H>,
+        scheduler: S,
+        page_limit: usize,
+        request: Request,
+        pass: &Pass<'_>,
+        now_ms: i64,
+    ) -> Result<Planned, StoredInputError>
+    where
+        H: Deref<Target = T>,
+        T: Storage + ?Sized,
+        S: Scheduler,
+    {
+        if self.recorded {
+            return provider
+                .plan(scheduler, page_limit, request, pass, now_ms)
+                .await;
         }
-        Ok(selection)
+        let (scheduler, measurement) = self.recorder.staged(scheduler);
+        let planned = provider
+            .plan(scheduler, page_limit, request, pass, now_ms)
+            .await?;
+        self.recorded = self.recorder.adopt(&measurement);
+        Ok(planned)
     }
 }
 
