@@ -12,7 +12,7 @@ const PROJECT: &str = "synthetic";
 const SUCCESSOR: &str = "CREATE TABLE migration_sentinel (value INTEGER) STRICT";
 
 // Use the production import preflight, state writer and completion transaction.
-// This fixture deliberately has no Tasks or projects row.
+// This fixture deliberately has no Tasks; its test removes the projects row.
 async fn completed_import(data: Arc<DataDir>, source: &Path) {
     let legacy = source.join(".orchestry");
     fs::create_dir(&legacy).unwrap();
@@ -168,6 +168,9 @@ async fn pending_migration_protects_a_completed_import_without_projects_rows() {
     // Make the completed import self-contained before making physical copies.
     // Import writes can still be in the WAL after the storage handle closes.
     let conn = open_connection(&original, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+    // An import completed before completion registered its project left no row.
+    conn.execute("DELETE FROM projects", [])
+        .expect("the registered row is removed");
     let checkpoint = conn
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
             r.get::<_, i64>(0)

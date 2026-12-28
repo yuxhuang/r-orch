@@ -2627,6 +2627,7 @@ fn read_pointer(root: &ConfinedDir) -> Result<Option<String>, ()> {
 mod native_tests {
     mod admission;
     mod calibration;
+    mod catalogue;
     mod confirmed;
     mod r39;
 
