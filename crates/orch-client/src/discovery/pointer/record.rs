@@ -5,7 +5,7 @@
 //! The record and its refusals are those of `orch-infra`
 //! (`data_dir::paths`), which writes it and which this crate may not depend on.
 
-use super::{PointerError, UNREADABLE_DIRECTORY, parse_pointer};
+use super::{PointerError, parse_pointer};
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::sys::stat::Mode;
@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 const MAX_RECORD_BYTES: u64 = 4096;
 const INVALID_ID: &str = "the project id is not 1 to 63 ASCII letters, digits, '_' or '-'";
 const RELATIVE_OVERRIDE: &str = "ORCH_DATA_DIR is not an absolute path";
-const NOT_PRIVATE: &str = "it is not a directory of this user alone";
+const HOME_UNREADABLE: &str = "the data home cannot be opened as a directory";
+const HOME_NOT_PRIVATE: &str = "the data home is not a directory of this user alone";
+const PROJECTS_UNREADABLE: &str = "the projects directory cannot be opened";
+const PROJECTS_NOT_PRIVATE: &str = "the projects directory is not a directory of this user alone";
 const MISSING: &str = "there is no record of this project";
 const UNOPENABLE: &str = "it cannot be opened, and no link is followed";
 const NOT_REGULAR: &str = "it is not a regular file";
@@ -30,7 +33,7 @@ const TOO_LONG: &str = "it holds more than 4096 bytes";
 const NOT_UTF8: &str = "it is not UTF-8";
 const NOT_ONE_PATH: &str = "it does not hold one absolute path and a newline";
 const UNSAFE_TARGET: &str =
-    "the data directory it names is not a directory of this user alone, and no link is followed";
+    "the data directory it names could not be opened as a private directory";
 
 #[derive(Debug)]
 pub(super) struct Location {
@@ -74,12 +77,17 @@ fn recorded(data_home: &Path, id: &str) -> Result<PathBuf, PointerError> {
     if parse_pointer(format!("{id}\n").as_bytes()).is_none() {
         return Err(refused(&projects_path, INVALID_ID));
     }
-    let home = private_dir(open_named(data_home)).map_err(|why| refused(data_home, why))?;
-    let projects = private_dir(open_below(&home, "projects").map_err(Into::into))
-        .map_err(|why| refused(&projects_path, why))?;
     let name = format!("{:x}", Sha256::digest(id.as_bytes()));
     let path = projects_path.join(&name);
     let refuse = |reason| refused(&path, reason);
+    let home =
+        private_dir(open_named(data_home), HOME_UNREADABLE, HOME_NOT_PRIVATE).map_err(refuse)?;
+    let projects = private_dir(
+        open_below(&home, "projects").map_err(Into::into),
+        PROJECTS_UNREADABLE,
+        PROJECTS_NOT_PRIVATE,
+    )
+    .map_err(refuse)?;
     let file = open_below(&projects, &name).map_err(|error| {
         refuse(match error {
             Errno::ENOENT => MISSING,
@@ -98,16 +106,17 @@ fn recorded(data_home: &Path, id: &str) -> Result<PathBuf, PointerError> {
         .read_to_end(&mut bytes)
         .map_err(|_| refuse(UNREAD))?;
     let named = parse_record(&bytes).map_err(refuse)?;
-    private_dir(open_named(&named)).map_err(|_| refuse(UNSAFE_TARGET))?;
+    private_dir(open_named(&named), UNSAFE_TARGET, UNSAFE_TARGET).map_err(refuse)?;
     Ok(named)
 }
 
-/// No link at the name, no wait for the writer of a FIFO, no terminal taken.
+/// Refuse final-component links and avoid waiting for FIFO writers or taking a terminal.
 fn read_flags() -> OFlag {
     OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_NOCTTY | OFlag::O_CLOEXEC
 }
 
 /// A root the caller or the record names.
+/// The open can follow links in earlier path components, including before a trailing slash.
 fn open_named(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -121,14 +130,18 @@ fn open_below(dir: &File, name: &str) -> Result<File, Errno> {
 }
 
 /// R29: a directory of this user that nobody else may enter or list.
-fn private_dir(opened: std::io::Result<File>) -> Result<File, &'static str> {
-    let dir = opened.map_err(|_| UNREADABLE_DIRECTORY)?;
-    let meta = dir.metadata().map_err(|_| UNREADABLE_DIRECTORY)?;
+fn private_dir(
+    opened: std::io::Result<File>,
+    unreadable: &'static str,
+    not_private: &'static str,
+) -> Result<File, &'static str> {
+    let dir = opened.map_err(|_| unreadable)?;
+    let meta = dir.metadata().map_err(|_| unreadable)?;
     if !meta.is_dir() {
-        return Err(UNREADABLE_DIRECTORY);
+        return Err(unreadable);
     }
     if meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
-        return Err(NOT_PRIVATE);
+        return Err(not_private);
     }
     Ok(dir)
 }

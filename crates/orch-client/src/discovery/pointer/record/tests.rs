@@ -1,5 +1,4 @@
 use super::*;
-use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -156,10 +155,10 @@ fn what_is_missing_is_refused_and_nothing_is_created() {
     f.refused(MISSING);
     assert!(!f.record.exists());
     fs::remove_dir(&projects).expect("remove projects/");
-    refusal(locate(None, &f.home, ID), &projects, UNREADABLE_DIRECTORY);
+    f.refused(PROJECTS_UNREADABLE);
     assert!(!projects.exists());
     fs::remove_dir(&f.home).expect("remove the data home");
-    refusal(locate(None, &f.home, ID), &f.home, UNREADABLE_DIRECTORY);
+    f.refused(HOME_UNREADABLE);
     assert!(!f.home.exists());
 }
 
@@ -207,9 +206,12 @@ fn only_directories_of_this_user_alone_are_read() {
     let f = fixture();
     let projects = f.home.join("projects");
     for open in [0o750, 0o705, 0o720, 0o701] {
-        for dir in [&f.home, &projects] {
+        for (dir, reason) in [
+            (&f.home, HOME_NOT_PRIVATE),
+            (&projects, PROJECTS_NOT_PRIVATE),
+        ] {
             mode(dir, open);
-            refusal(locate(None, &f.home, ID), dir, NOT_PRIVATE);
+            f.refused(reason);
             mode(dir, 0o700);
         }
         mode(&f.data, open);
@@ -220,19 +222,19 @@ fn only_directories_of_this_user_alone_are_read() {
 }
 
 #[test]
-fn no_link_is_followed() {
+fn final_component_links_are_refused() {
     let f = fixture();
     let projects = f.home.join("projects");
-    for (at, refused_at, reason) in [
-        (&f.home, &f.home, UNREADABLE_DIRECTORY),
-        (&projects, &projects, UNREADABLE_DIRECTORY),
-        (&f.record, &f.record, UNOPENABLE),
-        (&f.data, &f.record, UNSAFE_TARGET),
+    for (at, reason) in [
+        (&f.home, HOME_UNREADABLE),
+        (&projects, PROJECTS_UNREADABLE),
+        (&f.record, UNOPENABLE),
+        (&f.data, UNSAFE_TARGET),
     ] {
         let aside = f.base.join("aside");
         fs::rename(at, &aside).expect("move the entry aside");
         symlink(&aside, at).expect("plant a link");
-        refusal(locate(None, &f.home, ID), refused_at, reason);
+        f.refused(reason);
         fs::remove_file(at).expect("remove the link");
         fs::rename(&aside, at).expect("put the entry back");
     }
@@ -266,6 +268,8 @@ fn the_named_data_directory_must_be_there_and_a_directory() {
     fs::write(&f.data, b"").expect("a file in its place");
     mode(&f.data, 0o600);
     f.refused(UNSAFE_TARGET);
-    f.holds(&line(Path::new(OsStr::from_bytes(b"/proc/self/absent"))));
+    let absent = f.base.join("other-missing-directory");
+    assert!(!absent.exists());
+    f.holds(&line(&absent));
     f.refused(UNSAFE_TARGET);
 }
