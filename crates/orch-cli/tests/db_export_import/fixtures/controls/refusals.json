@@ -1,0 +1,35 @@
+{
+  "about": "Inputs that archive import must refuse. Each case is one change to an otherwise good input. null exit means the spec names none; do not invent one. 'absent' means the destination holds no orch.db and no discovery entry afterwards. None of these has been run.",
+  "damaged_content": {
+    "expect": {"destination": "absent", "exit": null},
+    "spec": "R108, R114",
+    "cases": [
+      {"name": "last_named_blob_missing", "change": {"remove_member": "the last blob row of manifest.json"}},
+      {"name": "any_blob_missing", "change": {"remove_member": "blobs/sha256/5d/ce/5dce4d8d59c38a0ee3cbb2ccc297cece67221f95360b7d8e4ed50ae5f6a6aedf"}},
+      {"name": "blob_byte_flipped_same_size", "change": {"xor_byte": {"member": "blobs/sha256/fc/ee/fcee101ad59f25d73a324ef7ec41bb79f6f44cbc0ad1f938bead25f00aca0b97", "offset": 0, "mask": 1}}},
+      {"name": "blob_truncated", "change": {"truncate_by": {"member": "blobs/sha256/1f/01/1f01bbc6d3550e6f1edd5a241299a5cea7eabaa790986900348852e4c791f532", "bytes": 1}}},
+      {"name": "empty_blob_gains_a_byte", "change": {"append_hex": {"member": "blobs/sha256/e3/b0/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "hex": "00"}}},
+      {"name": "unlisted_member", "change": {"add_member": "blobs/sha256/aa/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+      {"name": "escaping_member_name", "change": {"add_member": "../outside-canary"}, "also": "the canary's bytes are unchanged"},
+      {"name": "manifest_size_one_more", "change": {"manifest_row": {"name": "orch.db", "size_delta": 1}}},
+      {"name": "manifest_digest_replaced", "change": {"manifest_row": {"name": "orch.db", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}}},
+      {"name": "registration_without_file", "change": {"source_sql": "INSERT INTO blobs(project_id,sha256,size,storage_location,created_at) VALUES('prj_s8fixture','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1,'disk',0)"}, "also": "restate orch.db in the manifest, so that only the blob set disagrees"},
+      {"name": "reference_without_registration", "change": {"source_sql": "INSERT INTO task_attachments(project_id,task_id,name,sha256) VALUES('prj_s8fixture','tsk_s8fix1','lost','cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc')"}, "also": "restate orch.db in the manifest"}
+    ]
+  },
+  "existing_database": {
+    "spec": "R113",
+    "cases": [{"name": "destination_already_has_a_database", "expect": {"destination": "unchanged byte for byte", "exit": null}}]
+  },
+  "resume_flag": {
+    "spec": "R67",
+    "cases": [{"name": "resume_with_an_archive", "expect": {"destination": "unchanged", "exit": 2}}]
+  },
+  "project_id": {
+    "spec": "R107",
+    "rule": "1 to 63 bytes of A-Z a-z 0-9 _ -",
+    "refused": ["", "a b", "a/b", "..", "../escape", "prj.s8", "prj_é", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    "accepted": ["a", "prj_s8fixture", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+    "expect_refused": {"destination": "absent", "exit": null}
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "about": "Negative controls. Apply one sql to a fresh copy of a database, compare the copy with the database it came from, and require exactly the listed differences. 'source' controls hold on a source or an installed copy. 'installed' controls need the installed state (all lines of expected/installed.json applied).",
+  "source": [
+    {"name": "disabled_identity_enabled", "sql": "UPDATE identities SET enabled=1 WHERE id='off'", "differences": [["value", "identities", ["off"], "enabled", 0, 1]]},
+    {"name": "disabled_at_cleared", "sql": "UPDATE identities SET disabled_at=NULL WHERE id='off'", "differences": [["value", "identities", ["off"], "disabled_at", 1, null]]},
+    {"name": "confirmation_cleared", "sql": "UPDATE identities SET confirmed_at=NULL WHERE id='wrk'", "differences": [["value", "identities", ["wrk"], "confirmed_at", 500, null]]},
+    {"name": "identity_revision_advanced", "sql": "UPDATE identities SET revision=2 WHERE id='svc'", "differences": [["value", "identities", ["svc"], "revision", 1, 2]]},
+    {"name": "identity_added", "sql": "INSERT INTO identities(id,kind,name,created_at,revision) VALUES('added','service','Added',0,1)", "differences": [["extra", "identities", ["added"]]]},
+    {"name": "identity_removed", "sql": "DELETE FROM identities WHERE id='svc'", "differences": [["missing", "identities", ["svc"]]]},
+    {"name": "revoked_token_revived", "sql": "UPDATE identity_tokens SET revoked_at=NULL WHERE id='tkn_revoked'", "differences": [["value", "identity_tokens", ["tkn_revoked"], "revoked_at", 7, null]]},
+    {"name": "token_hash_replaced", "sql": "UPDATE identity_tokens SET token_sha256='s8-hash-other' WHERE id='tkn_kept'", "differences": [["value", "identity_tokens", ["tkn_kept"], "token_sha256", "s8-hash-kept", "s8-hash-other"]]},
+    {"name": "token_gains_destructive", "sql": "UPDATE identity_tokens SET allows_destructive=1 WHERE id='tkn_later'", "differences": [["value", "identity_tokens", ["tkn_later"], "allows_destructive", 0, 1]]},
+    {"name": "token_expiry_removed", "sql": "UPDATE identity_tokens SET expires_at=NULL WHERE id='tkn_kept'", "differences": [["value", "identity_tokens", ["tkn_kept"], "expires_at", 42, null]]},
+    {"name": "token_moved_to_owner", "sql": "UPDATE identity_tokens SET identity_id='local_owner' WHERE id='tkn_of_off'", "differences": [["value", "identity_tokens", ["tkn_of_off"], "identity_id", "off", "local_owner"]]},
+    {"name": "null_label_becomes_empty", "sql": "UPDATE identity_tokens SET label='' WHERE id='tkn_later'", "differences": [["value", "identity_tokens", ["tkn_later"], "label", null, ""]]},
+    {"name": "empty_label_becomes_null", "sql": "UPDATE identity_tokens SET label=NULL WHERE id='tkn_empty'", "differences": [["value", "identity_tokens", ["tkn_empty"], "label", "", null]]},
+    {"name": "token_removed", "sql": "DELETE FROM identity_tokens WHERE id='tkn_later'", "differences": [["missing", "identity_tokens", ["tkn_later"]]]},
+    {"name": "inner_nul_truncated", "sql": "UPDATE results SET summary='a' WHERE run_id='run_s8fix3'", "differences": [["value", "results", ["prj_s8fixture", "run_s8fix3"], "summary", "a\u0000b", "a"]]},
+    {"name": "large_counter_loses_one", "sql": "UPDATE counters SET value=9223372036854775806 WHERE name='s8:max'", "differences": [["value", "counters", ["prj_s8fixture", "s8:max"], "value", 9223372036854775807, 9223372036854775806]]},
+    {"name": "event_payload_changed", "sql": "UPDATE run_events SET payload='{\"text\":\"two\"}' WHERE seq=1", "differences": [["value", "run_events", ["prj_s8fixture", "run_s8fix1", 1], "payload", "{\"text\":\"one\"}", "{\"text\":\"two\"}"]]},
+    {"name": "sweep_mark_cleared", "sql": "UPDATE blobs SET unreferenced_since=NULL WHERE unreferenced_since=300", "differences": [["value", "blobs", ["prj_s8fixture", "1f01bbc6d3550e6f1edd5a241299a5cea7eabaa790986900348852e4c791f532"], "unreferenced_since", 300, null]]},
+    {"name": "other_command_completed", "sql": "UPDATE intents SET done_at=9 WHERE project_id='prj_s8fixture' AND id=4", "differences": [["value", "intents", ["prj_s8fixture", 4], "done_at", null, 9]]},
+    {"name": "done_stop_restamped", "sql": "UPDATE intents SET done_at=9 WHERE project_id='prj_s8fixture' AND id=3", "differences": [["value", "intents", ["prj_s8fixture", 3], "done_at", 4, 9]]},
+    {"name": "index_dropped", "sql": "DROP INDEX identity_tokens_live", "differences": [["schema", "index", "identity_tokens_live"]]},
+    {"name": "schema_version_lowered", "sql": "PRAGMA user_version=12", "differences": [["version", 13, 12]]}
+  ],
+  "installed": [
+    {"name": "dispatch_left_on", "sql": "UPDATE daemon_config SET value='on' WHERE key='dispatch'", "differences": [["value", "daemon_config", ["dispatch"], "value", "off", "on"]]},
+    {"name": "destination_gains_slash", "sql": "UPDATE daemon_config SET value=value || '/' WHERE key='project-directory'", "differences": [["value", "daemon_config", ["project-directory"], "value", "$destination", "$destination/"]]},
+    {"name": "stop_left_pending", "sql": "UPDATE intents SET done_at=NULL WHERE project_id='prj_s8fixture' AND id=1", "differences": [["value", "intents", ["prj_s8fixture", 1], "done_at", "$stamp_ms", null]]},
+    {"name": "old_lineage_kept", "sql": "UPDATE daemon_config SET value='0123456789abcdef0123456789abcdef' WHERE key='lineage'", "differences": [["value", "daemon_config", ["lineage"], "value", "$lineage", "0123456789abcdef0123456789abcdef"]]}
+  ]
+}

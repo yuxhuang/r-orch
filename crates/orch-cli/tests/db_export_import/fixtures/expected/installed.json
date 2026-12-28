@@ -1,0 +1,60 @@
+{
+  "about": "E3: the only changes allowed between the baseline and the installed database. Everything not listed stays equal, identities and identity_tokens included. These are expectations from the spec and from the staged comparator's literals; no product code has produced them.",
+  "placeholders": {
+    "$lineage": "32 hexadecimal digits, different from the seed's lineage",
+    "$generation": "21 characters of A-Z a-z 0-9 _ -, equal to the generation file",
+    "$destination": "canonical path of the selected destination project directory",
+    "$stamp_ms": "the one stamp time, equal in every row that takes it, inside the test's time window",
+    "$migration_ms": "applied_at of a step the backup lacked, inside the test's time window"
+  },
+  "always": [
+    {"op": "update", "table": "daemon_config", "key": ["lineage"], "from": {"value": "0123456789abcdef0123456789abcdef", "revision": 1}, "to": {"value": "$lineage", "revision": 2}},
+    {"op": "update", "table": "intents", "key": ["prj_s8fixture", 1], "from": {"done_at": null}, "to": {"done_at": "$stamp_ms"}},
+    {"op": "update", "table": "intents", "key": ["prj_s8fixture", 2], "from": {"done_at": null}, "to": {"done_at": "$stamp_ms"}}
+  ],
+  "generation": {
+    "absent": [{"op": "insert", "table": "daemon_config", "row": {"key": "generation", "value": "$generation", "revision": 1}}],
+    "present": [{"op": "update", "table": "daemon_config", "key": ["generation"], "from": {"value": "synthetic-generation", "revision": 5}, "to": {"value": "$generation", "revision": 6}}]
+  },
+  "project_directory": {
+    "absent": [{"op": "insert", "table": "daemon_config", "row": {"key": "project-directory", "value": "$destination", "revision": 1}}],
+    "present": [{"op": "update", "table": "daemon_config", "key": ["project-directory"], "from": {"value": "/synthetic/source project", "revision": 4}, "to": {"value": "$destination", "revision": 5}}]
+  },
+  "dispatch_current_schema": {
+    "absent": [{"op": "insert", "table": "daemon_config", "row": {"key": "dispatch", "value": "off", "revision": 1}}],
+    "on": [{"op": "update", "table": "daemon_config", "key": ["dispatch"], "from": {"value": "on", "revision": 7}, "to": {"value": "off", "revision": 8}}],
+    "off": []
+  },
+  "older_schema": {
+    "note": "Start from seed/base.sql at schema 7 or 10, without seed/schema13.sql. The migrations themselves save dispatch off, so the independently migrated baseline and the installed database hold the same dispatch row.",
+    "dispatch_after_migration_and_stamp": {
+      "absent": [{"op": "insert", "table": "daemon_config", "row": {"key": "dispatch", "value": "off", "revision": 1}}],
+      "on": [{"op": "update", "table": "daemon_config", "key": ["dispatch"], "from": {"value": "on", "revision": 7}, "to": {"value": "off", "revision": 8}}],
+      "off": []
+    },
+    "migration_rows_added": {
+      "7": [8, 9, 10, 11, 12, 13],
+      "10": [11, 12, 13]
+    },
+    "migration_row": {"version": "<each version above>", "applied_at": "$migration_ms"}
+  },
+  "files": {
+    "blobs": [
+      {"name": "blobs/sha256/fc/ee/fcee101ad59f25d73a324ef7ec41bb79f6f44cbc0ad1f938bead25f00aca0b97", "size": 28},
+      {"name": "blobs/sha256/5d/ce/5dce4d8d59c38a0ee3cbb2ccc297cece67221f95360b7d8e4ed50ae5f6a6aedf", "size": 8},
+      {"name": "blobs/sha256/e3/b0/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "size": 0},
+      {"name": "blobs/sha256/0e/8d/0e8d1512ac6863e655c7fad609d8324a931d0ddda1c5f9aff24e251e1c18b5e5", "size": 36},
+      {"name": "blobs/sha256/1f/01/1f01bbc6d3550e6f1edd5a241299a5cea7eabaa790986900348852e4c791f532", "size": 34}
+    ],
+    "repos": [],
+    "spool": [],
+    "generation_file": "$generation, with nothing before or after"
+  },
+  "discovery": {
+    "project_id": "prj_s8fixture",
+    "pointer_file": ".orch-project",
+    "pointer_content": "prj_s8fixture\n",
+    "record_file": "projects/6f45c341225e0b49703de8de7249d04ca67ebf157c6af7e92ec85453f903eedb",
+    "record_content": "<absolute path of the destination data directory>\n"
+  }
+}
