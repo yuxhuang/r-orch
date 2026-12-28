@@ -656,7 +656,10 @@ mod tests {
                 expected.insert(DueJob::PruneEvents, prune);
             }
             assert_eq!(
-                bind(&storage, project).load().await.expect("load deadlines"),
+                bind(&storage, project)
+                    .load()
+                    .await
+                    .expect("load deadlines"),
                 expected,
                 "{project}"
             );
