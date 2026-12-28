@@ -358,12 +358,40 @@ impl DiskProbe for OrParent {
     }
 }
 
+/// What a test sees of one runtime's attention read that outlives its sample.
+#[cfg(test)]
+#[derive(Default)]
+struct Observed {
+    /// The sample's waiter returned at its time limit.
+    timed_out: Arc<tokio::sync::Notify>,
+    /// The ordinary pass's wait for the read was polled and did not finish.
+    ordinary_pending: tokio::sync::Notify,
+    /// The driver's last wait, after the evaluation retired, did not finish.
+    stop_pending: tokio::sync::Notify,
+}
+
+/// `wait`, telling `pending` whenever a poll of it does not finish.
+#[cfg(test)]
+async fn noting_pending(wait: impl Future<Output = ()>, pending: &tokio::sync::Notify) {
+    let mut wait = std::pin::pin!(wait);
+    std::future::poll_fn(|context| {
+        let polled = wait.as_mut().poll(context);
+        if polled.is_pending() {
+            pending.notify_one();
+        }
+        polled
+    })
+    .await;
+}
+
 /// The timer of one inactive runtime.
 pub(super) struct Timers {
     clock: Arc<dyn Clock>,
     handover: Handover,
     expiry: OnceLock<Arc<TimerExpiry>>,
     driver: tokio::sync::Mutex<Option<JoinHandle<Stopped>>>,
+    #[cfg(test)]
+    observed: Arc<Observed>,
 }
 
 impl Timers {
@@ -373,6 +401,8 @@ impl Timers {
             handover: Handover::default(),
             expiry: OnceLock::new(),
             driver: Default::default(),
+            #[cfg(test)]
+            observed: Arc::default(),
         }
     }
 
@@ -504,6 +534,17 @@ impl Inactive {
             storage.clone(),
             self.caller.principal.clone(),
         ));
+        let waiting = WaitingInput::new(
+            storage,
+            Arc::new(switch),
+            self.caller.clone(),
+            // No remote controller is served here.
+            None,
+            clock.clone(),
+            senses.monotonic,
+        );
+        #[cfg(test)]
+        let waiting = waiting.noting_timeout(self.timers.observed.timed_out.clone());
         let evaluation = AttentionEvaluation::new(AttentionSubjects {
             evaluator: evaluator.clone(),
             project: self.caller.project.clone(),
@@ -513,19 +554,13 @@ impl Inactive {
                 Arc::new(OrParent(senses.disk)),
                 self.state_root.join("workspaces"),
             ),
-            waiting: tokio::sync::Mutex::new(WaitingInput::new(
-                storage,
-                Arc::new(switch),
-                self.caller.clone(),
-                // No remote controller is served here.
-                None,
-                clock.clone(),
-                senses.monotonic,
-            )),
+            waiting: tokio::sync::Mutex::new(waiting),
         });
         let optimizer: Fenced<dyn Optimizer> = Fenced::new(ports.optimizer, &handover);
         let caller = self.caller.clone();
         let stop = handover.stop.clone();
+        #[cfg(test)]
+        let observed = self.timers.observed.clone();
         *driver = Some(tokio::spawn(async move {
             let attention = handlers.with_attention_expiry(&evaluator, ATTENTION_RETENTION);
             // Built once, so each expiry keeps its place from pass to pass.
@@ -543,6 +578,8 @@ impl Inactive {
             let settled = SettledAttention {
                 jobs: &evaluated,
                 handover: &attention_handover,
+                #[cfg(test)]
+                pending: &observed.ordinary_pending,
             };
             let jobs = WithOptimize {
                 jobs: &settled,
@@ -562,7 +599,10 @@ impl Inactive {
                 .await;
             // The settlement waits for this task, and so for the probes.
             evaluation.retire().await;
-            attention_handover.settled().await;
+            let last_read = attention_handover.settled();
+            #[cfg(test)]
+            let last_read = noting_pending(last_read, &observed.stop_pending);
+            last_read.await;
             stopped
         }));
         Ok(())
@@ -3117,12 +3157,24 @@ mod tests {
             }
         }
 
+        /// Bounds a wait for something a fixture must see, so that a missing one
+        /// is named here. [`Held::outlive_the_sample`] has used part of the
+        /// runtime's own limit by then.
+        const UNSEEN: Duration = Duration::from_secs(5);
+
+        async fn seen<T>(what: &str, event: impl Future<Output = T>) -> T {
+            tokio::time::timeout(UNSEEN, event)
+                .await
+                .unwrap_or_else(|_| panic!("never: {what}"))
+        }
+
         /// A started timer whose first dispatch sample is held in a read of its
         /// snapshot.
         struct Held {
             gate: Arc<Gate>,
             answered: Arc<Mutex<Vec<bool>>>,
             disk: Arc<Disk>,
+            observed: Arc<Observed>,
         }
 
         impl Held {
@@ -3134,12 +3186,14 @@ mod tests {
             }
 
             /// Wait for the held read, then move Tokio's time, which times the
-            /// sample, past the sample's limit. The manual clocks stay.
+            /// sample, past the sample's limit, and wait until the sample's
+            /// waiter has returned at it. The manual clocks stay.
             async fn outlive_the_sample(&self) {
                 self.gate.entered.notified().await;
                 tokio::time::pause();
                 tokio::time::advance(SAMPLE_LIMIT + Duration::from_millis(1)).await;
                 tokio::time::resume();
+                seen("the sample's timeout", self.observed.timed_out.notified()).await;
             }
         }
 
@@ -3195,6 +3249,7 @@ mod tests {
                 gate,
                 answered,
                 disk,
+                observed: engine.timers.observed.clone(),
             }
         }
 
@@ -3252,6 +3307,12 @@ mod tests {
                 let held = start_held(&engine, &time).await;
 
                 held.outlive_the_sample().await;
+                // The failed evaluation has returned and its pass has not.
+                seen(
+                    "the ordinary pass's wait for the held read",
+                    held.observed.ordinary_pending.notified(),
+                )
+                .await;
                 // A failed pass is tried again after one tick of the driver.
                 two_ticks().await;
                 assert_eq!(
@@ -3312,22 +3373,35 @@ mod tests {
                     let job = view.read_expiry_job().await.expect("the expiry job");
                     job.and_then(|job| job.due_at)
                 };
-                until("the first checkpoint", async || {
-                    wal_due().await == at(300_000)
-                })
+                seen(
+                    "the first checkpoint",
+                    until("the first checkpoint", async || {
+                        wal_due().await == at(300_000)
+                    }),
+                )
                 .await;
-                until("the first lease pass", async || lease_due().await.is_some()).await;
+                seen(
+                    "the first lease pass",
+                    until("the first lease pass", async || lease_due().await.is_some()),
+                )
+                .await;
                 let first_lease = lease_due().await;
 
                 // Both come due again while the read is still held.
                 time.advance_to(300_000);
-                until("the next checkpoint", async || {
-                    wal_due().await == at(600_000)
-                })
+                seen(
+                    "the next checkpoint",
+                    until("the next checkpoint", async || {
+                        wal_due().await == at(600_000)
+                    }),
+                )
                 .await;
-                until("the next lease pass", async || {
-                    lease_due().await > first_lease
-                })
+                seen(
+                    "the next lease pass",
+                    until("the next lease pass", async || {
+                        lease_due().await > first_lease
+                    }),
+                )
                 .await;
                 assert_eq!(held.answered(), Vec::<bool>::new(), "the read was held");
 
@@ -3350,12 +3424,16 @@ mod tests {
                 engine.timers.close();
                 {
                     let mut settled = pin!(engine.timers.settled());
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(500), &mut settled)
-                            .await
-                            .is_err(),
-                        "settled while the timed-out read is held"
-                    );
+                    // The driver's last wait must be seen pending, and first: a
+                    // settlement that ends before it loses.
+                    tokio::select! {
+                        biased;
+                        () = &mut settled => panic!("settled while the timed-out read is held"),
+                        () = seen(
+                            "the Stop wait for the held read",
+                            held.observed.stop_pending.notified(),
+                        ) => {}
+                    }
                     assert_eq!(held.answered(), Vec::<bool>::new());
                     held.gate.open();
                     settled.await;
