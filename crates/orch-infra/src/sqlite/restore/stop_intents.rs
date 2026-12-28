@@ -84,7 +84,7 @@ fn stamp_completes_pending_stop_intents_across_projects() {
     expected[0].7 = Some(NOW);
     expected[1].7 = Some(NOW);
 
-    let (_, _, ended) = stamp(&database, NOW, None).unwrap();
+    let (_, _, ended) = stamp(&database, NOW, None, None).unwrap();
 
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].1.run, "leased");
@@ -105,7 +105,7 @@ fn stamp_refuses_when_a_stop_intent_stays_pending() {
     .unwrap();
     drop(conn);
 
-    let error = stamp(&database, NOW, None).unwrap_err();
+    let error = stamp(&database, NOW, None, None).unwrap_err();
     assert!(
         error
             .to_string()
@@ -128,7 +128,7 @@ fn stamp_rolls_back_completed_stops_and_ended_leases_on_error() {
     .unwrap();
     drop(conn);
 
-    let error = stamp(&database, NOW, None).unwrap_err();
+    let error = stamp(&database, NOW, None, None).unwrap_err();
     assert!(
         error
             .to_string()

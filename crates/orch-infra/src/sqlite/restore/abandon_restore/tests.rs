@@ -131,6 +131,7 @@ impl Stopped {
                 replaced_database: 0,
                 backup: 0,
             },
+            project_directory: None,
         };
         let record = Record {
             backup: "synthetic-backup",

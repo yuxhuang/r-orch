@@ -262,6 +262,7 @@ async fn a_standalone_backup_is_restored_into_a_fresh_data_directory_and_reopene
             replaced_database: 0,
             backup: 1,
         },
+        project_directory: None,
     };
     let refused = stage(&target, &pre, NOW).unwrap_err().to_string();
     assert!(refused.contains("restore step 1"), "{refused}");

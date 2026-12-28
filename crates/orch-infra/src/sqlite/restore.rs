@@ -101,6 +101,10 @@ pub(crate) struct Preconditions<'a> {
     pub space_checked: bool,
     /// R77.
     pub generations: Generations,
+    /// R115: an archive import's confirmed canonical project directory, which
+    /// staging binds into the staged database. `None` for a plain restore, which
+    /// leaves what the backup records.
+    pub project_directory: Option<&'a str>,
 }
 
 impl Preconditions<'_> {
@@ -259,7 +263,12 @@ fn stage_checked(
     let full = pre.kind == Kind::Full;
     let database = path.join("orch.db");
     root.check_child_dir(&directory, &staging)?;
-    let (lineage, generation, ended) = stamp(&database, now_ms, full.then_some(pre.files))?;
+    let (lineage, generation, ended) = stamp(
+        &database,
+        now_ms,
+        full.then_some(pre.files),
+        pre.project_directory,
+    )?;
     #[cfg(test)]
     probe(Point::Stamped, &path)?;
 
@@ -280,7 +289,7 @@ fn stage_checked(
     let database_sha256 = seal()?;
     #[cfg(test)]
     probe(Point::Hashed, &path)?;
-    read_back(&database, &lineage, &generation)?;
+    read_back(&database, &lineage, &generation, pre.project_directory)?;
     #[cfg(test)]
     probe(Point::ReadBack, &path)?;
     if seal()? != database_sha256 {
@@ -363,9 +372,15 @@ fn single_file(conn: &Connection) -> Result<()> {
 type Stamp = (String, String, Vec<(String, Lease)>);
 
 /// In one transaction: every lease ended and its run closed, backup stop intents
-/// completed, a new lineage and generation, and dispatch saved off.
-/// Then checks and a close that leaves no log.
-fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Stamp> {
+/// completed, a new lineage and generation, an archive import's project
+/// directory, and dispatch saved off. Then checks and a close that leaves no
+/// log.
+fn stamp(
+    database: &Path,
+    now_ms: i64,
+    full: Option<&[Entry<'_>]>,
+    project_directory: Option<&str>,
+) -> Result<Stamp> {
     let mut conn = Connection::open_with_flags(
         database,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -395,6 +410,7 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, revision=revision+1",
         [&generation],
     )?;
+    confirm::bind_archive_destination(&tx, project_directory)?;
     super::storage::save_dispatch_off(&tx)?;
     if tx
         .prepare("SELECT 1 FROM intents WHERE kind='process.stop' AND done_at IS NULL")?
@@ -489,7 +505,12 @@ fn check(conn: &Connection, full: Option<&[Entry<'_>]>) -> Result<()> {
 }
 
 /// Open the closed file once more and hold it to what was written.
-fn read_back(database: &Path, lineage: &str, generation: &str) -> Result<()> {
+fn read_back(
+    database: &Path,
+    lineage: &str,
+    generation: &str,
+    project_directory: Option<&str>,
+) -> Result<()> {
     let conn = Connection::open_with_flags(
         database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -503,6 +524,7 @@ fn read_back(database: &Path, lineage: &str, generation: &str) -> Result<()> {
         [GENERATION_BYTES as i64],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    confirm::check_archive_destination(&conn, project_directory)?;
     conn.close().map_err(|(_, error)| error)?;
     if found != (lineage.to_owned(), Some(generation.to_owned()), 0) {
         return Err(refused(
