@@ -666,16 +666,39 @@ async fn read_reply(
                             .ok_or_else(|| project.failure(NoDaemonDetail::HandshakeFailed))?,
                     )
                     .into(),
-                RejectCode::StopFailed => ClientError::Remote(ErrorBody::new(
-                    orch_proto::error::ErrorCode::General,
-                    "daemon shutdown cleanup failed; recovery evidence was retained",
-                    orch_proto::error::Execution::Unknown,
-                )),
+                RejectCode::StopFailed => stop_failed(intent, reject.message.as_str()),
                 _ => project.failure(NoDaemonDetail::HandshakeFailed).into(),
             })
         }
         None => Err(project.failure(NoDaemonDetail::HandshakeFailed).into()),
     }
+}
+
+fn stop_failed(intent: Intent, message: &str) -> ClientError {
+    const FALLBACK: &str = "daemon shutdown cleanup failed; recovery evidence was retained";
+    const REPORT_PREFIX: &str = "daemon cleanup was incomplete; recovery evidence is kept; ";
+    const MAX_RENDERED_BYTES: usize = 1024;
+
+    let mut rendered = String::from(FALLBACK);
+    if intent == Intent::Stop
+        && let Some(lines) = message.strip_prefix(REPORT_PREFIX)
+        && let Some(names) = lines
+            .strip_prefix("failed: ")
+            .or_else(|| lines.strip_prefix("missed: "))
+        && !names.trim().is_empty()
+    {
+        // The wire bound applies before escaping, which can expand controls.
+        let lines = orch_proto::path::escape_controls(lines);
+        if rendered.len() + "; ".len() + lines.len() <= MAX_RENDERED_BYTES {
+            rendered.push_str("; ");
+            rendered.push_str(&lines);
+        }
+    }
+    ClientError::Remote(ErrorBody::new(
+        orch_proto::error::ErrorCode::General,
+        &rendered,
+        orch_proto::error::Execution::Unknown,
+    ))
 }
 
 #[cfg(test)]

@@ -329,6 +329,85 @@ async fn a_stop_without_a_reply_before_the_handshake_deadline_is_unknown() {
 }
 
 #[tokio::test]
+async fn stop_failure_renders_bounded_escaped_cleanup_lines() {
+    use orch_proto::error::{ErrorCode, Execution};
+
+    const REPORT: &str = "daemon cleanup was incomplete; recovery evidence is kept";
+    const FALLBACK: &str = "daemon shutdown cleanup failed; recovery evidence was retained";
+    let budget = 1024 - FALLBACK.len() - "; missed: ".len();
+    let boundary = "é".repeat(budget / 2) + &"x".repeat(budget % 2);
+    let exact = format!("{FALLBACK}; missed: {boundary}");
+    assert_eq!(exact.len(), 1024);
+
+    for (accepted, message, expected) in [
+        (
+            true,
+            format!("{REPORT}; failed: storage close; missed: transport, reads"),
+            format!("{FALLBACK}; failed: storage close; missed: transport, reads"),
+        ),
+        (
+            false,
+            format!("{REPORT}; missed: transport\n\r\u{1b}[31m\u{85}"),
+            format!(r"{FALLBACK}; missed: transport\u{{a}}\u{{d}}\u{{1b}}[31m\u{{85}}"),
+        ),
+        (false, format!("{REPORT}; missed: {boundary}"), exact),
+        (
+            true,
+            format!("{REPORT}; failed: {}", "\u{1b}".repeat(200)),
+            FALLBACK.into(),
+        ),
+        (true, REPORT.into(), FALLBACK.into()),
+        (
+            false,
+            "unrecognized; failed: transport".into(),
+            FALLBACK.into(),
+        ),
+        (false, format!("{REPORT}; missed: "), FALLBACK.into()),
+    ] {
+        let (_dir, listener, cfg) = fixture();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept Stop");
+            let (reader, mut writer) = stream.into_split();
+            let hello: HelloFrame = FrameReader::new(BufReader::new(reader))
+                .read(MAX_HANDSHAKE_BYTES)
+                .await
+                .expect("decode hello")
+                .expect("receive hello");
+            assert_eq!(hello.hello.intent, Intent::Stop);
+            if accepted {
+                let reply = welcome(&hello, StopState::Accepted, std::process::id());
+                write_frame(
+                    &mut writer,
+                    &HandshakeReply::welcome(reply),
+                    MAX_HANDSHAKE_BYTES,
+                )
+                .await
+                .expect("write accepted");
+            }
+            let reply = HandshakeReply::reject(Reject {
+                code: RejectCode::StopFailed,
+                message: BoundedString::new(message).expect("bounded wire report"),
+                sessions: None,
+                cap: None,
+                project_root: None,
+            });
+            write_frame(&mut writer, &reply, MAX_HANDSHAKE_BYTES)
+                .await
+                .expect("write stop failure");
+        });
+        let error = orch_client::stop(&cfg).await.expect_err("stop failed");
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(error.render(false), format!("  ✕ {expected}"));
+        let orch_client::ClientError::Remote(body) = error else {
+            panic!("expected a remote stop failure");
+        };
+        assert_eq!(body.code, ErrorCode::General);
+        assert_eq!(body.execution, Execution::Unknown);
+        server.await.expect("stop fixture finished");
+    }
+}
+
+#[tokio::test]
 async fn stop_against_1_0_preserves_both_terminal_outcomes_and_handshake_rejections() {
     for reject in [
         None,
