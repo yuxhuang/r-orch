@@ -19,7 +19,10 @@
 //! spool, metadata/liveness publication for a native daemon, cancellation.
 //! A claim that cannot send leaves its reservation held, and nothing submits
 //! it again.
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use orch_core::{
     clock::Clock,
@@ -42,7 +45,7 @@ use super::{
 mod drain;
 
 use crate::{
-    joined_controls::{Acceptance, Effect, Launch, Start},
+    joined_controls::{self, Acceptance, Effect, Launch},
     orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
     peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
 };
@@ -164,7 +167,7 @@ pub(crate) struct Outbound {
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     events: Arc<crate::events::EventBus>,
-    /// This path's wait for its admitted dispatches (#782).
+    /// This path's wait for its admitted dispatches (#782), and its seal.
     drain: drain::Drain,
 }
 
@@ -202,9 +205,30 @@ impl Outbound {
         }
     }
 
-    /// Inactive: nothing in production calls it. Refuses every later claim
-    /// with [`coordinator::Error::Stopped`], then waits for each admitted
-    /// dispatch and the settlement retained for it. Receipts still replay.
+    /// Takes the seal that the owner's local route reads, so that one store
+    /// closes final admission on both.
+    pub(crate) fn sealed_by(mut self, seal: Arc<AtomicBool>) -> Self {
+        self.drain = drain::Drain::sharing(seal);
+        self
+    }
+
+    /// Synchronous, repeatable and final (T24 6.5). No claim that has not
+    /// passed final admission is made afterwards: it answers
+    /// [`Dispatched::Blocked`] with `shutting_down` and writes and sends
+    /// nothing. Receipts still replay and admitted dispatches settle.
+    pub(crate) fn seal(&self) {
+        self.drain.seal();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.drain.is_sealed()
+    }
+
+    /// Inactive: nothing in production calls it. Refuses every later claim,
+    /// with [`coordinator::Error::Stopped`] unless [`Self::seal`] came first,
+    /// then waits for each admitted dispatch and the settlement retained for
+    /// it. Receipts still replay.
     pub(crate) async fn drain(&self) {
         self.drain.drain().await;
     }
@@ -249,6 +273,9 @@ impl Outbound {
         };
         // Taken under the claim gate, so a queued dispatch holds no place.
         let Some(place) = self.drain.admit() else {
+            if self.drain.is_sealed() {
+                return blocked(Blocked::Controls(joined_controls::Refusal::ShuttingDown));
+            }
             return Err(Error(coordinator::Error::Stopped));
         };
         let view = self.storage.read(self.caller.clone()).await?;
@@ -381,6 +408,12 @@ impl Outbound {
                 exhausted: Mutex::new(None),
             })
         });
+        // Final admission, directly before the claim is handed over. A seal
+        // that came after the place was given returns it with the gate: no
+        // claim and no Submit exist.
+        if self.drain.is_sealed() {
+            return blocked(Blocked::Controls(joined_controls::Refusal::ShuttingDown));
+        }
         let job = self
             .peer
             .claim_gated(
@@ -397,6 +430,7 @@ impl Outbound {
         let caller = self.caller.clone();
         let clock = self.clock.clone();
         let events = self.events.clone();
+        let sealed = self.drain.latch();
         tokio::spawn(async move {
             // Tuple order: the claim gate is free before a drain returns.
             let _held = (gate, place);
@@ -421,7 +455,12 @@ impl Outbound {
                             .unwrap_or_else(|e| e.into_inner())
                             .take()
                     });
-                    if let Some(Err(refusal)) = seat.as_mut().map(Start::admit_next) {
+                    let refusal = if sealed.load(Ordering::Acquire) {
+                        Some(joined_controls::Refusal::ShuttingDown)
+                    } else {
+                        seat.as_mut().and_then(|seat| seat.admit_next().err())
+                    };
+                    if let Some(refusal) = refusal {
                         if let Some(seat) = seat {
                             seat.end_held();
                         }

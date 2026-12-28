@@ -5,14 +5,17 @@ use std::{
     ops::ControlFlow,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use orch_core::{
     adapter::AdapterRegistry,
     clock::Clock,
     error::{Error, Result},
-    process::ProcessManager,
+    process::{ProcessManager, SpawnAdmission, SpawnReservation},
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
     storage::ConfigStore,
     store::{
@@ -176,6 +179,25 @@ pub(crate) struct Inactive {
     export_failure: Arc<Mutex<Option<ExportToolFailure>>>,
     /// The served project's `.orchestry/`.
     state_root: PathBuf,
+}
+
+/// The lifecycle's launch admissions. A seal closes it to new starts while the
+/// spawn tracker stays open, so reservations already made, and those that
+/// finishing an admitted run takes, are still served.
+struct SealedSpawnAdmission {
+    tracked: TrackedSpawnAdmission,
+    sealed: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl SpawnAdmission for SealedSpawnAdmission {
+    async fn reserve(&self) -> Box<dyn SpawnReservation> {
+        self.tracked.reserve().await
+    }
+
+    fn is_closed(&self) -> bool {
+        self.sealed.load(Ordering::Acquire) || self.tracked.is_closed()
+    }
 }
 
 /// The backup sample for storage health.
@@ -357,10 +379,18 @@ impl Inactive {
         Ok(crate::orchestrator::lifecycle_v2::assembly::effective_agent_config(&agent, &config))
     }
 
-    fn seal(&self) {
+    /// What a stop closes before it waits for anything: new claims on both
+    /// routes and the timer. The spawn tracker stays open, because an admitted
+    /// start still has its child to launch.
+    fn seal_admission(&self) {
+        self.outbound.seal();
         self.storage.seal_event_prune(&self.caller.project);
-        self.work.seal();
         self.timers.close();
+    }
+
+    fn seal(&self) {
+        self.seal_admission();
+        self.work.seal();
     }
 
     async fn stop_workspace(&self) -> Vec<String> {
@@ -1398,12 +1428,27 @@ impl NativeRuntime {
         NativeStop::start(settlement, progress, admitted)
     }
 
-    fn seal_stop(&self, admitted: tokio::time::Instant) {
+    /// The synchronous seal of an admitted stop (T24 6.5), for its owner to
+    /// call before it waits for the transport. Repeatable and final. Once it
+    /// returns, no claim that has not passed final admission is made, on
+    /// either route: the request is not started, answers `shutting_down` and
+    /// writes and sends nothing. Replay, admitted starts, finishes and cancel
+    /// go on, and the lifecycle stays open. `admitted` is when the stop was
+    /// admitted: queued writes are refused [`STOP_DRAIN`] after it. The first
+    /// call's time stands, so pass the same one to [`Self::stop_admitted`].
+    /// Nothing in production calls it.
+    pub fn seal(&self, admitted: tokio::time::Instant) {
         self.inner
             .storage
             .set_write_drain_deadline((admitted + STOP_DRAIN).into_std());
-        self.inner.seal();
+        self.inner.seal_admission();
         self.inner.storage.seal_backup_export();
+    }
+
+    /// [`Self::seal`], then the spawn tracker: the first step of the stop itself.
+    fn seal_stop(&self, admitted: tokio::time::Instant) {
+        self.seal(admitted);
+        self.inner.work.seal();
     }
 
     async fn join_stop(
@@ -1772,6 +1817,8 @@ async fn build_gated(
     ));
     let clock = seams.clock.clone();
     let timers = timers::Timers::new(clock.clone());
+    // One flag for both routes: the outbound path sets it when it is sealed.
+    let sealed = Arc::new(AtomicBool::new(false));
     let lifecycle = Arc::new(
         Lifecycle::assemble(
             storage.clone(),
@@ -1779,7 +1826,10 @@ async fn build_gated(
             scratch.clone(),
             held,
             factory,
-            Arc::new(TrackedSpawnAdmission::new(domain, work.clone())),
+            Arc::new(SealedSpawnAdmission {
+                tracked: TrackedSpawnAdmission::new(domain, work.clone()),
+                sealed: sealed.clone(),
+            }),
             workspace.clone(),
             config.clone(),
             Arc::new(TrustedNormalSource {
@@ -1804,22 +1854,25 @@ async fn build_gated(
         .await
         .map_err(|e| Error::other(e.to_string()))?,
     );
-    let outbound = Arc::new(crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
-        storage.clone(),
-        caller.clone(),
-        lifecycle.clone(),
-        peer.clone(),
-        Arc::new(PersistedRemote {
-            directory: orch_infra::storage::remote::RemoteAgentDirectory::new(paths.clone()),
-            metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
-        }),
-        Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
-        Arc::new(orch_infra::skills::FileSkillLoader::new()),
-        config.clone(),
-        clock.clone(),
-        seams.ids,
-        events.clone(),
-    ));
+    let outbound = Arc::new(
+        crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
+            storage.clone(),
+            caller.clone(),
+            lifecycle.clone(),
+            peer.clone(),
+            Arc::new(PersistedRemote {
+                directory: orch_infra::storage::remote::RemoteAgentDirectory::new(paths.clone()),
+                metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+            }),
+            Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
+            Arc::new(orch_infra::skills::FileSkillLoader::new()),
+            config.clone(),
+            clock.clone(),
+            seams.ids,
+            events.clone(),
+        )
+        .sealed_by(sealed),
+    );
     let facade = Arc::new(native_facade::NativeFacade::new(
         storage.clone(),
         caller.clone(),
@@ -4759,6 +4812,131 @@ mod stop_bound_tests {
             })
         );
         DataDir::acquire(&path, &holder).expect("the failed build released its directory");
+    }
+}
+
+/// The seal on a real inactive owner over an invented project. No dispatch:
+/// each route's own refusal is proved at its check.
+#[cfg(test)]
+mod seal_tests {
+    use super::*;
+    use orch_core::store::{Entity, Lane, StorageExt};
+
+    fn owner() -> Caller {
+        Caller {
+            project: "synthetic-seal".into(),
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+        }
+    }
+
+    async fn open(root: &std::path::Path) -> NativeRuntime {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(root.join(".orchestry")).expect("the invented project");
+        // No start is made here, so the held image is never run.
+        let image = root.join("unused-held-image");
+        std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("an unused image");
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+            .expect("a private image");
+        let data = DataDir::acquire(&root.join("data"), &tests::holder())
+            .expect("the invented data directory");
+        NativeRuntime::build(
+            root.to_path_buf(),
+            Arc::new(data),
+            owner(),
+            image,
+            EnvSnapshot {
+                base: vec![("HOME".into(), root.as_os_str().into())],
+                forced: vec![],
+            },
+            tests::seams(root),
+        )
+        .await
+        .expect("an inactive owner")
+    }
+
+    /// A queued write, as entered work makes while it settles.
+    async fn write(runtime: &NativeRuntime, id: &'static str) -> orch_core::store::Result<()> {
+        runtime
+            .inner
+            .storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = id.into();
+                unit.create(Entity::Task(Box::new(task))).map(|_| ())
+            })
+            .await
+    }
+
+    #[test]
+    fn a_seal_closes_new_claims_and_leaves_admitted_work_its_tracker_and_writes() {
+        with_stop_test_runtime(|| async {
+            let root = tempfile::tempdir().expect("an invented project");
+            let runtime = open(root.path()).await;
+            let outbound = runtime.inner.outbound.clone();
+            let work = runtime.inner.work.clone();
+            assert!(!outbound.is_sealed());
+
+            let admitted = tokio::time::Instant::now();
+            runtime.seal(admitted);
+            runtime.seal(admitted);
+
+            assert!(outbound.is_sealed());
+            assert!(!work.is_sealed(), "an admitted start lost its child");
+            write(&runtime, "tsk_admitted")
+                .await
+                .expect("entered work settles inside the drain");
+            drop(outbound);
+            runtime
+                .stop_admitted(admitted)
+                .wait()
+                .await
+                .as_ref()
+                .expect("a clean stop after the seal");
+            assert!(work.is_sealed(), "the stop left the tracker open");
+        });
+    }
+
+    #[test]
+    fn the_seal_sets_the_write_cutoff_from_the_admission_and_the_first_one_stands() {
+        with_stop_test_runtime(|| async {
+            let root = tempfile::tempdir().expect("an invented project");
+            let runtime = open(root.path()).await;
+            let now = tokio::time::Instant::now();
+            let spent = now
+                .checked_sub(STOP_DRAIN)
+                .expect("the clock is past one drain");
+
+            runtime.seal(spent);
+            runtime.seal(now);
+
+            assert!(
+                write(&runtime, "tsk_late").await.is_err(),
+                "a write was accepted after the first cutoff"
+            );
+            // The outcome of a stop with its drain already spent is not at issue.
+            let _ = runtime.stop_admitted(spent).wait().await;
+        });
+    }
+
+    #[tokio::test]
+    async fn a_sealed_provider_closes_to_new_starts_and_still_serves_reservations() {
+        let work = Arc::new(SpawnWork::default());
+        let sealed = Arc::new(AtomicBool::new(false));
+        let provider = SealedSpawnAdmission {
+            tracked: TrackedSpawnAdmission::new(SpawnDomain::default(), work.clone()),
+            sealed: sealed.clone(),
+        };
+        assert!(!provider.is_closed());
+
+        sealed.store(true, Ordering::Release);
+
+        assert!(provider.is_closed());
+        // The criterion of a finishing run takes one of these.
+        assert!(provider.reserve().await.try_admit());
+        work.seal();
+        assert!(!provider.reserve().await.try_admit());
     }
 }
 
