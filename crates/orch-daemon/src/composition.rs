@@ -3778,8 +3778,9 @@ mod tests {
         }
     }
 
-    /// [`saving`], with the save queued behind a write that the build entered.
-    /// Answers the sender that lets that write end.
+    /// [`saving`], with the writer held by a write that the build entered, so
+    /// the save cannot commit before that write ends. Answers the sender that
+    /// lets it end.
     fn saving_behind_a_write(
         fixture: &Fixture,
         sealed: bool,
@@ -3794,8 +3795,11 @@ mod tests {
         (saving, end_write)
     }
 
-    /// The supervisor is at its startup save and has had time to hand it to
-    /// the writer.
+    /// The supervisor is at its startup save. The wait after the stage gives
+    /// the save time to reach the writer, and nothing observes that it did, so
+    /// no proof claims a queued save. That the save was begun before Stop shows
+    /// in each start's error: a Stop seen first answers "before saving
+    /// dispatch".
     async fn save_reached(control: &StopControl) {
         within(async {
             while *control.stage.lock().expect("stop stage") != "the saved dispatch state" {
@@ -3806,13 +3810,19 @@ mod tests {
         sleep(QUIET).await;
     }
 
-    /// Waits for the save's answer, checks that no transport was prepared for
-    /// it, and lets the start go on. Answers why the start failed.
-    async fn refused_start(mut saving: Saving) -> (Startup, String) {
+    /// Waits for the save's answer and, with the supervisor paused before the
+    /// install, checks that it got no further than `stage` and prepared no
+    /// transport. The preparation gate is reached only after a save that
+    /// succeeded. Then lets the start go on. Answers why the start failed.
+    async fn refused_start(mut saving: Saving, stage: &str) -> (Startup, String) {
         assert_eq!(
             within(saving.answered).await.expect("the save answered"),
             None,
             "a transport was prepared after Stop"
+        );
+        assert_eq!(
+            *saving.startup.control.stage.lock().expect("stop stage"),
+            stage
         );
         saving.resume.send(()).expect("resume the supervisor");
         let error = within(saving.startup.wait_ready())
@@ -3849,15 +3859,25 @@ mod tests {
         (end, holder)
     }
 
-    /// R139: a Stop admitted while the startup save waits for the writer cuts
-    /// it off 10 s after T0. Behind an entered write, the control is a start
-    /// whose Stop does not reach the runtime: it saves the row after the same
-    /// wait.
+    /// R139: a startup save begun before Stop, which cannot run before the cut
+    /// 10 s after T0, is refused. Behind an entered write, the control is a
+    /// start whose Stop does not reach the runtime: it saves the row after the
+    /// same wait, and its preparation gate then refuses.
     #[tokio::test]
-    async fn a_startup_save_still_queued_at_the_cut_is_refused() {
-        for (sealed, stored, reason) in [
-            (true, "off:1", "SQLite writer is closed"),
-            (false, "on:2", "before transport preparation"),
+    async fn a_startup_save_begun_before_stop_is_refused_after_the_cut() {
+        for (sealed, stored, reason, stage) in [
+            (
+                true,
+                "off:1",
+                "SQLite writer is closed",
+                "the saved dispatch state",
+            ),
+            (
+                false,
+                "on:2",
+                "before transport preparation",
+                "peer transport preparation",
+            ),
         ] {
             let fixture = saved_off().await;
             let legacy_before = fixture.legacy_lock();
@@ -3868,7 +3888,7 @@ mod tests {
             sleep_until(admitted + PAST_CUT).await;
             fixture.assert_both_held(&legacy_before).await;
             end_write.send(()).expect("the write is still held");
-            let (mut startup, error) = refused_start(saving).await;
+            let (mut startup, error) = refused_start(saving, stage).await;
             assert!(error.contains(reason), "sealed {sealed}: {error}");
             assert_clean(within(startup.wait_stopped()).await);
             fixture.released().await;
@@ -3882,12 +3902,13 @@ mod tests {
             );
         }
 
-        // Another connection's write lock keeps the save retrying. It is given
-        // up at the cut, with that lock still held.
+        // Another connection's write lock keeps the save from running. It is
+        // given up with that lock still held. Nothing here observes a retry, or
+        // that the answer comes at the cut and not some time after it.
         let fixture = saved_off().await;
         let project = fixture.project.clone();
         let (keep, kept_lock) = oneshot::channel();
-        let mut saving = saving(&fixture, true, move |data| async move {
+        let saving = saving(&fixture, true, move |data| async move {
             let owner = build(project, data.clone(), false).await?;
             assert!(
                 keep.send(foreign_write_lock(data).await).is_ok(),
@@ -3899,13 +3920,8 @@ mod tests {
         save_reached(&saving.startup.control).await;
         let admitted = Instant::now();
         saving.startup.request_stop(admitted);
-        sleep_until(admitted + Duration::from_secs(9)).await;
-        assert!(
-            saving.answered.try_recv().is_err(),
-            "the save was given up before the cut"
-        );
         sleep_until(admitted + PAST_CUT).await;
-        let (mut startup, error) = refused_start(saving).await;
+        let (mut startup, error) = refused_start(saving, "the saved dispatch state").await;
         assert!(error.contains("SQLite writer is closed"), "{error}");
         end_lock.send(()).expect("the foreign lock is still held");
         holder.join().expect("the foreign writer ends");
@@ -3923,19 +3939,21 @@ mod tests {
         save_reached(&saving.startup.control).await;
         saving.startup.request_stop(Instant::now());
         end_write.send(()).expect("the write is still held");
-        let (mut startup, error) = refused_start(saving).await;
+        // The preparation gate is reached after Stop, and refuses.
+        let (mut startup, error) = refused_start(saving, "peer transport preparation").await;
         assert!(error.contains("before transport preparation"), "{error}");
         assert_clean(within(startup.wait_stopped()).await);
         fixture.released().await;
         assert_eq!(saved_row(&fixture).as_deref(), Some("on:2"));
     }
 
-    /// R139: a Stop whose startup save waits behind a write that has not ended
-    /// answers its caller at the bound. Both locks stay until that write ends,
-    /// and the save is then refused. The write held here was entered before the
-    /// save: nothing here holds the save's own callback or COMMIT.
+    /// R139: a Stop whose startup save has not answered, behind a write that
+    /// has not ended, answers its caller at the bound. Both locks stay until
+    /// that write ends, and the save is then refused. The write held here was
+    /// entered before the save was begun: nothing here holds the save's own
+    /// callback or COMMIT, or observes that the save was queued before Stop.
     #[tokio::test]
-    async fn a_startup_save_queued_behind_an_entered_write_outlives_the_reply_not_the_locks() {
+    async fn a_startup_save_unanswered_behind_an_entered_write_outlives_the_reply_not_the_locks() {
         let fixture = saved_off().await;
         let legacy_before = fixture.legacy_lock();
         let (mut saving, end_write) = saving_behind_a_write(&fixture, true);
@@ -3958,15 +3976,16 @@ mod tests {
         fixture.assert_both_held(&legacy_before).await;
 
         end_write.send(()).expect("the write is still held");
-        let (_startup, error) = refused_start(saving).await;
+        let (_startup, error) = refused_start(saving, "the saved dispatch state").await;
         assert!(error.contains("SQLite writer is closed"), "{error}");
         fixture.released().await;
         assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
     }
 
-    /// The runtime is sealed while the locked step is still to come and
-    /// `Accepted` is undecided, once, whatever admits the Stop. A handle stored
-    /// after T0 runs at once.
+    /// With its handle stored before T0, the runtime is sealed while the locked
+    /// step is still to come and `Accepted` is undecided, once, whatever admits
+    /// the Stop. A handle stored after T0 runs at once; there the locked step
+    /// has already run.
     #[tokio::test]
     async fn the_seal_comes_before_the_locked_step_and_accepted() {
         // `None` is a caller through the intake.
@@ -4016,7 +4035,11 @@ mod tests {
 
     /// The handle leaves its slot before the owner's stop: a Stop that comes
     /// while the owner settles finds no runtime to reach, so it cannot hold one
-    /// over the stop's proof that the directory is free.
+    /// over the stop's proof that the directory is free. The late caller
+    /// connects before any Stop, while nothing removes the socket, and sends
+    /// its Stop once the socket is gone. The intake's bound on a first frame
+    /// counts from that connection; past it the caller is refused and the proof
+    /// fails.
     #[tokio::test]
     async fn a_late_stop_caller_leaves_the_directory_free() {
         let fixture = Fixture::new();
@@ -4039,16 +4062,23 @@ mod tests {
             .await
             .expect("READY was published");
         within(entry).await.expect("read callback entered");
+        let mut stop = connect(&fixture, None).await;
         startup.request_stop(Instant::now());
         pending(startup.wait_stopped()).await;
         settlement_reached(&startup.control).await;
+        within(async {
+            while fixture.socket().try_exists().expect("the socket path") {
+                sleep(POLL).await;
+            }
+        })
+        .await;
 
         assert!(
             startup.control.seal.lock().expect("seal slot").is_none(),
             "a late Stop can still reach the runtime"
         );
         startup.request_stop(Instant::now());
-        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        send_hello(&mut stop, stop_hello(&fixture.config())).await;
         within(async {
             while startup.control.observers().later.receiver_count() == 0 {
                 sleep(POLL).await;
