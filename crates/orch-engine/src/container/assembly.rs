@@ -4650,6 +4650,7 @@ mod retention;
 mod saved_dispatch;
 pub(crate) mod saved_off;
 mod start_check;
+mod stop_seal;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
 mod sweep;
 mod timers;

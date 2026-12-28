@@ -20,6 +20,10 @@
 //! The built runtime decides this start's dispatch state (R44) before preparing
 //! a transport. READY carries the state and its reason. A state that cannot be
 //! read or saved fails the start.
+//!
+//! An admitted Stop seals the built runtime before the locked step, so the
+//! writer's cutoff counts from T0 also while that state is still being saved
+//! (R139).
 
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
@@ -65,6 +69,9 @@ const REPLY_BOUND: Duration = Duration::from_secs(1);
 const WIRE_BOUND: Duration = STOP_BOUND.saturating_add(REPLY_BOUND);
 
 type StopResult = std::result::Result<Option<NativeShutdown>, StopFailure>;
+
+/// The built runtime's synchronous seal, given T0. It keeps no runtime alive.
+type Seal = Box<dyn FnOnce(Instant) + Send>;
 
 #[derive(Debug, thiserror::Error)]
 enum StopFailure {
@@ -508,6 +515,9 @@ struct Observers {
 struct StopControl {
     controls: Arc<Controls>,
     control: Mutex<Control>,
+    /// Empty before the build has returned and once the seal has run. Taken
+    /// before the control mutex, never under it.
+    seal: Mutex<Option<Seal>>,
     ledger: Ledger,
     notified: Notify,
     stage: Mutex<&'static str>,
@@ -528,6 +538,7 @@ impl StopControl {
         Self {
             controls: Arc::new(Controls::new(|| Instant::now().into_std())),
             control: Mutex::default(),
+            seal: Mutex::default(),
             ledger: Ledger::default(),
             notified: Notify::new(),
             stage: Mutex::new("startup"),
@@ -566,10 +577,10 @@ impl StopControl {
     }
 
     /// The one step of every source of Stop: T0 without a lock, then the
-    /// waiters, then the locked step. Answers T0, which only the first call sets.
+    /// waiters, then the seal and the locked step. Answers T0, which only the
+    /// first call sets.
     fn admit(&self, at: Instant) -> Instant {
         self.publish_stop(at);
-        // The future 6.5 synchronous seal belongs before this locked step.
         self.lock_stop();
         self.after_stop();
         self.t0().expect("Stop was just published")
@@ -581,9 +592,42 @@ impl StopControl {
         self.notified.notify_waiters();
     }
 
-    /// The locked step of an admitted Stop. It does nothing before T0 and runs
-    /// once.
+    /// Keeps the built runtime's seal for the Stop, and runs it at once where
+    /// T0 was published during the build. It is stored before T0 is read, so no
+    /// Stop falls between the two.
+    fn hold_seal(&self, owner: &NativeRuntime) {
+        #[cfg(test)]
+        if self.hooks.unsealed.load(Ordering::SeqCst) {
+            return;
+        }
+        *self.seal.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Box::new(owner.stop_seal()));
+        self.seal_admitted();
+    }
+
+    /// The seal of an admitted Stop, run once, before the locked step and so
+    /// before `Accepted`. It runs under its slot's lock: whoever passes here has
+    /// a sealed runtime, and no other source of Stop still holds it when its
+    /// stop proves the directory free.
+    fn seal_admitted(&self) {
+        let Some(t0) = self.t0() else {
+            return;
+        };
+        let mut slot = self.seal.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(seal) = slot.take() {
+            #[cfg(test)]
+            {
+                let before = (self.lock().phase(), self.observers().decided);
+                self.hooks.seals.lock().expect("seal record").push(before);
+            }
+            seal(t0);
+        }
+    }
+
+    /// The locked step of an admitted Stop, after its seal. It does nothing
+    /// before T0 and runs once.
     fn lock_stop(&self) {
+        self.seal_admitted();
         self.book_step(|control, book, seen| control.lock_stop(book, &self.ledger, seen));
     }
 
@@ -775,6 +819,7 @@ impl StopAdmission for StopControl {
         self.publish_stop(Instant::now());
         // From T0, whoever published it, so a later caller gets no more time.
         let cutoff = self.t0().expect("Stop was just published") + WIRE_BOUND;
+        self.seal_admitted();
         // In one step with the locked stop: the caller is on its list before
         // `Accepted` can be decided. The first authorized Stop needs no place
         // to watch it.
@@ -812,6 +857,10 @@ type StartWrite = (
 #[cfg(test)]
 #[derive(Default)]
 struct Hooks {
+    /// Leaves the runtime's seal out of this start's Stop, as a control.
+    unsealed: AtomicBool,
+    /// At each seal that ran: the phase, and whether `Accepted` was decided.
+    seals: Mutex<Vec<(Phase, bool)>>,
     before_install: Mutex<Option<Pause>>,
     /// Between the activation and the use of the READY permit.
     before_ready: Mutex<Option<Pause>>,
@@ -1054,6 +1103,8 @@ where
     // Declared after `bound`, so an unwind drops it first.
     let mut composition = Composition::new(owner);
     composition.endpoint = bound.endpoint.clone();
+    // Ahead of the startup save, which a Stop has to be able to cut off.
+    control.hold_seal(composition.owner());
     control.reached("the saved dispatch state");
     control.look(&mut signals);
     let dispatch = if control.step(|_, seen| seen.fresh()) {
@@ -3666,5 +3717,360 @@ mod tests {
         assert_clean(within(startup.wait_stopped()).await);
         fixture.released().await;
         assert_eq!(saved_row(&fixture), None);
+    }
+
+    /// Past the writer's cutoff, which is 10 s after T0 (R139).
+    const PAST_CUT: Duration = Duration::from_millis(10_500);
+
+    /// A project that an earlier start left with dispatch saved as off.
+    async fn saved_off() -> Fixture {
+        let fixture = Fixture::with_legacy_lock_file();
+        dispatch_start(&fixture, caller(), Some(false))
+            .await
+            .expect("an earlier start");
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+        fixture
+    }
+
+    /// A start with `--dispatch on` that pauses once its save has answered,
+    /// before anything is installed.
+    struct Saving {
+        startup: Startup,
+        answered: oneshot::Receiver<Option<std::net::SocketAddr>>,
+        resume: oneshot::Sender<()>,
+        published: Arc<AtomicUsize>,
+    }
+
+    /// `build` leaves whatever the save then has to wait for. `sealed` false
+    /// keeps the runtime's seal out of the Stop.
+    fn saving<B, F>(fixture: &Fixture, sealed: bool, build: B) -> Saving
+    where
+        B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+        F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+    {
+        let control = Arc::new(StopControl::new());
+        control.hooks.unsealed.store(!sealed, Ordering::SeqCst);
+        let (arrive, answered) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *control.hooks.before_install.lock().expect("install hook") = Some((arrive, resumed));
+        let mut front = fixture.front();
+        front.dispatch = Some(true);
+        let published = Arc::new(AtomicUsize::new(0));
+        let count = published.clone();
+        let publish = move |_: StartupDispatch| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let startup = Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            publish,
+            build,
+        );
+        Saving {
+            startup,
+            answered,
+            resume,
+            published,
+        }
+    }
+
+    /// [`saving`], with the save queued behind a write that the build entered.
+    /// Answers the sender that lets that write end.
+    fn saving_behind_a_write(
+        fixture: &Fixture,
+        sealed: bool,
+    ) -> (Saving, std::sync::mpsc::Sender<()>) {
+        let (held, end_write) = held_write();
+        let project = fixture.project.clone();
+        let saving = saving(fixture, sealed, move |data| async move {
+            let owner = build(project, data, false).await?;
+            until_entered(owner.write(caller(), held.work), held.entered).await;
+            Ok(owner)
+        });
+        (saving, end_write)
+    }
+
+    /// The supervisor is at its startup save and has had time to hand it to
+    /// the writer.
+    async fn save_reached(control: &StopControl) {
+        within(async {
+            while *control.stage.lock().expect("stop stage") != "the saved dispatch state" {
+                sleep(POLL).await;
+            }
+        })
+        .await;
+        sleep(QUIET).await;
+    }
+
+    /// Waits for the save's answer, checks that no transport was prepared for
+    /// it, and lets the start go on. Answers why the start failed.
+    async fn refused_start(mut saving: Saving) -> (Startup, String) {
+        assert_eq!(
+            within(saving.answered).await.expect("the save answered"),
+            None,
+            "a transport was prepared after Stop"
+        );
+        saving.resume.send(()).expect("resume the supervisor");
+        let error = within(saving.startup.wait_ready())
+            .await
+            .expect_err("the start was stopped")
+            .to_string();
+        assert_eq!(
+            saving.published.load(Ordering::SeqCst),
+            0,
+            "READY after Stop"
+        );
+        (saving.startup, error)
+    }
+
+    /// Another connection's write transaction on the start's database, on a
+    /// thread of its own until the sender lets it go. That thread keeps the
+    /// directory until it ends.
+    async fn foreign_write_lock(
+        data: Arc<DataDir>,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (taken, lock_taken) = oneshot::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("a foreign writer");
+            connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            taken.send(()).expect("the build waits for the lock");
+            // A test that fails drops its sender, which ends the wait too.
+            let _ = ended.recv_timeout(STOP_BOUND + PROOF_BOUND);
+        });
+        lock_taken.await.expect("the write lock is taken");
+        (end, holder)
+    }
+
+    /// R139: a Stop admitted while the startup save waits for the writer cuts
+    /// it off 10 s after T0. Behind an entered write, the control is a start
+    /// whose Stop does not reach the runtime: it saves the row after the same
+    /// wait.
+    #[tokio::test]
+    async fn a_startup_save_still_queued_at_the_cut_is_refused() {
+        for (sealed, stored, reason) in [
+            (true, "off:1", "SQLite writer is closed"),
+            (false, "on:2", "before transport preparation"),
+        ] {
+            let fixture = saved_off().await;
+            let legacy_before = fixture.legacy_lock();
+            let (saving, end_write) = saving_behind_a_write(&fixture, sealed);
+            save_reached(&saving.startup.control).await;
+            let admitted = Instant::now();
+            saving.startup.request_stop(admitted);
+            sleep_until(admitted + PAST_CUT).await;
+            fixture.assert_both_held(&legacy_before).await;
+            end_write.send(()).expect("the write is still held");
+            let (mut startup, error) = refused_start(saving).await;
+            assert!(error.contains(reason), "sealed {sealed}: {error}");
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            assert_eq!(saved_row(&fixture).as_deref(), Some(stored));
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("no listener publication"),
+                "sealed {sealed}"
+            );
+        }
+
+        // Another connection's write lock keeps the save retrying. It is given
+        // up at the cut, with that lock still held.
+        let fixture = saved_off().await;
+        let project = fixture.project.clone();
+        let (keep, kept_lock) = oneshot::channel();
+        let mut saving = saving(&fixture, true, move |data| async move {
+            let owner = build(project, data.clone(), false).await?;
+            assert!(
+                keep.send(foreign_write_lock(data).await).is_ok(),
+                "the test keeps the lock"
+            );
+            Ok(owner)
+        });
+        let (end_lock, holder) = within(kept_lock).await.expect("the foreign lock");
+        save_reached(&saving.startup.control).await;
+        let admitted = Instant::now();
+        saving.startup.request_stop(admitted);
+        sleep_until(admitted + Duration::from_secs(9)).await;
+        assert!(
+            saving.answered.try_recv().is_err(),
+            "the save was given up before the cut"
+        );
+        sleep_until(admitted + PAST_CUT).await;
+        let (mut startup, error) = refused_start(saving).await;
+        assert!(error.contains("SQLite writer is closed"), "{error}");
+        end_lock.send(()).expect("the foreign lock is still held");
+        holder.join().expect("the foreign writer ends");
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+    }
+
+    /// R139: a save that settles before the cut is kept. The start still
+    /// prepares no transport and publishes no READY.
+    #[tokio::test]
+    async fn a_startup_save_that_settles_before_the_cut_is_kept() {
+        let fixture = saved_off().await;
+        let (saving, end_write) = saving_behind_a_write(&fixture, true);
+        save_reached(&saving.startup.control).await;
+        saving.startup.request_stop(Instant::now());
+        end_write.send(()).expect("the write is still held");
+        let (mut startup, error) = refused_start(saving).await;
+        assert!(error.contains("before transport preparation"), "{error}");
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("on:2"));
+    }
+
+    /// R139: a Stop whose startup save waits behind a write that has not ended
+    /// answers its caller at the bound. Both locks stay until that write ends,
+    /// and the save is then refused. The write held here was entered before the
+    /// save: nothing here holds the save's own callback or COMMIT.
+    #[tokio::test]
+    async fn a_startup_save_queued_behind_an_entered_write_outlives_the_reply_not_the_locks() {
+        let fixture = saved_off().await;
+        let legacy_before = fixture.legacy_lock();
+        let (mut saving, end_write) = saving_behind_a_write(&fixture, true);
+        save_reached(&saving.startup.control).await;
+
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+        let t0 = saving.startup.control.t0().expect("the Stop was admitted");
+        assert_stop_failed(reply_within(&mut stop, STOP_BOUND + PROOF_BOUND).await);
+        assert!(t0.elapsed() >= STOP_BOUND, "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < STOP_BOUND + REPLY_BOUND,
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(matches!(
+            within(saving.startup.wait_stopped()).await,
+            Err(StopFailure::Incomplete("the saved dispatch state"))
+        ));
+        fixture.assert_both_held(&legacy_before).await;
+
+        end_write.send(()).expect("the write is still held");
+        let (_startup, error) = refused_start(saving).await;
+        assert!(error.contains("SQLite writer is closed"), "{error}");
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+    }
+
+    /// The runtime is sealed while the locked step is still to come and
+    /// `Accepted` is undecided, once, whatever admits the Stop. A handle stored
+    /// after T0 runs at once.
+    #[tokio::test]
+    async fn the_seal_comes_before_the_locked_step_and_accepted() {
+        // `None` is a caller through the intake.
+        for source in SOURCES.map(Some).into_iter().chain([None]) {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let start = watched(&fixture, move |data| build(project, data, false));
+            let mut startup = start.startup;
+            within(startup.wait_ready())
+                .await
+                .expect("READY was published");
+            let control = startup.control.clone();
+            assert!(control.hooks.seals.lock().expect("seal record").is_empty());
+            match source {
+                Some(source) => {
+                    let (driver, _waiter) = raise(source, startup, &start.signal);
+                    assert_clean(&joined(driver).await);
+                }
+                None => {
+                    let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+                    assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+                    assert_eq!(stop_state(&mut stop).await, Some(StopState::Completed));
+                    assert_clean(within(startup.wait_stopped()).await);
+                }
+            }
+            // One, also where the drop of `_waiter` was a second Stop.
+            assert_eq!(
+                *control.hooks.seals.lock().expect("seal record"),
+                [(ControlPhase::Ready, false)],
+                "{source:?}"
+            );
+            fixture.released().await;
+        }
+
+        let fixture = Fixture::new();
+        let data = Arc::new(fixture.locks().data);
+        let owner = build(fixture.project.clone(), data, false)
+            .await
+            .expect("build fixture owner");
+        let control = StopControl::new();
+        control.admit(Instant::now());
+        assert!(control.hooks.seals.lock().expect("seal record").is_empty());
+        control.hold_seal(&owner);
+        assert_eq!(control.hooks.seals.lock().expect("seal record").len(), 1);
+        assert!(control.seal.lock().expect("seal slot").is_none());
+    }
+
+    /// The handle leaves its slot before the owner's stop: a Stop that comes
+    /// while the owner settles finds no runtime to reach, so it cannot hold one
+    /// over the stop's proof that the directory is free.
+    #[tokio::test]
+    async fn a_late_stop_caller_leaves_the_directory_free() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (entered, entry) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let start = watched(&fixture, move |data| async move {
+            let owner = build(project, data, false).await?;
+            // Holds the owner's settlement.
+            drop(owner.read(caller(), move |_| {
+                Box::pin(async move {
+                    entered.send(()).expect("witness owner read");
+                    resume.await.expect("release owner read");
+                })
+            }));
+            Ok(owner)
+        });
+        let mut startup = start.startup;
+        within(startup.wait_ready())
+            .await
+            .expect("READY was published");
+        within(entry).await.expect("read callback entered");
+        startup.request_stop(Instant::now());
+        pending(startup.wait_stopped()).await;
+        settlement_reached(&startup.control).await;
+
+        assert!(
+            startup.control.seal.lock().expect("seal slot").is_none(),
+            "a late Stop can still reach the runtime"
+        );
+        startup.request_stop(Instant::now());
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        within(async {
+            while startup.control.observers().later.receiver_count() == 0 {
+                sleep(POLL).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            startup
+                .control
+                .hooks
+                .seals
+                .lock()
+                .expect("seal record")
+                .len(),
+            1
+        );
+
+        release
+            .send(())
+            .expect("owner still holds the read callback");
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Completed));
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
     }
 }
