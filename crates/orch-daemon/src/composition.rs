@@ -4033,13 +4033,12 @@ mod tests {
         assert!(control.seal.lock().expect("seal slot").is_none());
     }
 
-    /// The handle leaves its slot before the owner's stop: a Stop that comes
+    /// The handle leaves its slot before the owner's stop: a Stop admitted
     /// while the owner settles finds no runtime to reach, so it cannot hold one
-    /// over the stop's proof that the directory is free. The late caller
-    /// connects before any Stop, while nothing removes the socket, and sends
-    /// its Stop once the socket is gone. The intake's bound on a first frame
-    /// counts from that connection; past it the caller is refused and the proof
-    /// fails.
+    /// over the stop's proof that the directory is free. The late caller's
+    /// frame arrives before any Stop, and the intake is held between reading it
+    /// and claiming it until the socket is gone. So its Stop is admitted late,
+    /// and the intake's time limit on a first frame has been met by then.
     #[tokio::test]
     async fn a_late_stop_caller_leaves_the_directory_free() {
         let fixture = Fixture::new();
@@ -4062,7 +4061,19 @@ mod tests {
             .await
             .expect("READY was published");
         within(entry).await.expect("read callback entered");
-        let mut stop = connect(&fixture, None).await;
+        let (frame_read, claim) = startup
+            .control
+            .intake
+            .get()
+            .and_then(Weak::upgrade)
+            .expect("the intake of this start")
+            .pause_before_next_claim();
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        within(frame_read).await.expect("the whole frame was read");
+        assert!(
+            startup.control.t0().is_none(),
+            "the caller's Stop was admitted before the owner's"
+        );
         startup.request_stop(Instant::now());
         pending(startup.wait_stopped()).await;
         settlement_reached(&startup.control).await;
@@ -4078,7 +4089,12 @@ mod tests {
             "a late Stop can still reach the runtime"
         );
         startup.request_stop(Instant::now());
-        send_hello(&mut stop, stop_hello(&fixture.config())).await;
+        assert_eq!(
+            startup.control.observers().later.receiver_count(),
+            0,
+            "the caller was admitted while its frame was held"
+        );
+        claim.send(()).expect("the intake holds the frame");
         within(async {
             while startup.control.observers().later.receiver_count() == 0 {
                 sleep(POLL).await;
