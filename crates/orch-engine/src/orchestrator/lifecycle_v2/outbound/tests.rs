@@ -894,50 +894,89 @@ async fn e709_pin_refusal_releases_the_claiming_mark_and_settles_the_admitted_se
 
 #[tokio::test]
 async fn e709_stop_after_admission_keeps_the_committed_claim_without_submit() {
-    use joined_controls::{Certainty, LineEnd, Row};
+    use joined_controls::{Book, Certainty, DRAIN_BOUND, LineEnd, Row};
+    use std::time::{Duration, Instant};
 
-    let f = fixture().await;
-    let task = f.seed("tsk_e709", |_| {}).await;
-    let (controls, now) = e709_controls();
-    let launch = Arc::new(
-        Launch::open(controls.clone(), Origin::Owner, Row::Off).expect("owner launch while Off"),
-    );
-    let input = f.input(&task, "run_e709", "e709-stop");
-    let stop = controls.clone();
-    let phase = e709_claim(
-        &f,
-        launch.clone(),
-        Box::new(move |u, session| {
-            let claim = reserve_remote_start(u, session, input)?;
-            assert!(matches!(claim, Claimed::Created(_)));
-            assert!(stop.fences().publish_stop(now));
-            Ok(claim)
-        }),
-    )
-    .wait()
-    .await
-    .expect("peer result");
-    assert!(
-        matches!(phase.as_ref(), Err(runtime::Error::Unsent { lease, .. }) if lease.run == "run_e709"),
-        "{phase:?}"
-    );
-    assert_eq!(f.link.calls(), ["pin:run_e709"]);
-    let durable = f.durable().await;
-    assert!(
-        matches!(durable.reservations.as_slice(), [PeerDiscovery::Uncertain(row)] if row.execution_key == "run_e709")
-    );
-    assert!(matches!(f.key("e709-stop").await, KeyCheck::Replay(run) if run == "run_e709"));
-    let sample = launch.release();
-    assert_eq!(sample.certainty(Certainty::NotExecuted), Certainty::Unknown);
-    assert!(
-        sample.runs.is_empty(),
-        "Stop samples the effect before settlement"
-    );
-    assert_eq!(
-        controls.step(|book, seen| book.lines(false, seen)).seats,
-        Some(LineEnd::Done)
-    );
-    f.runs.shutdown().await;
+    for (elapsed, at_cut) in [
+        (DRAIN_BOUND - Duration::from_millis(1), false),
+        (DRAIN_BOUND, true),
+    ] {
+        let f = fixture().await;
+        let task = f.seed("tsk_e709", |_| {}).await;
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0));
+        let read_clock = clock.clone();
+        let controls = Arc::new(joined_controls::Controls::new(move || {
+            *read_clock.lock().expect("read the Stop test clock")
+        }));
+        controls.step(Book::activate);
+        let launch = Arc::new(
+            Launch::open(controls.clone(), Origin::Owner, Row::Off)
+                .expect("owner launch while Off"),
+        );
+        let input = f.input(&task, "run_e709", "e709-stop");
+        let stop = controls.clone();
+        let phase = e709_claim(
+            &f,
+            launch.clone(),
+            Box::new(move |u, session| {
+                let claim = reserve_remote_start(u, session, input)?;
+                assert!(matches!(claim, Claimed::Created(_)));
+                assert!(stop.fences().publish_stop(t0));
+                // Settlement and both Submit permissions see the same time.
+                *clock.lock().expect("advance the Stop test clock") = t0 + elapsed;
+                Ok(claim)
+            }),
+        )
+        .wait()
+        .await
+        .expect("peer result");
+
+        let (lease, seat) = if at_cut {
+            let Err(runtime::Error::Unsent { lease, reason }) = phase.as_ref() else {
+                panic!("expected Unsent at the cut: {phase:?}");
+            };
+            assert_eq!(reason, "the start's second permission was refused");
+            assert_eq!(f.link.calls(), ["pin:run_e709"]);
+            assert!(f.link.sent.lock().expect("accepted Submits").is_empty());
+            assert_eq!(
+                runtime::test_support::retained(&f.runs, ALIAS, "run_e709"),
+                (false, true, false)
+            );
+            // An open seat has no Book line at the cut and is reported as missed.
+            (lease.as_ref(), None)
+        } else {
+            let made = created(&phase);
+            assert_eq!(f.link.calls(), ["pin:run_e709", "submit:run_e709"]);
+            let sent = f.link.sent.lock().expect("accepted Submits");
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].exec_key, "run_e709");
+            assert_eq!(
+                runtime::test_support::retained(&f.runs, ALIAS, "run_e709"),
+                (true, true, false)
+            );
+            (&made.lease, Some(LineEnd::Done))
+        };
+        assert_eq!(lease.run, "run_e709");
+        let durable = f.durable().await;
+        assert_eq!(durable.leases.as_slice(), std::slice::from_ref(lease));
+        assert!(matches!(
+            durable.reservations.as_slice(),
+            [PeerDiscovery::Uncertain(row)] if row.execution_key == "run_e709" && &row.lease == lease
+        ));
+        assert!(matches!(f.key("e709-stop").await, KeyCheck::Replay(run) if run == "run_e709"));
+        let sample = launch.release();
+        assert_eq!(sample.certainty(Certainty::NotExecuted), Certainty::Unknown);
+        assert!(
+            sample.runs.is_empty(),
+            "Stop samples the effect before settlement"
+        );
+        assert_eq!(
+            controls.step(|book, seen| book.lines(false, seen)).seats,
+            seat
+        );
+        f.runs.shutdown().await;
+    }
 }
 
 #[tokio::test]
