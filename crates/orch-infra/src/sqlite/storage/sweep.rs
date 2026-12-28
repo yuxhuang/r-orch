@@ -1,12 +1,14 @@
-//! The two storage steps of the inactive `blobs.sweep` job (R60): a page of
-//! retirements and the removal of temporaries. Nothing here performs a
-//! `blob.delete` intent or unlinks a registered object.
+//! The storage steps of the inactive `blobs.sweep` job (R60): adopting the
+//! objects that no project registers, a page of retirements and the removal of
+//! temporaries. Nothing here performs a `blob.delete` intent or unlinks a
+//! published object.
 
 use std::time::{Duration, SystemTime};
 
 use super::*;
-use crate::blob::{BlobHash, TemporarySweep};
+use crate::blob::{BlobAdoption, BlobAdoptionPass, BlobError, BlobHash, TemporarySweep};
 use crate::sqlite::DeletionExclusion;
+use crate::sqlite::blob_delete::orphans::{RegistrationCheck, adopt};
 use crate::sqlite::blob_delete::sweep::{Retirement, retire};
 
 /// What one retirement page did.
@@ -69,6 +71,84 @@ impl SqliteStorage {
         }
     }
 
+    /// One step of adopting the objects that no project registers (issue 391): one listing
+    /// page of at most 128 entries, or one candidate. Only an owner may submit it. Call it
+    /// with the same `pass` until it answers [`BlobAdoption::Complete`]; an error leaves the
+    /// pass where it can go on.
+    ///
+    /// An adopted object gets a registration in the caller's project and nothing else.
+    /// [`Self::retire_blob_page`] ages it from there, so its seven unnamed days survive
+    /// other writes and a restart. A caller that stops waiting leaves a step that has
+    /// started to run to its end.
+    pub async fn adopt_blob_step(
+        &self,
+        caller: Caller,
+        pass: &mut BlobAdoptionPass,
+        now_ms: i64,
+    ) -> store::Result<BlobAdoption> {
+        super::outbound::owner(&caller)?;
+        let now = wall_clock(now_ms)?;
+        port(self.owner.shared.available())?;
+        let disk = self.owner.shared.disk.clone();
+        if let Some(hash) = pass.candidates.pop_front() {
+            let writer = self.owner.writer.clone();
+            let adopted =
+                tokio::task::spawn_blocking(move || adopt(&writer, disk, caller, hash, now_ms))
+                    .await
+                    .map_err(|_| backend("the blob adoption worker failed"))?;
+            return Ok(BlobAdoption::Object(port(adopted)?));
+        }
+        // The page stays in the pass until its registrations are read, so that a refused
+        // read does not lose it.
+        let page = match &pass.listed {
+            Some(page) => page.clone(),
+            None => {
+                let scan = pass.scan.take();
+                let (scan, page) = tokio::task::spawn_blocking(move || {
+                    let mut scan = match scan {
+                        Some(scan) => scan,
+                        None => disk.scan_orphan_objects(now)?,
+                    };
+                    let page = scan.page();
+                    Ok::<_, BlobError>((scan, page))
+                })
+                .await
+                .map_err(|_| backend("the blob listing worker failed"))?
+                .map_err(|_| backend("listing the blob objects failed"))?;
+                let Some(page) = page else {
+                    return Ok(BlobAdoption::Complete {
+                        partial: std::mem::take(&mut pass.partial),
+                    });
+                };
+                pass.scan = Some(scan);
+                pass.partial |= page.coverage_gap;
+                pass.listed.insert(page).clone()
+            }
+        };
+        let aged = page.aged.clone();
+        let unregistered = self
+            .read_settled(caller, move |view| {
+                let mut check = RegistrationCheck::new(view.tx, aged);
+                loop {
+                    if let Some(unregistered) = check.step()? {
+                        return Ok(unregistered);
+                    }
+                }
+            })
+            .await?;
+        pass.listed = None;
+        let answer = BlobAdoption::Page {
+            candidates: unregistered.len(),
+            registered: page.aged.len() - unregistered.len(),
+            recent: page.recent,
+            unknown: page.unknown,
+            missing: page.missing,
+            errors: page.errors,
+        };
+        pass.candidates = unregistered.into();
+        Ok(answer)
+    }
+
     pub(in crate::sqlite) fn blob_maintenance_writer(&self) -> &WriterHandle {
         &self.owner.writer
     }
@@ -91,10 +171,7 @@ impl SqliteStorage {
         now_ms: i64,
     ) -> store::Result<TemporarySweep> {
         port(self.owner.shared.available())?;
-        let now = u64::try_from(now_ms)
-            .ok()
-            .and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
-            .ok_or(StoreError::Unrepresentable)?;
+        let now = wall_clock(now_ms)?;
         let owner = self.owner.clone();
         tokio::task::spawn_blocking(move || {
             port(owner.shared.available())?;
@@ -114,6 +191,13 @@ impl SqliteStorage {
         .await
         .map_err(|_| backend("the blob temporaries worker failed"))?
     }
+}
+
+fn wall_clock(now_ms: i64) -> store::Result<SystemTime> {
+    u64::try_from(now_ms)
+        .ok()
+        .and_then(|ms| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+        .ok_or(StoreError::Unrepresentable)
 }
 
 #[cfg(test)]
@@ -206,6 +290,27 @@ mod tests {
             matches!(refused, Err(StoreError::InvalidPage(_))),
             "{refused:?}"
         );
+        for (principal, now_ms) in [
+            (
+                Principal::Worker {
+                    identity: "worker".into(),
+                },
+                DAY,
+            ),
+            (owner().principal, -1),
+        ] {
+            let caller = Caller {
+                principal,
+                ..owner()
+            };
+            let refused = storage
+                .adopt_blob_step(caller, &mut BlobAdoptionPass::default(), now_ms)
+                .await;
+            assert!(
+                matches!(refused, Err(StoreError::Unrepresentable)),
+                "{refused:?}"
+            );
+        }
         assert_eq!(mark(&data), None);
         assert_eq!(
             page(&storage).await.unwrap(),
@@ -264,6 +369,10 @@ mod tests {
                 "storage_unavailable"
             };
             assert_eq!(page(&storage).await.unwrap_err().to_string(), expected);
+            let adoption = storage
+                .adopt_blob_step(owner(), &mut BlobAdoptionPass::default(), DAY)
+                .await;
+            assert_eq!(adoption.unwrap_err().to_string(), expected);
             let temporaries = storage
                 .clear_blob_temporaries(DeletionExclusion::default(), LATER)
                 .await;

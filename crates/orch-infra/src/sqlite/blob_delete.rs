@@ -30,6 +30,10 @@
 //! The performer keeps the file wherever it cannot be sure. Its naming check has a budget of
 //! rows and bytes, and [`DiskBlobStore::remove`](crate::blob::DiskBlobStore::remove) takes
 //! only a file whose bytes are still those of its name.
+//!
+//! A file that no project registers (issue 391) has no second way out. [`orphans`] registers
+//! it, after the same naming check, as the publisher that was lost would have, and from there
+//! the sweep's seven days, its retirement and this performer apply to it as to any other.
 
 #[allow(
     dead_code,
@@ -37,11 +41,7 @@
 )]
 pub(super) mod sweep;
 
-#[allow(
-    dead_code,
-    reason = "final-object reconciliation is inactive until issue 135 integration"
-)]
-mod orphans;
+pub(super) mod orphans;
 
 use std::io;
 use std::os::fd::OwnedFd;

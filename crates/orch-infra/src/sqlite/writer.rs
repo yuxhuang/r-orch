@@ -1305,6 +1305,23 @@ impl WriterHandle {
         state.custody.is_some()
     }
 
+    /// Observe admission while the test holds the worker inside another job.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::sqlite) fn wait_for_queued_lane_for_test(
+        &self,
+        lane: Lane,
+        timeout: Duration,
+    ) -> bool {
+        let shared = &self.admission.shared;
+        let queued = |state: &State| state.queue.entries.iter().any(|entry| entry.lane == lane);
+        let state = shared.state.lock().expect("lock test writer queue");
+        let (state, _) = shared
+            .available
+            .wait_timeout_while(state, timeout, |state| state.accepting && !queued(state))
+            .expect("observe test writer admission");
+        queued(&state)
+    }
+
     /// The state this writer shares. A callback captures a clone to report what it catches.
     pub fn failure_state(&self) -> FailureState {
         self.state.clone()
