@@ -108,6 +108,7 @@ fn ignores_wrong_shards_links_special_names_and_keeps_advancing() {
     }
     let other = "f".repeat(64);
     fs::write(shard.join(&other), b"wrong shard").expect("create mismatched object name");
+    File::set_modified(&File::open(shard.join(&other)).expect("open"), written()).expect("age");
     let held_hash = f.put(b"linked object");
     let held_path = f.path(held_hash);
     fs::hard_link(&held_path, f.temp.path().join("alias")).expect("create second link");
