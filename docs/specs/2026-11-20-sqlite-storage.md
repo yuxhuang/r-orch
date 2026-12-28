@@ -8500,7 +8500,8 @@ task column before the dispatcher PR.
 | Operations | Owner | Worker | Task |
 |---|---|---|---|
 | Reads of the caller's project in the 1.0 catalogue; `subscribe`, `unsubscribe`, `request.cancel` | allow | deny | allow |
-| `task.create`, `message.send`, `message.broadcast`, `message.mark_read`, `context.set` | allow | deny | allow; the row is stamped with the task's run |
+| `task.create` | allow subject to mode and transport; ordinary sources require the authenticated local owner | deny | allow plain create and stamp the row with the task's run; attachments remain subject to their custody rules and ordinary sources are denied |
+| `message.send`, `message.broadcast`, `message.mark_read`, `context.set` | allow | deny | allow; the row is stamped with the task's run |
 | Every other mutate operation of the 1.0 catalogue | allow | deny | deny |
 | Destructive operations | allow, when the session mode allows them | deny | deny |
 | `dispatch.*`, `daemon.stop`, `transfer.*` | allow | deny | deny |
@@ -8510,7 +8511,10 @@ task column before the dispatcher PR.
 | Anything bound to a lease with an older epoch | deny | deny | deny |
 
 Session modes (`read_only`, `allow_destructive`) and the MCP allowlist of 1.0 still narrow the owner column.
-The new operations are in no MCP allowlist.
+The new operations are in no MCP allowlist. The request-sensitive owner check for ordinary sources
+on create and applicable append follows [the attachment rules](#ordinary-task-attachments-at-the-sqlite-switch).
+It uses the authenticated session under AP3. Existing read admission and recognized session
+restrictions still apply.
 
 ## Import rules
 
@@ -11329,6 +11333,92 @@ recorded check proves it. The owner approved the first two rows (AP1); the check
 for `terminal` is not one of those two: it is the lead's bounded grant for the run format (task tsk_-Csmo1N), one
 initializer in a test, and it needs the owner's approval only if the owner reads decision 15 as forbidding it.
 
+## Ordinary task attachments at the SQLite switch
+
+This requirement supplements R59. The existing local owner CLI and MCP source arguments remain
+available at the switch. The CLI resolves relative `task add --attach` entries against its working
+directory. MCP `task_add` resolves them against the selected project root, even when MCP runs
+elsewhere. Absolute entries pass through, empty entries are dropped, and order is preserved. MCP
+refuses the whole call if a relative entry cannot be represented under its existing UTF-8 path
+rule. The daemon refuses relative source paths on the wire.
+
+The served authorization boundary shall authenticate the session and apply project, mode and
+transport restrictions before attachment key lookup, writer access or source access. Only an
+authenticated local owner may use ordinary sources in create or applicable append. A task-bound
+principal is refused even with a valid lease and owner-like attribution. Worker principals and
+unauthenticated or mismatched sessions are refused. Caller-kind and attribution supplied by a client
+may narrow a route but confer no authority. AP3 classifies normal same-UID sessions with general
+owner-socket access as owner in 1.1. The task and worker principals at this stage are synthetic.
+Recognized session restrictions still apply. Distinguishing a same-UID process with general owner
+access as a separate task would require a separate decision. MCP ordinary sources stay within
+`task_add` and its existing restrictions on clipboard and append. Plain authorized task creation and
+existing authorized attachment reads retain their admission rules.
+
+After authorization, keyed preflight may derive the key from wire data and sample free space. A
+matching replay returns the recorded result or reports that the change committed without a retained
+body. Require both replay outcomes to work after source removal and below the disk floor, with zero
+source I/O and zero new publication. A changed body is refused with the same zero-I/O and
+zero-publication requirements. Both replay outcomes and the mismatch refusal precede any ordinary
+source lookup, metadata inspection, canonicalization or open, any ticket consumption, and any
+new-work-only refusal. Serialize in-flight attempts for the same key in the existing replay domain
+before source access. Repeat preflight when
+the next attempt takes over. Only new work that passes admission, including disk-floor and
+cancellation checks, may access sources. Retain the final same-transaction caller, key and applicable
+revision checks.
+
+Keep the daemon's held data root, including its staging and transfer areas, protected by directory
+identity. Determine regular-file type and prove exclusion from that root on the same object that
+supplies the bytes. The design shall document how the proof holds if the final name or any ancestor
+changes during validation. Cover direct paths, normalized paths, ancestor and final symlinks,
+hard-link aliases, bind or mount aliases, and magic links. Refuse before byte reads when provenance
+or identity cannot be established, including ambiguous multiply linked files, unprovable mount
+boundaries and unclassifiable resolution. A canonical path or string prefix alone cannot prove
+exclusion. Keep R102 in force. An eligible symlink to an ordinary file may be used once the target
+meets these checks. Determine type before opening a special device for I/O and prevent FIFO waits
+even during replacement. Keep the legacy missing-file, directory and FIFO diagnostics and exit 2,
+including the five-second FIFO proof with no writer.
+
+Clipboard staging remains a separate PNG transfer flow with held scratch handles, existing purpose
+and limits, and lookup keyed by the issuing session. Reserve the ticket namespace using daemon-owned
+staging state. A spelling in that namespace stays on the ticket route even if the entry is absent,
+foreign, stale or already consumed. Classification cannot rely on a suffix, the file contents or a
+successful lookup. Protected staging or transfer aliases cannot enter the ordinary route. Refuse
+mixed or ambiguous lists as a unit. After proved commit, remove the consumed staged file. After
+rollback or unknown settlement, retain it until session end under the existing custody rules.
+Generate random pasted-image names, create exclusively and preserve existing attachments on
+collision and across restart. Keep existing transfer expiry and staged-image custody. This rule
+adds no separate staged-image expiry.
+
+Allow any bytes in an ordinary file from zero through 64 MiB (67,108,864 bytes), inclusive. Read to
+EOF with a bound on actual bytes. Allow up to 256 MiB (268,435,456 bytes) per request.
+Count each file in full before deduplication. Check both limits against sizes at opening and
+independently against bytes actually read. Refuse the entire request on either overrun, including
+growth during a read. The error names both limits, 64 MiB per file and 256 MiB per request. Ordinary-file admission must support this range independently of the
+existing retained batch restrictions. Publish one file at a time without retaining combined
+contents in memory. Keep disk-floor, cancellation and capacity
+controls effective during publication. The existing 64-entry wire bound also applies.
+
+Preserve supplied basename spelling and order. Refuse duplicate basenames under Unicode lowercase
+comparison with the legacy diagnostics, including both supplied paths. Append must check prior names
+including durable references outside the task projection. Keep revision and name checks race-safe
+through settlement. CLI `task update` continues to expose attachments as read-only.
+
+Publish bytes before the task write and hold them under the existing deletion and object exclusion
+until final settlement. One transaction commits the task and revision, ordered names, blob
+registrations, attachment references and successful key result. A proved refusal leaves prior
+fields, revision, names, references, bytes and key outcome intact and creates no visible task or
+attachment reference. Sweep only newly unnamed objects and preserve committed or deduplicated
+objects that remain referenced. Reconcile unknown settlement under the existing rules.
+
+Provide one documented CLI command over `task.attachment.read` for exact bytes of both newly attached
+and imported files, using a task ID and one filename. Keep existing project and principal checks,
+single-component validation, storage charge, length and hash checks, and chunked replies. Prove that
+new and supported imported basenames are addressable by the existing 256-byte filename field and
+that the maximum-size result fits the client's 96 MiB reconstruction limit. Reads use the retained
+objects without legacy file fallback. This design requires no new public operation, protocol or
+wire shape, schema, migration, upload path or permission. Return any such need for a separate
+decision. R94 still excludes uploads.
+
 ## Non-goals
 
 Everything in X. Also: scheduled backups; a paged dashboard (the TUI and `orch web` still fetch every page);
@@ -11344,7 +11434,11 @@ latency as a condition of anything, performance tuning, and the event fallback.
 - The frozen handshake, the stop intent, the no-daemon contract and exit 7 of ADR 0012 are unchanged.
 - CLI and `--json` output shapes of 1.0 commands are unchanged apart from the added `revision` field (R48,
   R49). The peer protocol is unchanged.
-- 1.1 is a breaking release for stored state only: one import per project.
+- 1.1 requires a one-way import for each project. Ordinary task attachments stay available to local
+  owners through the existing CLI and MCP path arguments. The daemon refuses protected data-directory
+  sources and limits new ordinary attachments to 64 MiB per file and 256 MiB per request
+  before deduplication. The documented task attachment read command
+  retrieves both new and imported bytes through the joined daemon.
 - "64 KB" in B7 is read as 64 KiB (65,536 bytes) everywhere in this spec.
 
 Security checklist:
