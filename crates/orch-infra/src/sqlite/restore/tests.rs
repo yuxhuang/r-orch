@@ -572,8 +572,8 @@ fn run_of(record: &mut Record) -> &mut Run {
     run
 }
 
-/// The backup's entities with exactly R100's closure applied.
-fn closed(mut held: [Held; 2]) -> [Held; 2] {
+/// The backup's entities with each run ended and its lease gone.
+fn runs_ended(mut held: [Held; 2]) -> [Held; 2] {
     let at = iso_from_epoch_ms(NOW);
     for project in &mut held {
         project.leases = 0;
@@ -584,6 +584,13 @@ fn closed(mut held: [Held; 2]) -> [Held; 2] {
         run.error_kind = None;
         project.run.revision = project.run.revision.next().unwrap();
     }
+    held
+}
+
+/// The backup's entities with exactly R100's closure applied.
+fn closed(held: [Held; 2]) -> [Held; 2] {
+    let at = iso_from_epoch_ms(NOW);
+    let mut held = runs_ended(held);
     // Only `p` still owns its run.
     let owned = &mut held[0];
     let (Entity::Task(task), Entity::Agent(agent)) =
@@ -1569,5 +1576,185 @@ async fn a_wrong_history_or_version_is_refused() {
         assert!(message.contains(&reason), "{message}");
         assert!(!fixture.root().join(SCRATCH).exists());
         fixture.assert_refused(&before, result);
+    }
+}
+
+/// What a restore writes of the leased task, its retry row and its agent.
+#[derive(Clone, Copy)]
+enum Transfer {
+    /// Proven: the task waits for its new assignee and the old agent is idle.
+    Freed,
+    /// Not proven: cancelled, with its agent idle.
+    Cancelled,
+    /// Not proven: cancelled, with its agent left as it is.
+    CancelledAgentKept,
+    /// The task is not in progress: only the run and the lease end.
+    RunOnly,
+    /// No lease: nothing is written.
+    Untouched,
+}
+
+/// Arrange project `p` for one case, under the names of the engine's D1 cases.
+fn transfer_case(
+    case: &'static str,
+) -> impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send + 'static {
+    move |u| {
+        let mut replacement = make_agent();
+        replacement.id = "replacement".into();
+        replacement.name = "Replacement".into();
+        u.create(Entity::Agent(Box::new(replacement)))?;
+        if case == "ambiguous" {
+            let mut namesake = make_agent();
+            namesake.id = "namesake".into();
+            namesake.name = "Replacement".into();
+            u.create(Entity::Agent(Box::new(namesake)))?;
+        }
+        let row = u.get(EntityKind::Task, "tsk_test1")?.expect("the task");
+        let Entity::Task(mut task) = row.entity else {
+            panic!("expected task");
+        };
+        task.title = "edited while the run held it".into();
+        task.attempts = if case == "attempt-mismatch" { 2 } else { 1 };
+        task.assignee = match case {
+            "by-name" | "ambiguous" => Some("Replacement".into()),
+            // The original agent's name.
+            "alias" => Some("TestAgent".into()),
+            "absent" => None,
+            "pair-absent" => Some("agt_test1".into()),
+            "unresolved" => Some("nobody".into()),
+            _ => Some("replacement".into()),
+        };
+        match case {
+            "terminal" => task.status = TaskStatus::Done,
+            "cancelled" => task.status = TaskStatus::Cancelled,
+            _ => {}
+        }
+        u.update(Entity::Task(task), row.revision)?;
+        if case.ends_with("pair-absent") {
+            let row = u.get(EntityKind::Agent, "agt_test1")?.expect("the agent");
+            let Entity::Agent(mut agent) = row.entity else {
+                panic!("expected agent");
+            };
+            agent.current_task = None;
+            u.update(Entity::Agent(agent), row.revision)?;
+        }
+        if case == "newer-claim" {
+            // The port grants one lease to an agent, so the old one stands
+            // aside while the newer claim is made.
+            let old = u.get_lease("tsk_test1")?.expect("the lease");
+            u.release_lease(&old.task, &old.lineage, old.epoch)?;
+            let mut newer = leased_task(TaskStatus::InProgress);
+            newer.id = "tsk_newer".into();
+            u.create(Entity::Task(Box::new(newer)))?;
+            let mut run = make_run();
+            run.id = "run_newer".into();
+            run.task_id = "tsk_newer".into();
+            let claimed = u.allocate_claimed_run(run, 0)?;
+            assert!(matches!(claimed, ClaimedRunOutcome::Granted { .. }));
+        }
+        Ok(())
+    }
+}
+
+/// Rows that no closure writes: the new agents, results and intents.
+const BYSTANDERS: &str = "SELECT
+    (SELECT group_concat(a.id || ' ' || a.revision || ' ' || d.detail_sha256, ';')
+        FROM agents a JOIN entity_details d ON d.project_id=a.project_id
+        AND d.family='agent' AND d.key_form=a.id_form AND d.entity_key=a.id
+        WHERE a.id IN ('replacement', 'namesake'))
+    || '|' || (SELECT count(*) FROM results)
+    || '|' || (SELECT count(*) FROM intents)";
+
+/// R41's D1 exception on a restored lease. Only a proven transfer frees the task
+/// and keeps its retry row. Without that proof the closure is what it was.
+#[tokio::test]
+async fn d1_restore_frees_only_a_proven_transfer() {
+    // A backup of damaged or unusual metadata that no port writes.
+    const UNLEASED: &str = "DELETE FROM leases WHERE project_id='p';";
+    const STALE: &str = "UPDATE leases SET lineage='synthetic-earlier-lineage'
+        WHERE project_id='p';";
+    const NEWER_CLAIM: &str = "INSERT INTO leases(project_id,task_id,run_id,agent_id,
+            worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at)
+        SELECT l.project_id,r.task_id,r.id,l.agent_id,l.worker_id,r.epoch,l.lineage,
+            'offered',l.granted_at,l.renewed_at,l.expires_at
+        FROM leases l JOIN runs r ON r.project_id=l.project_id AND r.id='run_test1'
+        WHERE l.project_id='p' AND l.task_id='tsk_newer';";
+    let at = iso_from_epoch_ms(NOW);
+    for (case, damage, outcome) in [
+        ("by-id", "", Transfer::Freed),
+        ("by-name", "", Transfer::Freed),
+        ("alias", "", Transfer::CancelledAgentKept),
+        ("absent", "", Transfer::Cancelled),
+        ("unresolved", "", Transfer::CancelledAgentKept),
+        ("ambiguous", "", Transfer::CancelledAgentKept),
+        ("unleased", UNLEASED, Transfer::Untouched),
+        ("stale", STALE, Transfer::CancelledAgentKept),
+        ("newer-claim", NEWER_CLAIM, Transfer::CancelledAgentKept),
+        ("terminal", "", Transfer::RunOnly),
+        ("cancelled", "", Transfer::RunOnly),
+        ("attempt-mismatch", "", Transfer::CancelledAgentKept),
+        ("pair-absent", "", Transfer::CancelledAgentKept),
+        ("reassigned-pair-absent", "", Transfer::CancelledAgentKept),
+    ] {
+        let mut fixture = Fixture::adjusted("p", transfer_case(case)).await;
+        fixture.tamper(damage);
+        let backup = fixture.backup.join("orch.db");
+        if case == "newer-claim" {
+            let count = "SELECT CAST(count(*) AS TEXT) FROM leases WHERE project_id='p'";
+            assert_eq!(text(&backup, count), "2", "{case}: the newer lease");
+        }
+        let blobs = fixture.root().join("blobs");
+        let staged = fixture.run().expect(case);
+        let restored = fixture.root().join(&staged.directory).join("orch.db");
+        let before = held(&backup, &blobs).await.expect("the backup");
+        let after = held(&restored, &blobs).await.expect("the staged state");
+
+        let mut expected = runs_ended(before.clone());
+        if matches!(outcome, Transfer::Untouched) {
+            expected[0].run = before[0].run.clone();
+        }
+        let project = &mut expected[0];
+        let status = match outcome {
+            Transfer::Freed => Some(TaskStatus::Todo),
+            Transfer::Cancelled | Transfer::CancelledAgentKept => Some(TaskStatus::Cancelled),
+            Transfer::RunOnly | Transfer::Untouched => None,
+        };
+        if let Some(status) = status {
+            let Entity::Task(task) = &mut project.task.entity else {
+                panic!("expected task");
+            };
+            task.status = status;
+            task.updated_at.clone_from(&at);
+            project.task.revision = project.task.revision.next().expect("revision");
+            if !matches!(outcome, Transfer::Freed) {
+                project.retry = None;
+            }
+        }
+        if matches!(outcome, Transfer::Freed | Transfer::Cancelled) {
+            let Entity::Agent(agent) = &mut project.agent.entity else {
+                panic!("expected agent");
+            };
+            agent.status = AgentStatus::Idle;
+            agent.current_task = None;
+            project.agent.revision = project.agent.revision.next().expect("revision");
+        }
+        for (found, expected) in after.iter().zip(&expected) {
+            assert_eq!(found.run.entity, expected.run.entity, "{case}: run");
+            assert_eq!(found.run.revision, expected.run.revision, "{case}: run");
+            assert_eq!(found.task.entity, expected.task.entity, "{case}: task");
+            assert_eq!(found.task.revision, expected.task.revision, "{case}: task");
+            assert_eq!(found.agent.entity, expected.agent.entity, "{case}: agent");
+            assert_eq!(
+                found.agent.revision, expected.agent.revision,
+                "{case}: agent"
+            );
+            assert_eq!(found.retry, expected.retry, "{case}: retry");
+            assert_eq!(found.leases, 0, "{case}: leases");
+        }
+        assert_eq!(
+            text(&restored, BYSTANDERS),
+            text(&backup, BYSTANDERS),
+            "{case}: bystanders"
+        );
     }
 }
