@@ -239,7 +239,12 @@ impl DiskProbe for Probe {
                 available_bytes,
                 total_bytes,
             })
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("invented probe error for {}", path.display()),
+                )
+            })
     }
 }
 
@@ -266,7 +271,9 @@ impl Disk {
         subject: DiskSubject,
     ) -> store::Result<Option<Attention>> {
         evaluator
-            .disk_floor(subject, async || self.input.sample(&self.clock).await)
+            .disk_floor(subject.clone(), async || {
+                self.input.sample(&self.clock, &subject).await
+            })
             .await
     }
 
@@ -346,19 +353,28 @@ async fn disk_floor_opens_and_resolves(store: Store) {
     let stored = rows(store.port.as_ref(), "").await;
     disk.probe.spaces.lock().unwrap().clear();
     let failed = disk.evaluate(&evaluator, DiskSubject::DataDirectory).await;
-    assert!(
-        matches!(&failed, Err(error) if error.to_string().contains(DATA)),
-        "{failed:?}"
+    assert_eq!(
+        failed.expect_err("the data measurement failed").to_string(),
+        "disk measurement unavailable for the data directory"
     );
     assert_eq!(rows(store.port.as_ref(), "").await, stored);
 
     // The workspaces of a project are their own subject and filesystem.
     let workspaces = Disk::new(WORKSPACES);
-    workspaces.probe.set(WORKSPACES, 0, 40 * GIB);
     workspaces.clock.set_ms(disk.clock_now());
     let subject = DiskSubject::ProjectWorkspaces {
         project: PROJECT.into(),
     };
+    let failed = workspaces.evaluate(&evaluator, subject.clone()).await;
+    assert_eq!(
+        failed
+            .expect_err("the workspace measurement failed")
+            .to_string(),
+        "disk measurement unavailable for project workspaces"
+    );
+    assert_eq!(rows(store.port.as_ref(), "").await, stored);
+
+    workspaces.probe.set(WORKSPACES, 0, 40 * GIB);
     let opened = workspaces
         .evaluate(&evaluator, subject.clone())
         .await
@@ -535,7 +551,10 @@ async fn retirement_joins_a_probe_that_has_lost_its_waiter(store: Store) {
         release.is_closed(),
         "the probe future was dropped before retirement returned"
     );
-    let refused = disk.input.sample(&disk.clock).await;
+    let refused = disk
+        .input
+        .sample(&disk.clock, &DiskSubject::DataDirectory)
+        .await;
     assert!(
         matches!(&refused, Err(error) if error.to_string().contains("retired")),
         "{refused:?}"
@@ -749,7 +768,10 @@ async fn retiring_the_input_releases_its_active_waiter_and_drains_the_probe(stor
         matches!(&refused, Err(error) if error.to_string().contains("disk input retired")),
         "{refused:?}"
     );
-    let after = disk.input.sample(&disk.clock).await;
+    let after = disk
+        .input
+        .sample(&disk.clock, &DiskSubject::DataDirectory)
+        .await;
     assert!(
         matches!(&after, Err(error) if error.to_string().contains("disk input retired")),
         "{after:?}"
@@ -853,7 +875,10 @@ async fn retirement_does_not_wait_for_a_sample_nobody_polls(store: Store) {
     until_measuring(&disk.probe, &mut waiter).await;
 
     // From here the waiter is kept and not polled. Its flight stays the only one.
-    let second = disk.input.sample(&disk.clock).await;
+    let second = disk
+        .input
+        .sample(&disk.clock, &DiskSubject::DataDirectory)
+        .await;
     assert!(
         matches!(&second, Err(error) if error.to_string().contains("has not returned")),
         "{second:?}"
@@ -903,7 +928,7 @@ async fn retire_around_an_unpolled_sample(probe: Unpolled) {
     let disk = Disk::new(DATA);
     disk.probe.set(DATA, GIB, 40 * GIB);
     let release = disk.probe.hold_next();
-    let mut waiter = Box::pin(disk.input.sample(&disk.clock));
+    let mut waiter = Box::pin(disk.input.sample(&disk.clock, &DiskSubject::DataDirectory));
     until_measuring(&disk.probe, &mut waiter).await;
     let held = match probe {
         Unpolled::StillMeasuring => Some(release),
@@ -944,13 +969,17 @@ async fn an_answer_nobody_collected_does_not_hold_up_the_next_measurement() {
     let disk = Disk::new(DATA);
     disk.probe.set(DATA, GIB, 40 * GIB);
     let release = disk.probe.hold_next();
-    let mut waiter = Box::pin(disk.input.sample(&disk.clock));
+    let mut waiter = Box::pin(disk.input.sample(&disk.clock, &DiskSubject::DataDirectory));
     until_measuring(&disk.probe, &mut waiter).await;
     release.send(()).unwrap();
     disk.probe.returned().await;
 
     disk.probe.set(DATA, 40 * GIB, 40 * GIB);
-    let (fresh, _) = disk.input.sample(&disk.clock).await.unwrap();
+    let (fresh, _) = disk
+        .input
+        .sample(&disk.clock, &DiskSubject::DataDirectory)
+        .await
+        .unwrap();
     assert_eq!(fresh.available_bytes, 40 * GIB);
     let (first, _) = waiter.await.unwrap();
     assert_eq!(first.available_bytes, GIB, "each waiter has its own answer");
@@ -971,12 +1000,10 @@ async fn a_panicking_probe_leaves_admission_open() {
     let input = DiskInput::new(Arc::new(PanickingProbe), DATA);
     let clock = FixedClock::at(T0);
     for _ in 0..2 {
-        let failed = input.sample(&clock).await;
-        assert!(
-            matches!(&failed, Err(error) if error.to_string().contains(
-                "disk measurement unavailable"
-            )),
-            "{failed:?}"
+        let failed = input.sample(&clock, &DiskSubject::DataDirectory).await;
+        assert_eq!(
+            failed.expect_err("the probe panicked").to_string(),
+            "disk measurement unavailable for the data directory"
         );
     }
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::clock::Clock;
-use orch_core::store::{Result, StoreError};
+use orch_core::store::{Result, StoreError, attention::DiskSubject};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
@@ -67,7 +67,11 @@ impl DiskInput {
     /// The sample of [`Evaluator::disk_floor`](super::persist::Evaluator::disk_floor).
     /// A timed-out or cancelled waiter leaves the task here. Its answer is
     /// discarded and a fresh call cannot start until the probe has finished.
-    pub async fn sample(&self, clock: &dyn Clock) -> Result<(FilesystemSpace, i64)> {
+    pub async fn sample(
+        &self,
+        clock: &dyn Clock,
+        subject: &DiskSubject,
+    ) -> Result<(FilesystemSpace, i64)> {
         let (answered, deadline) = {
             let mut flight = self.flight.try_lock().map_err(|_| outstanding())?;
             if self.retired.is_cancelled() {
@@ -114,9 +118,18 @@ impl DiskInput {
         let space = measured
             .ok()
             .and_then(std::result::Result::ok)
-            .ok_or_else(|| unsampled("disk measurement unavailable"))?;
+            .ok_or_else(|| unavailable(subject))?;
         Ok((space, clock.now_ms()))
     }
+}
+
+fn unavailable(subject: &DiskSubject) -> StoreError {
+    unsampled(match subject {
+        DiskSubject::DataDirectory => "disk measurement unavailable for the data directory",
+        DiskSubject::ProjectWorkspaces { .. } => {
+            "disk measurement unavailable for project workspaces"
+        }
+    })
 }
 
 fn outstanding() -> StoreError {
