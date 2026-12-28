@@ -136,6 +136,9 @@ impl StoppedGuard {
             path,
             root: self.root,
             _lock: self.lock,
+            #[cfg(feature = "test-support")]
+            release_witness: None,
+            _legacy: None,
         })
     }
 }

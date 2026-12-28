@@ -84,7 +84,30 @@ impl DataDirError {
 pub struct DataDir {
     path: PathBuf,
     root: ConfinedDir,
+    // Field drop order matters: release the native lock before the legacy lock.
     _lock: Flock<File>,
+    #[cfg(feature = "test-support")]
+    release_witness: Option<ReleaseWitness>,
+    _legacy: Option<LegacyGuard>,
+}
+
+#[cfg(feature = "test-support")]
+struct ReleaseWitness(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for ReleaseWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReleaseWitness").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for ReleaseWitness {
+    fn drop(&mut self) {
+        if let Some(witness) = self.0.take() {
+            witness();
+        }
+    }
 }
 
 /// Read-only exclusion for an existing offline import. Consuming publication
@@ -182,6 +205,9 @@ impl ImportGuard {
                 path: self.path,
                 root: self.root,
                 _lock: self.lock,
+                #[cfg(feature = "test-support")]
+                release_witness: None,
+                _legacy: None,
             })
         })()
         .map_err(|error| ImportTransitionError {
@@ -285,6 +311,29 @@ fn read_holder(mut file: File) -> io::Result<String> {
 }
 
 impl DataDir {
+    /// Acquire a fresh startup directory and bind the already-acquired legacy
+    /// guard to it before the directory can be shared or opened by SQLite.
+    pub fn acquire_linked_for_start(
+        path: &Path,
+        holder: &Holder,
+        legacy: Option<LegacyGuard>,
+    ) -> Result<Self, DataDirError> {
+        let mut data = Self::acquire_for_start(path, holder)?;
+        data._legacy = legacy;
+        Ok(data)
+    }
+
+    /// Observe final native unlock while the legacy guard is still held.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn witness_native_unlock(&mut self, witness: impl FnOnce() + Send + Sync + 'static) {
+        assert!(
+            self.release_witness.is_none(),
+            "release witness already set"
+        );
+        self.release_witness = Some(ReleaseWitness(Some(Box::new(witness))));
+    }
+
     pub fn acquire(path: &Path, holder: &Holder) -> Result<Self, DataDirError> {
         Self::acquire_with_probe(path, holder, local_filesystem)
     }
@@ -368,6 +417,9 @@ impl DataDir {
             path: path.canonicalize()?,
             root,
             _lock: lock,
+            #[cfg(feature = "test-support")]
+            release_witness: None,
+            _legacy: None,
         })
     }
 
@@ -447,6 +499,11 @@ pub struct LegacyGuard {
 }
 
 impl LegacyGuard {
+    /// Check the R31 absence case without acquiring or following a new entry.
+    pub fn is_present(legacy_root: &Path) -> Result<bool, DataDirError> {
+        Ok(ConfinedDir::open(legacy_root)?.has_entry(".daemon-owner.lock".as_ref())?)
+    }
+
     /// None means no legacy lock exists. The caller must then use the socket
     /// liveness check; exclusion in that case is procedural (R31).
     pub fn acquire(legacy_root: &Path) -> Result<Option<Self>, DataDirError> {

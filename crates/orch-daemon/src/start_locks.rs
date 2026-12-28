@@ -9,13 +9,10 @@ use orch_proto::error::exit;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Both locks of a start. Fields drop in declaration order, so the data
-/// directory is released first: the reverse of taking them.
+/// Startup custody. Move the directory into the first Arc before SQLite opens.
 #[derive(Debug)]
 pub(crate) struct StartLocks {
     pub(crate) data: DataDir,
-    /// `None` when the project has no 1.0 lock file (R31).
-    pub(crate) legacy: Option<LegacyGuard>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +21,10 @@ pub(crate) enum StartRefusal {
     NoDataDirectory(PathBuf),
     #[error("a legacy daemon answers for this project; stop it, then start again")]
     LegacyAnswers,
+    #[error(
+        "a legacy owner lock appeared for this project; check the legacy daemon, then start again"
+    )]
+    LegacyLockAppeared,
     #[error(transparent)]
     Lock(#[from] DataDirError),
 }
@@ -32,15 +33,15 @@ impl StartRefusal {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
             Self::NoDataDirectory(_) => exit::GENERAL,
-            Self::LegacyAnswers => exit::LOCK_CONFLICT,
+            Self::LegacyAnswers | Self::LegacyLockAppeared => exit::LOCK_CONFLICT,
             Self::Lock(error) => error.exit_code(),
         }
     }
 }
 
 /// Takes both locks or keeps neither. `legacy_daemon_answers` is asked only
-/// where there is no 1.0 lock file to decide (R31), and an error from it
-/// refuses as well: not knowing is not the same as nobody answering.
+/// where there is no 1.0 lock file to decide (R31). The caller checks all three
+/// legacy endpoints and returns an error if any answer is uncertain.
 /// The data lock also guards the restore marker check before SQLite open.
 pub(crate) fn take(
     legacy_root: &Path,
@@ -48,21 +49,53 @@ pub(crate) fn take(
     holder: &Holder,
     legacy_daemon_answers: impl FnOnce() -> io::Result<bool>,
 ) -> Result<StartLocks, StartRefusal> {
+    take_with(legacy_root, data_dir, holder, legacy_daemon_answers, || {})
+}
+
+/// `native_acquired` runs between native acquisition and the second absence
+/// check, so a test can place a 1.0 lock file exactly there.
+fn take_with(
+    legacy_root: &Path,
+    data_dir: &Path,
+    holder: &Holder,
+    legacy_daemon_answers: impl FnOnce() -> io::Result<bool>,
+    native_acquired: impl FnOnce(),
+) -> Result<StartLocks, StartRefusal> {
     let legacy = LegacyGuard::acquire(legacy_root)?;
-    if legacy.is_none() && legacy_daemon_answers().map_err(DataDirError::from)? {
-        return Err(StartRefusal::LegacyAnswers);
-    }
-    let data = DataDir::acquire_for_start(data_dir, holder).map_err(|error| match error {
-        DataDirError::Confined(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-            StartRefusal::NoDataDirectory(data_dir.to_path_buf())
+    let without_legacy = legacy.is_none();
+    if without_legacy {
+        if legacy_daemon_answers().map_err(DataDirError::from)? {
+            return Err(StartRefusal::LegacyAnswers);
         }
-        error => error.into(),
-    })?;
-    Ok(StartLocks { data, legacy })
+        require_legacy_absence(legacy_root)?;
+    }
+    let data =
+        DataDir::acquire_linked_for_start(data_dir, holder, legacy).map_err(
+            |error| match error {
+                DataDirError::Confined(ConfinedError::Io(e))
+                    if e.kind() == io::ErrorKind::NotFound =>
+                {
+                    StartRefusal::NoDataDirectory(data_dir.to_path_buf())
+                }
+                error => error.into(),
+            },
+        )?;
+    native_acquired();
+    if without_legacy {
+        require_legacy_absence(legacy_root)?;
+    }
+    Ok(StartLocks { data })
+}
+
+fn require_legacy_absence(legacy_root: &Path) -> Result<(), StartRefusal> {
+    if LegacyGuard::is_present(legacy_root)? {
+        return Err(StartRefusal::LegacyLockAppeared);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nix::fcntl::{Flock, FlockArg};
     use orch_infra::data_dir::LockKind;
@@ -140,11 +173,11 @@ mod tests {
         Flock::lock(File::open(path).unwrap(), FlockArg::LockExclusiveNonblock).is_ok()
     }
 
-    type Entry = (PathBuf, u64, u32, i64, i64, i64, i64, Option<Vec<u8>>);
+    pub(crate) type Entry = (PathBuf, u64, u32, i64, i64, i64, i64, Option<Vec<u8>>);
 
     /// Names, inodes, modes, change times and bytes of a whole tree. Access
     /// times are left out: taking the snapshot moves them.
-    fn tree(root: &Path) -> Vec<Entry> {
+    pub(crate) fn tree(root: &Path) -> Vec<Entry> {
         let mut pending = vec![root.to_path_buf()];
         let mut entries = Vec::new();
         while let Some(path) = pending.pop() {
@@ -246,8 +279,7 @@ mod tests {
     fn both_locks_are_held_until_the_value_is_dropped() {
         let project = Project::with_legacy_lock_file();
         let before = tree(&project.legacy);
-        let locks = project.take(not_asked).unwrap();
-        assert!(locks.legacy.is_some());
+        let locks = project.take(not_asked).expect("both locks are free");
         assert!(!is_free(&project.lock_file()));
         assert!(!is_free(&project.data.join("orch.lock")));
         drop(locks);
@@ -260,10 +292,50 @@ mod tests {
     fn without_a_legacy_lock_file_and_with_no_answer_no_file_is_made() {
         let project = Project::new();
         let before = tree(&project.legacy);
-        let locks = project.take(nobody).unwrap();
-        assert!(locks.legacy.is_none());
+        let _locks = project
+            .take(nobody)
+            .expect("only the native lock is needed");
         assert!(!is_free(&project.data.join("orch.lock")));
         assert_eq!(tree(&project.legacy), before);
+    }
+
+    #[test]
+    fn a_legacy_lock_that_appears_during_the_endpoint_probe_refuses() {
+        let project = Project::new();
+        let before = tree(&project.data);
+        let error = project
+            .take(|| {
+                std::fs::write(project.lock_file(), b"appeared\n")?;
+                Ok(false)
+            })
+            .expect_err("the endpoint answer cannot excuse a new lock file");
+        assert!(matches!(error, StartRefusal::LegacyLockAppeared));
+        assert_eq!(error.exit_code(), 4);
+        assert_eq!(tree(&project.data), before);
+        assert_eq!(
+            std::fs::read(project.lock_file()).expect("the appeared legacy lock"),
+            b"appeared\n",
+        );
+    }
+
+    #[test]
+    fn a_legacy_lock_that_appears_during_native_acquisition_refuses() {
+        let project = Project::new();
+        let legacy_file = project.lock_file();
+        let mut appeared = None;
+        let error = take_with(&project.legacy, &project.data, &holder(11), nobody, || {
+            assert!(!is_free(&project.data.join("orch.lock")));
+            std::fs::write(&legacy_file, b"appeared\n").expect("a lock file appears");
+            appeared = Some(tree(&project.legacy));
+        })
+        .expect_err("the second absence check refuses the new lock file");
+        assert!(matches!(error, StartRefusal::LegacyLockAppeared));
+        assert_eq!(error.exit_code(), 4);
+        // No StartLocks was returned, so nothing could have opened SQLite.
+        assert!(!project.data.join("orch.db").exists());
+        assert!(is_free(&project.data.join("orch.lock")));
+        drop(DataDir::acquire(&project.data, &holder(12)).expect("the native lock is free"));
+        assert_eq!(Some(tree(&project.legacy)), appeared);
     }
 
     #[test]
@@ -376,5 +448,315 @@ mod tests {
         assert_eq!(error.exit_code(), 2);
         assert!(is_free(&project.lock_file()));
         assert_eq!((tree(&project.legacy), tree(&project.data)), before);
+    }
+
+    pub(crate) mod lifetime {
+        use super::*;
+        use orch_core::process::{ProcessManager, Signal, SpawnOptions};
+        use orch_core::storage::ContextEntry;
+        use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, Storage, WriteWork};
+        use orch_infra::process::manager::{EnvSnapshot, SnapshotEnvProcessManager};
+        use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+        use tokio::time::{sleep, timeout};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        /// Longer than a composed stop's 19 s bound plus the observations.
+        const HOLD: Duration = Duration::from_secs(45);
+        const SELECTOR: &str = "start_locks::tests::lifetime::lock_contender_child";
+        const MODE: &str = "FIXTURE_LOCK_CONTENDER_MODE";
+        const PROBE_PASSED: i32 = 73;
+
+        #[tokio::test]
+        #[ignore = "only the parent launches this exact fixture selector"]
+        async fn lock_contender_child() {
+            let mode = std::env::var(MODE).expect("the fixture parent chooses a probe");
+            let root = Path::new(".");
+            match mode.as_str() {
+                "native-free" | "native-held" => {
+                    let file = File::open(root.join("data/orch.lock")).expect("the native lock");
+                    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                        Ok(_guard) => assert_eq!(mode, "native-free"),
+                        Err((_, nix::errno::Errno::EWOULDBLOCK)) => {
+                            assert_eq!(mode, "native-held");
+                        }
+                        Err((_, error)) => panic!("native lock probe failed: {error}"),
+                    }
+                }
+                "legacy-free" | "legacy-held" => {
+                    use crate::{DaemonError, guard::OwnerGuard};
+
+                    match OwnerGuard::acquire(&root.join(".orchestry")).await {
+                        Ok(_guard) => assert_eq!(mode, "legacy-free"),
+                        Err(DaemonError::AlreadyRunning(Some(4242))) => {
+                            assert_eq!(mode, "legacy-held");
+                        }
+                        Err(error) => panic!("legacy lock probe failed: {error}"),
+                    }
+                }
+                _ => panic!("unknown lock probe {mode}"),
+            }
+            // Distinguish the expected probe from libtest selecting zero tests.
+            std::process::exit(PROBE_PASSED);
+        }
+
+        /// Probes `root/data/orch.lock` for a `native-` mode and
+        /// `root/.orchestry` for a `legacy-` mode, in a fresh process.
+        pub(crate) async fn contend(root: &Path, mode: &str) {
+            let manager = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+            let binary = std::env::current_exe().expect("this test binary");
+            let child = manager
+                .spawn(
+                    binary.to_str().expect("the fixture binary path is UTF-8"),
+                    &["--exact".into(), SELECTOR.into(), "--ignored".into()],
+                    SpawnOptions {
+                        cwd: root.into(),
+                        env: [(MODE.into(), mode.into())].into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("exec the isolated contender");
+            match timeout(WAIT, child.exit.wait()).await {
+                Ok(exit) => assert_eq!(exit.code, Some(PROBE_PASSED), "{mode} contender: {exit:?}"),
+                Err(_) => {
+                    child.exit.signal_group(Signal::Kill);
+                    timeout(WAIT, child.exit.wait())
+                        .await
+                        .expect("the killed contender is reaped");
+                    panic!("{mode} contender timed out");
+                }
+            }
+        }
+
+        fn caller() -> Caller {
+            Caller {
+                project: "synthetic-lock-lifetime".into(),
+                principal: Principal::Owner {
+                    identity: "local_owner".into(),
+                },
+            }
+        }
+
+        fn row() -> Entity {
+            Entity::Context(ContextEntry {
+                key: "lock-lifetime".into(),
+                value: "settled".into(),
+                created_at: "synthetic".into(),
+                updated_at: "synthetic".into(),
+                ttl_ms: None,
+                expires_at: None,
+            })
+        }
+
+        /// One write that changes a row and then stays in its callback.
+        pub(crate) struct HeldWrite {
+            pub(crate) work: WriteWork,
+            pub(crate) entered: oneshot::Receiver<()>,
+        }
+
+        /// Keep the sender; a send lets the entered write commit.
+        pub(crate) fn held_write() -> (HeldWrite, mpsc::Sender<()>) {
+            let (entered, first_write) = oneshot::channel();
+            let (allow_commit, held) = mpsc::channel();
+            let work: WriteWork = Box::new(move |unit| {
+                unit.create(row())?;
+                entered
+                    .send(())
+                    .expect("the observer is waiting for the write");
+                held.recv_timeout(HOLD)
+                    .expect("the parent releases the entered write");
+                Ok(())
+            });
+            let held = HeldWrite {
+                work,
+                entered: first_write,
+            };
+            (held, allow_commit)
+        }
+
+        /// Poll `writing` until its callback has entered. The caller may then
+        /// drop the future: an admitted write is not cancelled with it.
+        pub(crate) async fn until_entered<T>(
+            writing: impl Future<Output = T>,
+            entered: oneshot::Receiver<()>,
+        ) {
+            tokio::select! {
+                _ = writing => panic!("the held write finished early"),
+                observed = timeout(WAIT, entered) => observed
+                    .expect("the writer enters before the deadline")
+                    .expect("the write changes a row before blocking"),
+            }
+        }
+
+        /// Sees the native unlock while the 1.0 guard is still held.
+        pub(crate) struct Witness {
+            native_free: oneshot::Receiver<()>,
+            allow_legacy_unlock: mpsc::Sender<()>,
+        }
+
+        /// Install before the directory is shared. The thread that drops the
+        /// last holder waits here, so keep it off a current-thread runtime
+        /// unless that holder is a blocking or writer thread.
+        pub(crate) fn witness(data: &mut DataDir) -> Witness {
+            let (native_free, witnessed) = oneshot::channel();
+            let (allow_legacy_unlock, wait_for_observer) = mpsc::channel();
+            let wait_for_observer = Mutex::new(wait_for_observer);
+            data.witness_native_unlock(move || {
+                if native_free.send(()).is_ok() {
+                    let _ = wait_for_observer
+                        .into_inner()
+                        .expect("only the witness owns its receiver")
+                        .recv_timeout(HOLD);
+                }
+            });
+            Witness {
+                native_free: witnessed,
+                allow_legacy_unlock,
+            }
+        }
+
+        impl Witness {
+            /// Native unlock, then legacy unlock, then both can be taken again.
+            /// The 1.0 file is compared before the first contender that can
+            /// succeed, because a successful one writes its holder into it.
+            pub(crate) async fn ordered_release(
+                self,
+                native_root: &Path,
+                legacy_root: &Path,
+                watched: &Path,
+                before: &[Entry],
+            ) {
+                timeout(WAIT, self.native_free)
+                    .await
+                    .expect("the final holder releases the native lock")
+                    .expect("the release witness runs");
+                contend(native_root, "native-free").await;
+                contend(legacy_root, "legacy-held").await;
+                let legacy = legacy_root.join(".orchestry");
+                assert_eq!(tree(watched), before);
+                self.allow_legacy_unlock
+                    .send(())
+                    .expect("end the release witness");
+                timeout(WAIT, async {
+                    while !is_free(&legacy.join(".daemon-owner.lock")) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the legacy lock follows the native unlock");
+                contend(legacy_root, "legacy-free").await;
+                contend(native_root, "native-free").await;
+            }
+        }
+
+        /// Reopen the settled database and find the row of the held write.
+        pub(crate) async fn assert_persisted(data: DataDir, caller: Caller) {
+            let reopened = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                .expect("reopen the settled native database");
+            let snapshot = reopened.read(caller).await.expect("read after reopen");
+            let row = snapshot
+                .get(EntityKind::Context, "lock-lifetime")
+                .await
+                .expect("look up the write made before shutdown")
+                .expect("the entered write committed");
+            let Entity::Context(entry) = row.entity else {
+                panic!("expected the committed context row");
+            };
+            assert_eq!(entry.value, "settled");
+            drop(snapshot);
+            reopened
+                .close()
+                .await
+                .expect("settle the reopened database");
+        }
+
+        #[derive(PartialEq, Eq)]
+        enum Release {
+            Drop,
+            DiscardCloseWait,
+            ExternalDirectory,
+        }
+
+        async fn held_writer(release: Release) {
+            let project = Project::with_legacy_lock_file();
+            let root = project._temp.path();
+            std::fs::write(project.lock_file(), b"4242\n").expect("a valid legacy holder record");
+            let legacy_before = tree(&project.legacy);
+            let mut data = project.take(not_asked).expect("both locks are free").data;
+            let witness = witness(&mut data);
+            let data = Arc::new(data);
+            let external = (release == Release::ExternalDirectory).then(|| Arc::clone(&data));
+            let storage = SqliteStorage::open(data, StorageOptions::default())
+                .expect("open storage on the linked directory");
+
+            let (held, allow_commit) = held_write();
+            let mut write = storage.retained_write(caller(), Lane::Entities, None);
+            until_entered(write.attempt(held.work), held.entered).await;
+            drop(write);
+
+            let storage = match release {
+                Release::Drop => {
+                    drop(storage);
+                    None
+                }
+                Release::DiscardCloseWait => {
+                    assert!(
+                        timeout(Duration::from_millis(1), storage.close())
+                            .await
+                            .is_err(),
+                        "close must remain incomplete while the writer is held",
+                    );
+                    drop(storage);
+                    None
+                }
+                Release::ExternalDirectory => Some(storage),
+            };
+            // Check the legacy path on its own: testing a composite start could
+            // hide an early legacy unlock behind ordinary native contention.
+            contend(root, "legacy-held").await;
+            contend(root, "native-held").await;
+            allow_commit.send(()).expect("release the writer");
+
+            let dropping_external = if let Some(data) = external {
+                timeout(WAIT, storage.expect("the close handle").close())
+                    .await
+                    .expect("wait for storage settlement")
+                    .expect("storage stopped");
+                contend(root, "legacy-held").await;
+                contend(root, "native-held").await;
+                Some(tokio::task::spawn_blocking(move || drop(data)))
+            } else {
+                None
+            };
+
+            witness
+                .ordered_release(root, root, &project.legacy, &legacy_before)
+                .await;
+            if let Some(dropping_external) = dropping_external {
+                dropping_external
+                    .await
+                    .expect("the external holder dropped");
+            }
+
+            let data = project.take(not_asked).expect("reacquire both locks").data;
+            assert_persisted(data, caller()).await;
+        }
+
+        #[tokio::test]
+        async fn dropping_storage_during_a_write_keeps_both_start_locks() {
+            held_writer(Release::Drop).await;
+        }
+
+        #[tokio::test]
+        async fn discarding_an_incomplete_close_keeps_both_start_locks() {
+            held_writer(Release::DiscardCloseWait).await;
+        }
+
+        #[tokio::test]
+        async fn directory_clone_keeps_both_start_locks_after_writer_settlement() {
+            held_writer(Release::ExternalDirectory).await;
+        }
     }
 }

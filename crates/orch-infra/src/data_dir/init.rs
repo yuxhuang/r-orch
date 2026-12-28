@@ -85,6 +85,9 @@ impl DataDir {
             path,
             root,
             _lock: lock,
+            #[cfg(feature = "test-support")]
+            release_witness: None,
+            _legacy: None,
         })
     }
 }
