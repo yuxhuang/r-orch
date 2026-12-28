@@ -2235,6 +2235,22 @@ transaction witness on the applicable composed head. The private tests
 do not enable retry or transport paths. The consumer slice adds
 `docs/changelog/unreleased/t17-write-evidence.changed.md`.
 
+**A failed sync at COMMIT (E687, supervisor decision of 2026-12-28).** An `SQLITE_IOERR` at a `COMMIT` whose
+effective level is `synchronous = FULL` or stricter leaves the attempt `Unknown`, also when SQLite reports a
+rollback. This covers ordinary retained writes, not only the saved dispatch state: the connection's level at
+that `COMMIT` decides, not what asked for it. A level that cannot be read counts as `FULL`. A caller told
+`Unknown` is not submitted again before reconciliation. `NORMAL`, `SQLITE_BUSY`, `SQLITE_FULL` and a rollback
+proven before `COMMIT` keep their outcomes. No interface, schema or wire change. The writer's correction and
+these tests land together; `full` gets no first use before them.
+
+| Test | Required observations |
+|---|---|
+| `an_io_error_at_commit_is_unknown_exactly_at_an_effective_level_of_full_or_stricter` | The outcome for each level and result code, a synced save at `NORMAL` included |
+| `an_io_error_before_commit_stays_a_proven_rollback_at_full` | No `COMMIT` attempted, `RolledBack` |
+| `a_failed_sync_of_a_retained_write_at_full_waits_for_reconciliation` | The retained receipt is `Unknown` and a second submission is refused until reconciled; at `NORMAL` it is `RolledBack` and retryable |
+| `a_failed_sync_of_a_daemon_write_at_full_asks_its_evidence` | An ordinary daemon-owned write asks its evidence at `FULL` and not at `NORMAL` |
+| `a_failed_sync_at_full_is_answered_unknown_and_at_normal_not_executed` | Protocol 3, from the retained receipt to the reply line |
+
 ### Switch, removal, proof
 
 | Id | Task | Covers | Scope (paths) | Depends on | Verify | PR |

@@ -1246,6 +1246,8 @@ async fn dispatch_get_with_clock<S: Storage + ?Sized>(
 }
 
 #[cfg(test)]
+mod commit_outcome_tests;
+#[cfg(test)]
 mod list_tests;
 #[cfg(test)]
 mod reply_tests;

@@ -401,3 +401,140 @@ async fn sqlite_retained_write_unknown_commit_without_a_retry_code_holds_every_l
     );
     storage.close().await.unwrap();
 }
+
+// R51, E687: after an I/O error at a COMMIT that syncs the log, SQLite's
+// rollback proves nothing. The connection's level at that COMMIT decides,
+// whatever raised it. Every other failed COMMIT keeps its proven rollback.
+#[test]
+fn an_io_error_at_commit_is_unknown_exactly_at_an_effective_level_of_full_or_stricter() {
+    use WriteOutcome::{RolledBack, Unknown};
+    #[derive(Clone, Copy, Debug)]
+    enum Level {
+        Normal,
+        Full,
+        /// Stricter than `FULL`, set on the writer's own connection.
+        Extra,
+        /// The writer cannot read its level, so nothing proves it did not sync.
+        Unreadable,
+        /// A synced save on a connection configured at `NORMAL`.
+        Synced,
+    }
+    let io_sync = rusqlite::ffi::SQLITE_IOERR_FSYNC;
+    let io_write = rusqlite::ffi::SQLITE_IOERR_WRITE;
+    for (level, code, expected, retry) in [
+        (Level::Normal, io_sync, RolledBack, Some(RetryCode::Io)),
+        (Level::Full, io_sync, Unknown, Some(RetryCode::Io)),
+        (Level::Full, io_write, Unknown, Some(RetryCode::Io)),
+        (Level::Extra, io_sync, Unknown, Some(RetryCode::Io)),
+        (Level::Unreadable, io_sync, Unknown, Some(RetryCode::Io)),
+        (Level::Synced, io_sync, Unknown, Some(RetryCode::Io)),
+        (
+            Level::Full,
+            rusqlite::ffi::SQLITE_FULL,
+            RolledBack,
+            Some(RetryCode::Full),
+        ),
+        (
+            Level::Full,
+            rusqlite::ffi::SQLITE_BUSY,
+            RolledBack,
+            Some(RetryCode::Busy),
+        ),
+        (
+            Level::Full,
+            rusqlite::ffi::SQLITE_LOCKED,
+            RolledBack,
+            Some(RetryCode::Locked),
+        ),
+        (Level::Full, rusqlite::ffi::SQLITE_ERROR, RolledBack, None),
+    ] {
+        let case = format!("{level:?} {code}");
+        let (_root, data) = test_data();
+        let configured = match level {
+            Level::Full | Level::Extra => Synchronous::Full,
+            _ => Synchronous::Normal,
+        };
+        let mut connection =
+            open_connection(&data, ConnectionRole::Writer, configured).expect("open the writer");
+        connection
+            .execute_batch("CREATE TABLE sample(id INTEGER PRIMARY KEY) STRICT")
+            .expect("create the sample table");
+        let gate = Gate::install(&mut connection).expect("install the gate");
+        match level {
+            Level::Extra => connection
+                .pragma_update(None, "synchronous", 3)
+                .expect("raise the level to EXTRA"),
+            Level::Unreadable => connection
+                .for_migration()
+                .authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+                    match ctx.action {
+                        rusqlite::hooks::AuthAction::Pragma {
+                            pragma_name: "synchronous",
+                            pragma_value: None,
+                        } => rusqlite::hooks::Authorization::Deny,
+                        _ => rusqlite::hooks::Authorization::Allow,
+                    }
+                }))
+                .expect("refuse reading the level"),
+            _ => {}
+        }
+        *gate.commit_probe.lock().expect("set the probe") = Some(Box::new(move |tx| {
+            tx.execute_batch("ROLLBACK").expect("roll back for real");
+            Some(Err(injected_sql(code)))
+        }));
+        let state = FailureState::new();
+        let mut episode = Episode::new(state.clone(), None);
+        episode.sync_commit = matches!(level, Level::Synced);
+        let calls = std::cell::Cell::new(0);
+        let run = |connection: &mut ConnectionHandle<'_>| {
+            execute_episode(
+                connection,
+                &gate,
+                &state,
+                &episode,
+                &Instant::now,
+                &|_| {},
+                |tx| {
+                    calls.set(calls.get() + 1);
+                    tx.execute("INSERT INTO sample VALUES(1)", [])?;
+                    Ok(())
+                },
+            )
+        };
+        let answer = if episode.sync_commit {
+            execute_synced(&mut connection, &state, run)
+        } else {
+            run(&mut connection)
+        };
+        assert!(answer.is_err(), "{case}");
+        assert_eq!(episode.snapshot().0, expected, "{case}");
+        assert_eq!(episode.snapshot().1, retry, "{case}");
+        assert_eq!(calls.get(), 1, "{case}");
+        assert_eq!(count(&connection), 0, "{case}");
+        assert!(state.failure().is_none(), "{case}");
+    }
+}
+
+// The same I/O error before COMMIT is a proven rollback at FULL: nothing was
+// asked to sync.
+#[test]
+fn an_io_error_before_commit_stays_a_proven_rollback_at_full() {
+    let (_root, data) = test_data();
+    let mut connection =
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Full).expect("open the writer");
+    let gate = Gate::install(&mut connection).expect("install the gate");
+    let state = FailureState::new();
+    let episode = Episode::new(state.clone(), None);
+    let answer: Result<()> = execute_episode(
+        &mut connection,
+        &gate,
+        &state,
+        &episode,
+        &Instant::now,
+        &|_| {},
+        |_| Err(injected_sql(rusqlite::ffi::SQLITE_IOERR_WRITE).into()),
+    );
+    assert!(answer.is_err());
+    assert!(!episode.commit_attempted());
+    assert_eq!(episode.snapshot().0, WriteOutcome::RolledBack);
+}

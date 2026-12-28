@@ -11,6 +11,9 @@
 //! separate instance for concurrent unrelated writers. Failed callback/BEGIN
 //! attempts do not consume the fault. A successful settlement consumes it once.
 //!
+//! `CommitControl::fail_next_sync` is also separate: it selects the next writer
+//! COMMIT and answers it as SQLite answers a failed sync.
+//!
 //! `CommitControl::expire_next_after_begin` is separate: it selects the next
 //! request whose BEGIN IMMEDIATE succeeds with its deadline still ahead, and
 //! answers it as expired there, before its callback. The rollback is real.
@@ -69,10 +72,24 @@ pub enum CommitFault {
 pub struct CommitControl {
     pending: Arc<Mutex<Option<CommitFault>>>,
     expiry: Arc<AtomicBool>,
+    sync: Arc<AtomicBool>,
 }
 impl CommitControl {
-    pub(super) fn new(pending: Arc<Mutex<Option<CommitFault>>>, expiry: Arc<AtomicBool>) -> Self {
-        Self { pending, expiry }
+    pub(super) fn new(
+        pending: Arc<Mutex<Option<CommitFault>>>,
+        expiry: Arc<AtomicBool>,
+        sync: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            pending,
+            expiry,
+            sync,
+        }
+    }
+    /// Arm one failed sync at COMMIT: a real ROLLBACK, seen as SQLite's own
+    /// rollback is, then `SQLITE_IOERR_FSYNC`.
+    pub fn fail_next_sync(&self) {
+        self.sync.store(true, Ordering::SeqCst);
     }
     /// Arm one admission expiry between BEGIN IMMEDIATE and the callback.
     pub fn expire_next_after_begin(&self) {
