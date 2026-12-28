@@ -206,6 +206,8 @@ mod tests {
     use crate::data_dir::DataDir;
     use crate::sqlite::test_support::{self, CommitControl, CommitFault};
     use crate::sqlite::writer::CommitProbe;
+    use crate::sqlite::{RetryCode, WriteOutcome};
+    use orch_core::store::CommitEvidence;
     use orch_core::store::Principal;
     use rusqlite::Connection;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -541,6 +543,134 @@ mod tests {
                 stored("off", 1)
             };
             assert_eq!(fixture.row(), expected, "{enabled}");
+            fixture.close().await;
+        }
+    }
+
+    /// Evidence that the team of a failed write is stored.
+    struct TeamStored;
+
+    #[async_trait::async_trait]
+    impl orch_core::store::CommitEvidence for TeamStored {
+        async fn committed(
+            &self,
+            snapshot: &dyn orch_core::store::ReadSnapshot,
+        ) -> store::Result<bool> {
+            Ok(snapshot
+                .get(orch_core::store::EntityKind::Team, "uncertain")
+                .await?
+                .is_some())
+        }
+    }
+
+    /// A write that creates one invented team and counts its callback.
+    fn creating(calls: &Arc<AtomicUsize>) -> orch_core::store::WriteWork {
+        let calls = calls.clone();
+        let team = serde_json::from_value(serde_json::json!({
+            "id": "uncertain", "name": "uncertain", "status": "active", "members": [],
+            "task_pool": [], "lead_agent_id": "a", "created_at": "opaque",
+            "updated_at": "opaque", "config": {"auto_claim": false}
+        }))
+        .expect("the invented team decodes");
+        Box::new(move |unit| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            unit.create(orch_core::store::Entity::Team(Box::new(team)))
+                .map(|_| ())
+        })
+    }
+
+    /// R51, E687: at FULL the retained receipt of a failed sync is unknown, and
+    /// nothing is submitted again until it is reconciled. At NORMAL the same
+    /// fault is a proven rollback that may be submitted at once.
+    #[tokio::test]
+    async fn a_failed_sync_of_a_retained_write_at_full_waits_for_reconciliation() {
+        for (synchronous, configured, unknown) in [
+            (Synchronous::Full, FULL, true),
+            (Synchronous::Normal, NORMAL, false),
+        ] {
+            let levels = Levels::default();
+            let fail = Arc::new(AtomicBool::new(false));
+            let fixture = fixture_with(StorageOptions {
+                synchronous,
+                writer_commit_probe: Some(committing(levels.clone(), fail.clone())),
+                ..Default::default()
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut write = fixture
+                .storage
+                .retained_write(owner(), store::Lane::Entities, None);
+
+            fail.store(true, Ordering::SeqCst);
+            let (attempt, seen) = levels_of(&levels, write.attempt(creating(&calls))).await;
+            let attempt = attempt.expect("the writer admits the write");
+            assert_eq!(seen, [configured], "{synchronous:?}");
+            assert!(attempt.result.is_err(), "{synchronous:?}");
+            assert_eq!(attempt.retry_code, Some(RetryCode::Io), "{synchronous:?}");
+            let expected = if unknown {
+                WriteOutcome::Unknown
+            } else {
+                WriteOutcome::RolledBack
+            };
+            assert_eq!(attempt.outcome, expected, "{synchronous:?}");
+            assert_eq!(attempt.retryable(), !unknown, "{synchronous:?}");
+
+            if unknown {
+                let refused = write
+                    .attempt(creating(&calls))
+                    .await
+                    .err()
+                    .expect("an unreconciled write is not submitted again")
+                    .to_string();
+                assert!(refused.contains("outcome reconciliation"), "{refused}");
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let committed = write
+                    .reconcile(
+                        |snapshot| async move { TeamStored.committed(snapshot.as_ref()).await },
+                    )
+                    .await
+                    .expect("reconcile from a fresh snapshot");
+                assert!(!committed);
+            }
+            let again = write
+                .attempt(creating(&calls))
+                .await
+                .expect("a proven noncommit is submitted again");
+            assert_eq!(again.outcome, WriteOutcome::Committed, "{synchronous:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{synchronous:?}");
+            drop(write);
+            fixture.close().await;
+        }
+    }
+
+    /// An ordinary daemon-owned write settles the same failure from its evidence
+    /// at FULL. At NORMAL the rollback needs no evidence.
+    #[tokio::test]
+    async fn a_failed_sync_of_a_daemon_write_at_full_asks_its_evidence() {
+        for (synchronous, asked) in [(Synchronous::Full, 1), (Synchronous::Normal, 0)] {
+            let fail = Arc::new(AtomicBool::new(false));
+            let asks = Arc::new(AtomicUsize::new(0));
+            let count = asks.clone();
+            let fixture = fixture_with(StorageOptions {
+                synchronous,
+                writer_commit_probe: Some(committing(Levels::default(), fail.clone())),
+                daemon_ask_probe: Some(Arc::new(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                })),
+                ..Default::default()
+            });
+            let calls = Arc::new(AtomicUsize::new(0));
+            fail.store(true, Ordering::SeqCst);
+            orch_core::store::Storage::write_daemon_owned(
+                &fixture.storage,
+                owner(),
+                store::Lane::Entities,
+                creating(&calls),
+                Arc::new(TeamStored),
+            )
+            .await
+            .expect_err("the failed COMMIT stores nothing");
+            assert_eq!(asks.load(Ordering::SeqCst), asked, "{synchronous:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{synchronous:?}");
             fixture.close().await;
         }
     }

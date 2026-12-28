@@ -109,8 +109,8 @@ impl Drop for Inner {
 pub(in crate::sqlite) struct Episode {
     inner: Arc<Inner>,
     pub(in crate::sqlite) deadline: Option<Instant>,
-    /// The writer commits this operation at `synchronous=FULL`, and a failed
-    /// sync leaves its outcome unknown.
+    /// The writer commits this operation at `synchronous=FULL`, whatever level
+    /// is configured.
     pub(in crate::sqlite) sync_commit: bool,
 }
 impl Episode {
