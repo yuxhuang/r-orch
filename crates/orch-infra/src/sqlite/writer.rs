@@ -45,7 +45,8 @@
 //! after it. Only the request that armed is affected, and nothing is kept past it.
 //!
 //! An operation may require a synced COMMIT (`Episode::sync_commit`,
-//! `execute_synced`).
+//! `execute_synced`). After an I/O error at any COMMIT that syncs, the outcome is
+//! unknown even when the rollback succeeds (spec R51; `commit_syncs`).
 //!
 //! Eligible BEGIN failures retain the original FnOnce and deadline. Only BUSY
 //! COMMIT on the same active transaction is retried in place; other failures
@@ -164,6 +165,8 @@ struct Gate {
     synthetic_commit: Arc<Mutex<Option<super::test_support::CommitFault>>>,
     #[cfg(any(test, feature = "test-support"))]
     synthetic_expiry: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    synthetic_sync_failure: Arc<AtomicBool>,
     /// Armed only around the executor's COMMIT. The commit hook turns every
     /// other commit into a rollback and the statement into an error.
     committing: Arc<AtomicBool>,
@@ -339,6 +342,14 @@ impl Gate {
                 None,
             ));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.synthetic_sync_failure.swap(false, Ordering::SeqCst) {
+            tx.execute_batch("ROLLBACK")?;
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC),
+                None,
+            ));
+        }
         #[cfg(test)]
         if let Some(result) = self
             .commit_probe
@@ -357,6 +368,8 @@ impl Gate {
             synthetic_commit: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             synthetic_expiry: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            synthetic_sync_failure: Arc::default(),
             committing: Arc::default(),
             transactions: Arc::default(),
             rolled_back: AtomicBool::new(false),
@@ -647,12 +660,14 @@ fn execute_episode<T>(
                         ));
                     }
                 } else {
-                    let error =
-                        finish_abandoned(connection, gate, state, episode, transaction, error, now);
                     // A sync can fail with the whole transaction already in the
                     // log, where a recovery after a restart finds it. SQLite's
-                    // rollback is then no proof of a noncommit.
-                    if episode.sync_commit && code == Some(RetryCode::Io) {
+                    // rollback is then no proof of a noncommit. Read the level
+                    // before the rollback: after a failed one, no statement runs.
+                    let unproven = code == Some(RetryCode::Io) && commit_syncs(&transaction);
+                    let error =
+                        finish_abandoned(connection, gate, state, episode, transaction, error, now);
+                    if unproven {
                         episode.outcome(WriteOutcome::Unknown, code);
                     }
                     if let Some(code) = code {
@@ -665,6 +680,14 @@ fn execute_episode<T>(
             }
         }
     }
+}
+
+/// Whether a COMMIT on this connection syncs the log: its level, whoever set it,
+/// is `FULL` or stricter. A level that cannot be read counts as one that does.
+fn commit_syncs(connection: &rusqlite::Connection) -> bool {
+    !connection
+        .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+        .is_ok_and(|level| level < FULL_SYNCHRONOUS)
 }
 
 /// Run one request with `synchronous=FULL`, so that its COMMIT syncs the log
@@ -1110,6 +1133,7 @@ impl<'a> Writer<'a> {
         super::test_support::CommitControl::new(
             self.gate.synthetic_commit.clone(),
             self.gate.synthetic_expiry.clone(),
+            self.gate.synthetic_sync_failure.clone(),
         )
     }
 
