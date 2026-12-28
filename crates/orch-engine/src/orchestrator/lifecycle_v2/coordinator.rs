@@ -35,7 +35,9 @@ use orch_core::{
     adapter::{AgentEventKind, ExecuteParams},
     clock::Clock,
     ids::IdGenerator,
-    process::{EnvInheritance, HeldEntry, HeldProcessManager, SpawnAdmission},
+    process::{
+        EnvInheritance, HeldEntry, HeldProcessManager, SpawnAdmission, SpawnReservation, SpawnScope,
+    },
     skills::SkillLoader,
     store::{
         Caller, Entity, EntityKind, Filter, PageRequest, Principal, Record, Storage, StoreError,
@@ -2020,6 +2022,71 @@ fn is_reported_completion(adapter: &str, event: &orch_core::adapter::AgentEvent)
     }
 }
 
+/// The reservation of one new local start. Its final admission is refused once
+/// the provider is closed, which a seal does before the spawn tracker closes.
+/// An admitted start keeps its admission, and the other reservations of the
+/// provider, which finishing an admitted run takes, are not refused.
+struct NewStart {
+    reservation: Box<dyn SpawnReservation>,
+    provider: Arc<dyn SpawnAdmission>,
+    admitted: bool,
+}
+
+impl SpawnReservation for NewStart {
+    fn try_admit(&mut self) -> bool {
+        // The held launch asks again, after the claim.
+        if !self.admitted && self.provider.is_closed() {
+            return false;
+        }
+        self.admitted = self.reservation.try_admit();
+        self.admitted
+    }
+
+    fn enter(self: Box<Self>) -> Box<dyn SpawnScope> {
+        self.reservation.enter()
+    }
+}
+
+#[cfg(test)]
+mod new_start_tests {
+    use super::*;
+    use orch_core::process::NoopSpawnAdmission;
+
+    struct Provider(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl SpawnAdmission for Provider {
+        async fn reserve(&self) -> Box<dyn SpawnReservation> {
+            NoopSpawnAdmission.reserve().await
+        }
+
+        fn is_closed(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    async fn new_start(provider: &Arc<Provider>) -> NewStart {
+        NewStart {
+            reservation: provider.reserve().await,
+            provider: provider.clone(),
+            admitted: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_provider_refuses_a_new_start_and_not_an_admitted_one() {
+        let provider = Arc::new(Provider(AtomicBool::new(false)));
+        let mut admitted = new_start(&provider).await;
+        assert!(admitted.try_admit());
+        let mut waiting = new_start(&provider).await;
+
+        provider.0.store(true, Ordering::Release);
+
+        assert!(admitted.try_admit(), "the held launch asks again");
+        assert!(!waiting.try_admit());
+    }
+}
+
 async fn execute(
     deps: Arc<Dependencies>,
     finish: Arc<Owner>,
@@ -2159,7 +2226,11 @@ async fn execute(
             key: request.key,
             request_sha256: hash,
         },
-        deps.admission.reserve().await,
+        Box::new(NewStart {
+            reservation: deps.admission.reserve().await,
+            provider: deps.admission.clone(),
+            admitted: false,
+        }),
         |reader| {
             std::io::copy(reader, &mut std::io::sink()).map_err(|e| {
                 orch_core::store::retries::stream::RetryStreamError::Store(StoreError::Backend(
@@ -2319,12 +2390,17 @@ async fn execute(
                 PrepareOutcome::AtCapacity => Outcome::AtCapacity,
                 PrepareOutcome::Controlled(refusal) => Outcome::Blocked(Blocked::Controls(refusal)),
                 PrepareOutcome::Exhausted(row) => {
-                    // A gated start's exhaustion is a further durable write:
-                    // it passes final admission again, on its own seat.
-                    if let Some(controls) = &controls
-                        && let Err(refusal) = controls.admit()
-                    {
-                        controls.end_held();
+                    // The exhaustion is a further durable write of a start: it
+                    // passes final admission again, a gated one on its own seat.
+                    let refusal = if deps.admission.is_closed() {
+                        Some(joined_controls::Refusal::ShuttingDown)
+                    } else {
+                        controls.as_ref().and_then(|c| c.admit().err())
+                    };
+                    if let Some(refusal) = refusal {
+                        if let Some(controls) = &controls {
+                            controls.end_held();
+                        }
                         return Ok(Outcome::Blocked(Blocked::Controls(refusal)));
                     }
                     // Keep the gate until the exhaustion write is durable, as the

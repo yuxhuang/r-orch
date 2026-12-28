@@ -286,7 +286,8 @@ pub(super) enum PrepareOutcome {
     Exhausted(Record),
     /// A replay is a receipt, never fresh authority to prepare another child.
     Replay(Option<String>),
-    /// Final admission of a gated start refused it: nothing was written.
+    /// Final admission refused it, under the seal or a gated start's own
+    /// controls: nothing was written.
     Controlled(joined_controls::Refusal),
 }
 
@@ -591,10 +592,14 @@ async fn prepare_start_gated(
     if cancellation.is_cancelled() {
         return Err(StartError::Cancelled);
     }
+    // Final admission, directly before the claim's write. The reservation is
+    // refused only once the runtime is sealed or its spawn tracker closed, and
+    // that is no failed start: nothing has been written.
     if !admission.try_admit() {
-        return Err(StartError::Admission);
+        return Ok(PrepareOutcome::Controlled(
+            joined_controls::Refusal::ShuttingDown,
+        ));
     }
-    // Final admission, directly before the claim's write.
     if let Some(gate) = gate
         && let Err(refusal) = gate.admit()
     {
@@ -1400,6 +1405,65 @@ where
 
 #[cfg(test)]
 mod tests;
+
+/// Final admission of a start over the in-memory store. No dispatch.
+#[cfg(test)]
+mod final_admission_tests {
+    use super::*;
+    use crate::container::diagnostic_fixture::Fixture;
+
+    /// The reservation of a sealed runtime.
+    struct Refused;
+
+    impl SpawnReservation for Refused {
+        fn try_admit(&mut self) -> bool {
+            false
+        }
+
+        fn enter(self: Box<Self>) -> Box<dyn orch_core::process::SpawnScope> {
+            unreachable!("a refused reservation is never entered")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_reservation_is_not_started_and_never_reaches_the_claim_writer() {
+        let f = Fixture::new("memory").await;
+        let caller = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        };
+        // No task and no agent is stored, so the claim writer could only fail.
+        let request = StartRequest {
+            selection: ClaimRequest {
+                task_id: "task".into(),
+                task_revision: orch_core::store::Revision::ONE,
+                agent_id: "agent".into(),
+                agent_revision: orch_core::store::Revision::ONE,
+                run_id: "run".into(),
+                now_ms: 1000,
+            },
+            explicit: false,
+            key: "synthetic-start-1".into(),
+            request_sha256: "a".repeat(64),
+        };
+        let outcome = prepare_start(
+            f.storage.as_ref(),
+            caller,
+            request,
+            Box::new(Refused),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Ok(PrepareOutcome::Controlled(
+                joined_controls::Refusal::ShuttingDown
+            ))
+        ));
+    }
+}
 
 fn reserve_start(
     unit: &mut dyn UnitOfWork,
