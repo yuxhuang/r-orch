@@ -14,7 +14,7 @@
 //! starter supplies. Nothing outside tests implements one.
 //!
 //! Not built here: the performance of pending intents (only finished ones are
-//! deleted), scheduling the event prune, the blob sweep and the daemon-wide
+//! deleted), scheduling the blob sweep and the daemon-wide
 //! attention queue.
 
 use std::{
@@ -69,13 +69,14 @@ use crate::{
 };
 
 /// The jobs that have a stored due time, and the key that stores each.
-const STORED: [(Job, DueJob); 8] = [
+const STORED: [(Job, DueJob); 9] = [
     (Job::PerformIntents, DueJob::PerformIntents),
     (Job::ExpireRequestKeys, DueJob::ExpireRequestKeys),
     (Job::ExpireContext, DueJob::ExpireContext),
     (Job::ExpireMessages, DueJob::ExpireMessages),
     (Job::EvaluateAttention, DueJob::EvaluateAttention),
     (Job::CheckpointWal, DueJob::CheckpointWal),
+    (Job::PruneEvents, DueJob::PruneEvents),
     (Job::ExpireAttention, DueJob::ExpireAttention),
     (Job::OptimizeDb, DueJob::OptimizeDb),
 ];
@@ -522,8 +523,6 @@ impl Inactive {
             wal,
             Arc::new(Fenced::new(ports.due, &handover)),
         );
-        // Event pruning stays out of the schedule until the engine and daemon
-        // share retention decoding and the expiry caller qualifies for #1304.
         // Blob sweeping stays out until #135 supplies the shared exclusion.
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
@@ -1038,6 +1037,97 @@ mod tests {
             assert_eq!(attention(&engine.storage, "").await.len(), 2);
             assert_eq!(runs(&engine.storage).await, before);
             drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn event_pruning_waits_for_its_saved_deadline_after_restart() {
+        with_stop_test_runtime(|| async {
+            const PRUNE_AT: u64 = 45_000;
+            const RUN: &str = "run_seeded";
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let event = store::events::SequencedEvent {
+                seq: 1,
+                event: orch_domain::RunEvent {
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    event_type: orch_domain::RunEventType::AgentOutput,
+                    data: serde_json::json!({"text": "synthetic output"}),
+                },
+            };
+            seed_run_with_event(&engine.storage, Some(event.clone())).await;
+            create(
+                &engine.storage,
+                vec![Entity::Config(ConfigEntry {
+                    key: orch_infra::sqlite::SUCCESS_RETENTION_KEY.into(),
+                    value: "0".into(),
+                })],
+            )
+            .await;
+            let due = engine.storage.due_times(caller()).expect("owner due times");
+            let deadline = T0 + i64::try_from(PRUNE_AT).expect("the test offset fits");
+            due.save(DueJob::PruneEvents, deadline)
+                .await
+                .expect("the future prune deadline is stored");
+            drop((due, engine));
+            stop(runtime).await;
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine.storage.due_times(caller()).expect("owner due times");
+            seed_rows(&engine.storage, "due").await;
+            start(&engine, &Disk::low(), &time).await;
+            let expiries = [at(1_000), at(30_000)];
+            until("context and message expiry", async || {
+                row_due(&due).await == expiries
+            })
+            .await;
+            assert_eq!(contexts(&engine.storage).await, ["kept-due"]);
+            assert_eq!(messages(&engine.storage).await, ["msg_kept-due"]);
+
+            time.advance_to(PRUNE_AT - 1);
+            two_ticks().await;
+            assert_eq!(due_of(&due, DueJob::PruneEvents).await, deadline);
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("a snapshot before pruning");
+            assert_eq!(
+                view.read_events(RUN, 0, 2)
+                    .await
+                    .expect("the retained event"),
+                [event]
+            );
+            drop(view);
+
+            time.advance_to(PRUNE_AT);
+            let next = deadline + 86_400_000;
+            until("the daily prune deadline advances", async || {
+                due_of(&due, DueJob::PruneEvents).await == next
+            })
+            .await;
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("a snapshot after pruning");
+            assert!(
+                view.read_events(RUN, 0, 2)
+                    .await
+                    .expect("the pruned events")
+                    .is_empty()
+            );
+            assert!(
+                view.get(EntityKind::Run, RUN)
+                    .await
+                    .expect("read the preserved run")
+                    .is_some()
+            );
+            drop((view, due, engine));
             stop(runtime).await;
         });
     }
@@ -2275,6 +2365,13 @@ mod tests {
 
     /// One finished run of an invented task, written through storage.
     async fn seed_run(storage: &SqliteStorage) {
+        seed_run_with_event(storage, None).await;
+    }
+
+    async fn seed_run_with_event(
+        storage: &SqliteStorage,
+        event: Option<store::events::SequencedEvent>,
+    ) {
         let mut run = orch_core::test_support::make_run();
         run.id = "run_seeded".into();
         run.task_id = "tsk_seeded".into();
@@ -2287,10 +2384,15 @@ mod tests {
                 else {
                     panic!("fresh seeded claim is blocked");
                 };
+                if let Some(event) = event {
+                    let appended =
+                        unit.append_events(&lease.run, &lease.lineage, lease.epoch, &[event])?;
+                    assert_eq!(appended.stored, 1);
+                }
                 unit.release_lease(&lease.task, &lease.lineage, lease.epoch)
             })
             .await
-            .unwrap();
+            .expect("store the invented finished run");
     }
 
     async fn runs(storage: &SqliteStorage) -> Vec<Record> {

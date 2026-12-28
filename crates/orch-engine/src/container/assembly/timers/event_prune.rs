@@ -1,4 +1,4 @@
-use orch_core::store::{self, Caller, Entity, Record, StoreError};
+use orch_core::store::{self, Caller, Record, StoreError};
 
 use super::super::retention::{FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY};
 use super::{Fenced, SqliteStorage, Timers};
@@ -46,21 +46,9 @@ impl EventPruner for Fenced<SqliteStorage> {
 }
 
 fn days(key: &str, row: Option<&Record>, default: Option<u32>) -> store::Result<Option<u32>> {
-    let Some(row) = row else {
-        return Ok(default);
-    };
-    if let Entity::Config(entry) = &row.entity {
-        match serde_json::from_str::<serde_json::Value>(&entry.value) {
-            Ok(serde_json::Value::String(value)) if value == "never" => return Ok(None),
-            Ok(serde_json::Value::Number(value)) => {
-                if let Some(days) = value.as_u64().and_then(|days| u32::try_from(days).ok()) {
-                    return Ok(Some(days));
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(StoreError::Backend(orch_core::error::Error::other(
-        format!("the stored setting {key} is not valid"),
-    )))
+    Retention::decode_row(row, default).ok_or_else(|| {
+        StoreError::Backend(orch_core::error::Error::other(format!(
+            "the stored setting {key} is not valid"
+        )))
+    })
 }
