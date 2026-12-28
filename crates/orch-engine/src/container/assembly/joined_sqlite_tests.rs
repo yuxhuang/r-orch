@@ -737,6 +737,8 @@ const SITES: &[(&str, &[&str])] = &[
             // The inactive startup dispatch decision, an `impl` block (R44).
             "orch-engine/src/container/assembly/saved_dispatch.rs",
             "orch-engine/src/container/assembly/settings.rs",
+            // The weak handle on the runtime's seal, an `impl` block (R139).
+            "orch-engine/src/container/assembly/stop_seal.rs",
             "orch-engine/src/container/assembly/timers.rs",
             "orch-engine/src/container/assembly/task_cancel.rs",
             STOP_TESTS,

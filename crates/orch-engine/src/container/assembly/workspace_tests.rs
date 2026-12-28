@@ -4560,6 +4560,65 @@ async fn an_ambiguous_release_check_never_releases_the_original_helper() {
     }
 }
 
+/// R128 and R139 at the startup save: an unknown COMMIT is read back, under the
+/// seal of an admitted stop too, and is never answered with the refusal of the
+/// writer's cutoff.
+#[tokio::test]
+async fn an_unknown_startup_commit_is_not_reported_as_refused() {
+    let (f, hooks) = Fixture::hooked().await;
+    let saved = f
+        .runtime
+        .inner
+        .storage
+        .saved_dispatch(caller())
+        .expect("the owner's switch");
+    f.runtime.stop_seal()(tokio::time::Instant::now());
+
+    // Committed, the answer lost: saved.
+    hooks
+        .faults
+        .arm(CommitFault::CommittedUnknown)
+        .expect("arm the next COMMIT");
+    let startup = f
+        .runtime
+        .start_dispatch(false, Some(true))
+        .await
+        .expect("read back as saved");
+    assert!(startup.enabled);
+    assert_eq!(saved.load().await.expect("the saved state"), Some(true));
+
+    // Rolled back, the answer lost: not committed, under its own name.
+    hooks
+        .faults
+        .arm(CommitFault::RolledBackUnknown)
+        .expect("arm the next COMMIT");
+    let error = f
+        .runtime
+        .start_dispatch(false, Some(false))
+        .await
+        .expect_err("read back as not committed")
+        .to_string();
+    assert!(error.contains("daemon write did not commit"), "{error}");
+    assert_eq!(saved.load().await.expect("the saved state"), Some(true));
+    drop(saved);
+    f.runtime.shutdown().await;
+
+    // The control: the refusal of a spent cutoff reads differently.
+    let (f, _hooks) = Fixture::hooked().await;
+    let admitted = tokio::time::Instant::now()
+        .checked_sub(STOP_DRAIN)
+        .expect("the clock is past one drain");
+    f.runtime.stop_seal()(admitted);
+    let refused = f
+        .runtime
+        .start_dispatch(false, Some(true))
+        .await
+        .expect_err("queued past the cutoff")
+        .to_string();
+    assert!(refused.contains("SQLite writer is closed"), "{refused}");
+    f.runtime.shutdown().await;
+}
+
 /// R44 and R139 at the served runtime's local entry.
 mod entry {
     use super::*;
