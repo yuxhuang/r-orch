@@ -509,7 +509,8 @@ fn execute_episode<T>(
     state.begin_transaction();
     episode.outcome(WriteOutcome::Unknown, None);
     transaction.set_drop_behavior(DropBehavior::Ignore);
-    let admitted = episode.check(now());
+    // SQLite may have waited past the Stop cutoff while acquiring the reservation.
+    let admitted = episode.check(now()).and_then(|()| gate.draining());
     #[cfg(any(test, feature = "test-support"))]
     let admitted = admitted.and_then(|()| {
         if gate.synthetic_expiry.swap(false, Ordering::SeqCst) {
@@ -520,8 +521,8 @@ fn execute_episode<T>(
     if let Err(error) = admitted {
         let error = finish_abandoned(connection, gate, state, episode, transaction, error, now);
         // The callback was never entered. A failed rollback replaces the
-        // overload, and an unproven one leaves the outcome Unknown.
-        if matches!(error, SqliteError::Overloaded)
+        // refusal, and an unproven one leaves the outcome Unknown.
+        if matches!(error, SqliteError::Overloaded | SqliteError::WriterClosed)
             && episode.snapshot().0 == WriteOutcome::RolledBack
         {
             episode.mark_refused_unentered();

@@ -757,6 +757,82 @@ fn a_deadline_that_passes_while_begin_waits_is_rechecked_before_the_body() {
 }
 
 #[test]
+fn stop_cutoff_that_passes_while_begin_waits_refuses_the_unentered_body() {
+    let (_temp, data) = test_data();
+    let mut connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the test writer");
+    connection
+        .execute_batch("CREATE TABLE sample(id INTEGER) STRICT")
+        .expect("create the sample table");
+    let holder = rusqlite::Connection::open_with_flags(
+        data.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .expect("open a second connection to the test database");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write reservation before the writer tries BEGIN");
+
+    let gate = Gate::install(&mut connection).expect("install the writer hooks");
+    let before_cutoff = Instant::now();
+    let cutoff = before_cutoff + Duration::from_secs(1);
+    gate.drain.set(cutoff).expect("publish the Stop cutoff");
+    let contended = Arc::new(AtomicBool::new(false));
+    let crossed_cutoff = Arc::clone(&contended);
+    *gate.clock.lock().expect("set the writer clock") = WorkerClock {
+        now: Arc::new(move || {
+            if crossed_cutoff.load(Ordering::Relaxed) {
+                cutoff
+            } else {
+                before_cutoff
+            }
+        }),
+        ..WorkerClock::default()
+    };
+    // Release the second connection only from inside the writer's contended
+    // BEGIN. SQLite then acquires the reservation on that same BEGIN call.
+    let saw_busy = Arc::clone(&contended);
+    connection
+        .for_migration()
+        .busy_handler(Some(move |attempt| {
+            if attempt != 0 {
+                return false;
+            }
+            saw_busy.store(true, Ordering::Relaxed);
+            holder.execute_batch("ROLLBACK").is_ok()
+        }))
+        .expect("install the contention handler");
+
+    let state = FailureState::new();
+    let episode = Episode::new(state.clone(), Some(cutoff + BOUND));
+    let mut entered = false;
+    let result = execute_episode(
+        &mut connection,
+        &gate,
+        &state,
+        &episode,
+        &|| gate.now(),
+        &|_| panic!("the writer must not need a new BEGIN attempt"),
+        |tx| {
+            entered = true;
+            tx.execute("INSERT INTO sample VALUES(1)", [])?;
+            Ok(())
+        },
+    );
+    assert!(contended.load(Ordering::Relaxed), "BEGIN must contend");
+    assert!(
+        matches!(result, Err(SqliteError::WriterClosed)),
+        "{result:?}"
+    );
+    assert!(!entered, "the callback must not run after the Stop cutoff");
+    assert!(episode.refused_unentered());
+    assert_eq!(episode.snapshot().0, WriteOutcome::RolledBack);
+    assert!(connection.is_autocommit(), "the reservation was released");
+    assert_eq!(state.failure(), None, "a clean rollback is no failure");
+    assert_eq!(count(&connection), 0, "no mutation was committed");
+}
+
+#[test]
 fn a_withdrawn_request_is_never_committed() {
     if !in_scenario_child("sqlite::writer::tests::a_withdrawn_request_is_never_committed") {
         return;
