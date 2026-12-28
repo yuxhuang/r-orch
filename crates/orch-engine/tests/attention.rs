@@ -974,7 +974,7 @@ async fn a_panicking_probe_leaves_admission_open() {
         let failed = input.sample(&clock).await;
         assert!(
             matches!(&failed, Err(error) if error.to_string().contains(
-                "disk measurement of /synthetic/data failed: the probe stopped without an answer"
+                "disk measurement unavailable"
             )),
             "{failed:?}"
         );
