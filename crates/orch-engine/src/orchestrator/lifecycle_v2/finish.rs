@@ -690,7 +690,10 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
                 } else {
                     TaskStatus::Cancelled
                 };
-                task.updated_at = r.finished_at.to_owned();
+                // A task row takes only the millisecond form of the end time.
+                task.updated_at = orch_core::clock::epoch_ms_from_iso(r.finished_at)
+                    .map(orch_core::clock::iso_from_epoch_ms)
+                    .ok_or_else(invalid)?;
                 agent.status = AgentStatus::Idle;
                 agent.current_task = None;
                 u.update(Entity::Task(task), tr.revision)?;

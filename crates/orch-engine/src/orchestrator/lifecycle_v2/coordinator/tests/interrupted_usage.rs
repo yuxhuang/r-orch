@@ -1925,12 +1925,18 @@ async fn an_unconfirmed_settlement_releases_nothing() {
 /// A finish refused by a full queue drops its collector. A replay releases
 /// nothing over a retained claim that still owes rows. Over the port it
 /// releases the run with the loss the refusal recorded, so the check can fail.
+///
+/// The shared record says attempt 1 of a task that counts none, at a time
+/// without the milliseconds that a task row requires. The replay refuses that
+/// finish and the closure ends the run. A record fitted to the claim takes the
+/// ordinary finish.
 #[tokio::test]
 async fn a_refused_finish_releases_no_retained_run() {
     use super::super::super::finish::owner::{Failure, Owner};
 
     for kind in BACKENDS {
-        for retained in [true, false] {
+        for (retained, fitted) in [(true, false), (false, false), (true, true), (false, true)] {
+            let label = format!("{kind}, retained: {retained}, fitted: {fitted}");
             let root = tempfile::tempdir().unwrap();
             orch_core::test_support::assert_hermetic(root.path());
             std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -1954,24 +1960,23 @@ async fn a_refused_finish_releases_no_retained_run() {
                 lease.lineage.clone(),
             );
             let full = owner.fill_queue().await;
-            // The record has to fit the claim: the shared one says attempt 1 of
-            // a task that counts none, at a time without the milliseconds that
-            // a task row requires.
             let mut record = bound_finish_record(&lease);
-            record.outcome.finished_at = "2026-01-01T00:00:00.000Z".into();
-            let attempt = record.policy.attempt;
-            held.storage
-                .transaction(caller(), Lane::Entities, move |unit| {
-                    let row = unit.get(EntityKind::Task, TASK)?.expect("the claimed task");
-                    let Entity::Task(mut task) = row.entity else {
-                        panic!("expected task");
-                    };
-                    task.attempts = attempt;
-                    unit.update(Entity::Task(task), row.revision)?;
-                    Ok(())
-                })
-                .await
-                .expect("count the claimed attempt");
+            if fitted {
+                record.outcome.finished_at = "2026-01-01T00:00:00.000Z".into();
+                let attempt = record.policy.attempt;
+                held.storage
+                    .transaction(caller(), Lane::Entities, move |unit| {
+                        let row = unit.get(EntityKind::Task, TASK)?.expect("the claimed task");
+                        let Entity::Task(mut task) = row.entity else {
+                            panic!("expected task");
+                        };
+                        task.attempts = attempt;
+                        unit.update(Entity::Task(task), row.revision)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("count the claimed attempt");
+            }
             let submitted = owner.submit_collected(record, collector).await;
             assert_eq!(submitted, Err(Failure::Full), "{kind}");
             drop(full);
@@ -1979,8 +1984,30 @@ async fn a_refused_finish_releases_no_retained_run() {
             assert_eq!(
                 held_leases(held.storage.as_ref()).await,
                 usize::from(retained),
-                "{kind}, retained: {retained}"
+                "{label}"
             );
+            if !retained {
+                let view = held.storage.read(caller()).await.expect("after the replay");
+                let row = view.get(EntityKind::Run, RUN).await.expect("read run");
+                let Some(Entity::Run(run)) = row.map(|row| row.entity) else {
+                    panic!("expected run");
+                };
+                let row = view.get(EntityKind::Task, TASK).await.expect("read task");
+                let Some(Entity::Task(task)) = row.map(|row| row.entity) else {
+                    panic!("expected task");
+                };
+                // Only the closure cancels a run whose record says it
+                // succeeded. Its task time keeps the record's instant.
+                let ended = if fitted {
+                    RunStatus::Succeeded
+                } else {
+                    RunStatus::Cancelled
+                };
+                assert_eq!(run.status, ended, "{label}");
+                if !fitted {
+                    assert_eq!(task.updated_at, "2026-01-01T00:00:00.000Z", "{label}");
+                }
+            }
             owner.shutdown().await.unwrap();
         }
     }
