@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::future::pending;
@@ -19,6 +19,7 @@ use orch_core::store::{
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
+use tracing::level_filters::LevelFilter;
 
 use super::super::driver::{Driver, Stopped, TICK};
 use super::super::jobs::wal::SIZE_TRIGGER_BYTES;
@@ -698,8 +699,8 @@ async fn the_log_is_called_by_size_from_64_mib_and_by_time_when_due() {
             }
         );
         let expected: Vec<&str> = trigger.into_iter().collect();
-        assert_eq!(recorded.triggers(), expected, "{bytes:?} due={due}");
         assert_eq!(lock(&f.log.calls).len(), expected.len());
+        assert_eq!(recorded.triggers(), expected, "{bytes:?} due={due}");
     }
 }
 
@@ -832,8 +833,43 @@ async fn a_stop_before_the_call_submits_none() {
 }
 
 /// The `wal.checkpoint` records that the job logs, by their trigger.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Recorded(Arc<Mutex<Vec<String>>>);
+
+impl Default for Recorded {
+    fn default() -> Self {
+        LazyLock::force(&ANCHOR);
+        Self(Arc::default())
+    }
+}
+
+/// Registered before the first recorder and kept for the life of the process.
+/// While only one subscriber is registered, `tracing` asks just the thread that
+/// first reaches a logging statement whether to listen, and caches the answer,
+/// so a test without a recorder can switch off what another test records. With
+/// this one kept, every recorder is at least the second, and all are asked.
+static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(Off));
+
+/// Listens to nothing and is never a thread's subscriber. Its hint keeps every
+/// statement unreached, so uncached, while it is the only one registered.
+struct Off;
+
+impl tracing::Subscriber for Off {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
 
 impl Recorded {
     fn triggers(&self) -> Vec<String> {

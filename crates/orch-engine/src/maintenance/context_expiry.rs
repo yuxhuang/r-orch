@@ -2,8 +2,10 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use orch_core::store::expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryStore};
 use orch_core::store::{
-    Caller, Entity, Filter, Lane, PageRequest, Result, Sort, Storage, StorageExt,
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Record, Result, Revision, Sort, Storage,
+    StorageExt,
 };
 
 use crate::NativeReadError;
@@ -17,6 +19,25 @@ pub(crate) async fn expire(storage: &dyn Storage, caller: Caller, now: &str) -> 
         storage,
         caller,
         Filter::Context { live_at: None },
+        |entity| context_expired(entity, now),
+    )
+    .await
+}
+
+/// [`expire`] over one page of the storage's physical scan, from `cursor`.
+pub(super) async fn expire_scanned(
+    storage: &dyn Storage,
+    pages: &dyn RowExpiryStore,
+    caller: Caller,
+    now: &str,
+    cursor: &mut Option<RowExpiryCursor>,
+) -> Result<usize> {
+    delete_expired_scanned(
+        storage,
+        pages,
+        caller,
+        RowExpiryFamily::Context,
+        cursor,
         |entity| context_expired(entity, now),
     )
     .await
@@ -115,7 +136,7 @@ async fn delete_expired_batch(
                 .into_iter()
                 .filter(|row| is_expired(&row.entity))
                 .take(remaining)
-                .map(|row| (row.entity.id().to_owned(), row.revision, row.position)),
+                .map(candidate),
         );
         let Some(next) = page.next_cursor else {
             break;
@@ -131,6 +152,61 @@ async fn delete_expired_batch(
         return Ok(None);
     }
 
+    delete_unchanged(storage, caller, kind, candidates)
+        .await
+        .map(|deleted| Some((found, deleted)))
+}
+
+/// One bounded pass of a timer. It reads at most [`BATCH_SIZE`] stored rows
+/// after `cursor`, expired or not, and deletes the expired ones among them.
+/// The page is answered once its read has ended, so the delete follows it.
+///
+/// `cursor` moves only when the pass has settled, so a failed read or write is
+/// tried again from the same place. A short page puts it back at the first row.
+pub(super) async fn delete_expired_scanned(
+    storage: &dyn Storage,
+    pages: &dyn RowExpiryStore,
+    caller: Caller,
+    family: RowExpiryFamily,
+    cursor: &mut Option<RowExpiryCursor>,
+    is_expired: impl Fn(&Entity) -> bool + Send,
+) -> Result<usize> {
+    let kind = match family {
+        RowExpiryFamily::Context => EntityKind::Context,
+        RowExpiryFamily::Message => EntityKind::Message,
+    };
+    let page = pages
+        .read_expiry_page(caller.clone(), family, cursor.as_ref(), BATCH_SIZE)
+        .await?;
+    let candidates: Vec<_> = page
+        .rows
+        .into_iter()
+        .filter(|row| is_expired(&row.entity))
+        .map(candidate)
+        .collect();
+    let deleted = if candidates.is_empty() {
+        0
+    } else {
+        delete_unchanged(storage, caller, kind, candidates).await?
+    };
+    *cursor = page.next;
+    Ok(deleted)
+}
+
+/// A row chosen for removal, as it was read: its id, revision and position.
+type Candidate = (String, Revision, u64);
+
+fn candidate(row: Record) -> Candidate {
+    (row.entity.id().to_owned(), row.revision, row.position)
+}
+
+/// In one transaction, delete each candidate that is still as it was read.
+async fn delete_unchanged(
+    storage: &dyn Storage,
+    caller: Caller,
+    kind: EntityKind,
+    candidates: Vec<Candidate>,
+) -> Result<usize> {
     storage
         .transaction(caller, Lane::Maintenance, move |unit| {
             let mut deleted = 0;
@@ -147,7 +223,6 @@ async fn delete_expired_batch(
             Ok(deleted)
         })
         .await
-        .map(|deleted| Some((found, deleted)))
 }
 
 #[cfg(test)]

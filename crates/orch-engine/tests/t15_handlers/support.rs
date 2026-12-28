@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -35,6 +35,7 @@ use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use tokio::sync::Notify;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
+use tracing::level_filters::LevelFilter;
 
 pub const DAY: i64 = 86_400_000;
 pub const MINUTE: i64 = 60_000;
@@ -677,8 +678,43 @@ pub struct Logged {
 }
 
 /// The records of the calls made while it is the thread's subscriber.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Recorded(Arc<Mutex<Vec<Logged>>>);
+
+impl Default for Recorded {
+    fn default() -> Self {
+        LazyLock::force(&ANCHOR);
+        Self(Arc::default())
+    }
+}
+
+/// Registered before the first recorder and kept for the life of the process.
+/// While only one subscriber is registered, `tracing` asks just the thread that
+/// first reaches a logging statement whether to listen, and caches the answer,
+/// so a test without a recorder can switch off what another test records. With
+/// this one kept, every recorder is at least the second, and all are asked.
+static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(Off));
+
+/// Listens to nothing and is never a thread's subscriber. Its hint keeps every
+/// statement unreached, so uncached, while it is the only one registered.
+struct Off;
+
+impl tracing::Subscriber for Off {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        Some(LevelFilter::OFF)
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
 
 impl Recorded {
     pub fn calls(&self) -> Vec<Logged> {

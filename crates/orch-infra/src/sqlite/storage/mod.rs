@@ -90,7 +90,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use view::{ReadView, Unit};
 
 /// Import-only physical whole-get capacity. The capacity is charged only while a
@@ -570,9 +570,14 @@ struct Owner {
     /// reaches its facts runs it first.
     #[cfg(any(test, feature = "test-support"))]
     before_facts: Mutex<Option<status::FactsHook>>,
+    /// Set by `observe_expiry_pages`.
+    #[cfg(any(test, feature = "test-support"))]
+    expiry_observer: Mutex<Option<ExpiryObserver>>,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
+#[cfg(any(test, feature = "test-support"))]
+type ExpiryObserver = Arc<dyn Fn(super::test_support::ExpiryScan) + Send + Sync>;
 impl Owner {
     fn stop(&self) {
         self.exports.seal();
@@ -647,6 +652,29 @@ impl SqliteStorage {
     #[cfg(any(test, feature = "test-support"))]
     pub fn read_fault_pending(&self) -> bool {
         self.owner.read_fault.load(Ordering::SeqCst)
+    }
+    /// Tell `observer` of every page of row expiry asked of this storage from
+    /// now on, through any handle. It is called on the reader's thread with the
+    /// page's transaction open, so a blocking observer holds that page.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn observe_expiry_pages(
+        &self,
+        observer: impl Fn(super::test_support::ExpiryScan) + Send + Sync + 'static,
+    ) {
+        *self
+            .owner
+            .expiry_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(observer));
+    }
+    /// The observer, taken out of its lock so that it may block.
+    #[cfg(any(test, feature = "test-support"))]
+    fn expiry_observer(&self) -> Option<ExpiryObserver> {
+        self.owner
+            .expiry_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn open(data: Arc<DataDir>, options: StorageOptions) -> Result<Self> {
@@ -942,6 +970,8 @@ impl SqliteStorage {
                     read_fault: AtomicBool::new(false),
                     #[cfg(any(test, feature = "test-support"))]
                     before_facts: Mutex::new(None),
+                    #[cfg(any(test, feature = "test-support"))]
+                    expiry_observer: Mutex::new(None),
                     #[cfg(test)]
                     close_control,
                 });
@@ -1269,8 +1299,118 @@ fn public_result<T>(state: &FailureState, result: store::Result<T>) -> store::Re
     result
 }
 const SNAPSHOT_CALL_CAPACITY: usize = 16;
-type RetiredReply = Box<dyn FnOnce() + Send>;
+/// An answer held until the read transaction has ended, and told how it did.
+type RetiredReply = Box<dyn FnOnce(&Result<()>) + Send>;
 type ReadJob = Box<dyn FnOnce(&ReadView<'_, '_>, &mut Option<RetiredReply>) -> Result<()> + Send>;
+/// When the job of a reader call gives its caller what it read.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// From inside the job, with the snapshot still open.
+    AtOnce,
+    /// Once the transaction has ended, and as an error if that was not clean.
+    AfterTheEnd,
+}
+/// What a caller is told of a reader call that failed as a whole.
+fn reader_failure(
+    state: &FailureState,
+    observed: u64,
+    snapshot_expired: bool,
+    panicked: bool,
+) -> StoreError {
+    backend(if state.fatal_observations() != observed {
+        "storage_unavailable"
+    } else if snapshot_expired {
+        "snapshot_expired"
+    } else if panicked {
+        "SQLite reader operation panicked"
+    } else {
+        "SQLite storage operation failed"
+    })
+}
+/// The job of one reader call, on a snapshot or as a read of its own, so that
+/// its errors are classified in one place. Only `f` may panic here: unwinding
+/// past the job would drop the reply while the transaction is still open.
+fn read_job<T: Send + 'static>(
+    answer: Answer,
+    capacity: Option<OwnedSemaphorePermit>,
+    observed: u64,
+    expired: Arc<AtomicBool>,
+    reply: oneshot::Sender<store::Result<T>>,
+    f: impl FnOnce(&ReadView<'_, '_>) -> Result<T> + Send + 'static,
+) -> ReadJob {
+    Box::new(move |view, retired_reply| {
+        let _capacity = capacity;
+        // Only the reader operation is contained. An adapter panic retires
+        // this view, but is not evidence of database corruption (R140).
+        let (result, panicked) =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(view))) {
+                Ok(result) => (view.observed(result), false),
+                Err(_) => (
+                    Err(SqliteError::Store(backend(
+                        "SQLite reader operation panicked",
+                    ))),
+                    true,
+                ),
+            };
+        let result = if expired.load(Ordering::SeqCst) {
+            Err(SqliteError::SnapshotExpired)
+        } else {
+            result
+        };
+        let result = result.and_then(|value| {
+            view.shared.refuse_fresh_fatal(observed)?;
+            Ok(value)
+        });
+        let told = match result {
+            Ok(value) => Ok(value),
+            Err(SqliteError::Store(error))
+                if !panicked && view.shared.refuse_fresh_fatal(observed).is_ok() =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                let snapshot_expired = matches!(error, SqliteError::SnapshotExpired);
+                let state = view.shared.state.clone();
+                // Answer only after ReadPool has classified the original
+                // error, retired the connection and updated its one streak.
+                *retired_reply = Some(Box::new(move |_| {
+                    let failure = reader_failure(&state, observed, snapshot_expired, panicked);
+                    let _ = reply.send(Err(failure));
+                }));
+                return Err(error);
+            }
+        };
+        match answer {
+            Answer::AtOnce => {
+                let _ = reply.send(told);
+            }
+            Answer::AfterTheEnd => {
+                let state = view.shared.state.clone();
+                *retired_reply = Some(Box::new(move |ended| {
+                    let _ = reply.send(match ended {
+                        Ok(()) => told,
+                        // Nothing that was read is given out when the end of
+                        // its transaction cannot be shown.
+                        Err(error) => Err(reader_failure(
+                            &state,
+                            observed,
+                            matches!(error, SqliteError::SnapshotExpired),
+                            false,
+                        )),
+                    });
+                }));
+            }
+        }
+        Ok(())
+    })
+}
+/// The answer of an admitted reader job that was dropped unrun, which happens
+/// only after its worker has left the transaction, or without one.
+fn unanswered(shared: &Shared, observed: u64) -> StoreError {
+    port(shared.refuse_fresh_fatal(observed))
+        .err()
+        .unwrap_or_else(|| backend("snapshot_expired"))
+}
 struct OpenRead {
     expired: Arc<AtomicBool>,
     caller: Caller,
@@ -1306,63 +1446,14 @@ impl Snapshot {
             .map_err(|_| backend("snapshot_expired"))?;
         port(self.owner.shared.readable())?;
         let (reply, answer) = oneshot::channel();
-        let observed = self.observed;
-        let expired = self.expired.clone();
-        let job: ReadJob = Box::new(move |view, retired_reply| {
-            let _capacity = capacity;
-            // Only the reader operation is contained. An adapter panic retires
-            // this view, but is not evidence of database corruption (R140).
-            let (result, panicked) =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(view))) {
-                    Ok(result) => (view.observed(result), false),
-                    Err(_) => (
-                        Err(SqliteError::Store(backend(
-                            "SQLite reader operation panicked",
-                        ))),
-                        true,
-                    ),
-                };
-            let result = if expired.load(Ordering::SeqCst) {
-                Err(SqliteError::SnapshotExpired)
-            } else {
-                result
-            };
-            let result = result.and_then(|value| {
-                view.shared.refuse_fresh_fatal(observed)?;
-                Ok(value)
-            });
-            match result {
-                Ok(value) => {
-                    let _ = reply.send(Ok(value));
-                    Ok(())
-                }
-                Err(SqliteError::Store(error))
-                    if !panicked && view.shared.refuse_fresh_fatal(observed).is_ok() =>
-                {
-                    let _ = reply.send(Err(error));
-                    Ok(())
-                }
-                Err(error) => {
-                    let snapshot_expired = matches!(error, SqliteError::SnapshotExpired);
-                    let state = view.shared.state.clone();
-                    // Answer only after ReadPool has classified the original
-                    // error, retired the connection and updated its one streak.
-                    *retired_reply = Some(Box::new(move || {
-                        let message = if state.fatal_observations() != observed {
-                            "storage_unavailable"
-                        } else if snapshot_expired {
-                            "snapshot_expired"
-                        } else if panicked {
-                            "SQLite reader operation panicked"
-                        } else {
-                            "SQLite storage operation failed"
-                        };
-                        let _ = reply.send(Err(backend(message)));
-                    }));
-                    Err(error)
-                }
-            }
-        });
+        let job = read_job(
+            Answer::AtOnce,
+            Some(capacity),
+            self.observed,
+            self.expired.clone(),
+            reply,
+            f,
+        );
         self.commands.try_send(job).map_err(|e| match e {
             mpsc::TrySendError::Full(_) => backend("overloaded"),
             mpsc::TrySendError::Disconnected(_) => backend("snapshot_expired"),
@@ -1383,9 +1474,7 @@ impl Snapshot {
     /// and reach this path. Once the receiver disconnects, a failed `try_send`
     /// is mapped to `snapshot_expired`.
     fn dropped(&self) -> StoreError {
-        port(self.owner.shared.refuse_fresh_fatal(self.observed))
-            .err()
-            .unwrap_or_else(|| backend("snapshot_expired"))
+        unanswered(&self.owner.shared, self.observed)
     }
 }
 fn read_worker(
@@ -1493,7 +1582,7 @@ fn read_worker(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)[index] = None;
         if let Some(reply) = retired_reply {
-            reply();
+            reply(&result);
         }
         if let Some(ready) = ready {
             let _ = ready.send(result);
@@ -1501,14 +1590,21 @@ fn read_worker(
     }
 }
 impl SqliteStorage {
-    async fn snapshot(&self, caller: Caller) -> store::Result<Snapshot> {
+    /// The request for one reader's transaction, with its admission clock and
+    /// the fault of `fail_next_read`: what a snapshot and a read of its own
+    /// share. It queues nothing. The last value is the baseline of fatal
+    /// observations.
+    fn open_request(
+        &self,
+        caller: Caller,
+        commands: mpsc::Receiver<ReadJob>,
+    ) -> store::Result<(OpenRead, oneshot::Receiver<Result<()>>, u64)> {
         #[cfg(any(test, feature = "test-support"))]
         if self.owner.read_fault.swap(false, Ordering::SeqCst) {
             return Err(backend("synthetic read fault"));
         }
         port(self.owner.shared.readable())?;
         let observed = self.owner.shared.state.fatal_observations();
-        let (commands, receiver) = mpsc::sync_channel(SNAPSHOT_CALL_CAPACITY);
         let (ready, answer) = oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(200);
         #[cfg(all(fixture_admission, debug_assertions, not(test)))]
@@ -1517,16 +1613,71 @@ impl SqliteStorage {
         #[cfg(test)]
         self.owner.shared.bind_armed_idle_control(&expired);
         let request = OpenRead {
-            expired: expired.clone(),
-            caller: caller.clone(),
+            expired,
+            caller,
             deadline,
-            commands: receiver,
+            commands,
             ready,
         };
+        Ok((request, answer, observed))
+    }
+    /// Hand a request to the readers: its one queue transfer.
+    fn queue_read(&self, request: OpenRead) -> store::Result<()> {
         self.owner
             .reads
             .try_send(request)
-            .map_err(|_| backend("overloaded"))?;
+            .map_err(|_| backend("overloaded"))
+    }
+    /// `f` over a snapshot made for it, as one job handed over once: the open,
+    /// the call and the end of the transaction. The first poll makes that
+    /// transfer or refuses. An answer comes only when the transaction has ended
+    /// or can no longer begin, so it may be acted on. No clock of the caller's
+    /// cuts the wait short: a reader that takes the request late refuses it
+    /// unread. Dropping the waiter ends nothing that a reader has taken.
+    async fn read_settled<T: Send + 'static>(
+        &self,
+        caller: Caller,
+        f: impl FnOnce(&ReadView<'_, '_>) -> Result<T> + Send + 'static,
+    ) -> store::Result<T> {
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let (request, ready, observed) = self.open_request(caller, receiver)?;
+        let (reply, answer) = oneshot::channel();
+        let job = read_job(
+            Answer::AfterTheEnd,
+            None,
+            observed,
+            request.expired.clone(),
+            reply,
+            f,
+        );
+        // The one job and then no sender: the reader runs it and ends its
+        // transaction.
+        commands
+            .try_send(job)
+            .map_err(|_| backend("snapshot_expired"))?;
+        drop(commands);
+        self.queue_read(request)?;
+        match ready.await {
+            // The transaction began, and only its end answers.
+            Ok(Ok(())) => answer
+                .await
+                .unwrap_or_else(|_| Err(unanswered(&self.owner.shared, observed))),
+            // Nothing is open: it never began, or it ended before the job.
+            Ok(Err(error)) => {
+                port(self.owner.shared.refuse_fresh_fatal(observed))?;
+                port(Err(error))
+            }
+            Err(_) => {
+                port(self.owner.shared.refuse_fresh_fatal(observed))?;
+                Err(backend("SQLite reader closed"))
+            }
+        }
+    }
+    async fn snapshot(&self, caller: Caller) -> store::Result<Snapshot> {
+        let (commands, receiver) = mpsc::sync_channel(SNAPSHOT_CALL_CAPACITY);
+        let (request, answer, observed) = self.open_request(caller.clone(), receiver)?;
+        let (deadline, expired) = (request.deadline, request.expired.clone());
+        self.queue_read(request)?;
         #[cfg(not(test))]
         let answer =
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), answer).await;
