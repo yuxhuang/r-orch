@@ -1608,6 +1608,36 @@ async fn claimed(storage: &dyn Storage) -> Lease {
         .unwrap()
 }
 
+/// [`claimed`], with the claim made by the store's allocation. Only that records
+/// a claim for the run: without one the store answers the run's finish with
+/// `NotTheClaim`, and the run is closed instead of finished.
+async fn allocated(storage: &dyn Storage) -> Lease {
+    use orch_core::store::leases::ClaimedRunOutcome;
+
+    storage
+        .transaction(caller(), Lane::Claims, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = TASK.into();
+            task.status = TaskStatus::InProgress;
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = AGENT.into();
+            agent.current_task = Some(TASK.into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = RUN.into();
+            run.task_id = TASK.into();
+            run.agent_id = AGENT.into();
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+            else {
+                panic!("the claim was refused");
+            };
+            Ok(lease)
+        })
+        .await
+        .expect("allocate the claimed run")
+}
+
 /// How a direct R37 cancel goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Release {
@@ -1928,8 +1958,8 @@ async fn an_unconfirmed_settlement_releases_nothing() {
 ///
 /// The shared record says attempt 1 of a task that counts none, at a time
 /// without the milliseconds that a task row requires. The replay refuses that
-/// finish and the closure ends the run. A record fitted to the claim takes the
-/// ordinary finish.
+/// finish and the closure ends the run. A record fitted to the claim, of a run
+/// whose claim the store allocated, takes the ordinary finish.
 #[tokio::test]
 async fn a_refused_finish_releases_no_retained_run() {
     use super::super::super::finish::owner::{Failure, Owner};
@@ -1944,7 +1974,11 @@ async fn a_refused_finish_releases_no_retained_run() {
                 crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
             let f = Fixture::new(kind).await;
             let held = steady_authority(&f, kind).await;
-            let lease = claimed(held.storage.as_ref()).await;
+            let lease = if fitted {
+                allocated(held.storage.as_ref()).await
+            } else {
+                claimed(held.storage.as_ref()).await
+            };
             let collector = if retained {
                 unconfirmed(&lease)
             } else {
