@@ -323,6 +323,8 @@ fn parse_pointer(bytes: &[u8]) -> Option<String> {
     String::from_utf8(id.to_vec()).ok()
 }
 
+mod record;
+
 #[cfg(test)]
 mod tests;
 
