@@ -11,7 +11,7 @@
 //! one fails the tick. "Retry decisions carried through a claim" (T14) takes one
 //! chosen pair from such a snapshot to its claim.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,8 +31,9 @@ use orch_core::store::events::{EventGap, EventRead, SequencedEvent};
 use orch_core::store::expiry::ExpiryRead;
 use orch_core::store::finish::{FinishRead, ProjectTotals, RunResult};
 use orch_core::store::intents::{Intent, IntentRead};
+use orch_core::store::leases::restart::{PeerReservation, ReservationOutcome};
 use orch_core::store::leases::{
-    LEASE_MS, Lease, LeaseRead, NewLease, restart::PeerReservationRecord,
+    ClaimOutcome, LEASE_MS, Lease, LeaseRead, NewLease, restart::PeerReservationRecord,
 };
 use orch_core::store::retries::stream::{self, RetryTextPage, RetryTextRead, RetryTextSink};
 use orch_core::store::retries::{MAX_RETRY_ERROR_BYTES, Retry, RetryCursor, RetryPage, RetryRead};
@@ -43,11 +44,12 @@ use orch_core::store::{
 use orch_core::test_support::{FixedClock, make_agent, make_run, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
 use orch_domain::{Agent, AgentStatus, Goal, GoalStatus, RemoteRef, Run, RunStatus, Task};
+use orch_engine::joined_controls::Origin;
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickSample};
 use orch_engine::scheduler::stored::{
-    AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Provider, Refresh, Selection,
-    StoredInputError, TickContext, TickSettings, TickSource,
+    AdmissionPolicy, ClaimAttempt, Defect, MeasuredTick, PageSource, Pass, Planned, Provider,
+    Refresh, Selection, StoredInputError, TickContext, TickSettings, TickSource,
 };
 use orch_infra::blob::BlobHash;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -5339,6 +5341,464 @@ async fn a_foreign_selection_takes_no_turn_on_the_receiving_writer(storage: &dyn
     assert_eq!(writes.load(Ordering::SeqCst), 2);
 }
 
+// ── One pass planned without claiming (#1057) ──────────────────────────────
+
+/// Nothing to pass over.
+static NOTHING: BTreeSet<String> = BTreeSet::new();
+
+/// What a pass of `origin` samples when it knows of no controller, no full disk
+/// and nothing to pass over.
+fn pass_of(origin: Origin) -> Pass<'static> {
+    Pass {
+        origin,
+        controller: None,
+        below_disk_floor: false,
+        skip_tasks: &NOTHING,
+        skip_agents: &NOTHING,
+    }
+}
+
+const ORIGINS: [Origin; 3] = [Origin::Automatic, Origin::Owner, Origin::Batch(7)];
+
+fn names<const N: usize>(ids: [&str; N]) -> BTreeSet<String> {
+    ids.map(String::from).into()
+}
+
+/// The open policy with one fact changed.
+fn open_but(edit: fn(&mut AdmissionPolicy)) -> AdmissionPolicy {
+    let mut policy = AdmissionPolicy::new();
+    edit(&mut policy);
+    policy
+}
+
+async fn plan(desk: &Desk<'_>, request: Request, pass: &Pass<'_>) -> Planned {
+    desk.provider
+        .plan(LegacyScheduler, 1, request, pass, DUE)
+        .await
+        .expect("the stored inputs are complete")
+}
+
+/// The decision of a plan that was admitted.
+async fn decided(desk: &Desk<'_>, request: Request, pass: &Pass<'_>) -> Decision {
+    match plan(desk, request, pass).await {
+        Planned::Decided(decision) => decision,
+        Planned::NotAdmitted => panic!("the plan was not admitted"),
+    }
+}
+
+/// The saved switch holds back the daemon's own loop and nobody else.
+async fn the_switch_holds_back_only_the_automatic_origin(storage: &dyn Storage) {
+    seed(storage, vec![task("tsk_1", Todo)], vec![agent("agt_1")]).await;
+    let desk = admit_as(storage, caller(), open_but(|p| p.dispatch = false));
+    for request in [Request::Tick, launch("tsk_1")] {
+        let automatic = plan(&desk, request.clone(), &pass_of(Origin::Automatic)).await;
+        assert_eq!(automatic, Planned::NotAdmitted, "{request:?}");
+        for origin in [Origin::Owner, Origin::Batch(7)] {
+            let decision = decided(&desk, request.clone(), &pass_of(origin)).await;
+            assert_eq!(
+                pairs(&decision),
+                [("tsk_1", "agt_1")],
+                "{origin:?} {request:?}"
+            );
+        }
+    }
+
+    // The control: with the switch on the automatic loop plans the same pair.
+    refresh(&desk, AdmissionPolicy::new())
+        .await
+        .expect("a refresh");
+    for request in [Request::Tick, launch("tsk_1")] {
+        let decision = decided(&desk, request, &pass_of(Origin::Automatic)).await;
+        assert_eq!(pairs(&decision), [("tsk_1", "agt_1")]);
+    }
+
+    // The launch fact still holds back a launch, and no tick.
+    refresh(&desk, open_but(|p| p.explicit_launch = false))
+        .await
+        .expect("a refresh");
+    for origin in ORIGINS {
+        let launched = plan(&desk, launch("tsk_1"), &pass_of(origin)).await;
+        assert_eq!(launched, Planned::NotAdmitted, "{origin:?}");
+        let ticked = decided(&desk, Request::Tick, &pass_of(origin)).await;
+        assert_eq!(pairs(&ticked), [("tsk_1", "agt_1")], "{origin:?}");
+    }
+}
+
+/// Either the pass's sample or the admitted fact refuses every origin.
+async fn a_full_disk_holds_back_every_origin(storage: &dyn Storage) {
+    seed(storage, vec![task("tsk_1", Todo)], vec![agent("agt_1")]).await;
+    let desk = admit(storage);
+    let full = admit_as(storage, caller(), open_but(|p| p.below_disk_floor = true));
+    for origin in ORIGINS {
+        for request in [Request::Tick, launch("tsk_1")] {
+            let sampled = Pass {
+                below_disk_floor: true,
+                ..pass_of(origin)
+            };
+            let refused = plan(&desk, request.clone(), &sampled).await;
+            assert_eq!(refused, Planned::NotAdmitted, "{origin:?} {request:?}");
+            // A healthy sample does not override what was admitted.
+            let refused = plan(&full, request.clone(), &pass_of(origin)).await;
+            assert_eq!(refused, Planned::NotAdmitted, "{origin:?} {request:?}");
+            let healthy = decided(&desk, request, &pass_of(origin)).await;
+            assert_eq!(pairs(&healthy), [("tsk_1", "agt_1")], "{origin:?}");
+        }
+    }
+}
+
+/// A passed-over task gives up its pair and takes no run slot with it.
+async fn a_skipped_task_leaves_its_agent_and_its_slot_to_the_next(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![task("tsk_a", Todo), task("tsk_b", Todo)],
+        vec![agent("agt_x")],
+    )
+    .await;
+    put_run_cap(storage, "1").await;
+    let desk = admit(storage);
+    let all = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&all), [("tsk_a", "agt_x")]);
+
+    let skip = names(["tsk_a"]);
+    let skipping = Pass {
+        skip_tasks: &skip,
+        ..pass_of(Origin::Automatic)
+    };
+    let next = decided(&desk, Request::Tick, &skipping).await;
+    assert_eq!(pairs(&next), [("tsk_b", "agt_x")]);
+    let launched = decided(&desk, launch("tsk_a"), &skipping).await;
+    assert_eq!(launched, Decision::default());
+}
+
+async fn a_skipped_prerequisite_still_holds_its_dependent(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_a", Todo),
+            Task {
+                depends_on: vec!["tsk_a".into()],
+                ..task("tsk_b", Todo)
+            },
+            task("tsk_c", Todo),
+        ],
+        vec![agent("agt_1"), agent("agt_2")],
+    )
+    .await;
+    let desk = admit(storage);
+    let all = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&all), [("tsk_a", "agt_1"), ("tsk_c", "agt_2")]);
+
+    let skip = names(["tsk_a"]);
+    let skipping = Pass {
+        skip_tasks: &skip,
+        ..pass_of(Origin::Automatic)
+    };
+    let rest = decided(&desk, Request::Tick, &skipping).await;
+    assert_eq!(pairs(&rest), [("tsk_c", "agt_1")]);
+}
+
+async fn a_skipped_task_holds_no_scope(storage: &dyn Storage) {
+    let scoped = |id: &str, scope: &str| Task {
+        scope: Some(vec![scope.into()]),
+        ..task(id, Todo)
+    };
+    seed(
+        storage,
+        vec![
+            scoped("tsk_a", "synthetic/src/**"),
+            scoped("tsk_b", "synthetic/src/api/**"),
+        ],
+        vec![agent("agt_1"), agent("agt_2")],
+    )
+    .await;
+    let desk = admit(storage);
+    let all = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&all), [("tsk_a", "agt_1")]);
+    assert_eq!(
+        all.held,
+        [Held {
+            task_id: "tsk_b".into(),
+            reason: HoldReason::ScopeOverlap {
+                blocker: "tsk_a".into()
+            }
+        }]
+    );
+
+    let skip = names(["tsk_a"]);
+    let skipping = Pass {
+        skip_tasks: &skip,
+        ..pass_of(Origin::Automatic)
+    };
+    let rest = decided(&desk, Request::Tick, &skipping).await;
+    assert_eq!(pairs(&rest), [("tsk_b", "agt_1")]);
+    assert!(rest.held.is_empty(), "{rest:?}");
+}
+
+/// A passed-over agent is given nothing, a task that names it waits, and the
+/// lease it holds is still read as its own.
+async fn a_skipped_agent_is_given_nothing_and_still_names_its_lease(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![
+            task("tsk_held", InProgress),
+            Task {
+                priority: 1,
+                assignee: Some("agt_1".into()),
+                ..task("tsk_pinned", Todo)
+            },
+            task("tsk_free", Todo),
+        ],
+        vec![agent("agt_0"), agent("agt_1"), agent("agt_2")],
+    )
+    .await;
+    put_runs(
+        storage,
+        vec![run("run_held", "tsk_held", "agt_0", RunStatus::Running)],
+    )
+    .await;
+    claim(storage, "tsk_held", "agt_0", "run_held").await;
+    let desk = admit(storage);
+    let all = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(
+        pairs(&all),
+        [("tsk_pinned", "agt_1"), ("tsk_free", "agt_2")]
+    );
+
+    let skip = names(["agt_0", "agt_1"]);
+    let skipping = Pass {
+        skip_agents: &skip,
+        ..pass_of(Origin::Automatic)
+    };
+    let rest = decided(&desk, Request::Tick, &skipping).await;
+    assert_eq!(pairs(&rest), [("tsk_free", "agt_2")]);
+}
+
+/// The controller of the pass decides which inbound mirrors may start, not the
+/// one the admitted facts were bound with.
+async fn a_mirror_is_planned_only_for_the_controller_of_the_pass(storage: &dyn Storage) {
+    let mirror = Task {
+        labels: vec!["remote-ctl:ctl-1".into()],
+        ..task("tsk_mirror", Todo)
+    };
+    seed(storage, vec![mirror], vec![agent("agt_1")]).await;
+    let bound_with = open_but(|p| p.tick.controller = Some("ctl-1".into()));
+    for policy in [bound_with, AdmissionPolicy::new()] {
+        let desk = admit_as(storage, caller(), policy);
+        for (live, planned) in [(None, false), (Some("ctl-2"), false), (Some("ctl-1"), true)] {
+            let sampled = Pass {
+                controller: live.map(String::from),
+                ..pass_of(Origin::Owner)
+            };
+            let decision = decided(&desk, Request::Tick, &sampled).await;
+            let expected: &[(&str, &str)] = if planned {
+                &[("tsk_mirror", "agt_1")]
+            } else {
+                &[]
+            };
+            assert_eq!(pairs(&decision), expected, "{live:?}");
+        }
+    }
+}
+
+async fn a_plan_keeps_every_pair_and_every_hold(storage: &dyn Storage) {
+    let spent = Task {
+        attempts: 3,
+        max_attempts: 3,
+        ..task("tsk_spent", Retrying)
+    };
+    seed(
+        storage,
+        vec![spent, task("tsk_1", Todo), task("tsk_2", Todo)],
+        vec![agent("agt_1"), agent("agt_2")],
+    )
+    .await;
+    put_retries(storage, vec![retry("tsk_spent", DUE)]).await;
+    let desk = admit(storage);
+    let decision = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&decision), [("tsk_1", "agt_1"), ("tsk_2", "agt_2")]);
+    assert_eq!(
+        decision.held,
+        [Held {
+            task_id: "tsk_spent".into(),
+            reason: HoldReason::FinalFailureUnrecorded
+        }]
+    );
+}
+
+async fn a_retired_or_unowned_provider_plans_nothing(storage: &dyn Storage) {
+    seed(storage, vec![task("tsk_1", Todo)], vec![agent("agt_1")]).await;
+    let desk = admit(storage);
+    let before = decided(&desk, Request::Tick, &pass_of(Origin::Owner)).await;
+    assert_eq!(pairs(&before), [("tsk_1", "agt_1")]);
+
+    desk.provider.retire().await.expect("a retirement");
+    for origin in ORIGINS {
+        for request in [Request::Tick, launch("tsk_1")] {
+            let planned = plan(&desk, request, &pass_of(origin)).await;
+            assert_eq!(planned, Planned::NotAdmitted, "{origin:?}");
+        }
+    }
+    let [_, _, worker, of_a_task] = strangers();
+    for other in [worker, of_a_task] {
+        let provider = Provider::bind(storage, other, AdmissionPolicy::new());
+        assert!(provider.is_none(), "only an owner is bound");
+    }
+}
+
+async fn planning_changes_no_row(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    let desk = admit(storage);
+    let before = claimable_state(storage).await;
+    let first = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&first), [("tsk_r", "agt_1")]);
+    let skip = names(["tsk_r"]);
+    let skipping = Pass {
+        skip_tasks: &skip,
+        ..pass_of(Origin::Owner)
+    };
+    decided(&desk, launch("tsk_r"), &skipping).await;
+    assert_eq!(claimable_state(storage).await, before);
+
+    // The comparison does see a row written through storage.
+    set_status(storage, "tsk_busy", InProgress).await;
+    assert_ne!(claimable_state(storage).await, before);
+}
+
+/// A plan reads the view a selection reads: a lease with no run still takes a
+/// place under the project's limit, and a stored pause holds its tasks back.
+async fn a_plan_keeps_the_limit_and_the_pauses_of_a_selection(storage: &dyn Storage) {
+    seed_admission(storage).await;
+    put_run_cap(storage, "1").await;
+    let desk = admit(storage);
+    let lease = claim(storage, "tsk_busy", "agt_2", "run_bare").await;
+    let full = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert!(full.assignments.is_empty(), "{full:?}");
+    release(storage, lease).await;
+    let free = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&free), [("tsk_r", "agt_1")]);
+
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Goal, "goal_work")?.expect("goal");
+            let Entity::Goal(mut goal) = row.entity else {
+                panic!("expected goal");
+            };
+            goal.status = GoalStatus::Paused;
+            unit.update(Entity::Goal(goal), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("the goal is paused");
+    let paused = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert!(paused.assignments.is_empty(), "{paused:?}");
+}
+
+// ── A peer's lease with no agent row (#1377) ───────────────────────────────
+
+const FAR: &str = "agt_far@synthetic-peer";
+
+/// A task sent to a peer's agent that this store never holds a row of: the
+/// task, its run and its lease, and beside them, when `associated`, the peer
+/// association the outbound claim writes.
+async fn send_to_a_peer(storage: &dyn Storage, associated: bool) {
+    storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let sent = Task {
+                attempts: 1,
+                ..task("tsk_sent", InProgress)
+            };
+            unit.create(Entity::Task(Box::new(sent)))?;
+            let far = run("run_sent", "tsk_sent", FAR, RunStatus::Running);
+            unit.create(Entity::Run(Box::new(far)))?;
+            let new = NewLease {
+                task: "tsk_sent".into(),
+                agent: FAR.into(),
+                run: "run_sent".into(),
+            };
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(&new, 0)? else {
+                panic!("the peer's claim was refused");
+            };
+            if associated {
+                let session = unit.begin_restart_session()?;
+                let reservation = PeerReservation {
+                    lease,
+                    session: session.sequence,
+                    controller_id: "synthetic-controller".into(),
+                    alias: "synthetic-peer".into(),
+                    execution_key: "run_sent".into(),
+                };
+                let outcome = unit.reserve_peer(&session, &reservation)?;
+                assert_eq!(outcome, ReservationOutcome::Created);
+            }
+            Ok(())
+        })
+        .await
+        .expect("the task is sent");
+}
+
+/// Only SQLite records a peer association. The snapshot and the writer judge
+/// the lease apart: the selection is made before the lease exists.
+#[tokio::test]
+async fn a_peers_lease_with_no_agent_row_takes_no_local_place() {
+    let root = tempfile::tempdir().expect("a temporary folder");
+    let storage = sqlite(root.path());
+    seed(
+        &storage,
+        vec![task("tsk_waits", Todo)],
+        vec![agent("agt_local")],
+    )
+    .await;
+    put_run_cap(&storage, "1").await;
+    let desk = admit(&storage);
+    let held = choose(&desk, Request::Tick, DUE).await.expect("a pair");
+    send_to_a_peer(&storage, true).await;
+
+    let decision = decided(&desk, Request::Tick, &pass_of(Origin::Automatic)).await;
+    assert_eq!(pairs(&decision), [("tsk_waits", "agt_local")]);
+    let result = attempt(&desk, held, "run_local").await;
+    assert!(granted(&result), "{result:?}");
+
+    let snapshot = storage.read(caller()).await.expect("a snapshot");
+    let row = snapshot.get(EntityKind::Agent, FAR).await.expect("a read");
+    assert_eq!(row, None, "no agent row was ever stored");
+    drop(snapshot);
+    storage.close().await.expect("the store closes");
+}
+
+/// The control of #1377: without its association the same lease has no known
+/// locality, at the snapshot or on the writer.
+async fn a_lease_of_no_known_locality_refuses_the_plan_and_the_claim(storage: &dyn Storage) {
+    seed(
+        storage,
+        vec![task("tsk_waits", Todo)],
+        vec![agent("agt_local")],
+    )
+    .await;
+    put_run_cap(storage, "5").await;
+    let desk = admit(storage);
+    let held = choose(&desk, Request::Tick, DUE).await.expect("a pair");
+    send_to_a_peer(storage, false).await;
+
+    let planned = desk
+        .provider
+        .plan(
+            LegacyScheduler,
+            1,
+            Request::Tick,
+            &pass_of(Origin::Automatic),
+            DUE,
+        )
+        .await;
+    let Err(StoredInputError::Incomplete { list, defect }) = planned else {
+        panic!("a lease of no known locality gave a plan: {planned:?}");
+    };
+    assert_eq!(
+        (list, defect),
+        ("leases", Defect::UnknownAgent("tsk_sent".into()))
+    );
+    refused(&desk, held, stale).await;
+}
+
 fn sqlite(root: &Path) -> SqliteStorage {
     let data_dir = DataDir::acquire(
         &root.join("data"),
@@ -5571,6 +6031,18 @@ on_both_stores!(
     a_provider_grants_only_its_current_generation,
     stored_pauses_do_not_hold_back_the_next_task,
     a_foreign_selection_takes_no_turn_on_the_receiving_writer,
+    the_switch_holds_back_only_the_automatic_origin,
+    a_full_disk_holds_back_every_origin,
+    a_skipped_task_leaves_its_agent_and_its_slot_to_the_next,
+    a_skipped_prerequisite_still_holds_its_dependent,
+    a_skipped_task_holds_no_scope,
+    a_skipped_agent_is_given_nothing_and_still_names_its_lease,
+    a_mirror_is_planned_only_for_the_controller_of_the_pass,
+    a_plan_keeps_every_pair_and_every_hold,
+    a_retired_or_unowned_provider_plans_nothing,
+    planning_changes_no_row,
+    a_plan_keeps_the_limit_and_the_pauses_of_a_selection,
+    a_lease_of_no_known_locality_refuses_the_plan_and_the_claim,
 );
 
 /// Scenarios that also damage the stored objects under `root`.

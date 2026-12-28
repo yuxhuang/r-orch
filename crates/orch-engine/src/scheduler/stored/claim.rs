@@ -1,4 +1,4 @@
-//! One chosen pair, from its snapshot to its claim.
+//! One chosen pair, from its snapshot to its claim, and the plan of a pass.
 //!
 //! Inactive: nothing in the production tick or the daemon calls it. [`select`]
 //! reads one snapshot of the store an [`Admission`] is bound to, decides over it,
@@ -21,13 +21,17 @@
 //! part of starting a run (R35) and no authority to launch. A trusted provider
 //! of the admission's facts is a prerequisite for wiring this path.
 //!
+//! [`plan`] reads the same view for a caller that claims by its own path. It
+//! gives every pair and every hold of one snapshot, writes nothing and grants
+//! nothing: the caller decides each start again.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::scheduler::{
-    Assignment, LeaseView, Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView,
+    Assignment, Decision, LeasePhase, LeaseView, Request, RetryWait, SchedAgent, SchedTask,
+    Scheduler, SchedulerView,
 };
 use orch_core::store::attention::{DeadlineGate, RetryDeletionRoute, RetryOperation};
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
@@ -37,8 +41,10 @@ use orch_core::store::{
 };
 use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
-use super::admission::{Admission, Context};
-use super::{PageSource, StoredInputError, sched_agent, slots, snapshot_view, walk};
+use super::admission::{Admission, Context, Pass};
+use super::{
+    PageSource, StoredInputError, TickSettings, TickSource, sched_agent, slots, snapshot_view, walk,
+};
 use crate::orchestrator::retry_deletion;
 use crate::run_cap;
 
@@ -111,14 +117,7 @@ where
     if !admitted.policy.admits(&request) {
         return Ok(None);
     }
-    // Every local lease counts against the limit on the writer, whatever its
-    // phase. With no place left only a peer's agent may be chosen.
-    if local_leases(&view) >= view.max_local_runs {
-        view.max_local_runs = 0;
-    }
-    view.request = request.clone();
-    view.paused_goals
-        .extend(paused_goals(snapshot.as_ref(), page_limit).await?);
+    narrow(snapshot.as_ref(), page_limit, &request, &mut view).await?;
     let Some(pair) = scheduler.decide(&view).assignments.into_iter().next() else {
         return Ok(None);
     };
@@ -148,6 +147,91 @@ where
         request,
         admitted,
     }))
+}
+
+/// Turn the tick view of a snapshot into the one `request` is decided over, by
+/// the rules a claim holds a pair to.
+async fn narrow<P: TickSource + ?Sized>(
+    snapshot: &P,
+    page_limit: usize,
+    request: &Request,
+    view: &mut SchedulerView,
+) -> Result<(), StoredInputError> {
+    // Every local lease counts against the limit on the writer, whatever its
+    // phase. With no place left only a peer's agent may be chosen.
+    if local_leases(view) >= view.max_local_runs {
+        view.max_local_runs = 0;
+    }
+    view.request = request.clone();
+    view.paused_goals
+        .extend(paused_goals(snapshot, page_limit).await?);
+    Ok(())
+}
+
+/// What [`plan`] came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Planned {
+    /// The admitted facts or the pass refuse the request, or the provider admits
+    /// nothing. Nothing was decided.
+    NotAdmitted,
+    /// Every pair, in dispatch order, and every hold.
+    Decided(Decision),
+}
+
+/// What `scheduler` gives for `request` over one snapshot of the admitted store,
+/// read `page_limit` rows a page, with the facts of `pass`. It writes nothing.
+/// A refused walk gives no decision; a refused request reads nothing.
+pub(super) async fn plan<H, T, S>(
+    scheduler: S,
+    admission: &Admission<H>,
+    page_limit: usize,
+    request: Request,
+    pass: &Pass<'_>,
+    now_ms: i64,
+) -> Result<Planned, StoredInputError>
+where
+    H: Deref<Target = T>,
+    T: Storage + ?Sized,
+    S: Scheduler,
+{
+    let Some(admitted) = admission.current() else {
+        return Ok(Planned::NotAdmitted);
+    };
+    if pass.below_disk_floor || !admitted.policy.admits_from(pass.origin, &request) {
+        return Ok(Planned::NotAdmitted);
+    }
+    let snapshot = admission
+        .store()
+        .read(admitted.caller.clone())
+        .await
+        .map_err(|source| StoredInputError::Read {
+            list: "snapshot",
+            source,
+        })?;
+    let settings = TickSettings {
+        paused_goals: admitted.policy.tick.paused_goals.clone(),
+        controller: pass.controller.clone(),
+    };
+    let (mut view, _) = snapshot_view(snapshot.as_ref(), page_limit, now_ms, settings).await?;
+    narrow(snapshot.as_ref(), page_limit, &request, &mut view).await?;
+    // Only now: a lease's locality was read with every agent, and a skipped
+    // task's place holder must not count against the limit.
+    view.agents
+        .retain(|agent| !pass.skip_agents.contains(&agent.agent.id));
+    view.leases
+        .extend(pass.skip_tasks.iter().map(|task| passed_over(task)));
+    Ok(Planned::Decided(scheduler.decide(&view)))
+}
+
+/// A lease that holds `task` and nothing else, so that it is not offered and its
+/// dependents still see it.
+fn passed_over(task: &str) -> LeaseView {
+    LeaseView {
+        task_id: task.to_owned(),
+        agent_id: None,
+        phase: LeasePhase::Draining,
+        remote: false,
+    }
 }
 
 /// The goals the snapshot holds as paused, read `limit` rows a page by the walk

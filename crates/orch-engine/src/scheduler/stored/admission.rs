@@ -24,6 +24,7 @@
 //!
 //! [`Selection::claim`]: super::Selection::claim
 
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -32,6 +33,7 @@ use orch_core::scheduler::Request;
 use orch_core::store::{Caller, CommitEvidence, Lane, ReadSnapshot, Storage, StoreError};
 
 use super::TickSettings;
+use crate::joined_controls::Origin;
 
 /// What only the daemon can attest about a start. The project's agent limit
 /// ([`crate::run_cap`]) is not one of these facts: selection and claim read it
@@ -40,8 +42,9 @@ use super::TickSettings;
 pub struct AdmissionPolicy {
     /// The pause policy and the controller of a tick.
     pub tick: TickSettings,
-    /// The persistent dispatch switch. A tick needs it; an explicit launch, as
-    /// in 1.0, does not.
+    /// The persistent dispatch switch. Only what [`Origin::Automatic`] asks for
+    /// needs it. A selection takes a tick for that origin and a launch for the
+    /// owner's, so there, as in 1.0, an explicit launch does not.
     pub dispatch: bool,
     /// Whether an explicit launch is admitted at all.
     pub explicit_launch: bool,
@@ -66,14 +69,47 @@ impl AdmissionPolicy {
         }
     }
 
-    /// Whether the daemon admits a start for `request`.
+    /// Whether the daemon admits a selection for `request`: a tick is its own
+    /// loop's and a launch is the owner's.
     pub(super) fn admits(&self, request: &Request) -> bool {
+        let origin = match request {
+            Request::Tick => Origin::Automatic,
+            Request::Launch { .. } => Origin::Owner,
+        };
+        self.admits_from(origin, request)
+    }
+
+    /// Whether the daemon admits a start that `origin` asks for by `request`.
+    /// The saved switch holds back its own loop alone: an owner's operation and
+    /// an owner's batch start with it off.
+    pub(super) fn admits_from(&self, origin: Origin, request: &Request) -> bool {
+        let switched_on = origin != Origin::Automatic || self.dispatch;
         let asked = match request {
-            Request::Tick => self.dispatch,
+            Request::Tick => true,
             Request::Launch { .. } => self.explicit_launch,
         };
-        asked && !self.below_disk_floor
+        switched_on && asked && !self.below_disk_floor
     }
+}
+
+/// What a caller samples once for a pass and hands to each
+/// [`Provider::plan`](super::Provider::plan) of it. None of it is kept, and none
+/// of it is authority: whatever starts a planned pair decides again.
+#[derive(Debug, Clone)]
+pub struct Pass<'a> {
+    /// Who asks.
+    pub origin: Origin,
+    /// The live admitted controller session, if any. It alone says which inbound
+    /// mirrors are planned; [`AdmissionPolicy::tick`] does not.
+    pub controller: Option<String>,
+    /// Either filesystem was under its floor when the pass sampled them. It can
+    /// only refuse: [`AdmissionPolicy::below_disk_floor`] holds besides.
+    pub below_disk_floor: bool,
+    /// Tasks that are not offered. They stay in the view, so their dependents
+    /// wait, and hold no scope, agent or run slot.
+    pub skip_tasks: &'a BTreeSet<String>,
+    /// Agents that are given nothing. A task that names one waits for it.
+    pub skip_agents: &'a BTreeSet<String>,
 }
 
 /// One set of facts. Its allocation is its identity: a selection keeps it

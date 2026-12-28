@@ -44,6 +44,10 @@
 //! locality and refuses the tick, and so does a limit that cannot be read.
 //! Paused goals and the controller are not stored with these; the caller
 //! supplies them in [`TickSettings`].
+//!
+//! A [`Provider`] also plans a pass ([`Provider::plan`]): every pair and hold of
+//! one snapshot for the facts of a [`Pass`], without a claim. It has no
+//! production caller either.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,8 +68,8 @@ use crate::run_cap::{self, RunCap};
 mod admission;
 mod claim;
 mod provider;
-pub use admission::{Admission, AdmissionPolicy};
-pub use claim::{ClaimAttempt, Selection, select};
+pub use admission::{Admission, AdmissionPolicy, Pass};
+pub use claim::{ClaimAttempt, Planned, Selection, select};
 pub use provider::{Provider, Refresh};
 
 /// What a page walk needs of a snapshot: one filtered, sorted page of records.
