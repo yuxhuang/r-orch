@@ -322,10 +322,8 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
         let Entity::Task(mut task) = row.entity else {
             return Err(invalid());
         };
-        if task.status == TaskStatus::InProgress
-            && (task.assignee.as_deref() != Some(r.agent.as_str())
-                || task.attempts != r.policy.attempt)
-        {
+        // An assignment edit changes the next claimant, not this run's lease.
+        if task.status == TaskStatus::InProgress && task.attempts != r.policy.attempt {
             return Err(invalid());
         }
         if task.status == TaskStatus::InProgress {
@@ -511,6 +509,7 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
                         run: &record.run,
                         task: &record.task,
                         agent: &record.agent,
+                        attempt: record.policy.attempt,
                         fence: Some((&record.lineage, record.epoch)),
                         finished_at: &record.outcome.finished_at,
                         event_gaps: &record.event_gaps,
@@ -532,6 +531,7 @@ struct CloseRun<'a> {
     run: &'a str,
     task: &'a str,
     agent: &'a str,
+    attempt: u32,
     fence: Option<(&'a str, u64)>,
     finished_at: &'a str,
     event_gaps: &'a [(u64, u64)],
@@ -556,6 +556,7 @@ pub(super) fn close_recovered(
             run: &run.id,
             task: &run.task_id,
             agent: &run.agent_id,
+            attempt: run.attempt,
             fence: lease.map(|l| (l.lineage.as_str(), l.epoch)),
             finished_at,
             event_gaps: &[],
@@ -610,7 +611,11 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
     }
     // Related writes need the stored local ownership pair, not a guessed task
     // from a missing/mismatched Run or the supervisor's historical snapshot.
-    if (mine || lease.is_none()) && run.task_id == r.task && run.agent_id == r.agent {
+    if (mine || lease.is_none())
+        && run.task_id == r.task
+        && run.agent_id == r.agent
+        && run.attempt == r.attempt
+    {
         let task = u.get(EntityKind::Task, &run.task_id)?;
         let agent = u.get(EntityKind::Agent, &run.agent_id)?;
         if let (Some(tr), Some(ar)) = (task, agent) {
@@ -621,8 +626,11 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
             let newer_agent = agent_lease
                 .as_ref()
                 .is_some_and(|l| l.run != r.run || r.fence != Some((l.lineage.as_str(), l.epoch)));
+            // The lease authorizes closing a reassigned task. Keep the
+            // original R41 ownership check for an unleased recovery residue.
             if task.status == TaskStatus::InProgress
-                && task.assignee.as_deref() == Some(r.agent)
+                && task.attempts == run.attempt
+                && (mine || task.assignee.as_deref() == Some(r.agent))
                 && agent.current_task.as_deref() == Some(r.task)
                 && !newer_agent
             {
@@ -696,3 +704,239 @@ pub(super) use {
     },
     tests::{seed as disposal_test_record, seed_for as disposal_record_for},
 };
+
+#[cfg(test)]
+mod reassignment_tests {
+    use super::*;
+    use crate::container::diagnostic_fixture::Fixture;
+    use orch_core::store::StorageExt;
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        }
+    }
+
+    async fn reassign(storage: &dyn Storage) -> orch_core::store::Record {
+        storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let row = unit.get(EntityKind::Task, "task")?.expect("claimed task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected task");
+                };
+                task.assignee = Some("replacement".into());
+                unit.update(Entity::Task(task), row.revision)?;
+                let mut replacement = orch_core::test_support::make_agent();
+                replacement.id = "replacement".into();
+                unit.create(Entity::Agent(Box::new(replacement)))
+            })
+            .await
+            .expect("assign to invented replacement")
+    }
+
+    #[tokio::test]
+    async fn v25_reassigned_finish_closes_exact_lease_and_leaves_replacement_untouched() {
+        for recover in [false, true] {
+            let fixture = Fixture::new("sqlite").await;
+            let storage = fixture.storage.as_ref();
+            let mut record = tests::seed(storage).await;
+            record.outcome.status = RunStatus::Succeeded;
+            record.outcome.error = None;
+            record.outcome.error_kind = None;
+            let replacement = reassign(storage).await;
+            if recover {
+                close_ended(storage, caller(), record.clone())
+                    .await
+                    .expect("recover exact ended run");
+                close_ended(storage, caller(), record)
+                    .await
+                    .expect("duplicate recovery");
+            } else {
+                assert!(matches!(
+                    finish_once(storage, caller(), record.clone())
+                        .await
+                        .expect("settle original run"),
+                    FinishOutcome::Finished(_)
+                ));
+                assert!(matches!(
+                    finish_once(storage, caller(), record)
+                        .await
+                        .expect("duplicate finish"),
+                    FinishOutcome::RunOnly {
+                        wrote: RunOnlyWrite::Nothing,
+                        ..
+                    }
+                ));
+            }
+
+            let view = storage.read(caller()).await.expect("settled snapshot");
+            let row = view
+                .get(EntityKind::Task, "task")
+                .await
+                .expect("read task")
+                .expect("task");
+            let Entity::Task(task) = row.entity else {
+                panic!("expected task");
+            };
+            assert_eq!(task.assignee.as_deref(), Some("replacement"));
+            assert_eq!(
+                task.status,
+                if recover {
+                    TaskStatus::Cancelled
+                } else {
+                    TaskStatus::Review
+                }
+            );
+            assert!(view.read_lease("task").await.expect("read lease").is_none());
+            let row = view
+                .get(EntityKind::Agent, "agent")
+                .await
+                .expect("read agent")
+                .expect("original agent");
+            let Entity::Agent(agent) = row.entity else {
+                panic!("expected agent");
+            };
+            assert_eq!(agent.current_task, None);
+            assert_eq!(agent.status, AgentStatus::Idle);
+            assert_eq!(
+                view.get(EntityKind::Agent, "replacement")
+                    .await
+                    .expect("read replacement"),
+                Some(replacement)
+            );
+            drop(view);
+            fixture
+                .sqlite
+                .as_ref()
+                .expect("SQLite fixture")
+                .close()
+                .await
+                .expect("close SQLite");
+        }
+    }
+
+    #[tokio::test]
+    async fn v26_retry_mail_remote_failed_local_run_keeps_retry_on_reassigned_task() {
+        let fixture = Fixture::new("sqlite").await;
+        let storage = fixture.storage.as_ref();
+        let record = tests::seed(storage).await;
+        let replacement = reassign(storage).await;
+
+        assert!(matches!(
+            finish_once(storage, caller(), record)
+                .await
+                .expect("settle failed run"),
+            FinishOutcome::Finished(_)
+        ));
+        let view = storage.read(caller()).await.expect("settled snapshot");
+        let retry = view
+            .read_retry("task")
+            .await
+            .expect("read retry")
+            .expect("scheduled retry");
+        assert_eq!(retry.attempt, 2);
+        let row = view
+            .get(EntityKind::Task, "task")
+            .await
+            .expect("read task")
+            .expect("task");
+        let Entity::Task(task) = row.entity else {
+            panic!("expected task");
+        };
+        assert_eq!(task.status, TaskStatus::Retrying);
+        assert_eq!(task.assignee.as_deref(), Some("replacement"));
+        assert_eq!(
+            view.get(EntityKind::Agent, "replacement")
+                .await
+                .expect("read replacement"),
+            Some(replacement)
+        );
+        drop(view);
+        fixture
+            .sqlite
+            .as_ref()
+            .expect("SQLite fixture")
+            .close()
+            .await
+            .expect("close SQLite");
+    }
+    #[tokio::test]
+    async fn v27_epoch_lineage_old_epoch_writes_only_old_run_after_reassignment() {
+        use orch_core::store::leases::NewLease;
+        let fixture = Fixture::new("memory").await;
+        let storage = fixture.storage.as_ref();
+        let record = tests::seed(storage).await;
+        let replacement = reassign(storage).await;
+        let old = record.clone();
+        storage
+            .transaction(caller(), Lane::Claims, move |unit| {
+                unit.release_lease(&old.task, &old.lineage, old.epoch)?;
+                unit.claim_lease(
+                    &NewLease {
+                        task: old.task,
+                        agent: "replacement".into(),
+                        run: "newer".into(),
+                    },
+                    2000,
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("install newer lease through storage");
+        let view = storage.read(caller()).await.expect("before snapshot");
+        let task = view.get(EntityKind::Task, "task").await.expect("read task");
+        let agent = view
+            .get(EntityKind::Agent, "agent")
+            .await
+            .expect("read original agent");
+        let lease = view
+            .read_lease("task")
+            .await
+            .expect("read newer lease")
+            .expect("new lease");
+        assert_ne!(lease.epoch, record.epoch);
+        let run = view
+            .get(EntityKind::Run, "run")
+            .await
+            .expect("read original run");
+        drop(view);
+
+        assert!(matches!(
+            finish_once(storage, caller(), record)
+                .await
+                .expect("record stale run outcome"),
+            FinishOutcome::RunOnly { .. }
+        ));
+        let view = storage.read(caller()).await.expect("after snapshot");
+        assert_eq!(
+            view.get(EntityKind::Task, "task").await.expect("read task"),
+            task
+        );
+        assert_eq!(
+            view.get(EntityKind::Agent, "agent")
+                .await
+                .expect("read original agent"),
+            agent
+        );
+        assert_eq!(
+            view.get(EntityKind::Agent, "replacement")
+                .await
+                .expect("read replacement"),
+            Some(replacement)
+        );
+        assert_eq!(
+            view.read_lease("task").await.expect("read newer lease"),
+            Some(lease)
+        );
+        assert!(view.read_retry("task").await.expect("read retry").is_none());
+        assert_ne!(
+            view.get(EntityKind::Run, "run")
+                .await
+                .expect("read original run"),
+            run
+        );
+    }
+}
