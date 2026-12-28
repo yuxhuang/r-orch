@@ -1,5 +1,6 @@
 //! Stored maintenance due times (R43), one row of `daemon_config` per
-//! daemon-wide job or attention queue. The daemon does not build this adapter.
+//! daemon-wide job, or per project for a job over one project's rows. The
+//! daemon does not build this adapter.
 //!
 //! No diagnostic view shows the rows (R74). Lease
 //! expiry keeps its due time in `maintenance_jobs`, not here.
@@ -23,27 +24,44 @@ pub enum DueJob {
     OptimizeDb,
     /// `wal.checkpoint`, one row for the database.
     CheckpointWal,
+    /// `context.expire` of the caller's project.
+    ExpireContext,
+    /// `messages.expire` of the caller's project.
+    ExpireMessages,
+    /// `attention.evaluate` as the daemon of the caller's project makes it,
+    /// the daemon-wide disk floor included.
+    EvaluateAttention,
 }
 
 impl DueJob {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 8] = [
         Self::ExpireRequestKeys,
         Self::PerformIntents,
         Self::ExpireAttention,
         Self::OptimizeDb,
         Self::CheckpointWal,
+        Self::ExpireContext,
+        Self::ExpireMessages,
+        Self::EvaluateAttention,
     ];
 
     fn key(self, project: &str) -> std::borrow::Cow<'static, str> {
+        let of_project = |job: &'static str| {
+            if project.is_empty() {
+                job.into()
+            } else {
+                format!("{job}/project/{project}").into()
+            }
+        };
         match self {
             Self::ExpireRequestKeys => "maintenance/request_keys.expire".into(),
             Self::PerformIntents => "maintenance/intents.perform".into(),
-            Self::ExpireAttention if project.is_empty() => "maintenance/attention.expire".into(),
-            Self::ExpireAttention => {
-                format!("maintenance/attention.expire/project/{project}").into()
-            }
+            Self::ExpireAttention => of_project("maintenance/attention.expire"),
             Self::OptimizeDb => "maintenance/db.optimize".into(),
             Self::CheckpointWal => "maintenance/wal.checkpoint".into(),
+            Self::ExpireContext => of_project("maintenance/context.expire"),
+            Self::ExpireMessages => of_project("maintenance/messages.expire"),
+            Self::EvaluateAttention => of_project("maintenance/attention.evaluate"),
         }
     }
 }
@@ -102,7 +120,8 @@ pub struct DueTimeStore {
 
 impl SqliteStorage {
     /// `caller` must be an owner. Any other principal is refused here, before
-    /// anything is admitted. Its project selects only the attention queue.
+    /// anything is admitted. Its project selects the attention queue and the
+    /// rows of the jobs over one project.
     pub fn due_times(&self, caller: Caller) -> store::Result<DueTimeStore> {
         super::outbound::owner(&caller)?;
         Ok(DueTimeStore {
@@ -533,6 +552,63 @@ mod tests {
         project.save(KEYS, 8).await.unwrap();
         expected[4] = row("maintenance/request_keys.expire", "8", 2);
         assert_eq!(rows(), expected);
+        fixture.close().await;
+    }
+
+    /// Context expiry, message expiry and attention evaluation each have their
+    /// own row for each project, and one for an empty project.
+    #[tokio::test]
+    async fn expiry_and_evaluation_due_times_are_kept_per_job_and_project() {
+        let fixture = fixture();
+        let bound = |project: &str| {
+            fixture
+                .storage
+                .due_times(Caller {
+                    project: project.into(),
+                    ..owner()
+                })
+                .expect("the due times of an owner")
+        };
+        let jobs = [
+            (DueJob::ExpireContext, "maintenance/context.expire"),
+            (DueJob::ExpireMessages, "maintenance/messages.expire"),
+            (DueJob::EvaluateAttention, "maintenance/attention.evaluate"),
+        ];
+        let mut expected = Vec::new();
+        for (n, project) in ["p", "other", ""].into_iter().enumerate() {
+            for (m, &(job, base)) in jobs.iter().enumerate() {
+                let due_at = (10 * n + m) as i64;
+                bound(project)
+                    .save(job, due_at)
+                    .await
+                    .expect("a saved due time");
+                let key = if project.is_empty() {
+                    base.to_owned()
+                } else {
+                    format!("{base}/project/{project}")
+                };
+                expected.push((key, due_at.to_string(), 1));
+            }
+        }
+        expected.sort();
+        let rows = fixture
+            .raw()
+            .prepare("SELECT key, value, revision FROM daemon_config WHERE key LIKE 'maintenance/%' ORDER BY key")
+            .expect("a query over the invented database")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("rows of the query")
+            .collect::<rusqlite::Result<Vec<(String, String, i64)>>>()
+            .expect("readable rows");
+        assert_eq!(rows, expected);
+        for (n, project) in ["p", "other", ""].into_iter().enumerate() {
+            let loaded = bound(project).load().await.expect("the saved due times");
+            let own = jobs
+                .iter()
+                .enumerate()
+                .map(|(m, &(job, _))| (job, (10 * n + m) as i64))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(loaded, own, "{project:?}");
+        }
         fixture.close().await;
     }
 

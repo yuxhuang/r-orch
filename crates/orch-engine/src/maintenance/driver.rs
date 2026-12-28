@@ -28,7 +28,8 @@ const WAL_THRESHOLD: u64 = 64 * 1024 * 1024;
 /// The period of each ordinary job, from the spec's "Maintenance jobs". Lease
 /// expiry and the checkpoint keep their own due-time rules. The spec gives
 /// context and message expiry "as in 1.0" and nothing here defines a period for
-/// them, so their deadlines stay as supplied.
+/// them: the caller may supply one with [`Driver::with_period`], and otherwise
+/// their deadlines stay as supplied.
 fn period_ms(job: Job) -> Option<NonZeroU64> {
     const HALF_MINUTE: NonZeroU64 = NonZeroU64::new(30 * 1_000).unwrap();
     const DAY: NonZeroU64 = NonZeroU64::new(24 * 60 * 60 * 1_000).unwrap();
@@ -110,6 +111,8 @@ pub struct Stopped {
 /// The single maintenance timer.
 pub struct Driver {
     due: BTreeMap<Job, Deadline>,
+    /// Periods from the caller, for jobs that [`period_ms`] gives none.
+    periods: BTreeMap<Job, NonZeroU64>,
 }
 
 struct Deadline {
@@ -147,7 +150,17 @@ impl Driver {
                 stored: None,
             });
         }
-        Self { due }
+        Self {
+            due,
+            periods: BTreeMap::new(),
+        }
+    }
+
+    /// Supply the period that the caller runs `job` by, where the driver knows
+    /// none, so that the start pulls its deadline in as well.
+    pub fn with_period(mut self, job: Job, period: NonZeroU64) -> Self {
+        self.periods.insert(job, period);
+        self
     }
 
     /// Run jobs as they come due until `stop` is cancelled.
@@ -171,7 +184,7 @@ impl Driver {
         let mut wal = Wal::new(self.due.remove(&Job::CheckpointWal));
         let started = clock.now_ms();
         for (&job, due) in &mut self.due {
-            if let Some(period) = period_ms(job) {
+            if let Some(period) = period_ms(job).or_else(|| self.periods.get(&job).copied()) {
                 due.effective = due
                     .effective
                     .min(started.saturating_add_unsigned(period.get()));
@@ -869,6 +882,24 @@ mod tests {
             assert_eq!(fake.stored.lock().unwrap()[&job], cap);
             assert_eq!(stopped.due[&job], cap);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_at_a_supplied_cap_saves_it_over_the_later_stored_time() {
+        let clock = Utc::new();
+        let job = Job::ExpireContext;
+        // The pass asks for the time it ran at, as a full batch does.
+        let fake = Fake::new(&clock, [(job, does(Act::Due(1_000)))]);
+        let stop = CancellationToken::new();
+        let driver = Driver::new(BTreeMap::from([(job, HOUR)]))
+            .with_period(job, NonZeroU64::new(1_000).expect("a second is not zero"));
+        let (stopped, ()) = tokio::join!(driver.run(&fake, &clock, stop.clone(), GRACE), async {
+            sleep(Duration::from_millis(1_500)).await;
+            stop.cancel();
+        });
+        assert_eq!(fake.runs(), [(1_000, job)]);
+        assert_eq!(fake.saves(), [(job, 1_000)]);
+        assert_eq!(stopped.due[&job], 1_000);
     }
 
     #[tokio::test(start_paused = true)]

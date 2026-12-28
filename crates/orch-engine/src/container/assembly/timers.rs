@@ -1,18 +1,27 @@
-//! The inactive maintenance timer of this assembly (R43, R139): the five jobs
-//! with a stored due time, and lease expiry. Nothing in production starts it.
+//! The inactive maintenance timer of this assembly (R43, R139): the jobs with a
+//! stored due time, and lease expiry. Nothing in production starts it.
 //!
 //! At a stop, what the timer has handed to storage before the fence is
-//! admitted, a due save and a passive checkpoint included. After the fence it
-//! hands over nothing, and [`Timers::settled`] returns once the driver, an
-//! admitted expiry pass and every admitted operation have ended. Storage closes
-//! after that. No bound is applied here: the bound of a stop is its owner's.
+//! admitted, a read, a due save and a passive checkpoint included. After the
+//! fence it hands over nothing, and [`Timers::settled`] returns once the driver,
+//! an admitted expiry pass and every admitted operation have ended. Storage
+//! closes after that. No bound is applied here: the bound of a stop is its
+//! owner's. A page of row expiry is one operation: it is handed over once and
+//! ends when its read transaction has ended. The attention evaluation still
+//! asks an open snapshot for pages without passing the fence again.
+//!
+//! The attention evaluation measures the machine through a probe that the
+//! starter supplies. Nothing outside tests implements one.
 //!
 //! Not built here: the performance of pending intents (only finished ones are
-//! deleted), attention evaluation, context and message expiry, the event prune,
-//! the blob sweep and the daemon-wide attention queue.
+//! deleted), the event prune, the blob sweep and the daemon-wide attention
+//! queue.
 
 use std::{
     collections::BTreeMap,
+    io,
+    num::NonZeroU64,
+    path::Path,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
@@ -24,6 +33,7 @@ use orch_core::{
     error::{Error, Result},
     store::{
         self, Caller, CommitEvidence, Lane, ReadSnapshot, Storage, StoreError, WriteWork,
+        expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryPage, RowExpiryStore},
         wal::{CheckpointCall, WalBacklog, WalStore},
     },
 };
@@ -33,26 +43,45 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Inactive, store_error};
 use crate::{
-    attention::persist::Evaluator,
+    attention::{
+        inputs::{DiskInput, DiskProbe},
+        persist::Evaluator,
+        waiting::WaitingInput,
+    },
+    disk_floor::FilesystemSpace,
     maintenance::{
+        dispatch::SavedDispatch,
         driver::{Driver, Stopped},
-        handlers::{DueTimes, WithOptimize},
+        handlers::{
+            AttentionEvaluation, AttentionSubjects, DueTimes, WithAttentionEvaluation,
+            WithOptimize, WithRowExpiry,
+        },
         jobs::wal::WalCheckpoint,
         optimize::Optimizer,
         prune::Retention,
         timer::Job,
     },
     orchestrator::lifecycle_v2::assembly::TimerExpiry,
+    scheduler::metrics::{MonotonicClock, SystemMonotonic},
 };
 
 /// The jobs that have a stored due time, and the key that stores each.
-const STORED: [(Job, DueJob); 5] = [
+const STORED: [(Job, DueJob); 8] = [
     (Job::PerformIntents, DueJob::PerformIntents),
     (Job::ExpireRequestKeys, DueJob::ExpireRequestKeys),
+    (Job::ExpireContext, DueJob::ExpireContext),
+    (Job::ExpireMessages, DueJob::ExpireMessages),
+    (Job::EvaluateAttention, DueJob::EvaluateAttention),
     (Job::CheckpointWal, DueJob::CheckpointWal),
     (Job::ExpireAttention, DueJob::ExpireAttention),
     (Job::OptimizeDb, DueJob::OptimizeDb),
 ];
+
+/// The spec gives both expiry periods "as in 1.0": its daemon loop expired
+/// context every second, and its peer host swept messages every thirty.
+const CONTEXT_PERIOD_MS: NonZeroU64 = NonZeroU64::new(1_000).expect("one second is not zero");
+const MESSAGE_PERIOD_MS: NonZeroU64 =
+    NonZeroU64::new(30 * 1_000).expect("thirty seconds is not zero");
 
 /// R84's `attention.resolved_retention_days`, which no setting carries yet.
 const ATTENTION_RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
@@ -74,10 +103,12 @@ struct Handover {
 
 impl Handover {
     /// Hand `submission` to storage unless the fence is up. Its first poll is
-    /// where storage takes the operation over: a write is queued, a due save
-    /// is spawned and a checkpoint is given to its blocking thread. The rest
-    /// runs on a task of its own, so a caller that stops waiting neither
-    /// cancels it nor lets it out of the settlement.
+    /// where storage takes the operation over: a write, a page of row expiry
+    /// or the opening of a snapshot is queued, a daemon-owned write and a due
+    /// save are spawned and
+    /// a checkpoint is given to its blocking thread. The rest runs on a task of
+    /// its own, so a caller that stops waiting neither cancels it nor lets it
+    /// out of the settlement.
     async fn admit<T: Send + 'static>(
         &self,
         mut submission: BoxFuture<'static, store::Result<T>>,
@@ -122,8 +153,8 @@ impl Handover {
     }
 }
 
-/// One storage port as the timer reaches it: every change goes through the
-/// handover.
+/// One storage port as the timer reaches it: every read and change goes through
+/// the handover.
 struct Fenced<P: ?Sized> {
     port: Arc<P>,
     handover: Handover,
@@ -141,7 +172,10 @@ impl<P: ?Sized> Fenced<P> {
 #[async_trait]
 impl Storage for Fenced<dyn Storage> {
     async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
-        self.port.read(caller).await
+        let port = self.port.clone();
+        self.handover
+            .admit(async move { port.read(caller).await }.boxed())
+            .await
     }
 
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> store::Result<()> {
@@ -162,6 +196,29 @@ impl Storage for Fenced<dyn Storage> {
         self.handover
             .admit(
                 async move { port.write_daemon_owned(caller, lane, work, evidence).await }.boxed(),
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl RowExpiryStore for Fenced<dyn RowExpiryStore> {
+    async fn read_expiry_page(
+        &self,
+        caller: Caller,
+        family: RowExpiryFamily,
+        after: Option<&RowExpiryCursor>,
+        limit: usize,
+    ) -> store::Result<RowExpiryPage> {
+        let port = self.port.clone();
+        let after = after.cloned();
+        self.handover
+            .admit(
+                async move {
+                    port.read_expiry_page(caller, family, after.as_ref(), limit)
+                        .await
+                }
+                .boxed(),
             )
             .await
     }
@@ -201,6 +258,23 @@ impl Optimizer for Fenced<dyn Optimizer> {
     }
 }
 
+#[async_trait]
+impl SavedDispatch for Fenced<dyn SavedDispatch> {
+    async fn load(&self) -> store::Result<Option<bool>> {
+        let port = self.port.clone();
+        self.handover
+            .admit(async move { port.load().await }.boxed())
+            .await
+    }
+
+    async fn save(&self, enabled: bool) -> store::Result<()> {
+        let port = self.port.clone();
+        self.handover
+            .admit(async move { port.save(enabled).await }.boxed())
+            .await
+    }
+}
+
 struct SqliteDueTimes(DueTimeStore);
 
 #[async_trait]
@@ -222,22 +296,51 @@ impl Optimizer for SqliteOptimizer {
     }
 }
 
-/// The ports that the jobs change storage through, before the fence is put on
+/// The ports that the jobs reach storage through, before the fence is put on
 /// them.
 struct Ports {
     storage: Arc<dyn Storage>,
+    /// The pages that the two row expiry jobs walk.
+    pages: Arc<dyn RowExpiryStore>,
     wal: Arc<dyn WalStore>,
     due: Arc<dyn DueTimes>,
     optimizer: Arc<dyn Optimizer>,
+    /// The saved dispatch switch, which the evaluation reads.
+    saved: Arc<dyn SavedDispatch>,
 }
 
 impl Ports {
-    fn of(storage: Arc<SqliteStorage>, due: DueTimeStore) -> Self {
+    fn of(storage: Arc<SqliteStorage>, due: DueTimeStore, saved: Arc<dyn SavedDispatch>) -> Self {
         Self {
             storage: storage.clone(),
+            pages: storage.clone(),
             wal: storage.clone(),
             due: Arc::new(SqliteDueTimes(due)),
+            saved,
             optimizer: Arc::new(SqliteOptimizer(storage)),
+        }
+    }
+}
+
+/// What the attention evaluation observes the machine through.
+struct Senses {
+    disk: Arc<dyn DiskProbe>,
+    monotonic: Arc<dyn MonotonicClock>,
+}
+
+/// Measures a directory that is not there through the one that holds it. The
+/// workspaces directory is made with the first workspace.
+struct OrParent(Arc<dyn DiskProbe>);
+
+#[async_trait]
+impl DiskProbe for OrParent {
+    async fn space(&self, path: &Path) -> io::Result<FilesystemSpace> {
+        let measured = self.0.space(path).await;
+        match (measured, path.parent()) {
+            (Err(error), Some(parent)) if error.kind() == io::ErrorKind::NotFound => {
+                self.0.space(parent).await
+            }
+            (measured, _) => measured,
         }
     }
 }
@@ -292,25 +395,44 @@ impl Timers {
 }
 
 impl Inactive {
-    /// Start this runtime's maintenance timer. It opens the one expiry writer of
-    /// the runtime's authority, so a second start is refused. Inactive: only
-    /// tests call it.
-    pub(super) async fn start_timers(&self) -> Result<()> {
+    /// Start this runtime's maintenance timer, with `disk` measuring for the
+    /// attention evaluation. It opens the one expiry writer of the runtime's
+    /// authority, so a second start is refused. Inactive: only tests call it.
+    pub(super) async fn start_timers(&self, disk: Arc<dyn DiskProbe>) -> Result<()> {
         let due = self
             .storage
             .due_times(self.caller.clone())
             .map_err(store_error)?;
         let saved = due.load().await.map_err(store_error)?;
-        self.start_timers_over(saved, Ports::of(self.storage.clone(), due))
-            .await
+        let senses = Senses {
+            disk,
+            monotonic: Arc::new(SystemMonotonic::new()),
+        };
+        let switch =
+            super::saved_dispatch::bind(&self.storage, self.caller.clone()).map_err(store_error)?;
+        let ports = Ports::of(self.storage.clone(), due, Arc::new(switch));
+        self.start_timers_over(saved, ports, senses).await
     }
 
-    async fn start_timers_over(&self, saved: BTreeMap<DueJob, i64>, ports: Ports) -> Result<()> {
+    async fn start_timers_over(
+        &self,
+        saved: BTreeMap<DueJob, i64>,
+        ports: Ports,
+        senses: Senses,
+    ) -> Result<()> {
         let mut driver = self.timers.driver.lock().await;
         let handover = self.timers.handover.clone();
         if handover.stop.is_cancelled() || self.work.is_sealed() {
             return Err(Error::other("inactive runtime is stopping"));
         }
+        let data = self
+            .directory
+            .upgrade()
+            .ok_or_else(|| Error::other("inactive runtime is stopping"))?
+            .database_path();
+        let data = data
+            .parent()
+            .ok_or_else(|| Error::other("the database has no directory"))?;
         let expiry = self
             .lifecycle
             .timer_expiry(self.storage.clone(), handover.stop.clone())
@@ -357,26 +479,70 @@ impl Inactive {
             wal,
             Arc::new(Fenced::new(ports.due, &handover)),
         );
-        // The jobs change storage through the fence. The event prune is given no
-        // due time here, so its pruner is never called.
+        // The jobs read and change storage through the fence. The event prune is
+        // given no due time here, so its pruner is never called.
         handlers.storage = storage.clone();
-        let evaluator = Evaluator::new(storage, self.caller.principal.clone());
+        let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
+        let switch: Fenced<dyn SavedDispatch> = Fenced::new(ports.saved, &handover);
+        let evaluator = Arc::new(Evaluator::new(
+            storage.clone(),
+            self.caller.principal.clone(),
+        ));
+        let evaluation = AttentionEvaluation::new(AttentionSubjects {
+            evaluator: evaluator.clone(),
+            project: self.caller.project.clone(),
+            clock: clock.clone(),
+            data: DiskInput::new(senses.disk.clone(), data),
+            workspaces: DiskInput::new(
+                Arc::new(OrParent(senses.disk)),
+                self.state_root.join("workspaces"),
+            ),
+            waiting: tokio::sync::Mutex::new(WaitingInput::new(
+                storage,
+                Arc::new(switch),
+                self.caller.clone(),
+                // No remote controller is served here.
+                None,
+                clock.clone(),
+                senses.monotonic,
+            )),
+        });
         let optimizer: Fenced<dyn Optimizer> = Fenced::new(ports.optimizer, &handover);
         let caller = self.caller.clone();
         let stop = handover.stop.clone();
         *driver = Some(tokio::spawn(async move {
             let attention = handlers.with_attention_expiry(&evaluator, ATTENTION_RETENTION);
-            let jobs = WithOptimize {
+            // Built once, so each expiry keeps its place from pass to pass.
+            let rows = WithRowExpiry {
                 jobs: &attention,
+                handlers: &handlers,
+                context_period: CONTEXT_PERIOD_MS,
+                message_period: MESSAGE_PERIOD_MS,
+            }
+            .scanning(&pages);
+            let evaluated = WithAttentionEvaluation {
+                jobs: &rows,
+                evaluation: &evaluation,
+            };
+            let jobs = WithOptimize {
+                jobs: &evaluated,
                 optimizer: &optimizer,
                 clock: clock.as_ref(),
                 caller,
             };
             // Every admitted operation is kept by the handover, so the driver
             // need not wait for a checkpoint of its own.
-            Driver::with_defaults(loaded, first)
+            let stopped = Driver::with_defaults(loaded, first)
+                // The driver knows no period for these two. Told one, it pulls a
+                // stored time that is further ahead than that back in, and keeps
+                // the stored time beside the pulled one.
+                .with_period(Job::ExpireContext, CONTEXT_PERIOD_MS)
+                .with_period(Job::ExpireMessages, MESSAGE_PERIOD_MS)
                 .run(&jobs, clock.as_ref(), stop, Duration::ZERO)
-                .await
+                .await;
+            // The settlement waits for this task, and so for the probes.
+            evaluation.retire().await;
+            stopped
         }));
         Ok(())
     }
@@ -385,23 +551,1627 @@ impl Inactive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::container::assembly::{
-        NativeRuntime,
-        tests::{fixture_root, holder, seams},
-        with_stop_test_runtime,
+    use crate::container::{
+        EngineSeams,
+        assembly::{
+            NativeRuntime,
+            tests::{fixture_root, holder, seams},
+            with_stop_test_runtime,
+        },
     };
-    use orch_core::store::{
-        ConfigEntry, Entity, EntityKind, Filter, PageRequest, Principal, Record, StorageExt,
-        leases::ClaimedRunOutcome,
+    use crate::disk_floor::FilesystemSpace;
+    use orch_core::{
+        clock::iso_from_epoch_ms,
+        storage::ContextEntry,
+        store::{
+            ConfigEntry, Entity, EntityKind, Filter, PageRequest, Principal, Record, Sort,
+            StorageExt,
+            attention::{
+                Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE,
+                ResolutionReason,
+            },
+            leases::ClaimedRunOutcome,
+        },
     };
-    use orch_infra::{data_dir::DataDir, process::EnvSnapshot};
+    use orch_domain::{AgentStatus, Message, MessageChannel, MessageStatus, TaskStatus};
+    use orch_infra::{
+        blob::{BlobHash, INLINE_TEXT_MAX_BYTES},
+        data_dir::DataDir,
+        process::EnvSnapshot,
+        sqlite::test_support::ExpiryScan,
+    };
     use std::{
+        io,
         os::unix::fs::PermissionsExt,
-        path::Path,
+        path::{Path, PathBuf},
         pin::pin,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::{
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+            mpsc,
+        },
     };
     use tokio::sync::{Notify, Semaphore};
+
+    /// 2026-01-02T00:00:00.000Z.
+    const T0: i64 = 1_767_312_000_000;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// UTC and monotonic time that move only when a test moves them.
+    #[derive(Default)]
+    struct Manual {
+        passed_ms: AtomicU64,
+    }
+
+    impl Manual {
+        fn advance_to(&self, ms: u64) {
+            self.passed_ms.store(ms, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for Manual {
+        fn now_ms(&self) -> i64 {
+            T0 + i64::try_from(self.passed_ms.load(Ordering::SeqCst))
+                .expect("a test moves time by minutes")
+        }
+
+        fn now_iso(&self) -> String {
+            iso_from_epoch_ms(self.now_ms())
+        }
+    }
+
+    impl MonotonicClock for Manual {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.passed_ms.load(Ordering::SeqCst))
+        }
+    }
+
+    /// An invented filesystem. No real one is measured.
+    #[derive(Default)]
+    struct Disk {
+        /// Report less than the floor.
+        low: bool,
+        /// Refuse to measure the data directory.
+        data_fails: bool,
+        /// Never answer.
+        held: bool,
+        asked: Mutex<Vec<PathBuf>>,
+        /// Held measurements whose future was dropped.
+        abandoned: Arc<AtomicUsize>,
+    }
+
+    impl Disk {
+        fn low() -> Arc<Self> {
+            Arc::new(Self {
+                low: true,
+                ..Self::default()
+            })
+        }
+
+        fn asked(&self) -> Vec<PathBuf> {
+            self.asked
+                .lock()
+                .expect("the recorded paths are not poisoned")
+                .clone()
+        }
+    }
+
+    struct Dropped(Arc<AtomicUsize>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl DiskProbe for Disk {
+        async fn space(&self, path: &Path) -> io::Result<FilesystemSpace> {
+            // As the system call would: nothing is measured at a missing path.
+            tokio::fs::metadata(path).await?;
+            self.asked
+                .lock()
+                .expect("the recorded paths are not poisoned")
+                .push(path.to_owned());
+            if self.held {
+                let _dropped = Dropped(self.abandoned.clone());
+                std::future::pending::<()>().await;
+            }
+            if self.data_fails && path.file_name().is_some_and(|name| name == "data") {
+                return Err(io::Error::other("synthetic measurement failure"));
+            }
+            Ok(FilesystemSpace {
+                available_bytes: if self.low { GIB } else { 100 * GIB },
+                total_bytes: 200 * GIB,
+            })
+        }
+    }
+
+    /// Storage whose every change is refused.
+    struct Refusing {
+        real: Arc<dyn Storage>,
+        refused: Arc<AtomicUsize>,
+        on: AtomicBool,
+    }
+
+    #[async_trait]
+    impl Storage for Refusing {
+        async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+            self.real.read(caller).await
+        }
+
+        async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> store::Result<()> {
+            if self.on.load(Ordering::SeqCst) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(StoreError::CounterExhausted);
+            }
+            self.real.write(caller, lane, work).await
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> store::Result<()> {
+            if self.on.load(Ordering::SeqCst) {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(StoreError::CounterExhausted);
+            }
+            self.real
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await
+        }
+    }
+
+    fn senses(disk: Arc<Disk>, time: Arc<Manual>) -> Senses {
+        Senses {
+            disk,
+            monotonic: time,
+        }
+    }
+
+    async fn start_over(engine: &Inactive, saved: BTreeMap<DueJob, i64>, ports: Ports) {
+        let senses = senses(Arc::default(), Arc::default());
+        engine
+            .start_timers_over(saved, ports, senses)
+            .await
+            .expect("a started timer");
+    }
+
+    async fn start(engine: &Inactive, disk: &Arc<Disk>, time: &Arc<Manual>) {
+        let (saved, _, ports) = real_ports(engine).await;
+        engine
+            .start_timers_over(saved, ports, senses(disk.clone(), time.clone()))
+            .await
+            .expect("a started timer");
+    }
+
+    /// Stop the runtime, which closes storage and gives up the directory.
+    async fn stop(runtime: NativeRuntime) {
+        let mut stop = runtime.stop();
+        tokio::time::timeout(Duration::from_secs(10), stop.wait())
+            .await
+            .expect("the stop ends")
+            .as_ref()
+            .expect("a settled stop");
+    }
+
+    /// Poll until `done`, for at most ten seconds.
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        let polled = async {
+            while !done().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), polled)
+            .await
+            .unwrap_or_else(|_| panic!("never: {what}"));
+    }
+
+    /// Longer than two ticks of the driver.
+    async fn two_ticks() {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+    }
+
+    const EXPIRED: &str = "2000-01-01T00:00:00.000Z";
+    const LIVE: &str = "2999-01-01T00:00:00.000Z";
+
+    fn context_row(id: String, expires: &str) -> Entity {
+        Entity::Context(ContextEntry {
+            key: id,
+            value: "synthetic".into(),
+            created_at: "2000-01-01T00:00:00.000Z".into(),
+            updated_at: "2000-01-01T00:00:00.000Z".into(),
+            ttl_ms: None,
+            expires_at: Some(expires.into()),
+        })
+    }
+
+    fn message_row(id: String, expires: &str) -> Entity {
+        Entity::Message(Box::new(Message {
+            id,
+            channel: MessageChannel::Direct,
+            from_agent_id: "sender".into(),
+            to_agent_id: Some("receiver".into()),
+            subject: "synthetic".into(),
+            body: "synthetic".into(),
+            created_at: "2000-01-01T00:00:00.000Z".into(),
+            expires_at: Some(expires.into()),
+            status: MessageStatus::Pending,
+            delivered_at: None,
+            team_id: None,
+            reply_to: None,
+        }))
+    }
+
+    async fn create(storage: &SqliteStorage, rows: Vec<Entity>) {
+        create_for(storage, caller(), rows).await;
+    }
+
+    async fn create_for(storage: &SqliteStorage, owner: Caller, rows: Vec<Entity>) {
+        storage
+            .transaction(owner, Lane::Entities, move |unit| {
+                for row in rows {
+                    unit.create(row)?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("the invented rows are stored");
+    }
+
+    /// An expired context entry and message named `gone`, and one of each that
+    /// stays.
+    async fn seed_rows(storage: &SqliteStorage, gone: &str) {
+        let rows = vec![
+            context_row(gone.to_owned(), EXPIRED),
+            context_row(format!("kept-{gone}"), LIVE),
+            message_row(format!("msg_{gone}"), EXPIRED),
+            message_row(format!("msg_kept-{gone}"), LIVE),
+        ];
+        create(storage, rows).await;
+    }
+
+    async fn ids(storage: &SqliteStorage, filter: Filter) -> Vec<String> {
+        ids_for(storage, caller(), filter).await
+    }
+
+    async fn ids_for(storage: &SqliteStorage, owner: Caller, filter: Filter) -> Vec<String> {
+        let view = storage.read(owner).await.expect("a read snapshot");
+        let page = PageRequest {
+            limit: 1_000,
+            sort: Sort::Id,
+            ..PageRequest::default()
+        };
+        let rows = view
+            .list(&filter, &page)
+            .await
+            .expect("a page of rows")
+            .items;
+        let mut ids: Vec<String> = rows.iter().map(|row| row.entity.id().to_owned()).collect();
+        ids.sort();
+        ids
+    }
+
+    async fn contexts(storage: &SqliteStorage) -> Vec<String> {
+        ids(storage, Filter::Context { live_at: None }).await
+    }
+
+    async fn messages(storage: &SqliteStorage) -> Vec<String> {
+        ids(
+            storage,
+            Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
+        )
+        .await
+    }
+
+    /// Every item of a queue: the project's, or the daemon-wide one for `""`.
+    async fn attention(storage: &SqliteStorage, project: &str) -> Vec<Attention> {
+        let queue = Caller {
+            project: project.into(),
+            ..caller()
+        };
+        let view = storage.read(queue).await.expect("a read snapshot");
+        let page = view
+            .read_attention_page(AttentionFilter::All, None, MAX_ATTENTION_PAGE)
+            .await
+            .expect("an attention page");
+        page.items
+    }
+
+    /// The saved due times of context expiry, message expiry and evaluation.
+    async fn additional(due: &DueTimeStore) -> [Option<i64>; 3] {
+        let saved = due.load().await.expect("the saved due times");
+        [
+            DueJob::ExpireContext,
+            DueJob::ExpireMessages,
+            DueJob::EvaluateAttention,
+        ]
+        .map(|job| saved.get(&job).copied())
+    }
+
+    fn at(ms: i64) -> Option<i64> {
+        Some(T0 + ms)
+    }
+
+    #[test]
+    fn the_additional_jobs_keep_their_due_times_over_a_restart_and_never_run_early() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let disk = Disk::low();
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            seed_run(&engine.storage).await;
+            let before = runs(&engine.storage).await;
+            seed_rows(&engine.storage, "first").await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            assert_eq!(additional(&due).await, [None; 3]);
+
+            // Never saved, so all three are due at the start.
+            start(&engine, &disk, &time).await;
+            let done = [at(1_000), at(30_000), at(30_000)];
+            until("the first passes", async || additional(&due).await == done).await;
+            assert_eq!(contexts(&engine.storage).await, ["kept-first"]);
+            assert_eq!(messages(&engine.storage).await, ["msg_kept-first"]);
+            // Both disk subjects, the workspaces through their state directory
+            // while none has been made.
+            let mut measured: Vec<_> = disk
+                .asked()
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .expect("a measured path has a name")
+                        .to_owned()
+                })
+                .collect();
+            measured.sort();
+            assert_eq!(measured, [".orchestry", "data"]);
+            assert_eq!(attention(&engine.storage, "").await.len(), 2);
+            drop((engine, due));
+            stop(runtime).await;
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            assert_eq!(additional(&due).await, done);
+            seed_rows(&engine.storage, "late").await;
+            let disk = Disk::low();
+            start(&engine, &disk, &time).await;
+            two_ticks().await;
+            assert_eq!(additional(&due).await, done, "a job ran early");
+            assert_eq!(disk.asked(), Vec::<PathBuf>::new());
+            let all_context = ["kept-first", "kept-late", "late"];
+            assert_eq!(contexts(&engine.storage).await, all_context);
+            let all_messages = ["msg_kept-first", "msg_kept-late", "msg_late"];
+            assert_eq!(messages(&engine.storage).await, all_messages);
+
+            // Context expiry alone comes due.
+            time.advance_to(1_000);
+            let one = [at(2_000), at(30_000), at(30_000)];
+            until("context expiry", async || additional(&due).await == one).await;
+            assert_eq!(contexts(&engine.storage).await, ["kept-first", "kept-late"]);
+            assert_eq!(messages(&engine.storage).await, all_messages);
+            assert_eq!(disk.asked(), Vec::<PathBuf>::new());
+
+            time.advance_to(30_000);
+            let all = [at(31_000), at(60_000), at(60_000)];
+            until("the other two", async || additional(&due).await == all).await;
+            assert_eq!(
+                messages(&engine.storage).await,
+                ["msg_kept-first", "msg_kept-late"]
+            );
+            assert_eq!(disk.asked().len(), 2);
+            // Still the two items: an open one is not opened again.
+            assert_eq!(attention(&engine.storage, "").await.len(), 2);
+            assert_eq!(runs(&engine.storage).await, before);
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    /// A saved time further ahead than one period, as a clock set back leaves
+    /// it, is pulled in at the start.
+    #[test]
+    fn a_saved_time_more_than_a_period_ahead_does_not_hold_a_job_back() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            seed_rows(&engine.storage, "first").await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            for job in [
+                DueJob::ExpireContext,
+                DueJob::ExpireMessages,
+                DueJob::EvaluateAttention,
+            ] {
+                due.save(job, T0 + 3_600_000)
+                    .await
+                    .expect("a saved due time");
+            }
+            let disk = Disk::low();
+            start(&engine, &disk, &time).await;
+            two_ticks().await;
+            assert_eq!(contexts(&engine.storage).await, ["first", "kept-first"]);
+
+            time.advance_to(1_000);
+            until("context expiry", async || {
+                contexts(&engine.storage).await == ["kept-first"]
+            })
+            .await;
+            assert_eq!(messages(&engine.storage).await.len(), 2);
+            time.advance_to(30_000);
+            until("the other two", async || {
+                messages(&engine.storage).await == ["msg_kept-first"]
+                    && additional(&due).await[2] == at(60_000)
+            })
+            .await;
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    /// The expiry pass at the cap leaves rows behind and is due again at once.
+    /// The stored row has to say so before a restart, not only the driver.
+    async fn a_backlog_at_the_cap_survives_a_restart(job: Job, key: DueJob, cap: i64) {
+        let root = fixture_root();
+        let time = Arc::new(Manual::default());
+        let runtime = open_at(root.path(), time.clone()).await;
+        let engine = runtime.inner.clone();
+        // One row more than a pass removes.
+        let rows = (0..=100).map(|n| match job {
+            Job::ExpireContext => context_row(format!("due{n:03}"), EXPIRED),
+            _ => message_row(format!("msg_due{n:03}"), EXPIRED),
+        });
+        create(&engine.storage, rows.collect()).await;
+        let left = async |storage: &SqliteStorage| match job {
+            Job::ExpireContext => contexts(storage).await.len(),
+            _ => messages(storage).await.len(),
+        };
+        let due = engine
+            .storage
+            .due_times(caller())
+            .expect("the due times of an owner");
+        due.save(key, T0 + 3_600_000)
+            .await
+            .expect("a saved due time");
+        let stored =
+            async |due: &DueTimeStore| due.load().await.expect("the saved due times")[&key];
+
+        // The pass stays under way once its time is stored, so that no
+        // second one starts.
+        let gate = Arc::new(Gate::default());
+        let (saved, _, mut ports) = real_ports(&engine).await;
+        ports.due = Arc::new(HeldAnswer {
+            real: ports.due,
+            held: (job, T0 + cap),
+            gate: gate.clone(),
+        });
+        engine
+            .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+            .await
+            .expect("a started timer");
+        two_ticks().await;
+        assert_eq!(left(&engine.storage).await, 101, "{job:?} ran early");
+
+        time.advance_to(u64::try_from(cap).expect("a cap is not negative"));
+        until("the pass at the cap", async || {
+            stored(&due).await == T0 + cap || left(&engine.storage).await == 0
+        })
+        .await;
+        assert_eq!(stored(&due).await, T0 + cap, "{job:?} due row at the cap");
+        assert_eq!(left(&engine.storage).await, 1);
+        engine.timers.close();
+        gate.open();
+        drop((engine, due));
+        stop(runtime).await;
+
+        // The clock has not moved, so only the stored time can say that
+        // the last row is due.
+        let runtime = open_at(root.path(), time.clone()).await;
+        let engine = runtime.inner.clone();
+        start(&engine, &Arc::default(), &time).await;
+        until("the rest of the backlog", async || {
+            left(&engine.storage).await == 0
+        })
+        .await;
+        drop(engine);
+        stop(runtime).await;
+    }
+
+    #[test]
+    fn a_context_backlog_reached_at_the_cap_is_still_due_after_a_restart() {
+        with_stop_test_runtime(|| {
+            a_backlog_at_the_cap_survives_a_restart(
+                Job::ExpireContext,
+                DueJob::ExpireContext,
+                1_000,
+            )
+        });
+    }
+
+    #[test]
+    fn a_message_backlog_reached_at_the_cap_is_still_due_after_a_restart() {
+        with_stop_test_runtime(|| {
+            a_backlog_at_the_cap_survives_a_restart(
+                Job::ExpireMessages,
+                DueJob::ExpireMessages,
+                30_000,
+            )
+        });
+    }
+
+    /// A pass reads one page of each family, and the next one goes on from
+    /// there, so the timer holds its two places over its passes.
+    #[test]
+    fn row_expiry_takes_a_page_a_period_and_goes_on_from_it() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            // One due row of each family, on the second page.
+            let rows = (0..150).flat_map(|n| {
+                let expires = if n == 120 { EXPIRED } else { LIVE };
+                [
+                    context_row(format!("r{n:03}"), expires),
+                    message_row(format!("msg_r{n:03}"), expires),
+                ]
+            });
+            create(&engine.storage, rows.collect()).await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let stored = async || {
+                let [context, messages, _] = additional(&due).await;
+                [context, messages]
+            };
+            let left = async || {
+                [
+                    contexts(&engine.storage).await.len(),
+                    messages(&engine.storage).await.len(),
+                ]
+            };
+
+            start(&engine, &Arc::default(), &time).await;
+            until("the first pages", async || {
+                stored().await == [at(1_000), at(30_000)]
+            })
+            .await;
+            assert_eq!(left().await, [150, 150]);
+
+            time.advance_to(30_000);
+            until("the second pages", async || {
+                stored().await == [at(31_000), at(60_000)]
+            })
+            .await;
+            assert_eq!(left().await, [149, 149]);
+
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    /// Each row expiry job with the key of its due time and the family it walks.
+    const ROW_FAMILIES: [(Job, DueJob, RowExpiryFamily); 2] = [
+        (
+            Job::ExpireContext,
+            DueJob::ExpireContext,
+            RowExpiryFamily::Context,
+        ),
+        (
+            Job::ExpireMessages,
+            DueJob::ExpireMessages,
+            RowExpiryFamily::Message,
+        ),
+    ];
+
+    fn period_of(family: RowExpiryFamily) -> i64 {
+        match family {
+            RowExpiryFamily::Context => 1_000,
+            RowExpiryFamily::Message => 30_000,
+        }
+    }
+
+    fn kind_of(family: RowExpiryFamily) -> EntityKind {
+        match family {
+            RowExpiryFamily::Context => EntityKind::Context,
+            RowExpiryFamily::Message => EntityKind::Message,
+        }
+    }
+
+    fn family_row(family: RowExpiryFamily, id: String, expires: &str) -> Entity {
+        match family {
+            RowExpiryFamily::Context => context_row(id, expires),
+            RowExpiryFamily::Message => message_row(id, expires),
+        }
+    }
+
+    /// Rows `r000` onwards, in the order that the walk reads them, of which
+    /// those numbered in `expired` are due for removal.
+    fn numbered(family: RowExpiryFamily, count: usize, expired: &[usize]) -> Vec<Entity> {
+        (0..count)
+            .map(|n| {
+                let expires = if expired.contains(&n) { EXPIRED } else { LIVE };
+                family_row(family, format!("r{n:03}"), expires)
+            })
+            .collect()
+    }
+
+    async fn family_ids(storage: &SqliteStorage, family: RowExpiryFamily) -> Vec<String> {
+        match family {
+            RowExpiryFamily::Context => contexts(storage).await,
+            RowExpiryFamily::Message => messages(storage).await,
+        }
+    }
+
+    /// Whether the row is stored, by a read of that row alone.
+    async fn stored_row(storage: &SqliteStorage, family: RowExpiryFamily, id: &str) -> bool {
+        let view = storage.read(caller()).await.expect("a read snapshot");
+        let row = view.get(kind_of(family), id).await.expect("a point read");
+        row.is_some()
+    }
+
+    /// Save `key` as due now and every other stored job an hour ahead, so that
+    /// nothing else reaches a port that a test has scripted.
+    async fn only_due(due: &DueTimeStore, key: DueJob) {
+        for (_, stored) in STORED {
+            let ahead = if stored == key { 0 } else { 3_600_000 };
+            due.save(stored, T0 + ahead)
+                .await
+                .expect("a saved due time");
+        }
+    }
+
+    async fn due_of(due: &DueTimeStore, key: DueJob) -> i64 {
+        due.load().await.expect("the saved due times")[&key]
+    }
+
+    /// The saved due times of context and message expiry.
+    async fn row_due(due: &DueTimeStore) -> [Option<i64>; 2] {
+        let [context, messages, _] = additional(due).await;
+        [context, messages]
+    }
+
+    type Scans = Arc<Mutex<Vec<ExpiryScan>>>;
+
+    fn observe(storage: &SqliteStorage) -> Scans {
+        let scans = Scans::default();
+        let seen = scans.clone();
+        storage.observe_expiry_pages(move |scan| {
+            seen.lock().expect("the recorded pages").push(scan);
+        });
+        scans
+    }
+
+    /// Record every page, and hold each page of `family` on its reader's thread
+    /// until the sender is dropped, or for ten seconds.
+    fn hold_pages(
+        storage: &SqliteStorage,
+        family: RowExpiryFamily,
+    ) -> (
+        Scans,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let scans = Scans::default();
+        let seen = scans.clone();
+        let (entered, at_page) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        storage.observe_expiry_pages(move |scan| {
+            let held = scan.family == family;
+            seen.lock().expect("the recorded pages").push(scan);
+            if held {
+                let _ = entered.send(());
+                let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = released.recv_timeout(Duration::from_secs(10));
+            }
+        });
+        (scans, at_page, release)
+    }
+
+    /// The pages of `family` since the last call: `F` for a first page or `R`
+    /// for a resumed one, then `locators/hydrations`, and `!` for a page that
+    /// failed. Every one must have been asked for the runtime's own project.
+    fn pages_of(scans: &Scans, family: RowExpiryFamily) -> Vec<String> {
+        let mut scans = scans.lock().expect("the recorded pages");
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *scans)
+            .into_iter()
+            .partition(|scan| scan.family == family);
+        *scans = others;
+        mine.into_iter()
+            .map(|scan| {
+                assert_eq!(scan.project, caller().project, "another project's page");
+                format!(
+                    "{} {}/{}{}",
+                    if scan.resumed { "R" } else { "F" },
+                    scan.locators,
+                    scan.hydrations,
+                    if scan.failed { "!" } else { "" },
+                )
+            })
+            .collect()
+    }
+
+    /// What a test does with the first write it is asked for.
+    enum FirstWrite {
+        /// Hold it before it is made.
+        Held(Arc<Gate>),
+        /// Run its work, roll it back, and hold the answer.
+        RolledBack(Arc<Gate>),
+        /// Commit another change ahead of it.
+        After(WriteWork),
+    }
+
+    /// Storage whose writes are counted, and whose first one a test may script.
+    struct Writes {
+        real: Arc<dyn Storage>,
+        asked: Arc<AtomicUsize>,
+        first: Mutex<Option<FirstWrite>>,
+    }
+
+    impl Writes {
+        fn new(real: Arc<dyn Storage>, first: Option<FirstWrite>) -> Self {
+            Self {
+                real,
+                asked: Arc::default(),
+                first: Mutex::new(first),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Storage for Writes {
+        async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+            self.real.read(caller).await
+        }
+
+        async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> store::Result<()> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let first = self
+                .first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            match first {
+                None => self.real.write(caller, lane, work).await,
+                Some(FirstWrite::Held(gate)) => {
+                    gate.pass().await;
+                    self.real.write(caller, lane, work).await
+                }
+                Some(FirstWrite::RolledBack(gate)) => {
+                    let undone: WriteWork = Box::new(move |unit| {
+                        work(unit)?;
+                        Err(Error::other("injected after the deletes").into())
+                    });
+                    let answer = self.real.write(caller, lane, undone).await;
+                    gate.pass().await;
+                    answer
+                }
+                Some(FirstWrite::After(change)) => {
+                    self.real
+                        .write(caller.clone(), Lane::Entities, change)
+                        .await?;
+                    self.real.write(caller, lane, work).await
+                }
+            }
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> store::Result<()> {
+            self.real
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await
+        }
+    }
+
+    /// The first save of `job` is held, then refused.
+    struct RefusedSave {
+        real: Arc<dyn DueTimes>,
+        job: Job,
+        gate: Arc<Gate>,
+        refused: AtomicBool,
+    }
+
+    #[async_trait]
+    impl DueTimes for RefusedSave {
+        async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+            if job == self.job && !self.refused.swap(true, Ordering::SeqCst) {
+                self.gate.pass().await;
+                return Err(StoreError::CounterExhausted);
+            }
+            self.real.save(job, due_at).await
+        }
+    }
+
+    #[test]
+    fn row_expiry_walk_reads_exact_native_counts_and_wraps() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let other = Caller {
+                project: "invented-other".into(),
+                ..caller()
+            };
+            for (_, _, family) in ROW_FAMILIES {
+                create(&engine.storage, numbered(family, 201, &[])).await;
+                let rows = numbered(family, 2, &[0, 1]);
+                create_for(&engine.storage, other.clone(), rows).await;
+            }
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let scans = observe(&engine.storage);
+            start(&engine, &Arc::default(), &time).await;
+
+            // At each of these times each family is due once.
+            for (ms, page) in [
+                (0, "F 100/100"),
+                (30_000, "R 100/100"),
+                (60_000, "R 1/1"),
+                (90_000, "F 100/100"),
+            ] {
+                if ms == 90_000 {
+                    for (_, _, family) in ROW_FAMILIES {
+                        let kind = kind_of(family);
+                        engine
+                            .storage
+                            .transaction(caller(), Lane::Entities, move |unit| {
+                                let row = unit.get(kind, "r000")?.expect("the first row");
+                                let due = family_row(family, "r000".into(), EXPIRED);
+                                unit.update(due, row.revision)?;
+                                Ok(())
+                            })
+                            .await
+                            .expect("the first row is made due");
+                    }
+                }
+                time.advance_to(ms);
+                let now = i64::try_from(ms).expect("a test moves time by minutes");
+                let done = [at(now + 1_000), at(now + 30_000)];
+                until("a page of each family", async || {
+                    row_due(&due).await == done
+                })
+                .await;
+                for (_, _, family) in ROW_FAMILIES {
+                    assert_eq!(pages_of(&scans, family), [page], "{family:?} at {ms}");
+                    let left = family_ids(&engine.storage, family).await;
+                    let (count, first) = if ms == 90_000 {
+                        (200, "r001")
+                    } else {
+                        (201, "r000")
+                    };
+                    assert_eq!(left.len(), count, "{family:?} at {ms}");
+                    assert_eq!(left[0], first, "{family:?} at {ms}");
+                }
+            }
+            for filter in [
+                Filter::Context { live_at: None },
+                Filter::Messages {
+                    recipient: None,
+                    participant: None,
+                },
+            ] {
+                let kept = ids_for(&engine.storage, other.clone(), filter).await;
+                assert_eq!(kept, ["r000", "r001"]);
+            }
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn a_fully_expired_walk_is_due_at_once_and_ends_on_an_empty_page() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let all: Vec<usize> = (0..200).collect();
+            for (_, _, family) in ROW_FAMILIES {
+                create(&engine.storage, numbered(family, 200, &all)).await;
+            }
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let scans = observe(&engine.storage);
+            start(&engine, &Arc::default(), &time).await;
+
+            // The clock does not move: a full batch removed is due at once.
+            let done = [at(1_000), at(30_000)];
+            until("both walks", async || row_due(&due).await == done).await;
+            for (_, _, family) in ROW_FAMILIES {
+                assert_eq!(
+                    pages_of(&scans, family),
+                    ["F 100/100", "R 100/100", "R 0/0"],
+                    "{family:?}"
+                );
+                assert!(family_ids(&engine.storage, family).await.is_empty());
+            }
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn a_refused_due_save_keeps_the_due_time_and_the_walk_goes_on() {
+        with_stop_test_runtime(|| async {
+            for (job, key, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 150, &[10, 110])).await;
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                only_due(&due, key).await;
+                let gate = Arc::new(Gate::default());
+                let (saved, _, mut ports) = real_ports(&engine).await;
+                ports.due = Arc::new(RefusedSave {
+                    real: ports.due,
+                    job,
+                    gate: gate.clone(),
+                    refused: AtomicBool::new(false),
+                });
+                let scans = observe(&engine.storage);
+                engine
+                    .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                    .await
+                    .expect("a started timer");
+
+                gate.entered.notified().await;
+                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                assert!(!stored_row(&engine.storage, family, "r010").await);
+                assert!(stored_row(&engine.storage, family, "r110").await);
+                assert_eq!(due_of(&due, key).await, T0, "{family:?}");
+                gate.open();
+
+                let done = T0 + period_of(family);
+                until("the next save", async || due_of(&due, key).await == done).await;
+                assert_eq!(pages_of(&scans, family), ["R 50/50"], "{family:?}");
+                assert!(!stored_row(&engine.storage, family, "r110").await);
+                drop((engine, due));
+                stop(runtime).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_fresh_timer_starts_both_walks_at_the_first_row() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            for (_, _, family) in ROW_FAMILIES {
+                create(&engine.storage, numbered(family, 150, &[])).await;
+            }
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let scans = observe(&engine.storage);
+            start(&engine, &Arc::default(), &time).await;
+            let done = [at(1_000), at(30_000)];
+            until("the first pages", async || row_due(&due).await == done).await;
+            for (_, _, family) in ROW_FAMILIES {
+                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+            }
+            drop((engine, due));
+            stop(runtime).await;
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let scans = observe(&engine.storage);
+            time.advance_to(30_000);
+            start(&engine, &Arc::default(), &time).await;
+            let done = [at(31_000), at(60_000)];
+            until("the pages after it", async || row_due(&due).await == done).await;
+            for (_, _, family) in ROW_FAMILIES {
+                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+            }
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn a_rolled_back_delete_reads_the_same_page_again() {
+        with_stop_test_runtime(|| async {
+            for (_, key, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 150, &[10])).await;
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                only_due(&due, key).await;
+                let gate = Arc::new(Gate::default());
+                let (saved, _, mut ports) = real_ports(&engine).await;
+                let first = FirstWrite::RolledBack(gate.clone());
+                ports.storage = Arc::new(Writes::new(ports.storage, Some(first)));
+                let scans = observe(&engine.storage);
+                engine
+                    .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                    .await
+                    .expect("a started timer");
+
+                gate.entered.notified().await;
+                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                assert!(stored_row(&engine.storage, family, "r010").await);
+                gate.open();
+
+                let period = period_of(family);
+                let done = T0 + period;
+                until("the retry", async || due_of(&due, key).await == done).await;
+                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                assert!(!stored_row(&engine.storage, family, "r010").await);
+
+                time.advance_to(u64::try_from(period).expect("a period is not negative"));
+                let done = T0 + 2 * period;
+                until("the next page", async || due_of(&due, key).await == done).await;
+                assert_eq!(pages_of(&scans, family), ["R 50/50"], "{family:?}");
+                drop((engine, due));
+                stop(runtime).await;
+            }
+        });
+    }
+
+    /// The text of a row that is kept in one object beside the database.
+    fn long_text() -> String {
+        "x".repeat(INLINE_TEXT_MAX_BYTES + 1)
+    }
+
+    /// 150 rows with `r110` due and the text of `r105` in an object, and where
+    /// that object is in the fixture's data directory.
+    async fn rows_with_an_object(
+        root: &Path,
+        storage: &SqliteStorage,
+        family: RowExpiryFamily,
+    ) -> PathBuf {
+        let mut rows = numbered(family, 150, &[110]);
+        match &mut rows[105] {
+            Entity::Context(entry) => entry.value = long_text(),
+            Entity::Message(message) => message.body = long_text(),
+            _ => panic!("a row of row expiry"),
+        }
+        create(storage, rows).await;
+        let hash = BlobHash::of(long_text().as_bytes()).to_string();
+        root.join("data/blobs/sha256")
+            .join(&hash[0..2])
+            .join(&hash[2..4])
+            .join(&hash)
+    }
+
+    #[test]
+    fn a_damaged_message_page_is_counted_as_far_as_it_went_and_read_again_after_repair() {
+        with_stop_test_runtime(|| async {
+            let family = RowExpiryFamily::Message;
+            let key = DueJob::ExpireMessages;
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let object = rows_with_an_object(root.path(), &engine.storage, family).await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            only_due(&due, key).await;
+            let scans = observe(&engine.storage);
+            start(&engine, &Arc::default(), &time).await;
+            let done = T0 + 30_000;
+            until("the first page", async || due_of(&due, key).await == done).await;
+            assert_eq!(pages_of(&scans, family), ["F 100/100"]);
+
+            let aside = root.path().join("aside");
+            std::fs::rename(&object, &aside).expect("move the object aside");
+            time.advance_to(30_000);
+            let mut seen = Vec::new();
+            until("a failed page", async || {
+                seen.extend(pages_of(&scans, family));
+                !seen.is_empty()
+            })
+            .await;
+            assert_eq!(due_of(&due, key).await, T0 + 30_000);
+            assert!(stored_row(&engine.storage, family, "r110").await);
+
+            std::fs::rename(&aside, &object).expect("put the object back");
+            let done = T0 + 60_000;
+            until("the repaired page", async || {
+                due_of(&due, key).await == done
+            })
+            .await;
+            seen.extend(pages_of(&scans, family));
+            let (last, failed) = seen.split_last().expect("pages were recorded");
+            assert_eq!(last, "R 50/50");
+            assert!(!failed.is_empty());
+            assert!(failed.iter().all(|page| page == "R 6/5!"), "{failed:?}");
+            assert!(!stored_row(&engine.storage, family, "r110").await);
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn a_damaged_context_page_fails_storage_and_removes_nothing() {
+        with_stop_test_runtime(|| async {
+            let family = RowExpiryFamily::Context;
+            let key = DueJob::ExpireContext;
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let object = rows_with_an_object(root.path(), &engine.storage, family).await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            only_due(&due, key).await;
+            let scans = observe(&engine.storage);
+            start(&engine, &Arc::default(), &time).await;
+            let done = T0 + 1_000;
+            until("the first page", async || due_of(&due, key).await == done).await;
+            assert_eq!(pages_of(&scans, family), ["F 100/100"]);
+            assert!(engine.storage.failure_state().failure().is_none());
+
+            std::fs::rename(&object, root.path().join("aside")).expect("move the object aside");
+            time.advance_to(1_000);
+            let mut seen = Vec::new();
+            until("a failed page", async || {
+                seen.extend(pages_of(&scans, family));
+                !seen.is_empty()
+            })
+            .await;
+            assert!(seen.iter().all(|page| page == "R 6/5!"), "{seen:?}");
+            assert!(engine.storage.failure_state().failure().is_some());
+            assert!(stored_row(&engine.storage, family, "r110").await);
+            assert_eq!(due_of(&due, key).await, T0 + 1_000);
+
+            drop((engine, due));
+            // A latched storage need not stop cleanly, and must still stop.
+            let mut stop = runtime.stop();
+            let ended = tokio::time::timeout(Duration::from_secs(10), stop.wait()).await;
+            assert!(ended.is_ok(), "the stop ends");
+        });
+    }
+
+    #[test]
+    fn a_renewed_or_recreated_row_survives_its_wired_pass() {
+        with_stop_test_runtime(|| async {
+            for (_, key, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 150, &[1, 2, 3])).await;
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                only_due(&due, key).await;
+                let kind = kind_of(family);
+                let change: WriteWork = Box::new(move |unit| {
+                    let renewed = unit.get(kind, "r001")?.expect("the row to renew");
+                    let live = family_row(family, "r001".into(), LIVE);
+                    unit.update(live, renewed.revision)?;
+                    let old = unit.get(kind, "r002")?.expect("the row to recreate");
+                    unit.delete(kind, "r002", old.revision)?;
+                    let new = unit.create(family_row(family, "r002".into(), EXPIRED))?;
+                    assert_eq!(new.revision, old.revision);
+                    assert_ne!(new.position, old.position);
+                    Ok(())
+                });
+                let (saved, _, mut ports) = real_ports(&engine).await;
+                let first = FirstWrite::After(change);
+                ports.storage = Arc::new(Writes::new(ports.storage, Some(first)));
+                let scans = observe(&engine.storage);
+                engine
+                    .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                    .await
+                    .expect("a started timer");
+
+                let period = period_of(family);
+                for (passes, page, kept) in [
+                    (0, "F 100/100", [true, true, false]),
+                    (1, "R 50/50", [true, true, false]),
+                    (2, "F 100/100", [true, false, false]),
+                ] {
+                    time.advance_to(
+                        u64::try_from(passes * period).expect("a time is not negative"),
+                    );
+                    let done = T0 + (passes + 1) * period;
+                    until("the next page", async || due_of(&due, key).await == done).await;
+                    assert_eq!(pages_of(&scans, family), [page], "{family:?} {passes}");
+                    for (id, kept) in ["r001", "r002", "r003"].into_iter().zip(kept) {
+                        let stored = stored_row(&engine.storage, family, id).await;
+                        assert_eq!(stored, kept, "{family:?} {passes} {id}");
+                    }
+                }
+                drop((engine, due));
+                stop(runtime).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_page_queued_before_the_fence_ends_and_a_later_one_is_never_queued() {
+        with_stop_test_runtime(|| async {
+            for (_, _, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let runtime = open(root.path()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 3, &[])).await;
+                let scans = observe(&engine.storage);
+                let (_, _, ports) = real_ports(&engine).await;
+                let handover = Handover::default();
+                let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
+                // Every reader is held, so that a page can only wait its turn.
+                let mut readers = Vec::new();
+                for _ in 0..4 {
+                    readers.push(engine.storage.read(caller()).await.expect("a held reader"));
+                }
+
+                let mut queued = pin!(pages.read_expiry_page(caller(), family, None, 100));
+                assert!(futures::poll!(&mut queued).is_pending());
+                handover.close(|| {});
+                let late = pages.read_expiry_page(caller(), family, None, 100).await;
+                assert!(late.is_err(), "{family:?} was asked after the fence");
+                {
+                    let mut settled = pin!(handover.settled());
+                    assert!(
+                        futures::poll!(&mut settled).is_pending(),
+                        "settled with a page queued"
+                    );
+                    assert!(pages_of(&scans, family).is_empty());
+                    drop(readers);
+                    settled.await;
+                }
+                let page = queued.await.expect("the page queued before the fence");
+                assert_eq!(page.rows.len(), 3);
+                assert_eq!(pages_of(&scans, family), ["F 3/3"], "{family:?}");
+                // Storage is still open: only the fence kept the second one out.
+                assert_eq!(family_ids(&engine.storage, family).await.len(), 3);
+                drop(engine);
+                Box::pin(runtime.shutdown()).await;
+            }
+        });
+    }
+
+    /// The fence comes while one expiry job is in its native page or in its
+    /// write. What was admitted ends before the settlement does, a page that
+    /// was still out is followed by no write, and no due time is saved.
+    #[test]
+    fn a_stop_waits_for_a_held_row_expiry_operation_and_saves_no_due_time() {
+        with_stop_test_runtime(|| async {
+            for (job, key, family) in ROW_FAMILIES {
+                for at_write in [false, true] {
+                    let root = fixture_root();
+                    let time = Arc::new(Manual::default());
+                    let runtime = open_at(root.path(), time.clone()).await;
+                    let engine = runtime.inner.clone();
+                    seed_rows(&engine.storage, "first").await;
+                    let due = engine
+                        .storage
+                        .due_times(caller())
+                        .expect("the due times of an owner");
+                    only_due(&due, key).await;
+                    let gate = Arc::new(Gate::default());
+                    let (saved, _, mut ports) = real_ports(&engine).await;
+                    let (scans, mut at_page, release) = hold_pages(&engine.storage, family);
+                    // One of the two is held: the page, or the write after it.
+                    let release = if at_write {
+                        let first = FirstWrite::Held(gate.clone());
+                        ports.storage = Arc::new(Writes::new(ports.storage, Some(first)));
+                        drop(release);
+                        None
+                    } else {
+                        Some(release)
+                    };
+                    engine
+                        .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                        .await
+                        .expect("a started timer");
+                    if at_write {
+                        gate.entered.notified().await;
+                    } else {
+                        at_page.recv().await.expect("the held page");
+                    }
+
+                    engine.timers.close();
+                    {
+                        let mut settled = pin!(engine.timers.settled());
+                        waits_past_the_driver(&engine.timers, &mut settled).await;
+                        drop(release);
+                        gate.open();
+                        settled.await;
+                    }
+
+                    let left = family_ids(&engine.storage, family).await.len();
+                    let expected = if at_write { 1 } else { 2 };
+                    assert_eq!(left, expected, "{job:?} held at its write: {at_write}");
+                    assert_eq!(pages_of(&scans, family).len(), 1);
+                    assert_eq!(due_of(&due, key).await, T0, "{job:?} saved a due time");
+                    drop((engine, due));
+                    stop(runtime).await;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_delete_is_not_asked_while_its_page_is_held() {
+        with_stop_test_runtime(|| async {
+            for (_, key, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 3, &[1])).await;
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                only_due(&due, key).await;
+                let (saved, _, mut ports) = real_ports(&engine).await;
+                let writes = Writes::new(ports.storage, None);
+                let asked = writes.asked.clone();
+                ports.storage = Arc::new(writes);
+                let (scans, mut at_page, release) = hold_pages(&engine.storage, family);
+                engine
+                    .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                    .await
+                    .expect("a started timer");
+
+                at_page.recv().await.expect("the held page");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert_eq!(asked.load(Ordering::SeqCst), 0, "{family:?}");
+                drop(release);
+
+                let done = T0 + period_of(family);
+                until("the pass", async || due_of(&due, key).await == done).await;
+                assert_eq!(asked.load(Ordering::SeqCst), 1, "{family:?}");
+                assert_eq!(family_ids(&engine.storage, family).await.len(), 2);
+                assert_eq!(pages_of(&scans, family), ["F 3/3"], "{family:?}");
+                drop((engine, due));
+                stop(runtime).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_additional_job_keeps_its_due_time_and_runs_after_a_restart() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            seed_rows(&engine.storage, "first").await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            for job in [
+                DueJob::ExpireContext,
+                DueJob::ExpireMessages,
+                DueJob::EvaluateAttention,
+            ] {
+                due.save(job, T0 - 5).await.expect("a saved due time");
+            }
+            let kept = [at(-5); 3];
+
+            // No change commits, so no job completes.
+            let disk = Disk::low();
+            let refused = Arc::new(AtomicUsize::new(0));
+            let (saved, _, mut ports) = real_ports(&engine).await;
+            ports.storage = Arc::new(Refusing {
+                real: ports.storage,
+                refused: refused.clone(),
+                on: AtomicBool::new(true),
+            });
+            engine
+                .start_timers_over(saved, ports, senses(disk.clone(), time.clone()))
+                .await
+                .expect("a started timer");
+            // Two passes of two measurements each: the job was asked again.
+            until("a second evaluation", async || disk.asked().len() >= 4).await;
+            assert!(refused.load(Ordering::SeqCst) > 0);
+            assert_eq!(additional(&due).await, kept);
+            assert_eq!(contexts(&engine.storage).await, ["first", "kept-first"]);
+            assert_eq!(messages(&engine.storage).await.len(), 2);
+            assert_eq!(attention(&engine.storage, "").await, []);
+            drop((engine, due));
+            stop(runtime).await;
+
+            // One measurement fails: the rest of the evaluation and the two
+            // expiries go on, and the evaluation stays due.
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let disk = Arc::new(Disk {
+                low: true,
+                data_fails: true,
+                ..Disk::default()
+            });
+            start(&engine, &disk, &time).await;
+            until("a second evaluation", async || disk.asked().len() >= 4).await;
+            let expiries = [at(1_000), at(30_000), at(-5)];
+            until("both expiries", async || additional(&due).await == expiries).await;
+            assert_eq!(contexts(&engine.storage).await, ["kept-first"]);
+            assert_eq!(messages(&engine.storage).await, ["msg_kept-first"]);
+            let open = attention(&engine.storage, "").await;
+            assert!(
+                matches!(
+                    &open[..],
+                    [Attention {
+                        facts: AttentionFacts::DiskFloor {
+                            subject: DiskSubject::ProjectWorkspaces { .. },
+                            ..
+                        },
+                        ..
+                    }]
+                ),
+                "{open:?}"
+            );
+            drop((engine, due));
+            stop(runtime).await;
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            start(&engine, &Disk::low(), &time).await;
+            until("the evaluation", async || {
+                additional(&due).await[2] == at(30_000)
+            })
+            .await;
+            assert_eq!(attention(&engine.storage, "").await.len(), 2);
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn a_held_measurement_is_not_overlapped_and_ends_with_the_stop() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let disk = Arc::new(Disk {
+                held: true,
+                ..Disk::default()
+            });
+            start(&engine, &disk, &time).await;
+            until("both measurements", async || disk.asked().len() == 2).await;
+            // Many periods pass while the first pass has not ended.
+            time.advance_to(300_000);
+            two_ticks().await;
+            assert_eq!(disk.asked().len(), 2);
+            assert_eq!(disk.abandoned.load(Ordering::SeqCst), 0);
+            assert_eq!(additional(&due).await[2], None);
+
+            drop((engine, due));
+            stop(runtime).await;
+            assert_eq!(disk.abandoned.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn dispatch_off_with_work_is_evaluated_from_the_saved_switch() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            seed_run(&engine.storage).await;
+            let before = runs(&engine.storage).await;
+            engine
+                .storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = "tsk_waiting".into();
+                    task.status = TaskStatus::Todo;
+                    task.assignee = None;
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    let mut agent = orch_core::test_support::make_agent();
+                    agent.id = "agt_idle".into();
+                    agent.status = AgentStatus::Idle;
+                    agent.current_task = None;
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                    Ok(())
+                })
+                .await
+                .expect("the invented work is stored");
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let evaluated = async |next: i64| {
+                until("an evaluation", async || {
+                    additional(&due).await[2] == at(next)
+                })
+                .await;
+            };
+
+            // Never saved, so off. The wait is counted from the first sighting.
+            start(&engine, &Arc::default(), &time).await;
+            evaluated(30_000).await;
+            assert_eq!(attention(&engine.storage, &caller().project).await, []);
+            time.advance_to(600_000);
+            evaluated(630_000).await;
+            let items = attention(&engine.storage, &caller().project).await;
+            assert_eq!(
+                items.iter().map(|item| &item.facts).collect::<Vec<_>>(),
+                [&AttentionFacts::DispatchOffWithWork {
+                    waiting_tasks: 1,
+                    oldest_waiting_at: T0,
+                }]
+            );
+            assert!(items[0].resolution.is_none());
+
+            let switch = engine
+                .storage
+                .saved_dispatch(caller())
+                .expect("the switch of an owner");
+            switch.save(true).await.expect("a saved switch");
+            time.advance_to(630_000);
+            evaluated(660_000).await;
+            let items = attention(&engine.storage, &caller().project).await;
+            assert_eq!(
+                items[0].resolution.as_ref().map(|resolved| resolved.reason),
+                Some(ResolutionReason::DispatchEnabled)
+            );
+            // A healthy disk opens nothing, and nothing was given out.
+            assert_eq!(attention(&engine.storage, "").await, []);
+            assert_eq!(runs(&engine.storage).await, before);
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
 
     fn caller() -> Caller {
         Caller {
@@ -413,7 +2183,12 @@ mod tests {
     }
 
     async fn open(root: &Path) -> NativeRuntime {
-        std::fs::create_dir(root.join(".orchestry")).unwrap();
+        open_at(root, seams(root).clock).await
+    }
+
+    /// Open the invented project under `root`, again after a stop.
+    async fn open_at(root: &Path, clock: Arc<dyn Clock>) -> NativeRuntime {
+        std::fs::create_dir_all(root.join(".orchestry")).expect("a state directory in the fixture");
         let image = root.join("unused-held-image");
         std::fs::write(&image, b"#!/bin/sh\nexit 127\n").unwrap();
         std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -427,7 +2202,10 @@ mod tests {
                 base: vec![("HOME".into(), root.as_os_str().into())],
                 forced: vec![],
             },
-            seams(root),
+            EngineSeams {
+                clock,
+                ..seams(root)
+            },
         ))
         .await
         .unwrap()
@@ -538,10 +2316,219 @@ mod tests {
         }
     }
 
+    /// Counts the reads that are asked of storage.
+    struct Counted {
+        real: Arc<dyn Storage>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Storage for Counted {
+        async fn read(&self, caller: Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.real.read(caller).await
+        }
+
+        async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> store::Result<()> {
+            self.real.write(caller, lane, work).await
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> store::Result<()> {
+            self.real
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await
+        }
+    }
+
+    /// Counts the loads of the saved switch.
+    struct CountedSwitch {
+        real: Arc<dyn SavedDispatch>,
+        loads: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SavedDispatch for CountedSwitch {
+        async fn load(&self) -> store::Result<Option<bool>> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            self.real.load().await
+        }
+
+        async fn save(&self, enabled: bool) -> store::Result<()> {
+            self.real.save(enabled).await
+        }
+    }
+
+    /// Monotonic time whose first reading holds the thread that asks for it. The
+    /// waiting sample takes that reading just before it loads the saved switch.
+    struct HeldReading {
+        entered: AtomicBool,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl MonotonicClock for HeldReading {
+        fn now(&self) -> Duration {
+            let held = self
+                .release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(release) = held {
+                self.entered.store(true, Ordering::SeqCst);
+                // A dropped sender releases it too, and so a failed test ends.
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            Duration::ZERO
+        }
+    }
+
+    #[test]
+    fn a_read_first_polled_after_the_fence_is_not_asked_of_storage() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let runtime = open(root.path()).await;
+            let engine = runtime.inner.clone();
+            let reads = Arc::new(AtomicUsize::new(0));
+            let loads = Arc::new(AtomicUsize::new(0));
+            let (_, _, ports) = real_ports(&engine).await;
+            let handover = Handover::default();
+            let storage: Fenced<dyn Storage> = Fenced::new(
+                Arc::new(Counted {
+                    real: ports.storage,
+                    reads: reads.clone(),
+                }),
+                &handover,
+            );
+            let switch: Fenced<dyn SavedDispatch> = Fenced::new(
+                Arc::new(CountedSwitch {
+                    real: ports.saved,
+                    loads: loads.clone(),
+                }),
+                &handover,
+            );
+            drop(
+                storage
+                    .read(caller())
+                    .await
+                    .expect("a read before the fence"),
+            );
+            assert_eq!(switch.load().await.expect("a load before the fence"), None);
+
+            // Made before the fence and first polled after it, as by a caller
+            // that was held up.
+            let late_read = storage.read(caller());
+            let late_load = switch.load();
+            let late_save = switch.save(true);
+            handover.close(|| {});
+            assert!(late_read.await.is_err());
+            assert!(late_load.await.is_err());
+            assert!(late_save.await.is_err());
+            handover.settled().await;
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+            // Storage is still open: only the fence kept them out.
+            let real = engine
+                .storage
+                .saved_dispatch(caller())
+                .expect("the switch of an owner");
+            assert_eq!(real.load().await.expect("the saved switch"), None);
+            Box::pin(runtime.shutdown()).await;
+        });
+    }
+
+    #[test]
+    fn an_evaluation_held_before_the_switch_read_asks_nothing_of_storage_after_the_fence() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let runtime = open(root.path()).await;
+            let engine = runtime.inner.clone();
+            seed_run(&engine.storage).await;
+            let before = runs(&engine.storage).await;
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("the due times of an owner");
+            let reads = Arc::new(AtomicUsize::new(0));
+            let loads = Arc::new(AtomicUsize::new(0));
+            let (release, held) = mpsc::channel();
+            let monotonic = Arc::new(HeldReading {
+                entered: AtomicBool::new(false),
+                release: Mutex::new(Some(held)),
+            });
+            let (saved, _, mut ports) = real_ports(&engine).await;
+            ports.storage = Arc::new(Counted {
+                real: ports.storage,
+                reads: reads.clone(),
+            });
+            ports.saved = Arc::new(CountedSwitch {
+                real: ports.saved,
+                loads: loads.clone(),
+            });
+            let senses = Senses {
+                disk: Arc::new(Disk::default()),
+                monotonic: monotonic.clone(),
+            };
+            engine
+                .start_timers_over(saved, ports, senses)
+                .await
+                .expect("a started timer");
+            until("the waiting sample", async || {
+                monotonic.entered.load(Ordering::SeqCst)
+            })
+            .await;
+
+            engine.timers.close();
+            let asked = reads.load(Ordering::SeqCst);
+            assert!(asked > 0, "the subjects were sighted before the fence");
+            {
+                let mut settled = pin!(engine.timers.settled());
+                assert!(
+                    futures::poll!(&mut settled).is_pending(),
+                    "settled while the evaluation is held"
+                );
+                release.send(()).expect("a held evaluation");
+                settled.await;
+            }
+
+            assert_eq!(loads.load(Ordering::SeqCst), 0, "the switch was loaded");
+            assert_eq!(reads.load(Ordering::SeqCst), asked);
+            assert_eq!(additional(&due).await[2], None, "the evaluation was saved");
+            assert_eq!(runs(&engine.storage).await, before);
+            drop((engine, due));
+            Box::pin(runtime.shutdown()).await;
+        });
+    }
+
+    /// The real save, whose answer is held once `held` is stored.
+    struct HeldAnswer {
+        real: Arc<dyn DueTimes>,
+        held: (Job, i64),
+        gate: Arc<Gate>,
+    }
+
+    #[async_trait]
+    impl DueTimes for HeldAnswer {
+        async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+            self.real.save(job, due_at).await?;
+            if (job, due_at) == self.held {
+                self.gate.pass().await;
+            }
+            Ok(())
+        }
+    }
+
     async fn real_ports(engine: &Inactive) -> (BTreeMap<DueJob, i64>, DueTimeStore, Ports) {
         let due = engine.storage.due_times(caller()).unwrap();
         let saved = due.load().await.unwrap();
-        let ports = Ports::of(engine.storage.clone(), due.clone());
+        let switch = super::super::saved_dispatch::bind(&engine.storage, caller())
+            .expect("the switch of an owner");
+        let ports = Ports::of(engine.storage.clone(), due.clone(), Arc::new(switch));
         (saved, due, ports)
     }
 
@@ -589,7 +2576,7 @@ mod tests {
                 gate: gate.clone(),
                 succeeded: succeeded.clone(),
             });
-            engine.start_timers_over(saved, ports).await.unwrap();
+            start_over(&engine, saved, ports).await;
             gate.entered.notified().await;
             assert_eq!(runs(&engine.storage).await, before);
             drop(engine);
@@ -625,7 +2612,7 @@ mod tests {
                 gate: gate.clone(),
                 saved: landed.clone(),
             });
-            engine.start_timers_over(saved, ports).await.unwrap();
+            start_over(&engine, saved, ports).await;
             gate.entered.notified().await;
 
             engine.timers.close();
@@ -657,7 +2644,10 @@ mod tests {
             let engine = runtime.inner.clone();
             seed_run(&engine.storage).await;
             let before = runs(&engine.storage).await;
-            engine.start_timers().await.unwrap();
+            engine
+                .start_timers(Arc::new(Disk::default()))
+                .await
+                .expect("a started timer");
             let expiry = engine.timers.expiry.get().unwrap().clone();
             // Taken before the driver first runs, so the pass stops here.
             let writer = expiry.hold_writer().await;
@@ -760,7 +2750,7 @@ mod tests {
     }
 
     #[test]
-    fn the_five_stored_jobs_and_expiry_run_once_started_and_no_run_appears() {
+    fn every_stored_job_and_expiry_run_once_started_and_no_run_appears() {
         with_stop_test_runtime(|| async {
             let root = fixture_root();
             let runtime = open(root.path()).await;
@@ -770,8 +2760,12 @@ mod tests {
             let due = engine.storage.due_times(caller()).unwrap();
             assert!(due.load().await.unwrap().is_empty());
 
-            engine.start_timers().await.unwrap();
-            assert!(engine.start_timers().await.is_err());
+            let disk: Arc<Disk> = Arc::default();
+            engine
+                .start_timers(disk.clone())
+                .await
+                .expect("a first start");
+            assert!(engine.start_timers(disk.clone()).await.is_err());
             loop {
                 let stored = due.load().await.unwrap();
                 let view = engine.storage.read(caller()).await.unwrap();
@@ -785,9 +2779,498 @@ mod tests {
 
             engine.timers.close();
             engine.timers.settled().await;
-            assert!(engine.start_timers().await.is_err());
+            assert!(engine.start_timers(disk).await.is_err());
             assert_eq!(runs(&engine.storage).await, before);
             Box::pin(runtime.shutdown()).await;
         });
+    }
+}
+
+/// Passes of the scanning row expiry jobs over a real database. They are here
+/// because only assembly may name the concrete storage.
+#[cfg(test)]
+mod row_expiry_passes {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use orch_core::{
+        clock::epoch_ms_from_iso,
+        storage::ContextEntry,
+        store::{Entity, Filter, PageRequest, Principal, Sort, StorageExt},
+    };
+    use orch_domain::{Message, MessageChannel, MessageStatus};
+    use orch_infra::{data_dir::DataDir, sqlite::StorageOptions};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::container::assembly::tests::{fixture_root, holder};
+    use crate::maintenance::driver::{JobError, Jobs, Ran};
+    use crate::maintenance::handlers::{Handlers, LeaseExpiry};
+
+    const NOW: &str = "2026-01-02T01:00:00.000Z";
+    const PERIOD: NonZeroU64 = NonZeroU64::new(10_000).expect("ten seconds is not zero");
+    const JOBS: [Job; 2] = [Job::ExpireContext, Job::ExpireMessages];
+    /// Expiry text that is earlier than `NOW` as text, and is no date.
+    const EXPIRED: &str = "2000-not-a-date";
+    const TARGET: &str = "invented-target";
+    const OTHER: &str = "invented-other";
+
+    /// Row expiry runs no lease pass.
+    struct NoLeasePass;
+
+    #[async_trait]
+    impl LeaseExpiry for NoLeasePass {
+        async fn pass(&self) -> std::result::Result<i64, JobError> {
+            panic!("row expiry runs no lease pass");
+        }
+    }
+
+    /// The one time that these passes see.
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now_ms(&self) -> i64 {
+            epoch_ms_from_iso(NOW).expect("the fixed time is a date")
+        }
+
+        fn now_iso(&self) -> String {
+            NOW.into()
+        }
+    }
+
+    fn period_later() -> Ran {
+        Ran::Completed {
+            next_due_at: Fixed.now_ms() + 10_000,
+        }
+    }
+
+    fn at_once() -> Ran {
+        Ran::Completed {
+            next_due_at: Fixed.now_ms(),
+        }
+    }
+
+    /// What goes wrong with, or gets ahead of, the next write of a pass.
+    enum Fault {
+        /// The work runs and is rolled back.
+        RollBack,
+        /// The work commits and the caller is told that it failed.
+        LoseReply,
+        /// Another change commits first.
+        Before(WriteWork),
+    }
+
+    struct Scripted {
+        real: Arc<SqliteStorage>,
+        read_fails: AtomicBool,
+        write: Mutex<Option<Fault>>,
+    }
+
+    impl Scripted {
+        fn fail_the_next_read(&self) {
+            self.read_fails.store(true, Ordering::SeqCst);
+        }
+
+        fn on_the_next_write(&self, fault: Fault) {
+            *self.write.lock().unwrap_or_else(PoisonError::into_inner) = Some(fault);
+        }
+    }
+
+    #[async_trait]
+    impl Storage for Scripted {
+        async fn read(&self, caller: store::Caller) -> store::Result<Box<dyn ReadSnapshot>> {
+            self.real.read(caller).await
+        }
+
+        async fn write(
+            &self,
+            caller: store::Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> store::Result<()> {
+            let fault = self
+                .write
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            match fault {
+                None => self.real.write(caller, lane, work).await,
+                Some(Fault::RollBack) => {
+                    let rolled_back: WriteWork = Box::new(move |unit| {
+                        work(unit)?;
+                        Err(orch_core::Error::other("injected after the deletes").into())
+                    });
+                    self.real.write(caller, lane, rolled_back).await
+                }
+                Some(Fault::LoseReply) => {
+                    self.real.write(caller, lane, work).await?;
+                    Err(orch_core::Error::other("injected lost reply").into())
+                }
+                Some(Fault::Before(change)) => {
+                    self.real
+                        .write(caller.clone(), Lane::Entities, change)
+                        .await?;
+                    self.real.write(caller, lane, work).await
+                }
+            }
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            _: store::Caller,
+            _: Lane,
+            _: WriteWork,
+            _: Arc<dyn CommitEvidence>,
+        ) -> store::Result<()> {
+            panic!("row expiry uses a single maintenance transaction");
+        }
+    }
+
+    #[async_trait]
+    impl RowExpiryStore for Scripted {
+        async fn read_expiry_page(
+            &self,
+            caller: store::Caller,
+            family: RowExpiryFamily,
+            after: Option<&RowExpiryCursor>,
+            limit: usize,
+        ) -> store::Result<RowExpiryPage> {
+            if self.read_fails.swap(false, Ordering::SeqCst) {
+                return Err(orch_core::Error::other("injected read failure").into());
+            }
+            self.real
+                .read_expiry_page(caller, family, after, limit)
+                .await
+        }
+    }
+
+    fn caller(project: &str) -> store::Caller {
+        store::Caller {
+            project: project.into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    /// Two invented projects in a data directory made for one test.
+    struct Store {
+        sql: Arc<SqliteStorage>,
+        scripted: Arc<Scripted>,
+        handlers: Handlers,
+        // Dropped last, after what holds its files open.
+        _root: TempDir,
+    }
+
+    impl Store {
+        fn new() -> Self {
+            let root = fixture_root();
+            let data = DataDir::acquire(&root.path().join("data"), &holder())
+                .expect("a new data directory");
+            let sql = Arc::new(
+                SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                    .expect("new storage"),
+            );
+            let scripted = Arc::new(Scripted {
+                real: sql.clone(),
+                read_fails: AtomicBool::new(false),
+                write: Mutex::default(),
+            });
+            let clock: Arc<dyn Clock> = Arc::new(Fixed);
+            let wal = WalCheckpoint::new(
+                sql.clone(),
+                caller(TARGET),
+                clock.clone(),
+                CancellationToken::new(),
+                0,
+            );
+            let due = sql
+                .due_times(caller(TARGET))
+                .expect("the due times of an owner");
+            let mut handlers = super::super::retention::handlers(
+                sql.clone(),
+                caller(TARGET),
+                clock,
+                Retention::default(),
+                Arc::new(NoLeasePass),
+                wal,
+                Arc::new(SqliteDueTimes(due)),
+            );
+            handlers.storage = scripted.clone();
+            Self {
+                sql,
+                scripted,
+                handlers,
+                _root: root,
+            }
+        }
+
+        /// The jobs as a timer holds them: built once and kept.
+        fn jobs(&self) -> impl Jobs + '_ {
+            WithRowExpiry {
+                jobs: &self.handlers,
+                handlers: &self.handlers,
+                context_period: PERIOD,
+                message_period: PERIOD,
+            }
+            .scanning(&*self.scripted)
+        }
+
+        async fn create(&self, project: &str, rows: Vec<Entity>) {
+            self.sql
+                .transaction(caller(project), Lane::Entities, move |unit| {
+                    for row in rows {
+                        unit.create(row)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .expect("the invented rows are stored");
+        }
+
+        async fn delete(&self, job: Job, id: &str) {
+            let kind = filter(job).kind();
+            let id = id.to_owned();
+            self.sql
+                .transaction(caller(TARGET), Lane::Entities, move |unit| {
+                    let row = unit.get(kind, &id)?.expect("the row to delete");
+                    unit.delete(kind, &id, row.revision)
+                })
+                .await
+                .expect("the invented row is deleted");
+        }
+
+        /// Replace a row of the target project with one that is due.
+        async fn make_due(&self, job: Job, id: &str) {
+            self.delete(job, id).await;
+            self.create(TARGET, vec![row(job, id, Some(EXPIRED), None)])
+                .await;
+        }
+
+        async fn ids(&self, project: &str, job: Job) -> Vec<String> {
+            let view = self.sql.read(caller(project)).await.expect("a snapshot");
+            let request = PageRequest {
+                limit: 1_000,
+                sort: Sort::Id,
+                ..PageRequest::default()
+            };
+            let page = view
+                .list(&filter(job), &request)
+                .await
+                .expect("a page of rows");
+            page.items
+                .into_iter()
+                .map(|row| row.entity.id().to_owned())
+                .collect()
+        }
+
+        /// Which of `ids` the target project still holds.
+        async fn kept<'i>(&self, job: Job, ids: &[&'i str]) -> Vec<&'i str> {
+            let stored = self.ids(TARGET, job).await;
+            ids.iter()
+                .copied()
+                .filter(|id| stored.iter().any(|kept| kept == id))
+                .collect()
+        }
+    }
+
+    fn filter(job: Job) -> Filter {
+        match job {
+            Job::ExpireContext => Filter::Context { live_at: None },
+            _ => Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
+        }
+    }
+
+    fn row(job: Job, id: &str, expiry: Option<&str>, delivered: Option<&str>) -> Entity {
+        match job {
+            Job::ExpireContext => Entity::Context(ContextEntry {
+                key: id.into(),
+                value: "synthetic".into(),
+                created_at: NOW.into(),
+                updated_at: NOW.into(),
+                ttl_ms: None,
+                expires_at: expiry.map(Into::into),
+            }),
+            _ => Entity::Message(Box::new(Message {
+                id: id.into(),
+                channel: MessageChannel::Direct,
+                from_agent_id: "sender".into(),
+                to_agent_id: Some("receiver".into()),
+                subject: "synthetic".into(),
+                body: "synthetic".into(),
+                created_at: NOW.into(),
+                expires_at: expiry.map(Into::into),
+                status: MessageStatus::Pending,
+                delivered_at: delivered.map(Into::into),
+                team_id: None,
+                reply_to: None,
+            })),
+        }
+    }
+
+    /// Rows `r000` onwards, in the order that the scan reads them, of which
+    /// those numbered in `expired` are due for removal.
+    fn numbered(job: Job, count: usize, expired: &[usize]) -> Vec<Entity> {
+        (0..count)
+            .map(|n| {
+                let expiry = expired.contains(&n).then_some(EXPIRED);
+                row(job, &format!("r{n:03}"), expiry, None)
+            })
+            .collect()
+    }
+
+    async fn pass(jobs: &impl Jobs, job: Job) -> Ran {
+        jobs.run(job).await.expect("a completed pass")
+    }
+
+    #[tokio::test]
+    async fn a_pass_reads_one_page_and_the_next_one_goes_on_from_it() {
+        for job in JOBS {
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 250, &[150, 249])).await;
+            let foreign = ["r000", "r150"].map(|id| row(job, id, Some(EXPIRED), None));
+            store.create(OTHER, foreign.to_vec()).await;
+            let jobs = store.jobs();
+            let watched = ["a000", "r150", "r249"];
+
+            // A page with nothing to remove still moves the scan on.
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(store.kept(job, &watched).await, ["r150", "r249"], "{job:?}");
+
+            // The last row read goes away, and a due one appears before it.
+            store.delete(job, "r099").await;
+            store
+                .create(TARGET, vec![row(job, "a000", Some(EXPIRED), None)])
+                .await;
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(store.kept(job, &watched).await, ["a000", "r249"], "{job:?}");
+
+            // A short page ends the round.
+            store.delete(job, "r199").await;
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(store.kept(job, &watched).await, ["a000"], "{job:?}");
+
+            // The next one starts from the first row again.
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert!(store.kept(job, &watched).await.is_empty(), "{job:?}");
+            assert_eq!(store.ids(TARGET, job).await.len(), 246, "{job:?}");
+            assert_eq!(store.ids(OTHER, job).await, ["r000", "r150"], "{job:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_or_write_is_tried_again_from_the_same_page() {
+        for job in JOBS {
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 150, &[10, 110])).await;
+            let jobs = store.jobs();
+            let watched = ["r010", "r110"];
+
+            store.scripted.on_the_next_write(Fault::RollBack);
+            jobs.run(job).await.expect_err("a rolled back write");
+            assert_eq!(store.ids(TARGET, job).await.len(), 150, "{job:?}");
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(store.kept(job, &watched).await, ["r110"], "{job:?}");
+
+            // Now on the second page.
+            store.scripted.fail_the_next_read();
+            jobs.run(job).await.expect_err("a failed read");
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert!(store.kept(job, &watched).await.is_empty(), "{job:?}");
+
+            // Back at the first page. The write commits, its reply is lost, and
+            // the same page is read once more.
+            store.make_due(job, "r020").await;
+            store.scripted.on_the_next_write(Fault::LoseReply);
+            jobs.run(job).await.expect_err("an unconfirmed write");
+            assert!(store.kept(job, &["r020"]).await.is_empty(), "{job:?}");
+            store.make_due(job, "r005").await;
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert!(store.kept(job, &["r005"]).await.is_empty(), "{job:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewed_or_recreated_row_is_kept_and_met_again_in_the_next_round() {
+        for job in JOBS {
+            let store = Store::new();
+            store
+                .create(TARGET, numbered(job, 150, &[1, 2, 3, 110]))
+                .await;
+            let jobs = store.jobs();
+            let watched = ["r001", "r002", "r003", "r110"];
+            let kind = filter(job).kind();
+            store
+                .scripted
+                .on_the_next_write(Fault::Before(Box::new(move |unit| {
+                    let renewed = unit.get(kind, "r001")?.expect("the row to renew");
+                    unit.update(row(job, "r001", None, None), renewed.revision)?;
+                    let old = unit.get(kind, "r002")?.expect("the row to recreate");
+                    unit.delete(kind, "r002", old.revision)?;
+                    let new = unit.create(row(job, "r002", Some(EXPIRED), None))?;
+                    assert_eq!(new.revision, old.revision);
+                    assert_ne!(new.position, old.position);
+                    Ok(())
+                })));
+
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(store.kept(job, &watched).await, ["r001", "r002", "r110"]);
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(store.kept(job, &watched).await, ["r001", "r002"]);
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(store.kept(job, &watched).await, ["r001"], "{job:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_full_batch_removed_is_due_again_at_once() {
+        for job in JOBS {
+            let store = Store::new();
+            let all: Vec<usize> = (0..101).collect();
+            store.create(TARGET, numbered(job, 101, &all)).await;
+            let jobs = store.jobs();
+            assert_eq!(pass(&jobs, job).await, at_once(), "{job:?}");
+            assert_eq!(store.ids(TARGET, job).await, ["r100"]);
+            assert_eq!(pass(&jobs, job).await, period_later());
+            assert!(store.ids(TARGET, job).await.is_empty(), "{job:?}");
+
+            // One row short of a batch, out of a full page.
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 101, &all[1..])).await;
+            let jobs = store.jobs();
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(store.ids(TARGET, job).await, ["r000", "r100"]);
+        }
+    }
+
+    /// Text is compared as text, and a delivery time is read by 1.0's
+    /// fixed-position parser, which ignores an offset.
+    #[tokio::test]
+    async fn a_scanned_pass_keeps_the_stored_text_comparisons() {
+        for job in JOBS {
+            let store = Store::new();
+            let mut rows = vec![
+                row(job, "expired", Some(EXPIRED), None),
+                row(job, "equal", Some(NOW), None),
+                row(job, "future", Some("2026-01-02T01:00:00.001Z"), None),
+                row(job, "no-expiry", None, None),
+            ];
+            let mut kept = vec!["equal", "future", "no-expiry"];
+            if job == Job::ExpireMessages {
+                rows.extend([
+                    row(job, "old", None, Some("2026-01-01T23:59:59.999Z")),
+                    row(job, "at-cutoff", None, Some("2026-01-02T00:00:00.000Z")),
+                    row(job, "offset", None, Some("2026-01-02T00:00:00+01:00")),
+                    row(job, "bare-date", None, Some("2020-01-01")),
+                ]);
+                kept.extend(["at-cutoff", "bare-date", "offset"]);
+                kept.sort();
+            }
+            store.create(TARGET, rows).await;
+            assert_eq!(pass(&store.jobs(), job).await, period_later());
+            assert_eq!(store.ids(TARGET, job).await, kept, "{job:?}");
+        }
     }
 }

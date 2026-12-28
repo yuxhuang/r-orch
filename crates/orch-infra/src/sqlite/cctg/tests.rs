@@ -1942,3 +1942,75 @@ fn native_position_damage_is_refused_in_the_order_the_combined_read_did() {
         );
     }
 }
+
+#[test]
+fn row_expiry_context_index_seek_and_bounded_hydrations() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).expect("open isolated blobs");
+    let mut conn = conn();
+    let tx = conn.transaction().expect("begin synthetic transaction");
+    let principal = owner();
+    let mut native = sql(&tx, &disk, &principal);
+    for i in 0..256 {
+        native
+            .create(ctx(&format!("key-{i:03}"), "synthetic"))
+            .expect("seed context row");
+    }
+    let first = native.expiry_page(None, 2).expect("scan context start");
+    assert_eq!(expiry_probe::take(), (2, 2));
+    assert_eq!(first.rows[0].entity.id(), "key-000");
+    let after = RowExpiryCursor {
+        key: "key-252".into(),
+        ..first.next.expect("full context page continues")
+    };
+    let tail = native
+        .expiry_page(Some(&after), 2)
+        .expect("seek deep into context keys");
+    assert_eq!(expiry_probe::take(), (2, 2));
+    assert_eq!(tail.rows[0].entity.id(), "key-253");
+    let last = tail.next.expect("continue to short context page");
+    let tail = native
+        .expiry_page(Some(&last), 2)
+        .expect("finish the context range");
+    assert_eq!(expiry_probe::take(), (1, 1));
+    assert_eq!(tail.rows[0].entity.id(), "key-255");
+    assert!(tail.next.is_none());
+
+    for (query, bindings) in [
+        (
+            CONTEXT_EXPIRY_FIRST,
+            vec![SqlValue::Text(P.into()), SqlValue::Integer(2)],
+        ),
+        (
+            CONTEXT_EXPIRY_AFTER,
+            vec![
+                SqlValue::Text(P.into()),
+                SqlValue::Integer(2),
+                SqlValue::Integer(after.form),
+                SqlValue::Text(after.key),
+            ],
+        ),
+    ] {
+        let plan: String = tx
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {query}"),
+                rusqlite::params_from_iter(&bindings),
+                |row| row.get(3),
+            )
+            .expect("explain context locator query");
+        assert!(
+            plan.contains("SEARCH context_entries USING COVERING INDEX"),
+            "{plan}"
+        );
+        assert!(plan.contains("project_id=?"), "{plan}");
+        let mut stmt = tx.prepare(query).expect("prepare locator query");
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(&bindings))
+            .expect("bind locator query");
+        while rows.next().expect("step context locator").is_some() {}
+        drop(rows);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 80, "{plan}, {steps} VM steps");
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
+    }
+}

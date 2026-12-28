@@ -1,9 +1,10 @@
 //! One inactive `messages.expire` step.
 
 use orch_core::clock::iso_from_epoch_ms;
+use orch_core::store::expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryStore};
 use orch_core::store::{Caller, Entity, Filter, Result, Storage};
 
-use super::context_expiry::delete_expired;
+use super::context_expiry::{delete_expired, delete_expired_scanned};
 
 const DELIVERED_RETENTION_MS: i64 = 3_600_000;
 
@@ -11,8 +12,6 @@ const DELIVERED_RETENTION_MS: i64 = 3_600_000;
 /// must be strictly before the captured clock text, or the delivery timestamp
 /// must be more than one hour old. The status field is independent of delivery age.
 pub(crate) async fn expire(storage: &dyn Storage, caller: Caller, now_ms: i64) -> Result<usize> {
-    let now = iso_from_epoch_ms(now_ms);
-    let cutoff = now_ms.checked_sub(DELIVERED_RETENTION_MS);
     delete_expired(
         storage,
         caller,
@@ -20,23 +19,48 @@ pub(crate) async fn expire(storage: &dyn Storage, caller: Caller, now_ms: i64) -
             recipient: None,
             participant: None,
         },
-        |entity| {
-            let Entity::Message(message) = entity else {
-                return false;
-            };
-            message
-                .expires_at
-                .as_deref()
-                .is_some_and(|expiry| expiry < now.as_str())
-                || message
-                    .delivered_at
-                    .as_deref()
-                    .and_then(legacy_delivery_ms)
-                    .zip(cutoff)
-                    .is_some_and(|(at, cutoff)| at < cutoff)
-        },
+        expired_at(now_ms),
     )
     .await
+}
+
+/// [`expire`] over one page of the storage's physical scan, from `cursor`.
+pub(super) async fn expire_scanned(
+    storage: &dyn Storage,
+    pages: &dyn RowExpiryStore,
+    caller: Caller,
+    now_ms: i64,
+    cursor: &mut Option<RowExpiryCursor>,
+) -> Result<usize> {
+    delete_expired_scanned(
+        storage,
+        pages,
+        caller,
+        RowExpiryFamily::Message,
+        cursor,
+        expired_at(now_ms),
+    )
+    .await
+}
+
+fn expired_at(now_ms: i64) -> impl Fn(&Entity) -> bool + Send {
+    let now = iso_from_epoch_ms(now_ms);
+    let cutoff = now_ms.checked_sub(DELIVERED_RETENTION_MS);
+    move |entity| {
+        let Entity::Message(message) = entity else {
+            return false;
+        };
+        message
+            .expires_at
+            .as_deref()
+            .is_some_and(|expiry| expiry < now.as_str())
+            || message
+                .delivered_at
+                .as_deref()
+                .and_then(legacy_delivery_ms)
+                .zip(cutoff)
+                .is_some_and(|(at, cutoff)| at < cutoff)
+    }
 }
 
 // Preserve the file store's fixed-position delivery parser. The general clock
