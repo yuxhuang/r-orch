@@ -2,7 +2,7 @@
 use super::*;
 use crate::blob::{BlobHash, BlobReferences, ReferenceError};
 use crate::sqlite::writer::policy::Episode;
-use crate::sqlite::{DeletionExclusion, DeletionHold};
+use crate::sqlite::{DeletionExclusion, DeletionHold, blob_delete::ObjectHold};
 use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
 use orch_core::store::{
     UnitOfWork,
@@ -54,7 +54,8 @@ pub struct PublishedAttachments {
     owner: std::sync::Weak<Owner>,
     caller: Caller,
     files: Vec<(String, BlobHash, i64)>,
-    _hold: DeletionHold,
+    /// Held since before the first `put`; it ends in the unit that registers the files.
+    _hold: (DeletionHold, ObjectHold),
 }
 
 /// The existing keyed executor returns the owning task only for a new change.
@@ -84,7 +85,11 @@ impl SqliteStorage {
                 return Err(StoreError::Unrepresentable);
             }
         }
-        let hold = exclusion.hold();
+        // The caller's handle and the lock of the directory's objects (issue 135).
+        let hold = (
+            exclusion.hold(),
+            port(self.owner.writer.object_lock().hold())?,
+        );
         let mut published = Vec::with_capacity(files.len());
         for (name, bytes) in files {
             let hash = self

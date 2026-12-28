@@ -682,6 +682,46 @@ fn execute_episode<T>(
     }
 }
 
+fn run_transaction<T>(
+    connection: &mut ConnectionHandle<'_>,
+    gate: &Gate,
+    state: &FailureState,
+    episode: &Episode,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let execute = |connection: &mut ConnectionHandle<'_>| {
+        execute_episode(
+            connection,
+            gate,
+            state,
+            episode,
+            &|| gate.now(),
+            &|duration| gate.wait(duration),
+            work,
+        )
+    };
+    if episode.sync_commit {
+        execute_synced(connection, state, execute)
+    } else {
+        execute(connection)
+    }
+}
+
+fn run_blob_settlement<T>(
+    connection: &mut ConnectionHandle<'_>,
+    gate: &Gate,
+    state: &FailureState,
+    episode: &Episode,
+    uncertain: &AtomicBool,
+    work: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let result = run_transaction(connection, gate, state, episode, work);
+    if episode.snapshot().0 == WriteOutcome::Unknown {
+        uncertain.store(true, Ordering::Relaxed);
+    }
+    result
+}
+
 /// Whether a COMMIT on this connection syncs the log: its level, whoever set it,
 /// is `FULL` or stricter. A level that cannot be read counts as one that does.
 fn commit_syncs(connection: &rusqlite::Connection) -> bool {
@@ -890,6 +930,10 @@ pub struct WriterHandle {
 // dropping the final client closes admission even on an early return/unwind.
 struct Admission {
     shared: Arc<Shared>,
+    /// The exclusion and initial object-tree identity of the locked data directory.
+    objects: Arc<super::blob_delete::ObjectLock>,
+    /// An unknown FULL commit disables blob retirement and unlink until reopen.
+    blob_settlement_unknown: Arc<AtomicBool>,
 }
 
 impl Admission {
@@ -969,6 +1013,17 @@ impl<'a> Writer<'a> {
         state: FailureState,
         memory: &super::SqliteMemory,
     ) -> Result<(Self, WriterHandle)> {
+        Self::open_bound(data, sync, capacity, state, memory, None)
+    }
+
+    pub(super) fn open_bound(
+        data: &'a DataDir,
+        sync: Synchronous,
+        capacity: usize,
+        state: FailureState,
+        memory: &super::SqliteMemory,
+        disk: Option<&crate::blob::DiskBlobStore>,
+    ) -> Result<(Self, WriterHandle)> {
         if capacity == 0 {
             return Err(SqliteError::InvalidCapacity);
         }
@@ -985,6 +1040,7 @@ impl<'a> Writer<'a> {
             .reserve(crate::import::memory::Mechanism::Orch, bytes as u64)?;
         let mut connection =
             super::open_connection_with_memory(data, ConnectionRole::Writer, sync, memory)?;
+        let objects = Arc::new(super::blob_delete::ObjectLock::of(data, disk)?);
         let gate = Gate::install(&mut connection)?;
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -1003,6 +1059,8 @@ impl<'a> Writer<'a> {
         let handle = WriterHandle {
             admission: Arc::new(Admission {
                 shared: Arc::clone(&shared),
+                objects,
+                blob_settlement_unknown: Arc::default(),
             }),
             state: state.clone(),
         };
@@ -1216,6 +1274,11 @@ thread_local! {
 }
 
 impl WriterHandle {
+    /// The lock that every unlink of this writer's data directory goes through.
+    pub(in crate::sqlite) fn object_lock(&self) -> Arc<super::blob_delete::ObjectLock> {
+        self.admission.objects.clone()
+    }
+
     /// Obtain the existing writer from inside a synthetic storage callback.
     #[cfg(test)]
     pub(in crate::sqlite) fn current_for_custody_test() -> Option<Self> {
@@ -1298,7 +1361,7 @@ impl WriterHandle {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
-        self.enqueue_episode(lane, episode, work, after_first_check, false)
+        self.enqueue_transaction(lane, episode, work, after_first_check, false)
     }
 
     /// Submit one claim-owned coverage unit on the cancel lane. The receipt
@@ -1312,8 +1375,87 @@ impl WriterHandle {
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
         let episode = Episode::new(self.state.clone(), None);
-        let receipt = self.enqueue_episode(Lane::Entities, episode.clone(), work, || {}, true)?;
+        let receipt =
+            self.enqueue_transaction(Lane::Entities, episode.clone(), work, || {}, true)?;
         Ok((receipt, episode))
+    }
+
+    /// Commit a retirement at FULL. Record uncertainty on the writer before
+    /// sending the receipt, even when nobody is still waiting for its answer.
+    pub(in crate::sqlite) fn submit_blob_retirement<T: Send + 'static>(
+        &self,
+        deferred: T,
+        work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<WriteReceipt<T>> {
+        let mut episode = Episode::new(
+            self.state.clone(),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        episode.sync_commit = true;
+        let uncertain = self.admission.blob_settlement_unknown.clone();
+        self.enqueue_episode(
+            Lane::Maintenance,
+            episode,
+            move |connection, gate, state, episode| {
+                if uncertain.load(Ordering::Relaxed) {
+                    return Ok(deferred);
+                }
+                run_blob_settlement(connection, gate, state, episode, &uncertain, work)
+            },
+            || {},
+            false,
+        )
+    }
+
+    /// Confirm FULL settlement, then take a fresh IMMEDIATE reservation for
+    /// the live recheck and unlink. No other job of this writer can intervene.
+    pub(in crate::sqlite) fn submit_blob_replay<T: Send + 'static, S>(
+        &self,
+        deferred: T,
+        settle: impl FnOnce(&Transaction<'_>) -> Result<S> + Send + 'static,
+        work: impl FnOnce(&Transaction<'_>, S) -> Result<T> + Send + 'static,
+    ) -> Result<WriteReceipt<T>> {
+        let mut episode = Episode::new(self.state.clone(), None);
+        episode.sync_commit = true;
+        let uncertain = self.admission.blob_settlement_unknown.clone();
+        self.enqueue_episode(
+            Lane::Maintenance,
+            episode,
+            move |connection, gate, state, episode| {
+                if uncertain.load(Ordering::Relaxed) {
+                    return Ok(deferred);
+                }
+                let settled =
+                    run_blob_settlement(connection, gate, state, episode, &uncertain, settle)?;
+                let replay = Episode::new(state.clone(), None);
+                run_transaction(connection, gate, state, &replay, |tx| work(tx, settled))
+            },
+            || {},
+            false,
+        )
+    }
+
+    fn enqueue_transaction<T, F>(
+        &self,
+        lane: Lane,
+        episode: Episode,
+        work: F,
+        after_first_check: impl FnOnce(),
+        custody: bool,
+    ) -> Result<WriteReceipt<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        self.enqueue_episode(
+            lane,
+            episode,
+            move |connection, gate, state, episode| {
+                run_transaction(connection, gate, state, episode, work)
+            },
+            after_first_check,
+            custody,
+        )
     }
 
     fn enqueue_episode<T, F>(
@@ -1326,7 +1468,9 @@ impl WriterHandle {
     ) -> Result<WriteReceipt<T>>
     where
         T: Send + 'static,
-        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+        F: FnOnce(&mut ConnectionHandle<'_>, &Gate, &FailureState, &Episode) -> Result<T>
+            + Send
+            + 'static,
     {
         // Refuse at the door once latched: nothing is queued behind a failed writer.
         self.state.ensure_available()?;
@@ -1344,22 +1488,7 @@ impl WriterHandle {
                 let _ = response.send(Err(SqliteError::WriterClosed));
                 return;
             }
-            let execute = |connection: &mut ConnectionHandle<'_>| {
-                execute_episode(
-                    connection,
-                    gate,
-                    &state,
-                    &episode,
-                    &|| gate.now(),
-                    &|duration| gate.wait(duration),
-                    work,
-                )
-            };
-            let _ = response.send(if episode.sync_commit {
-                execute_synced(connection, &state, execute)
-            } else {
-                execute(connection)
-            });
+            let _ = response.send(work(connection, gate, &state, &episode));
         });
         let mut state = self
             .admission

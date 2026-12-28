@@ -9,6 +9,11 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use super::{Result, SqliteError, leases};
 
 const COUNTER: &str = "intent";
+// Both subqueries seek an endpoint of the (project_id, id) primary key.
+// A combined MIN/MAX walks the whole project range.
+pub(super) const INTENT_ENDPOINTS: &str =
+    "SELECT (SELECT id FROM intents WHERE project_id=?1 ORDER BY id ASC LIMIT 1),
+            (SELECT id FROM intents WHERE project_id=?1 ORDER BY id DESC LIMIT 1)";
 const COLUMNS: &str = "id,kind,run_id,length(CAST(payload AS BLOB)),payload,created_at,done_at";
 
 pub(super) struct Intents<'a, 'conn> {
@@ -109,11 +114,11 @@ impl<'a, 'conn> Intents<'a, 'conn> {
                 value: last,
             });
         }
-        let (min, max): (Option<i64>, Option<i64>) = self.tx.query_row(
-            "SELECT MIN(id),MAX(id) FROM intents WHERE project_id=?1",
-            [&self.caller.project],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (min, max): (Option<i64>, Option<i64>) =
+            self.tx
+                .query_row(INTENT_ENDPOINTS, [&self.caller.project], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
         if min.is_some_and(|id| id <= 0) {
             return Err(corrupt("nonpositive stored id"));
         }

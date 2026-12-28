@@ -2,7 +2,9 @@
 //! payload is synced. A directory without a valid manifest is unfinished.
 use super::{
     ConnectionHandle, ConnectionRole, DeletionExclusion, FailureSource, FailureState, FatalCause,
-    Result, SqliteError, Synchronous, classify,
+    Result, SqliteError, Synchronous,
+    blob_delete::ObjectLock,
+    classify,
     connection::{
         LiveIntegritySource, open_live_integrity_source,
         verify::{IntegrityFailure, IntegrityMode, check_integrity},
@@ -254,7 +256,8 @@ fn copy_then<T>(
         error
     };
     proceed("waiting for blob deletion")?;
-    let hold = exclusion.hold();
+    // The caller's handle and the lock of the directory's objects (issue 135).
+    let hold = (exclusion.hold(), ObjectLock::hold_of(data).map_err(live)?);
     proceed("opening the source")?;
     let mut source = match keeper {
         Some((keeper, _)) => Source::Live(open_live_integrity_source(data, keeper).map_err(live)?),

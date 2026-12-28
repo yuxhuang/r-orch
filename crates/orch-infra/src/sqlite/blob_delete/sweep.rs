@@ -10,9 +10,10 @@ use serde_json::Map;
 
 use super::super::retry_message::RetryReader;
 use super::{
-    BlobHash, DeletionExclusion, Intents, Lane, Result, SqliteError, WriteReceipt, WriterHandle,
+    BlobHash, DeletionExclusion, Intents, Result, SqliteError, WriteReceipt, naming_is_bounded,
 };
 use crate::blob::DiskBlobStore;
+use crate::sqlite::WriterHandle;
 
 const PAGE_SIZE: i64 = 128;
 const GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
@@ -43,7 +44,7 @@ pub(in crate::sqlite) fn submit_retirement(
     after: Option<BlobHash>,
     now_ms: i64,
 ) -> Result<WriteReceipt<Retirement>> {
-    writer.submit(Lane::Maintenance, None, move |tx| {
+    writer.submit_blob_retirement(Retirement::Deferred, move |tx| {
         retire(tx, &disk, &exclusion, &caller, after.as_ref(), now_ms)
     })
 }
@@ -69,9 +70,20 @@ pub(in crate::sqlite) fn retire(
     after: Option<&BlobHash>,
     now_ms: i64,
 ) -> Result<Retirement> {
-    // Held over the recheck and the removals: a running backup defers the whole page.
-    let holders = exclusion.count();
-    if *holders > 0 {
+    // A running backup or an incomplete naming census defers the whole page.
+    exclusion
+        .if_idle(|| retire_page(tx, disk, caller, after, now_ms))
+        .unwrap_or(Ok(Retirement::Deferred))
+}
+
+fn retire_page(
+    tx: &Transaction<'_>,
+    disk: &DiskBlobStore,
+    caller: &Caller,
+    after: Option<&BlobHash>,
+    now_ms: i64,
+) -> Result<Retirement> {
+    if !naming_is_bounded(tx)? {
         return Ok(Retirement::Deferred);
     }
     let page = select_and_age(tx, disk, &caller.project, after, now_ms)?;
