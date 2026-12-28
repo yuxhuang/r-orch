@@ -12085,3 +12085,423 @@ impl BoundPeerDirectory {
         orch_infra::storage::lock::release_lock(&self.paths.lock_path()).await;
     }
 }
+
+/// K1/K2 (D9): the task is reassigned while one real worktree run completes.
+/// Launches agent and criterion processes, so hosted CI runs these.
+mod reassigned_completion {
+    use super::*;
+    use orch_core::workspace::{LocalWorkspace, MergeResult, TaskWorkspaceManager};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    const TASK: &str = "tsk_reassigned1";
+    const TITLE: &str = "edited while completing";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Point {
+        Never,
+        /// Before the finish has begun.
+        WhileRunning,
+        /// Criteria observed, the workspace check still ahead.
+        AfterCriteria,
+        /// Between the completion's read and its file-list write.
+        DuringFileList,
+        /// The merge happened, the finish is not yet written.
+        AfterMerge,
+    }
+
+    struct Reassignment {
+        storage: Arc<dyn Storage>,
+        point: Point,
+        done: AtomicBool,
+    }
+
+    impl Reassignment {
+        /// Assigns the task to the second agent, once, at the chosen point.
+        async fn at(&self, point: Point) {
+            if self.point != point || self.done.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let row = unit.get(EntityKind::Task, TASK)?.expect("claimed task");
+                    let Entity::Task(mut task) = row.entity else {
+                        panic!("expected task");
+                    };
+                    task.assignee = Some("replacement".into());
+                    task.title = TITLE.into();
+                    unit.update(Entity::Task(task), row.revision)?;
+                    Ok(())
+                })
+                .await
+                .expect("reassign the claimed task");
+        }
+    }
+
+    /// Sees the write that leaves criterion results on the task.
+    struct Observed(Arc<Reassignment>);
+
+    #[async_trait::async_trait]
+    impl Storage for Observed {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.0.storage.read(caller).await
+        }
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            self.0.storage.write(caller, lane, work).await
+        }
+        async fn write_daemon_owned(
+            &self,
+            owner: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            self.0
+                .storage
+                .write_daemon_owned(owner, lane, work, evidence)
+                .await?;
+            let row = self
+                .0
+                .storage
+                .read(caller())
+                .await?
+                .get(EntityKind::Task, TASK)
+                .await?;
+            if matches!(row, Some(Record { entity: Entity::Task(task), .. })
+                if task.review_results.is_some())
+            {
+                self.0.at(Point::AfterCriteria).await;
+            }
+            Ok(())
+        }
+    }
+
+    struct Workspace {
+        inner: Arc<dyn TaskWorkspaceManager>,
+        reassignment: Arc<Reassignment>,
+        merges: AtomicUsize,
+        cleanups: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskWorkspaceManager for Workspace {
+        async fn prepare_for_task(
+            &self,
+            task: &Task,
+            agent: &Agent,
+            config: &OrchestratorConfig,
+        ) -> orch_core::Result<LocalWorkspace> {
+            self.inner.prepare_for_task(task, agent, config).await
+        }
+        async fn changed_files_for_task(
+            &self,
+            task: &str,
+            branch: &str,
+        ) -> orch_core::Result<Vec<String>> {
+            let files = self.inner.changed_files_for_task(task, branch).await?;
+            self.reassignment.at(Point::DuringFileList).await;
+            Ok(files)
+        }
+        async fn merge_back_for_task(
+            &self,
+            task: &str,
+            branch: &str,
+        ) -> orch_core::Result<MergeResult> {
+            self.merges.fetch_add(1, Ordering::SeqCst);
+            let merged = self.inner.merge_back_for_task(task, branch).await?;
+            self.reassignment.at(Point::AfterMerge).await;
+            Ok(merged)
+        }
+        async fn cleanup_for_task(
+            &self,
+            task: &str,
+            branch: Option<&str>,
+        ) -> orch_core::Result<()> {
+            self.cleanups.fetch_add(1, Ordering::SeqCst);
+            self.inner.cleanup_for_task(task, branch).await
+        }
+    }
+
+    /// An Auto agent with preapproval on and one passing criterion: the finish
+    /// that would be Done and merged without the reassignment.
+    async fn complete(point: Point, kind: &str) {
+        let case = format!("{point:?}/{kind}");
+        let fixture = Fixture::new(kind).await;
+        let root = tempfile::tempdir().expect("temporary project");
+        std::fs::create_dir(root.path().join(".orchestry")).expect("create state directory");
+        std::fs::write(root.path().join("base"), b"synthetic").expect("write base file");
+        git(root.path(), &["init", "-b", "main"]);
+        git(root.path(), &["config", "user.name", "Synthetic"]);
+        git(
+            root.path(),
+            &["config", "user.email", "synthetic@example.invalid"],
+        );
+        git(root.path(), &["add", "base"]);
+        git(root.path(), &["commit", "-m", "base"]);
+        let npm = root.path().join("npm");
+        std::fs::write(&npm, "#!/bin/sh\nexit 0\n").expect("write fake npm");
+        std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o700))
+            .expect("make fake npm executable");
+        // The agent waits for the test, bounded by its own watchdog.
+        let command = r#"printf ready > "$HOME/agent-ready"
+for i in $(/usr/bin/seq 1 500); do
+    [ -f "$HOME/agent-go" ] && break
+    /bin/sleep 0.02
+done
+printf x > marker; /usr/bin/git add marker; /usr/bin/git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -m agent >/dev/null; printf actual-output"#;
+        let lineage = fixture
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                    key: "preapproval".into(),
+                    value: "true".into(),
+                }))?;
+                let mut task = orch_core::test_support::make_task();
+                task.id = TASK.into();
+                task.status = TaskStatus::Todo;
+                task.assignee = None;
+                task.attempts = 0;
+                task.workspace_mode = Some(orch_domain::WorkspaceMode::Worktree);
+                task.review_criteria = Some(vec![orch_domain::ReviewCriterion::Lint]);
+                unit.create(Entity::Task(Box::new(task)))?;
+                for id in ["agent", "replacement"] {
+                    let mut agent = orch_core::test_support::make_agent();
+                    agent.id = id.into();
+                    agent.adapter = "shell".into();
+                    agent.status = orch_domain::AgentStatus::Idle;
+                    agent.current_task = None;
+                    agent.config.approval_policy = Some(ApprovalPolicy::Auto);
+                    agent.config.command = Some(command.into());
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                }
+                let ClaimOutcome::Granted(probe) = unit.claim_lease(
+                    &NewLease {
+                        task: "probe".into(),
+                        agent: "probe".into(),
+                        run: "probe".into(),
+                    },
+                    0,
+                )?
+                else {
+                    panic!("lineage probe was refused");
+                };
+                unit.release_lease(&probe.task, &probe.lineage, probe.epoch)?;
+                Ok(probe.lineage)
+            })
+            .await
+            .expect("configure invented project");
+        let replacement = fixture
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot")
+            .get(EntityKind::Agent, "replacement")
+            .await
+            .expect("read replacement");
+        let reassignment = Arc::new(Reassignment {
+            storage: fixture.storage.clone(),
+            point,
+            done: AtomicBool::new(false),
+        });
+        let (manager, work, _seal) = real(root.path());
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+        let workspace = Arc::new(Workspace {
+            inner: ports.workspace,
+            reassignment: reassignment.clone(),
+            merges: AtomicUsize::new(0),
+            cleanups: AtomicUsize::new(0),
+        });
+        let runtime = Arc::new(
+            Runtime::new(
+                Dependencies {
+                    normal: None,
+                    inbound: None,
+                    storage: Arc::new(Observed(reassignment.clone())),
+                    caller: caller(),
+                    scratch: fixture.scratch.clone(),
+                    process: manager.clone(),
+                    factory: Arc::new(factory_for(ports.process, manager, 2)),
+                    admission: Arc::new(orch_core::process::NoopSpawnAdmission),
+                    workspace: workspace.clone(),
+                    config: orch_domain::default_config(),
+                    templates: ports.templates,
+                    skills: Arc::new(FakeSkillLoader::new()),
+                    clock: Arc::new(FixedClock::new()),
+                    ids: Arc::new(SeqIdGenerator::new()),
+                    events: Arc::new(crate::events::EventBus::new()),
+                    drop_completion_workspace: false,
+                },
+                ports.spool,
+                lineage,
+            )
+            .expect("build runtime"),
+        );
+        let job = runtime
+            .dispatch(Dispatch {
+                task: TASK.into(),
+                agent: "agent".into(),
+                key: "synthetic-reassigned-1".into(),
+                explicit: false,
+            })
+            .await
+            .expect("dispatch the invented task");
+        appeared(&root.path().join("agent-ready")).await;
+        let run_id = fixture
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot")
+            .read_lease(TASK)
+            .await
+            .expect("read lease")
+            .expect("live lease")
+            .run;
+        reassignment.at(Point::WhileRunning).await;
+        std::fs::write(root.path().join("agent-go"), b"go").expect("release the agent");
+        // A refused effect answers the job with an error; the rows below are
+        // the oracle for every point.
+        let outcome = tokio::time::timeout(super::HANG_GUARD, job.wait())
+            .await
+            .expect("completion settles");
+        assert!(point != Point::Never || outcome.is_ok(), "{case}");
+
+        let reassigned = point != Point::Never;
+        let merged = matches!(point, Point::Never | Point::AfterMerge);
+        assert_eq!(
+            reassignment.done.load(Ordering::SeqCst),
+            reassigned,
+            "{case}: the reassignment point was reached"
+        );
+        let view = fixture.storage.read(caller()).await.expect("read snapshot");
+        let Entity::Task(task) = view
+            .get(EntityKind::Task, TASK)
+            .await
+            .expect("read task")
+            .expect("task row")
+            .entity
+        else {
+            panic!("expected task");
+        };
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, &run_id)
+            .await
+            .expect("read run")
+            .expect("run row")
+            .entity
+        else {
+            panic!("expected run");
+        };
+        let Entity::Agent(agent) = view
+            .get(EntityKind::Agent, "agent")
+            .await
+            .expect("read agent")
+            .expect("agent row")
+            .entity
+        else {
+            panic!("expected agent");
+        };
+        assert_eq!(run.status, RunStatus::Succeeded, "{case}");
+        assert_eq!(
+            task.status,
+            if reassigned {
+                TaskStatus::Review
+            } else {
+                TaskStatus::Done
+            },
+            "{case}"
+        );
+        assert_eq!(
+            task.assignee.as_deref(),
+            Some(if reassigned { "replacement" } else { "agent" }),
+            "{case}"
+        );
+        assert_eq!(task.title == TITLE, reassigned, "{case}");
+        if matches!(
+            point,
+            Point::Never | Point::DuringFileList | Point::AfterMerge
+        ) {
+            assert_eq!(
+                task.proof.map(|proof| proof.files_changed),
+                Some(vec!["marker".to_owned()]),
+                "{case}"
+            );
+        }
+        assert_eq!(
+            (agent.status, agent.current_task),
+            (orch_domain::AgentStatus::Idle, None),
+            "{case}"
+        );
+        assert_eq!(
+            view.get(EntityKind::Agent, "replacement")
+                .await
+                .expect("read replacement"),
+            replacement,
+            "{case}"
+        );
+        assert!(
+            view.read_leases().await.expect("read leases").is_empty(),
+            "{case}"
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read totals").runs,
+            1,
+            "{case}"
+        );
+        assert!(
+            view.read_pending_intents(0, 100)
+                .await
+                .expect("read intents")
+                .iter()
+                .all(|intent| !matches!(
+                    intent.payload,
+                    orch_core::store::intents::IntentPayload::WorkspaceRemove { .. }
+                )),
+            "{case}"
+        );
+        assert_eq!(
+            workspace.merges.load(Ordering::SeqCst),
+            usize::from(merged),
+            "{case}"
+        );
+        assert_eq!(root.path().join("marker").exists(), merged, "{case}");
+        assert_eq!(
+            workspace.cleanups.load(Ordering::SeqCst),
+            usize::from(!reassigned),
+            "{case}"
+        );
+        drop(view);
+        assert!(work.is_idle(), "{case}: native work leaked");
+        runtime.shutdown().await;
+        if let Some(sqlite) = &fixture.sqlite {
+            sqlite.close().await.expect("close storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn k1_reassigned_after_observed_criteria_is_review_without_merge() {
+        for kind in ["file", "sqlite"] {
+            complete(Point::Never, kind).await;
+            complete(Point::AfterCriteria, kind).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn k2_assignment_before_the_finish_settles_review_once() {
+        for kind in ["file", "sqlite"] {
+            complete(Point::WhileRunning, kind).await;
+            complete(Point::DuringFileList, kind).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn k2_assignment_after_the_merge_holds_approval_and_removal() {
+        for kind in ["file", "sqlite"] {
+            complete(Point::AfterMerge, kind).await;
+        }
+    }
+}

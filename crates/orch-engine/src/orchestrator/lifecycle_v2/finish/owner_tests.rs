@@ -2015,10 +2015,14 @@ async fn permanent_closure_protects_missing_reassigned_and_newer_rows_on_three_a
                 0
             );
             let after = f.storage.read(caller()).await.unwrap();
-            let related = matches!(case, "owned" | "preparing" | "missing-lease");
+            // The exact lease still closes its own pair after a reassignment.
+            let related = matches!(
+                case,
+                "owned" | "preparing" | "missing-lease" | "task-reassigned"
+            );
             if related {
                 assert!(
-                    matches!(after.get(EntityKind::Task,"task").await.unwrap().unwrap().entity,Entity::Task(t) if t.status==TaskStatus::Cancelled)
+                    matches!(after.get(EntityKind::Task,"task").await.expect("read task").expect("task row").entity,Entity::Task(t) if t.status==TaskStatus::Cancelled && (case != "task-reassigned" || t.assignee.as_deref() == Some("other")))
                 );
                 assert!(
                     matches!(after.get(EntityKind::Agent,"agent").await.unwrap().unwrap().entity,Entity::Agent(a) if a.status==orch_domain::AgentStatus::Idle && a.current_task.is_none())
@@ -3232,6 +3236,15 @@ async fn authorized_override_cannot_escape_stale_or_reassigned_claim_guards() {
                         matches!(view.get(EntityKind::Task,"task").await.unwrap().unwrap().entity,Entity::Task(t) if t.status==TaskStatus::Done)
                     );
                     assert_eq!(view.read_totals().await.unwrap().runs, 1);
+                } else if case == "reassigned" {
+                    assert!(
+                        matches!(view.get(EntityKind::Task,"task").await.expect("read task").expect("task row").entity,Entity::Task(t) if t.status==TaskStatus::Review && t.assignee.as_deref()==Some("other"))
+                    );
+                    assert!(
+                        matches!(view.get(EntityKind::Agent,"agent").await.expect("read agent").expect("agent row").entity,Entity::Agent(a) if a.status==orch_domain::AgentStatus::Idle && a.current_task.is_none())
+                    );
+                    assert_eq!(view.read_lease("task").await.expect("read lease"), None);
+                    assert_eq!(view.read_totals().await.expect("read totals").runs, 1);
                 } else {
                     assert_eq!(view.get(EntityKind::Task, "task").await.unwrap(), task);
                     assert_eq!(view.get(EntityKind::Agent, "agent").await.unwrap(), agent);
@@ -3243,7 +3256,7 @@ async fn authorized_override_cannot_escape_stale_or_reassigned_claim_guards() {
                 if case == "earlier" {
                     assert_eq!(view.get(EntityKind::Run, "run").await.unwrap(), run);
                     assert!(!owner.report().await.claims_allowed());
-                } else if matches!(case, "reassigned" | "wrong-epoch") {
+                } else if case == "wrong-epoch" {
                     assert!(
                         matches!(view.get(EntityKind::Run,"run").await.unwrap().unwrap().entity,Entity::Run(run) if run.status==RunStatus::Cancelled)
                     );

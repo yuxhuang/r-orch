@@ -230,17 +230,18 @@ fn historical_auto(unit: &dyn UnitOfWork, r: &FinishRecord, finish: &mut RunFini
     if !in_progress {
         return Ok(());
     }
-    let enabled = match unit.get(EntityKind::Config, "preapproval")? {
-        Some(orch_core::store::Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => serde_json::from_str::<bool>(&entry.value).map_err(|_| {
-            StoreError::Backend(orch_core::Error::other(
-                "project preapproval is not a boolean",
-            ))
-        })?,
-        _ => false,
-    };
+    let enabled = still_assigned(next, &r.agent)
+        && match unit.get(EntityKind::Config, "preapproval")? {
+            Some(orch_core::store::Record {
+                entity: Entity::Config(entry),
+                ..
+            }) => serde_json::from_str::<bool>(&entry.value).map_err(|_| {
+                StoreError::Backend(orch_core::Error::other(
+                    "project preapproval is not a boolean",
+                ))
+            })?,
+            _ => false,
+        };
     next.status = if enabled {
         TaskStatus::Done
     } else {
@@ -250,6 +251,12 @@ fn historical_auto(unit: &dyn UnitOfWork, r: &FinishRecord, finish: &mut RunFini
         finish.remove_workspace = false;
     }
     Ok(())
+}
+/// Only the assignee's own completion may be approved. After a reassignment the
+/// finish holds no proof that the run's merge happened, so it neither marks the
+/// task Done, whatever was recorded, nor removes the workspace.
+fn still_assigned(task: &orch_domain::Task, agent: &str) -> bool {
+    task.assignee.as_deref() == Some(agent)
 }
 fn run_evidence(unit: &dyn UnitOfWork, id: &str) -> Result<Staged> {
     let row = unit
@@ -297,6 +304,7 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
     }
     let mut finish = base_finish(r);
     let mut criteria_may_remove = false;
+    let mut reassigned = false;
     // Preserve the port's NotSupervisor answer, without deriving related writes.
     if !matches!(unit.caller().principal, Principal::Owner { .. }) {
         return Ok(finish);
@@ -327,6 +335,7 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
             return Err(invalid());
         }
         if task.status == TaskStatus::InProgress {
+            reassigned = !still_assigned(&task, &r.agent);
             task.status = if r.outcome.status == RunStatus::Succeeded {
                 TaskStatus::Review
             } else if r.outcome.status == RunStatus::Cancelled {
@@ -364,23 +373,29 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
                 } else if !same {
                     task.status = TaskStatus::Review;
                 } else if matches!(decision, DecisionContext::Auto { .. }) {
-                    let enabled = match unit.get(EntityKind::Config, "preapproval")? {
-                        Some(orch_core::store::Record {
-                            entity: Entity::Config(entry),
-                            ..
-                        }) => serde_json::from_str::<bool>(&entry.value).map_err(|_| {
-                            StoreError::Backend(orch_core::Error::other(
-                                "project preapproval is not a boolean",
-                            ))
-                        })?,
-                        _ => false,
-                    };
+                    // Not read after a reassignment, so a bad setting cannot
+                    // keep that finish from settling.
+                    let enabled = !reassigned
+                        && match unit.get(EntityKind::Config, "preapproval")? {
+                            Some(orch_core::store::Record {
+                                entity: Entity::Config(entry),
+                                ..
+                            }) => serde_json::from_str::<bool>(&entry.value).map_err(|_| {
+                                StoreError::Backend(orch_core::Error::other(
+                                    "project preapproval is not a boolean",
+                                ))
+                            })?,
+                            _ => false,
+                        };
                     task.status = if enabled {
                         TaskStatus::Done
                     } else {
                         TaskStatus::Review
                     };
                 }
+            }
+            if reassigned && task.status == TaskStatus::Done {
+                task.status = TaskStatus::Review;
             }
             criteria_may_remove = task.status == TaskStatus::Done;
             task.updated_at = r.outcome.finished_at.clone();
@@ -481,6 +496,7 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
         tokens_cache_write: count(r.usage.tokens_cache_write)?,
     };
     finish.remove_workspace = r.policy.remove_workspace
+        && !reassigned
         && r.policy
             .decision
             .as_ref()
@@ -509,7 +525,6 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
                         run: &record.run,
                         task: &record.task,
                         agent: &record.agent,
-                        attempt: record.policy.attempt,
                         fence: Some((&record.lineage, record.epoch)),
                         finished_at: &record.outcome.finished_at,
                         event_gaps: &record.event_gaps,
@@ -531,7 +546,6 @@ struct CloseRun<'a> {
     run: &'a str,
     task: &'a str,
     agent: &'a str,
-    attempt: u32,
     fence: Option<(&'a str, u64)>,
     finished_at: &'a str,
     event_gaps: &'a [(u64, u64)],
@@ -556,7 +570,6 @@ pub(super) fn close_recovered(
             run: &run.id,
             task: &run.task_id,
             agent: &run.agent_id,
-            attempt: run.attempt,
             fence: lease.map(|l| (l.lineage.as_str(), l.epoch)),
             finished_at,
             event_gaps: &[],
@@ -611,11 +624,7 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
     }
     // Related writes need the stored local ownership pair, not a guessed task
     // from a missing/mismatched Run or the supervisor's historical snapshot.
-    if (mine || lease.is_none())
-        && run.task_id == r.task
-        && run.agent_id == r.agent
-        && run.attempt == r.attempt
-    {
+    if (mine || lease.is_none()) && run.task_id == r.task && run.agent_id == r.agent {
         let task = u.get(EntityKind::Task, &run.task_id)?;
         let agent = u.get(EntityKind::Agent, &run.agent_id)?;
         if let (Some(tr), Some(ar)) = (task, agent) {
@@ -629,7 +638,6 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
             // The lease authorizes closing a reassigned task. Keep the
             // original R41 ownership check for an unleased recovery residue.
             if task.status == TaskStatus::InProgress
-                && task.attempts == run.attempt
                 && (mine || task.assignee.as_deref() == Some(r.agent))
                 && agent.current_task.as_deref() == Some(r.task)
                 && !newer_agent
@@ -737,9 +745,307 @@ mod reassignment_tests {
             .expect("assign to invented replacement")
     }
 
+    /// Every row a finish of the claimed task may write.
+    async fn rows(storage: &dyn Storage) -> Vec<Option<orch_core::store::Record>> {
+        let view = storage.read(caller()).await.expect("snapshot");
+        let mut rows = Vec::new();
+        for (kind, id) in [
+            (EntityKind::Run, "run"),
+            (EntityKind::Task, "task"),
+            (EntityKind::Agent, "agent"),
+            (EntityKind::Agent, "replacement"),
+        ] {
+            rows.push(view.get(kind, id).await.expect("read row"));
+        }
+        rows
+    }
+
+    async fn run_row(storage: &dyn Storage) -> orch_domain::Run {
+        let view = storage.read(caller()).await.expect("snapshot");
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, "run")
+            .await
+            .expect("read run")
+            .expect("run")
+            .entity
+        else {
+            panic!("expected run");
+        };
+        *run
+    }
+
+    /// K1: a reassigned run is never approved here, not by preapproval, not by a
+    /// recorded Done judgement and not by a replayed record asking for removal.
+    #[tokio::test]
+    async fn k1_reassigned_run_is_never_done() {
+        use super::owner::Owner;
+        use crate::container::finish_spool::port::{
+            CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext, StoredFinish,
+        };
+        use orch_core::store::{ConfigEntry, intents::IntentPayload};
+        use orch_domain::{ApprovalPolicy, ReviewCriterion};
+
+        for kind in ["memory", "file", "sqlite"] {
+            for origin in ["auto", "v2", "v2_suggest", "recorded_done"] {
+                for (reassigned, preapproval) in
+                    [(false, "true"), (true, "true"), (true, "unreadable")]
+                {
+                    // Unchanged, a Suggest record keeps the base rule: not under test.
+                    if origin == "v2_suggest" && !reassigned {
+                        continue;
+                    }
+                    let case = format!("{kind}/{origin}/{reassigned}/{preapproval}");
+                    let fixture = Fixture::new(kind).await;
+                    let storage = fixture.storage.as_ref();
+                    let mut record = tests::seed(storage).await;
+                    record.outcome.status = RunStatus::Succeeded;
+                    record.outcome.error = None;
+                    record.outcome.error_kind = None;
+                    record.policy.retry = None;
+                    record.policy.approval_policy = Some(if origin == "v2_suggest" {
+                        ApprovalPolicy::Suggest
+                    } else {
+                        ApprovalPolicy::Auto
+                    });
+                    record.policy.completion_override = None;
+                    record.policy.remove_workspace = true;
+                    let configuration = vec![ReviewCriterion::Lint];
+                    let observation = CriteriaObservation {
+                        state: CriteriaState::Observed,
+                        results: vec![CriterionOutcome {
+                            criterion: ReviewCriterion::Lint,
+                            passed: true,
+                        }],
+                    };
+                    record.policy.decision = match origin {
+                        "v2" | "v2_suggest" => None,
+                        "auto" => Some(DecisionContext::Auto {
+                            configuration: configuration.clone(),
+                            observation,
+                        }),
+                        _ => {
+                            record.policy.completion_override = Some(TaskStatus::Done);
+                            Some(DecisionContext::Criteria {
+                                configuration: configuration.clone(),
+                                observation,
+                            })
+                        }
+                    };
+                    storage
+                        .transaction(caller(), Lane::Entities, move |unit| {
+                            let row = unit.get(EntityKind::Task, "task")?.expect("claimed task");
+                            let Entity::Task(mut task) = row.entity else {
+                                panic!("expected task");
+                            };
+                            task.review_criteria = Some(configuration);
+                            unit.update(Entity::Task(task), row.revision)?;
+                            unit.create(Entity::Config(ConfigEntry {
+                                key: "preapproval".into(),
+                                value: preapproval.into(),
+                            }))?;
+                            Ok(())
+                        })
+                        .await
+                        .expect("configure invented project");
+                    let replacement = if reassigned {
+                        Some(reassign(storage).await)
+                    } else {
+                        None
+                    };
+
+                    let spool = super::owner_tests::spool(&fixture).await;
+                    spool.persist(record.clone()).await.expect("publish record");
+                    let stored = spool
+                        .select_exact(record.clone())
+                        .await
+                        .expect("read record")
+                        .expect("published record");
+                    assert_eq!(
+                        stored.record(),
+                        &StoredFinish::V2(Box::new(record.clone())),
+                        "{case}"
+                    );
+                    drop(stored);
+                    let owner = Owner::new_runtime(
+                        fixture.storage.clone(),
+                        spool.clone(),
+                        caller(),
+                        record.lineage.clone(),
+                    );
+                    owner.recover().await.expect("replay published finish");
+
+                    let done = !reassigned;
+                    let settled = rows(storage).await;
+                    assert_eq!(
+                        run_row(storage).await.status,
+                        RunStatus::Succeeded,
+                        "{case}"
+                    );
+                    let view = storage.read(caller()).await.expect("replayed snapshot");
+                    let Some(Entity::Task(task)) = settled[1].as_ref().map(|row| &row.entity)
+                    else {
+                        panic!("expected task");
+                    };
+                    assert_eq!(
+                        task.status,
+                        if done {
+                            TaskStatus::Done
+                        } else {
+                            TaskStatus::Review
+                        },
+                        "{case}"
+                    );
+                    assert_eq!(
+                        task.assignee.as_deref(),
+                        Some(if reassigned { "replacement" } else { "agent" }),
+                        "{case}"
+                    );
+                    assert_eq!(settled[3], replacement, "{case}");
+                    let Some(Entity::Agent(agent)) = settled[2].as_ref().map(|row| &row.entity)
+                    else {
+                        panic!("expected agent");
+                    };
+                    assert_eq!(agent.current_task, None, "{case}");
+                    assert!(view.read_lease("task").await.expect("read lease").is_none());
+                    assert_eq!(view.read_totals().await.expect("totals").runs, 1, "{case}");
+                    let removals: Vec<_> = view
+                        .read_pending_intents(0, 100)
+                        .await
+                        .expect("read intents")
+                        .into_iter()
+                        .filter(|intent| {
+                            matches!(intent.payload, IntentPayload::WorkspaceRemove { .. })
+                        })
+                        .collect();
+                    assert_eq!(removals.len(), usize::from(done), "{case}");
+                    assert_eq!(
+                        owner.workspace_intent("run").await.as_ref(),
+                        removals.first(),
+                        "{case}"
+                    );
+                    drop(view);
+                    owner.recover().await.expect("repeated replay");
+                    assert_eq!(rows(storage).await, settled, "{case}");
+
+                    owner.shutdown().await.expect("shut down owner");
+                    drop(owner);
+                    drop(spool);
+                    if let Some(sqlite) = &fixture.sqlite {
+                        sqlite.close().await.expect("close SQLite");
+                    }
+                }
+            }
+        }
+    }
+
+    /// I1: a closure that consumes the exact lease also frees its pair, whatever
+    /// the attempt counter says. Without a lease, R41 still needs the assignee.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn i1_closure_never_consumes_a_lease_and_leaves_its_pair_busy() {
+        for recovery in [false, true] {
+            for leased in [true, false] {
+                for reassigned in [false, true] {
+                    for attempts in [1, 2] {
+                        let case = format!("{recovery}/{leased}/{reassigned}/{attempts}");
+                        let fixture = Fixture::new("memory").await;
+                        let storage = fixture.storage.as_ref();
+                        let record = tests::seed(storage).await;
+                        if reassigned {
+                            reassign(storage).await;
+                        }
+                        let old = record.clone();
+                        storage
+                            .transaction(caller(), Lane::Claims, move |unit| {
+                                let row =
+                                    unit.get(EntityKind::Task, "task")?.expect("claimed task");
+                                let Entity::Task(mut task) = row.entity else {
+                                    panic!("expected task");
+                                };
+                                task.attempts = attempts;
+                                unit.update(Entity::Task(task), row.revision)?;
+                                if !leased {
+                                    unit.release_lease(&old.task, &old.lineage, old.epoch)?;
+                                }
+                                Ok(())
+                            })
+                            .await
+                            .expect("set up the stored claim");
+
+                        if recovery {
+                            storage
+                                .transaction(caller(), Lane::Entities, |unit| {
+                                    let row = unit.get(EntityKind::Run, "run")?.expect("run");
+                                    let Entity::Run(run) = row.entity else {
+                                        panic!("expected run");
+                                    };
+                                    let lease = unit.get_lease("task")?;
+                                    close_recovered(
+                                        unit,
+                                        &run,
+                                        lease.as_ref(),
+                                        "2026-01-01T00:00:02.000Z",
+                                    )
+                                })
+                                .await
+                                .expect("recovery closure");
+                        } else {
+                            close_ended(storage, caller(), record)
+                                .await
+                                .expect("live closure");
+                        }
+
+                        let freed = leased || !reassigned;
+                        let settled = rows(storage).await;
+                        let (Some(Entity::Task(task)), Some(Entity::Agent(agent))) = (
+                            settled[1].as_ref().map(|row| &row.entity),
+                            settled[2].as_ref().map(|row| &row.entity),
+                        ) else {
+                            panic!("expected task and agent");
+                        };
+                        assert_eq!(
+                            (task.status, agent.status, agent.current_task.as_deref()),
+                            if freed {
+                                (TaskStatus::Cancelled, AgentStatus::Idle, None)
+                            } else {
+                                (TaskStatus::InProgress, AgentStatus::Running, Some("task"))
+                            },
+                            "{case}"
+                        );
+                        assert_eq!(
+                            run_row(storage).await.status,
+                            RunStatus::Cancelled,
+                            "{case}"
+                        );
+                        let view = storage.read(caller()).await.expect("snapshot");
+                        assert!(view.read_lease("task").await.expect("read lease").is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    /// V27: restore plus reassignment still refuses an earlier lineage whole.
+    #[tokio::test]
+    async fn v27_epoch_lineage_earlier_lineage_changes_nothing_after_reassignment() {
+        let storage = orch_core::store::fake::FakeStorage::default();
+        let record = tests::seed(&storage).await;
+        reassign(&storage).await;
+        storage.restore_to_lineage("restored").await;
+        let before = rows(&storage).await;
+
+        assert!(matches!(
+            finish_once(&storage, caller(), record)
+                .await
+                .expect("answer the earlier lineage"),
+            FinishOutcome::Refused(FinishRefusal::EarlierLineage)
+        ));
+        assert_eq!(rows(&storage).await, before);
+    }
+
     #[tokio::test]
     async fn v25_reassigned_finish_closes_exact_lease_and_leaves_replacement_untouched() {
-        for recover in [false, true] {
+        for ended in [false, true] {
             let fixture = Fixture::new("sqlite").await;
             let storage = fixture.storage.as_ref();
             let mut record = tests::seed(storage).await;
@@ -747,13 +1053,15 @@ mod reassignment_tests {
             record.outcome.error = None;
             record.outcome.error_kind = None;
             let replacement = reassign(storage).await;
-            if recover {
+            if ended {
                 close_ended(storage, caller(), record.clone())
                     .await
-                    .expect("recover exact ended run");
-                close_ended(storage, caller(), record)
+                    .expect("close exact ended run");
+                let first = rows(storage).await;
+                close_ended(storage, caller(), record.clone())
                     .await
-                    .expect("duplicate recovery");
+                    .expect("duplicate closure");
+                assert_eq!(rows(storage).await, first);
             } else {
                 assert!(matches!(
                     finish_once(storage, caller(), record.clone())
@@ -761,8 +1069,9 @@ mod reassignment_tests {
                         .expect("settle original run"),
                     FinishOutcome::Finished(_)
                 ));
+                let first = rows(storage).await;
                 assert!(matches!(
-                    finish_once(storage, caller(), record)
+                    finish_once(storage, caller(), record.clone())
                         .await
                         .expect("duplicate finish"),
                     FinishOutcome::RunOnly {
@@ -770,8 +1079,10 @@ mod reassignment_tests {
                         ..
                     }
                 ));
+                assert_eq!(rows(storage).await, first);
             }
 
+            let run = run_row(storage).await;
             let view = storage.read(caller()).await.expect("settled snapshot");
             let row = view
                 .get(EntityKind::Task, "task")
@@ -784,11 +1095,34 @@ mod reassignment_tests {
             assert_eq!(task.assignee.as_deref(), Some("replacement"));
             assert_eq!(
                 task.status,
-                if recover {
+                if ended {
                     TaskStatus::Cancelled
                 } else {
                     TaskStatus::Review
                 }
+            );
+            assert_eq!(
+                run.status,
+                if ended {
+                    RunStatus::Cancelled
+                } else {
+                    RunStatus::Succeeded
+                }
+            );
+            assert_eq!(
+                view.read_run_result("run").await.expect("read result"),
+                (!ended).then(|| RunResult {
+                    summary: "independent summary".into()
+                })
+            );
+            // The shared closure has no observed usage to add.
+            assert_eq!(
+                view.read_run_usage("run").await.expect("read usage"),
+                Some(if ended {
+                    orch_core::RunUsage::default()
+                } else {
+                    record.usage.clone()
+                })
             );
             assert!(view.read_lease("task").await.expect("read lease").is_none());
             let row = view
@@ -824,20 +1158,40 @@ mod reassignment_tests {
         let storage = fixture.storage.as_ref();
         let record = tests::seed(storage).await;
         let replacement = reassign(storage).await;
+        let scheduled = record.policy.retry.clone().expect("seeded retry");
 
         assert!(matches!(
-            finish_once(storage, caller(), record)
+            finish_once(storage, caller(), record.clone())
                 .await
                 .expect("settle failed run"),
             FinishOutcome::Finished(_)
         ));
+        let run = run_row(storage).await;
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.error, record.outcome.error);
         let view = storage.read(caller()).await.expect("settled snapshot");
         let retry = view
             .read_retry("task")
             .await
             .expect("read retry")
             .expect("scheduled retry");
-        assert_eq!(retry.attempt, 2);
+        assert_eq!(
+            (retry.attempt, retry.due_at, Some(retry.error)),
+            (2, scheduled.due_at_ms, record.outcome.error)
+        );
+        let Entity::Agent(original) = view
+            .get(EntityKind::Agent, "agent")
+            .await
+            .expect("read original agent")
+            .expect("original agent")
+            .entity
+        else {
+            panic!("expected agent");
+        };
+        assert_eq!(
+            (original.status, original.current_task),
+            (AgentStatus::Idle, None)
+        );
         let row = view
             .get(EntityKind::Task, "task")
             .await
@@ -905,11 +1259,31 @@ mod reassignment_tests {
         drop(view);
 
         assert!(matches!(
-            finish_once(storage, caller(), record)
+            finish_once(storage, caller(), record.clone())
                 .await
                 .expect("record stale run outcome"),
-            FinishOutcome::RunOnly { .. }
+            FinishOutcome::RunOnly {
+                wrote: RunOnlyWrite::Outcome,
+                ..
+            }
         ));
+        let stale = run_row(storage).await;
+        assert_eq!(
+            (
+                stale.status,
+                stale.finished_at,
+                stale.error,
+                stale.error_kind,
+                stale.tokens
+            ),
+            (
+                record.outcome.status,
+                Some(record.outcome.finished_at),
+                record.outcome.error,
+                record.outcome.error_kind,
+                record.outcome.tokens
+            )
+        );
         let view = storage.read(caller()).await.expect("after snapshot");
         assert_eq!(
             view.get(EntityKind::Task, "task").await.expect("read task"),
@@ -932,6 +1306,14 @@ mod reassignment_tests {
             Some(lease)
         );
         assert!(view.read_retry("task").await.expect("read retry").is_none());
+        assert_eq!(
+            view.read_run_usage("run").await.expect("read usage"),
+            Some(record.usage)
+        );
+        assert_eq!(
+            view.read_run_result("run").await.expect("read result"),
+            None
+        );
         assert_ne!(
             view.get(EntityKind::Run, "run")
                 .await

@@ -1417,6 +1417,117 @@ mod reassignment_mail_tests {
                 .expect("deliver original captured mail across reassignment");
         }
     }
+
+    #[tokio::test]
+    async fn v26_retry_mail_remote_separately_committed_assignment_keeps_the_recipient() {
+        for assign_first in [false, true] {
+            let fixture = Fixture::new("sqlite").await;
+            let storage = fixture.storage.as_ref();
+            let record = super::super::finish::disposal_test_record(storage).await;
+            let caller = Caller {
+                project: record.project,
+                principal: orch_core::store::Principal::Owner {
+                    identity: "daemon".into(),
+                },
+            };
+            let now = "2026-01-01T00:00:00.000Z";
+            let (run, lease, captured, other) = storage
+                .transaction(caller.clone(), Lane::Entities, move |unit| {
+                    let run = unit.get(EntityKind::Run, "run")?.expect("original run");
+                    let lease = unit.get_lease("task")?.expect("original lease");
+                    let mut create = |id: &str, recipient: &str| {
+                        unit.create(Entity::Message(Box::new(orch_domain::Message {
+                            id: id.into(),
+                            channel: orch_domain::MessageChannel::Direct,
+                            from_agent_id: "sender".into(),
+                            to_agent_id: Some(recipient.into()),
+                            subject: "synthetic".into(),
+                            body: "synthetic".into(),
+                            created_at: now.into(),
+                            expires_at: None,
+                            status: orch_domain::MessageStatus::Pending,
+                            delivered_at: None,
+                            team_id: None,
+                            reply_to: None,
+                        })))
+                    };
+                    let captured = create("captured", "agent")?;
+                    let other = create("other", "replacement")?;
+                    Ok((run, lease, captured, other))
+                })
+                .await
+                .expect("commit captured mail");
+            let assign = async || {
+                storage
+                    .transaction(caller.clone(), Lane::Entities, |unit| {
+                        let row = unit.get(EntityKind::Task, "task")?.expect("claimed task");
+                        let Entity::Task(mut task) = row.entity else {
+                            panic!("expected task");
+                        };
+                        task.assignee = Some("replacement".into());
+                        unit.update(Entity::Task(task), row.revision)
+                    })
+                    .await
+                    .expect("commit reassignment");
+            };
+            let deliver = async |mail: Vec<Record>| {
+                let (run, lease) = (run.clone(), lease.clone());
+                storage
+                    .transaction(caller.clone(), Lane::Entities, move |unit| {
+                        deliver_mail(unit, &run, &lease, mail, now)
+                    })
+                    .await
+                    .expect("acknowledge the launch's mail")
+            };
+
+            if assign_first {
+                assign().await;
+            }
+            let changed = deliver(vec![captured.clone(), other.clone()]).await;
+            if !assign_first {
+                assign().await;
+            }
+
+            assert_eq!(changed.len(), 1);
+            assert!(deliver(vec![captured]).await.is_empty());
+            let view = storage.read(caller.clone()).await.expect("snapshot");
+            let Entity::Message(message) = view
+                .get(EntityKind::Message, "captured")
+                .await
+                .expect("read message")
+                .expect("captured message")
+                .entity
+            else {
+                panic!("expected message");
+            };
+            assert_eq!(
+                (
+                    message.to_agent_id.as_deref(),
+                    message.status,
+                    message.delivered_at.as_deref()
+                ),
+                (
+                    Some("agent"),
+                    orch_domain::MessageStatus::Delivered,
+                    Some(now)
+                )
+            );
+            assert_eq!(
+                view.get(EntityKind::Message, "other")
+                    .await
+                    .expect("read message"),
+                Some(other)
+            );
+            drop(view);
+            fixture
+                .sqlite
+                .as_ref()
+                .expect("SQLite fixture")
+                .close()
+                .await
+                .expect("close SQLite");
+        }
+    }
 }
 
 #[cfg(test)]
