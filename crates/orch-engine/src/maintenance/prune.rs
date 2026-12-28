@@ -1,4 +1,4 @@
-//! The daily `events.prune` job (R62). Inactive: nothing in the daemon calls it.
+//! The daily `events.prune` job (R62) for the inactive SQLite runtime.
 //!
 //! The job holds no storage of its own. Its caller hands it an [`EventPruner`],
 //! so this service names no concrete backend (ARCHITECTURE §3.1).
@@ -7,7 +7,8 @@ use std::num::NonZeroU64;
 
 use async_trait::async_trait;
 use orch_core::clock::Clock;
-use orch_core::store::{self, Caller, StoreError};
+use orch_core::store::{self, Caller, Entity, Record, StoreError};
+use serde_json::Value;
 
 use super::timer::next_due_at;
 
@@ -27,6 +28,30 @@ impl Default for Retention {
         Self {
             success_days: Some(90),
             failed_days: Some(365),
+        }
+    }
+}
+
+impl Retention {
+    /// Decode one stored JSON setting. The inner `None` is the explicit
+    /// `"never"`; the outer `None` indicates malformed data.
+    pub fn decode_days(text: &str) -> Option<Option<u32>> {
+        match serde_json::from_str(text).ok()? {
+            Value::String(value) if value == "never" => Some(None),
+            Value::Number(value) => Some(Some(u32::try_from(value.as_u64()?).ok()?)),
+            _ => None,
+        }
+    }
+
+    /// Read a setting row, falling back to the supplied default when absent.
+    pub fn decode_row(row: Option<&Record>, default: Option<u32>) -> Option<Option<u32>> {
+        match row {
+            None => Some(default),
+            Some(Record {
+                entity: Entity::Config(entry),
+                ..
+            }) => Self::decode_days(&entry.value),
+            Some(_) => None,
         }
     }
 }
