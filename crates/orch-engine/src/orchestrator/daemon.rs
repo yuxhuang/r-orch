@@ -372,20 +372,32 @@ impl Orchestrator {
         cancelled: Arc<AtomicBool>,
         override_retry_wait: bool,
     ) -> Result<()> {
-        self.daemon_launch_task_with_receipt(task_id, cancelled, override_retry_wait)
-            .await
-            .map(|_| ())
+        self.daemon_launch_task_with_receipt(
+            task_id,
+            cancelled,
+            override_retry_wait,
+            &mut false,
+            &mut false,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// [`Self::daemon_launch_task_with_guard`], also answering whether this
     /// call handed a run to its agent. A history read taken afterwards can
     /// omit that run, so only the launch can say it. An error says nothing
     /// either way: a start may or may not have happened.
+    ///
+    /// `possible_save` and `possible_retry_state_write` track the task and
+    /// retry-state writes attempted while recording an exhausted retry.
+    /// Both are set before I/O and hold after an error.
     pub async fn daemon_launch_task_with_receipt(
         &self,
         task_id: &str,
         cancelled: Arc<AtomicBool>,
         override_retry_wait: bool,
+        possible_save: &mut bool,
+        possible_retry_state_write: &mut bool,
     ) -> Result<bool> {
         let boundary = self.deps().events.operation_boundary();
         // Selection can reject every candidate without touching a store.
@@ -415,8 +427,12 @@ impl Orchestrator {
                 // Its last attempt already failed before spawn; only the
                 // record is missing. Finish that instead of probing again.
                 if super::dispatch::final_failure_unrecorded(&task) {
-                    if self.finish_unrecorded_final_failure(state, task_id).await {
+                    if self
+                        .finish_unrecorded_final_failure(state, task_id, possible_save)
+                        .await
+                    {
                         self.inner.remote_state_dirty.store(true, Ordering::SeqCst);
+                        *possible_retry_state_write = true;
                         self.save_state(state).await?;
                     }
                     return Ok(None);
@@ -1694,5 +1710,124 @@ mod scope_overlap_retention_tests {
     #[tokio::test]
     async fn deleted_blocker_entry_is_removed_by_unrelated_candidate() {
         unrelated_evaluation_removes_stale_entry("deleted-blocker").await;
+    }
+}
+
+/// What a launch says about saving a task without starting a run. Each test
+/// launches, so they run in hosted CI.
+#[cfg(test)]
+mod retry_exhaustion_launch_tests {
+    use super::*;
+    use crate::orchestrator::tests::harness::{Harness, NOW_ISO};
+    use async_trait::async_trait;
+    use orch_core::storage::StateStore;
+    use orch_core::test_support::{FakeStateStore, make_agent, make_task};
+
+    const TASK: &str = "tsk_test1";
+
+    /// Reads as usual and writes nothing.
+    struct FailedWrites(Arc<FakeStateStore>);
+
+    #[async_trait]
+    impl StateStore for FailedWrites {
+        async fn read(&self) -> Result<OrchestratorState> {
+            self.0.read().await
+        }
+
+        async fn write(&self, _: &OrchestratorState) -> Result<()> {
+            Err(Error::other("state write"))
+        }
+    }
+
+    fn exhausted() -> Task {
+        Task {
+            status: TaskStatus::Retrying,
+            attempts: 3,
+            ..make_task()
+        }
+    }
+
+    fn rig(task: Task, state: OrchestratorState) -> (Harness, tempfile::TempDir) {
+        let project = tempfile::tempdir().expect("a temporary project");
+        let h = Harness::builder()
+            .project_root(project.path().to_path_buf())
+            .tasks([task])
+            .agents([make_agent()])
+            .state(state)
+            .build();
+        h.orchestrator.enable_daemon_mode();
+        (h, project)
+    }
+
+    async fn launch(h: &Harness) -> (Result<bool>, bool, bool) {
+        let mut possible_save = false;
+        let mut possible_retry_state_write = false;
+        let started = h
+            .orchestrator
+            .daemon_launch_task_with_receipt(
+                TASK,
+                Arc::new(AtomicBool::new(false)),
+                true,
+                &mut possible_save,
+                &mut possible_retry_state_write,
+            )
+            .await;
+        (started, possible_save, possible_retry_state_write)
+    }
+
+    #[tokio::test]
+    async fn recording_an_exhausted_retry_reports_a_save_and_no_run() {
+        let (h, _project) = rig(exhausted(), OrchestratorState::default());
+
+        let (started, possible_save, possible_retry_state_write) = launch(&h).await;
+
+        assert!(!started.expect("the record succeeds"));
+        assert!(possible_save);
+        assert!(!possible_retry_state_write);
+        assert_eq!(h.task(TASK).status, TaskStatus::Failed);
+
+        // Nothing is left to record.
+        let (started, possible_save, possible_retry_state_write) = launch(&h).await;
+        assert!(!started.expect("an ineligible task is not an error"));
+        assert!(!possible_save);
+        assert!(!possible_retry_state_write);
+    }
+
+    /// The queued back-off makes the record write state after the task.
+    #[tokio::test]
+    async fn the_report_survives_a_state_write_that_fails_after_the_save() {
+        let mut state = OrchestratorState::default();
+        state.retry_queue.push(orch_domain::RetryEntry {
+            task_id: TASK.into(),
+            attempt: 3,
+            due_at: NOW_ISO.into(),
+            error: "workspace preparation failed".into(),
+        });
+        let project = tempfile::tempdir().expect("a temporary project");
+        let h = Harness::builder()
+            .project_root(project.path().to_path_buf())
+            .tasks([exhausted()])
+            .state(state)
+            .wrap_state_store(|inner| Arc::new(FailedWrites(inner)))
+            .build();
+        h.orchestrator.enable_daemon_mode();
+
+        let (started, possible_save, possible_retry_state_write) = launch(&h).await;
+
+        assert!(started.is_err());
+        assert!(possible_save);
+        assert!(possible_retry_state_write);
+        assert_eq!(h.task(TASK).status, TaskStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_launch_that_starts_a_run_reports_no_save_of_its_own() {
+        let (h, _project) = rig(make_task(), OrchestratorState::default());
+
+        let (started, possible_save, possible_retry_state_write) = launch(&h).await;
+
+        assert!(started.expect("the task launches"));
+        assert!(!possible_save);
+        assert!(!possible_retry_state_write);
     }
 }

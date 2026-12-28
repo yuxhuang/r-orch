@@ -248,17 +248,28 @@ impl Orchestrator {
         all_tasks: Option<&[Task]>,
         err: &Error,
     ) -> bool {
-        self.record_dispatch_failure(state, task_id, all_tasks, &err.to_string(), true)
-            .await
+        self.record_dispatch_failure(
+            state,
+            task_id,
+            all_tasks,
+            &err.to_string(),
+            true,
+            &mut false,
+        )
+        .await
     }
 
     /// Record the failure of a final attempt that is counted but could not
     /// be recorded (see [`final_failure_unrecorded`]): no probe, no attempt.
     /// The cascade reason is the one the failed probe queued with its retry.
+    ///
+    /// Answers whether the retry queue changed. `possible_save` says what that
+    /// cannot: the task may have been written.
     pub(super) async fn finish_unrecorded_final_failure(
         &self,
         state: &mut OrchestratorState,
         task_id: &str,
+        possible_save: &mut bool,
     ) -> bool {
         let reason = state
             .retry_queue
@@ -268,7 +279,7 @@ impl Orchestrator {
                 || "workspace preparation failed".to_owned(),
                 |retry| retry.error.clone(),
             );
-        self.record_dispatch_failure(state, task_id, None, &reason, false)
+        self.record_dispatch_failure(state, task_id, None, &reason, false, possible_save)
             .await
     }
 
@@ -282,6 +293,7 @@ impl Orchestrator {
         all_tasks: Option<&[Task]>,
         err: &str,
         probed: bool,
+        possible_save: &mut bool,
     ) -> bool {
         // A goal pause holds only the dispatch gate while it cancels queued
         // tasks, and this task is still queued. Read and save under the gate,
@@ -343,6 +355,7 @@ impl Orchestrator {
                                 status: TaskStatus::Retrying,
                                 ..updated
                             };
+                            *possible_save = true;
                             if self.deps().task_store.save(&pending).await.is_err() {
                                 return false;
                             }
@@ -355,12 +368,15 @@ impl Orchestrator {
                         );
                         state.retry_queue.retain(|retry| retry.task_id != task_id);
                         self.enqueue_retry(state, task_id, updated.attempts, delay, err);
+                        // Replacing the back-off can keep the same queue length.
                         return true;
                     }
                 }
             }
             None => &[],
         };
+        // Set first: a save that errs may still have landed.
+        *possible_save = true;
         if self.deps().task_store.save(&updated).await.is_err() {
             return false;
         }
@@ -1450,4 +1466,193 @@ pub(super) async fn render_local_prompt(
     let rendered =
         render_prompt(templates, config.prompt.as_ref(), &context, Some(&loaded)).await?;
     Ok((rendered.prompt, rendered.system_prompt))
+}
+
+/// What recording an exhausted retry says about the task store. Storage only:
+/// these call the recorder itself, never a launch.
+#[cfg(test)]
+mod retry_exhaustion_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use orch_core::error::Error;
+    use orch_core::storage::{TaskFilter, TaskStore};
+    use orch_core::test_support::{FakeTaskStore, TaskStoreCall, make_task};
+
+    use super::*;
+    use crate::orchestrator::tests::harness::{Harness, NOW_ISO};
+
+    const TASK: &str = "tsk_test1";
+    const DEPENDENT: &str = "tsk_dependent";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        /// The save lands and still answers with an error.
+        SaveLandsThenErrs,
+        List,
+    }
+
+    struct FaultyTasks(Arc<FakeTaskStore>, Fault);
+
+    #[async_trait]
+    impl TaskStore for FaultyTasks {
+        async fn list(&self, filter: &TaskFilter) -> orch_core::error::Result<Vec<Task>> {
+            if self.1 == Fault::List {
+                return Err(Error::other("task index read"));
+            }
+            self.0.list(filter).await
+        }
+
+        async fn get(&self, id: &str) -> orch_core::error::Result<Option<Task>> {
+            self.0.get(id).await
+        }
+
+        async fn save(&self, task: &Task) -> orch_core::error::Result<()> {
+            self.0.save(task).await?;
+            if self.1 == Fault::SaveLandsThenErrs {
+                return Err(Error::other("task save acknowledgement"));
+            }
+            Ok(())
+        }
+
+        async fn delete(&self, id: &str) -> orch_core::error::Result<()> {
+            self.0.delete(id).await
+        }
+    }
+
+    /// Retrying with every attempt spent and nothing queued, plus a dependent
+    /// that only the cascade fails.
+    fn exhausted() -> Task {
+        Task {
+            status: TaskStatus::Retrying,
+            attempts: 3,
+            ..make_task()
+        }
+    }
+
+    fn rig(task: Task, fault: Fault) -> (Harness, tempfile::TempDir) {
+        let project = tempfile::tempdir().expect("a temporary project");
+        let dependent = Task {
+            id: DEPENDENT.into(),
+            depends_on: vec![TASK.into()],
+            ..make_task()
+        };
+        let h = Harness::builder()
+            .project_root(project.path().to_path_buf())
+            .tasks([task, dependent])
+            .wrap_task_store(move |inner| Arc::new(FaultyTasks(inner, fault)))
+            .build();
+        (h, project)
+    }
+
+    /// The recorder's answer (the queue changed) and whether it reported a
+    /// possible task save.
+    async fn record(h: &Harness, state: &mut OrchestratorState, task_id: &str) -> (bool, bool) {
+        let mut possible_save = false;
+        let dirty = h
+            .orchestrator
+            .finish_unrecorded_final_failure(state, task_id, &mut possible_save)
+            .await;
+        (dirty, possible_save)
+    }
+
+    fn saves(h: &Harness) -> usize {
+        h.tasks
+            .calls
+            .matching(|call| matches!(call, TaskStoreCall::Save(_)))
+            .len()
+    }
+
+    #[tokio::test]
+    async fn a_recorded_exhaustion_reports_a_save_though_the_queue_is_unchanged() {
+        let (h, _project) = rig(exhausted(), Fault::None);
+        let mut state = OrchestratorState::default();
+
+        assert_eq!(record(&h, &mut state, TASK).await, (false, true));
+
+        assert_eq!(h.task(TASK).status, TaskStatus::Failed);
+        assert_eq!(h.task(TASK).attempts, 3, "recording costs no attempt");
+        assert_eq!(h.task(DEPENDENT).status, TaskStatus::Failed);
+        assert!(state.retry_queue.is_empty());
+        assert!(state.running.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_save_that_errs_after_it_landed_is_still_reported() {
+        let (h, _project) = rig(exhausted(), Fault::SaveLandsThenErrs);
+        let mut state = OrchestratorState::default();
+
+        assert_eq!(record(&h, &mut state, TASK).await, (false, true));
+
+        assert_eq!(h.task(TASK).status, TaskStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_refused_recheck_reports_no_save() {
+        let attempts_left = Task {
+            attempts: 1,
+            ..exhausted()
+        };
+        let terminal = Task {
+            status: TaskStatus::Cancelled,
+            ..exhausted()
+        };
+        for (task, id) in [
+            (attempts_left, TASK),
+            (terminal, TASK),
+            (exhausted(), "tsk_absent"),
+        ] {
+            let (h, _project) = rig(task, Fault::None);
+            let mut state = OrchestratorState::default();
+
+            assert_eq!(record(&h, &mut state, id).await, (false, false), "{id}");
+            assert_eq!(saves(&h), 0, "{id}");
+        }
+
+        let (h, _project) = rig(exhausted(), Fault::None);
+        h.tasks.faults.fail_once("unreadable task");
+        let mut state = OrchestratorState::default();
+        assert_eq!(record(&h, &mut state, TASK).await, (false, false));
+        assert_eq!(saves(&h), 0);
+    }
+
+    /// The cascade list cannot be read: the record waits in the queue and the
+    /// task is not written.
+    #[tokio::test]
+    async fn a_record_that_only_queues_reports_no_save() {
+        let (h, _project) = rig(exhausted(), Fault::List);
+        let mut state = OrchestratorState::default();
+
+        assert_eq!(record(&h, &mut state, TASK).await, (true, false));
+
+        assert_eq!(saves(&h), 0);
+        assert_eq!(state.retry_queue.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replacing_a_backoff_marks_the_queue_dirty_without_a_task_save() {
+        let (h, _project) = rig(exhausted(), Fault::List);
+        let queued = RetryEntry {
+            task_id: TASK.into(),
+            attempt: 3,
+            due_at: NOW_ISO.into(),
+            error: "workspace preparation failed".into(),
+        };
+        let mut state = OrchestratorState {
+            retry_queue: vec![queued.clone()],
+            ..OrchestratorState::default()
+        };
+
+        assert_eq!(record(&h, &mut state, TASK).await, (true, false));
+
+        assert_eq!(saves(&h), 0);
+        let [replacement] = state.retry_queue.as_slice() else {
+            panic!("one retry after replacement");
+        };
+        assert_eq!(replacement.task_id, queued.task_id);
+        assert_eq!(replacement.attempt, queued.attempt);
+        assert_eq!(replacement.error, queued.error);
+        assert_ne!(replacement.due_at, queued.due_at);
+    }
 }
