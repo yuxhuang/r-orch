@@ -20,7 +20,8 @@ use tokio::{
 };
 
 use crate::joined_controls::{
-    Answer, Book, Controls, DRAIN_BOUND, SaveEnd, Seen, SetRefusal, Setting, Ticket, TicketKind,
+    Answer, Book, BookLines, Controls, DRAIN_BOUND, LineEnd, SaveEnd, Seen, SetRefusal, Setting,
+    Ticket, TicketKind,
 };
 
 /// The bound of one observer's watching (controls 6.2). It ends no save and
@@ -57,6 +58,13 @@ pub(super) enum StartChoice {
     Explicit,
 }
 
+/// The composer activates only after it has installed the prepared transport.
+#[derive(Clone, Copy)]
+pub(super) enum Activation {
+    Standalone,
+    Composer,
+}
+
 /// What the start's own save leaves the build with (rule 3).
 pub(super) enum Installed {
     /// Set zero is durable, or Stop or a loss refused it before it was
@@ -72,7 +80,20 @@ pub(super) enum Installed {
 /// The custody of a start's save with no known end. Dropping it gives up only
 /// the wait for that end.
 pub(super) struct OutstandingSave {
-    _writer: Writer,
+    writer: Writer,
+}
+
+impl OutstandingSave {
+    /// The book's stop lines while the attempt is kept.
+    pub(super) fn lines(&self) -> BookLines {
+        self.writer.shared.lines()
+    }
+}
+
+/// How many of the saved switch's stop lines did not end done.
+pub(super) fn unresolved(lines: BookLines) -> usize {
+    usize::from(lines.owed_off != Some(LineEnd::Done))
+        + usize::from(lines.save_in_flight != Some(LineEnd::Done))
 }
 
 /// The storage side of the writer.
@@ -124,6 +145,11 @@ impl Shared {
             }
             out
         })
+    }
+
+    /// The stop lines of a book whose start's build has returned.
+    fn lines(&self) -> BookLines {
+        self.step(|book, seen, _| book.lines(false, seen))
     }
 
     fn wake(&self) {
@@ -226,6 +252,7 @@ impl SwitchWriter {
         gate: ClaimGate,
         initial: Setting,
         choice: StartChoice,
+        activation: Activation,
     ) -> Installed {
         let mut writer = Writer::new(controls, port, gate);
         writer.keep_origin = choice == StartChoice::Automatic;
@@ -242,17 +269,19 @@ impl SwitchWriter {
             writer.await_end(pending).await;
         }
         if writer.pending.is_some() {
-            return Installed::Outstanding(Box::new(OutstandingSave { _writer: writer }));
+            return Installed::Outstanding(Box::new(OutstandingSave { writer }));
         }
         match writer.start_failure.take() {
             Some(error) => Installed::Failed(error),
-            None => Installed::Serving(Self::start(writer)),
+            None => Installed::Serving(Self::start(writer, activation)),
         }
     }
 
-    fn start(writer: Writer) -> Self {
+    fn start(writer: Writer, activation: Activation) -> Self {
         let shared = writer.shared.clone();
-        shared.step(|book, seen, _| book.activate(seen));
+        if matches!(activation, Activation::Standalone) {
+            shared.step(|book, seen, _| book.activate(seen));
+        }
         let alive = Alive {
             shared: shared.clone(),
             ended: false,
@@ -328,13 +357,9 @@ impl SwitchWriter {
         }
     }
 
-    /// Whether an admitted `off` was never saved: the stop is incomplete.
-    pub(super) fn incomplete(&self) -> usize {
-        self.shared.step(|book, seen, _| {
-            let lines = book.lines(false, seen);
-            usize::from(lines.owed_off != Some(crate::joined_controls::LineEnd::Done))
-                + usize::from(lines.save_in_flight != Some(crate::joined_controls::LineEnd::Done))
-        })
+    /// The book's stop lines as they stand.
+    pub(super) fn lines(&self) -> BookLines {
+        self.shared.lines()
     }
 
     #[cfg(test)]
@@ -714,11 +739,14 @@ mod tests {
         port.saves.lock().expect("scripted saves").extend(saves);
         let gate = Arc::new(tokio::sync::Mutex::new(()));
         let claims = gate.clone();
-        let writer = Arc::new(SwitchWriter::start(Writer::new(
-            Arc::new(Controls::new(|| Instant::now().into_std())),
-            port.clone(),
-            Arc::new(move || Box::pin(claims.clone().lock_owned())),
-        )));
+        let writer = Arc::new(SwitchWriter::start(
+            Writer::new(
+                Arc::new(Controls::new(|| Instant::now().into_std())),
+                port.clone(),
+                Arc::new(move || Box::pin(claims.clone().lock_owned())),
+            ),
+            Activation::Standalone,
+        ));
         Rig { writer, port, gate }
     }
 
@@ -844,7 +872,7 @@ mod tests {
         assert_eq!(rig.set(Setting::On).await.1, Certainty::Unknown);
         assert!(!rig.writer.owes_off());
         rig.writer.join().await;
-        assert_eq!(rig.writer.incomplete(), 1);
+        assert_eq!(unresolved(rig.writer.lines()), 1);
         assert_eq!(rig.port.values(), [true]);
     }
 
@@ -1059,6 +1087,7 @@ mod tests {
             Arc::new(move || Box::pin(gate.clone().lock_owned())),
             value,
             choice,
+            Activation::Standalone,
         );
         tokio::spawn(install)
     }
@@ -1192,7 +1221,7 @@ mod tests {
             idle().await;
             rig.writer.stop(from);
             rig.writer.join().await;
-            assert_eq!(rig.writer.incomplete(), open, "{after:?}");
+            assert_eq!(unresolved(rig.writer.lines()), open, "{after:?}");
             assert_eq!(rig.writer.owes_off(), owed, "{after:?}");
             off.await.expect("the observer").expect("an admitted set");
         }
@@ -1229,7 +1258,7 @@ mod tests {
             shared.step(|book, seen, _| book.seal(seen));
             shared.wake();
         }));
-        let writer = SwitchWriter::start(writer);
+        let writer = SwitchWriter::start(writer, Activation::Standalone);
         // Without `join`, which would publish a stop of its own.
         let task = writer.task.lock().await.take().expect("the writer task");
         task.await.expect("the writer ends after the stop");

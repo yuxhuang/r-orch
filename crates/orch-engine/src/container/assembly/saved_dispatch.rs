@@ -1,6 +1,6 @@
 //! SQLite binding for the saved dispatch state. T24 owns its first use.
 
-use crate::joined_controls::{ErrorClass, SaveEnd};
+use crate::joined_controls::{Controls, ErrorClass, SaveEnd, Setting};
 use crate::scheduler::stored::{AdmissionPolicy, Provider, Refresh};
 use async_trait::async_trait;
 use orch_core::error::{Error, Result};
@@ -11,11 +11,11 @@ use orch_infra::sqlite::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::switch_writer::{Ended, SettledSwitch, SwitchPort};
+use super::switch_writer::{Activation, Ended, Installed, SettledSwitch, StartChoice, SwitchPort};
 
 use crate::maintenance::dispatch::{self, DataOrigin, SavedDispatch, StartupDispatch};
 
-/// R44 for a start of the inactive runtime. Only the uncalled composer uses it.
+/// R44 for a start of the inactive runtime. No production path calls these.
 impl super::NativeRuntime {
     /// Whether building over `data` upgrades an existing database. Ask before
     /// the build, which applies the upgrade.
@@ -35,6 +35,67 @@ impl super::NativeRuntime {
         upgraded: bool,
         requested: Option<bool>,
     ) -> store::Result<StartupDispatch> {
+        let (saved, startup) = self.decide_dispatch(upgraded, requested).await?;
+        if requested.is_some() {
+            saved.save(startup.enabled).await?;
+        } else {
+            saved.save_for_start(startup.enabled).await?;
+        }
+        Ok(startup)
+    }
+
+    /// The composed form of [`Self::start_dispatch`]: the same decision, saved
+    /// by the one switch writer under a ticket of the caller's `controls`. A
+    /// fresh `on` loses to a Stop admitted before it enters storage and is then
+    /// not saved, also with `Ok`: the caller looks at its stop before it lets
+    /// anything be given out. An owed `off` is still saved before the cut. A
+    /// save with no answer at the cut is an error, and the owner keeps it for
+    /// its stop. Once per runtime.
+    pub async fn serve_dispatch(
+        &self,
+        controls: Arc<Controls>,
+        upgraded: bool,
+        requested: Option<bool>,
+    ) -> store::Result<StartupDispatch> {
+        let (_, startup) = self.decide_dispatch(upgraded, requested).await?;
+        let initial = if startup.enabled {
+            Setting::On
+        } else {
+            Setting::Off
+        };
+        let choice = if requested.is_some() {
+            StartChoice::Explicit
+        } else {
+            StartChoice::Automatic
+        };
+        let policy = AdmissionPolicy::new();
+        match self
+            .inner
+            .install_switch(controls, policy, initial, choice, Activation::Composer)
+            .await?
+        {
+            Installed::Serving(writer) => {
+                assert!(
+                    self.inner.switch.set(writer).is_ok(),
+                    "a runtime is served once"
+                );
+                Ok(startup)
+            }
+            Installed::Failed(error) => Err(error),
+            Installed::Outstanding(save) => {
+                self.inner.keep_outstanding_save(save);
+                Err(StoreError::Backend(Error::other(
+                    "the start's dispatch save had no answer at the drain deadline",
+                )))
+            }
+        }
+    }
+
+    async fn decide_dispatch(
+        &self,
+        upgraded: bool,
+        requested: Option<bool>,
+    ) -> store::Result<(SavedDispatchStore, StartupDispatch)> {
         let saved = self
             .inner
             .storage
@@ -52,12 +113,7 @@ impl super::NativeRuntime {
             upgraded,
             requested,
         );
-        if requested.is_some() {
-            saved.save(startup.enabled).await?;
-        } else {
-            saved.save_for_start(startup.enabled).await?;
-        }
-        Ok(startup)
+        Ok((saved, startup))
     }
 }
 

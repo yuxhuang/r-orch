@@ -936,6 +936,7 @@ struct Hooks {
     unsealed: AtomicBool,
     /// At each seal that ran: the phase, and whether `Accepted` was decided.
     seals: Mutex<Vec<(Phase, bool)>>,
+    before_save: Mutex<Option<Pause>>,
     before_install: Mutex<Option<Pause>>,
     /// Between the activation and the use of the READY permit.
     before_ready: Mutex<Option<Pause>>,
@@ -1184,12 +1185,18 @@ where
     // Ahead of the startup save, which a Stop has to be able to cut off.
     control.hold_seal(composition.owner());
     control.reached("the saved dispatch state");
+    #[cfg(test)]
+    Hooks::pause(&control.hooks.before_save, None).await;
     control.look(&mut signals);
-    let dispatch = if control.step(|_, seen| seen.fresh()) {
+    // A begun start can still owe Off after Stop. The storage ticket decides
+    // whether this decision can enter, including a fresh On that lost to T0.
+    let dispatch = if control.step(|_, seen| !seen.lost() && !seen.past_cut()) {
         control
             .watched(
                 &mut signals,
-                composition.owner().start_dispatch(upgraded, requested),
+                composition
+                    .owner()
+                    .serve_dispatch(control.controls.clone(), upgraded, requested),
             )
             .await
             .map_err(|error| Error::other(format!("the saved dispatch state: {error}")))
@@ -4276,7 +4283,10 @@ mod tests {
         fixture
     }
 
-    /// A start with `--dispatch on` that pauses once its save has answered,
+    /// The start's error for a save with no answer at the drain deadline.
+    const NO_ANSWER: &str = "had no answer at the drain deadline";
+
+    /// A start with `--dispatch` that pauses once its save has answered,
     /// before anything is installed.
     struct Saving {
         startup: Startup,
@@ -4287,7 +4297,7 @@ mod tests {
 
     /// `build` leaves whatever the save then has to wait for. `sealed` false
     /// keeps the runtime's seal out of the Stop.
-    fn saving<B, F>(fixture: &Fixture, sealed: bool, build: B) -> Saving
+    fn saving<B, F>(fixture: &Fixture, dispatch: bool, sealed: bool, build: B) -> Saving
     where
         B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
         F: Future<Output = Result<NativeRuntime>> + Send + 'static,
@@ -4298,7 +4308,7 @@ mod tests {
         let (resume, resumed) = oneshot::channel();
         *control.hooks.before_install.lock().expect("install hook") = Some((arrive, resumed));
         let mut front = fixture.front();
-        front.dispatch = Some(true);
+        front.dispatch = Some(dispatch);
         let published = Arc::new(AtomicUsize::new(0));
         let count = published.clone();
         let publish = move |_: StartupDispatch| {
@@ -4327,11 +4337,12 @@ mod tests {
     /// lets it end.
     fn saving_behind_a_write(
         fixture: &Fixture,
+        dispatch: bool,
         sealed: bool,
     ) -> (Saving, std::sync::mpsc::Sender<()>) {
         let (held, end_write) = held_write();
         let project = fixture.project.clone();
-        let saving = saving(fixture, sealed, move |data| async move {
+        let saving = saving(fixture, dispatch, sealed, move |data| async move {
             let owner = build(project, data, false).await?;
             until_entered(owner.write(caller(), held.work), held.entered).await;
             Ok(owner)
@@ -4340,10 +4351,8 @@ mod tests {
     }
 
     /// The supervisor is at its startup save. The wait after the stage gives
-    /// the save time to reach the writer, and nothing observes that it did, so
-    /// no proof claims a queued save. That the save was begun before Stop shows
-    /// in each start's error: a Stop seen first answers "before saving
-    /// dispatch".
+    /// the save time to reach the writer. This helper observes the stage,
+    /// without claiming that a save has queued or entered.
     async fn save_reached(control: &StopControl) {
         within(async {
             while *control.stage.lock().expect("stop stage") != "the saved dispatch state" {
@@ -4404,39 +4413,26 @@ mod tests {
     }
 
     /// R139: a startup save begun before Stop, which cannot run before the cut
-    /// 10 s after T0, is refused. Behind an entered write, the control is a
-    /// start whose Stop does not reach the runtime: it saves the row after the
-    /// same wait, and its preparation gate then refuses.
+    /// 10 s after T0, is refused. Behind an entered write its ticket refuses
+    /// it, also in a start whose Stop does not reach the runtime, where
+    /// storage has no cutoff of its own.
     #[tokio::test]
     async fn a_startup_save_begun_before_stop_is_refused_after_the_cut() {
-        for (sealed, stored, reason, stage) in [
-            (
-                true,
-                "off:1",
-                "SQLite writer is closed",
-                "the saved dispatch state",
-            ),
-            (
-                false,
-                "on:2",
-                "before transport preparation",
-                "peer transport preparation",
-            ),
-        ] {
+        for sealed in [true, false] {
             let fixture = saved_off().await;
             let legacy_before = fixture.legacy_lock();
-            let (saving, end_write) = saving_behind_a_write(&fixture, sealed);
+            let (saving, end_write) = saving_behind_a_write(&fixture, true, sealed);
             save_reached(&saving.startup.control).await;
             let admitted = Instant::now();
             saving.startup.request_stop(admitted);
             sleep_until(admitted + PAST_CUT).await;
             fixture.assert_both_held(&legacy_before).await;
             end_write.send(()).expect("the write is still held");
-            let (mut startup, error) = refused_start(saving, stage).await;
-            assert!(error.contains(reason), "sealed {sealed}: {error}");
+            let (mut startup, error) = refused_start(saving, "the saved dispatch state").await;
+            assert!(error.contains(NO_ANSWER), "sealed {sealed}: {error}");
             assert_clean(within(startup.wait_stopped()).await);
             fixture.released().await;
-            assert_eq!(saved_row(&fixture).as_deref(), Some(stored));
+            assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
             assert!(
                 !fixture
                     .status()
@@ -4452,7 +4448,7 @@ mod tests {
         let fixture = saved_off().await;
         let project = fixture.project.clone();
         let (keep, kept_lock) = oneshot::channel();
-        let saving = saving(&fixture, true, move |data| async move {
+        let saving = saving(&fixture, true, true, move |data| async move {
             let owner = build(project, data.clone(), false).await?;
             assert!(
                 keep.send(foreign_write_lock(data).await).is_ok(),
@@ -4466,7 +4462,12 @@ mod tests {
         saving.startup.request_stop(admitted);
         sleep_until(admitted + PAST_CUT).await;
         let (mut startup, error) = refused_start(saving, "the saved dispatch state").await;
-        assert!(error.contains("SQLite writer is closed"), "{error}");
+        // Storage gives the save up at the same instant as the start stops
+        // waiting for it, and either answer may be read first.
+        assert!(
+            error.contains(NO_ANSWER) || error.contains("SQLite writer is closed"),
+            "{error}"
+        );
         end_lock.send(()).expect("the foreign lock is still held");
         holder.join().expect("the foreign writer ends");
         assert_clean(within(startup.wait_stopped()).await);
@@ -4474,33 +4475,114 @@ mod tests {
         assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
     }
 
-    /// R139: a save that settles before the cut is kept. The start still
-    /// prepares no transport and publishes no READY.
+    /// R139: of the saves that could run before the cut, the owed `off` is
+    /// still made and kept, and the fresh `on` loses to Stop and is not. Either
+    /// start prepares no transport and publishes no READY.
     #[tokio::test]
     async fn a_startup_save_that_settles_before_the_cut_is_kept() {
-        let fixture = saved_off().await;
-        let (saving, end_write) = saving_behind_a_write(&fixture, true);
-        save_reached(&saving.startup.control).await;
-        saving.startup.request_stop(Instant::now());
-        end_write.send(()).expect("the write is still held");
-        // The preparation gate is reached after Stop, and refuses.
-        let (mut startup, error) = refused_start(saving, "peer transport preparation").await;
-        assert!(error.contains("before transport preparation"), "{error}");
+        for (dispatch, stored) in [(false, "off:2"), (true, "off:1")] {
+            let fixture = Fixture::with_legacy_lock_file();
+            dispatch_start(&fixture, caller(), Some(!dispatch))
+                .await
+                .expect("an earlier start");
+            let (saving, end_write) = saving_behind_a_write(&fixture, dispatch, true);
+            save_reached(&saving.startup.control).await;
+            saving.startup.request_stop(Instant::now());
+            end_write.send(()).expect("the write is still held");
+            // The preparation gate is reached after Stop, and refuses.
+            let (mut startup, error) = refused_start(saving, "peer transport preparation").await;
+            assert!(error.contains("before transport preparation"), "{error}");
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            assert_eq!(saved_row(&fixture).as_deref(), Some(stored));
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_before_the_startup_save_still_allows_owed_off() {
+        let fixture = Fixture::with_legacy_lock_file();
+        dispatch_start(&fixture, caller(), Some(true))
+            .await
+            .expect("seed a saved On");
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new());
+        let (arrived, paused) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *control.hooks.before_save.lock().expect("save hook") = Some((arrived, resumed));
+        let mut front = fixture.front();
+        front.dispatch = Some(false);
+        let mut startup = Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("Stop won before READY"),
+            move |data| build(project, data, false),
+        );
+        within(paused)
+            .await
+            .expect("paused before the startup decision");
+        startup.request_stop(Instant::now());
+        resume.send(()).expect("allow the startup decision");
+        let error = within(startup.wait_ready()).await.expect_err("Stop won");
+        assert!(error.to_string().contains("before transport preparation"));
         assert_clean(within(startup.wait_stopped()).await);
         fixture.released().await;
-        assert_eq!(saved_row(&fixture).as_deref(), Some("on:2"));
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:2"));
+    }
+
+    #[tokio::test]
+    async fn only_composer_activation_opens_the_latch_after_install() {
+        for stop_first in [true, false] {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let mut saving = saving(&fixture, true, true, move |data| {
+                build(project, data, false)
+            });
+            assert!(
+                within(saving.answered)
+                    .await
+                    .expect("pre-install pause")
+                    .is_some()
+            );
+            assert_eq!(saved_row(&fixture).as_deref(), Some("on:1"));
+            let control = saving.startup.control.clone();
+            let latch = || control.book_step(|_, book, seen| book.sample(seen).dispatch_on);
+            assert!(!latch(), "the save alone must leave the latch closed");
+            if stop_first {
+                saving.startup.request_stop(Instant::now());
+            }
+            saving.resume.send(()).expect("resume installation");
+            let ready = within(saving.startup.wait_ready()).await;
+            if stop_first {
+                ready.expect_err("Stop won before install");
+                assert!(!latch());
+            } else {
+                ready.expect("installation and activation finished");
+                assert!(latch());
+                saving.startup.request_stop(Instant::now());
+                assert!(!latch());
+            }
+            assert_eq!(
+                saving.published.load(Ordering::SeqCst),
+                usize::from(!stop_first)
+            );
+            assert_clean(within(saving.startup.wait_stopped()).await);
+            fixture.released().await;
+        }
     }
 
     /// R139: a Stop whose startup save has not answered, behind a write that
     /// has not ended, answers its caller at the bound. Both locks stay until
-    /// that write ends, and the save is then refused. The write held here was
+    /// that write ends, and the save is refused. The write held here was
     /// entered before the save was begun: nothing here holds the save's own
     /// callback or COMMIT, or observes that the save was queued before Stop.
     #[tokio::test]
     async fn a_startup_save_unanswered_behind_an_entered_write_outlives_the_reply_not_the_locks() {
         let fixture = saved_off().await;
         let legacy_before = fixture.legacy_lock();
-        let (mut saving, end_write) = saving_behind_a_write(&fixture, true);
+        let (mut saving, end_write) = saving_behind_a_write(&fixture, true, true);
         save_reached(&saving.startup.control).await;
 
         let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
@@ -4521,7 +4603,7 @@ mod tests {
 
         end_write.send(()).expect("the write is still held");
         let (_startup, error) = refused_start(saving, "the saved dispatch state").await;
-        assert!(error.contains("SQLite writer is closed"), "{error}");
+        assert!(error.contains(NO_ANSWER), "{error}");
         fixture.released().await;
         assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
     }

@@ -56,7 +56,7 @@ use orch_infra::{
 use crate::{
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
     events::{EventBus, EventSubscription},
-    joined_controls::{SetRefusal, Setting},
+    joined_controls::{BookLines, SetRefusal, Setting},
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
     scheduler::metrics::TickSample,
 };
@@ -193,6 +193,8 @@ pub(crate) struct Inactive {
     timers: timers::Timers,
     /// The switch writer of `dispatch.set`, once something starts one.
     switch: std::sync::OnceLock<switch_writer::SwitchWriter>,
+    /// A start's save with no known end, for which no writer serves.
+    outstanding_save: Mutex<Option<Box<switch_writer::OutstandingSave>>>,
     deletion_exclusion: DeletionExclusion,
     clock: Arc<dyn Clock>,
     backup_failure: Arc<Mutex<Option<BackupToolFailure>>>,
@@ -462,12 +464,58 @@ impl Inactive {
 
     /// Unresolved saved-switch work makes the stop incomplete.
     fn count_switch(&self, mut shutdown: NativeShutdown) -> NativeShutdown {
-        let owed = self
-            .switch
-            .get()
-            .map_or(0, switch_writer::SwitchWriter::incomplete);
-        shutdown.failed += owed;
+        shutdown.failed += self.switch_lines().map_or(0, switch_writer::unresolved);
         shutdown
+    }
+
+    /// The stop lines of the saved switch, or `None` where no start's save was
+    /// ever given to a writer.
+    fn switch_lines(&self) -> Option<BookLines> {
+        if let Some(writer) = self.switch.get() {
+            return Some(writer.lines());
+        }
+        self.outstanding_save
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|save| save.lines())
+    }
+
+    /// Start the one switch writer over `controls`, which the claim routes ask
+    /// from here on. It answers once the start's own save has ended, or at the
+    /// cut of a stop.
+    async fn install_switch(
+        &self,
+        controls: Arc<crate::joined_controls::Controls>,
+        policy: crate::scheduler::stored::AdmissionPolicy,
+        initial: Setting,
+        choice: switch_writer::StartChoice,
+        activation: switch_writer::Activation,
+    ) -> orch_core::store::Result<switch_writer::Installed> {
+        let port =
+            saved_dispatch::SavedRow::bind(self.storage.clone(), self.caller.clone(), policy)?;
+        let lifecycle = self.lifecycle.clone();
+        let gate: switch_writer::ClaimGate = Arc::new(move || {
+            let lifecycle = lifecycle.clone();
+            Box::pin(async move { lifecycle.switch_gate().await })
+        });
+        self.lifecycle.ask_controls(controls.clone());
+        Ok(switch_writer::SwitchWriter::install(
+            controls,
+            Arc::new(port),
+            gate,
+            initial,
+            choice,
+            activation,
+        )
+        .await)
+    }
+
+    fn keep_outstanding_save(&self, save: Box<switch_writer::OutstandingSave>) {
+        *self
+            .outstanding_save
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(save);
     }
 
     fn spawn_drain(self: &Arc<Self>) -> JoinHandle<Report> {
@@ -828,18 +876,16 @@ impl NativeRuntime {
         initial: Setting,
         choice: switch_writer::StartChoice,
     ) -> std::result::Result<Self, ServeFailure> {
-        let port =
-            saved_dispatch::SavedRow::bind(inner.storage.clone(), inner.caller.clone(), policy)
-                .map_err(ServeFailure::Failed)?;
-        let lifecycle = inner.lifecycle.clone();
-        let gate: switch_writer::ClaimGate = Arc::new(move || {
-            let lifecycle = lifecycle.clone();
-            Box::pin(async move { lifecycle.switch_gate().await })
-        });
-        inner.lifecycle.ask_controls(controls.clone());
-        let installed =
-            switch_writer::SwitchWriter::install(controls, Arc::new(port), gate, initial, choice)
-                .await;
+        let installed = inner
+            .install_switch(
+                controls,
+                policy,
+                initial,
+                choice,
+                switch_writer::Activation::Standalone,
+            )
+            .await
+            .map_err(ServeFailure::Failed)?;
         let writer = match installed {
             switch_writer::Installed::Serving(writer) => writer,
             switch_writer::Installed::Failed(error) => return Err(ServeFailure::Failed(error)),
@@ -2172,6 +2218,7 @@ async fn build_gated(
         authority,
         timers,
         switch: Default::default(),
+        outstanding_save: Default::default(),
         deletion_exclusion: DeletionExclusion::default(),
         clock,
         backup_failure: Default::default(),
@@ -5181,6 +5228,7 @@ mod served_switch_tests {
             Arc::new(move || Box::pin(writer_gate.clone().lock_owned())),
             Setting::On,
             switch_writer::StartChoice::Automatic,
+            switch_writer::Activation::Standalone,
         )
         .await
         else {
