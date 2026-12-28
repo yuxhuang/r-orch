@@ -277,6 +277,9 @@ async fn close_fixture_with_faults() -> (
             let mut task = orch_core::test_support::make_task();
             task.id = "t".into();
             task.status = orch_domain::TaskStatus::InProgress;
+            // A claim sets the task's count and the run's attempt together,
+            // and the closing transaction compares them.
+            task.attempts = 1;
             let task = u.create(Entity::Task(Box::new(task)))?;
             let mut run = orch_core::test_support::make_run();
             run.id = "r".into();
@@ -1471,6 +1474,18 @@ async fn terminal_proof_instance_and_review_policy_are_fenced() {
     let data = storage.synthetic_data().unwrap();
     let issuer = storage.install_peer_authority(&data).unwrap();
     let link = issuer.link(&r.alias).unwrap();
+    // A result closes only a bound row, so bind before any Terminal proof.
+    link.challenge(peer_request(&session, &r.lease, PeerAction::Reserve))
+        .expect("challenge the original execution")
+        .confirm()
+        .expect("confirm the original execution");
+    let (current, original) = (session.clone(), r.clone());
+    storage
+        .transaction(owner(), Lane::Entities, move |u| {
+            u.bind_peer(&current, &original, &peer_v2())
+        })
+        .await
+        .expect("bind the original execution");
     let confirmation = |outcome| {
         link.challenge(peer_request(&session, &r.lease, PeerAction::Terminal))
             .unwrap()

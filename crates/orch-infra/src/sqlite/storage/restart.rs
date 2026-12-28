@@ -245,8 +245,19 @@ struct Pending {
     link: u64,
     request: PeerTransition,
     started: u64,
+    /// What the producer had already waited when this challenge started.
+    carried: u64,
     confirmed: bool,
     outcome: Option<Arc<RemoteOutcome>>,
+}
+
+/// A proof lives for less than 5,000 ms in all. The producer's wait and the
+/// writer's own are added as durations: timestamps of the two clocks are never
+/// compared. A sum that overflows, or a clock behind its start, has expired.
+fn expired(carried: u64, started: u64, now: u64) -> bool {
+    now.checked_sub(started)
+        .and_then(|own| own.checked_add(carried))
+        .is_none_or(|age| age >= 5000)
 }
 
 pub(super) struct PeerState {
@@ -378,8 +389,18 @@ impl PeerLink for PeerLinkHandle {
     /// owns nonce generation/response validation and all network I/O. One key's
     /// next challenge supersedes its previous one, with at most 1024 per link.
     fn challenge(&self, request: PeerTransition) -> store::Result<Box<dyn PeerChallenge>> {
+        self.challenge_aged(request, &mut || Some(0))
+    }
+
+    fn challenge_aged(
+        &self,
+        request: PeerTransition,
+        age: &mut dyn FnMut() -> Option<u64>,
+    ) -> store::Result<Box<dyn PeerChallenge>> {
         let mut state = self.state.lock().map_err(|_| StoreError::StaleEpoch)?;
         let started = state.sample()?;
+        // Asked only now, so no wait falls between the two durations.
+        let carried = age().ok_or(StoreError::StaleEpoch)?;
         let alias = state
             .links
             .iter()
@@ -419,6 +440,7 @@ impl PeerLink for PeerLinkHandle {
             link: self.generation,
             request,
             started,
+            carried,
             confirmed: false,
             outcome: None,
         });
@@ -486,9 +508,7 @@ impl PeerChallengeHandle {
             .ok_or(StoreError::StaleEpoch)?;
         if pending.confirmed
             || (pending.request.action == PeerAction::Terminal) != outcome.is_some()
-            || now
-                .checked_sub(pending.started)
-                .is_none_or(|age| age >= 5000)
+            || expired(pending.carried, pending.started, now)
         {
             return Err(StoreError::StaleEpoch);
         }
@@ -608,9 +628,7 @@ pub(super) fn verified<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
         .links
         .iter()
         .any(|(_, generation)| *generation == pending.link)
-        || now
-            .checked_sub(pending.started)
-            .is_none_or(|age| age >= 5000)
+        || expired(pending.carried, pending.started, now)
     {
         return Err(StoreError::StaleEpoch);
     }
@@ -642,11 +660,7 @@ pub(super) fn verified<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
     }
     // Native entity decoding may read large stored fields. Recheck immediately
     // before mutation so that work cannot extend the original challenge window.
-    if state
-        .sample()?
-        .checked_sub(pending.started)
-        .is_none_or(|age| age >= 5000)
-    {
+    if expired(pending.carried, pending.started, state.sample()?) {
         return Err(StoreError::StaleEpoch);
     }
     let result = operation(access, task.status);
@@ -662,5 +676,31 @@ impl PeerState {
     }
     pub(super) fn fail_sample_for_test(&mut self, fail: bool) {
         self.fail_sample = fail;
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::expired;
+
+    #[test]
+    fn v17_a_carried_age_counts_against_the_one_5000_ms_bound() {
+        for (carried, started, now, over) in [
+            (0, 100, 5099, false),
+            (0, 100, 5100, true),
+            (4999, 100, 100, false),
+            (4999, 100, 101, true),
+            (4000, 100, 1099, false),
+            (4000, 100, 1100, true),
+            (5000, 100, 100, true),
+            (u64::MAX, 100, 101, true),
+            (0, 101, 100, true),
+        ] {
+            assert_eq!(
+                expired(carried, started, now),
+                over,
+                "{carried} {started} {now}"
+            );
+        }
     }
 }

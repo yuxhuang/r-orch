@@ -1758,6 +1758,18 @@ fn succeeded() -> RemoteOutcome {
     }
 }
 
+/// A worker's result closes only a bound row.
+async fn bind(f: &Fixture, reservation: &PeerReservation) {
+    let bound = f
+        .runs
+        .bind(reservation.clone())
+        .expect("admit the bind")
+        .wait()
+        .await
+        .expect("join the bind");
+    assert!(matches!(bound.as_ref(), Ok(Phase::Bound)), "{bound:?}");
+}
+
 async fn settle(
     f: &Fixture,
     reservation: &PeerReservation,
@@ -1836,6 +1848,7 @@ async fn unknown_hint_only_wrong_identity_stale_and_uncertain_close_leave_the_ro
     let phase = f.claim(f.input(&task, "run_a", "key-a")).await;
     let made = created(&phase);
     let reservation = made.reservation.clone();
+    bind(&f, &reservation).await;
     let record = finish_record(&reservation, false);
     let held = f.durable().await;
     assert_eq!(held.leases.len(), 1);
@@ -1899,6 +1912,7 @@ async fn a_known_committed_close_precedes_the_one_ack_and_retires_the_claim() {
     let task = f.seed("tsk_a", |_| {}).await;
     let phase = f.claim(f.input(&task, "run_a", "key-a")).await;
     let reservation = created(&phase).reservation.clone();
+    bind(&f, &reservation).await;
     let record = finish_record(&reservation, false);
     assert_eq!(
         runtime::test_support::retained(&f.runs, ALIAS, "run_a"),
@@ -1967,6 +1981,7 @@ async fn a_first_known_close_settles_once_and_a_refused_ack_cannot_undo_it() {
         let task = f.seed("tsk_a", |_| {}).await;
         let phase = f.claim(f.input(&task, "run_a", "key-a")).await;
         let reservation = created(&phase).reservation.clone();
+        bind(&f, &reservation).await;
         let record = finish_record(&reservation, false);
         hint(&f, "run_a").await;
         f.link.terminal.lock().unwrap().replace(succeeded());
@@ -2017,6 +2032,7 @@ async fn a_remote_finish_carrying_the_local_removal_flag_is_refused_and_leaves_t
     let task = f.seed("tsk_a", |_| {}).await;
     let phase = f.claim(f.input(&task, "run_a", "key-a")).await;
     let reservation = created(&phase).reservation.clone();
+    bind(&f, &reservation).await;
     let held = f.durable().await;
     hint(&f, "run_a").await;
     f.link.terminal.lock().unwrap().replace(succeeded());

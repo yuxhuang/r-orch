@@ -17,6 +17,7 @@ async fn delivered(outcome: RemoteOutcome, attempt: u32, max_attempts: u32) -> F
         .await;
     let phase = f.claim(f.input(&task, "run_a", "key-a")).await;
     let reservation = created(&phase).reservation.clone();
+    bind(&f, &reservation).await;
     let mut record = finish_record(&reservation, false);
     record.policy.attempt = attempt;
     record.policy.max_attempts = max_attempts;

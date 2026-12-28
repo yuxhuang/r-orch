@@ -127,6 +127,17 @@ pub trait PeerLink: Send + Sync {
     }
     /// Capture before sending Attach. Supersedes the same key's old challenge.
     fn challenge(&self, request: PeerTransition) -> super::super::Result<Box<dyn PeerChallenge>>;
+    /// `challenge` for a transition whose authorizing response the producer
+    /// already holds. `age` gives the milliseconds since it arrived, by the
+    /// producer's own clock. The issuer asks once its own clock has started and
+    /// adds the two durations against its one deadline. No age is no proof.
+    fn challenge_aged(
+        &self,
+        _request: PeerTransition,
+        _age: &mut dyn FnMut() -> Option<u64>,
+    ) -> super::super::Result<Box<dyn PeerChallenge>> {
+        Err(super::super::StoreError::StaleEpoch)
+    }
 }
 
 /// Only the trusted producer receives this opaque handle. Confirm after exact
