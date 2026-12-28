@@ -181,3 +181,7 @@ pub(in crate::sqlite::restore) fn read_layout(
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests;
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod s8_tests;

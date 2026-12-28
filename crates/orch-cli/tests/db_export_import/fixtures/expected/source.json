@@ -1,0 +1,97 @@
+{
+  "about": "Every row of a database seeded with seed/base.sql, written by hand. JSON null, integer and string are the SQLite storage classes; no column here holds REAL or BLOB.",
+  "tables": {
+    "schema_migrations": [
+      {"version": 1, "applied_at": 1000}, {"version": 2, "applied_at": 1000}, {"version": 3, "applied_at": 1000},
+      {"version": 4, "applied_at": 1000}, {"version": 5, "applied_at": 1000}, {"version": 6, "applied_at": 1000},
+      {"version": 7, "applied_at": 1000}, {"version": 8, "applied_at": 1000}, {"version": 9, "applied_at": 1000},
+      {"version": 10, "applied_at": 1000}, {"version": 11, "applied_at": 1000}, {"version": 12, "applied_at": 1000},
+      {"version": 13, "applied_at": 1000}
+    ],
+    "daemon_config": [
+      {"key": "lineage", "value": "0123456789abcdef0123456789abcdef", "revision": 1}
+    ],
+    "projects": [
+      {"project_id": "prj_s8fixture", "id": "prj_s8fixture", "name": "s8 invented project", "status": "active", "created_at": 0, "revision": 1}
+    ],
+    "project_sources": [
+      {"project_id": "prj_s8fixture", "adapter": "local", "location": "/synthetic/source project", "location_pinned_at": null, "default_branch": "main", "integration_mode": "per_goal", "project_integration_branch": "orch/integration", "landing": "merge", "repo_cap_bytes": 21474836480, "checked_at": null, "checked_result": null, "revision": 1}
+    ],
+    "blobs": [
+      {"project_id": "prj_s8fixture", "sha256": "fcee101ad59f25d73a324ef7ec41bb79f6f44cbc0ad1f938bead25f00aca0b97", "size": 28, "storage_location": "disk", "created_at": 100, "unreferenced_since": null},
+      {"project_id": "prj_s8fixture", "sha256": "5dce4d8d59c38a0ee3cbb2ccc297cece67221f95360b7d8e4ed50ae5f6a6aedf", "size": 8, "storage_location": "disk", "created_at": 101, "unreferenced_since": null},
+      {"project_id": "prj_s8fixture", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "size": 0, "storage_location": "disk", "created_at": 102, "unreferenced_since": null},
+      {"project_id": "prj_s8fixture", "sha256": "0e8d1512ac6863e655c7fad609d8324a931d0ddda1c5f9aff24e251e1c18b5e5", "size": 36, "storage_location": "disk", "created_at": 103, "unreferenced_since": null},
+      {"project_id": "prj_s8fixture", "sha256": "1f01bbc6d3550e6f1edd5a241299a5cea7eabaa790986900348852e4c791f532", "size": 34, "storage_location": "disk", "created_at": 104, "unreferenced_since": 300}
+    ],
+    "task_attachments": [
+      {"project_id": "prj_s8fixture", "task_id": "tsk_s8fix1", "name": "note.txt", "sha256": "fcee101ad59f25d73a324ef7ec41bb79f6f44cbc0ad1f938bead25f00aca0b97"},
+      {"project_id": "prj_s8fixture", "task_id": "tsk_s8fix1", "name": "raw.bin", "sha256": "5dce4d8d59c38a0ee3cbb2ccc297cece67221f95360b7d8e4ed50ae5f6a6aedf"},
+      {"project_id": "prj_s8fixture", "task_id": "tsk_s8fix1", "name": "empty", "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}
+    ],
+    "run_events": [
+      {"project_id": "prj_s8fixture", "run_id": "run_s8fix1", "seq": 1, "at": 11, "type": "agent.output", "payload": "{\"text\":\"one\"}"},
+      {"project_id": "prj_s8fixture", "run_id": "run_s8fix1", "seq": 2, "at": 12, "type": "agent.output", "payload": "[\"orch.event.blob.v1\",\"0e8d1512ac6863e655c7fad609d8324a931d0ddda1c5f9aff24e251e1c18b5e5\"]"}
+    ],
+    "run_event_gaps": [
+      {"project_id": "prj_s8fixture", "run_id": "run_s8fix1", "after_seq": 2, "dropped": 3}
+    ],
+    "results": [
+      {"project_id": "prj_s8fixture", "run_id": "run_s8fix1", "goal_id": null, "task_id": "tsk_s8fix1", "claimed_verdict": null, "verdict": "", "summary": "1", "base_sha": null, "head_sha": null, "tests_passed": 1, "tests_failed": 0, "created_at": 10},
+      {"project_id": "prj_s8fixture", "run_id": "run_s8fix2", "goal_id": "goal_s8fix1", "task_id": "tsk_s8fix1", "claimed_verdict": "passed", "verdict": null, "summary": "na\u00efve \u2713 \"quoted\"\nsecond line", "base_sha": "", "head_sha": null, "tests_passed": null, "tests_failed": null, "created_at": 11},
+      {"project_id": "prj_s8fixture", "run_id": "run_s8fix3", "goal_id": null, "task_id": "tsk_s8fix1", "claimed_verdict": null, "verdict": null, "summary": "a\u0000b", "base_sha": null, "head_sha": null, "tests_passed": 0, "tests_failed": 1, "created_at": 12}
+    ],
+    "intents": [
+      {"project_id": "prj_s8fixture", "id": 1, "worker_id": null, "run_id": "run_s8fix1", "kind": "process.stop", "payload": "{}", "created_at": 1, "done_at": null},
+      {"project_id": "prj_s8fixture", "id": 2, "worker_id": "local_worker", "run_id": "run_s8fix2", "kind": "process.stop", "payload": "{}", "created_at": 2, "done_at": null},
+      {"project_id": "prj_s8fixture", "id": 3, "worker_id": null, "run_id": "run_s8fix3", "kind": "process.stop", "payload": "{}", "created_at": 3, "done_at": 4},
+      {"project_id": "prj_s8fixture", "id": 4, "worker_id": null, "run_id": null, "kind": "workspace.remove", "payload": "{}", "created_at": 5, "done_at": null},
+      {"project_id": "", "id": 1, "worker_id": null, "run_id": null, "kind": "workspace.remove", "payload": "{}", "created_at": 6, "done_at": null}
+    ],
+    "request_keys": [
+      {"identity_id": "local_owner", "project_id": "prj_s8fixture", "run_id": "", "epoch": 0, "key": "1", "op": "s8.op", "req_sha256": "s8-request-hash-1", "state": "done", "result": "", "result_truncated": 0, "commit_seq": 1, "created_at": 1, "expires_at": 9223372036854775807},
+      {"identity_id": "local_worker", "project_id": "prj_s8fixture", "run_id": "run_s8fix1", "epoch": 1, "key": "s8-key", "op": "s8.op", "req_sha256": "s8-request-hash-2", "state": "in_flight", "result": null, "result_truncated": 0, "commit_seq": null, "created_at": 1, "expires_at": 2}
+    ],
+    "identities": [
+      {"id": "local_owner", "kind": "owner", "name": "Local owner", "enabled": 1, "confirmed_at": null, "created_at": 1000, "disabled_at": null, "revision": 1},
+      {"id": "local_worker", "kind": "worker", "name": "Local worker", "enabled": 1, "confirmed_at": null, "created_at": 1000, "disabled_at": null, "revision": 1},
+      {"id": "svc", "kind": "service", "name": "S8 service", "enabled": 1, "confirmed_at": null, "created_at": 0, "disabled_at": null, "revision": 1},
+      {"id": "off", "kind": "service", "name": "S8 disabled service", "enabled": 0, "confirmed_at": null, "created_at": 0, "disabled_at": 1, "revision": 2},
+      {"id": "wrk", "kind": "worker", "name": "S8 invented worker", "enabled": 1, "confirmed_at": 500, "created_at": 400, "disabled_at": null, "revision": 3}
+    ],
+    "identity_tokens": [
+      {"id": "tkn_kept", "identity_id": "svc", "token_sha256": "s8-hash-kept", "allows_destructive": 1, "label": "ci", "created_at": 0, "expires_at": 42, "revoked_at": null, "last_used_at": 41},
+      {"id": "tkn_later", "identity_id": "local_worker", "token_sha256": "s8-hash-later", "allows_destructive": 0, "label": null, "created_at": 0, "expires_at": null, "revoked_at": null, "last_used_at": null},
+      {"id": "tkn_empty", "identity_id": "wrk", "token_sha256": "s8-hash-empty", "allows_destructive": 0, "label": "", "created_at": 0, "expires_at": null, "revoked_at": null, "last_used_at": null},
+      {"id": "tkn_revoked", "identity_id": "svc", "token_sha256": "s8-hash-revoked", "allows_destructive": 0, "label": null, "created_at": 0, "expires_at": null, "revoked_at": 7, "last_used_at": null},
+      {"id": "tkn_of_off", "identity_id": "off", "token_sha256": "s8-hash-off", "allows_destructive": 0, "label": null, "created_at": 0, "expires_at": null, "revoked_at": null, "last_used_at": null}
+    ],
+    "attention": [
+      {"id": "7", "project_id": "prj_s8fixture", "kind": "dispatch_off", "subject_kind": "project", "subject_id": "prj_s8fixture", "severity": "warning", "title": "S8 invented item", "detail": null, "author_kind": "daemon", "author_run_id": null, "opened_at": 100, "acked_at": null, "acked_by": null, "resolved_at": 200, "resolved_by": "local_owner", "resolved_reason": "s8 resolved", "revision": 2, "facts_json": "{}"}
+    ],
+    "counters": [
+      {"project_id": "prj_s8fixture", "name": "attention:id", "value": 7},
+      {"project_id": "prj_s8fixture", "name": "s8:max", "value": 9223372036854775807},
+      {"project_id": "prj_s8fixture", "name": "s8:zero", "value": 0}
+    ],
+    "import_manifest": [
+      {"project_id": "prj_s8fixture", "entity": "task", "entity_id": "tsk_s8fix1", "source_sha256": "fcee101ad59f25d73a324ef7ec41bb79f6f44cbc0ad1f938bead25f00aca0b97", "imported_at": 20}
+    ]
+  },
+  "empty_tables": [
+    "agents", "context_entries", "entity_blob_refs", "entity_details", "goals", "leases", "maintenance_jobs",
+    "messages", "outbound_message_identity", "peer_reservations", "project_config", "restart_bindings",
+    "restart_head", "restart_sessions", "retry_blob_refs", "retry_queue", "runs", "sqlite_sequence",
+    "task_blob_refs", "task_dependencies", "task_details", "task_epochs", "task_labels", "task_scopes",
+    "tasks", "team_members", "team_tasks", "teams", "templates"
+  ],
+  "overlays": {
+    "schema13": {"maintenance_jobs": [
+      {"project_id": "prj_s8fixture", "job": "leases.expire", "lineage": "0123456789abcdef0123456789abcdef", "due_at": 5000, "submission": 1, "step": "complete", "pass_due": 4000, "task_id": null, "run_id": null, "agent_id": null, "epoch": null, "effect": null, "finding": null, "at": 4500}
+    ]},
+    "directory-present": {"daemon_config": [{"key": "project-directory", "value": "/synthetic/source project", "revision": 4}]},
+    "generation-present": {"daemon_config": [{"key": "generation", "value": "synthetic-generation", "revision": 5}]},
+    "dispatch-on": {"daemon_config": [{"key": "dispatch", "value": "on", "revision": 7}]},
+    "dispatch-off": {"daemon_config": [{"key": "dispatch", "value": "off", "revision": 3}]}
+  }
+}
