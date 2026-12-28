@@ -4,6 +4,12 @@ use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 
+#[allow(
+    dead_code,
+    reason = "final-object reconciliation is inactive until issue 135 integration"
+)]
+mod orphans;
+
 mod temporaries;
 pub use temporaries::TemporarySweep;
 

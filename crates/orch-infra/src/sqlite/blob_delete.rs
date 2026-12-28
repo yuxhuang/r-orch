@@ -19,6 +19,12 @@
 )]
 pub(super) mod sweep;
 
+#[allow(
+    dead_code,
+    reason = "final-object reconciliation is inactive until issue 135 integration"
+)]
+mod orphans;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use orch_core::store::blob::BlobStore;
