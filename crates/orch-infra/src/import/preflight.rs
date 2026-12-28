@@ -1389,7 +1389,7 @@ async fn prepare_inner(
         let check::CheckedSources {
             mut storage_admission,
             mut legacy_pins,
-            report,
+            mut report,
             templates,
             events,
             attachments,
@@ -1401,6 +1401,24 @@ async fn prepare_inner(
             state_hold,
             config_hold,
         } = check::run_on(&orch, &options, probe.as_ref())?;
+        // Completion names the project's catalogue row from this setting and
+        // refuses a blank one: say so before anything is written.
+        let blank_name = config.rows.iter().any(|row| {
+            row.key == "project.name"
+                && serde_json::from_str::<String>(&row.value)
+                    .is_ok_and(|name| name.trim().is_empty())
+        });
+        if blank_name {
+            report.refusals.push(Finding {
+                path: "config.yml".into(),
+                rule: "project_name",
+                limit: None,
+                observed: None,
+                detail: "project.name is blank; 1.1 needs a name to register the project".into(),
+                mechanism: None,
+                phase: None,
+            });
+        }
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
         digest.update(b"orch confined Task inventory v1");

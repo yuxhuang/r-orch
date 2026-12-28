@@ -3660,6 +3660,7 @@ mod state_tests {
             "project_config",
             "import_manifest",
             "daemon_config",
+            "projects",
         ] {
             let query = if omit_lineage && table == "daemon_config" {
                 "SELECT * FROM daemon_config WHERE key != 'lineage'".to_owned()
@@ -3747,6 +3748,79 @@ mod state_tests {
         connection
             .execute_batch("DROP TRIGGER change_binding")
             .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER change_catalogue AFTER INSERT ON daemon_config
+                 WHEN NEW.key LIKE 'import-complete:%' BEGIN
+                     UPDATE projects SET name='invented wrong';
+                 END",
+            )
+            .expect("the catalogue fault trigger");
+        let failed = storage
+            .finish_import(caller(), input())
+            .await
+            .expect("a storage answer");
+        assert!(
+            failed
+                .result
+                .expect_err("a changed catalogue row is refused")
+                .to_string()
+                .contains("project registration check failed")
+        );
+        assert_eq!(before, dump(&data));
+        connection
+            .execute_batch("DROP TRIGGER change_catalogue")
+            .expect("the fault trigger is dropped");
+        // The completion names the row from the stored setting, which must be
+        // a non-blank string. Written through the port: a raw edit is damage.
+        let rename = async |value: &'static str| {
+            storage
+                .retained_write(caller(), store::Lane::Entities, None)
+                .attempt_unit(Box::new(move |unit| {
+                    let row = unit
+                        .get(EntityKind::Config, "project.name")?
+                        .expect("the imported setting");
+                    let setting = Entity::Config(store::ConfigEntry {
+                        key: "project.name".into(),
+                        value: value.into(),
+                    });
+                    unit.update(setting, row.revision)?;
+                    Ok(())
+                }))
+                .await
+                .expect("a storage answer")
+                .result
+                .expect("the setting is stored");
+        };
+        for invalid in ["7", r#""  ""#] {
+            rename(invalid).await;
+            let unnamed = dump(&data);
+            let failed = storage
+                .finish_import(caller(), input())
+                .await
+                .expect("a storage answer");
+            let refused = failed.result.expect_err("an unusable name").to_string();
+            assert!(refused.contains("requires a project name"), "{refused}");
+            assert_eq!(unnamed, dump(&data));
+        }
+        rename(r#""my-project""#).await;
+        let before = dump(&data);
+        // A row already there is never replaced.
+        connection
+            .execute_batch(
+                "INSERT INTO projects VALUES('synthetic','synthetic','invented prior','active',0,7)",
+            )
+            .expect("an invented prior row");
+        let occupied = dump(&data);
+        let failed = storage
+            .finish_import(caller(), input())
+            .await
+            .expect("a storage answer");
+        assert!(failed.result.is_err());
+        assert_eq!(occupied, dump(&data), "the prior row must stand unchanged");
+        connection
+            .execute_batch("DELETE FROM projects")
+            .expect("the prior row is removed");
         connection.execute_batch("CREATE TRIGGER amplify_complete AFTER INSERT ON import_manifest WHEN NEW.entity='legacy_file_v1' BEGIN INSERT INTO daemon_config(key,value,revision) WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001) SELECT 'completion-amplify:'||i,'0',1 FROM n; END").unwrap();
         let failed = storage.finish_import(caller(), input()).await.unwrap();
         assert!(
@@ -3835,6 +3909,14 @@ mod state_tests {
             )
             .expect("read both rows from the completed import");
         assert_eq!(pair, ("off".into(), 1, "import".into(), 1));
+        let registered: String = connection
+            .query_row(
+                "SELECT group_concat(project_id||'|'||id||'|'||name||'|'||status||'|'||revision) FROM projects",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the catalogue row");
+        assert_eq!(registered, "synthetic|synthetic|my-project|active|1");
         drop(connection);
         storage.close().await.unwrap();
         let (complete, files) = crate::import::completion::read_completion(
@@ -6572,6 +6654,16 @@ impl SqliteStorage {
                     "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",
                     (crate::sqlite::init::PROJECT_DIRECTORY, &source),
                 )?;
+                // Backup and restore bind the database to this row. Same shape as
+                // SQLite init, named by the imported setting; never replaced.
+                let name = match unit.import_get(EntityKind::Config,"project.name")?.map(|row| row.entity) {
+                    Some(Entity::Config(row)) => serde_json::from_str::<String>(&row.value).ok(),
+                    _ => None,
+                }.filter(|name| !name.trim().is_empty()).ok_or_else(|| backend("completion requires a project name"))?;
+                unit.tx.execute(
+                    "INSERT INTO projects(project_id,id,name,status,created_at,revision) VALUES(?1,?1,?2,'active',?3,1)",
+                    params![project, name, unit.now],
+                )?;
                 unit.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",params![crate::import::completion::ImportComplete::key(&project),serde_json::to_string(&complete).map_err(|_|backend("invalid completion"))?])?;
                 if unit.tx.execute("DELETE FROM daemon_config WHERE key=?1",[key])? != 1 { return Err(backend("unfinished marker disappeared").into()); }
                 super::save_dispatch_off(unit.tx, Some("import"))?;
@@ -6592,6 +6684,14 @@ impl SqliteStorage {
                 )?;
                 if !bound {
                     return Err(backend("import completion project directory check failed").into());
+                }
+                let registered: bool = unit.tx.compiled_row(
+                    "SELECT (SELECT count(*) FROM projects)=1 AND EXISTS(SELECT 1 FROM projects WHERE project_id=?1 AND id=?1 AND name=?2 AND status='active' AND created_at=?3 AND revision=1)",
+                    params![project, name, unit.now],
+                    |row| row.get(0),
+                )?;
+                if !registered {
+                    return Err(backend("import completion project registration check failed").into());
                 }
                 // R119: every run this invocation names stands recorded.
                 for change in state.changes.iter().filter(|change| change.stated) {
