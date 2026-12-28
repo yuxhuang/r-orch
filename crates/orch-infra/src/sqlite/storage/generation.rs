@@ -636,6 +636,7 @@ mod restore_lifecycle {
                 replaced_database: 0,
                 backup: 0,
             },
+            project_directory: None,
         };
         let staged = stage(data, &pre, 1_767_225_600_000).expect("stage the synthetic backup");
         let digest = BlobHash::of(&manifest_bytes).to_string();
