@@ -26,8 +26,8 @@ pub use assembly::{
     CancelTask, NativeCompletion, NativeDispatch, NativeDispatchError, NativeEvents,
     NativeFacade as NativePeerOwner, NativeJob, NativeReadError, NativeRemoteDispatch,
     NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown, NativeStop,
-    NativeStopError, PrunePreview, PrunePreviewError, PruneSession, SnapshotWork, TaskCancelled,
-    preview_event_prune,
+    NativeStopError, PrunePreview, PrunePreviewError, PruneSession, SnapshotWork, StartupReceipt,
+    StartupSaveError, StopPart, StopReporter, TaskCancelled, preview_event_prune,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 
