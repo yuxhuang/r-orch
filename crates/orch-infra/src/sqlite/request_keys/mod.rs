@@ -1,6 +1,7 @@
 //! Request keys on the enclosing writer transaction. Scope comes only from
 //! its authenticated caller; authorization remains the dispatcher's job.
-//! No snapshot read or runtime wiring exposes stored results.
+//! The one read outside the writer is `SqliteStorage::request_receipt`, which
+//! runs the same check on a snapshot.
 use crate::sqlite::{Result, SqliteError};
 use orch_core::store::request_keys::{
     KeyCheck, MAX_RESULT_BYTES, RequestScope, check_bound, check_now, check_request, expires_at,

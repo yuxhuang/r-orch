@@ -1266,6 +1266,12 @@ impl Launch {
         })
     }
 
+    /// Who asked for this launch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn origin(&self) -> Origin {
+        self.origin
+    }
+
     pub fn request(&self) -> RequestId {
         self.request
     }

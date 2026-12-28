@@ -1383,6 +1383,7 @@ async fn enter_with(
 ) -> Result<Entry<()>> {
     enter(
         f.storage.as_ref(),
+        None,
         caller,
         &full(key),
         &crate::container::held_launch::request_hash(body),
@@ -1476,6 +1477,69 @@ async fn a_fresh_key_is_admitted_past_an_open_gate_without_a_write() {
     assert_eq!(f.link.calls(), Vec::<String>::new());
 }
 
+/// The entry checks past the writer's drain cutoff, with or without the
+/// read-only retrieval. The gate records that it was asked.
+async fn enter_past_cutoff(
+    f: &Fixture,
+    receipts: bool,
+    key: &str,
+    body: &[u8],
+    asked: &std::sync::atomic::AtomicBool,
+) -> Result<Entry<()>> {
+    enter(
+        f.storage.as_ref(),
+        receipts.then_some(f.storage.as_ref()),
+        &caller(),
+        &full(key),
+        &crate::container::held_launch::request_hash(body),
+        &orch_core::test_support::FixedClock::at(1_000),
+        async {
+            asked.store(true, std::sync::atomic::Ordering::Release);
+            Ok(Ok(()))
+        },
+    )
+    .await
+}
+
+fn refused_by_the_writer(entry: Result<Entry<()>>) -> bool {
+    matches!(
+        entry,
+        Err(Error(coordinator::Error::Start(start)))
+            if matches!(&*start, StartError::Store(error)
+                if error.to_string().contains("SQLite writer is closed"))
+    )
+}
+
+#[tokio::test]
+async fn past_the_writer_cutoff_a_stored_receipt_answers_before_the_gate() {
+    let f = fixture().await;
+    let scope = RequestScope::of(&caller(), &full("key-a")).unwrap();
+    f.storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let hash = crate::container::held_launch::request_hash(b"body");
+            unit.store_request_key(&scope, "run.start", &hash, "run_a", 1_000)
+        })
+        .await
+        .unwrap();
+    f.storage
+        .set_write_drain_deadline(std::time::Instant::now());
+    let gate = std::sync::atomic::AtomicBool::new(false);
+
+    let same = enter_past_cutoff(&f, true, "key-a", b"body", &gate).await;
+    assert!(matches!(same, Ok(Entry::Replay(Some(run))) if run == "run_a"));
+    let changed = enter_past_cutoff(&f, true, "key-a", b"another", &gate).await;
+    assert!(matches!(
+        changed,
+        Err(Error(coordinator::Error::Start(start)))
+            if matches!(*start, StartError::RequestKeyConflict)
+    ));
+    let absent = enter_past_cutoff(&f, true, "key-b", b"body", &gate).await;
+    assert!(refused_by_the_writer(absent));
+    let without = enter_past_cutoff(&f, false, "key-a", b"body", &gate).await;
+    assert!(refused_by_the_writer(without));
+    assert!(!asked(&gate));
+}
+
 #[tokio::test]
 async fn the_dispatcher_check_precedes_the_receipt_lookup_and_the_gate() {
     let f = fixture().await;
@@ -1516,6 +1580,7 @@ async fn a_same_key_request_that_commits_while_this_one_waits_replays_before_any
     // first lookup missed, and only the repeat under the gate sees the key.
     let entry = enter(
         f.storage.as_ref(),
+        None,
         &caller(),
         &full("key-a"),
         &crate::container::held_launch::request_hash(b"body"),
@@ -1541,6 +1606,7 @@ async fn enter_as_time_passes(f: &Fixture, body: &[u8], then_ms: i64) -> Result<
     let clock = orch_core::test_support::FixedClock::at(1_000);
     enter(
         f.storage.as_ref(),
+        None,
         &caller(),
         &full("key-a"),
         &crate::container::held_launch::request_hash(body),
