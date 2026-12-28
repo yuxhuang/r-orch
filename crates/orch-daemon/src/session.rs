@@ -43,6 +43,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
+pub(crate) mod intake;
+
 /// Largest raw result streamed as `result_chunk` parts. Above the 1 MiB frame
 /// bound a result is chunked; above this it is an explicit error, never a
 /// truncation (D6). Sized for the largest typed result, a 64 MiB attachment

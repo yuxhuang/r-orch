@@ -331,19 +331,27 @@ pub(crate) async fn classify_socket(path: &Path) -> Result<SocketState, DaemonEr
 }
 
 /// Unlink `path` only if it is still the probed inode, so a socket that a
-/// racing process bound after the probe is left alone.
+/// racing process bound after the probe is left alone. An absent path and
+/// another file at it leave nothing to remove. A path that cannot be examined
+/// or unlinked is an error: the socket may still be there.
 pub(crate) fn remove_if_same(path: &Path, dev: u64, ino: u64) -> Result<(), DaemonError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() && meta.dev() == dev && meta.ino() == ino => {
-            std::fs::remove_file(path)
-                .or_else(|error| match error.kind() {
-                    io::ErrorKind::NotFound => Ok(()),
-                    _ => Err(error),
-                })
-                .map_err(|source| io_error(&format!("remove {}", path.display()), source))
+    let absent = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(error),
+    };
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return absent(error)
+                .map_err(|source| io_error(&format!("stat {}", path.display()), source));
         }
-        _ => Ok(()),
+    };
+    if !meta.file_type().is_socket() || meta.dev() != dev || meta.ino() != ino {
+        return Ok(());
     }
+    std::fs::remove_file(path)
+        .or_else(absent)
+        .map_err(|source| io_error(&format!("remove {}", path.display()), source))
 }
 
 /// Bind the endpoint inside its private 0700 parent, then set the socket to
@@ -352,19 +360,34 @@ pub(crate) fn remove_if_same(path: &Path, dev: u64, ino: u64) -> Result<(), Daem
 /// and `chmod(2)` grants nobody access. The process umask is never changed:
 /// it is process-wide, and even a short 0177 window makes directories that
 /// other threads (or tests) create at that moment unusable (mode 0600).
-/// Returns the listener and the socket's inode.
+/// Returns the listener and the socket's inode. A failure after the bind
+/// takes that socket back, and says so if it could not.
 pub(crate) fn bind_private(
     path: &Path,
 ) -> Result<(std::os::unix::net::UnixListener, u64, u64), DaemonError> {
-    use std::os::unix::fs::PermissionsExt;
     let listener = std::os::unix::net::UnixListener::bind(path)
         .map_err(|source| io_error(&format!("bind {}", path.display()), source))?;
-    let restrict = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    let meta = restrict
+    // The inode first: without it no later step may remove anything here.
+    let bound = std::fs::symlink_metadata(path).map_err(|source| {
+        let context = format!("stat {} (the bound socket is left there)", path.display());
+        io_error(&context, source)
+    })?;
+    let (dev, ino) = (bound.dev(), bound.ino());
+    if let Err(error) = restrict(&listener, path) {
+        return Err(match remove_if_same(path, dev, ino) {
+            Ok(()) => error,
+            Err(left) => DaemonError::InvalidArguments(format!("{error}; {left}")),
+        });
+    }
+    Ok((listener, dev, ino))
+}
+
+fn restrict(listener: &std::os::unix::net::UnixListener, path: &Path) -> Result<(), DaemonError> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .and_then(|()| std::fs::symlink_metadata(path))
         .map_err(|source| io_error(&format!("restrict {}", path.display()), source))?;
     if !meta.file_type().is_socket() || meta.mode() & 0o777 != 0o600 {
-        let _ = std::fs::remove_file(path);
         return Err(DaemonError::InvalidArguments(format!(
             "{} could not be restricted to mode 0600",
             path.display()
@@ -372,8 +395,7 @@ pub(crate) fn bind_private(
     }
     listener
         .set_nonblocking(true)
-        .map_err(|source| io_error("configure the listener", source))?;
-    Ok((listener, meta.dev(), meta.ino()))
+        .map_err(|source| io_error("configure the listener", source))
 }
 
 pub(crate) fn discovery_path(root: &Path) -> PathBuf {
@@ -900,6 +922,32 @@ mod tests {
         assert_ne!(ino, ino2, "precondition: the successor is a new inode");
         remove_if_same(&path, dev, ino).unwrap();
         assert!(path.exists(), "a successor's socket must survive");
+    }
+
+    #[test]
+    fn remove_if_same_reports_a_socket_it_cannot_examine_or_unlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = short_dir();
+        let run = dir.path().join("run");
+        prepare_private_dir(&run).unwrap();
+        let path = run.join("s");
+        let (_listener, dev, ino) = bind_private(&path).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // No search permission: the path cannot be examined.
+        mode(0o600);
+        let unexamined = remove_if_same(&path, dev, ino);
+        // No write permission: the entry cannot be unlinked.
+        mode(0o500);
+        let kept = remove_if_same(&path, dev, ino);
+        mode(0o700);
+        let unexamined = unexamined.expect_err("an unexamined path").to_string();
+        assert!(unexamined.contains("stat "), "{unexamined}");
+        let kept = kept.expect_err("a kept socket").to_string();
+        assert!(kept.contains("remove "), "{kept}");
+        std::fs::remove_file(&path).expect("the socket was still there");
+        remove_if_same(&path, dev, ino).expect("an absent socket leaves nothing to remove");
     }
 
     #[test]
