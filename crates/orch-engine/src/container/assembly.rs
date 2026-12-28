@@ -6035,6 +6035,17 @@ mod peer_runtime_tests {
         }
     }
 
+    /// A worker's result closes only a bound row.
+    async fn bind(runs: &Arc<PeerRuns>, reservation: &PeerReservation) {
+        let bound = runs
+            .bind(reservation.clone())
+            .expect("admit the bind")
+            .wait()
+            .await
+            .expect("join the bind");
+        assert!(matches!(bound.as_ref(), Ok(Phase::Bound)), "{bound:?}");
+    }
+
     async fn signal_finished(runs: &PeerRuns, transport: &Transport) {
         transport
             .events
@@ -6101,6 +6112,7 @@ mod peer_runtime_tests {
                 .as_ref(),
             Ok(Phase::Submitted)
         ));
+        bind(&runs, &r).await;
         let f = finish(&r);
         transport
             .events
@@ -6230,6 +6242,7 @@ mod peer_runtime_tests {
                     .as_ref(),
                 Ok(Phase::Submitted)
             ));
+            bind(&runs, &r).await;
             signal_finished(&runs, &transport).await;
             let settled = runs
                 .settle(
@@ -6329,6 +6342,7 @@ mod peer_runtime_tests {
                     .as_ref(),
                 Ok(Phase::Submitted)
             ));
+            bind(&runs, &r).await;
             signal_finished(&runs, &transport).await;
             let mut record = finish(&r);
             let configuration = vec![orch_domain::ReviewCriterion::TestPass];
@@ -6401,6 +6415,7 @@ mod peer_runtime_tests {
                 .as_ref(),
             Ok(Phase::Submitted)
         ));
+        bind(&runs, &r).await;
         signal_finished(&runs, &transport).await;
         let config = orch_domain::OrchestratorConfig::default();
         transport
@@ -6488,6 +6503,7 @@ mod peer_runtime_tests {
             .as_ref()
             .as_ref()
             .unwrap();
+        bind(&runs, &r).await;
         signal_finished(&runs, &transport).await;
         let f = finish(&r);
         faults.arm(CommitFault::CommittedUnknown).unwrap();

@@ -10,7 +10,10 @@ use orch_core::{
     },
 };
 use orch_infra::clock::SuspendElapsed;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tokio::sync::oneshot;
 
 struct Original {
@@ -18,7 +21,14 @@ struct Original {
     worker: String,
     binding: Option<ExecutionIdentity>,
     captured: bool,
+    /// The ready link generation that carried the Submit.
+    generation: u64,
+    /// When the matching `Submitted` arrived, until the one `Reserve` it may
+    /// allow has been taken or withdrawn.
+    acknowledged: Option<u64>,
 }
+/// A `Submitted` is strong enough for its one `Reserve` only this long.
+const ACKNOWLEDGED_MS: u64 = 5000;
 type ObservationReply = Result<Option<Arc<RemoteOutcome>>>;
 
 /// The worker instance a reservation was made for, captured before it commits.
@@ -45,6 +55,8 @@ struct Live {
     elapsed: SuspendElapsed,
     pending: BTreeMap<String, Pending>,
     delivered: BTreeMap<String, String>,
+    /// Keys whose native proof was made from `Submitted`, not an observation.
+    from_submitted: BTreeSet<String>,
 }
 #[derive(Default)]
 pub(crate) struct Authority {
@@ -111,6 +123,7 @@ impl Authority {
                 elapsed: SuspendElapsed::new().map_err(|_| unavailable())?,
                 pending: BTreeMap::new(),
                 delivered: BTreeMap::new(),
+                from_submitted: BTreeSet::new(),
             },
         );
         Ok(generation)
@@ -139,15 +152,34 @@ impl Authority {
             link.native.invalidate();
         }
     }
+    /// Drop the observation proofs of a key. The one made from `Submitted`
+    /// stays: the worker reports `queued` right behind that frame, and the
+    /// storage writer refuses it once a cancel has closed the row.
     pub(crate) fn revoke(&mut self, alias: &str, key: &str) {
         if let Some(link) = self.links.get_mut(alias) {
-            link.native.invalidate_execution(key);
             link.pending.remove(key);
-            link.delivered.remove(key);
+            if !link.from_submitted.contains(key) {
+                link.native.invalidate_execution(key);
+                link.delivered.remove(key);
+            }
         }
     }
-    pub(crate) fn revoke_running(&mut self, alias: &str, key: &str) {
+    /// Withdraw everything for a key, what `Submitted` allowed included.
+    fn withdraw(&mut self, alias: &str, key: &str) {
+        if let Some(original) = self.originals.get_mut(&(alias.into(), key.into())) {
+            original.acknowledged = None;
+        }
         if let Some(link) = self.links.get_mut(alias) {
+            link.from_submitted.remove(key);
+        }
+        self.revoke(alias, key);
+    }
+    pub(crate) fn revoke_running(&mut self, alias: &str, key: &str) {
+        if let Some(original) = self.originals.get_mut(&(alias.into(), key.into())) {
+            original.acknowledged = None;
+        }
+        if let Some(link) = self.links.get_mut(alias) {
+            link.from_submitted.remove(key);
             link.native.invalidate_running_execution(key);
             if link
                 .pending
@@ -164,7 +196,7 @@ impl Authority {
             l.pending.get(key).is_some_and(|p| p.nonce == nonce)
                 || l.delivered.get(key).is_some_and(|n| n == nonce)
         }) {
-            self.revoke(alias, key);
+            self.withdraw(alias, key);
         }
     }
     pub(crate) fn accept_delivery(&mut self, alias: &str, key: &str, nonce: &str) {
@@ -195,7 +227,7 @@ impl Authority {
         self.links.contains_key(alias)
     }
     pub(crate) fn evict(&mut self, alias: &str, key: &str) {
-        self.revoke(alias, key);
+        self.withdraw(alias, key);
         self.originals.remove(&(alias.into(), key.into()));
     }
     pub(crate) fn tracked(&self, alias: &str, key: &str) -> bool {
@@ -284,6 +316,7 @@ impl Authority {
                 "Peer link was replaced after the original reservation committed",
             ));
         }
+        let generation = self.generation(alias).ok_or_else(unavailable)?;
         let Pin {
             controller, worker, ..
         } = self.pins.remove(&id).ok_or_else(unavailable)?;
@@ -294,6 +327,8 @@ impl Authority {
                 worker,
                 binding: None,
                 captured: true,
+                generation,
+                acknowledged: None,
             },
         );
         Ok(())
@@ -323,6 +358,8 @@ impl Authority {
                 worker: session.split_once(':').ok_or_else(unavailable)?.0.into(),
                 binding: Some(binding),
                 captured: false,
+                generation: 0,
+                acknowledged: None,
             },
         );
         Ok(())
@@ -343,7 +380,7 @@ impl Authority {
         }
         let link = self
             .links
-            .get(alias)
+            .get_mut(alias)
             .filter(|l| {
                 l.ready && l.controller == original.controller && l.worker == original.worker
             })
@@ -362,6 +399,11 @@ impl Authority {
         }
         if original.binding.as_ref().is_some_and(|b| b != &binding) {
             return Err(Error::other("Conflicting original peer acknowledgement"));
+        }
+        // Only the first acknowledgement, on the Submit's own link, can allow
+        // a `Reserve`; a repeat never refreshes it. A failed clock allows none.
+        if original.binding.is_none() && self.generations.get(alias) == Some(&original.generation) {
+            original.acknowledged = link.elapsed.sample().ok();
         }
         original.binding = Some(binding);
         Ok(())
@@ -420,6 +462,45 @@ impl Authority {
             unavailable()
         })?;
         link.delivered.remove(execution_key);
+        link.from_submitted.remove(execution_key);
+        // Taken before it is tried, so a refusal cannot be retried.
+        let acknowledged = (transition.action == PeerAction::Reserve)
+            .then(|| {
+                let original = self
+                    .originals
+                    .get_mut(&(alias.clone(), execution_key.clone()))?;
+                let at = original.acknowledged.take()?;
+                (self.generations.get(alias) == Some(&original.generation)).then_some(at)
+            })
+            .flatten();
+        if let Some(at) = acknowledged.filter(|at| {
+            started
+                .checked_sub(*at)
+                .is_some_and(|age| age < ACKNOWLEDGED_MS)
+        }) {
+            link.pending.remove(execution_key);
+            // The writer bounds the same use: it is told how old it is when it
+            // asks, so a wait to reach it counts too.
+            link.native
+                .challenge_aged(transition.clone(), &mut || {
+                    link.elapsed.sample().ok()?.checked_sub(at)
+                })
+                .and_then(PeerChallenge::confirm)
+                .map_err(|_| unavailable())?;
+            link.delivered.insert(execution_key.clone(), nonce.clone());
+            link.from_submitted.insert(execution_key.clone());
+            let (tx, rx) = oneshot::channel();
+            tx.send(Ok(None)).map_err(|_| unavailable())?;
+            // A plain Attach: nothing the worker answers is needed here.
+            return Ok((
+                Frame::Attach {
+                    exec_key: execution_key.clone(),
+                    after_seq,
+                    authority_challenge: None,
+                },
+                rx,
+            ));
+        }
         let native = link
             .native
             .challenge(transition.clone())
@@ -450,15 +531,24 @@ impl Authority {
     }
     /// Called on raw exact item bytes, before display metadata is sanitized.
     pub(crate) fn response(&mut self, alias: &str, item: &SyncItem) -> bool {
+        // A worker that no longer shows the mirror queued or running withdraws
+        // what its `Submitted` allowed. A terminal hint is handled elsewhere.
+        if item.execution_observation.is_none()
+            && !matches!(item.state.as_str(), "queued" | "running" | "finished")
+        {
+            self.withdraw(alias, &item.exec_key);
+        }
         let Some(link) = self.links.get_mut(alias) else {
             return false;
         };
         let Some(observation) = &item.execution_observation else {
             // Unsolicited terminal hints cannot consume a pending Attach.
             if item.state != "finished" {
-                link.native.invalidate_execution(&item.exec_key);
                 link.pending.remove(&item.exec_key);
-                link.delivered.remove(&item.exec_key);
+                if !link.from_submitted.contains(&item.exec_key) {
+                    link.native.invalidate_execution(&item.exec_key);
+                    link.delivered.remove(&item.exec_key);
+                }
             }
             return false;
         };
@@ -718,6 +808,40 @@ mod tests {
         assert!(state.request(request, "n".repeat(32), 0).is_err());
         assert_eq!(state.links["w1"].pending.len(), 1024);
     }
+    /// A writer that is busy when the producer reaches it.
+    struct BusyWriter(Arc<AtomicUsize>);
+    impl PeerLink for BusyWriter {
+        fn invalidate(&self) {}
+        fn invalidate_execution(&self, _: &str) {}
+        fn challenge(&self, _: PeerTransition) -> orch_core::store::Result<Box<dyn PeerChallenge>> {
+            Err(orch_core::store::StoreError::StaleEpoch)
+        }
+        fn challenge_aged(
+            &self,
+            request: PeerTransition,
+            age: &mut dyn FnMut() -> Option<u64>,
+        ) -> orch_core::store::Result<Box<dyn PeerChallenge>> {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let age = age().expect("the producer's clock");
+            self.0.store(age as usize, Ordering::SeqCst);
+            self.challenge(request)
+        }
+    }
+
+    #[test]
+    fn v17_the_age_of_a_submitted_is_read_when_the_writer_asks() {
+        let (mut state, mut request, confirmed) = fixture();
+        request.action = PeerAction::Reserve;
+        // An issuer that cannot count the age grants nothing for `Submitted`.
+        assert!(state.request(request.clone(), "one".into(), 0).is_err());
+        assert_eq!(confirmed.load(Ordering::SeqCst), 0);
+
+        let (mut state, _, _) = fixture();
+        let age = Arc::new(AtomicUsize::new(0));
+        state.links.get_mut("w1").unwrap().native = Box::new(BusyWriter(age.clone()));
+        assert!(state.request(request, "two".into(), 0).is_err());
+        assert!(age.load(Ordering::SeqCst) >= 50);
+    }
     #[test]
     fn rehydrated_tuple_cannot_reconstruct_submit_or_replace_original_ack() {
         let (mut state, mut request, _) = fixture();
@@ -875,5 +999,424 @@ mod tests {
         assert_eq!(confirmed.load(Ordering::SeqCst), 1);
         state.admit_response("w1", current, &reply);
         assert_eq!(confirmed.load(Ordering::SeqCst), 1);
+    }
+
+    /// V17 and V18 against the real storage writer: only it can show that a
+    /// proof binds, and binds once.
+    mod submitted {
+        use super::*;
+        use orch_core::store::{
+            Caller, Entity, Lane, Principal, StorageExt,
+            leases::{ClaimedRunOutcome, restart::*},
+        };
+        use orch_infra::{
+            data_dir::{DataDir, Holder, LockKind},
+            sqlite::{SqliteStorage, StorageOptions},
+        };
+
+        fn owner() -> Caller {
+            Caller {
+                project: "p".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            }
+        }
+        fn session_of(worker: &str) -> String {
+            format!("{worker}:{}", "a".repeat(32))
+        }
+        fn data(temp: &tempfile::TempDir) -> Arc<DataDir> {
+            let holder = Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            };
+            Arc::new(DataDir::acquire(&temp.path().join("data"), &holder).expect("own data"))
+        }
+        fn open(data: &Arc<DataDir>) -> (SqliteStorage, Authority) {
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+                .expect("open synthetic storage");
+            let mut authority = Authority::default();
+            authority
+                .install(storage.install_peer_authority(data).expect("issuer"))
+                .expect("install");
+            authority
+                .connect("w1", "controller", "worker", true)
+                .expect("link");
+            authority.ready("w1");
+            (storage, authority)
+        }
+        async fn begin(storage: &SqliteStorage) -> RestartSession {
+            storage
+                .transaction(owner(), Lane::Entities, |u| u.begin_restart_session())
+                .await
+                .expect("controller session")
+        }
+
+        struct Stored {
+            temp: tempfile::TempDir,
+            storage: SqliteStorage,
+            authority: Authority,
+            session: RestartSession,
+            r: PeerReservation,
+        }
+        /// A committed reservation whose key is pinned but not yet submitted.
+        async fn reserved() -> Stored {
+            let temp = tempfile::tempdir().expect("temporary project");
+            let (storage, mut authority) = open(&data(&temp));
+            let session = begin(&storage).await;
+            let lease = storage
+                .transaction(owner(), Lane::Entities, |u| {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = "t".into();
+                    task.status = orch_domain::TaskStatus::InProgress;
+                    task.attempts = 1;
+                    u.create(Entity::Task(Box::new(task)))?;
+                    let mut run = orch_core::test_support::make_run();
+                    run.id = "r".into();
+                    run.task_id = "t".into();
+                    run.agent_id = "a".into();
+                    let ClaimedRunOutcome::Granted { lease, .. } =
+                        u.allocate_claimed_run(run, 0)?
+                    else {
+                        panic!("synthetic claim is held")
+                    };
+                    Ok(lease)
+                })
+                .await
+                .expect("claim");
+            let r = PeerReservation {
+                lease,
+                session: session.sequence,
+                controller_id: "controller".into(),
+                alias: "w1".into(),
+                execution_key: "key".into(),
+            };
+            let (s, copy) = (session.clone(), r.clone());
+            storage
+                .transaction(owner(), Lane::Entities, move |u| u.reserve_peer(&s, &copy))
+                .await
+                .expect("reserve");
+            authority.pin_original("w1", "key").expect("pin");
+            Stored {
+                temp,
+                storage,
+                authority,
+                session,
+                r,
+            }
+        }
+        async fn submitted_once() -> Stored {
+            let mut f = reserved().await;
+            f.authority.original_submit("w1", "key").expect("submit");
+            f
+        }
+        impl Stored {
+            fn acknowledge(&mut self, worker: &str) -> Result<()> {
+                self.authority
+                    .submitted("w1", "key", "tsk_mirror", Some(&session_of(worker)), true)
+            }
+            fn evidence(&self) -> ExecutionIdentity {
+                ExecutionIdentity::PeerV2 {
+                    controller_id: "controller".into(),
+                    alias: "w1".into(),
+                    execution_key: "key".into(),
+                    worker_task_id: "tsk_mirror".into(),
+                    session: session_of("worker"),
+                }
+            }
+            fn reserve_request(&self, evidence: ExecutionIdentity) -> PeerTransition {
+                PeerTransition {
+                    project: "p".into(),
+                    current: self.session.clone(),
+                    prior: None,
+                    lease: self.r.lease.clone(),
+                    evidence,
+                    action: PeerAction::Reserve,
+                }
+            }
+            /// Ask for the `Reserve`. True when `Submitted` alone answered it.
+            fn request(&mut self, nonce: &str) -> bool {
+                let request = self.reserve_request(self.evidence());
+                match self.authority.request(request, nonce.into(), 0) {
+                    Ok((
+                        Frame::Attach {
+                            authority_challenge,
+                            ..
+                        },
+                        mut reply,
+                    )) => {
+                        let answered = authority_challenge.is_none();
+                        assert_eq!(matches!(reply.try_recv(), Ok(Ok(None))), answered);
+                        answered
+                    }
+                    Ok(_) => panic!("Attach"),
+                    Err(_) => false,
+                }
+            }
+            async fn bind(&self, evidence: ExecutionIdentity) -> bool {
+                let (s, r) = (self.session.clone(), self.r.clone());
+                self.storage
+                    .transaction(owner(), Lane::Entities, move |u| {
+                        u.bind_peer(&s, &r, &evidence)
+                    })
+                    .await
+                    .is_ok()
+            }
+            /// The owner cancel's closing transaction.
+            async fn cancel(&self) {
+                use orch_core::store::finish::{RunFinish, TaskFinish};
+                let (s, r) = (self.session.clone(), self.r.clone());
+                self.storage
+                    .transaction(owner(), Lane::Entities, move |u| {
+                        let task = u
+                            .get(orch_core::store::EntityKind::Task, "t")?
+                            .expect("task");
+                        let Entity::Task(mut next) = task.entity else {
+                            panic!("task")
+                        };
+                        next.status = orch_domain::TaskStatus::Cancelled;
+                        let reason = "synthetic cancel".into();
+                        let (outcome, result) = RemoteOutcome::Cancelled { reason }
+                            .finish_fields("2026-11-30T00:00:00Z".into());
+                        let finish = RunFinish {
+                            run: r.lease.run.clone(),
+                            lineage: r.lease.lineage.clone(),
+                            epoch: r.lease.epoch,
+                            outcome,
+                            usage: Default::default(),
+                            result,
+                            task: Some(TaskFinish {
+                                next: *next,
+                                expected: task.revision,
+                            }),
+                            agent: None,
+                            retry: None,
+                            totals: Default::default(),
+                            remove_workspace: false,
+                        };
+                        u.close_peer(&s, &r, &finish, 1)
+                    })
+                    .await
+                    .expect("cancel commits first");
+            }
+            async fn discovery(&self) -> Vec<PeerDiscovery> {
+                self.storage
+                    .transaction(owner(), Lane::Entities, |u| u.peer_discovery())
+                    .await
+                    .expect("discovery")
+            }
+            /// Move the acknowledgement into the past.
+            fn age(&mut self, ms: u64) {
+                let original = self
+                    .authority
+                    .originals
+                    .get_mut(&("w1".into(), "key".into()))
+                    .expect("original");
+                original.acknowledged = original.acknowledged.map(|at| at - ms);
+            }
+            fn hint(&mut self, state: &str) {
+                self.authority.response("w1", &SyncItem::new("key", state));
+            }
+        }
+
+        #[tokio::test]
+        async fn v17_a_matching_submitted_binds_once() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            // The frames the worker sends behind `Submitted`, and a repeat.
+            f.authority.revoke("w1", "key");
+            f.hint("queued");
+            f.hint("running");
+            f.acknowledge("worker").expect("repeated Submitted");
+            assert!(f.request("one"), "Submitted allows one Reserve");
+            f.authority.accept_delivery("w1", "key", "one");
+            f.authority.revoke("w1", "key");
+            f.hint("queued");
+            assert!(f.bind(f.evidence()).await);
+            let bound = f.discovery().await;
+            assert!(
+                matches!(bound.as_slice(), [PeerDiscovery::Bound(b)] if b.evidence == f.evidence())
+            );
+            // The use is spent: what follows is the running path, unconfirmed.
+            f.acknowledge("worker").expect("repeated Submitted");
+            assert!(!f.request("two"));
+            assert_eq!(f.discovery().await, bound);
+        }
+
+        #[tokio::test]
+        async fn v17_the_running_fallback_stays_after_the_one_use_expires() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            f.age(5000);
+            f.acknowledge("worker").expect("repeat does not refresh");
+            let request = f.reserve_request(f.evidence());
+            let (frame, reply) = f
+                .authority
+                .request(request, "running".into(), 0)
+                .expect("challenge");
+            assert!(!f.bind(f.evidence()).await, "nothing observed yet");
+            // That refusal binds nothing and leaves the pending challenge.
+            f.authority.response("w1", &item(frame));
+            assert!(reply.await.expect("reply").is_ok());
+            assert!(f.bind(f.evidence()).await);
+        }
+
+        #[tokio::test]
+        async fn v17_inside_the_window_binds() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            f.age(4000);
+            assert!(f.request("one"));
+            assert!(f.bind(f.evidence()).await);
+        }
+
+        /// The `Reserve` is admitted inside the window and written late: what
+        /// had passed since `Submitted` still counts in the writer.
+        #[tokio::test]
+        async fn v17_a_write_delayed_to_5000_ms_after_submitted_binds_nothing() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            f.age(4000);
+            assert!(f.request("one"), "admitted inside the window");
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            assert!(!f.bind(f.evidence()).await);
+            assert_eq!(
+                f.discovery().await,
+                vec![PeerDiscovery::Uncertain(f.r.clone())]
+            );
+        }
+
+        #[tokio::test]
+        async fn v17_each_wrong_or_late_case_binds_nothing() {
+            for case in [
+                "instance",
+                "mirror",
+                "key",
+                "generation before Submitted",
+                "generation before Reserve",
+                "at 5000 ms",
+                "link lost",
+                "caller gone",
+                "terminal hint",
+                "mirror unknown",
+                "evicted",
+            ] {
+                let mut f = submitted_once().await;
+                let mut evidence = f.evidence();
+                if case == "generation before Submitted" {
+                    f.authority
+                        .connect("w1", "controller", "worker", true)
+                        .expect("relink");
+                    f.authority.ready("w1");
+                }
+                if case == "instance" {
+                    assert!(f.acknowledge("replacement").is_err());
+                } else {
+                    f.acknowledge("worker").expect("Submitted");
+                }
+                match case {
+                    "mirror" | "key" => {
+                        let ExecutionIdentity::PeerV2 {
+                            worker_task_id,
+                            execution_key,
+                            ..
+                        } = &mut evidence
+                        else {
+                            panic!("peer")
+                        };
+                        if case == "mirror" {
+                            worker_task_id.push('x');
+                        } else {
+                            execution_key.push('x');
+                        }
+                        let request = f.reserve_request(evidence.clone());
+                        assert!(f.authority.request(request, "n".into(), 0).is_err());
+                    }
+                    "generation before Reserve" => {
+                        f.authority
+                            .connect("w1", "controller", "worker", true)
+                            .expect("relink");
+                        f.authority.ready("w1");
+                    }
+                    "at 5000 ms" => f.age(5000),
+                    "link lost" => f.authority.disconnect("w1"),
+                    "caller gone" => {
+                        assert!(f.request("one"));
+                        f.authority.abandon("w1", "key", "one");
+                    }
+                    "terminal hint" => f.authority.revoke_running("w1", "key"),
+                    "mirror unknown" => f.hint("unknown"),
+                    "evicted" => f.authority.evict("w1", "key"),
+                    _ => {}
+                }
+                if !matches!(case, "mirror" | "key" | "caller gone") {
+                    assert!(!f.request("late"), "{case}");
+                }
+                assert!(!f.bind(evidence).await, "{case}");
+                assert_eq!(
+                    f.discovery().await,
+                    vec![PeerDiscovery::Uncertain(f.r.clone())],
+                    "{case}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn v17_link_loss_or_a_committed_cancel_defeats_a_taken_proof() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            assert!(f.request("one"));
+            f.authority.disconnect("w1");
+            assert!(!f.bind(f.evidence()).await);
+            assert_eq!(
+                f.discovery().await,
+                vec![PeerDiscovery::Uncertain(f.r.clone())]
+            );
+
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            assert!(f.request("one"));
+            f.cancel().await;
+            assert!(!f.bind(f.evidence()).await);
+            assert!(f.discovery().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn v18_a_restart_before_the_bind_holds_the_row_uncertain() {
+            for window in ["W0", "W1", "W2"] {
+                let mut f = reserved().await;
+                if window != "W0" {
+                    f.authority.original_submit("w1", "key").expect("submit");
+                }
+                if window == "W2" {
+                    f.acknowledge("worker").expect("Submitted");
+                }
+                let evidence = f.evidence();
+                drop(f.authority);
+                f.storage.close().await.expect("close");
+                drop(f.storage);
+                let (storage, authority) = open(&data(&f.temp));
+                f.session = begin(&storage).await;
+                (f.storage, f.authority) = (storage, authority);
+                // Nothing may be sent again: there is no pin and no original.
+                assert!(!f.authority.can_submit("w1", "key"), "{window}");
+                assert!(
+                    f.authority.original_submit("w1", "key").is_err(),
+                    "{window}"
+                );
+                // A late `Submitted` names no original and allows nothing.
+                f.acknowledge("worker").expect("ignored");
+                assert!(!f.request("late"), "{window}");
+                assert!(!f.bind(evidence).await, "{window}");
+                assert_eq!(
+                    f.discovery().await,
+                    vec![PeerDiscovery::Uncertain(f.r.clone())],
+                    "{window}"
+                );
+            }
+        }
     }
 }
