@@ -994,6 +994,47 @@ pub(super) struct ClaimGate {
     pub(super) passed: std::sync::atomic::AtomicUsize,
 }
 
+/// The claim gate's lock. Starts on both routes wait here.
+#[cfg(not(test))]
+async fn lock_serial(serial: Arc<Mutex<()>>) -> tokio::sync::OwnedMutexGuard<()> {
+    serial.lock_owned().await
+}
+/// The claim gate's lock. Starts on both routes wait here, and the first time
+/// it is pending it tells the installed witness.
+#[cfg(test)]
+async fn lock_serial(serial: Arc<Mutex<()>>) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::future::{Future, poll_fn};
+
+    let mut lock = std::pin::pin!(serial.lock_owned());
+    poll_fn(|cx| {
+        let outcome = lock.as_mut().poll(cx);
+        if outcome.is_pending()
+            && let Ok(Some(observer)) = WORKER_GATE_PENDING.try_with(std::cell::Cell::take)
+        {
+            let _ = observer.send(());
+        }
+        outcome
+    })
+    .await
+}
+
+/// What an admission holds once it has the claim gate.
+pub(super) enum AtGate<T> {
+    /// The gate, past every refusal of the admission.
+    Held(tokio::sync::OwnedMutexGuard<()>),
+    /// The request was answered during the wait; the gate is given back.
+    Answered(T),
+}
+impl AtGate<std::convert::Infallible> {
+    /// The gate of an admission that no late answer can end.
+    fn into_gate(self) -> tokio::sync::OwnedMutexGuard<()> {
+        match self {
+            Self::Held(gate) => gate,
+            Self::Answered(never) => match never {},
+        }
+    }
+}
+
 type Controls = Arc<std::sync::Mutex<BTreeMap<String, Arc<Control>>>>;
 
 /// Takes a run into the retained writer at the high its counter resumes at.
@@ -1626,14 +1667,14 @@ impl Runtime {
     pub(super) async fn admit_claim(
         &self,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
-        self.admit(true).await
+        self.admit_gate(true).await
     }
     /// The same gate for R37 and R38, which start no work: a reap still
     /// pending refuses new claims, not the owner's next cancel or pause.
     pub(super) async fn admit_transition(
         &self,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
-        self.admit(false).await
+        self.admit_gate(false).await
     }
     /// Exclude claims and finishes while preparing an agent stop. This path
     /// does not replay parked work before checking the requested execution.
@@ -1656,10 +1697,20 @@ impl Runtime {
     ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         self.finish.custody_free(run).await
     }
-    async fn admit(
+    async fn admit_gate(
         &self,
         claim: bool,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        let unanswered = std::future::ready(None::<std::convert::Infallible>);
+        Ok(self.admit(claim, unanswered).await?.map(AtGate::into_gate))
+    }
+    /// `answered` is asked as soon as the gate is held, before any refusal
+    /// that follows the wait for it.
+    async fn admit<T>(
+        &self,
+        claim: bool,
+        answered: impl std::future::Future<Output = Option<T>>,
+    ) -> Result<std::result::Result<AtGate<T>, Blocked>> {
         let refused = || {
             self.closed.load(Ordering::Acquire)
                 || self.admission_failed()
@@ -1676,11 +1727,14 @@ impl Runtime {
         self.claim_gate
             .arrived
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let gate = self.serial.clone().lock_owned().await;
+        let gate = lock_serial(self.serial.clone()).await;
         #[cfg(test)]
         self.claim_gate
             .passed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(answer) = answered.await {
+            return Ok(Ok(AtGate::Answered(answer)));
+        }
         if refused() {
             return Err(Error::Stopped);
         }
@@ -1709,16 +1763,19 @@ impl Runtime {
         {
             return Ok(Err(Blocked::Recovery));
         }
-        Ok(Ok(gate))
+        Ok(Ok(AtGate::Held(gate)))
     }
     /// `admit_claim` for a claim of `task`, which a pending removal of its
-    /// workspace also refuses (E451).
-    pub(super) async fn admit_task_claim(
+    /// workspace also refuses (E451). `answered` looks for what the request
+    /// was answered with while it waited: an answer outranks the refusals that
+    /// follow the wait, and comes without the gate (SR-1).
+    pub(super) async fn admit_task_claim_unless<T>(
         &self,
         task: &str,
-    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
-        Ok(match self.admit_claim().await? {
-            Ok(_)
+        answered: impl std::future::Future<Output = Option<T>>,
+    ) -> Result<std::result::Result<AtGate<T>, Blocked>> {
+        Ok(match self.admit(true, answered).await? {
+            Ok(AtGate::Held(_))
                 if self.continuations.unproven_holds(task, None).await
                     || self.finish.removal_pending(task).await =>
             {
@@ -1726,6 +1783,27 @@ impl Runtime {
             }
             admitted => admitted,
         })
+    }
+    /// [`Self::admit_task_claim_unless`] with nothing to answer.
+    #[cfg(test)]
+    pub(super) async fn admit_task_claim(
+        &self,
+        task: &str,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        let unanswered = std::future::ready(None::<std::convert::Infallible>);
+        let admitted = self.admit_task_claim_unless(task, unanswered).await?;
+        Ok(admitted.map(AtGate::into_gate))
+    }
+    /// Refuse new claims as an unproven child's reap does, for a test that
+    /// forces a refusal on a start already waiting at the gate.
+    #[cfg(test)]
+    pub(super) fn hold_claims(&self, held: bool) {
+        let pending = &self.continuations.reaps_pending;
+        if held {
+            pending.fetch_add(1, Ordering::AcqRel);
+        } else {
+            pending.fetch_sub(1, Ordering::AcqRel);
+        }
     }
     pub(super) async fn cancel(&self, task: &str) -> bool {
         let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
@@ -1757,6 +1835,14 @@ impl Runtime {
     /// first call decides.
     pub(super) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
         let _ = self.continuations.switch.set(switch);
+    }
+    /// What the saved switch refuses a start of `origin` with, for a route that
+    /// claims outside this coordinator; `None` lets it go on, as does a runtime
+    /// that asks no switch. Ask under [`Self::admit_task_claim_unless`] and
+    /// hold that gate through the claim's commit (R44).
+    pub(super) async fn switch_refusal(&self, origin: Origin) -> Option<joined_controls::Refusal> {
+        let switch = self.continuations.switch.get()?;
+        saved_off::refusal(&switch.load().await, origin)
     }
     /// The authority of a bound runtime, which opens the timer's expiry writer.
     pub(super) fn authority(&self) -> Option<&Arc<Authority>> {
@@ -2147,23 +2233,32 @@ async fn execute(
 ) -> Result<Outcome> {
     let token = control.token.clone();
     let controls = control.gate.get().cloned();
-    #[cfg(not(test))]
-    let gate = serial.clone().lock_owned().await;
-    #[cfg(test)]
-    let gate = {
-        use std::future::{Future, poll_fn};
-
-        let mut lock = std::pin::pin!(serial.clone().lock_owned());
-        poll_fn(|cx| {
-            let outcome = lock.as_mut().poll(cx);
-            if outcome.is_pending()
-                && let Ok(Some(observer)) = WORKER_GATE_PENDING.try_with(std::cell::Cell::take)
-            {
-                let _ = observer.send(());
+    let gate = lock_serial(serial.clone()).await;
+    // SR-1: a receipt committed during that wait is looked for before anything
+    // below can refuse. A lookup that could not tell confers nothing: the
+    // refusals keep their place and its failure is raised after them.
+    let hash = request_hash(&request)?;
+    let undecided = match start::retrieve_start(
+        deps.storage.as_ref(),
+        continuations.receipts.get().map(Arc::as_ref),
+        deps.caller.clone(),
+        request.key.clone(),
+        hash.clone(),
+        deps.clock.now_ms(),
+    )
+    .await
+    {
+        Ok(Some(receipt)) => {
+            if let (Some(controls), Some(run)) = (&controls, &receipt) {
+                controls.observe(run);
             }
-            outcome
-        })
-        .await
+            return Ok(Outcome::Replay(receipt));
+        }
+        // A changed body under a live key is an answer too.
+        Err(error @ StartError::RequestKeyConflict) => {
+            return Err(Error::Start(Box::new(error)));
+        }
+        answer => answer.map(drop),
     };
     if continuations.claims_held() || continuations.disposals.pending() {
         return Ok(Outcome::Blocked(Blocked::Recovery));
@@ -2183,23 +2278,7 @@ async fn execute(
     if earlier.uncleared {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
-    let hash = request_hash(&request)?;
-    if let Some(receipt) = start::retrieve_start(
-        deps.storage.as_ref(),
-        continuations.receipts.get().map(Arc::as_ref),
-        deps.caller.clone(),
-        request.key.clone(),
-        hash.clone(),
-        deps.clock.now_ms(),
-    )
-    .await
-    .map_err(|error| Error::Start(Box::new(error)))?
-    {
-        if let (Some(controls), Some(run)) = (&controls, &receipt) {
-            controls.observe(run);
-        }
-        return Ok(Outcome::Replay(receipt));
-    }
+    undecided.map_err(|error| Error::Start(Box::new(error)))?;
     if token.is_cancelled() {
         return Ok(Outcome::Cancelled);
     }

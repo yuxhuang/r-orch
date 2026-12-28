@@ -192,9 +192,14 @@ async fn recovery(settlement: Settlement) {
             Dispatched::Blocked("recovery")
         );
         assert!(lookups.saw(Lookup::Return(1)), "first lookup must return");
+        // SR-1: the gate looks for a receipt before Recovery refuses.
         assert!(
-            !lookups.saw(Lookup::Enter(2)),
-            "Recovery must refuse before the second lookup"
+            lookups.saw(Lookup::Return(2)),
+            "the lookup at the gate must return"
+        );
+        assert!(
+            !lookups.saw(Lookup::Enter(3)),
+            "Recovery must refuse before a third lookup"
         );
         assert_eq!(directory.observations.load(Ordering::SeqCst), 0);
         assert!(link.calls().is_empty());
