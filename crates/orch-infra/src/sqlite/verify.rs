@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ConnectionRole, FailureSource, FailureState, SqliteError, Synchronous,
+    blob_delete::ObjectLock,
     connection::verify::{IntegrityFailure, IntegrityMode, check_integrity},
     leases::verify as leases,
     open_connection,
@@ -201,6 +202,9 @@ fn run<T>(
         }
         request.bounds.check()?;
         let fatal = request.failure.fatal_observations();
+        // Held from before the pin until the reader has closed (issue 135).
+        let _reading = ObjectLock::hold_of(data)
+            .map_err(|error| request.observe(&error, Stop::SnapshotUnavailable))?;
         let mut reader =
             open().map_err(|error| request.observe(&error, Stop::SnapshotUnavailable))?;
         let bounds = request.bounds.clone();
@@ -218,6 +222,11 @@ fn run<T>(
         if usize::try_from(version).ok() != Some(super::migrations::SCHEMA_VERSION) {
             return Err(Stop::SnapshotUnavailable);
         }
+        #[cfg(test)]
+        request
+            .active
+            .pause_pinned_reader(&tx)
+            .map_err(|error| request.sql(error))?;
         let walked = scan(&tx, data, request, &mut report);
         // A walk that ended at one of its limits leaves the pin sound. In
         // autocommit a statement would read a second snapshot.

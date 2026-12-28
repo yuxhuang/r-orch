@@ -9,6 +9,8 @@ pub(super) use dispatch::save_dispatch_off;
 pub use dispatch::{DispatchEnd, SavedDispatch, SavedDispatchStore};
 mod due;
 pub use due::{DueJob, DueTimeStore};
+#[cfg(test)]
+mod exclusion_tests;
 mod export;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
@@ -434,7 +436,7 @@ impl Default for StorageOptions {
 struct Shared {
     memory: SqliteMemory,
     state: FailureState,
-    disk: DiskBlobStore,
+    disk: Arc<DiskBlobStore>,
     prune_passes: prune::PrunePasses,
     retry_admission: orch_core::store::retries::stream::RetryStreamAdmission,
     restart_owner: std::sync::Weak<DataDir>,
@@ -808,8 +810,9 @@ impl SqliteStorage {
                     _working: working,
                     _import_custody: options.import_custody,
                     import_read_window: options.import_read_window,
-                    disk: DiskBlobStore::open(data.root())
-                        .map_err(SqliteError::EntityPublication)?,
+                    disk: Arc::new(
+                        DiskBlobStore::open(data.root()).map_err(SqliteError::EntityPublication)?,
+                    ),
                     prune_passes: Default::default(),
                     retry_admission: Default::default(),
                     restart_owner: Arc::downgrade(&data),
@@ -865,12 +868,13 @@ impl SqliteStorage {
                 if let Some(probe) = options.reader_progress {
                     pool.configure_progress_for_test(probe);
                 }
-                let (writer, handle) = Writer::open_with_state_and_memory(
+                let (writer, handle) = Writer::open_bound(
                     &data,
                     options.synchronous,
                     options.writer_capacity,
                     state,
                     &memory,
+                    Some(&shared.disk),
                 )?;
                 let mut writer = writer;
                 writer.track_wal(&shared.wal)?;
@@ -1792,10 +1796,8 @@ impl SqliteStorage {
             .map_or(deadline, |admit| admit(now, deadline));
         #[cfg(all(fixture_admission, debug_assertions, not(test)))]
         let deadline = deadline.map(|deadline| self.owner.shared.fixture_deadline(deadline));
-        self.retained_write(caller, lane, deadline)
-            .attempt_unit(work)
-            .await?
-            .result
+        let mut write = self.retained_write(caller, lane, deadline);
+        write.attempt_unit(work).await?.result
     }
 }
 

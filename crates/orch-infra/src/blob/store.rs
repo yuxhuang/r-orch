@@ -1,7 +1,9 @@
 //! The disk adapter. Writes follow R58: temporary file, sync, rename, and only then may a row name the blob.
 use super::{BlobHash, InvalidHash, MAX_BLOB_BYTES, Scratch};
-use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
+use crate::data_dir::confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read, Write};
 
 #[allow(
@@ -31,8 +33,8 @@ pub enum BlobError {
 
 pub(super) type Result<T> = std::result::Result<T, BlobError>;
 
-/// The steps of a write, in order, and those of the sweep of expired temporaries. Each runs through
-/// [`Hooks`] so a test can see the order and fail one.
+/// The steps of a write, in order, and those of a removal (of an object or of expired temporaries).
+/// Each runs through [`Hooks`] so a test can see the order and fail one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     WriteTmp,
@@ -40,6 +42,7 @@ pub(crate) enum Step {
     Publish,
     SyncDirs,
     RemoveTmp,
+    Unlink,
     SyncRemovals,
 }
 
@@ -53,6 +56,27 @@ struct Direct;
 
 impl Hooks for Direct {
     fn run(&self, _step: Step, op: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        op()
+    }
+}
+
+#[cfg(test)]
+struct RemoveHooks<F> {
+    before_unlink: F,
+    fail_after_unlink: bool,
+}
+
+#[cfg(test)]
+impl<F: Fn() -> Result<()> + Send + Sync> Hooks for RemoveHooks<F> {
+    fn run(&self, step: Step, op: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        if step == Step::Unlink {
+            (self.before_unlink)()?;
+        }
+        if step == Step::SyncRemovals && self.fail_after_unlink {
+            // Stand in for interruption after removal has reached the directory.
+            op()?;
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
         op()
     }
 }
@@ -369,16 +393,60 @@ impl DiskBlobStore {
         Ok((equal && seen == expected.len(), seen as u64))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_remove_hooks(
+        data_root: &ConfinedDir,
+        before_unlink: impl Fn() -> Result<()> + Send + Sync + 'static,
+        fail_after_unlink: bool,
+    ) -> Result<Self> {
+        Self::with_hooks(
+            data_root,
+            Box::new(RemoveHooks {
+                before_unlink,
+                fail_after_unlink,
+            }),
+        )
+    }
+
+    pub(crate) fn owns_object_tree(&self, tree: &ConfinedDir) -> bool {
+        self.sha256.check_same_dir(tree).is_ok()
+    }
+
     /// Deletes a blob's file; an absent blob is success (the `blob.delete` intent is repeated). Returns
-    /// whether a file was removed. A link or special file at the name is refused and left in place.
+    /// whether a file was removed. Only the object that the name stands for is removed: a link, a
+    /// special or mounted file, other bytes under the name, an entry exchanged while it is read and
+    /// a shard reached through a link or a mount are refused and left in place. An answer of `Ok`
+    /// is durable: the shard directory is synced, also where an earlier attempt had unlinked the
+    /// name and stopped.
     pub fn remove(&self, hash: &BlobHash) -> Result<bool> {
         self.writable_tmp()?;
         let (ab, cd, name) = names(hash);
-        match self.shard(&ab, &cd).and_then(|dir| dir.remove_file(&name)) {
-            Ok(()) => Ok(true),
-            Err(e) if is_missing(&e) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        let shard = self
+            .sha256
+            .open_dir_no_mount(&ab)
+            .and_then(|dir| dir.open_dir_no_mount(&cd));
+        let dir = match shard {
+            Ok(dir) => dir,
+            Err(e) if is_missing(&e) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let removed = match dir.open_file_no_mount(&name, FileAccess::Read) {
+            Ok(file) => {
+                // Held open over the unlink, so that its inode cannot name another file.
+                let read = EntryIdentity::of(&file)?;
+                hashes_to(&file, hash)?;
+                self.hooks.run(Step::Unlink, &mut || {
+                    dir.check_recorded_entry(OsStr::new(&name), read)?;
+                    Ok(dir.remove_file(&name)?)
+                })?;
+                true
+            }
+            Err(e) if is_missing(&e) => false,
+            Err(e) => return Err(e.into()),
+        };
+        self.hooks
+            .run(Step::SyncRemovals, &mut || Ok(dir.sync()?))?;
+        Ok(removed)
     }
 
     fn shard(&self, ab: &str, cd: &str) -> std::result::Result<ConfinedDir, ConfinedError> {
@@ -419,6 +487,20 @@ fn missing(hash: &BlobHash, e: ConfinedError) -> BlobError {
     } else {
         e.into()
     }
+}
+
+/// Whether the open file holds the object `hash`, reading no more than an object can have.
+fn hashes_to(file: &File, hash: &BlobHash) -> Result<()> {
+    let mut digest = Sha256::new();
+    if io::copy(&mut file.take(MAX_BLOB_BYTES + 1), &mut digest)? > MAX_BLOB_BYTES {
+        return Err(BlobError::TooLarge {
+            limit: MAX_BLOB_BYTES,
+        });
+    }
+    if BlobHash::from_digest(digest.finalize().into()) != *hash {
+        return Err(BlobError::Corrupt(*hash));
+    }
+    Ok(())
 }
 
 /// Shard directories and file name of a parsed hash: the first two and the next two hex digits.
@@ -724,6 +806,63 @@ mod tests {
         assert!(rig.store.put(b"dirs").is_err());
         // The caller got no hash, so no row names it; the bytes are whole and a later put must retry the directory sync.
         assert_eq!(rig.store.get(&rig.hash).unwrap(), b"dirs");
+    }
+
+    #[test]
+    fn a_removal_is_reported_only_after_its_directory_sync() {
+        let rig = rig(b"removed", Some(Step::SyncRemovals));
+        rig.store.put(b"removed").expect("store the object");
+        assert!(rig.store.remove(&rig.hash).is_err());
+        assert!(!published(&rig.root, &rig.hash));
+        // The name is gone already. Its absence is not an answer until the directory is synced.
+        assert!(rig.store.remove(&rig.hash).is_err());
+        let retry = DiskBlobStore::open(&rig.root).expect("reopen the store");
+        assert!(!retry.remove(&rig.hash).expect("synced absence"));
+    }
+
+    /// Puts another file with the same bytes under the name, after the object was read and
+    /// before the unlink.
+    struct Exchange(std::path::PathBuf);
+
+    impl Hooks for Exchange {
+        fn run(&self, step: Step, op: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+            if step == Step::Unlink {
+                let other = self.0.with_extension("other");
+                std::fs::copy(&self.0, &other).expect("another file");
+                std::fs::rename(&other, &self.0).expect("exchange the entry");
+            }
+            op()
+        }
+    }
+
+    #[test]
+    fn a_removal_takes_only_the_object_that_its_name_stands_for() {
+        let tmp = tempfile::tempdir().expect("temporary folder");
+        let root = ConfinedDir::open(tmp.path()).expect("data root");
+        let store = DiskBlobStore::open(&root).expect("open the store");
+        let hash = store.put(b"invented object").expect("store the object");
+        let (ab, cd, name) = names(&hash);
+        let path = tmp.path().join("blobs/sha256").join(ab).join(cd).join(name);
+
+        // Another file with the same bytes takes the name between the read and the unlink.
+        let exchanged = DiskBlobStore::with_hooks(&root, Box::new(Exchange(path.clone())))
+            .expect("open the store");
+        assert!(matches!(
+            exchanged.remove(&hash),
+            Err(BlobError::Confined(_))
+        ));
+        assert!(path.is_file());
+
+        // Other bytes under the name are a replacement, though a regular file.
+        std::fs::write(&path, b"invented replacement").expect("replace the bytes");
+        assert!(matches!(
+            store.remove(&hash),
+            Err(BlobError::Corrupt(named)) if named == hash
+        ));
+        assert_eq!(
+            std::fs::read(&path).expect("replacement stays"),
+            b"invented replacement"
+        );
     }
 }
 

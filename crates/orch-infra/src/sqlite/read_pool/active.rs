@@ -33,9 +33,44 @@ pub(in crate::sqlite) struct ActiveReads {
     reads: Mutex<Vec<Arc<Active>>>,
     #[cfg(test)]
     after_checkpoint_setup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The one armed pause of a pinned reader, pooled or live verify (issue 135).
+    #[cfg(test)]
+    pinned: Mutex<Option<PinnedPause>>,
 }
 
+#[cfg(test)]
+type PinnedPause = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
 impl ActiveReads {
+    /// The next reader to reach [`Self::pause_pinned_reader`] reports on the receiver and stays
+    /// there until the sender is used or dropped. It has pinned its snapshot and opened no
+    /// object yet.
+    #[cfg(test)]
+    pub(in crate::sqlite) fn pause_next_reader(
+        &self,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, at_pause) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.pinned.lock().expect("pause lock") = Some((entered, released));
+        (at_pause, release)
+    }
+
+    /// Does nothing to a reader for which no pause is armed.
+    #[cfg(test)]
+    pub(in crate::sqlite) fn pause_pinned_reader(
+        &self,
+        reader: &rusqlite::Connection,
+    ) -> rusqlite::Result<()> {
+        let armed = self.pinned.lock().expect("pause lock").take();
+        if let Some((entered, released)) = armed {
+            // BEGIN is deferred: a read is what pins the snapshot.
+            reader.pragma_query_value(None, "user_version", |_| Ok(()))?;
+            let _ = entered.send(());
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        }
+        Ok(())
+    }
+
     /// Track `tx` until the registration ends, so that a checkpoint over both
     /// R127 limits can expire it. A pinned read outside the pool registers too.
     pub(in crate::sqlite) fn register(

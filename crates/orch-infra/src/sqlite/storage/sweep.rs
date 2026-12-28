@@ -4,8 +4,6 @@
 
 use std::time::{Duration, SystemTime};
 
-use orch_core::store::Lane;
-
 use super::*;
 use crate::blob::{BlobHash, TemporarySweep};
 use crate::sqlite::DeletionExclusion;
@@ -30,9 +28,8 @@ impl SqliteStorage {
     /// and retires those unnamed for seven days at `now_ms`, in one transaction
     /// on the maintenance lane. Only an owner may submit it.
     ///
-    /// An answer of `Ok` is a committed page. An uncertain COMMIT is an error,
-    /// and asking again from the same cursor is safe: a retired registration is
-    /// gone, so it gets no second intent.
+    /// An answered page is committed at FULL. An uncertain COMMIT leaves
+    /// retirement and removal deferred until the storage is reopened.
     pub async fn retire_blob_page(
         &self,
         caller: Caller,
@@ -45,41 +42,39 @@ impl SqliteStorage {
             .map(|cursor| cursor.parse::<BlobHash>())
             .transpose()
             .map_err(|_| StoreError::InvalidPage("not a blob sweep cursor".into()))?;
-        let done = Arc::new(Mutex::new(None));
-        let staged = done.clone();
-        self.write_unit(
-            caller,
-            Lane::Maintenance,
-            Box::new(move |unit| {
-                port(unit.ensure_committable())?;
-                let result = retire(
-                    unit.tx,
-                    &unit.shared.disk,
+        port(self.owner.shared.available())?;
+        let shared = self.owner.shared.clone();
+        let receipt = port(self.owner.writer.submit_blob_retirement(
+            Retirement::Deferred,
+            move |tx| {
+                retire(
+                    tx,
+                    &shared.disk,
                     &exclusion,
-                    unit.caller,
+                    &caller,
                     after.as_ref(),
                     now_ms,
-                );
-                let retirement = unit.observed(result)?;
-                *staged
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retirement);
-                Ok(())
-            }),
-        )
-        .await?;
-        let retirement = done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        match retirement {
-            Some(Retirement::Deferred) => Ok(BlobRetirement::Deferred),
-            Some(Retirement::Page { intents, next }) => Ok(BlobRetirement::Page {
+                )
+            },
+        ))?;
+        let retirement = tokio::task::spawn_blocking(move || receipt.wait())
+            .await
+            .map_err(|_| backend("the blob retirement waiter failed"))?;
+        match port(retirement)? {
+            Retirement::Deferred => Ok(BlobRetirement::Deferred),
+            Retirement::Page { intents, next } => Ok(BlobRetirement::Page {
                 retired: intents.len(),
                 next: next.map(|hash| hash.to_string()),
             }),
-            None => Err(backend("the retirement committed without an answer")),
         }
+    }
+
+    pub(in crate::sqlite) fn blob_maintenance_writer(&self) -> &WriterHandle {
+        &self.owner.writer
+    }
+
+    pub(in crate::sqlite) fn blob_maintenance_disk(&self) -> Arc<DiskBlobStore> {
+        self.owner.shared.disk.clone()
     }
 
     /// Removes the temporaries of the whole data directory that are more than

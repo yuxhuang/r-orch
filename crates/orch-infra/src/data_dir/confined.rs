@@ -1156,6 +1156,13 @@ impl ConfinedDir {
         Dir::from_fd(fd).map_err(|e| io::Error::from(e).into())
     }
 
+    /// Retain this directory identity without resolving a name again.
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+        })
+    }
+
     /// An advisory lock on this directory, on an open description of its own, so
     /// that each holder counts by itself, in this process and in others. The
     /// kernel releases it when its process ends. A refused `Nonblock` request is
