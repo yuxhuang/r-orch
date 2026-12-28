@@ -3458,6 +3458,17 @@ mod tests {
 
         // Restore: the backup holds on, and the restore turns it off.
         let (fixture, owner) = imported().await;
+        // The import records the directory. Whole-file backup and restore
+        // also require the served project to be registered in the catalogue.
+        database(&fixture, |connection| {
+            connection
+                .execute(
+                    "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+                     VALUES (?1, ?1, 'synthetic restore project', 'active', 0, 1)",
+                    [&owner.project],
+                )
+                .expect("register the imported project for backup and restore");
+        });
         let data = Arc::new(
             DataDir::acquire(&fixture.data, &fixture.holder).expect("the directory is free"),
         );
