@@ -9,6 +9,7 @@
   },
   "always": [
     {"op": "update", "table": "daemon_config", "key": ["lineage"], "from": {"value": "0123456789abcdef0123456789abcdef", "revision": 1}, "to": {"value": "$lineage", "revision": 2}},
+    {"op": "insert", "table": "daemon_config", "row": {"key": "dispatch-reason", "value": "restore", "revision": 1}},
     {"op": "update", "table": "intents", "key": ["prj_s8fixture", 1], "from": {"done_at": null}, "to": {"done_at": "$stamp_ms"}},
     {"op": "update", "table": "intents", "key": ["prj_s8fixture", 2], "from": {"done_at": null}, "to": {"done_at": "$stamp_ms"}}
   ],

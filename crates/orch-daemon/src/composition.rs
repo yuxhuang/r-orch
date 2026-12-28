@@ -16,6 +16,10 @@
 //! a task of its own gives the callers the outcome then, while the work and the
 //! locks it holds stay where they are. [`WIRE_BOUND`] after T0 no caller is
 //! written to any more, however far its replies got.
+//!
+//! The built runtime decides this start's dispatch state (R44) before preparing
+//! a transport. READY carries the state and its reason. A state that cannot be
+//! read or saved fails the start.
 
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
@@ -28,6 +32,7 @@ use std::time::Duration;
 use orch_core::error::{Error, Result};
 use orch_engine::container::{NativeRuntime, NativeShutdown, NativeStopError};
 use orch_engine::joined_controls::{Book, Controls, LineEnd, Seen};
+use orch_engine::maintenance::dispatch::StartupDispatch;
 use orch_infra::{data_dir::DataDir, storage::remote::FileRemoteStore};
 use orch_peer::NativePeerRuntime;
 use tokio::net::UnixListener;
@@ -99,6 +104,8 @@ struct Front {
     socket: PathBuf,
     config: ServerConfig,
     serve: Serve,
+    /// `--dispatch on|off`. `None` takes the saved state (R44).
+    dispatch: Option<bool>,
 }
 
 /// The socket file a start bound, and its one removal. Whoever takes the guard
@@ -738,7 +745,7 @@ impl StopControl {
         }
     }
 
-    fn build_returned(&self, built: &Result<NativeRuntime>) {
+    fn build_returned<T>(&self, built: &Result<T>) {
         let end = match built {
             Ok(_) => LineEnd::Done,
             Err(_) => LineEnd::Failed,
@@ -888,7 +895,7 @@ impl Startup {
     where
         B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
         F: Future<Output = Result<NativeRuntime>> + Send + 'static,
-        P: FnOnce() -> Result<()> + Send + 'static,
+        P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
     {
         let (ready, startup) = oneshot::channel();
         // The directory carries the 1.0 guard, so this one Arc, made before
@@ -960,9 +967,10 @@ async fn supervise<B, F, P>(
 where
     B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
     F: Future<Output = Result<NativeRuntime>> + Send + 'static,
-    P: FnOnce() -> Result<()> + Send + 'static,
+    P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
 {
     control.reached("the startup socket");
+    let requested = front.dispatch;
     let mut bound = match Bound::open(front, control.clone(), data).await {
         Ok(bound) => bound,
         Err(error) => {
@@ -980,7 +988,13 @@ where
     }
     let handle = Handle::current();
     let build_data = bound.directory.clone().expect("held until the build ends");
-    let mut begun = tokio::task::spawn_blocking(move || handle.block_on(build(build_data)));
+    let mut begun = tokio::task::spawn_blocking(move || -> Result<(NativeRuntime, bool)> {
+        // The build applies the upgrade, so ask before it opens storage.
+        let upgraded = NativeRuntime::upgrade_pending(&build_data)?;
+        handle
+            .block_on(build(build_data))
+            .map(|owner| (owner, upgraded))
+    });
     let built = control
         .watched(&mut signals, async {
             tokio::select! {
@@ -997,7 +1011,12 @@ where
             let data = bound.directory.take().expect("held until the build ends");
             let remove_first = RemoveFirst::new(&bound.endpoint, Box::new(data.clone()));
             let mut stop = NativeRuntime::stop_begun_build(data, admitted, async move {
-                let built = begun.await.map_err(driver_error).and_then(|built| built);
+                // A start stopped during its build decides no dispatch state.
+                let built = begun
+                    .await
+                    .map_err(driver_error)
+                    .and_then(|built| built)
+                    .map(|(owner, _)| owner);
                 returned.build_returned(&built);
                 // The stop releases the directory once this returns. How the
                 // removal ended is read by `Bound::finish`.
@@ -1019,10 +1038,10 @@ where
     };
     control.look(&mut signals);
     control.build_returned(&built);
-    let owner = match built {
-        Ok(owner) => {
+    let (owner, upgraded) = match built {
+        Ok(built) => {
             drop(bound.directory.take());
-            owner
+            built
         }
         Err(error) => {
             let failure = StopFailure::Build(error.to_string());
@@ -1035,16 +1054,37 @@ where
     // Declared after `bound`, so an unwind drops it first.
     let mut composition = Composition::new(owner);
     composition.endpoint = bound.endpoint.clone();
-    control.reached("peer transport preparation");
+    control.reached("the saved dispatch state");
     control.look(&mut signals);
-    let prepared = if control.step(|_, seen| seen.fresh()) {
+    let dispatch = if control.step(|_, seen| seen.fresh()) {
         control
-            .watched(&mut signals, composition.prepare(listener))
+            .watched(
+                &mut signals,
+                composition.owner().start_dispatch(upgraded, requested),
+            )
             .await
+            .map_err(|error| Error::other(format!("the saved dispatch state: {error}")))
     } else {
         Err(Error::other(
-            "native startup stopped before transport preparation",
+            "native startup stopped before saving dispatch",
         ))
+    };
+    control.look(&mut signals);
+    let prepared = match dispatch {
+        Ok(dispatch) => {
+            control.reached("peer transport preparation");
+            if control.step(|_, seen| seen.fresh()) {
+                control
+                    .watched(&mut signals, composition.prepare(listener))
+                    .await
+                    .map(|()| dispatch)
+            } else {
+                Err(Error::other(
+                    "native startup stopped before transport preparation",
+                ))
+            }
+        }
+        Err(error) => Err(error),
     };
     #[cfg(test)]
     Hooks::pause(
@@ -1053,7 +1093,7 @@ where
     )
     .await;
     control.look(&mut signals);
-    let started = prepared.and_then(|()| {
+    let started = prepared.and_then(|dispatch| {
         control.step(|_, seen| {
             if !seen.fresh() {
                 return Err(Error::other(
@@ -1068,16 +1108,17 @@ where
             return Err(Error::other("native startup stopped before activation"));
         }
         composition.start();
-        Ok(())
+        Ok(dispatch)
     });
     let admitted = match started {
-        Ok(()) => {
+        Ok(dispatch) => {
             #[cfg(test)]
             control.hooks.enter_held_write(composition.owner()).await;
             #[cfg(test)]
             Hooks::pause(&control.hooks.before_ready, composition.prepared_address()).await;
             control.look(&mut signals);
             if control.begin_publication() {
+                let publish = move || publish(dispatch);
                 match publish_ready(&control, &mut signals, publish).await {
                     Ok(()) => {
                         bound.hand_over(composition.owner());
@@ -1168,9 +1209,14 @@ mod tests {
     use crate::start_locks::tests::{Entry, tree};
     use orch_core::store::{Caller, Principal};
     use orch_engine::container::EngineSeams;
+    use orch_engine::maintenance::dispatch::DispatchReason;
     use orch_infra::{
         data_dir::{DataDirError, Holder, LockKind},
         process::EnvSnapshot,
+        sqlite::{
+            ConnectionHandle, ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions,
+            Synchronous, migrations, open_connection,
+        },
         storage::paths::Paths,
     };
     use orch_proto::frame::limits;
@@ -1221,7 +1267,7 @@ mod tests {
     {
         let control = Arc::new(StopControl::new());
         let signals = injected().1;
-        Startup::begin(control, locks, listener, front, signals, || Ok(()), build)
+        Startup::begin(control, locks, listener, front, signals, |_| Ok(()), build)
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1249,7 +1295,7 @@ mod tests {
         let (signal, signals) = injected();
         let published = Arc::new(AtomicUsize::new(0));
         let count = published.clone();
-        let publish = move || {
+        let publish = move |_: StartupDispatch| {
             count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -1312,6 +1358,16 @@ mod tests {
         holder: Holder,
     }
 
+    fn composer_holder() -> Holder {
+        Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic-composer-holder".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        }
+    }
+
     impl Fixture {
         fn new() -> Self {
             let temp = tempfile::tempdir().expect("invented project");
@@ -1322,13 +1378,7 @@ mod tests {
             std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o700))
                 .expect("make inert image executable");
             let data = temp.path().join("data");
-            let holder = Holder {
-                kind: LockKind::Daemon,
-                pid: std::process::id(),
-                started_at: "synthetic-composer-holder".into(),
-                binary_version: "test".into(),
-                executable: "/synthetic/orch".into(),
-            };
+            let holder = composer_holder();
             drop(DataDir::acquire(&data, &holder).expect("initialize invented data lock"));
             Self {
                 temp,
@@ -1410,6 +1460,7 @@ mod tests {
                 socket: self.socket(),
                 config: self.config(),
                 serve: Box::new(|_: &NativeRuntime| None),
+                dispatch: None,
             }
         }
 
@@ -1552,10 +1603,19 @@ mod tests {
         data: Arc<DataDir>,
         check: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Result<NativeRuntime> {
+        build_as(project, data, caller(), check).await
+    }
+
+    async fn build_as(
+        project: PathBuf,
+        data: Arc<DataDir>,
+        owner: Caller,
+        check: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Result<NativeRuntime> {
         NativeRuntime::build_checked(
             project.clone(),
             data,
-            caller(),
+            owner,
             project.join("inert-image"),
             EnvSnapshot {
                 base: vec![("HOME".into(), project.as_os_str().into())],
@@ -2266,7 +2326,7 @@ mod tests {
             let (signal, signals) = injected();
             let (entered, entry) = oneshot::channel();
             let (release, blocked) = std::sync::mpsc::channel::<()>();
-            let publish = move || {
+            let publish = move |_: StartupDispatch| {
                 entered.send(()).expect("report the publication");
                 // Longer than the wait for the whole stop below.
                 let _ = blocked.recv_timeout(STOP_BOUND + PROOF_BOUND);
@@ -2305,7 +2365,7 @@ mod tests {
             fixture.listener(),
             fixture.front(),
             injected().1,
-            || Err(Error::other("invented publication failure")),
+            |_| Err(Error::other("invented publication failure")),
             move |data| build(project, data, false),
         );
         assert!(
@@ -2533,7 +2593,7 @@ mod tests {
         let project = fixture.project.clone();
         let (entered, entry) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let publish = move || {
+        let publish = move |_: StartupDispatch| {
             entered.send(()).expect("report the publication");
             blocked
                 .recv_timeout(PROOF_BOUND)
@@ -2570,7 +2630,7 @@ mod tests {
         let project = fixture.project.clone();
         let (entered, entry) = oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel::<()>();
-        let publish = move || {
+        let publish = move |_: StartupDispatch| {
             entered.send(()).expect("report the publication");
             let _ = blocked.recv_timeout(STOP_BOUND + PROOF_BOUND);
             Ok(())
@@ -2623,6 +2683,7 @@ mod tests {
             socket: fixture.socket(),
             config: config.clone(),
             serve: Box::new(move |_: &NativeRuntime| Some(served)),
+            dispatch: None,
         };
         let project = fixture.project.clone();
         let (open, opened) = oneshot::channel::<()>();
@@ -2726,7 +2787,7 @@ mod tests {
             let (open, opened) = oneshot::channel::<()>();
             let (entered, publishing) = oneshot::channel();
             let (unblock, blocked) = std::sync::mpsc::channel::<()>();
-            let publish = move || {
+            let publish = move |_: StartupDispatch| {
                 entered.send(()).expect("report the publication");
                 if way == Way::DetachedPublication {
                     blocked
@@ -2845,7 +2906,7 @@ mod tests {
             fixture.listener(),
             fixture.front(),
             injected().1,
-            || Ok(()),
+            |_| Ok(()),
             move |data| {
                 build_checking(project, data, async move {
                     reached.send(()).expect("report the build");
@@ -3047,7 +3108,7 @@ mod tests {
             fixture.listener(),
             front,
             injected().1,
-            || Ok(()),
+            |_| Ok(()),
             move |data| build(project, data, false),
         );
         within(entry).await.expect("the session layer is asked for");
@@ -3089,7 +3150,7 @@ mod tests {
             fixture.listener(),
             fixture.front(),
             injected().1,
-            || Ok(()),
+            |_| Ok(()),
             move |data| {
                 build_checking(project, data, async move {
                     reached.send(()).expect("report the build");
@@ -3194,5 +3255,416 @@ mod tests {
             b"invented"
         );
         fixture.released().await;
+    }
+
+    /// One composed start with `--dispatch` as `requested`, stopped again.
+    /// Answers what READY was published with, or why the start failed.
+    async fn dispatch_start(
+        fixture: &Fixture,
+        owner: Caller,
+        requested: Option<bool>,
+    ) -> std::result::Result<StartupDispatch, String> {
+        let project = fixture.project.clone();
+        let mut front = fixture.front();
+        front.dispatch = requested;
+        let (sent, published) = std::sync::mpsc::channel();
+        let mut startup = Startup::begin(
+            Arc::new(StopControl::new()),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            move |dispatch| {
+                sent.send(dispatch).expect("the test holds the receiver");
+                Ok(())
+            },
+            move |data| build_as(project, data, owner, async { Ok(()) }),
+        );
+        let ready = within(startup.wait_ready()).await;
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        match ready {
+            Ok(()) => Ok(published.try_recv().expect("READY was published")),
+            Err(error) => {
+                assert!(published.try_recv().is_err(), "READY despite {error}");
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// Work on the database while no start holds its directory.
+    fn database<T>(fixture: &Fixture, work: impl FnOnce(&ConnectionHandle<'_>) -> T) -> T {
+        let data = DataDir::acquire(&fixture.data, &fixture.holder).expect("the directory is free");
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a connection");
+        work(&connection)
+    }
+
+    /// The stored setting as `value:revision`, or `None` when none was saved.
+    fn saved_row(fixture: &Fixture) -> Option<String> {
+        database(fixture, |connection| {
+            connection
+                .query_row(
+                    "SELECT (SELECT value || ':' || revision FROM daemon_config \
+                     WHERE key = 'dispatch')",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .expect("read the saved dispatch state")
+        })
+    }
+
+    /// R44 across reopens: a start takes the saved state, `--dispatch`
+    /// overrides it both ways, and what a start decides is what the next one
+    /// takes. The project holds no work, so nothing can be given out.
+    #[tokio::test]
+    async fn dispatch_resumes_as_it_was() {
+        use DispatchReason::{NoSavedState, Override, Saved};
+        let fixture = Fixture::new();
+        for (requested, enabled, reason, stored) in [
+            (None, false, NoSavedState, "off:1"),
+            (Some(true), true, Override, "on:2"),
+            (None, true, Saved, "on:2"),
+            (Some(false), false, Override, "off:3"),
+            (None, false, Saved, "off:3"),
+        ] {
+            assert_eq!(
+                dispatch_start(&fixture, caller(), requested).await,
+                Ok(StartupDispatch { enabled, reason }),
+                "--dispatch {requested:?} leaving {stored}"
+            );
+            assert_eq!(saved_row(&fixture).as_deref(), Some(stored));
+        }
+    }
+
+    /// An invented 1.0 project with one task and one idle agent, imported into a
+    /// new data directory. The fixture then serves that project, as the caller
+    /// beside it.
+    async fn imported() -> (Fixture, Caller) {
+        const TIME: &str = "2026-01-01T00:00:00.000Z";
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("invented project");
+        let source = temp.path().join("source");
+        let put = |path: &str, value: &serde_json::Value| {
+            let path = source.join(".orchestry").join(path);
+            std::fs::create_dir_all(path.parent().expect("a file below the state"))
+                .expect("state directory");
+            std::fs::write(path, value.to_string()).expect("state file");
+        };
+        let task = serde_json::json!({
+            "id": "tsk_legacy", "title": "Invented task", "description": "synthetic",
+            "status": "todo", "priority": 2, "labels": [], "depends_on": [],
+            "attempts": 0, "max_attempts": 3, "created_at": TIME, "updated_at": TIME
+        });
+        let agent = serde_json::json!({
+            "id": "agt_legacy", "name": "agt_legacy", "adapter": "shell", "status": "idle",
+            "config": {"approval_policy": "manual"},
+            "stats": {"tasks_completed": 0, "tasks_failed": 0, "total_runs": 0,
+                      "total_runtime_ms": 0}
+        });
+        put("tasks/tsk_legacy.yml", &task);
+        put("tasks/_index.json", &serde_json::json!([task]));
+        put("agents/agt_legacy.yml", &agent);
+        put("agents/_index.json", &serde_json::json!([agent]));
+        for store in ["context", "goals", "messages"] {
+            put(&format!("{store}/_index.json"), &serde_json::json!([]));
+        }
+        put(
+            "state.json",
+            &serde_json::json!({"version": 1, "running": {}}),
+        );
+        std::fs::create_dir(temp.path().join("tmp")).expect("import scratch");
+        let data = temp.path().join("data");
+        let outcome = Box::pin(crate::import_offline(
+            crate::ImportRequest {
+                source: source.clone(),
+                data_home: temp.path().join("data-home"),
+                data_dir: Some(data.clone()),
+                tmp_dir: temp.path().join("tmp"),
+                socket: None,
+                dry_run: false,
+                resume: false,
+                confirm_preapproval: false,
+                assume_stopped: Vec::new(),
+                memory_limit: None,
+            },
+            Arc::default(),
+        ))
+        .await;
+        assert_eq!(
+            (outcome.exit_code, outcome.unfinished),
+            (0, false),
+            "{}: {}",
+            outcome.detail,
+            outcome.report_json
+        );
+        let project = source.canonicalize().expect("the invented source resolves");
+        let image = project.join("inert-image");
+        std::fs::write(&image, b"#!/bin/sh\nexit 97\n").expect("write inert image");
+        std::fs::set_permissions(image, std::fs::Permissions::from_mode(0o700))
+            .expect("make inert image executable");
+        let id = std::fs::read_to_string(project.join(".orch-project"))
+            .expect("the import published its pointer");
+        let owner = Caller {
+            project: id.trim().into(),
+            principal: Principal::Owner {
+                identity: "fixture-owner".into(),
+            },
+        };
+        let fixture = Fixture {
+            temp,
+            project,
+            data,
+            holder: composer_holder(),
+        };
+        (fixture, owner)
+    }
+
+    /// R44: after an import, a restore or a migrating start, dispatch is off and
+    /// stays off at the next start. The import and the restore save that off
+    /// themselves; the upgrade is the start's own, so it gives its reason.
+    #[tokio::test]
+    async fn dispatch_is_off_after_import_restore_and_migration() {
+        use DispatchReason::{Import, Migration, Override, Restore, Saved};
+        let off = |reason| -> std::result::Result<StartupDispatch, String> {
+            Ok(StartupDispatch {
+                enabled: false,
+                reason,
+            })
+        };
+
+        // Import: it leaves a saved off where no state had been.
+        let (fixture, owner) = imported().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+        assert_eq!(
+            dispatch_start(&fixture, owner.clone(), None).await,
+            off(Import)
+        );
+        assert_eq!(
+            dispatch_start(&fixture, owner.clone(), None).await,
+            off(Import)
+        );
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+
+        assert_eq!(
+            dispatch_start(&fixture, owner.clone(), Some(false)).await,
+            off(Override)
+        );
+        assert_eq!(dispatch_start(&fixture, owner, None).await, off(Saved));
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+
+        // Restore: the backup holds on, and the restore turns it off.
+        let (fixture, owner) = imported().await;
+        // The import records the directory. Whole-file backup and restore
+        // also require the served project to be registered in the catalogue.
+        database(&fixture, |connection| {
+            connection
+                .execute(
+                    "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+                     VALUES (?1, ?1, 'synthetic restore project', 'active', 0, 1)",
+                    [&owner.project],
+                )
+                .expect("register the imported project for backup and restore");
+        });
+        let data = Arc::new(
+            DataDir::acquire(&fixture.data, &fixture.holder).expect("the directory is free"),
+        );
+        let storage = Arc::new(
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("the storage"),
+        );
+        storage
+            .saved_dispatch(owner.clone())
+            .expect("an owner")
+            .save(true)
+            .await
+            .expect("save dispatch on");
+        let worker = storage.clone();
+        let backup_owner = owner.clone();
+        let backup = tokio::task::spawn_blocking(move || {
+            worker.backup(
+                backup_owner,
+                &DeletionExclusion::default(),
+                "synthetic-generation1",
+            )
+        })
+        .await
+        .expect("the backup's thread")
+        .expect("a full backup");
+        Arc::into_inner(storage)
+            .expect("the only handle")
+            .close()
+            .await
+            .expect("a closed storage");
+        drop(data);
+        assert_eq!(saved_row(&fixture).as_deref(), Some("on:2"));
+        let restored = Box::pin(crate::restore_offline(
+            crate::OfflinePlace {
+                project: fixture.project.clone(),
+                data_home: fixture.root().join("data-home"),
+                data_dir: Some(fixture.data.clone()),
+                tmp_dir: fixture.root().join("tmp"),
+                socket: None,
+            },
+            crate::RestoreRequest::Restore {
+                backup: fixture.data.join("backups").join(backup),
+                yes: true,
+            },
+            &mut |_| Ok(true),
+        ))
+        .await;
+        assert_eq!(restored.exit_code, 0, "{}", restored.detail);
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:3"));
+        assert_eq!(
+            dispatch_start(&fixture, owner.clone(), None).await,
+            off(Restore)
+        );
+        assert_eq!(
+            dispatch_start(&fixture, owner.clone(), None).await,
+            off(Restore)
+        );
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:3"));
+
+        assert_eq!(
+            dispatch_start(&fixture, owner.clone(), Some(true)).await,
+            Ok(StartupDispatch {
+                enabled: true,
+                reason: Override
+            })
+        );
+        assert_eq!(
+            dispatch_start(&fixture, owner, None).await,
+            Ok(StartupDispatch {
+                enabled: true,
+                reason: Saved
+            })
+        );
+        assert_eq!(saved_row(&fixture).as_deref(), Some("on:4"));
+
+        // Migration: a database of the previous schema that holds on. The flag
+        // still wins over the upgrade's off.
+        for (requested, first, stored) in [
+            (None, off(Migration), "off:2"),
+            (
+                Some(true),
+                Ok(StartupDispatch {
+                    enabled: true,
+                    reason: Override,
+                }),
+                "on:3",
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let data = DataDir::acquire(&fixture.data, &fixture.holder).expect("the directory");
+            let mut connection =
+                open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("a writer");
+            migrations::apply_migrations(
+                &data,
+                &mut connection,
+                &migrations::SHIPPED_STEPS[..migrations::SCHEMA_VERSION - 1],
+                migrations::DiskSpace {
+                    available: 100 * 1024 * 1024 * 1024,
+                    total: 200 * 1024 * 1024 * 1024,
+                },
+            )
+            .expect("the previous schema");
+            connection
+                .execute(
+                    "INSERT INTO daemon_config(key,value,revision) VALUES('dispatch','on',1)",
+                    [],
+                )
+                .expect("saved on before the upgrade");
+            drop(connection);
+            drop(data);
+
+            assert_eq!(dispatch_start(&fixture, caller(), requested).await, first);
+            assert_eq!(saved_row(&fixture).as_deref(), Some(stored));
+            // Nothing is left to upgrade: the next start takes what was saved.
+            let next = dispatch_start(&fixture, caller(), None)
+                .await
+                .expect("an ordinary start");
+            assert_eq!((next.enabled, next.reason), (requested.is_some(), Saved));
+        }
+    }
+
+    /// A state that cannot be saved or read fails the start before READY, also
+    /// with `--dispatch`, and leaves the row; a later start over the repaired
+    /// database decides again. A start stopped during its build decides nothing.
+    #[tokio::test]
+    async fn a_dispatch_state_that_cannot_be_kept_fails_the_start() {
+        let fixture = Fixture::new();
+        dispatch_start(&fixture, caller(), Some(true))
+            .await
+            .expect("a first start");
+
+        database(&fixture, |connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER refuse_dispatch BEFORE INSERT ON daemon_config
+                     WHEN NEW.key = 'dispatch'
+                     BEGIN SELECT RAISE(ABORT, 'synthetic dispatch refusal'); END;",
+                )
+                .expect("refuse the save");
+        });
+        let error = dispatch_start(&fixture, caller(), Some(false))
+            .await
+            .expect_err("the save is refused");
+        assert!(error.contains("the saved dispatch state"), "{error}");
+        assert_eq!(saved_row(&fixture).as_deref(), Some("on:1"));
+
+        database(&fixture, |connection| {
+            connection
+                .execute_batch(
+                    "DROP TRIGGER refuse_dispatch;
+                     UPDATE daemon_config SET value = 'bad' WHERE key = 'dispatch';",
+                )
+                .expect("damage the row");
+        });
+        for requested in [None, Some(false)] {
+            let error = dispatch_start(&fixture, caller(), requested)
+                .await
+                .expect_err("a damaged row is read as neither on nor off");
+            assert!(error.contains("the saved dispatch state"), "{error}");
+        }
+        assert_eq!(saved_row(&fixture).as_deref(), Some("bad:1"));
+
+        database(&fixture, |connection| {
+            connection
+                .execute_batch("UPDATE daemon_config SET value = 'on' WHERE key = 'dispatch';")
+                .expect("repair the row");
+        });
+        assert_eq!(
+            dispatch_start(&fixture, caller(), None).await,
+            Ok(StartupDispatch {
+                enabled: true,
+                reason: DispatchReason::Saved,
+            })
+        );
+
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let mut front = fixture.front();
+        front.dispatch = Some(true);
+        let (reached, build_reached) = oneshot::channel();
+        let (open, opened) = oneshot::channel::<()>();
+        let mut startup = begin(fixture.locks(), fixture.listener(), front, move |data| {
+            build_checking(project, data, async move {
+                reached.send(()).expect("report the build");
+                opened.await.expect("the test lets the build end");
+                Ok(())
+            })
+        });
+        within(build_reached).await.expect("the build is held");
+        startup.request_stop(Instant::now());
+        open.send(()).expect("let the build end");
+        within(startup.wait_ready())
+            .await
+            .expect_err("the start was stopped");
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture), None);
     }
 }

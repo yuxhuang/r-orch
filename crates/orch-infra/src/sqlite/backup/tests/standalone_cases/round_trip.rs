@@ -379,6 +379,7 @@ async fn a_standalone_backup_is_restored_into_a_fresh_data_directory_and_reopene
     let before = pairs(&backed_up, CONFIG);
     let mut stamped = before.clone();
     stamped.insert("dispatch".into(), "off".into());
+    stamped.insert("dispatch-reason".into(), "restore".into());
     stamped.insert("generation".into(), staged.generation.clone());
     stamped.insert("lineage".into(), staged.lineage.clone());
     assert_eq!(pairs(&restored_db, CONFIG), stamped);

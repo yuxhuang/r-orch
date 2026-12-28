@@ -616,6 +616,7 @@ async fn an_archive_stage_copies_every_row_and_then_changes_only_the_listed_valu
         (DESTINATION, 5),
     );
     expected.setting("dispatch", Some(("on", 7)), ("off", 8));
+    expected.setting("dispatch-reason", None, ("restore", 1));
     expect_stops_completed(&mut expected);
     let found = image(&staged_database(&fixture));
     assert_eq!(differences(&expected, &found), Vec::<Difference>::new());
@@ -640,6 +641,7 @@ async fn an_archive_stage_inserts_an_absent_directory_and_switch_and_replaces_a_
     expect_new_ids(&mut expected, &staged, Some(("synthetic-generation", 5)));
     expected.setting("project-directory", None, (DESTINATION, 1));
     expected.setting("dispatch", None, ("off", 1));
+    expected.setting("dispatch-reason", None, ("restore", 1));
     expect_stops_completed(&mut expected);
     let found = image(&staged_database(&fixture));
     assert_eq!(differences(&expected, &found), Vec::<Difference>::new());
@@ -660,6 +662,8 @@ async fn a_plain_stage_keeps_the_recorded_directory() {
     expect_dropped_references(&mut expected);
     expect_new_ids(&mut expected, &staged, None);
     // The switch was off and the directory is not the plain restore's to set.
+    // The restore still records why the switch is off.
+    expected.setting("dispatch-reason", None, ("restore", 1));
     expect_stops_completed(&mut expected);
     let found = image(&staged_database(&fixture));
     assert_eq!(differences(&expected, &found), Vec::<Difference>::new());
@@ -688,6 +692,7 @@ async fn an_older_backup_is_compared_against_its_own_migrated_copy() {
         expected.setting("project-directory", None, (DESTINATION, 1));
         // The migration itself turned the switch off, in the baseline too.
         expected.setting("dispatch", Some(("off", 8)), ("off", 8));
+        expected.setting("dispatch-reason", None, ("restore", 1));
         expect_stops_completed(&mut expected);
         assert_eq!(
             differences(&expected, &found),
