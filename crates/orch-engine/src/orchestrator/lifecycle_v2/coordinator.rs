@@ -11,6 +11,7 @@ use super::{
         StartPhase,
     },
 };
+use crate::container::assembly::saved_off;
 #[cfg(test)]
 use crate::container::held_launch::LaunchRecord;
 use crate::container::{
@@ -19,7 +20,8 @@ use crate::container::{
     held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
     restart_authority::{Authority, RenewError, observe_not_started},
 };
-use crate::joined_controls::{self, Launch};
+use crate::joined_controls::{self, Launch, Origin};
+use crate::maintenance::dispatch::SavedDispatch;
 use crate::run_cap;
 use crate::run_events::RunEventSequence;
 mod disposal;
@@ -1026,6 +1028,12 @@ struct Continuations {
     /// Makes a run's collector over the storage's retained writer (T16). Only
     /// an inactive composition sets it; without it a collector uses the port.
     retainer: std::sync::OnceLock<Retainer>,
+    /// Where a stored receipt is read once the writer refuses its lookup (R139).
+    /// Only a composition over SQLite sets it.
+    receipts: std::sync::OnceLock<Arc<dyn start::Receipts>>,
+    /// The saved dispatch state that a start asks under the claim gate (R44).
+    /// A runtime without one asks nothing.
+    switch: std::sync::OnceLock<Arc<dyn SavedDispatch>>,
     /// Workers whose failed supervision may have lost the lease before proving reap.
     reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -1363,12 +1371,36 @@ impl Runtime {
         self.dispatch_controlled(request, None).await
     }
 
+    /// [`Self::dispatch`] asked for by an owner of the served project, which
+    /// dispatch being off does not refuse (R44).
+    pub(super) async fn dispatch_for_owner(
+        &self,
+        caller: &Caller,
+        request: Dispatch,
+    ) -> Result<Job> {
+        start::dispatcher(caller)?;
+        if caller.project != self.deps.caller.project {
+            return Err(StoreError::StaleEpoch.into());
+        }
+        self.dispatch_as(request, None, Origin::Owner).await
+    }
+
     /// [`Self::dispatch`] under the start controls of one launch request.
     /// Nothing in production passes them.
     pub(super) async fn dispatch_controlled(
         &self,
         request: Dispatch,
         launch: Option<Arc<Launch>>,
+    ) -> Result<Job> {
+        let origin = launch.as_deref().map_or(Origin::Automatic, Launch::origin);
+        self.dispatch_as(request, launch, origin).await
+    }
+
+    async fn dispatch_as(
+        &self,
+        request: Dispatch,
+        launch: Option<Arc<Launch>>,
+        origin: Origin,
     ) -> Result<Job> {
         #[cfg(test)]
         if let Some(command) = self
@@ -1381,8 +1413,9 @@ impl Runtime {
             return Err(Error::Stopped);
         }
 
-        if let Some(receipt) = start::replay_start(
+        if let Some(receipt) = start::retrieve_start(
             self.deps.storage.as_ref(),
+            self.continuations.receipts.get().map(Arc::as_ref),
             self.deps.caller.clone(),
             request.key.clone(),
             request_hash(&request)?,
@@ -1476,6 +1509,7 @@ impl Runtime {
                 finish,
                 serial,
                 request,
+                origin,
                 control.clone(),
                 authority,
                 continuations.clone(),
@@ -1713,6 +1747,16 @@ impl Runtime {
     /// `retainer`. The first call decides.
     pub(super) fn retain_through(&self, retainer: Retainer) {
         let _ = self.continuations.retainer.set(retainer);
+    }
+    /// Stored receipts are read from `storage` past the writer's drain cutoff.
+    /// The first call decides.
+    pub(super) fn receipts_from(&self, storage: Arc<dyn start::Receipts>) {
+        let _ = self.continuations.receipts.set(storage);
+    }
+    /// Every start that reaches the claim gate from here on asks `switch`. The
+    /// first call decides.
+    pub(super) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
+        let _ = self.continuations.switch.set(switch);
     }
     /// The authority of a bound runtime, which opens the timer's expiry writer.
     pub(super) fn authority(&self) -> Option<&Arc<Authority>> {
@@ -2087,11 +2131,16 @@ mod new_start_tests {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the admitted start's own state, handed to its job"
+)]
 async fn execute(
     deps: Arc<Dependencies>,
     finish: Arc<Owner>,
     serial: Arc<Mutex<()>>,
     request: Dispatch,
+    origin: Origin,
     control: Arc<Control>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
     continuations: Arc<Continuations>,
@@ -2135,8 +2184,9 @@ async fn execute(
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let hash = request_hash(&request)?;
-    if let Some(receipt) = start::replay_start(
+    if let Some(receipt) = start::retrieve_start(
         deps.storage.as_ref(),
+        continuations.receipts.get().map(Arc::as_ref),
         deps.caller.clone(),
         request.key.clone(),
         hash.clone(),
@@ -2152,6 +2202,20 @@ async fn execute(
     }
     if token.is_cancelled() {
         return Ok(Outcome::Cancelled);
+    }
+    // R44: a receipt replays first, then the seal refuses, then the saved
+    // switch. It is read under the claim gate, held from here through the
+    // claim's commit, so a save made under that gate cannot fall in between.
+    // A refusal is a start not made: nothing is written and no retry is spent.
+    if let Some(switch) = continuations.switch.get() {
+        let refusal = if deps.admission.is_closed() {
+            Some(joined_controls::Refusal::ShuttingDown)
+        } else {
+            saved_off::refusal(&switch.load().await, origin)
+        };
+        if let Some(refusal) = refusal {
+            return Ok(Outcome::Blocked(Blocked::Controls(refusal)));
+        }
     }
     // Refused before selection, whatever the two rows now say: a spent retry
     // budget would otherwise take the task to the exhaustion writer.

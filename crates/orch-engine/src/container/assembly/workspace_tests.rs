@@ -42,6 +42,18 @@ fn caller() -> Caller {
     }
 }
 
+/// Saves the dispatch state as `dispatch.set` will.
+async fn save_dispatch(runtime: &NativeRuntime, on: bool) {
+    runtime
+        .inner
+        .storage
+        .saved_dispatch(caller())
+        .expect("the owner's switch")
+        .save(on)
+        .await
+        .expect("the state is saved");
+}
+
 /// The one Git construction of this file: a closed environment, a private
 /// HOME and no global or system configuration.
 fn git_output(root: &Path, args: &[&str]) -> std::process::Output {
@@ -165,6 +177,8 @@ impl Fixture {
             )
             .await
             .unwrap();
+            // The served runtime asks the saved switch (R44).
+            save_dispatch(&runtime, true).await;
             (runtime, None)
         };
         let path = root.path().to_path_buf();
@@ -206,6 +220,7 @@ impl Fixture {
         )
         .await
         .unwrap();
+        save_dispatch(&runtime, true).await;
         Self {
             root: None,
             path: path.to_path_buf(),
@@ -4542,5 +4557,228 @@ async fn an_ambiguous_release_check_never_releases_the_original_helper() {
         // The committed receipt is the process the controller saw held.
         assert_eq!(recorded(&f.run("run_0000001").await.unwrap()), held.helper);
         f.runtime.shutdown().await;
+    }
+}
+
+/// R44 and R139 at the served runtime's local entry.
+mod entry {
+    use super::*;
+
+    impl Fixture {
+        /// The answer to a local request, or to the owner's own. A job frees
+        /// its task only once it is joined, so a busy task is asked again.
+        async fn answer(&self, key: &str, explicit: bool, owner: bool) -> NativeCompletion {
+            let job = tokio::time::timeout(WAIT, async {
+                loop {
+                    let mut request = self.request(TASK, AGENT, key);
+                    request.explicit = explicit;
+                    let admitted = if owner {
+                        self.runtime.dispatch_for_owner(&caller(), request).await
+                    } else {
+                        self.runtime.dispatch(request).await
+                    };
+                    match admitted {
+                        Ok(job) => break job,
+                        Err(error) if format!("{error:?}").contains("Stopped") => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(error) => panic!("not admitted: {error:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("the task becomes free");
+            finished(job).await
+        }
+
+        /// Nothing was given out: the rows stand as `before` had them, with no
+        /// lease and no run.
+        async fn assert_nothing_given_out(&self, before: &Fields) {
+            let now = self.fields().await;
+            assert_eq!(now.intent, None);
+            assert_eq!(now.task, before.task);
+            assert_eq!(now.agent, before.agent);
+            assert_eq!(self.leases().await, 0);
+            assert!(self.run("run_0000001").await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn while_dispatch_is_off_only_the_owners_start_runs() {
+        let f = Fixture::new().await;
+        f.seed(WorkspaceMode::Shared, "exit 0").await;
+        save_dispatch(&f.runtime, false).await;
+        let before = f.fields().await;
+        // `explicit` selects task statuses and is no override. The second body
+        // is no conflict, so the first refusal stored no receipt.
+        for explicit in [false, true] {
+            let refused = f.answer("off", explicit, false).await;
+            assert_eq!(refused.block_kind(), Some("switched_off"), "{explicit}");
+        }
+        let task_principal = Caller {
+            principal: Principal::Task {
+                identity: "agent".into(),
+                task: TASK.into(),
+                run: "run_holder".into(),
+                lineage: "synthetic-lineage".into(),
+                epoch: 1,
+            },
+            ..caller()
+        };
+        let other_project = Caller {
+            project: "another".into(),
+            ..caller()
+        };
+        for outsider in [task_principal, other_project] {
+            let request = f.request(TASK, AGENT, "off");
+            let refused = f.runtime.dispatch_for_owner(&outsider, request).await;
+            assert!(refused.is_err(), "{outsider:?}");
+        }
+        f.assert_nothing_given_out(&before).await;
+
+        let owned = f.answer("off", false, true).await;
+        assert!(!owned.blocked() && !owned.failed(), "{owned:?}");
+        assert!(f.run("run_0000001").await.is_some());
+        // Its receipt replays to a local request while dispatch is still off.
+        let replayed = f.answer("off", false, false).await;
+        assert!(replayed.replayed(), "{replayed:?}");
+        let report = f.runtime.shutdown().await;
+        assert_eq!(report.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_state_refuses_the_owner_too_and_a_missing_one_is_off() {
+        let f = Fixture::new().await;
+        f.seed(WorkspaceMode::Shared, "exit 0").await;
+        let data = f.runtime.inner.directory.upgrade().expect("the held data");
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a second writer connection");
+        let before = f.fields().await;
+
+        let damaged = connection
+            .execute(
+                "UPDATE daemon_config SET value = 'bad' WHERE key = 'dispatch'",
+                [],
+            )
+            .expect("the row is damaged");
+        assert_eq!(damaged, 1);
+        for owner in [false, true] {
+            let refused = f.answer("damaged", false, owner).await;
+            assert_eq!(refused.block_kind(), Some("switch_unreadable"), "{owner}");
+        }
+        f.assert_nothing_given_out(&before).await;
+
+        let removed = connection
+            .execute("DELETE FROM daemon_config WHERE key = 'dispatch'", [])
+            .expect("the row is removed");
+        assert_eq!(removed, 1);
+        let refused = f.answer("never-saved", false, false).await;
+        assert_eq!(refused.block_kind(), Some("switched_off"));
+        f.assert_nothing_given_out(&before).await;
+        let owned = f.answer("never-saved", false, true).await;
+        assert!(!owned.blocked() && !owned.failed(), "{owned:?}");
+        drop(connection);
+        drop(data);
+        let report = f.runtime.shutdown().await;
+        assert_eq!(report.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn off_saved_while_a_start_waits_at_the_claim_gate_refuses_it() {
+        let f = Fixture::new().await;
+        f.seed(WorkspaceMode::Shared, "exit 0").await;
+        let before = f.fields().await;
+        let gate = f.runtime.inner.lifecycle.hold_claim_gate().await;
+        let job = f.dispatch("raced").await;
+        save_dispatch(&f.runtime, false).await;
+        drop(gate);
+        let refused = finished(job).await;
+        assert_eq!(refused.block_kind(), Some("switched_off"));
+        f.assert_nothing_given_out(&before).await;
+
+        // The control: the same key starts once dispatch is on.
+        save_dispatch(&f.runtime, true).await;
+        let started = f.answer("raced", false, false).await;
+        assert!(!started.blocked() && !started.failed(), "{started:?}");
+        let report = f.runtime.shutdown().await;
+        assert_eq!(report.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn a_spent_retry_is_not_exhausted_while_dispatch_is_off() {
+        let f = Fixture::new().await;
+        f.runtime
+            .inner
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = TASK.into();
+                task.status = TaskStatus::Retrying;
+                task.attempts = 3;
+                task.max_attempts = 3;
+                task.assignee = None;
+                task.workspace_mode = Some(WorkspaceMode::Shared);
+                unit.create(Entity::Task(Box::new(task)))?;
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = AGENT.into();
+                agent.adapter = "shell".into();
+                agent.status = AgentStatus::Idle;
+                agent.current_task = None;
+                agent.config.command = Some("exit 0".into());
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                Ok(())
+            })
+            .await
+            .expect("the spent task is seeded");
+        save_dispatch(&f.runtime, false).await;
+        let before = f.fields().await;
+        let refused = f.answer("spent", false, false).await;
+        assert_eq!(refused.block_kind(), Some("switched_off"));
+        f.assert_nothing_given_out(&before).await;
+
+        // The control: with dispatch on, the same request records the failure.
+        save_dispatch(&f.runtime, true).await;
+        f.answer("spent", false, false).await;
+        assert_eq!(f.task(TASK).await.status, TaskStatus::Failed);
+        let _ = f.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn past_the_writer_cutoff_the_local_entry_serves_the_stored_receipt_only() {
+        let f = Fixture::new().await;
+        f.seed(WorkspaceMode::Shared, "exit 0").await;
+        let ran = f.answer("cut", false, false).await;
+        assert!(!ran.blocked() && !ran.failed(), "{ran:?}");
+        let admitted = tokio::time::Instant::now()
+            .checked_sub(STOP_DRAIN)
+            .expect("a monotonic clock older than the drain");
+        f.runtime.seal(admitted);
+
+        let replayed = f.answer("cut", false, false).await;
+        assert!(replayed.replayed(), "{replayed:?}");
+        let mut changed = f.request(TASK, AGENT, "cut");
+        changed.explicit = true;
+        let conflict = f
+            .runtime
+            .dispatch(changed)
+            .await
+            .err()
+            .expect("a changed body is a conflict");
+        assert!(
+            format!("{conflict:?}").contains("RequestKeyConflict"),
+            "{conflict:?}"
+        );
+        // Nothing is inferred of a key with no receipt: the writer's refusal.
+        let fresh = f
+            .runtime
+            .dispatch(f.request(TASK, AGENT, "fresh"))
+            .await
+            .err()
+            .expect("the writer is closed");
+        assert!(
+            format!("{fresh:?}").contains("SQLite writer is closed"),
+            "{fresh:?}"
+        );
+        let _ = f.runtime.shutdown().await;
     }
 }

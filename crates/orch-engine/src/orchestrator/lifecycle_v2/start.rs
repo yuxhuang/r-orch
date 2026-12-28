@@ -671,6 +671,57 @@ pub(super) async fn replay_start(
     }
 }
 
+/// Stored request receipts, read from a committed snapshot and not through the
+/// writer. Assembly implements it for the concrete storage.
+#[async_trait::async_trait]
+pub(crate) trait Receipts: Send + Sync {
+    /// The receipt committed under `scope`, checked against `op` and
+    /// `req_sha256` as the writer checks it. [`KeyCheck::New`] says only that
+    /// this view holds no live receipt.
+    async fn receipt(
+        &self,
+        caller: Caller,
+        scope: RequestScope,
+        op: &'static str,
+        req_sha256: String,
+        now_ms: i64,
+    ) -> orch_core::store::Result<KeyCheck>;
+}
+
+/// [`replay_start`], answered from a committed snapshot when the writer cannot
+/// answer (R139): at its drain cutoff it refuses a lookup that a stored receipt
+/// still answers, a queued one included. Only a receipt that is there answers.
+/// Without one the writer's refusal stands, as it says nothing about the key.
+pub(super) async fn retrieve_start(
+    storage: &dyn Storage,
+    receipts: Option<&dyn Receipts>,
+    caller: Caller,
+    key: String,
+    hash: String,
+    now: i64,
+) -> Result<Option<Option<String>>> {
+    // `replay_start` refuses a caller who is no dispatcher, and that refusal is
+    // not the backend's: it is returned before anything is read here.
+    let refused = match replay_start(storage, caller.clone(), key.clone(), hash.clone(), now).await
+    {
+        Err(StartError::Store(error @ StoreError::Backend(_))) => error,
+        answer => return answer,
+    };
+    if let Some(receipts) = receipts {
+        let scope = RequestScope::of(&caller, &key)?;
+        match receipts
+            .receipt(caller, scope, "run.start", hash, now)
+            .await
+        {
+            Ok(KeyCheck::Replay(result)) => return Ok(Some(Some(result))),
+            Ok(KeyCheck::ReplayWithoutResult) => return Ok(Some(None)),
+            Ok(KeyCheck::Mismatch) => return Err(StartError::RequestKeyConflict),
+            Ok(KeyCheck::New) | Err(_) => {}
+        }
+    }
+    Err(refused.into())
+}
+
 /// Identity, not expiry, fences the held write. A renewal may change expiry.
 pub(super) fn same_lease(actual: &Lease, expected: &Lease) -> bool {
     actual.task == expected.task
@@ -1462,6 +1513,235 @@ mod final_admission_tests {
                 joined_controls::Refusal::ShuttingDown
             ))
         ));
+    }
+}
+
+/// Stored receipts past the writer's drain cutoff (R139), on a database of the
+/// test's own. No runtime is built and nothing is dispatched.
+#[cfg(test)]
+mod retrieval_tests {
+    use super::*;
+    use crate::container::assembly::test_storage::{
+        DataDir, Holder, LockKind, SqliteStorage, StorageOptions,
+    };
+    use orch_core::store::request_keys::KEY_TTL_MS;
+    use orch_core::test_support::assert_hermetic;
+    use std::sync::Arc;
+
+    const KEY: &str = "synthetic-retrieve-0001";
+    const RUN: &str = "run_stored";
+    const NOW: i64 = 10_000;
+
+    fn hash() -> String {
+        "a".repeat(64)
+    }
+
+    fn other_hash() -> String {
+        "b".repeat(64)
+    }
+
+    fn owner(project: &str, identity: &str) -> Caller {
+        Caller {
+            project: project.into(),
+            principal: Principal::Owner {
+                identity: identity.into(),
+            },
+        }
+    }
+
+    fn daemon() -> Caller {
+        owner("synthetic", "daemon")
+    }
+
+    struct Fixture {
+        storage: SqliteStorage,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Fixture {
+        /// A new database holding one receipt of `caller` under [`KEY`].
+        async fn holding(caller: Caller) -> Self {
+            let temp = tempfile::tempdir().expect("an invented folder");
+            assert_hermetic(temp.path());
+            let data = DataDir::acquire(
+                &temp.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .expect("the invented data directory");
+            let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                .expect("a new database");
+            let scope = RequestScope::of(&caller, KEY).expect("a well-formed key");
+            storage
+                .transaction(caller, Lane::Entities, move |unit| {
+                    unit.store_request_key(&scope, "run.start", &hash(), RUN, NOW)
+                })
+                .await
+                .expect("the receipt is stored");
+            Self {
+                storage,
+                _temp: temp,
+            }
+        }
+
+        async fn retrieve(
+            &self,
+            caller: Caller,
+            key: &str,
+            hash: String,
+            now: i64,
+        ) -> Result<Option<Option<String>>> {
+            retrieve_start(
+                &self.storage,
+                Some(&self.storage),
+                caller,
+                key.into(),
+                hash,
+                now,
+            )
+            .await
+        }
+
+        /// The writer's drain deadline has passed: it takes nothing more.
+        fn cut_off(&self) {
+            self.storage
+                .set_write_drain_deadline(std::time::Instant::now());
+        }
+
+        /// A write of any kind is still refused.
+        async fn assert_writes_stay_closed(&self) {
+            let written = self
+                .storage
+                .transaction(daemon(), Lane::Entities, |_| Ok(()))
+                .await;
+            assert!(writer_closed(&written), "{written:?}");
+        }
+    }
+
+    fn writer_closed<T>(answer: &orch_core::store::Result<T>) -> bool {
+        matches!(answer, Err(error) if error.to_string().contains("SQLite writer is closed"))
+    }
+
+    /// The writer's own refusal, passed on: nothing is inferred about the key.
+    fn uncertain(answer: &Result<Option<Option<String>>>) -> bool {
+        matches!(answer, Err(StartError::Store(error))
+            if error.to_string().contains("SQLite writer is closed"))
+    }
+
+    #[tokio::test]
+    async fn a_stored_receipt_and_a_changed_body_answer_past_the_writer_cutoff() {
+        let f = Fixture::holding(daemon()).await;
+        let replayed = Some(Some(RUN.to_owned()));
+        let before = f.retrieve(daemon(), KEY, hash(), NOW).await;
+        assert_eq!(before.expect("the writer answers"), replayed);
+
+        f.cut_off();
+
+        // The writer is entered and refuses: the lookup alone cannot answer.
+        let written = replay_start(&f.storage, daemon(), KEY.into(), hash(), NOW).await;
+        assert!(uncertain(&written), "{written:?}");
+
+        let after = f.retrieve(daemon(), KEY, hash(), NOW).await;
+        assert_eq!(after.expect("the stored receipt"), replayed);
+        let changed = f.retrieve(daemon(), KEY, other_hash(), NOW).await;
+        assert!(
+            matches!(changed, Err(StartError::RequestKeyConflict)),
+            "{changed:?}"
+        );
+        // Without the read-only retrieval the refusal is all there is.
+        let without = retrieve_start(&f.storage, None, daemon(), KEY.into(), hash(), NOW).await;
+        assert!(uncertain(&without), "{without:?}");
+        f.assert_writes_stay_closed().await;
+    }
+
+    #[tokio::test]
+    async fn an_absent_expired_or_foreign_key_stays_uncertain_past_the_cutoff() {
+        let f = Fixture::holding(daemon()).await;
+        f.cut_off();
+
+        for (case, caller, key, now) in [
+            ("absent", daemon(), "synthetic-retrieve-0002", NOW),
+            ("expired", daemon(), KEY, NOW + KEY_TTL_MS),
+            ("identity", owner("synthetic", "other"), KEY, NOW),
+            ("project", owner("elsewhere", "daemon"), KEY, NOW),
+        ] {
+            // Either body: a receipt that is not there conflicts with nothing.
+            for body in [hash(), other_hash()] {
+                let answer = f.retrieve(caller.clone(), key, body, now).await;
+                assert!(uncertain(&answer), "{case}: {answer:?}");
+            }
+        }
+        // The last live millisecond still replays.
+        let live = f
+            .retrieve(daemon(), KEY, hash(), NOW + KEY_TTL_MS - 1)
+            .await;
+        assert_eq!(live.expect("a live key"), Some(Some(RUN.to_owned())));
+    }
+
+    #[tokio::test]
+    async fn only_a_dispatcher_retrieves_a_receipt() {
+        let task = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Task {
+                identity: "agent".into(),
+                task: "task".into(),
+                run: "run_holder".into(),
+                lineage: "synthetic-lineage".into(),
+                epoch: 1,
+            },
+        };
+        // The task principal's own scope holds a receipt, and it still gets none.
+        let f = Fixture::holding(task.clone()).await;
+        for _ in 0..2 {
+            let answer = f.retrieve(task.clone(), KEY, hash(), NOW).await;
+            assert!(
+                matches!(answer, Err(StartError::Store(StoreError::StaleEpoch))),
+                "{answer:?}"
+            );
+            f.cut_off();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_queued_before_the_cutoff_answers_after_the_writer_refuses_it() {
+        let f = Fixture::holding(daemon()).await;
+        let (entered, holding) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let storage = f.storage.clone();
+        let blocker = tokio::spawn(async move {
+            storage
+                .transaction(daemon(), Lane::Claims, move |_| {
+                    let _ = entered.send(());
+                    let _ = held.recv_timeout(Duration::from_secs(30));
+                    Ok(())
+                })
+                .await
+        });
+        holding.await.expect("the writer is busy");
+
+        // One poll each hands the lookup to the busy writer's queue.
+        let mut plain = std::pin::pin!(replay_start(&f.storage, daemon(), KEY.into(), hash(), NOW));
+        assert!(futures::poll!(plain.as_mut()).is_pending());
+        let mut retrieved = std::pin::pin!(f.retrieve(daemon(), KEY, hash(), NOW));
+        assert!(futures::poll!(retrieved.as_mut()).is_pending());
+        f.cut_off();
+        release.send(()).expect("the writer still waits");
+
+        let plain = plain.await;
+        assert!(uncertain(&plain), "{plain:?}");
+        assert_eq!(
+            retrieved.await.expect("the stored receipt"),
+            Some(Some(RUN.to_owned()))
+        );
+        blocker
+            .await
+            .expect("joined")
+            .expect("an entered transaction finishes");
     }
 }
 

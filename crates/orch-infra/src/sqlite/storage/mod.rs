@@ -37,6 +37,7 @@ mod prune_tests;
 mod query;
 #[cfg(test)]
 mod queue_expiry_tests;
+mod receipts;
 mod reservation;
 mod restart;
 #[cfg(test)]

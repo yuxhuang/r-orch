@@ -169,6 +169,8 @@ pub(crate) struct Outbound {
     events: Arc<crate::events::EventBus>,
     /// This path's wait for its admitted dispatches (#782), and its seal.
     drain: drain::Drain,
+    /// Where a stored receipt is read once the writer refuses its lookup (R139).
+    receipts: Option<Arc<dyn start::Receipts>>,
 }
 
 impl Outbound {
@@ -202,6 +204,7 @@ impl Outbound {
             ids,
             events,
             drain: drain::Drain::default(),
+            receipts: None,
         }
     }
 
@@ -209,6 +212,13 @@ impl Outbound {
     /// closes final admission on both.
     pub(crate) fn sealed_by(mut self, seal: Arc<AtomicBool>) -> Self {
         self.drain = drain::Drain::sharing(seal);
+        self
+    }
+
+    /// Stored receipts are read from `storage` once the writer refuses their
+    /// lookup, as on the local route.
+    pub(crate) fn receipts_from(mut self, storage: Arc<dyn start::Receipts>) -> Self {
+        self.receipts = Some(storage);
         self
     }
 
@@ -249,6 +259,7 @@ impl Outbound {
         let hash = request_hash(&request)?;
         let gate = match enter(
             self.storage.as_ref(),
+            self.receipts.as_deref(),
             &self.caller,
             &request.key,
             &hash,
@@ -624,6 +635,7 @@ enum Entry<G> {
 /// retained row past its expiry must not supply a replay or a conflict.
 async fn enter<G>(
     storage: &dyn Storage,
+    receipts: Option<&dyn start::Receipts>,
     caller: &Caller,
     key: &str,
     hash: &str,
@@ -631,8 +643,9 @@ async fn enter<G>(
     gate: impl std::future::Future<Output = Result<std::result::Result<G, Blocked>>>,
 ) -> Result<Entry<G>> {
     let replay = || {
-        start::replay_start(
+        start::retrieve_start(
             storage,
+            receipts,
             caller.clone(),
             key.to_owned(),
             hash.to_owned(),

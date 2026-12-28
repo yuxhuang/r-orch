@@ -21,6 +21,7 @@ use orch_core::{
     store::{
         Caller, Page, PageRequest, Principal, ReadSnapshot, Record, Storage, StoreError, WriteWork,
         leases::restart::PeerAuthority,
+        request_keys::{KeyCheck, RequestScope},
     },
 };
 #[cfg(test)]
@@ -55,7 +56,7 @@ use orch_infra::{
 use crate::{
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
     events::{EventBus, EventSubscription},
-    orchestrator::lifecycle_v2::assembly::{Lifecycle, Report, TrustedNormalSource},
+    orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
     scheduler::metrics::TickSample,
 };
 use tokio::{
@@ -77,6 +78,22 @@ use health::{
 pub use task_cancel::{CancelTask, TaskCancelled};
 
 type DatabaseOwner = NativeRuntime;
+
+/// The start services read a receipt past the writer's drain cutoff here.
+#[async_trait::async_trait]
+impl Receipts for SqliteStorage {
+    async fn receipt(
+        &self,
+        caller: Caller,
+        scope: RequestScope,
+        op: &'static str,
+        req_sha256: String,
+        now_ms: i64,
+    ) -> orch_core::store::Result<KeyCheck> {
+        self.request_receipt(caller, scope, op, req_sha256, now_ms)
+            .await
+    }
+}
 
 /// Permits of the held process manager and launch factory of an inactive
 /// runtime. The project's limit on local runs ([`crate::run_cap`]) is enforced
@@ -692,10 +709,7 @@ impl NativeRuntime {
     ) -> Result<Self> {
         build_inactive_sqlite(project_root, data, caller, image, environment, seams)
             .await
-            .map(|inner| Self {
-                inner: Arc::new(inner),
-                retained_drain: Default::default(),
-            })
+            .and_then(Self::served)
     }
 
     /// As [`Self::build`], with one check the start has to pass before it
@@ -733,7 +747,16 @@ impl NativeRuntime {
             TestSeam::default(),
         )
         .await
-        .map(|inner| Self {
+        .and_then(Self::served)
+    }
+
+    /// The served form of a composed runtime: its local dispatch asks the
+    /// saved dispatch state (R44).
+    fn served(inner: Inactive) -> Result<Self> {
+        let switch =
+            saved_dispatch::bind(&inner.storage, inner.caller.clone()).map_err(store_error)?;
+        inner.lifecycle.ask_switch(Arc::new(switch));
+        Ok(Self {
             inner: Arc::new(inner),
             retained_drain: Default::default(),
         })
@@ -1309,11 +1332,29 @@ impl NativeRuntime {
     /// Dispatch through the same stored-entity selection, claim, held launch
     /// and finish path the native owner retains. Caller loss drops only the
     /// response; shutdown still drains the admitted job.
+    ///
+    /// A served runtime does not start it while dispatch is off (R44): the job
+    /// answers blocked, `switched_off` or `switch_unreadable`, and nothing is
+    /// written. A stored receipt replays whatever the state.
     pub async fn dispatch(
         &self,
         request: NativeDispatch,
     ) -> std::result::Result<NativeJob, NativeDispatchError> {
         self.inner.lifecycle.dispatch(request).await
+    }
+
+    /// [`Self::dispatch`] asked for by an owner of the served project: it
+    /// starts while dispatch is off (R44), and a saved state that cannot be
+    /// read still refuses it. Nothing in production calls it.
+    pub async fn dispatch_for_owner(
+        &self,
+        caller: &Caller,
+        request: NativeDispatch,
+    ) -> std::result::Result<NativeJob, NativeDispatchError> {
+        self.inner
+            .lifecycle
+            .dispatch_for_owner(caller, request)
+            .await
     }
 
     /// Dispatch a task to a projected remote agent (`<id>@<alias>`) through
@@ -1644,6 +1685,16 @@ pub(crate) async fn build_with(
 #[cfg(test)]
 pub(crate) use orch_infra::sqlite::test_support::{CommitControl, CommitFault};
 
+/// What a service's inline tests open a real database with; their file may not
+/// reach `orch-infra`.
+#[cfg(test)]
+pub(crate) mod test_storage {
+    pub(crate) use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+}
+
 /// What a test adds to the one assembly body: a barrier that holds each
 /// launched helper before its start can observe, commit or release it, and the
 /// storage's synthetic commit-fault control, handed to the sender.
@@ -1844,6 +1895,7 @@ async fn build_gated(
         )
         .await?,
     );
+    lifecycle.receipts_from(storage.clone());
     inbound.bind(lifecycle.clone());
     let peer = Arc::new(
         crate::peer_facade::runtime::PeerRuns::new(
@@ -1871,7 +1923,8 @@ async fn build_gated(
             seams.ids,
             events.clone(),
         )
-        .sealed_by(sealed),
+        .sealed_by(sealed)
+        .receipts_from(storage.clone()),
     );
     let facade = Arc::new(native_facade::NativeFacade::new(
         storage.clone(),
@@ -2090,7 +2143,7 @@ mod tests {
     async fn shutdown_runtime(root: &std::path::Path) -> NativeRuntime {
         std::fs::create_dir(root.join(".orchestry")).unwrap();
         let data = Arc::new(DataDir::acquire(&root.join("data"), &holder()).unwrap());
-        NativeRuntime::build(
+        let runtime = NativeRuntime::build(
             root.to_path_buf(),
             data,
             caller(),
@@ -2099,7 +2152,17 @@ mod tests {
             seams(root),
         )
         .await
-        .unwrap()
+        .unwrap();
+        // Dispatch on: a new database has no saved state, which is off (R44).
+        runtime
+            .inner
+            .storage
+            .saved_dispatch(caller())
+            .expect("the owner's switch")
+            .save(true)
+            .await
+            .expect("the state is saved");
+        runtime
     }
 
     fn file_caller() -> Caller {
@@ -4575,7 +4638,7 @@ mod restart_debt_tests {
 
 mod retention;
 mod saved_dispatch;
-mod saved_off;
+pub(crate) mod saved_off;
 mod start_check;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
 mod sweep;

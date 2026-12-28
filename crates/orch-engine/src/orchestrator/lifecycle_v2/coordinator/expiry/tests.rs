@@ -452,6 +452,7 @@ impl Fixture {
                 key: "claims-closed".into(),
                 explicit: true,
             },
+            crate::joined_controls::Origin::Automatic,
             Arc::new(Control::new()),
             runtime.authority.clone(),
             runtime.continuations.clone(),

@@ -72,7 +72,18 @@ async fn reacquire(root: &Path) -> Arc<DataDir> {
     }
 }
 
+/// The served runtime starts a local request only with dispatch on (R44).
+async fn switch_dispatch_on(storage: &SqliteStorage) {
+    storage
+        .saved_dispatch(caller())
+        .expect("the owner's switch")
+        .save(true)
+        .await
+        .expect("the state is saved");
+}
+
 async fn seed(storage: &SqliteStorage) {
+    switch_dispatch_on(storage).await;
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             for id in [SUCCESS, FAILURE] {
@@ -379,6 +390,7 @@ esac
 
             let data = acquire(root);
             let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+            switch_dispatch_on(&storage).await;
             storage
                 .transaction(caller(), Lane::Entities, |unit| {
                     let mut task = make_task();

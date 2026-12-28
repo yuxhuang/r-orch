@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use super::coordinator::TimerExpiry;
 use super::coordinator::{self, Dependencies};
 use super::finish::collector::{Collector, standing_leases};
+pub(crate) use super::start::Receipts;
 use super::{cancel, pause};
 use crate::container::{
     RetryDiagnosticScratch,
@@ -31,6 +32,7 @@ use crate::container::{
     held_launch::Factory,
     restart_authority::{Authority, RenewError},
 };
+use crate::maintenance::dispatch::SavedDispatch;
 use crate::orchestrator::collect::custody::{
     ClaimCustody, CustodyBudget, CustodyInventory, Handover, Refused,
 };
@@ -558,6 +560,16 @@ impl Error {
         typed::Failure::of(&self.0)
     }
 }
+impl From<Request> for coordinator::Dispatch {
+    fn from(request: Request) -> Self {
+        Self {
+            task: request.task,
+            agent: request.agent,
+            key: request.key,
+            explicit: request.explicit,
+        }
+    }
+}
 /// Response receiver for work retained by the native lifecycle owner.
 pub struct Job(coordinator::Job);
 impl Job {
@@ -622,14 +634,17 @@ impl Lifecycle {
         })
     }
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Job, Error> {
+        Ok(Job(self.inner.dispatch(request.into()).await?))
+    }
+    /// [`Self::dispatch`] asked for by an owner of the served project.
+    pub(crate) async fn dispatch_for_owner(
+        &self,
+        caller: &Caller,
+        request: Request,
+    ) -> Result<Job, Error> {
         Ok(Job(self
             .inner
-            .dispatch(coordinator::Dispatch {
-                task: request.task,
-                agent: request.agent,
-                key: request.key,
-                explicit: request.explicit,
-            })
+            .dispatch_for_owner(caller, request.into())
             .await?))
     }
     pub(crate) async fn cancel(&self, task: &str) -> bool {
@@ -775,6 +790,14 @@ impl Lifecycle {
     pub(in crate::orchestrator) fn retain_in(&self, storage: SqliteStorage) {
         self.inner.retain_through(retainer(storage));
     }
+    /// Every start from here on asks `switch` under the claim gate (R44).
+    pub(crate) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
+        self.inner.ask_switch(switch);
+    }
+    /// Serve stored receipts from `storage` past its writer's drain cutoff.
+    pub(crate) fn receipts_from(&self, storage: Arc<dyn Receipts>) {
+        self.inner.receipts_from(storage);
+    }
     /// The maintenance timer's expiry: this runtime's pass, close and settlement
     /// over the one expiry writer of its authority, which opens once. Inactive:
     /// nothing in production calls it.
@@ -818,6 +841,14 @@ impl Lifecycle {
         coordinator::Error,
     > {
         self.inner.admit_claim().await
+    }
+    /// The claim gate, for a test that holds a start behind it.
+    #[cfg(test)]
+    pub(crate) async fn hold_claim_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        match self.inner.admit_claim().await {
+            Ok(Ok(gate)) => gate,
+            _ => panic!("the claim gate refused"),
+        }
     }
     /// The serial claim gate for the outbound path's claim of `task`; see the
     /// coordinator's `admit_task_claim`.
