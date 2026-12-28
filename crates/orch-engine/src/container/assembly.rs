@@ -5068,6 +5068,9 @@ mod remote_entry {
     }
 
     struct Served {
+        /// Dropping the publisher withdraws the health lease, and the remote
+        /// then reads as offline.
+        _publisher: FileRemoteStore,
         _root: tempfile::TempDir,
         runtime: NativeRuntime,
         link: Arc<Link>,
@@ -5137,6 +5140,7 @@ mod remote_entry {
             .await
             .expect("the publisher reads as live");
         Served {
+            _publisher: directory,
             runtime: NativeRuntime::served(engine).expect("the served form"),
             link,
             _root: root,

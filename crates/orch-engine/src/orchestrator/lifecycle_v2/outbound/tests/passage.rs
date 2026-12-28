@@ -642,15 +642,15 @@ async fn passage(case: Passage) {
             }
             Passage::ClosedFirst => {
                 assert!(matches!(outcome, Err(Error(coordinator::Error::Stopped))));
-                assert!(!lookups.saw(Lookup::Enter(2)));
+                // SR-1: the gate looks for a receipt before it answers Stopped,
+                // and a miss there is not looked up again.
+                assert!(!lookups.saw(Lookup::Enter(3)));
                 assert_eq!(directory.observations.load(Ordering::SeqCst), 0);
                 assert_send(&link, ORIGINAL, "w-agent");
             }
             _ => unreachable!(),
         }
-        if !matches!(case, Passage::ClosedFirst) {
-            assert!(lookups.saw(Lookup::Return(2)));
-        }
+        assert!(lookups.saw(Lookup::Return(2)));
         drop(stopping);
     }
 
@@ -720,7 +720,7 @@ async fn orderly_peer_stop_joins_the_original_then_refuses_a_checked_contender()
 }
 
 #[tokio::test]
-async fn lifecycle_close_first_refuses_the_registered_contender_before_second_lookup() {
+async fn lifecycle_close_first_refuses_the_registered_contender_after_its_gate_lookup() {
     passage(Passage::ClosedFirst).await;
 }
 
