@@ -47,6 +47,12 @@ pub(crate) mod joined_controls;
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "the joined reads are inactive until T24")]
 mod joined_reads;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "joined session composition has no entry point until T24"
+)]
+mod joined_router;
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
 #[cfg(target_os = "linux")]
