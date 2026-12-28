@@ -9,10 +9,14 @@ use std::{
 };
 
 use orch_core::store::Lane;
+
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
 
-use super::{Caller, Error, Inactive, NativeReadError, StoreError, WriteAttempt, WriteWork};
+use super::{
+    AttachedWork, Caller, Error, Inactive, NativeReadError, PublishedAttachments, RetainedWrite,
+    StoreError, WriteAttempt, WriteWork,
+};
 
 #[derive(Default)]
 pub(super) struct Writes(Mutex<JoinSet<()>>, #[cfg(test)] probe::Slot);
@@ -36,6 +40,30 @@ impl Inactive {
         caller: Caller,
         work: WriteWork,
     ) -> Result<WriteAttempt, NativeReadError> {
+        self.write_job(caller, |mut write| async move { write.attempt(work).await })
+            .await
+    }
+
+    pub(super) async fn write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+    ) -> Result<WriteAttempt, NativeReadError> {
+        self.write_job(caller, |mut write| async move {
+            write.attempt_attached(files, work).await
+        })
+        .await
+    }
+
+    pub(super) async fn write_job<F>(
+        &self,
+        caller: Caller,
+        run: impl FnOnce(RetainedWrite) -> F + Send + 'static,
+    ) -> Result<WriteAttempt, NativeReadError>
+    where
+        F: Future<Output = orch_core::store::Result<WriteAttempt>> + Send + 'static,
+    {
         if caller.project != self.caller.project {
             return Err(NativeReadError::NotPermitted);
         }
@@ -55,8 +83,8 @@ impl Inactive {
             let storage = self.storage.clone();
             let deadline = Instant::now() + Duration::from_millis(200);
             jobs.spawn(async move {
-                let mut write = storage.retained_write(caller, Lane::Entities, Some(deadline));
-                let result = write.attempt(work).await;
+                let write = storage.retained_write(caller, Lane::Entities, Some(deadline));
+                let result = run(write).await;
                 let _ = reply.send(result);
             });
         }

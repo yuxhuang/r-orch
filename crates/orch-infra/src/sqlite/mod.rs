@@ -353,10 +353,11 @@ mod non_task_cursor;
 )]
 mod storage;
 pub use storage::{
-    ActiveClaim, AttachmentDamage, AttachmentRead, BlobRetirement, CustodyRefused, DatabaseRecords,
-    DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry, PeerRoute, RetainedWrite,
-    SavedDispatchStore, SqliteStorage, StorageOptions, VerifiedFacts, VerifiedStatus,
-    VerifyOptions, WriteAttempt, import_working_bytes,
+    ActiveClaim, AttachedWork, AttachmentDamage, AttachmentRead, BlobRetirement, CustodyRefused,
+    DatabaseRecords, DatabaseStatus, DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry,
+    MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_WRITE_BYTES, PeerRoute, PublishedAttachments,
+    RetainedWrite, SavedDispatchStore, SqliteStorage, StorageOptions, VerifiedFacts,
+    VerifiedStatus, VerifyOptions, WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]

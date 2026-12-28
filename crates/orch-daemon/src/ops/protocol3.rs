@@ -657,24 +657,7 @@ where
     F: Future<Output = Result<(), ErrorBody>>,
 {
     authorize(&caller)?;
-    if request.key.is_some()
-        && match &request.req {
-            Request::TaskDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
-            Request::AgentDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
-            _ => false,
-        }
-    {
-        return Err(refuse(
-            "a request key cannot be used with a definition input transfer",
-        ));
-    }
-    let keyed = match request.effective_key() {
-        None => None,
-        Some(key) => {
-            let scope = RequestScope::of(&caller, key.as_str()).map_err(|e| store_error(&e))?;
-            Some((scope, request.req.name().to_owned(), request_hash(request)?))
-        }
-    };
+    let keyed = change_key(&caller, request)?;
     execute_scoped_change(write, caller, keyed, now_ms, change).await
 }
 
@@ -732,12 +715,40 @@ where
             "operation is not permitted for this session",
             Execution::NotExecuted,
         )),
-        Outcome::Conflict => Err(ErrorBody::new(
-            ErrorCode::Conflict,
-            "this request key was used with a different request",
-            Execution::NotExecuted,
-        )),
+        Outcome::Conflict => Err(key_conflict()),
     }
+}
+
+pub(super) fn change_key(
+    caller: &Caller,
+    request: &RequestFrame3,
+) -> Result<Option<(RequestScope, String, String)>, ErrorBody> {
+    if request.key.is_some()
+        && match &request.req {
+            Request::TaskDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
+            Request::AgentDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
+            _ => false,
+        }
+    {
+        return Err(refuse(
+            "a request key cannot be used with a definition input transfer",
+        ));
+    }
+    Ok(match request.effective_key() {
+        None => None,
+        Some(key) => {
+            let scope = RequestScope::of(caller, key.as_str()).map_err(|e| store_error(&e))?;
+            Some((scope, request.req.name().to_owned(), request_hash(request)?))
+        }
+    })
+}
+
+pub(super) fn key_conflict() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Conflict,
+        "this request key was used with a different request",
+        Execution::NotExecuted,
+    )
 }
 
 // -- paged lists -----------------------------------------------------------
