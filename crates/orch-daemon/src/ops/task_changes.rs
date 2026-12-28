@@ -8,10 +8,13 @@ use orch_core::store::{
     self, Entity, EntityKind, Filter, PageRequest, Principal, StoreError, UnitOfWork,
 };
 use orch_domain::{
-    AWAITING_APPROVAL_LABEL, DomainError, Task, TaskStatus, can_transition, default_config,
+    AWAITING_APPROVAL_LABEL, Agent, DomainError, Task, TaskStatus, can_transition, default_config,
 };
 use orch_engine::task_service::UpdateTaskFields;
-use orch_infra::{clock::SystemClock, storage::fs_utils::check_definition_write_size};
+use orch_infra::{
+    clock::SystemClock,
+    storage::{Paths, fs_utils::check_definition_write_size, remote::RemoteAgentDirectory},
+};
 use orch_proto::bounded::Id;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::{
@@ -67,6 +70,7 @@ impl From<ErrorBody> for EditError {
 
 enum Edit {
     Assign(Id),
+    AssignPeer(Id, Result<PeerMatches, ErrorBody>),
     Fields(UpdateTaskFields),
     Definition(DefinitionInput, Result<Value, ErrorBody>),
     /// Release a task held for approval, else `review → done`.
@@ -75,6 +79,30 @@ enum Edit {
     Reject(Option<String>),
     Retry,
     Delete,
+}
+
+#[derive(Default)]
+struct PeerMatches {
+    by_id: Option<String>,
+    by_name: Option<String>,
+}
+
+impl PeerMatches {
+    fn find(agents: Vec<(Agent, Option<String>)>, input: &str) -> Self {
+        let mut matches = Self::default();
+        for (agent, _) in agents {
+            if matches.by_id.is_none() && agent.id == input {
+                matches.by_id = Some(agent.id.clone());
+            }
+            if matches.by_name.is_none() && agent.name == input {
+                matches.by_name = Some(agent.id);
+            }
+            if matches.by_id.is_some() && matches.by_name.is_some() {
+                break;
+            }
+        }
+        matches
+    }
 }
 
 pub(super) struct LocalTaskChange {
@@ -126,6 +154,39 @@ impl LocalTaskChange {
         Some(Self { id, edit })
     }
 
+    /// An inactive complete assignment. The caller supplies its served project
+    /// paths after admission and calls this before asking W0 for the writer.
+    /// W0 must check the key before applying even a failed observation.
+    pub(super) async fn prepare_complete_assignment(
+        request: &Request,
+        paths: &Paths,
+    ) -> Option<Self> {
+        let Request::TaskAssign(args) = request else {
+            return None;
+        };
+        let assignee = args.agent_id.clone();
+        let edit = if assignee.contains('@') {
+            let peers = RemoteAgentDirectory::new(paths.clone())
+                .observe()
+                .await
+                .map(|agents| PeerMatches::find(agents, assignee.as_str()))
+                .map_err(|_| {
+                    ErrorBody::new(
+                        ErrorCode::General,
+                        "remote agents could not be read",
+                        Execution::NotExecuted,
+                    )
+                });
+            Edit::AssignPeer(assignee, peers)
+        } else {
+            Edit::Assign(assignee)
+        };
+        Some(Self {
+            id: args.id.clone(),
+            edit,
+        })
+    }
+
     pub(super) fn transferred_definition(
         id: Id,
         definition: DefinitionInput,
@@ -146,6 +207,9 @@ impl LocalTaskChange {
         let (mut task, revision) = current_task(unit, id, expected)?;
         match self.edit {
             Edit::Assign(assignee) => task.assignee = local_assignee(unit, assignee.as_str())?,
+            Edit::AssignPeer(assignee, peers) => {
+                task.assignee = Some(peer_assignee(unit, assignee.as_str(), peers?)?);
+            }
             Edit::Fields(fields) => update_fields(&mut task, fields)?,
             Edit::Definition(definition, input) => {
                 let fields = task_definition(&task, &definition, &input?)?;
@@ -299,6 +363,28 @@ fn local_assignee(unit: &dyn UnitOfWork, assignee: &str) -> Result<Option<String
             .into()),
         };
     }
+    local_agent_named(unit, assignee)?.map(Some).ok_or_else(|| {
+        refuse(&format!(
+            "Unknown agent: \"{assignee}\". Use an agent ID (agt_xxx) or an exact agent name."
+        ))
+        .into()
+    })
+}
+
+fn peer_assignee(
+    unit: &dyn UnitOfWork,
+    assignee: &str,
+    matches: PeerMatches,
+) -> Result<String, EditError> {
+    if let Some(id) = matches.by_id {
+        return Ok(id);
+    }
+    local_agent_named(unit, assignee)?
+        .or(matches.by_name)
+        .ok_or_else(|| refuse(&format!("Unknown remote agent: {assignee}")).into())
+}
+
+fn local_agent_named(unit: &dyn UnitOfWork, assignee: &str) -> store::Result<Option<String>> {
     // The file service takes the first exact match in index order. The
     // port's default agent order is stored position.
     let mut page = PageRequest::default();
@@ -314,10 +400,7 @@ fn local_assignee(unit: &dyn UnitOfWork, assignee: &str) -> Result<Option<String
             }
         }
         let Some(next) = agents.next_cursor else {
-            return Err(refuse(&format!(
-                "Unknown agent: \"{assignee}\". Use an agent ID (agt_xxx) or an exact agent name."
-            ))
-            .into());
+            return Ok(None);
         };
         page.cursor = Some(next);
     }
