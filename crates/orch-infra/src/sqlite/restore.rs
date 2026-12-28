@@ -5,7 +5,9 @@
 //! It writes no marker, moves nothing and opens no database at a live name. A
 //! failure leaves what was built: R138 has the next command or start remove it
 //! unread, which [`sweep`] does. [`swap`] publishes the marker and moves the
-//! members, and [`finish`] checks what it left and removes the marker;
+//! members (for an archive import it publishes a marker of its own and leaves
+//! the moves to that import's recovery), and [`finish`] checks what it left and
+//! removes the marker;
 //! [`recover`] admits recovery of a marked restore and clears eligible
 //! temporary marker files. [`continue_restore`] finishes a stopped restore and
 //! [`abandon_restore`] undoes one. No command reaches either.
@@ -204,7 +206,9 @@ fn stage_at(
     )
 }
 
-/// The caller's look at the staged database, before anything is done to it.
+/// The caller's look at the staged database, before anything is done to it. An
+/// archive import's copy still records the source's project directory there:
+/// the stamp binds the selected one afterwards.
 type Third<'a> = &'a dyn Fn(&Path) -> Result<()>;
 
 /// [`confirm::stage`] for [`facade`]: `evidence` is bound into the plan, and the

@@ -10,6 +10,8 @@ use crate::data_dir::{
 };
 use crate::sqlite::entity_router::{EntityRead, Family};
 
+#[path = "swap/archive_tests.rs"]
+mod archive_tests;
 #[path = "recover_tests.rs"]
 mod recover_tests;
 

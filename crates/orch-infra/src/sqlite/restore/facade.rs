@@ -332,8 +332,10 @@ fn state_directory(project: &Path) -> Result<Option<ConfinedDir>> {
 
 /// Both locks of a fresh restore.
 pub struct Session {
-    legacy: Legacy,
     data: DataDir,
+    #[cfg(all(test, target_os = "linux"))]
+    release_probe: tests::ReleaseProbe,
+    legacy: Legacy,
 }
 
 impl Session {
@@ -342,7 +344,12 @@ impl Session {
         let legacy = Legacy::take(place.project)?;
         let data =
             StoppedGuard::acquire(&place.resolve()?)?.admit(place.holder, Database::Required)?;
-        Ok(Self { legacy, data })
+        Ok(Self {
+            data,
+            #[cfg(all(test, target_os = "linux"))]
+            release_probe: tests::ReleaseProbe(None),
+            legacy,
+        })
     }
 
     /// The caller has found no listener. `yes` is `--yes`; without it `show` is
@@ -1171,6 +1178,45 @@ mod tests {
     };
 
     const NOW: i64 = 1_767_225_600_000;
+
+    pub(super) struct ReleaseProbe(pub(super) Option<Box<dyn FnOnce() + Send + Sync>>);
+
+    impl Drop for ReleaseProbe {
+        fn drop(&mut self) {
+            if let Some(check) = self.0.take() {
+                check();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_releases_the_native_lock_before_the_legacy_lock() {
+        let fixture = Fixture::new().await;
+        let holder = holder();
+        let mut session = Session::open(&fixture.place(&holder)).expect("lock both directories");
+        assert!(matches!(
+            StoppedGuard::acquire(&fixture.data_dir),
+            Err(DataDirError::Held(_))
+        ));
+        assert!(matches!(
+            Legacy::take(&fixture.project),
+            Err(Refusal(Cause::Location(DataDirError::LegacyHeld)))
+        ));
+
+        let data_dir = fixture.data_dir.clone();
+        let project = fixture.project.clone();
+        session.release_probe.0 = Some(Box::new(move || {
+            let _native =
+                StoppedGuard::acquire(&data_dir).expect("the native lock was released first");
+            assert!(matches!(
+                Legacy::take(&project),
+                Err(Refusal(Cause::Location(DataDirError::LegacyHeld)))
+            ));
+        }));
+
+        drop(session);
+        Legacy::take(&fixture.project).expect("the legacy lock was released last");
+    }
 
     fn holder() -> Holder {
         Holder {

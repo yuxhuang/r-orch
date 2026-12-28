@@ -7,7 +7,7 @@ use super::{
         tests::{BOOT, Import, PRIOR_BOOT, directory, file, identity, renumbered},
         writer::Step as Publication,
     },
-    ResumeError, Resumed, Step, resume_at,
+    ResumeError, Resumed, Step, resume_at, resume_held,
 };
 use crate::{
     data_dir::{DataDir, DataDirError, Holder, LockKind, stopped::tests::snapshot},
@@ -151,6 +151,61 @@ fn a_restart_rebinds_the_record_and_hands_off_under_the_lock() {
     assert!(matches!(held, DataDirError::Held(_)), "{held}");
     drop(handed);
     DataDir::acquire(&import.root(), &holder(78)).unwrap();
+}
+
+/// The reader's fixture and the lock that it has held since it was made, as an
+/// import's first run has.
+fn still_held() -> (Import, DataDir) {
+    let mut import = Import::new();
+    let elsewhere = import.base.join("elsewhere");
+    let other = DataDir::acquire(&elsewhere, &holder(2)).expect("lock another directory");
+    let held = std::mem::replace(&mut import.data, other);
+    // Confirmed in this boot, so that only the boot rule's own tests move it.
+    import.record.boot_id = BootId::current().expect("this boot's id");
+    import.save();
+    (import, held)
+}
+
+#[test]
+fn a_held_lock_is_handed_on_without_a_new_holder() {
+    let (import, held) = still_held();
+    let published = fs::read(import.root().join("orch.lock")).expect("the holder's record");
+
+    let handed = resumed(resume_held(held, &import.data_home, &import.project));
+
+    assert_eq!(handed.layout.marker, import.marker);
+    assert_eq!(handed.record, import.record);
+    // The holder that was handed in stands: no second one was published.
+    let now = fs::read(import.root().join("orch.lock")).expect("the holder's record");
+    assert_eq!(now, published);
+    let contender = DataDir::acquire(&import.root(), &holder(78)).expect_err("still held");
+    assert!(matches!(contender, DataDirError::Held(_)), "{contender}");
+}
+
+/// A refused first run writes nothing, not even a holder record, and lets the
+/// lock go.
+#[test]
+fn a_held_restart_refuses_before_any_change() {
+    type Change = fn(&Import);
+    let changes: [(Change, &str); 2] = [
+        (|import| replace_lock(&import.root()), "lock inode changed"),
+        (
+            |import| file(&import.pointer_entry(), b"prj_other\n", 0o644),
+            "the discovery entries drifted",
+        ),
+    ];
+    for (change, reason) in changes {
+        let (import, held) = still_held();
+        temporaries(&import);
+        change(&import);
+        let before = snapshot(&import.base);
+
+        let found = error(resume_held(held, &import.data_home, &import.project));
+
+        assert!(found.contains(reason), "{reason}: {found}");
+        assert_eq!(snapshot(&import.base), before, "{reason}");
+        DataDir::acquire(&import.root(), &holder(78)).expect("the lock is let go");
+    }
 }
 
 #[test]
