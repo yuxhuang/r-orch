@@ -211,8 +211,8 @@ async fn archive_destination_binding_is_staged_only_for_a_selected_directory() {
         (None, SOURCE_AT_FOUR),
     ] {
         let fixture = recording_a_source().await;
-        let staged = stage_selected(&fixture, selected, |_, _| Ok(()))
-            .expect("stage the synthetic backup");
+        let staged =
+            stage_selected(&fixture, selected, |_, _| Ok(())).expect("stage the synthetic backup");
         let database = fixture.root().join(SCRATCH).join("orch.db");
         assert_eq!(text(&database, BINDING), expected);
         // The seals cover it, and the verified snapshot keeps the source.
