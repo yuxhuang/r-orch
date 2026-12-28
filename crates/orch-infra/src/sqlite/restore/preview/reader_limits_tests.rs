@@ -86,6 +86,7 @@ fn preview(temp: &tempfile::TempDir, data: &DataDir) -> Vec<Preview> {
             replaced_database: 1,
             backup: 1,
         },
+        project_directory: None,
     };
     let mut events = Vec::new();
     let confirmed = confirm::confirm(

@@ -184,6 +184,7 @@ async fn a_stop_before_the_marker_leaves_only_scratch_that_one_sweep_removes() {
                     replaced_database: 0,
                     backup: 0,
                 },
+                project_directory: None,
             };
             let made = stage(&fixture.data, &pre, NOW).unwrap();
             let mut temporaries = 0;

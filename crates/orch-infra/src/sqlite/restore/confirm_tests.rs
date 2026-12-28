@@ -178,6 +178,132 @@ fn archive_destination_binding_rolls_back_with_lineage_and_generation() {
     assert_eq!(binding_rows(&conn), before);
 }
 
+/// The directory that the staged cases select, and what their backup records.
+/// Staging opens neither.
+const DESTINATION: &str = "/synthetic/owner's project";
+const SOURCE_AT_FOUR: &str = "/synthetic/source project|4";
+const BINDING: &str = "SELECT value || '|' || revision FROM daemon_config
+    WHERE key='project-directory'";
+
+/// [`Fixture::new`] whose backup records a source directory at revision 4.
+async fn recording_a_source() -> Fixture {
+    let mut fixture = Fixture::new().await;
+    fixture.tamper(
+        "INSERT OR REPLACE INTO daemon_config(key,value,revision)
+           VALUES('project-directory','/synthetic/source project',4)",
+    );
+    fixture
+}
+
+/// [`Fixture::probed`] with a directory selected, or none.
+fn stage_selected(
+    fixture: &Fixture,
+    selected: Option<&'static str>,
+    mut probe: impl FnMut(Point, &Path) -> io::Result<()>,
+) -> Result<Staged> {
+    fixture.run_with(|pre| pre.project_directory = selected, SCRATCH, &mut probe)
+}
+
+#[tokio::test]
+async fn archive_destination_binding_is_staged_only_for_a_selected_directory() {
+    for (selected, expected) in [
+        (Some(DESTINATION), "/synthetic/owner's project|5"),
+        (None, SOURCE_AT_FOUR),
+    ] {
+        let fixture = recording_a_source().await;
+        let staged =
+            stage_selected(&fixture, selected, |_, _| Ok(())).expect("stage the synthetic backup");
+        let database = fixture.root().join(SCRATCH).join("orch.db");
+        assert_eq!(text(&database, BINDING), expected);
+        // The seals cover it, and the verified snapshot keeps the source.
+        assert_eq!(measure(&database).1, staged.database_sha256);
+        assert_eq!(
+            text(&fixture.backup.join("orch.db"), BINDING),
+            SOURCE_AT_FOUR
+        );
+    }
+}
+
+#[tokio::test]
+async fn archive_destination_binding_fails_and_rolls_back_with_the_whole_stamp() {
+    // Its own write fails or does not happen, or a later write of the stamp fails.
+    for (trigger, reason) in [
+        (
+            "BEFORE UPDATE ON daemon_config WHEN new.key='project-directory'
+             BEGIN SELECT RAISE(ABORT,'synthetic binding failure'); END",
+            "synthetic binding failure",
+        ),
+        (
+            "BEFORE UPDATE ON daemon_config WHEN new.key='project-directory'
+             BEGIN SELECT RAISE(IGNORE); END",
+            "did not record the project directory",
+        ),
+        (
+            "BEFORE INSERT ON daemon_config WHEN new.key='dispatch'
+             BEGIN SELECT RAISE(ABORT,'synthetic later failure'); END",
+            "synthetic later failure",
+        ),
+    ] {
+        let mut fixture = recording_a_source().await;
+        fixture.tamper(&format!("CREATE TRIGGER synthetic {trigger}"));
+        let lineage = text(&fixture.backup.join("orch.db"), LINEAGE);
+        let before = fixture.live();
+        let result = stage_selected(&fixture, Some(DESTINATION), |_, _| Ok(()));
+        let message = result.as_ref().expect_err(reason).to_string();
+        assert!(message.contains(reason), "{reason}: {message}");
+        fixture.assert_refused(&before, result);
+        let database = fixture.root().join(SCRATCH).join("orch.db");
+        assert_eq!(text(&database, BINDING), SOURCE_AT_FOUR, "{reason}");
+        assert_eq!(text(&database, LINEAGE), lineage, "{reason}");
+        assert_eq!(text(&database, LEASES), "2", "{reason}");
+        assert_eq!(text(&database, STATES), UNCHANGED_STATES, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn archive_destination_binding_drift_before_the_seals_is_refused() {
+    // Both seals cover a value changed here, so only the readback can refuse it.
+    for change in [
+        "UPDATE daemon_config SET value=value || '/' WHERE key='project-directory'",
+        "DELETE FROM daemon_config WHERE key='project-directory'",
+    ] {
+        let fixture = recording_a_source().await;
+        let before = fixture.live();
+        let result = stage_selected(&fixture, Some(DESTINATION), |point, dir| {
+            if point == Point::Stamped {
+                Connection::open(dir.join("orch.db"))
+                    .and_then(|conn| conn.execute_batch(change))
+                    .expect("change the staged binding");
+            }
+            Ok(())
+        });
+        let message = result.as_ref().expect_err(change).to_string();
+        assert!(message.contains("confirmed project directory"), "{message}");
+        fixture.assert_refused(&before, result);
+        assert!(!fixture.root().join(SCRATCH).join("generation").exists());
+    }
+}
+
+#[tokio::test]
+async fn archive_destination_binding_trigger_that_leaves_a_lease_is_refused() {
+    let mut fixture = recording_a_source().await;
+    // It fires on the binding's write, after every lease was ended.
+    fixture.tamper(
+        "CREATE TRIGGER synthetic AFTER UPDATE ON daemon_config
+         WHEN new.key='project-directory'
+         BEGIN INSERT INTO leases VALUES('p','tsk_synthetic','run_synthetic',
+           'agt_synthetic','synthetic',1,'synthetic',NULL,NULL,NULL,'offered',0,NULL,0,0); END",
+    );
+    let before = fixture.live();
+    let result = stage_selected(&fixture, Some(DESTINATION), |_, _| Ok(()));
+    let message = result.as_ref().expect_err("refuse the lease").to_string();
+    assert!(message.contains("for its closure"), "{message}");
+    fixture.assert_refused(&before, result);
+    let database = fixture.root().join(SCRATCH).join("orch.db");
+    assert_eq!(text(&database, BINDING), SOURCE_AT_FOUR);
+    assert_eq!(text(&database, LEASES), "2");
+}
+
 /// Three identities and four tokens in the backup, of which one identity and two
 /// tokens are not enabled.
 const ENABLED: &str = "
@@ -244,6 +370,7 @@ fn with_backup<T>(
             replaced_database: 7,
             backup: 5,
         },
+        project_directory: None,
     };
     adjust(&mut pre);
     call(&pre, &fixture.backup)

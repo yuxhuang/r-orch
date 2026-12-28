@@ -96,6 +96,7 @@ impl Swapped {
                 replaced_database: 0,
                 backup: 0,
             },
+            project_directory: None,
         };
         let record = Record {
             backup: "synthetic-backup",
@@ -537,6 +538,7 @@ async fn a_real_backup_is_staged_swapped_finished_and_opened_again() {
             replaced_database: 0,
             backup: 1,
         },
+        project_directory: None,
     };
     let staged = stage(&data, &pre, 1_767_225_600_000).unwrap();
     let record = Record {

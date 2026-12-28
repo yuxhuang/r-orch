@@ -164,6 +164,7 @@ impl Swap {
                 replaced_database: 0,
                 backup: 0,
             },
+            project_directory: None,
         };
         let manifest = measure(&self.fixture.backup.join("manifest.json")).1;
         let mut record = Record {
@@ -457,6 +458,7 @@ async fn the_public_entry_point_swaps_and_leaves_the_marker() {
             replaced_database: 0,
             backup: 0,
         },
+        project_directory: None,
     };
     let record = Record {
         backup: "synthetic-backup",
