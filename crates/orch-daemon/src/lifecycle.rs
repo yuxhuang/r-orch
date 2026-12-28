@@ -277,7 +277,7 @@ impl Signals {
         })
     }
 
-    async fn recv(&mut self) -> &'static str {
+    pub(crate) async fn recv(&mut self) -> &'static str {
         tokio::select! {
             _ = self.term.recv() => "SIGTERM",
             _ = self.int.recv() => "SIGINT",
@@ -287,7 +287,7 @@ impl Signals {
 
     /// The signal already delivered since installation, if any, without
     /// waiting for one: a synchronous look at the same streams `recv` waits on.
-    fn try_recv(&mut self) -> Option<&'static str> {
+    pub(crate) fn try_recv(&mut self) -> Option<&'static str> {
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         [
             (&mut self.term, "SIGTERM"),

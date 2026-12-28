@@ -1,6 +1,6 @@
 //! Pure rules of the joined daemon's stop and dispatch controls.
 
 mod launch;
-mod ledger;
-mod stop;
+pub(crate) mod ledger;
+pub(crate) mod stop;
 mod switch;

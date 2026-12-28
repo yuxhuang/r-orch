@@ -1,12 +1,17 @@
-//! Inactive native startup custody and E137 transport-first teardown.
+//! Inactive native startup custody and E137 transport-first teardown. One latch
+//! orders every source of Stop against the steps of the start, and READY is
+//! published only with its permit.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use orch_core::error::{Error, Result};
 use orch_engine::container::{NativeRuntime, NativeShutdown, NativeStopError};
+use orch_engine::joined_controls::{Book, Controls, LineEnd, Seen};
 use orch_infra::{data_dir::DataDir, storage::remote::FileRemoteStore};
 use orch_peer::NativePeerRuntime;
 use tokio::runtime::Handle;
@@ -14,9 +19,14 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, timeout_at};
 
+use crate::lifecycle::Signals;
+use crate::ops::authorization::joined_controls::{ledger::Ledger, stop::Control};
 use crate::start_locks::StartLocks;
 
 const STOP_BOUND: Duration = Duration::from_secs(19);
+/// How long after T0 a Stop still waits for a publication of READY that has
+/// begun, so that READY does not follow the answer to that Stop.
+const PUBLICATION_BOUND: Duration = Duration::from_secs(1);
 
 type StopResult = std::result::Result<Option<NativeShutdown>, StopFailure>;
 
@@ -70,16 +80,26 @@ impl Composition {
         Ok(())
     }
 
-    fn install_and_start(&mut self) -> Result<()> {
+    fn install(&mut self) -> Result<()> {
         let transport = self.transport.as_mut().expect("prepared transport");
         let owner = self.owner.as_ref().expect("composition owns the runtime");
         owner.install_transport(
             transport.bridge(),
             transport.execution_authority(),
             transport.take_recovered(),
-        )?;
-        transport.start();
-        Ok(())
+        )
+    }
+
+    #[cfg(test)]
+    fn prepared_address(&self) -> Option<std::net::SocketAddr> {
+        self.transport
+            .as_ref()
+            .and_then(NativePeerRuntime::listen_addr)
+    }
+
+    /// Only an installed transport starts.
+    fn start(&mut self) {
+        self.transport.as_mut().expect("prepared transport").start();
     }
 
     async fn shutdown(mut self, admitted: Instant, control: &StopControl) -> StopResult {
@@ -121,8 +141,41 @@ impl Drop for Composition {
     }
 }
 
+/// The signals that ask a start to stop, as its supervisor watches them.
+trait StopSignals: Send + 'static {
+    /// The next one. Cancel safe.
+    fn recv(&mut self) -> impl Future<Output = ()> + Send;
+    /// Whether one is delivered now, without waiting.
+    fn try_recv(&mut self) -> bool;
+}
+
+impl StopSignals for Signals {
+    async fn recv(&mut self) {
+        Signals::recv(self).await;
+    }
+
+    fn try_recv(&mut self) -> bool {
+        Signals::try_recv(self).is_some()
+    }
+}
+
+/// A synchronous look for a delivered signal. The signal streams are Tokio
+/// watches, which answer Pending once the task has spent its cooperative budget,
+/// so the look is taken outside that budget.
+fn visible(signals: &mut impl StopSignals) -> bool {
+    let look = pin!(tokio::task::coop::unconstrained(poll_fn(|_| {
+        Poll::Ready(signals.try_recv())
+    })));
+    look.poll(&mut Context::from_waker(Waker::noop())) == Poll::Ready(true)
+}
+
+/// The one latch of a start and its stop. T0 and the loss of ownership are
+/// published without a lock (controls rule 2). A step then takes the control
+/// mutex, the book below it, and reads both once.
 struct StopControl {
-    admitted: Mutex<Option<Instant>>,
+    controls: Arc<Controls>,
+    control: Mutex<Control>,
+    ledger: Ledger,
     notified: Notify,
     stage: Mutex<&'static str>,
     #[cfg(test)]
@@ -132,9 +185,12 @@ struct StopControl {
 }
 
 impl StopControl {
+    /// Made before the start takes its locks.
     fn new() -> Self {
         Self {
-            admitted: Mutex::new(None),
+            controls: Arc::new(Controls::new(|| Instant::now().into_std())),
+            control: Mutex::default(),
+            ledger: Ledger::default(),
             notified: Notify::new(),
             stage: Mutex::new("startup"),
             #[cfg(test)]
@@ -144,29 +200,81 @@ impl StopControl {
         }
     }
 
+    /// The one step of every source of Stop: T0 without a lock, then the
+    /// waiters, then the locked step. Answers T0, which only the first call sets.
     fn admit(&self, at: Instant) -> Instant {
-        let mut admitted = self.admitted.lock().expect("stop admission");
-        *admitted.get_or_insert_with(|| {
-            // The future 6.5 synchronous seal belongs in this first-admission
-            // transition. Until then this latch arbitrates startup only.
-            self.notified.notify_waiters();
-            at
-        })
+        self.controls.fences().publish_stop(at.into_std());
+        self.notified.notify_waiters();
+        // The future 6.5 synchronous seal belongs before this locked step.
+        self.book_step(|control, book, seen| control.lock_stop(book, &self.ledger, seen));
+        self.t0().expect("Stop was just published")
     }
 
-    fn before_stop<T>(&self, action: impl FnOnce() -> T) -> std::result::Result<T, Instant> {
-        let admitted = self.admitted.lock().expect("stop admission");
-        match *admitted {
-            Some(at) => Err(at),
-            None => Ok(action()),
+    /// Loss of ownership: the loss first, so that no permission is given while
+    /// T0 is still missing. Which event reports it is not settled (GAP-5).
+    fn lose(&self, at: Instant) -> Instant {
+        self.controls.fences().publish_loss();
+        self.admit(at)
+    }
+
+    fn t0(&self) -> Option<Instant> {
+        self.controls.fences().t0().map(Instant::from_std)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Control> {
+        self.control.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One step under the control mutex, on an observation taken under it.
+    fn step<T>(&self, step: impl FnOnce(&mut Control, Seen) -> T) -> T {
+        let mut control = self.lock();
+        let seen = self.controls.fences().see(|| Instant::now().into_std());
+        step(&mut control, seen)
+    }
+
+    /// A step that needs the book too: the control mutex first.
+    fn book_step<T>(&self, step: impl FnOnce(&mut Control, &mut Book, Seen) -> T) -> T {
+        let mut control = self.lock();
+        self.controls
+            .step(|book, seen| step(&mut control, book, seen))
+    }
+
+    /// The look before a locked step: a delivered signal is earlier than it.
+    fn look(&self, signals: &mut impl StopSignals) {
+        if visible(signals) {
+            self.admit(Instant::now());
         }
+    }
+
+    /// Runs `work` to its end. A signal that arrives meanwhile admits Stop at
+    /// once, and the work is never dropped for it.
+    async fn watched<T>(&self, signals: &mut impl StopSignals, work: impl Future<Output = T>) -> T {
+        let mut work = pin!(work);
+        tokio::select! {
+            biased;
+            () = signals.recv() => {
+                self.admit(Instant::now());
+                work.await
+            }
+            done = &mut work => done,
+        }
+    }
+
+    fn build_returned(&self, built: &Result<NativeRuntime>) {
+        let end = match built {
+            Ok(_) => LineEnd::Done,
+            Err(_) => LineEnd::Failed,
+        };
+        // A late build is to be parked by the stop steps of 6.6. Until then
+        // every returned build takes the ordinary stop.
+        self.step(|control, seen| control.build_returned(end, &self.ledger, seen));
     }
 
     async fn admitted(&self) -> Instant {
         loop {
             let notified = self.notified.notified();
-            if let Some(at) = *self.admitted.lock().expect("stop admission") {
-                return at;
+            if let Some(t0) = self.t0() {
+                return t0;
             }
             notified.await;
         }
@@ -179,7 +287,7 @@ impl StopControl {
 
 /// Reports the prepared address, then waits for the test.
 #[cfg(test)]
-type InstallPause = (
+type Pause = (
     oneshot::Sender<Option<std::net::SocketAddr>>,
     oneshot::Receiver<()>,
 );
@@ -194,18 +302,20 @@ type StartWrite = (
 #[cfg(test)]
 #[derive(Default)]
 struct Hooks {
-    before_install: Mutex<Option<InstallPause>>,
+    before_install: Mutex<Option<Pause>>,
+    /// Between the activation and the use of the READY permit.
+    before_ready: Mutex<Option<Pause>>,
     /// A write to enter through the started runtime, before the ready receipt.
     after_start: Mutex<Option<StartWrite>>,
 }
 
 #[cfg(test)]
 impl Hooks {
-    async fn pause_before_install(&self, prepared: Option<std::net::SocketAddr>) {
-        let hook = self.before_install.lock().expect("install hook").take();
+    async fn pause(hook: &Mutex<Option<Pause>>, prepared: Option<std::net::SocketAddr>) {
+        let hook = hook.lock().expect("supervisor hook").take();
         if let Some((arrived, resume)) = hook {
             arrived.send(prepared).expect("the test waits to arrive");
-            resume.await.expect("the test resumes the install");
+            resume.await.expect("the test resumes the supervisor");
         }
     }
 
@@ -231,12 +341,21 @@ struct Startup {
 }
 
 impl Startup {
-    fn begin<B, F>(locks: StartLocks, listener: Listener, build: B) -> Self
+    /// `control` is made before the caller takes `locks`. `publish` is the one
+    /// publication of READY; it may block.
+    fn begin<B, F, P>(
+        control: Arc<StopControl>,
+        locks: StartLocks,
+        listener: Listener,
+        signals: impl StopSignals,
+        publish: P,
+        build: B,
+    ) -> Self
     where
         B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
         F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+        P: FnOnce() -> Result<()> + Send + 'static,
     {
-        let control = Arc::new(StopControl::new());
         let (ready, startup) = oneshot::channel();
         // The directory carries the 1.0 guard, so this one Arc, made before
         // SQLite opens, holds both locks until its last holder drops.
@@ -244,6 +363,8 @@ impl Startup {
             Arc::new(locks.data),
             listener,
             build,
+            publish,
+            signals,
             control.clone(),
             ready,
         ));
@@ -293,42 +414,55 @@ fn driver_error(error: JoinError) -> Error {
     Error::other(format!("native composition task failed: {error}"))
 }
 
-async fn supervise<B, F>(
+async fn supervise<B, F, P>(
     data: Arc<DataDir>,
     listener: Listener,
     build: B,
+    publish: P,
+    mut signals: impl StopSignals,
     control: Arc<StopControl>,
     ready: oneshot::Sender<Result<()>>,
 ) -> StopResult
 where
     B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
     F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+    P: FnOnce() -> Result<()> + Send + 'static,
 {
+    control.reached("the begun build");
+    control.look(&mut signals);
+    if !control.step(|control, seen| control.admit_build(seen)) {
+        drop(data);
+        let _ = ready.send(Err(Error::other("native startup stopped before build")));
+        return Ok(None);
+    }
     let handle = Handle::current();
     let build_data = data.clone();
-    control.reached("the begun build");
-    let begun = control
-        .before_stop(|| tokio::task::spawn_blocking(move || handle.block_on(build(build_data))));
-    let mut begun = match begun {
-        Ok(begun) => begun,
-        Err(_) => {
-            drop(data);
-            let _ = ready.send(Err(Error::other("native startup stopped before build")));
-            return Ok(None);
-        }
-    };
-    let built = tokio::select! {
-        biased;
-        admitted = control.admitted() => {
+    let mut begun = tokio::task::spawn_blocking(move || handle.block_on(build(build_data)));
+    let built = control
+        .watched(&mut signals, async {
+            tokio::select! {
+                biased;
+                admitted = control.admitted() => Err(admitted),
+                built = &mut begun => Ok(built.map_err(driver_error).and_then(|built| built)),
+            }
+        })
+        .await;
+    let built = match built {
+        Ok(built) => built,
+        Err(admitted) => {
+            let returned = control.clone();
             let mut stop = NativeRuntime::stop_begun_build(data, admitted, async move {
-                begun.await.map_err(driver_error)?
+                let built = begun.await.map_err(driver_error).and_then(|built| built);
+                returned.build_returned(&built);
+                built
             });
             let _ = ready.send(Err(Error::other("native startup stopped during build")));
             return Ok(Some(stop.wait().await.clone()?));
         }
-        built = &mut begun => built.map_err(driver_error).and_then(|built| built),
     };
     drop(data);
+    control.look(&mut signals);
+    control.build_returned(&built);
     let owner = match built {
         Ok(owner) => owner,
         Err(error) => {
@@ -339,33 +473,53 @@ where
     };
     let mut composition = Composition::new(owner);
     control.reached("peer transport preparation");
-    let prepared = match control.before_stop(|| ()) {
-        Ok(()) => composition.prepare(listener).await,
-        Err(_) => Err(Error::other(
+    control.look(&mut signals);
+    let prepared = if control.step(|_, seen| seen.fresh()) {
+        control
+            .watched(&mut signals, composition.prepare(listener))
+            .await
+    } else {
+        Err(Error::other(
             "native startup stopped before transport preparation",
-        )),
+        ))
     };
     #[cfg(test)]
-    {
-        let address = composition
-            .transport
-            .as_ref()
-            .and_then(NativePeerRuntime::listen_addr);
-        control.hooks.pause_before_install(address).await;
-    }
+    Hooks::pause(
+        &control.hooks.before_install,
+        composition.prepared_address(),
+    )
+    .await;
+    control.look(&mut signals);
     let started = prepared.and_then(|()| {
-        control
-            .before_stop(|| composition.install_and_start())
-            .map_err(|_| Error::other("native startup stopped before transport install"))?
+        control.step(|_, seen| {
+            if !seen.fresh() {
+                return Err(Error::other(
+                    "native startup stopped before transport install",
+                ));
+            }
+            composition.install()
+        })?;
+        // Installing takes time, so activation observes again. A transport that
+        // is installed and never started is a safe exit.
+        if !control.book_step(|control, book, seen| control.activate(book, seen)) {
+            return Err(Error::other("native startup stopped before activation"));
+        }
+        composition.start();
+        Ok(())
     });
     let admitted = match started {
         Ok(()) => {
             #[cfg(test)]
             control.hooks.enter_held_write(composition.owner()).await;
-            // This is an inactive start receipt, not the daemon's READY
-            // publication. The future wiring must arbitrate READY as well.
-            let _ = ready.send(Ok(()));
-            control.admitted().await
+            #[cfg(test)]
+            Hooks::pause(&control.hooks.before_ready, composition.prepared_address()).await;
+            control.look(&mut signals);
+            if control.step(|control, seen| control.use_ready_permit(seen)) {
+                publish_ready(&control, &mut signals, publish, ready).await
+            } else {
+                let _ = ready.send(Err(Error::other("native startup stopped before READY")));
+                control.admit(Instant::now())
+            }
         }
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -375,9 +529,46 @@ where
     Box::pin(composition.shutdown(admitted, &control)).await
 }
 
+/// Publishes READY under the permit already taken, then waits for Stop. The
+/// publication may block on a stopped terminal or a full pipe, so it has its own
+/// thread. It delays neither T0 nor, past [`PUBLICATION_BOUND`], the stop.
+async fn publish_ready(
+    control: &StopControl,
+    signals: &mut impl StopSignals,
+    publish: impl FnOnce() -> Result<()> + Send + 'static,
+    ready: oneshot::Sender<Result<()>>,
+) -> Instant {
+    let mut publication = tokio::task::spawn_blocking(publish);
+    let ended = control
+        .watched(signals, async {
+            tokio::select! {
+                biased;
+                ended = &mut publication => Some(ended),
+                t0 = control.admitted() => {
+                    timeout_at(t0 + PUBLICATION_BOUND, &mut publication).await.ok()
+                }
+            }
+        })
+        .await;
+    let published = match ended {
+        Some(ended) => ended.map_err(driver_error).and_then(|published| published),
+        None => Err(Error::other(
+            "native startup stopped while publishing READY",
+        )),
+    };
+    let failed = published.is_err();
+    let _ = ready.send(published);
+    if failed {
+        control.admit(Instant::now())
+    } else {
+        control.watched(signals, control.admitted()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::authorization::joined_controls::stop::Phase as ControlPhase;
     use crate::start_locks::tests::lifetime::{
         Witness, assert_persisted, contend, held_write, until_entered, witness,
     };
@@ -389,15 +580,126 @@ mod tests {
         process::EnvSnapshot,
         storage::paths::Paths,
     };
-    use std::future::poll_fn;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::pin::pin;
-    use std::task::Poll;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
     use tokio::time::{sleep, timeout};
 
     const PROOF_BOUND: Duration = Duration::from_secs(10);
     const POLL: Duration = Duration::from_millis(5);
+
+    /// Signals a test raises itself: a real one would reach every test in this
+    /// process. Its channel spends the cooperative budget as a signal watch does.
+    struct Injected(mpsc::UnboundedReceiver<()>);
+
+    impl StopSignals for Injected {
+        async fn recv(&mut self) {
+            if self.0.recv().await.is_none() {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        fn try_recv(&mut self) -> bool {
+            let mut cx = Context::from_waker(Waker::noop());
+            matches!(self.0.poll_recv(&mut cx), Poll::Ready(Some(())))
+        }
+    }
+
+    fn injected() -> (mpsc::UnboundedSender<()>, Injected) {
+        let (raise, signals) = mpsc::unbounded_channel();
+        (raise, Injected(signals))
+    }
+
+    /// A start that nothing signals, with a publication that succeeds at once.
+    fn begin<B, F>(locks: StartLocks, listener: Listener, build: B) -> Startup
+    where
+        B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+        F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+    {
+        let control = Arc::new(StopControl::new());
+        Startup::begin(control, locks, listener, injected().1, || Ok(()), build)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Source {
+        Signal,
+        Owner,
+        Waiter,
+        Loss,
+    }
+
+    const SOURCES: [Source; 4] = [Source::Signal, Source::Owner, Source::Waiter, Source::Loss];
+
+    /// A start whose signals and publication the test holds.
+    struct Watched {
+        startup: Startup,
+        signal: mpsc::UnboundedSender<()>,
+        published: Arc<AtomicUsize>,
+    }
+
+    fn watched<B, F>(fixture: &Fixture, build: B) -> Watched
+    where
+        B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+        F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+    {
+        let (signal, signals) = injected();
+        let published = Arc::new(AtomicUsize::new(0));
+        let count = published.clone();
+        let publish = move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let control = Arc::new(StopControl::new());
+        let startup = Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            signals,
+            publish,
+            build,
+        );
+        Watched {
+            startup,
+            signal,
+            published,
+        }
+    }
+
+    /// Raises one source of Stop and hands back the supervisor to join. The
+    /// Startup comes back too, unless dropping it is the source, so that no
+    /// second source follows.
+    fn raise(
+        source: Source,
+        mut startup: Startup,
+        signal: &mpsc::UnboundedSender<()>,
+    ) -> (JoinHandle<StopResult>, Option<Startup>) {
+        let driver = std::mem::replace(&mut startup.driver, tokio::spawn(async { Ok(None) }));
+        match source {
+            Source::Signal => signal.send(()).expect("the supervisor holds the signals"),
+            Source::Owner => startup.request_stop(Instant::now()),
+            Source::Waiter => return (driver, None),
+            Source::Loss => {
+                startup.control.lose(Instant::now());
+            }
+        }
+        (driver, Some(startup))
+    }
+
+    async fn joined(driver: JoinHandle<StopResult>) -> StopResult {
+        within(driver).await.expect("the supervisor ends")
+    }
+
+    async fn assert_refused(waiter: Option<Startup>, reason: &str) {
+        let Some(mut startup) = waiter else {
+            return;
+        };
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the start was stopped")
+            .to_string();
+        assert!(error.contains(reason), "{error}");
+    }
 
     struct Fixture {
         temp: tempfile::TempDir,
@@ -485,7 +787,7 @@ mod tests {
 
         fn start(&self) -> Startup {
             let project = self.project.clone();
-            Startup::begin(self.locks(), self.listener(), move |data| {
+            begin(self.locks(), self.listener(), move |data| {
                 build(project, data, false)
             })
         }
@@ -495,7 +797,7 @@ mod tests {
         fn start_gated(&self, locks: StartLocks) -> (Startup, oneshot::Sender<()>) {
             let project = self.project.clone();
             let (open, opened) = oneshot::channel::<()>();
-            let startup = Startup::begin(locks, self.listener(), move |data| async move {
+            let startup = begin(locks, self.listener(), move |data| async move {
                 opened.await.expect("the test opens the gate");
                 build(project, data, false).await
             });
@@ -552,9 +854,9 @@ mod tests {
         }
     }
 
-    async fn settlement_reached(startup: &Startup) {
+    async fn settlement_reached(control: &StopControl) {
         within(async {
-            while *startup.control.stage.lock().expect("stop stage") != "native owner settlement" {
+            while *control.stage.lock().expect("stop stage") != "native owner settlement" {
                 sleep(POLL).await;
             }
         })
@@ -651,7 +953,7 @@ mod tests {
     #[tokio::test]
     async fn stop_before_launch_never_calls_builder() {
         let fixture = Fixture::new();
-        let mut startup = Startup::begin(fixture.locks(), fixture.listener(), |_| async {
+        let mut startup = begin(fixture.locks(), fixture.listener(), |_| async {
             panic!("Stop before launch must prevent calling the builder");
         });
         startup.request_stop(Instant::now());
@@ -678,7 +980,7 @@ mod tests {
         let project = fixture.project.clone();
         let (entered, entry) = oneshot::channel();
         let (release, resume) = std::sync::mpsc::channel();
-        let mut startup = Startup::begin(
+        let mut startup = begin(
             fixture.locks(),
             fixture.listener(),
             move |data| async move {
@@ -728,7 +1030,7 @@ mod tests {
         let project = fixture.project.clone();
         let (entered, entry) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        let mut startup = Startup::begin(
+        let mut startup = begin(
             fixture.locks(),
             fixture.listener(),
             move |data| async move {
@@ -749,7 +1051,7 @@ mod tests {
         fixture.listener_published().await;
         startup.request_stop(Instant::now());
         pending(startup.wait_stopped()).await;
-        settlement_reached(&startup).await;
+        settlement_reached(&startup.control).await;
         assert!(
             !fixture
                 .status()
@@ -779,7 +1081,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let admitted = Instant::now();
         startup.request_stop(admitted);
-        settlement_reached(&startup).await;
+        settlement_reached(&startup.control).await;
         assert!(
             fixture
                 .status()
@@ -805,7 +1107,7 @@ mod tests {
         for refuse in [true, false] {
             let fixture = Fixture::new();
             let project = fixture.project.clone();
-            let mut startup = Startup::begin(
+            let mut startup = begin(
                 fixture.locks(),
                 fixture.listener(),
                 move |data| async move {
@@ -842,7 +1144,7 @@ mod tests {
         let project = fixture.project.clone();
         let mut listener = fixture.listener();
         listener.metadata = FileRemoteStore::new(Paths::new(fixture.project.join("other")));
-        let mut startup = Startup::begin(fixture.locks(), listener, move |data| {
+        let mut startup = begin(fixture.locks(), listener, move |data| {
             build(project, data, false)
         });
         assert!(
@@ -869,7 +1171,7 @@ mod tests {
         let project = fixture.project.clone();
         let root = fixture.root().to_owned();
         let (observed, observation) = oneshot::channel();
-        let mut startup = Startup::begin(
+        let mut startup = begin(
             fixture.locks(),
             fixture.listener(),
             move |data| async move {
@@ -919,9 +1221,8 @@ mod tests {
             .prepare(fixture.listener())
             .await
             .expect("prepare real transport");
-        composition
-            .install_and_start()
-            .expect("start real transport");
+        composition.install().expect("install real transport");
+        composition.start();
         fixture.listener_published().await;
         let (held, allow_commit) = held_write();
         until_entered(composition.owner().write(caller(), held.work), held.entered).await;
@@ -941,7 +1242,7 @@ mod tests {
         let release = witness(&mut locks.data);
         let project = fixture.project.clone();
         let (held, allow_commit) = held_write();
-        let mut startup = Startup::begin(locks, fixture.listener(), move |data| async move {
+        let mut startup = begin(locks, fixture.listener(), move |data| async move {
             let owner = build(project, data, false).await?;
             until_entered(owner.write(caller(), held.work), held.entered).await;
             // The unpublished runtime drops with this failure.
@@ -1063,9 +1364,8 @@ mod tests {
                 .prepare(listener)
                 .await
                 .expect("prepare real transport");
-            composition
-                .install_and_start()
-                .expect("start real transport");
+            composition.install().expect("install real transport");
+            composition.start();
             let weak = Arc::downgrade(&composition.owner().owner());
             started.send(weak).expect("announce started fixture");
             unwind.await.expect("signal fixture unwind");
@@ -1083,5 +1383,299 @@ mod tests {
                 .try_exists()
                 .expect("unwound transport cleared listener")
         );
+    }
+
+    #[tokio::test]
+    async fn each_source_before_launch_admits_no_build() {
+        for source in SOURCES {
+            let fixture = Fixture::with_legacy_lock_file();
+            let called = Arc::new(AtomicBool::new(false));
+            let builder = called.clone();
+            let start = watched(&fixture, move |_| async move {
+                builder.store(true, Ordering::SeqCst);
+                Err(Error::other("no build was admitted"))
+            });
+            // The current-thread supervisor has not run yet.
+            let (driver, waiter) = raise(source, start.startup, &start.signal);
+            assert!(
+                joined(driver).await.expect("nothing to settle").is_none(),
+                "{source:?}"
+            );
+            assert!(!called.load(Ordering::SeqCst), "{source:?}");
+            assert_eq!(start.published.load(Ordering::SeqCst), 0, "{source:?}");
+            assert_refused(waiter, "before build").await;
+            fixture.released().await;
+            contend(&fixture.project, "legacy-free").await;
+            contend(fixture.root(), "native-free").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn each_source_during_a_held_build_starts_nothing() {
+        for source in SOURCES {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let (entered, entry) = oneshot::channel();
+            let (release, resume) = oneshot::channel::<()>();
+            let start = watched(&fixture, move |data| {
+                build_checking(project, data, async move {
+                    entered.send(()).expect("report the held build");
+                    resume.await.expect("release the held build");
+                    Ok(())
+                })
+            });
+            let control = start.startup.control.clone();
+            within(entry).await.expect("the build reached its check");
+            let (mut driver, waiter) = raise(source, start.startup, &start.signal);
+            // T0 does not wait for the build.
+            within(control.admitted()).await;
+            assert_refused(waiter, "during build").await;
+            pending(&mut driver).await;
+            fixture.assert_held();
+            release.send(()).expect("the build is still owned");
+            assert_clean(&joined(driver).await);
+            assert!(!control.lock().build_outstanding(), "{source:?}");
+            assert_eq!(start.published.load(Ordering::SeqCst), 0, "{source:?}");
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("no listener publication"),
+                "{source:?}"
+            );
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn each_source_after_preparation_starts_nothing() {
+        for source in SOURCES {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let (arrive, arrived) = oneshot::channel();
+            let (resume, resumed) = oneshot::channel();
+            let start = watched(&fixture, move |data| build(project, data, false));
+            *start
+                .startup
+                .control
+                .hooks
+                .before_install
+                .lock()
+                .expect("install hook") = Some((arrive, resumed));
+            assert!(
+                within(arrived)
+                    .await
+                    .expect("preparation finished")
+                    .is_some(),
+                "the transport is prepared and bound"
+            );
+            let (driver, waiter) = raise(source, start.startup, &start.signal);
+            resume.send(()).expect("resume the install boundary");
+            assert_clean(&joined(driver).await);
+            assert_refused(waiter, "before transport install").await;
+            assert_eq!(start.published.load(Ordering::SeqCst), 0, "{source:?}");
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("a transport never started publishes nothing"),
+                "{source:?}"
+            );
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_activation_and_ready_withdraws_the_permit() {
+        for source in SOURCES {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let (entered, entry) = oneshot::channel();
+            let (release, resume) = oneshot::channel();
+            let (arrive, arrived) = oneshot::channel();
+            let (proceed, proceeded) = oneshot::channel();
+            let start = watched(&fixture, move |data| async move {
+                let owner = build(project, data, false).await?;
+                // Holds the owner's settlement, to see the order of the joins.
+                drop(owner.read(caller(), move |_| {
+                    Box::pin(async move {
+                        entered.send(()).expect("witness owner read");
+                        resume.await.expect("release owner read");
+                    })
+                }));
+                Ok(owner)
+            });
+            let control = start.startup.control.clone();
+            *control.hooks.before_ready.lock().expect("ready hook") = Some((arrive, proceeded));
+            within(arrived).await.expect("activated and started");
+            within(entry).await.expect("read callback entered");
+            fixture.listener_published().await;
+            assert_eq!(control.lock().phase(), ControlPhase::Ready);
+            let (driver, waiter) = raise(source, start.startup, &start.signal);
+            proceed.send(()).expect("resume before READY");
+            settlement_reached(&control).await;
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("the transport was joined before the owner"),
+                "{source:?}"
+            );
+            fixture.assert_held();
+            release
+                .send(())
+                .expect("owner still holds the read callback");
+            assert_clean(&joined(driver).await);
+            assert_refused(waiter, "before READY").await;
+            assert_eq!(start.published.load(Ordering::SeqCst), 0, "{source:?}");
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loss_without_t0_already_withdraws_the_permit() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (arrive, arrived) = oneshot::channel();
+        let (proceed, proceeded) = oneshot::channel();
+        let start = watched(&fixture, move |data| build(project, data, false));
+        let mut startup = start.startup;
+        *startup
+            .control
+            .hooks
+            .before_ready
+            .lock()
+            .expect("ready hook") = Some((arrive, proceeded));
+        within(arrived).await.expect("activated and started");
+        startup.control.controls.fences().publish_loss();
+        assert_eq!(startup.control.t0(), None);
+        proceed.send(()).expect("resume before READY");
+        assert!(
+            within(startup.wait_ready())
+                .await
+                .expect_err("ownership is lost")
+                .to_string()
+                .contains("before READY")
+        );
+        assert_clean(within(startup.wait_stopped()).await);
+        assert_eq!(start.published.load(Ordering::SeqCst), 0);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn an_uninterrupted_start_publishes_once() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let start = watched(&fixture, move |data| build(project, data, false));
+        let mut startup = start.startup;
+        within(startup.wait_ready())
+            .await
+            .expect("READY was published");
+        assert_eq!(start.published.load(Ordering::SeqCst), 1);
+        fixture.listener_published().await;
+        pending(startup.wait_stopped()).await;
+        assert_eq!(startup.control.t0(), None);
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        assert_eq!(start.published.load(Ordering::SeqCst), 1);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_ready_is_an_ordinary_stop() {
+        for source in SOURCES {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let mut start = watched(&fixture, move |data| build(project, data, false));
+            within(start.startup.wait_ready())
+                .await
+                .expect("READY was published");
+            fixture.listener_published().await;
+            let (driver, _waiter) = raise(source, start.startup, &start.signal);
+            assert_clean(&joined(driver).await);
+            assert_eq!(start.published.load(Ordering::SeqCst), 1, "{source:?}");
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("listener status cleared"),
+                "{source:?}"
+            );
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_publication_does_not_delay_t0() {
+        for source in [Source::Signal, Source::Owner] {
+            let fixture = Fixture::new();
+            let project = fixture.project.clone();
+            let (signal, signals) = injected();
+            let (entered, entry) = oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let publish = move || {
+                entered.send(()).expect("report the publication");
+                // Longer than the wait for the whole stop below.
+                let _ = blocked.recv_timeout(STOP_BOUND + PROOF_BOUND);
+                Ok(())
+            };
+            let startup = Startup::begin(
+                Arc::new(StopControl::new()),
+                fixture.locks(),
+                fixture.listener(),
+                signals,
+                publish,
+                move |data| build(project, data, false),
+            );
+            let control = startup.control.clone();
+            within(entry).await.expect("publication began");
+            let (mut driver, waiter) = raise(source, startup, &signal);
+            let t0 = within(control.admitted()).await;
+            pending(&mut driver).await;
+            // The stop ends while the publication is still blocked.
+            assert_clean(&joined(driver).await);
+            assert!(t0.elapsed() >= PUBLICATION_BOUND, "{source:?}");
+            assert_refused(waiter, "while publishing READY").await;
+            release.send(()).expect("the publication is still blocked");
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_publication_stops_the_start() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let mut startup = Startup::begin(
+            Arc::new(StopControl::new()),
+            fixture.locks(),
+            fixture.listener(),
+            injected().1,
+            || Err(Error::other("invented publication failure")),
+            move |data| build(project, data, false),
+        );
+        assert!(
+            within(startup.wait_ready())
+                .await
+                .expect_err("READY was not published")
+                .to_string()
+                .contains("invented publication failure")
+        );
+        // No source of its own: the failure admits the stop.
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_visible_signal_is_seen_with_the_task_budget_spent() {
+        let (signal, mut signals) = injected();
+        signal.send(()).expect("deliver the signal");
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(
+            !signals.try_recv(),
+            "control: the plain look answers Pending"
+        );
+        assert!(visible(&mut signals));
     }
 }
