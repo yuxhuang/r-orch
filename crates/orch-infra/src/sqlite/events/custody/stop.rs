@@ -349,3 +349,167 @@ fn copied_all(data: &DataDir) -> Result<bool> {
         conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::PASSIVE)?;
     Ok(log >= 0 && log == copied)
 }
+
+impl SqliteStorage {
+    /// The writer's part of the joined owner's stop, at its drain deadline
+    /// (R139): from here no write is admitted, a retried transaction is given up
+    /// once `drain` has passed, and so is what is still queued. A statement and a
+    /// first COMMIT that already run are not interrupted. `false`: the writer may
+    /// still commit at `bound`.
+    ///
+    /// Event custody is not part of this entry: the joined owner holds none. An
+    /// owner that claims event numbers has to end them through `stop_with`.
+    pub async fn end_writes_by(&self, drain: Instant, bound: Instant) -> bool {
+        self.end_writer_by(drain, bound).await.is_some()
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    //! The two facts the joined owner's bounded stop takes from storage. Each
+    //! case makes its own project in a temporary directory.
+
+    use super::*;
+    use crate::data_dir::{DataDirError, Holder, LockKind};
+    use crate::sqlite::test_support::hook_next_export;
+    use crate::sqlite::{DeletionExclusion, StorageOptions};
+    use orch_core::store::{Caller, Lane, Principal, StorageExt};
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    const WATCHDOG: Duration = Duration::from_secs(15);
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn ending_writes_gives_up_the_queue_and_waits_for_the_running_transaction() {
+        let (_temp, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+            .expect("open the invented store");
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let mut running = pin!(storage.transaction(caller(), Lane::Maintenance, move |_| {
+            entered.send(()).expect("the test waits for the writer");
+            released.recv_timeout(WATCHDOG).expect("released");
+            Ok(())
+        }));
+        // One poll submits a write.
+        let first = poll_fn(|cx| Poll::Ready(running.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+        tokio::time::timeout(WATCHDOG, entry)
+            .await
+            .expect("the writer enters before the watchdog")
+            .expect("the writer reports entry");
+        let ran = Arc::new(AtomicBool::new(false));
+        let seen = ran.clone();
+        let mut queued = pin!(storage.transaction(caller(), Lane::Maintenance, move |_| {
+            seen.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        let first = poll_fn(|cx| Poll::Ready(queued.as_mut().poll(cx))).await;
+        assert!(first.is_pending());
+
+        let drain = Instant::now();
+        assert!(
+            !storage
+                .end_writes_by(drain, drain + Duration::from_millis(200))
+                .await,
+            "no proof while a transaction runs"
+        );
+        release.send(()).expect("release the held writer");
+        assert!(storage.end_writes_by(drain, drain + WATCHDOG).await);
+        running.await.expect("the running transaction commits");
+        queued.await.expect_err("queued past the drain deadline");
+        assert!(!ran.load(Ordering::SeqCst));
+        tokio::time::timeout(WATCHDOG, storage.close())
+            .await
+            .expect("close the store before the watchdog")
+            .expect("close the invented store");
+    }
+
+    #[tokio::test]
+    async fn a_held_backup_is_named_and_keeps_the_directory_until_it_settles() {
+        let (temp, data) = crate::sqlite::test_data();
+        let path = temp.path().join("data");
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("open the invented store");
+        // From here only the storage and its backup hold the directory.
+        drop(data);
+        let holder = Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        };
+        assert_eq!(storage.pending_copy(), None);
+
+        let (entered, entry) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let mut hold = Some(released);
+        hook_next_export(&path, move |point| {
+            if point.at == "setting up the keeper"
+                && let Some(released) = hold.take()
+            {
+                entered.send(()).expect("the test waits for the backup");
+                released
+                    .recv_timeout(WATCHDOG)
+                    .map_err(std::io::Error::other)?;
+                return Err(std::io::Error::other("synthetic end of the backup"));
+            }
+            Ok(())
+        })
+        .expect("install the backup hook");
+        let copy = storage.clone();
+        let backup = std::thread::spawn(move || {
+            copy.backup(
+                caller(),
+                &DeletionExclusion::default(),
+                "Ab_-0Ab_-0Ab_-0Ab_-0z",
+            )
+        });
+        entry
+            .recv_timeout(WATCHDOG)
+            .expect("the backup reaches the keeper");
+
+        storage.seal_backup_export();
+        assert_eq!(
+            storage.pending_copy(),
+            Some(("backup", "checking the write-ahead log"))
+        );
+        let now = Instant::now();
+        assert!(
+            !storage.close_by(now + Duration::from_millis(200)).await,
+            "closed over a backup"
+        );
+        assert!(matches!(
+            DataDir::acquire(&path, &holder),
+            Err(DataDirError::Held(_))
+        ));
+
+        release.send(()).expect("release the held backup");
+        backup
+            .join()
+            .expect("join the backup thread")
+            .expect_err("the hook ends the backup");
+        assert_eq!(storage.pending_copy(), None);
+        tokio::time::timeout(WATCHDOG, storage.close())
+            .await
+            .expect("close the store before the watchdog")
+            .expect("close the invented store");
+        drop(storage);
+        DataDir::acquire(&path, &holder).expect("free once the backup has settled");
+    }
+}

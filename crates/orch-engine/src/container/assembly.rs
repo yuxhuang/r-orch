@@ -495,13 +495,22 @@ impl NativeEvents {
 pub struct NativeStopError {
     /// The drain report, if the drain returned one.
     pub settled: Option<NativeShutdown>,
-    /// A prune drain or storage close error, or loss of the stop driver.
+    /// A prune drain or storage close error, loss of the stop driver, a failed
+    /// begun build, or, at the stop's bound, what the stop still waits for.
     pub storage: Option<String>,
     /// Whether the stop proved it released the data directory lock.
     pub directory_free: bool,
 }
 
 impl NativeStopError {
+    fn driver_lost() -> Self {
+        Self {
+            settled: None,
+            storage: Some("stop driver lost".into()),
+            directory_free: false,
+        }
+    }
+
     fn outcome(
         settled: Option<NativeShutdown>,
         storage: Option<String>,
@@ -518,6 +527,73 @@ impl NativeStopError {
     }
 }
 
+/// Writes drain for this long once a stop is admitted (R139).
+const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// A stop gives its outcome no later than this after its admission, inside the
+/// 20 s that R139 allows the whole stop of a process.
+const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(19);
+
+/// What a stop has reached, so that an answer at its bound can name it.
+#[derive(Default)]
+struct StopProgress {
+    step: std::sync::Mutex<&'static str>,
+    /// What the drain reported, once it has.
+    settled: std::sync::OnceLock<NativeShutdown>,
+    storage: std::sync::OnceLock<Weak<SqliteStorage>>,
+}
+
+impl StopProgress {
+    fn reached(&self, step: &'static str) {
+        *self.step.lock().expect("native stop step") = step;
+    }
+
+    /// The answer at the bound: not finished, and what the stop still waits for.
+    fn incomplete(&self) -> NativeStopError {
+        let step = *self.step.lock().expect("native stop step");
+        let copy = self
+            .storage
+            .get()
+            .and_then(Weak::upgrade)
+            .and_then(|storage| storage.pending_copy());
+        let (operation, operation_step) = copy.unzip();
+        tracing::warn!(
+            step,
+            operation,
+            operation_step,
+            "the native stop is not finished at its bound; unsettled work keeps the data directory"
+        );
+        let mut waiting = step.to_owned();
+        if let Some((operation, operation_step)) = copy {
+            waiting = format!("{waiting} ({operation}: {operation_step})");
+        }
+        NativeStopError {
+            settled: self.settled.get().cloned(),
+            storage: Some(format!(
+                "stop incomplete at its bound, still waiting for {waiting}"
+            )),
+            directory_free: false,
+        }
+    }
+}
+
+/// Answer for `settlement` no later than `bound` (R139). Past it the stop is not
+/// finished: the settlement runs on, detached and never aborted, and keeps what
+/// it holds, the data directory lock among it, until it settles or the process
+/// ends.
+async fn bounded_stop(
+    settlement: impl Future<Output = std::result::Result<NativeShutdown, NativeStopError>>
+    + Send
+    + 'static,
+    progress: Arc<StopProgress>,
+    bound: tokio::time::Instant,
+) -> std::result::Result<NativeShutdown, NativeStopError> {
+    match tokio::time::timeout_at(bound, tokio::spawn(settlement)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => Err(NativeStopError::driver_lost()),
+        Err(_) => Err(progress.incomplete()),
+    }
+}
+
 /// A receipt for the owned native stop. Dropping it leaves the stop running.
 #[must_use]
 pub struct NativeStop {
@@ -526,17 +602,29 @@ pub struct NativeStop {
 }
 
 impl NativeStop {
-    /// Wait for settlement, worker joins and directory release. An interrupted
-    /// wait can be retried. Every completed wait returns the same outcome.
+    fn start(
+        settlement: impl Future<Output = std::result::Result<NativeShutdown, NativeStopError>>
+        + Send
+        + 'static,
+        progress: Arc<StopProgress>,
+        admitted: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            driver: tokio::spawn(bounded_stop(settlement, progress, admitted + STOP_BOUND)),
+            outcome: None,
+        }
+    }
+
+    /// Wait for settlement, worker joins and directory release, or for the
+    /// stop's bound. An interrupted wait can be retried. Every completed wait
+    /// returns the same outcome.
     pub async fn wait(&mut self) -> &std::result::Result<NativeShutdown, NativeStopError> {
         if self.outcome.is_none() {
-            self.outcome = Some((&mut self.driver).await.unwrap_or_else(|_| {
-                Err(NativeStopError {
-                    settled: None,
-                    storage: Some("stop driver lost".into()),
-                    directory_free: false,
-                })
-            }));
+            self.outcome = Some(
+                (&mut self.driver)
+                    .await
+                    .unwrap_or_else(|_| Err(NativeStopError::driver_lost())),
+            );
         }
         self.outcome.as_ref().expect("joined stop outcome")
     }
@@ -1257,54 +1345,139 @@ impl NativeRuntime {
         shutdown
     }
 
-    /// Consume the runtime and start an owned stop on the current Tokio runtime.
-    /// Shut down any installed peer transport first. A pending write keeps the
-    /// stop pending. A retained directory owner is reported as an error.
+    /// Consume the runtime and start an owned stop on the current Tokio runtime,
+    /// admitted by this call: see [`Self::stop_admitted`]. Shut down any
+    /// installed peer transport first.
     pub fn stop(self) -> NativeStop {
-        self.inner.seal();
-        self.inner.storage.seal_backup_export();
-        NativeStop {
-            driver: tokio::spawn(self.join_stop()),
-            outcome: None,
-        }
+        self.stop_admitted(tokio::time::Instant::now())
     }
 
-    async fn join_stop(self) -> std::result::Result<NativeShutdown, NativeStopError> {
+    /// As [`Self::stop`], for a caller that admitted the stop at `admitted`,
+    /// which is where its bound counts from. Writes drain until 10 s after it
+    /// and an outcome is given by 19 s after it. A stop not finished by then
+    /// reports that and what it waits for, while the unsettled work goes on and
+    /// keeps the data directory. A retained directory owner is reported as an
+    /// error.
+    pub fn stop_admitted(self, admitted: tokio::time::Instant) -> NativeStop {
+        self.seal_stop(admitted);
+        let progress = Arc::new(StopProgress::default());
+        // Boxed, here and after a begun build: the whole stop is a large future.
+        let settlement = Box::pin(self.join_stop(admitted, progress.clone()));
+        NativeStop::start(settlement, progress, admitted)
+    }
+
+    /// The stop of a runtime whose build had begun when the stop was admitted.
+    /// The build is not dropped: it runs on, over the directory also held here,
+    /// and the ordinary stop follows it. The bound still counts from `admitted`,
+    /// so a build that outlasts it gives an incomplete stop.
+    pub fn stop_begun_build<B>(
+        data: Arc<DataDir>,
+        admitted: tokio::time::Instant,
+        build: B,
+    ) -> NativeStop
+    where
+        B: Future<Output = Result<Self>> + Send + 'static,
+    {
+        let progress = Arc::new(StopProgress::default());
+        progress.reached("the begun build");
+        let reached = progress.clone();
+        let settlement = async move {
+            match build.await {
+                Ok(runtime) => {
+                    drop(data);
+                    runtime.seal_stop(admitted);
+                    Box::pin(runtime.join_stop(admitted, reached)).await
+                }
+                Err(error) => NativeStopError::outcome(
+                    None,
+                    Some(format!("the begun build failed: {error}")),
+                    Arc::try_unwrap(data).is_ok(),
+                ),
+            }
+        };
+        NativeStop::start(settlement, progress, admitted)
+    }
+
+    fn seal_stop(&self, admitted: tokio::time::Instant) {
+        self.inner
+            .storage
+            .set_write_drain_deadline((admitted + STOP_DRAIN).into_std());
+        self.inner.seal();
+        self.inner.storage.seal_backup_export();
+    }
+
+    async fn join_stop(
+        self,
+        admitted: tokio::time::Instant,
+        progress: Arc<StopProgress>,
+    ) -> std::result::Result<NativeShutdown, NativeStopError> {
         let Self {
             inner,
             retained_drain,
         } = self;
+        // Nothing else sets it in a stop.
+        let _ = progress.storage.set(Arc::downgrade(&inner.storage));
         // Keep the directory through every join, then release it on this task
         // before reporting success. Reading the strong count cannot prove that.
         let directory = inner.directory.upgrade();
-        let drain = match retained_drain.into_inner() {
-            Some(drain) => drain,
-            None => {
-                inner.stop_workspace().await;
-                inner.spawn_drain()
+        let drain_by = admitted + STOP_DRAIN;
+        let (settled, prune) = {
+            let owners = async {
+                progress.reached("workspace custody");
+                let drain = match retained_drain.into_inner() {
+                    Some(drain) => drain,
+                    None => {
+                        inner.stop_workspace().await;
+                        inner.spawn_drain()
+                    }
+                };
+                progress.reached("the lifecycle and message drain");
+                let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
+                let settled = settled.ok().map(NativeShutdown::from);
+                if let Some(report) = &settled {
+                    let _ = progress.settled.set(report.clone());
+                }
+                // A failed lifecycle drain must still leave admitted writes settled.
+                progress.reached("admitted writes");
+                inner.writes.drain().await;
+                progress.reached("armed timers");
+                inner.timers.settled().await;
+                #[cfg(test)]
+                inner.writes.report_closing();
+                progress.reached("the event prune");
+                let prune = inner.storage.drain_event_prune(&inner.caller.project).await;
+                (settled, prune)
+            };
+            tokio::pin!(owners);
+            match tokio::time::timeout_at(drain_by, &mut owners).await {
+                Ok(done) => done,
+                // R139: at the drain deadline the writer gives up what it retries
+                // and runs nothing still queued, while these waits go on.
+                Err(_) => {
+                    let end = inner
+                        .storage
+                        .end_writes_by(drain_by.into_std(), (admitted + STOP_BOUND).into_std());
+                    tokio::join!(end, &mut owners).1
+                }
             }
         };
-        let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
-        // A failed lifecycle drain must still leave admitted writes settled.
-        inner.writes.drain().await;
-        inner.timers.settled().await;
-        #[cfg(test)]
-        inner.writes.report_closing();
-        let prune = inner.storage.drain_event_prune(&inner.caller.project).await;
+        progress.reached("storage close");
         let close = inner.storage.close().await;
+        progress.reached("staging");
         let staging = inner.staging.stop();
         let storage = prune
             .and(close)
             .err()
             .map(|error| error.to_string())
             .or_else(|| staging.err().map(|error| error.to_string()));
+        progress.reached("status reads");
         let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
         while reads.join_next().await.is_some() {}
         drop(inner);
         let directory_free = directory
             .and_then(|data| Arc::try_unwrap(data).ok())
             .is_some();
-        NativeStopError::outcome(settled.ok().map(Into::into), storage, directory_free)
+        NativeStopError::outcome(settled, storage, directory_free)
     }
 }
 
@@ -4422,6 +4595,171 @@ async fn refused_checked_start_leaves_no_copy_generation() {
         )
         .expect("read the count of copy generations");
     assert_eq!(count, 0);
+}
+
+/// The bound of the stop over invented settlements and builds. No owner is built.
+#[cfg(test)]
+mod stop_bound_tests {
+    use super::{
+        DataDir, DataDirError, Error, NativeRuntime, NativeShutdown, NativeStopError, StopProgress,
+        bounded_stop,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    const BOUND: Duration = Duration::from_secs(19);
+
+    fn report() -> NativeShutdown {
+        NativeShutdown {
+            completed: 1,
+            failed: 0,
+            restart_remaining: 0,
+            workspace_outstanding: Vec::new(),
+        }
+    }
+
+    fn incomplete(waiting: &str) -> NativeStopError {
+        NativeStopError {
+            settled: None,
+            storage: Some(format!(
+                "stop incomplete at its bound, still waiting for {waiting}"
+            )),
+            directory_free: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_held_past_the_bound_is_incomplete_and_runs_on() {
+        let progress = Arc::new(StopProgress::default());
+        progress.reached("storage close");
+        // Stands for the directory: it goes only when the settlement does.
+        let custody = Arc::new(());
+        let held = Arc::downgrade(&custody);
+        let (release, released) = oneshot::channel::<()>();
+        let (finished, finish) = oneshot::channel();
+        let settlement = async move {
+            released.await.expect("released");
+            drop(custody);
+            finished
+                .send(())
+                .expect("the test waits for the settlement");
+            Ok(report())
+        };
+
+        let started = Instant::now();
+        let answer = bounded_stop(settlement, progress, started + BOUND).await;
+
+        assert_eq!(answer, Err(incomplete("storage close")));
+        assert!((BOUND..BOUND + Duration::from_millis(10)).contains(&started.elapsed()));
+        assert_eq!(held.strong_count(), 1, "custody went with the answer");
+        release
+            .send(())
+            .expect("the settlement was dropped at the bound");
+        finish.await.expect("the settlement runs on");
+        assert_eq!(held.strong_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settlement_within_the_bound_keeps_its_own_outcome() {
+        let bound = Instant::now() + BOUND;
+        let slow = async {
+            tokio::time::sleep(BOUND - Duration::from_millis(1)).await;
+            Ok(report())
+        };
+        assert_eq!(
+            bounded_stop(slow, Arc::default(), bound).await,
+            Ok(report())
+        );
+
+        let lost = async { panic!("synthetic settlement failure") };
+        assert_eq!(
+            bounded_stop(lost, Arc::default(), Instant::now() + BOUND).await,
+            Err(NativeStopError {
+                settled: None,
+                storage: Some("stop driver lost".into()),
+                directory_free: false,
+            })
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bound_already_passed_is_not_extended() {
+        let progress = Arc::new(StopProgress::default());
+        progress.reached("the begun build");
+        let started = Instant::now();
+        let bound = started - Duration::from_secs(1);
+        let never = std::future::pending();
+        assert_eq!(
+            bounded_stop(never, progress, bound).await,
+            Err(incomplete("the begun build"))
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// E641: the bound counts from the stop's admission, also through a build
+    /// that had begun by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_begun_build_past_the_bound_is_incomplete_and_keeps_the_directory() {
+        let root = tempfile::tempdir().expect("an invented project");
+        let path = root.path().join("data");
+        let holder = super::tests::holder();
+        let data = Arc::new(DataDir::acquire(&path, &holder).expect("the invented directory"));
+        let (release, released) = oneshot::channel::<()>();
+        let (finished, finish) = oneshot::channel();
+        let build = async move {
+            released.await.expect("released");
+            finished.send(()).expect("the test waits for the build");
+            Err(Error::other("synthetic build failure"))
+        };
+
+        let admitted = Instant::now();
+        // Five of the bound's seconds pass before the caller hands the build over.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut stop = NativeRuntime::stop_begun_build(data, admitted, build);
+        assert_eq!(stop.wait().await, &Err(incomplete("the begun build")));
+        assert!((BOUND..BOUND + Duration::from_millis(10)).contains(&admitted.elapsed()));
+        assert!(DataDir::acquire(&path, &holder).is_err(), "the lock went");
+
+        release.send(()).expect("the build was dropped");
+        finish.await.expect("the build runs on");
+        // The Tokio clock is paused. Bound this wait with the real clock.
+        let release_by = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match DataDir::acquire(&path, &holder) {
+                Ok(_) => break,
+                Err(DataDirError::Held(_)) => {
+                    assert!(
+                        std::time::Instant::now() < release_by,
+                        "the settled build did not release its directory"
+                    );
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("reacquire the invented directory: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_begun_build_releases_the_directory_and_is_reported() {
+        let root = tempfile::tempdir().expect("an invented project");
+        let path = root.path().join("data");
+        let holder = super::tests::holder();
+        let data = Arc::new(DataDir::acquire(&path, &holder).expect("the invented directory"));
+        let mut stop = NativeRuntime::stop_begun_build(data, Instant::now(), async {
+            Err(Error::other("synthetic build failure"))
+        });
+        assert_eq!(
+            stop.wait().await,
+            &Err(NativeStopError {
+                settled: None,
+                storage: Some("the begun build failed: synthetic build failure".into()),
+                directory_free: true,
+            })
+        );
+        DataDir::acquire(&path, &holder).expect("the failed build released its directory");
+    }
 }
 
 #[cfg(test)]

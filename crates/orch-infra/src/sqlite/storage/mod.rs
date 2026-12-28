@@ -1034,6 +1034,12 @@ impl SqliteStorage {
     pub(in crate::sqlite) fn seal_exports(&self) {
         self.owner.exports.seal();
     }
+    /// Publish the writer cutoff before the async owner drain can be polled.
+    /// Pre-admitted work can still reach the writer during the drain window.
+    pub fn set_write_drain_deadline(&self, drain: Instant) {
+        self.owner.writer.set_drain_deadline(drain);
+    }
+
     /// The writer's part of the ordered stop (R139). Admission is closed before
     /// the first wait and no blocking slot is waited for, so a busy executor
     /// delays neither past `bound`. `None`: the writer may still commit.

@@ -173,7 +173,7 @@ struct Gate {
     /// A transaction ended by rollback since the request began. A rollback
     /// hook does not run for `ROLLBACK TO`, so a savepoint's rollback is not one.
     rolled_back: AtomicBool,
-    /// The stop's drain deadline (R139), set once by `WriterHandle::end_by`.
+    /// The stop's drain deadline (R139), published once by the stopping owner.
     drain: Arc<OnceLock<Instant>>,
     #[cfg(test)]
     commit_probe: Mutex<Option<CommitProbe>>,
@@ -490,8 +490,8 @@ fn execute_episode<T>(
     // the next attempt. No statement runs concurrently on the sole writer.
     let mut transaction = loop {
         episode.check(now())?;
-        gate.draining()?;
         connection.admit_growth()?;
+        gate.draining()?;
         match Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate) {
             Ok(transaction) => break transaction,
             Err(error) => {
@@ -1409,11 +1409,16 @@ impl WriterHandle {
         self.admission.close();
     }
 
+    /// Publish the first drain deadline without closing the writer queue.
+    pub(in crate::sqlite) fn set_drain_deadline(&self, drain: Instant) {
+        let _ = self.admission.shared.drain.set(drain);
+    }
+
     /// The ordered stop of the writer (R139), first: close admission and give what
     /// is queued until `drain`, after which it is given up. Waits for nothing. The
     /// first drain deadline stands, so a repeated stop can only wait again.
     pub(in crate::sqlite) fn begin_end(&self, drain: Instant) {
-        let _ = self.admission.shared.drain.set(drain);
+        self.set_drain_deadline(drain);
         self.close();
     }
 
