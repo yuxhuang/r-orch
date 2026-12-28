@@ -13,8 +13,8 @@ use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::storage::ContextEntry;
 use orch_core::store::attention::{AttentionFacts, AttentionFilter, ResolutionReason};
 use orch_core::store::{
-    self, Caller, CommitEvidence, Entity, EntityKind, Filter, Lane, PageRequest, Principal,
-    ReadSnapshot, Record, Sort, Storage, StorageExt, StoreError, WriteWork,
+    self, Caller, CommitEvidence, Entity, Filter, Lane, PageRequest, Principal, ReadSnapshot,
+    Record, Sort, Storage, StorageExt, StoreError, WriteWork,
 };
 use orch_core::test_support::assert_hermetic;
 use orch_domain::{Message, MessageChannel, MessageStatus};
@@ -27,6 +27,9 @@ use orch_engine::maintenance::timer::Job;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{DueJob, DueTimeStore, SqliteStorage, StorageOptions, test_support};
 use tokio_util::sync::CancellationToken;
+
+#[path = "maintenance_row_expiry/scan_cost.rs"]
+mod scan_cost;
 
 const DAY: i64 = 86_400_000;
 const NOW: i64 = 100 * DAY;
@@ -497,6 +500,37 @@ async fn successful_full_row_expiry_batches_leave_only_the_remainder_for_a_fresh
     storage.close().await.unwrap();
 }
 
+/// A row expiry job with its fixture rows and schedule.
+#[derive(Clone, Copy)]
+struct Family {
+    job: Job,
+    filter: &'static Filter,
+    period: i64,
+}
+
+const FAMILIES: [Family; 2] = [
+    Family {
+        job: Job::ExpireContext,
+        filter: &CONTEXT,
+        period: CONTEXT_PERIOD,
+    },
+    Family {
+        job: Job::ExpireMessages,
+        filter: &MESSAGES,
+        period: MESSAGE_PERIOD,
+    },
+];
+
+impl Family {
+    fn row(self, id: &str, expires: &str) -> Entity {
+        match self.job {
+            Job::ExpireContext => context(id.into(), expires),
+            Job::ExpireMessages => message(id, Some(expires), None),
+            job => panic!("{job:?} has no row fixture"),
+        }
+    }
+}
+
 /// What happens to the next write of a row step.
 enum Between {
     /// The batch is applied and then rolled back.
@@ -508,8 +542,9 @@ enum Between {
 struct Interposed {
     inner: SqliteStorage,
     between: Mutex<VecDeque<Between>>,
-    /// The context rows of the project as each write found them.
-    found: Mutex<Vec<usize>>,
+    family: Family,
+    /// Committed rows as each write found them.
+    found: Mutex<Vec<Vec<Record>>>,
 }
 
 #[async_trait]
@@ -519,28 +554,37 @@ impl Storage for Interposed {
     }
 
     async fn write(&self, caller: Caller, lane: Lane, work: WriteWork) -> store::Result<()> {
-        let found = records(&self.inner, PROJECT, &CONTEXT).await.len();
-        self.found.lock().unwrap().push(found);
-        let between = self.between.lock().unwrap().pop_front();
+        assert_eq!(caller, owner(PROJECT));
+        assert_eq!(lane, Lane::Maintenance);
+        let family = self.family;
+        let kind = family.filter.kind();
+        let found = records(&self.inner, PROJECT, family.filter).await;
+        self.found.lock().expect("write observations").push(found);
+        let between = self.between.lock().expect("write script").pop_front();
         match between {
             Some(Between::RollBack) => {
                 let work: WriteWork = Box::new(move |unit| {
                     work(unit)?;
+                    assert!(unit.get(kind, "old000")?.is_none(), "staged deletion");
+                    assert!(unit.get(kind, "old099")?.is_none(), "staged deletion");
+                    assert!(unit.get(kind, "old100")?.is_some(), "batch bound");
                     Err(StoreError::CounterExhausted)
                 });
                 self.inner.write(caller, lane, work).await
             }
             Some(Between::Change) => {
                 self.inner
-                    .transaction(owner(PROJECT), Lane::Entities, |unit| {
-                        let kind = EntityKind::Context;
-                        let updated = unit.get(kind, "old000")?.unwrap();
-                        unit.update(context("old000".into(), LIVE), updated.revision)?;
-                        let deleted = unit.get(kind, "old001")?.unwrap();
+                    .transaction(caller.clone(), Lane::Entities, move |unit| {
+                        let old = unit.get(kind, "old000")?.expect("row to renew");
+                        let renewed = unit.update(family.row("old000", LIVE), old.revision)?;
+                        assert_ne!(renewed.revision, old.revision);
+                        let deleted = unit.get(kind, "old001")?.expect("row to remove");
                         unit.delete(kind, "old001", deleted.revision)?;
-                        let recreated = unit.get(kind, "old002")?.unwrap();
-                        unit.delete(kind, "old002", recreated.revision)?;
-                        unit.create(context("old002".into(), EXPIRED))?;
+                        let old = unit.get(kind, "old002")?.expect("row to replace");
+                        unit.delete(kind, "old002", old.revision)?;
+                        let replacement = unit.create(family.row("old002", EXPIRED))?;
+                        assert_eq!(replacement.revision, old.revision);
+                        assert_ne!(replacement.position, old.position);
                         Ok(())
                     })
                     .await?;
@@ -563,36 +607,96 @@ impl Storage for Interposed {
 
 #[tokio::test]
 async fn a_batch_short_of_stale_candidates_leaves_the_rest_to_the_next_scheduled_scan() {
-    let root = tempfile::tempdir().unwrap();
-    let (_data, storage) = open(root.path());
-    // Two full pages of rows to keep sort before the ones to remove.
-    let entries = (0..201)
-        .map(|n| context(format!("kept{n:03}"), LIVE))
-        .chain((0..101).map(|n| context(format!("old{n:03}"), EXPIRED)))
-        .collect();
-    seed(&storage, PROJECT, entries).await;
-    let steps = Arc::new(Interposed {
-        inner: storage.clone(),
-        between: Mutex::new(VecDeque::from([Between::RollBack, Between::Change])),
-        found: Mutex::default(),
-    });
-    let rows = Arc::new(Mutex::new(BTreeMap::from([(Job::ExpireContext, NOW - 1)])));
+    for family in FAMILIES {
+        let root = tempfile::tempdir().expect("a fresh expiry project");
+        let (_data, storage) = open(root.path());
+        // Two full pages of rows to keep sort before the ones to remove.
+        let entries = (0..201)
+            .map(|n| family.row(&format!("kept{n:03}"), LIVE))
+            .chain((0..101).map(|n| family.row(&format!("old{n:03}"), EXPIRED)))
+            .collect();
+        seed(&storage, PROJECT, entries).await;
+        let before = records(&storage, PROJECT, family.filter).await;
+        let steps = Arc::new(Interposed {
+            inner: storage.clone(),
+            family,
+            between: Mutex::new(VecDeque::from([Between::RollBack, Between::Change])),
+            found: Mutex::default(),
+        });
+        let rows = Arc::new(Mutex::new(BTreeMap::from([(family.job, NOW - 1)])));
 
-    // The rolled back batch saves nothing and is run again. That one removes
-    // 97 of its 100 candidates, so it does not look full.
-    let (_, asked) = daemon(&storage, steps.clone(), NOW, &rows, false, 1).await;
-    assert_eq!(asked, [(Job::ExpireContext, NOW + CONTEXT_PERIOD)]);
-    assert_eq!(*steps.found.lock().unwrap(), [302, 302]);
-    let left = records(&storage, PROJECT, &CONTEXT).await;
-    assert_eq!(left.len(), 204);
-    assert_eq!(ids(&left)[201..], ["old000", "old002", "old100"]);
+        // The rollback leaves the due time eligible. The retry removes 97
+        // candidates, so the last expired row must wait for the next period.
+        let (_, asked) = daemon(&storage, steps.clone(), NOW, &rows, false, 1).await;
+        assert_eq!(asked, [(family.job, NOW + family.period)]);
+        assert_eq!(
+            *steps.found.lock().expect("write observations"),
+            [before.clone(), before.clone()]
+        );
+        let left = records(&storage, PROJECT, family.filter).await;
+        assert_eq!(&left[..201], &before[..201]);
+        assert_eq!(ids(&left)[201..], ["old000", "old002", "old100"]);
+        assert_eq!(left[201].entity, family.row("old000", LIVE));
+        assert_eq!(left[202].entity, family.row("old002", EXPIRED));
+        assert_eq!(left[203], before[301]);
 
-    let later = NOW + CONTEXT_PERIOD;
-    let (_, asked) = daemon(&storage, steps.clone(), later, &rows, false, 1).await;
-    assert_eq!(asked, [(Job::ExpireContext, later + CONTEXT_PERIOD)]);
-    let left = records(&storage, PROJECT, &CONTEXT).await;
-    assert_eq!(left.len(), 202);
-    assert_eq!(ids(&left)[201..], ["old000"]);
-    drop(steps);
-    storage.close().await.unwrap();
+        let later = NOW + family.period;
+        let (_, asked) = daemon(&storage, steps.clone(), later, &rows, false, 1).await;
+        assert_eq!(asked, [(family.job, later + family.period)]);
+        assert_eq!(records(&storage, PROJECT, family.filter).await, left[..202]);
+        drop(steps);
+        storage.close().await.expect("close the expiry database");
+    }
+}
+
+/// Canonical expiry text sorts by time for four-digit UTC years (0000–9999)
+/// with three fractional digits. SQLite's integer projection has the narrower
+/// inclusive upper bound 9999-12-30T22:00:00.999Z. Use that projection range
+/// here. Expiry compares original text, and delivery uses the legacy parser.
+#[tokio::test]
+async fn row_expiry_keeps_equality_at_the_supported_timestamp_edges() {
+    const MIN: i64 = -62_167_219_200_000;
+    const MAX: i64 = 253_402_207_200_999;
+
+    for now in [MIN, MAX] {
+        let root = tempfile::tempdir().expect("a fresh expiry project");
+        let (_data, storage) = open(root.path());
+        let at = iso_from_epoch_ms(now);
+        let mut entries = Vec::new();
+        for family in FAMILIES {
+            entries.push(family.row("equal", &at));
+            let neighbor = if now == MIN { now + 1 } else { now - 1 };
+            entries.push(family.row("neighbor", &iso_from_epoch_ms(neighbor)));
+        }
+        if now == MAX {
+            let cutoff = now - 3_600_000;
+            entries.extend([
+                message("delivery-equal", None, Some(&iso_from_epoch_ms(cutoff))),
+                message("delivery-older", None, Some(&iso_from_epoch_ms(cutoff - 1))),
+            ]);
+        }
+        seed(&storage, PROJECT, entries).await;
+        let due = Arc::new(Mutex::new(BTreeMap::from([
+            (Job::ExpireContext, now),
+            (Job::ExpireMessages, now),
+        ])));
+        let (_, asked) = daemon(&storage, Arc::new(storage.clone()), now, &due, false, 2).await;
+        assert_eq!(
+            asked,
+            [
+                (Job::ExpireContext, now + CONTEXT_PERIOD),
+                (Job::ExpireMessages, now + MESSAGE_PERIOD),
+            ]
+        );
+        let contexts = records(&storage, PROJECT, &CONTEXT).await;
+        let messages = records(&storage, PROJECT, &MESSAGES).await;
+        if now == MIN {
+            assert_eq!(ids(&contexts), ["equal", "neighbor"]);
+            assert_eq!(ids(&messages), ["equal", "neighbor"]);
+        } else {
+            assert_eq!(ids(&contexts), ["equal"]);
+            assert_eq!(ids(&messages), ["delivery-equal", "equal"]);
+        }
+        storage.close().await.expect("close the expiry database");
+    }
 }
