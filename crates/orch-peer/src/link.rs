@@ -3173,6 +3173,7 @@ mod tests {
                 let mut task = orch_core::test_support::make_task();
                 task.id = "task".into();
                 task.status = orch_domain::TaskStatus::InProgress;
+                task.attempts = 1;
                 u.create(Entity::Task(Box::new(task)))?;
                 let mut run = orch_core::test_support::make_run();
                 run.id = "run".into();
