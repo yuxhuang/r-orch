@@ -578,17 +578,21 @@ fn private_record_bytes(mut file: File, path: &Path) -> Result<Option<Vec<u8>>, 
 /// [`read_record`] for a stopped restore (R138 step 1), which has to tell an
 /// absent record from one it cannot trust. Open its state relative to the
 /// checked destination and return that directory for the caller to hold
-/// through endpoint observation. `None` means only that the record is absent.
+/// through endpoint observation. No directory means only that nothing has its
+/// name, and then there is no record. No record means only that it is absent.
 pub(crate) fn read_restore_record(
     root: &Path,
     destination: &File,
-) -> Result<(File, Option<DaemonRecord>), DaemonError> {
+) -> Result<(Option<File>, Option<DaemonRecord>), DaemonError> {
     let dir = root.join(STATE_DIR);
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-    let state = File::from(
-        openat(destination, STATE_DIR, flags, Mode::empty())
-            .map_err(|source| io_error(&format!("open {}", dir.display()), source.into()))?,
-    );
+    let state = match openat(destination, STATE_DIR, flags, Mode::empty()) {
+        Ok(state) => File::from(state),
+        Err(Errno::ENOENT) => return Ok((None, None)),
+        Err(errno) => {
+            return Err(io_error(&format!("open {}", dir.display()), errno.into()));
+        }
+    };
     let meta = state
         .metadata()
         .map_err(|source| io_error(&format!("stat {}", dir.display()), source))?;
@@ -598,7 +602,7 @@ pub(crate) fn read_restore_record(
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let file = match openat(&state, DISCOVERY_FILE, flags, Mode::empty()) {
         Ok(file) => File::from(file),
-        Err(Errno::ENOENT) => return Ok((state, None)),
+        Err(Errno::ENOENT) => return Ok((Some(state), None)),
         Err(errno) => return Err(io_error(&format!("open {}", path.display()), errno.into())),
     };
     let destination = ProjectId {
@@ -611,7 +615,7 @@ pub(crate) fn read_restore_record(
         .ok_or_else(|| {
             DaemonError::InvalidArguments(format!("{} cannot be trusted", path.display()))
         })?;
-    Ok((state, Some(record)))
+    Ok((Some(state), Some(record)))
 }
 
 /// Remove `daemon.json` only when it is this daemon's generation, so a stop
@@ -1754,11 +1758,20 @@ mod tests {
             "a linked state dir"
         );
 
-        // No `.orchestry` at all, and one that others can write.
+        // No `.orchestry` at all holds no record, and reading makes none.
         let bare = private_restore_temp();
+        assert_eq!(
+            read_fixture_restore_record(bare.path()).expect("no state dir"),
+            None
+        );
+        assert!(!bare.path().join(STATE_DIR).exists());
+
+        // A `.orchestry` that is not a directory, and one that others can write.
+        let file = private_restore_temp();
+        std::fs::write(file.path().join(STATE_DIR), b"").expect("write a file in its place");
         assert!(
-            read_fixture_restore_record(bare.path()).is_err(),
-            "no state dir"
+            read_fixture_restore_record(file.path()).is_err(),
+            "a file for a state dir"
         );
         std::fs::set_permissions(
             source.path().join(".orchestry"),

@@ -59,7 +59,9 @@ pub(super) fn end_leases(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<(Strin
 
 /// Whether what `tx` holds can be closed, read only. Every open reservation has
 /// to agree with one lease, one unfinished run and, only once it is bound, one
-/// binding. A lease whose agent has no row has to show that its agent is a peer's.
+/// binding. Every lease has to fit its run: the run is there and has its task,
+/// agent and epoch. A lease whose agent has no row has to show that its agent is
+/// a peer's.
 /// A backup is held to this before anything is staged, so a table that its
 /// schema does not have yet holds nothing. The schema is 4 or above.
 pub(super) fn check_closable(tx: &Transaction<'_>) -> Result<()> {
@@ -125,6 +127,9 @@ pub(super) fn check_closable(tx: &Transaction<'_>) -> Result<()> {
                 return Err(refused(
                     "a restart binding names another run or agent than its lease",
                 ));
+            }
+            if attempt_status(tx, &caller.project, &lease)?.is_none() {
+                return Err(refused("a lease does not fit its run, attempt and epoch"));
             }
             let peer = reserved.contains(&(caller.project.clone(), lease.task.clone()))
                 || binding.is_some_and(|binding| {
@@ -197,28 +202,36 @@ fn has_table(tx: &Transaction<'_>, name: &str) -> Result<bool> {
     )?)
 }
 
-/// Whether the run of this attempt is there and not finished.
-fn unfinished_attempt(tx: &Transaction<'_>, project: &str, lease: &Lease) -> Result<bool> {
+/// The status of the run of this attempt, or none if no run has its id, task,
+/// agent and epoch.
+fn attempt_status(tx: &Transaction<'_>, project: &str, lease: &Lease) -> Result<Option<String>> {
     let ((run_form, run), (task_form, task), (agent_form, agent)) =
         (key(&lease.run), key(&lease.task), key(&lease.agent));
-    Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE project_id=?1 AND id_form=?2 AND id=?3
-            AND task_id_form=?4 AND task_id=?5 AND agent_id_form=?6 AND agent_id=?7
-            AND epoch=?8 AND status IN (?9,?10))",
-        params![
-            project,
-            run_form,
-            run,
-            task_form,
-            task,
-            agent_form,
-            agent,
-            i64::try_from(lease.epoch).map_err(|e| refused(e.to_string()))?,
-            RunStatus::Preparing.to_string(),
-            RunStatus::Running.to_string(),
-        ],
-        |r| r.get(0),
-    )?)
+    Ok(tx
+        .query_row(
+            "SELECT status FROM runs WHERE project_id=?1 AND id_form=?2 AND id=?3
+                AND task_id_form=?4 AND task_id=?5 AND agent_id_form=?6 AND agent_id=?7
+                AND epoch=?8",
+            params![
+                project,
+                run_form,
+                run,
+                task_form,
+                task,
+                agent_form,
+                agent,
+                i64::try_from(lease.epoch).map_err(|e| refused(e.to_string()))?,
+            ],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Whether the run of this attempt is there and not finished.
+fn unfinished_attempt(tx: &Transaction<'_>, project: &str, lease: &Lease) -> Result<bool> {
+    Ok(attempt_status(tx, project, lease)?.is_some_and(|status| {
+        status == RunStatus::Preparing.to_string() || status == RunStatus::Running.to_string()
+    }))
 }
 
 fn unfinished_without_agent(tx: &Transaction<'_>, project: &str, lease: &Lease) -> Result<bool> {

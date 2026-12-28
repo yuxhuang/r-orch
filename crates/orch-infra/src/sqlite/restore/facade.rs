@@ -6,17 +6,19 @@
 //! holds it until it returns. Where the project has no such file, keeping 1.0
 //! out is a procedure and not a lock (R31): the caller has to find no listener,
 //! and the file must still be missing wherever the lock is looked at again.
+//! Where it has no `.orchestry` at all, that has to stay so too. Neither is made.
 //!
-//! A fresh restore is a [`Session`], which holds `orch.lock` too, so that the
-//! caller can look for a listener (R106) under both before a database is read.
-//! A [`Recovery`] is `--continue` or `--abandon`. A refusal writes nothing but
-//! the holder text of `orch.lock`, up to staging, whose leftovers the next run
-//! sweeps.
+//! A fresh restore is a [`Session`] and `--continue` or `--abandon` is a
+//! [`Recovery`]. Both take `orch.lock` after 1.0's and before the caller looks
+//! for a listener (R106), so before anything is read. A refusal writes nothing
+//! but the holder text of `orch.lock`, up to staging, whose leftovers the next
+//! run sweeps. A recovery runs only for the project and the directory that the
+//! marker names, and holds the marker to the bytes that it admitted.
 //!
 //! What the restore cannot yet judge it refuses: a database it cannot read, a
 //! held finish (D-1) and an open peer reservation of the replaced database (D8).
 use super::{
-    Preconditions, Result as SqliteResult, SqliteError, abandon_restore, close,
+    Preconditions, SqliteError, abandon_restore, close,
     confirm::{self, Consent},
     continue_restore::{self, ContinueError},
     finish,
@@ -51,7 +53,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     fmt::Debug,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -254,29 +256,42 @@ fn refused(reason: impl Into<String>) -> Refusal {
 /// created.
 struct Legacy {
     project: PathBuf,
-    held: Option<LegacyGuard>,
+    found: Found,
+}
+
+/// What stood for 1.0's lock when it was taken.
+enum Found {
+    Held(LegacyGuard),
+    /// A state directory without the file.
+    NoFile,
+    /// No state directory at all.
+    NoDirectory,
 }
 
 impl Legacy {
     fn take(project: &Path) -> Result<Self> {
-        let held = match state_directory(project)? {
-            None => None,
-            Some(state) => LegacyGuard::acquire_from(&state)?,
+        let found = match state_directory(project)? {
+            None => Found::NoDirectory,
+            Some(state) => match LegacyGuard::acquire_from(&state)? {
+                Some(held) => Found::Held(held),
+                None => Found::NoFile,
+            },
         };
         Ok(Self {
             project: project.to_owned(),
-            held,
+            found,
         })
     }
 
-    /// The name still leads to the file that is held, or to nothing as before.
+    /// The name still leads to the file that is held, or to nothing as before. A
+    /// state directory that was absent has to be absent still.
     fn verify(&self) -> Result<()> {
-        match (&self.held, state_directory(&self.project)?) {
-            (Some(held), Some(state)) => Ok(held.verify(&state)?),
-            (None, None) => Ok(()),
-            (None, Some(state)) if named(&state, LEGACY_LOCK)?.is_none() => Ok(()),
+        match (&self.found, state_directory(&self.project)?) {
+            (Found::Held(held), Some(state)) => Ok(held.verify(&state)?),
+            (Found::NoDirectory | Found::NoFile, None) => Ok(()),
+            (Found::NoFile, Some(state)) if named(&state, LEGACY_LOCK)?.is_none() => Ok(()),
             _ => Err(refused(format!(
-                "{STATE}/{LEGACY_LOCK} appeared or disappeared during the restore"
+                "{STATE}/{LEGACY_LOCK} or its directory appeared or disappeared during the restore"
             ))),
         }
     }
@@ -404,13 +419,25 @@ impl Session {
         let again = self.check(place, &backup, room)?;
         self.legacy.verify()?;
         sweep::sweep(&self.data)?;
+        let disclosed = Disclosed {
+            project: place.project,
+            id: &checked.id,
+            directory: &checked.directory,
+            runs: checked.backup_runs,
+            listed: confirmed.listed(),
+            workspaces: &checked.workspaces,
+            preapproval: checked.restored_preapproval,
+        };
         let staged = stage_bound(
             &self.data,
             &pre,
             &backup,
             confirmed,
             again.evidence,
-            &checked.backup_runs,
+            &|database: &Path| {
+                check_staged(database, &disclosed)
+                    .map_err(|error| io::Error::other(error.to_string()).into())
+            },
             now_ms()?,
         )?;
 
@@ -426,6 +453,7 @@ impl Session {
             &swap::Record {
                 backup: name,
                 manifest_sha256: &checked.manifest_sha256,
+                destination_sha256: &destination(&checked.id, &checked.directory),
                 confirmation,
             },
             &staged,
@@ -467,10 +495,7 @@ impl Session {
         }
 
         let id = place.project_id()?;
-        let directory = place
-            .project
-            .to_str()
-            .ok_or_else(|| refused("the project directory's path is not text"))?;
+        let directory = path_text(place.project)?;
         no_held_finishes(root)?;
 
         let mut scan = Scan::default();
@@ -543,6 +568,8 @@ impl Session {
         note(&mut evidence, (restored_preapproval, replaced_preapproval));
         note(&mut evidence, &workspaces);
         Ok(Checked {
+            directory: directory.to_owned(),
+            id,
             root: held_backup,
             manifest,
             manifest_sha256,
@@ -558,6 +585,9 @@ impl Session {
 
 /// What one pass of the checks found.
 struct Checked {
+    /// The project's id and its directory, which the restore is bound to.
+    id: String,
+    directory: String,
     root: ConfinedDir,
     manifest: FullManifest,
     manifest_sha256: String,
@@ -602,54 +632,87 @@ fn marked_off(mark: confirm::HistoryMark) -> Option<bool> {
     }
 }
 
-/// 1.0's lock of `--continue` or `--abandon`.
+/// Both locks of `--continue` or `--abandon`.
 pub struct Recovery {
     legacy: Legacy,
+    guard: StoppedGuard,
+    /// The data directory that `guard` holds.
+    directory: PathBuf,
+    /// [`destination`] of the place that recovers.
+    destination: String,
 }
 
 impl Recovery {
+    /// 1.0's lock and then `orch.lock`, both before the caller asks any
+    /// endpoint. Nothing of the restore is read.
     pub fn open(place: &Place<'_>) -> Result<Self> {
+        let legacy = Legacy::take(place.project)?;
+        let id = place.project_id()?;
+        let destination = destination(&id, path_text(place.project)?);
+        let directory = paths::resolve(place.data_dir, place.data_home, &id)?;
+        let guard = StoppedGuard::acquire(&directory)?;
         Ok(Self {
-            legacy: Legacy::take(place.project)?,
+            legacy,
+            guard,
+            directory,
+            destination,
         })
     }
 
     /// No 1.0 lock file was there to take: the caller has to find no listener.
     pub fn lockless(&self) -> bool {
-        self.legacy.held.is_none()
+        !matches!(self.legacy.found, Found::Held(_))
     }
 
     /// R138 `--continue`. `None` means that no restore is unfinished.
     pub fn resume(self, place: &Place<'_>) -> Result<Option<Done>> {
-        self.resume_with(place, &mut |_| {})
+        self.resume_with(place, &mut |_| {}, &mut |_| {})
     }
 
-    /// `removing` runs before the last comparison of the marker.
+    /// `admitted` runs once the marker has been admitted and `removing` before
+    /// the last comparison of it.
     fn resume_with(
         self,
         place: &Place<'_>,
+        admitted: &mut dyn FnMut(&Path),
         removing: &mut dyn FnMut(&Path),
     ) -> Result<Option<Done>> {
-        let directory = place.resolve()?;
-        self.legacy.verify()?;
-        // A continuation never rewrites the marker: these bytes still stand when
-        // it is removed.
-        let mut admitted = None;
-        let continued = continue_restore::continue_at(&directory, place.holder, &mut |step| {
-            if admitted.is_none() {
-                admitted = Some(standing_bytes(&directory)?);
-            }
-            if matches!(
-                step,
-                continue_restore::Step::End(finish::Step::RemoveMarker)
-            ) {
-                removing(&directory);
-                self.legacy.verify_step()?;
-                unchanged(&directory, admitted.as_deref())?;
-            }
-            Ok(())
-        })?;
-        self.legacy.verify_after("the restore is as it was left")?;
+        let Self {
+            legacy,
+            guard,
+            directory,
+            destination,
+        } = self;
+        legacy.verify()?;
+        // A continuation never rewrites the marker: the admitted bytes still
+        // stand when it is removed.
+        let bytes = OnceCell::new();
+        let continued = continue_restore::continue_held(
+            guard,
+            place.holder,
+            &mut |found| {
+                destined(&found.marker, &destination)?;
+                let _ = bytes.set(found.bytes.clone());
+                admitted(&directory);
+                Ok(())
+            },
+            &mut |step| {
+                let last = matches!(
+                    step,
+                    continue_restore::Step::End(finish::Step::RemoveMarker)
+                );
+                if last {
+                    removing(&directory);
+                }
+                // Every effect waits on 1.0 still being kept out.
+                legacy.verify_step()?;
+                if last {
+                    unchanged(&directory, bytes.get().map(Vec::as_slice))?;
+                }
+                Ok(())
+            },
+        )?;
+        legacy.verify_after("the restore is as it was left")?;
         Ok(continued.map(|held| Done {
             lineage: held.marker.lineage.clone(),
             generation: held.marker.generation.clone(),
@@ -660,30 +723,117 @@ impl Recovery {
 
     /// R138 `--abandon`. `false` means that no restore is unfinished.
     pub fn abandon(self, place: &Place<'_>) -> Result<bool> {
-        self.abandon_with(place, &mut |_| {})
+        self.abandon_with(place, &mut |_| {}, &mut |_| {})
     }
 
-    fn abandon_with(self, place: &Place<'_>, removing: &mut dyn FnMut(&Path)) -> Result<bool> {
-        let directory = place.resolve()?;
-        let guard = StoppedGuard::acquire(&directory)?;
-        self.legacy.verify()?;
+    /// The hooks of [`Self::resume_with`].
+    fn abandon_with(
+        self,
+        place: &Place<'_>,
+        admitted: &mut dyn FnMut(&Path),
+        removing: &mut dyn FnMut(&Path),
+    ) -> Result<bool> {
+        let Self {
+            legacy,
+            guard,
+            directory,
+            destination,
+        } = self;
+        legacy.verify()?;
         // The bytes that may still stand when the marker is removed.
-        let mut last = None;
-        let done = abandon_restore::abandon_at(guard, place.holder, &mut |step| {
-            // The first effect comes after admission and before the marker changes.
-            if last.is_none() {
-                last = Some(turned_back(&standing_bytes(&directory)?)?);
-            }
-            if matches!(step, abandon_restore::Step::RemoveMarker) {
-                removing(&directory);
-                self.legacy.verify_step()?;
-                unchanged(&directory, last.as_deref())?;
-            }
-            Ok(())
-        })?;
-        self.legacy.verify_after("the abandonment has run")?;
+        let bytes = OnceCell::new();
+        // The data directory stays locked until 1.0's lock was looked at again.
+        let (done, _data) = abandon_restore::abandon_held(
+            guard,
+            place.holder,
+            &mut |found| {
+                destined(&found.marker, &destination)?;
+                let _ = bytes.set(turned_back(&found.bytes)?);
+                admitted(&directory);
+                Ok(())
+            },
+            &mut |step| {
+                let last = matches!(step, abandon_restore::Step::RemoveMarker);
+                if last {
+                    removing(&directory);
+                }
+                legacy.verify_step()?;
+                if last {
+                    unchanged(&directory, bytes.get().map(Vec::as_slice))?;
+                }
+                Ok(())
+            },
+        )?;
+        legacy.verify_after("the abandonment has run")?;
         Ok(done)
     }
+}
+
+fn path_text(project: &Path) -> Result<&str> {
+    project
+        .to_str()
+        .ok_or_else(|| refused("the project directory's path is not text"))
+}
+
+/// What a marker names its restore's destination by: this project at this
+/// directory.
+fn destination(id: &str, directory: &str) -> String {
+    let mut digest = Sha256::new();
+    for part in [id, directory] {
+        digest.update((part.len() as u64).to_le_bytes());
+        digest.update(part.as_bytes());
+    }
+    crate::blob::BlobHash::from_digest(digest.finalize().into()).to_string()
+}
+
+/// The marker names this place as its restore's destination. A project's record
+/// binds only its id to the data directory, so another directory with the same
+/// pointer file would pass it.
+fn destined(marker: &Marker, destination: &str) -> io::Result<()> {
+    if marker.destination_sha256 != destination {
+        return Err(io::Error::other(
+            "the unfinished restore is not of this project at this directory",
+        ));
+    }
+    Ok(())
+}
+
+/// What of the backup was put before the owner and judged, to be held against
+/// the staged copy: the bytes that the swap installs.
+struct Disclosed<'a> {
+    project: &'a Path,
+    id: &'a str,
+    directory: &'a str,
+    runs: [u8; 32],
+    listed: [u8; 32],
+    workspaces: &'a [String],
+    preapproval: bool,
+}
+
+/// The third read. The staged `database` holds the bytes that the manifest
+/// states, and the two reads before it opened the backup by name. Everything
+/// that was shown from those has to read from this one as it was shown.
+fn check_staged(database: &Path, disclosed: &Disclosed<'_>) -> Result<()> {
+    let connection = confirm::open_alone(database)?;
+    let transaction = connection.unchecked_transaction()?;
+    if read_runs(&transaction, RecordedBy::Backup, None)?.digest != disclosed.runs {
+        return Err(refused(
+            "the staged copy's run records are not the ones that were checked",
+        ));
+    }
+    bound_to(
+        &transaction,
+        "staged copy",
+        disclosed.id,
+        disclosed.directory,
+    )?;
+    if confirm::listed_digest(&transaction)? != disclosed.listed
+        || preapproval(&transaction, disclosed.id)? != disclosed.preapproval
+        || adopted_workspaces(&transaction, disclosed.project)? != disclosed.workspaces
+    {
+        return Err(refused("the staged copy does not hold what was disclosed"));
+    }
+    Ok(())
 }
 
 fn standing_bytes(directory: &Path) -> io::Result<Vec<u8>> {
@@ -912,16 +1062,6 @@ struct Runs {
 
 type Observe<'a> = &'a mut dyn FnMut(u32) -> orch_core::Result<Option<ProcessStart>>;
 type Judge<'a> = (&'a mut Scan, &'a mut Option<String>, Observe<'a>);
-
-/// The digest of the backup's run records as `database` holds them, for the
-/// read of the staged copy. No process is looked at.
-pub(super) fn run_digest(database: &Path) -> SqliteResult<[u8; 32]> {
-    let connection = confirm::open_alone(database)?;
-    let transaction = connection.unchecked_transaction()?;
-    read_runs(&transaction, RecordedBy::Backup, None)
-        .map(|runs| runs.digest)
-        .map_err(|error| io::Error::other(error.to_string()).into())
-}
 
 /// Every run record, in key order, inside the caller's read transaction. A
 /// record that cannot be read in full refuses; none is taken as ended.
@@ -1264,6 +1404,7 @@ mod tests {
             let record = swap::Record {
                 backup: "synthetic",
                 manifest_sha256: &"0".repeat(64),
+                destination_sha256: &destination("p", self.project.to_str().expect("a text path")),
                 confirmation: marker::Confirmation::Yes,
             };
             swap::swap_at(&data, &pre, &record, &staged, &mut |step| {
@@ -1594,9 +1735,13 @@ mod tests {
             };
             let recovery = Recovery::open(&place).expect("1.0's lock");
             let refusal = if back {
-                recovery.abandon_with(&place, &mut change).map(drop)
+                recovery
+                    .abandon_with(&place, &mut |_| {}, &mut change)
+                    .map(drop)
             } else {
-                recovery.resume_with(&place, &mut change).map(drop)
+                recovery
+                    .resume_with(&place, &mut |_| {}, &mut change)
+                    .map(drop)
             };
             let message = refusal.expect_err("changed bytes").to_string();
             assert!(message.contains("marker's bytes changed"), "{message}");
@@ -1611,6 +1756,226 @@ mod tests {
             }
             assert!(!place.marker_stands().expect("the marker can be looked for"));
         }
+    }
+
+    /// Whitespace leaves every value of the marker as it was.
+    #[tokio::test]
+    async fn a_marker_that_changes_once_admitted_stops_a_recovery_before_it_moves_anything() {
+        for back in [false, true] {
+            let fixture = Fixture::new().await;
+            let holder = holder();
+            fixture.stop_a_swap(&holder);
+            let place = fixture.place(&holder);
+            let marker = fixture.data_dir.join(marker::NAME);
+            let mut change = |_: &Path| {
+                let stood = fs::read(&marker).expect("the standing marker");
+                write_file(&marker, &[stood.as_slice(), b" "].concat());
+            };
+            let recovery = Recovery::open(&place).expect("both locks");
+            let refusal = if back {
+                recovery
+                    .abandon_with(&place, &mut change, &mut |_| {})
+                    .map(drop)
+            } else {
+                recovery
+                    .resume_with(&place, &mut change, &mut |_| {})
+                    .map(drop)
+            };
+            let message = refusal.expect_err("changed bytes").to_string();
+            assert!(
+                message.contains("observations changed after admission"),
+                "{message}"
+            );
+            assert!(place.marker_stands().expect("the marker can be looked for"));
+            assert!(!fixture.live().exists(), "a member was moved");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovery_takes_both_locks_before_its_caller_looks_for_a_listener() {
+        for without_lock_file in [false, true] {
+            let fixture = Fixture::new().await;
+            let holder = holder();
+            fixture.stop_a_swap(&holder);
+            if without_lock_file {
+                fs::remove_file(fixture.project.join(STATE).join(LEGACY_LOCK)).expect("removed");
+            }
+            let place = fixture.place(&holder);
+
+            let held = StoppedGuard::acquire(&fixture.data_dir).expect("the native lock");
+            assert_eq!(
+                Recovery::open(&place).err().map(|error| error.exit_code()),
+                Some(4)
+            );
+            drop(held);
+
+            let recovery = Recovery::open(&place).expect("both locks");
+            assert_eq!(recovery.lockless(), without_lock_file);
+            assert!(StoppedGuard::acquire(&fixture.data_dir).is_err());
+            drop(recovery);
+        }
+    }
+
+    /// Another directory with a pointer file that leads to the same data
+    /// directory, as a copy of the project would.
+    #[tokio::test]
+    async fn a_recovery_runs_only_for_the_destination_of_its_marker() {
+        let fixture = Fixture::new().await;
+        let holder = holder();
+        fixture.stop_a_swap(&holder);
+        let other = fixture.project.with_file_name("copy");
+        fs::create_dir(&other).expect("another directory");
+        let marker = fixture.data_dir.join(marker::NAME);
+        let stood = fs::read(&marker).expect("the standing marker");
+        for pointer in [b"p\n", b"q\n"] {
+            write_file(&other.join(POINTER), pointer);
+            let place = Place {
+                project: &other,
+                ..fixture.place(&holder)
+            };
+            for refusal in [abandon(&place).map(drop), resume(&place).map(drop)] {
+                let message = refusal.expect_err("another destination").to_string();
+                assert!(
+                    message.contains("not of this project at this directory"),
+                    "{message}"
+                );
+            }
+            assert_eq!(fs::read(&marker).expect("the marker stays"), stood);
+            assert!(!fixture.live().exists(), "a member was moved");
+        }
+        let done = resume(&fixture.place(&holder)).expect("a continuation");
+        assert!(done.is_some());
+    }
+
+    /// The backup's file holds other bytes whenever it is read by name before
+    /// the answer, and the stated bytes whenever it is verified or copied. Its
+    /// run records, and so their digest, are the same in both.
+    #[tokio::test]
+    async fn a_consent_read_from_other_bytes_than_the_staged_ones_installs_nothing() {
+        let fixture = Fixture::new().await;
+        let database = fixture.backup.join("orch.db");
+        let stated = fs::read(&database).expect("the backup's database");
+        change(
+            &database,
+            "INSERT INTO project_config(project_id,key,value,revision)
+             VALUES('p','preapproval','true',1)",
+        );
+        let other = fs::read(&database).expect("the other bytes");
+        let before = fs::read(fixture.live()).expect("the live database");
+
+        let holder = holder();
+        let place = fixture.place(&holder);
+        // The last call of each pass of the checks, and the question between them.
+        let mut room = |_: &Path, _: u64| -> io::Result<bool> {
+            write_file(&database, &stated);
+            Ok(true)
+        };
+        let mut typed = || -> io::Result<bool> {
+            write_file(&database, &other);
+            Ok(true)
+        };
+        let mut disclosed = Vec::new();
+        let result = Session::open(&place).and_then(|session| {
+            session.restore_agreed(
+                &place,
+                &fixture.backup,
+                &mut |preview| {
+                    if let RestorePreview::Preapproval { restored, .. } = preview {
+                        disclosed.push(restored);
+                    }
+                    Ok(())
+                },
+                Consent::Typed(&mut typed),
+                &mut room,
+            )
+        });
+        assert_eq!(disclosed, [true]);
+        let message = result.expect_err("another copy").to_string();
+        assert!(
+            message.contains("does not hold what was disclosed"),
+            "{message}"
+        );
+        assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+        assert!(!fixture.data_dir.join(marker::NAME).exists());
+    }
+
+    #[tokio::test]
+    async fn the_staged_copy_is_held_to_the_listed_tokens() {
+        let mut fixture = Fixture::new().await;
+        fixture.change_backup(
+            "INSERT INTO identities(id,kind,name,created_at,revision)
+                 VALUES('idn_synthetic','service','synthetic',0,1);
+             INSERT INTO identity_tokens(id,identity_id,token_sha256,created_at)
+                 VALUES('tok_synthetic','idn_synthetic','first',0);",
+        );
+        let database = fixture.backup.join("orch.db");
+        let connection = confirm::open_alone(&database).expect("the backup");
+        let disclosed = Disclosed {
+            project: &fixture.project,
+            id: "p",
+            directory: fixture.project.to_str().expect("a text path"),
+            runs: read_runs(&connection, RecordedBy::Backup, None)
+                .expect("its run records")
+                .digest,
+            listed: confirm::listed_digest(&connection).expect("its list"),
+            workspaces: &[],
+            preapproval: false,
+        };
+        drop(connection);
+        check_staged(&database, &disclosed).expect("what was disclosed");
+
+        // The hash is the credential. It is not shown and still has to be the one.
+        change(&database, "UPDATE identity_tokens SET token_sha256='second'");
+        let message = check_staged(&database, &disclosed)
+            .expect_err("another token")
+            .to_string();
+        assert!(
+            message.contains("does not hold what was disclosed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_does_not_fit_its_run_refuses() {
+        for sql in [
+            "UPDATE leases SET epoch=epoch+1",
+            "UPDATE leases SET agent_id='agt_other'",
+            "DELETE FROM runs",
+        ] {
+            let mut fixture = Fixture::new().await;
+            fixture.change_backup(sql);
+            let before = fs::read(fixture.live()).expect("the live database");
+            fixture.assert_refused(
+                &before,
+                fixture.restore(Consent::Flag).0,
+                "does not fit its run",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_state_directory_a_restore_goes_on_and_makes_none() {
+        let fixture = Fixture::new().await;
+        let state = fixture.project.join(STATE);
+        fs::remove_dir_all(&state).expect("removed");
+        let holder = holder();
+        let place = fixture.place(&holder);
+        assert!(Recovery::open(&place).expect("nothing to hold").lockless());
+        fixture.restore(Consent::Flag).0.expect("a restore");
+        assert!(!state.exists());
+
+        // One that appears while the question stands refuses, also without the
+        // lock file.
+        let fixture = Fixture::new().await;
+        let state = fixture.project.join(STATE);
+        fs::remove_dir_all(&state).expect("removed");
+        let before = fs::read(fixture.live()).expect("the live database");
+        let mut appears = || -> io::Result<bool> {
+            fs::DirBuilder::new().mode(0o700).create(&state)?;
+            Ok(true)
+        };
+        let (result, _) = fixture.restore(Consent::Typed(&mut appears));
+        fixture.assert_refused(&before, result, "appeared or disappeared");
     }
 
     #[tokio::test]
@@ -1742,6 +2107,7 @@ mod tests {
             replaced_at: "20260101T000000.000000000Z".into(),
             backup: "synthetic".into(),
             manifest_sha256: "0".repeat(64),
+            destination_sha256: "0".repeat(64),
             lineage: "0".repeat(32),
             generation: "a".repeat(21),
             confirmation: marker::Confirmation::Yes,

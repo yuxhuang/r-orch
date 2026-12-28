@@ -169,6 +169,7 @@ impl Swap {
         let mut record = Record {
             backup: "synthetic-backup",
             manifest_sha256: &manifest,
+            destination_sha256: &"12".repeat(32),
             confirmation: Confirmation::Typed,
         };
         adjust(&mut pre, &mut record);
@@ -363,6 +364,7 @@ async fn a_full_restore_is_marked_then_swapped_in_the_stated_order() {
             replaced_at: "20260101T000000.000000000Z".into(),
             backup: "synthetic-backup".into(),
             manifest_sha256: manifest,
+            destination_sha256: "12".repeat(32),
             lineage: swap.staged.lineage.clone(),
             generation: swap.staged.generation.clone(),
             confirmation: Confirmation::Typed,
@@ -459,6 +461,7 @@ async fn the_public_entry_point_swaps_and_leaves_the_marker() {
     let record = Record {
         backup: "synthetic-backup",
         manifest_sha256: &"ab".repeat(32),
+        destination_sha256: &"12".repeat(32),
         confirmation: Confirmation::Yes,
     };
     swap(&prepared.fixture.data, &pre, &record, &prepared.staged).unwrap();

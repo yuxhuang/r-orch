@@ -200,15 +200,18 @@ fn stage_at(
     )
 }
 
+/// The caller's look at the staged database, before anything is done to it.
+type Third<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
 /// [`confirm::stage`] for [`facade`]: `evidence` is bound into the plan, and the
-/// staged copy has to hold the run records whose digest is `runs`.
+/// staged copy has to pass `third`.
 fn stage_bound(
     data: &DataDir,
     pre: &Preconditions<'_>,
     backup: &Path,
     confirmed: confirm::Confirmed,
     evidence: [u8; 32],
-    runs: &[u8; 32],
+    third: Third<'_>,
     now_ms: i64,
 ) -> std::result::Result<Staged, confirm::Refusal> {
     confirm::held_to(data, pre, backup, confirmed, evidence)?;
@@ -217,7 +220,7 @@ fn stage_bound(
         pre,
         now_ms,
         format!("{STAGING}{}", random_hex()),
-        Some(runs),
+        Some(third),
         &mut |fd| nix::unistd::fsync(fd).map_err(io::Error::from),
         #[cfg(test)]
         &mut |_, _| Ok(()),
@@ -229,7 +232,7 @@ fn stage_checked(
     pre: &Preconditions<'_>,
     now_ms: i64,
     directory: String,
-    runs: Option<&[u8; 32]>,
+    third: Option<Third<'_>>,
     fsync: Fsync<'_>,
     #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
 ) -> Result<Staged> {
@@ -247,13 +250,9 @@ fn stage_checked(
     probe(Point::Verified, &path)?;
     restore::copy_into(pre.backup, pre.kind, pre.files, &staging)
         .map_err(|e| refused(e.to_string()))?;
-    // The third read of the run records, from the bytes that will be installed.
-    if let Some(runs) = runs
-        && facade::run_digest(&path.join("orch.db"))? != *runs
-    {
-        return Err(refused(
-            "the staged copy's run records are not the ones that were checked",
-        ));
+    // The third read, from the bytes that will be installed.
+    if let Some(third) = third {
+        third(&path.join("orch.db"))?;
     }
     upgrade(&staging, &path, now_ms)?;
 

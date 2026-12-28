@@ -143,6 +143,7 @@ impl Import {
             replaced_at: "20260101T000000.000000000Z".into(),
             backup: "synthetic-archive".into(),
             manifest_sha256: digest(&manifest),
+            destination_sha256: "12".repeat(32),
             lineage: "cd".repeat(16),
             generation: GENERATION.into(),
             confirmation: Confirmation::Typed,

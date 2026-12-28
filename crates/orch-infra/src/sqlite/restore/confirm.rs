@@ -127,6 +127,9 @@ struct Plan {
     /// The verified manifest binds the rows and their order. Bind the marks
     /// separately to check consent without retaining any displayed rows.
     marks: Option<[u8; 32]>,
+    /// [`listed_digest`] of the rows as they were read for the list. SQLite
+    /// reads by name, so the manifest alone does not say what was shown.
+    listed: [u8; 32],
     /// The digest of what the caller judged beside the list.
     evidence: [u8; 32],
 }
@@ -177,6 +180,11 @@ impl Confirmed {
     /// What the marker keeps (D-1.2).
     pub(crate) fn confirmation(&self) -> Confirmation {
         self.how
+    }
+
+    /// The [`listed_digest`] of what was agreed to.
+    pub(super) fn listed(&self) -> [u8; 32] {
+        self.plan.listed
     }
 }
 
@@ -329,16 +337,19 @@ fn read_plan(
         replaced = ReplacedState::Unreadable;
         history = None;
     }
-    if let Some(show) = show {
+    let listed = if let Some(show) = show {
         show(Preview::State(replaced)).map_err(Refusal::Answer)?;
         if replaced == ReplacedState::Unreadable {
             show(Preview::Warning(UNKNOWN_WARNING)).map_err(Refusal::Answer)?;
         }
-        rows.show(replaced, history.as_mut(), show)?;
+        let listed = rows.show(replaced, history.as_mut(), show)?;
         if replaced == ReplacedState::Unreadable {
             show(Preview::Warning(UNKNOWN_WARNING)).map_err(Refusal::Answer)?;
         }
-    }
+        listed
+    } else {
+        listed_digest(&backup)?
+    };
     Ok(Plan {
         destination: identity(root)?,
         kind: pre.kind,
@@ -350,8 +361,63 @@ fn read_plan(
             .collect(),
         replaced,
         marks,
+        listed,
         evidence,
     })
+}
+
+/// The columns of [`IDENTITIES`] and [`TOKENS`].
+const IDENTITY_COLUMNS: usize = 3;
+const TOKEN_COLUMNS: usize = 6;
+
+/// Every value of one listed row, the token's hash included, each under its type
+/// and length.
+fn note_row(digest: &mut Sha256, row: &Row<'_>, columns: usize) -> rusqlite::Result<()> {
+    digest.update((columns as u64).to_le_bytes());
+    for column in 0..columns {
+        let (kind, number);
+        let bytes: &[u8] = match row.get_ref(column)? {
+            ValueRef::Null => {
+                kind = 0_u8;
+                &[]
+            }
+            ValueRef::Integer(value) => {
+                kind = 1;
+                number = value.to_le_bytes();
+                &number
+            }
+            ValueRef::Real(value) => {
+                kind = 2;
+                number = value.to_le_bytes();
+                &number
+            }
+            ValueRef::Text(value) => {
+                kind = 3;
+                value
+            }
+            ValueRef::Blob(value) => {
+                kind = 4;
+                value
+            }
+        };
+        digest.update([kind]);
+        digest.update((bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    }
+    Ok(())
+}
+
+/// The digest of the identities and tokens that `conn` would list.
+pub(super) fn listed_digest(conn: &Connection) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    for (sql, columns) in [(IDENTITIES, IDENTITY_COLUMNS), (TOKENS, TOKEN_COLUMNS)] {
+        let mut statement = conn.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            note_row(&mut digest, row, columns)?;
+        }
+    }
+    Ok(digest.finalize().into())
 }
 
 struct PreviewRows<'a> {
@@ -375,14 +441,17 @@ impl PreviewRows<'_> {
         Ok(digest.finalize().into())
     }
 
+    /// Show every row and return the [`listed_digest`] of the rows shown.
     fn show(
         &mut self,
         replaced: ReplacedState,
         mut history: Option<&mut History<'_>>,
         show: PreviewSink<'_>,
-    ) -> std::result::Result<(), Refusal> {
+    ) -> std::result::Result<[u8; 32], Refusal> {
+        let mut digest = Sha256::new();
         let mut identities = self.identities.query([]).map_err(SqliteError::from)?;
         while let Some(row) = identities.next().map_err(SqliteError::from)? {
+            note_row(&mut digest, row, IDENTITY_COLUMNS).map_err(SqliteError::from)?;
             let off = history.as_mut().map(|h| h.identity_off(row));
             let entry = Identity {
                 id: escaped(bytes(row, 0)?),
@@ -394,6 +463,7 @@ impl PreviewRows<'_> {
         }
         let mut tokens = self.tokens.query([]).map_err(SqliteError::from)?;
         while let Some(row) = tokens.next().map_err(SqliteError::from)? {
+            note_row(&mut digest, row, TOKEN_COLUMNS).map_err(SqliteError::from)?;
             let off = history.as_mut().map(|h| h.token_off(row));
             let entry = Token {
                 id: escaped(bytes(row, 0)?),
@@ -408,7 +478,7 @@ impl PreviewRows<'_> {
             };
             show(Preview::Token(entry)).map_err(Refusal::Answer)?;
         }
-        Ok(())
+        Ok(digest.finalize().into())
     }
 }
 

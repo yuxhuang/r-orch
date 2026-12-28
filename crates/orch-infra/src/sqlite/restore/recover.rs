@@ -42,6 +42,9 @@ pub(super) struct Admitted<'a> {
     root: &'a ConfinedDir,
     command: Command,
     pub(super) marker: Marker,
+    /// The bytes that `marker` was read from. A later read that differs in any
+    /// of them is another marker, also where it holds the same values.
+    pub(super) bytes: Vec<u8>,
     pub(super) route: Route,
     temporaries: Vec<(OsString, EntryIdentity)>,
 }
@@ -75,6 +78,7 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         root,
         command,
         marker,
+        bytes,
         route,
         temporaries,
     }))
@@ -216,7 +220,7 @@ pub(super) fn clear_at(data: &DataDir, admitted: Admitted<'_>, gate: Gate<'_>) -
     }
     let current = admit(root, admitted.command)?
         .ok_or_else(|| refused("the standing marker disappeared after admission"))?;
-    if current.marker != admitted.marker
+    if current.bytes != admitted.bytes
         || current.route != admitted.route
         || current.temporaries != admitted.temporaries
     {

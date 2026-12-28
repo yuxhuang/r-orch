@@ -45,9 +45,21 @@ pub(crate) async fn require_no_listener<E>(
     let (state, record) = discovery::read_restore_record(project, &root.dir)
         .map_err(|_| ListenerRefusal::Unproven)?;
     let state_path = project.join(discovery::STATE_DIR);
-    let state = CheckedDirectory {
-        dir: state,
-        missing: false,
+    let state = match state {
+        Some(dir) => CheckedDirectory {
+            dir,
+            missing: false,
+        },
+        // A project that only 1.1 has run may have no state directory, and so
+        // no record. Its absence has to be proven and has to hold, as a
+        // parent's does.
+        None => {
+            let absent = CheckedDirectory::open(&state_path)?;
+            if !absent.missing {
+                return Err(ListenerRefusal::Unproven);
+            }
+            absent
+        }
     };
     let default =
         discovery::endpoint(project, None, tmpdir).map_err(|_| ListenerRefusal::Unproven)?;
@@ -530,11 +542,42 @@ mod tests {
         make_dir(&destination.root.join(".orchestry/run"), 0o755);
         refused(&destination, Some(&explicit), "an open run directory").await;
 
+        // A file for a state directory proves nothing about a record.
+        let odd = destination.base.join("q");
+        make_dir(&odd, 0o700);
+        std::fs::write(odd.join(".orchestry"), b"").expect("write a file in its place");
+        let observed = destination.observe(&odd, Some(&explicit), absent).await;
+        assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_destination_without_a_state_directory_is_observed_and_gets_none() {
+        let destination = Destination::new();
         let bare = destination.base.join("q");
         make_dir(&bare, 0o700);
-        let observed = destination.observe(&bare, Some(&explicit), absent).await;
-        assert_eq!(observed, (Err(ListenerRefusal::Unproven), Vec::new()));
+        let explicit = destination.sockets.join("e");
+
+        // Nothing below the absent directory needs observation.
+        let observed = destination.observe(&bare, None, absent).await;
+        assert_eq!(observed, (Ok(()), Vec::new()));
+        // Every other endpoint still does.
+        destination
+            .assert_observation(&bare, Some(&explicit), &explicit)
+            .await;
+        let observed = destination
+            .observe(&bare, Some(&explicit), |_| Ok(SocketState::Live))
+            .await;
+        assert_eq!(observed.0, Err(ListenerRefusal::Running));
         assert!(!bare.join(".orchestry").exists());
+
+        // One that appears during the observation was never read.
+        let observed = destination
+            .observe(&bare, Some(&explicit), |_| {
+                make_dir(&bare.join(".orchestry"), 0o700);
+                Ok(SocketState::Absent)
+            })
+            .await;
+        assert_eq!(observed, (Err(ListenerRefusal::Unproven), vec![explicit]));
     }
 
     #[tokio::test]

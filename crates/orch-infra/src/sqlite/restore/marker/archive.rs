@@ -22,8 +22,9 @@ pub(crate) enum ArchiveDirection {
     Back,
 }
 
-/// The format 2 document as it is written: the fields of [`Marker`] and the two
-/// that bind the import to its recovery record. It is private, and only
+/// The format 2 document as it is written: the R138 fields of [`CommonFields`],
+/// its own direction and the two that bind the import to its recovery record.
+/// A plain marker's destination digest is not among them. It is private, and only
 /// [`ArchiveMarker`] holds one that has passed the checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,6 +192,7 @@ mod tests {
             replaced_at: "20260101T000000.000000000Z".into(),
             backup: "20251231T000000.000000000Z-g5".into(),
             manifest_sha256: "ab".repeat(32),
+            destination_sha256: "12".repeat(32),
             lineage: "cd".repeat(16),
             generation: "Ab_-0".repeat(4) + "z",
             confirmation: Confirmation::Typed,
@@ -235,6 +237,12 @@ mod tests {
     #[test]
     fn a_new_marker_writes_every_field_of_its_restore_and_the_binding_given() {
         let mut expected = serde_json::to_value(restore()).unwrap();
+        // The archive's own binding takes the place of a plain restore's.
+        expected
+            .as_object_mut()
+            .expect("an object")
+            .remove("destination_sha256")
+            .expect("the plain marker's destination");
         expected["format"] = json!(2);
         expected["project_id"] = json!("prj_test1");
         expected["archive_sha256"] = json!("9a".repeat(32));

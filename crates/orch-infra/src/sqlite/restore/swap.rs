@@ -51,6 +51,8 @@ pub(crate) struct Record<'a> {
     /// The backup directory's name. It is shown and never opened.
     pub backup: &'a str,
     pub manifest_sha256: &'a str,
+    /// [`Marker::destination_sha256`].
+    pub destination_sha256: &'a str,
     pub confirmation: Confirmation,
 }
 
@@ -81,6 +83,7 @@ pub(super) fn swap_at(
         replaced_at: part(&staged.pre_restore, PRE_RESTORE),
         backup: record.backup.to_owned(),
         manifest_sha256: record.manifest_sha256.to_owned(),
+        destination_sha256: record.destination_sha256.to_owned(),
         lineage: staged.lineage.clone(),
         generation: staged.generation.clone(),
         confirmation: record.confirmation,

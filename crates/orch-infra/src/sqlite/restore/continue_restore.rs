@@ -76,18 +76,33 @@ pub(super) fn continue_at(
     holder: &Holder,
     gate: Gate<'_>,
 ) -> std::result::Result<Option<Continued>, ContinueError> {
+    let guard = StoppedGuard::acquire(data_dir)?;
+    continue_held(guard, holder, &mut |_| Ok(()), gate)
+}
+
+/// [`continue_at`] under a lock that the caller already holds. `judge` sees what
+/// was admitted before the first effect and may refuse it. The marker has to
+/// keep the bytes that it saw until the end.
+pub(super) fn continue_held(
+    guard: StoppedGuard,
+    holder: &Holder,
+    judge: &mut dyn FnMut(&Admitted<'_>) -> io::Result<()>,
+    gate: Gate<'_>,
+) -> std::result::Result<Option<Continued>, ContinueError> {
     // The holder stands before anything of the restore is read.
-    let data = StoppedGuard::acquire(data_dir)?.recover(holder)?;
+    let data = guard.recover(holder)?;
     let Some(admitted) = admit(data.root(), Command::Continue)? else {
         return Ok(None);
     };
+    judge(&admitted).map_err(SqliteError::from)?;
+    let bytes = admitted.bytes.clone();
     if let Route::MoveForward(states) = admitted.route {
         let marker = admitted.marker.clone();
         check_names(&data)?;
         clear_at(&data, admitted, &mut |step| gate(Step::Cleanup(step)))?;
         finish_moves(data.root(), &marker, states, gate)?;
     }
-    let marker = conclude(&data, gate)?;
+    let marker = conclude(&data, &bytes, gate)?;
     Ok(Some(Continued { data, marker }))
 }
 
@@ -123,8 +138,9 @@ fn finish_moves(
     Ok(())
 }
 
-/// Step 5 and what follows it, the marker last.
-fn conclude(data: &DataDir, gate: Gate<'_>) -> Result<Marker> {
+/// Step 5 and what follows it, the marker last. `bytes` are the admitted
+/// marker's.
+fn conclude(data: &DataDir, bytes: &[u8], gate: Gate<'_>) -> Result<Marker> {
     let root = data.root();
     // Only this file is removed at the end: another one by its name stays.
     let file = root.open_file_no_mount(marker::NAME, FileAccess::Untrusted)?;
@@ -134,12 +150,16 @@ fn conclude(data: &DataDir, gate: Gate<'_>) -> Result<Marker> {
     // them.
     let Some(Admitted {
         marker,
+        bytes: standing,
         route: Route::FinalCheck,
         ..
     }) = admit(root, Command::Continue)?
     else {
         return Err(refused("the final layout is not in place"));
     };
+    if standing != bytes {
+        return Err(refused("the marker's bytes changed after it was admitted"));
+    }
     check_state(root, &marker)?;
 
     // The marker is all that tells of an unfinished restore, so nothing goes

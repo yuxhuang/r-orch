@@ -17,9 +17,26 @@ fn staged_database() -> (tempfile::TempDir, crate::data_dir::DataDir) {
              ('p',1,'leased','process.stop','{}',1,NULL),
              ('q',1,'unleased','process.stop','{}',2,NULL),
              ('q',2,'previous','process.stop','{}',3,4),
-             ('q',3,NULL,'workspace.remove','{}',5,NULL);",
+             ('q',3,NULL,'workspace.remove','{}',5,NULL);
+         INSERT INTO runs (
+             project_id,id,task_id,agent_id,run_no,counted,epoch,status,revision
+         ) VALUES ('p','leased','task','agent',1,0,1,'succeeded',1);",
     )
     .unwrap();
+    // A lease is closed only when it fits a stored run. This one is finished, so
+    // the closing reads its record and leaves it.
+    let detail = r#"{"id":"leased","status":"succeeded"}"#;
+    conn.execute(
+        "INSERT INTO entity_details (
+             project_id,family,key_form,entity_key,format,detail,detail_bytes,detail_sha256
+         ) VALUES ('p','run',0,'leased',1,?1,?2,?3)",
+        (
+            detail,
+            i64::try_from(detail.len()).expect("a short record"),
+            crate::blob::BlobHash::of(detail.as_bytes()).to_string(),
+        ),
+    )
+    .expect("the run record");
     drop(conn);
     (temp, data)
 }

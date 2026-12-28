@@ -135,6 +135,7 @@ impl Stopped {
         let record = Record {
             backup: "synthetic-backup",
             manifest_sha256: &"ab".repeat(32),
+            destination_sha256: &"12".repeat(32),
             confirmation: Confirmation::Yes,
         };
         let staged = Staged {

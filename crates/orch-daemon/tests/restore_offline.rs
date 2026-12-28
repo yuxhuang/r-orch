@@ -344,6 +344,54 @@ async fn a_standing_marker_refuses_a_fresh_restore() {
 }
 
 #[tokio::test]
+async fn a_project_without_a_state_directory_is_restored_and_gets_none() {
+    let project = Project::new().await;
+    let state = project.base.join("project/.orchestry");
+    fs::remove_dir_all(&state).expect("no state directory");
+    for request in [RestoreRequest::Continue, RestoreRequest::Abandon] {
+        let (outcome, _) = run(project.place(None), request, true, &mut |_| {}).await;
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+        assert_eq!(outcome.detail, "no restore is unfinished");
+    }
+    let (outcome, _) = run(
+        project.place(None),
+        project.restore(true),
+        true,
+        &mut |_| {},
+    )
+    .await;
+    assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+    assert!(!project.has_later_row());
+    assert!(!state.exists(), "no state directory is made");
+}
+
+/// A live listener and a held `orch.lock` both exit 4. The listener tells
+/// which came first.
+#[tokio::test]
+async fn a_recovery_takes_the_native_lock_before_it_asks_an_endpoint() {
+    let project = Project::new().await;
+    let socket = project.base.join("s.sock");
+    let listener = UnixListener::bind(&socket).expect("a synthetic listener");
+    listener.set_nonblocking(true).expect("a polling listener");
+
+    let data = DataDir::acquire(&project.data(), &holder()).expect("the data directory");
+    for request in [RestoreRequest::Continue, RestoreRequest::Abandon] {
+        let place = project.place(Some(socket.clone()));
+        let (outcome, _) = run(place, request, true, &mut |_| {}).await;
+        assert_eq!(outcome.exit_code, 4, "{}", outcome.detail);
+        assert!(listener.accept().is_err(), "an endpoint was asked first");
+    }
+    drop(data);
+
+    for request in [RestoreRequest::Continue, RestoreRequest::Abandon] {
+        let place = project.place(Some(socket.clone()));
+        let (outcome, _) = run(place, request, true, &mut |_| {}).await;
+        assert_eq!(outcome.exit_code, 4, "{}", outcome.detail);
+        listener.accept().expect("the listener was reached");
+    }
+}
+
+#[tokio::test]
 async fn a_recovery_with_nothing_unfinished_changes_nothing() {
     let project = Project::new().await;
     for request in [RestoreRequest::Continue, RestoreRequest::Abandon] {

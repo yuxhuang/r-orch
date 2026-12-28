@@ -192,6 +192,7 @@ async fn a_stop_before_the_marker_leaves_only_scratch_that_one_sweep_removes() {
                 let record = Record {
                     backup: "synthetic-backup",
                     manifest_sha256: &manifest,
+                    destination_sha256: &"12".repeat(32),
                     confirmation: Confirmation::Typed,
                 };
                 swap_at(&fixture.data, &pre, &record, &made, &mut |step| {

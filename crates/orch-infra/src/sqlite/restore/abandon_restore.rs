@@ -18,7 +18,7 @@ use super::{
     Result, SqliteError, finish,
     layout::MemberState,
     marker::{self, Direction, MEMBERS, Marker},
-    recover::{self, Command, Route, admit, clear_at},
+    recover::{self, Admitted, Command, Route, admit, clear_at},
     swap::{self, Phase, move_member},
     sweep::open_backups,
 };
@@ -56,16 +56,41 @@ pub(crate) fn abandon(guard: StoppedGuard, holder: &Holder) -> Result<bool> {
 }
 
 pub(super) fn abandon_at(guard: StoppedGuard, holder: &Holder, gate: Gate<'_>) -> Result<bool> {
+    abandon_held(guard, holder, &mut |_| Ok(()), gate).map(|(done, _)| done)
+}
+
+/// [`abandon_at`] that hands the still locked data directory back. `judge` sees
+/// what was admitted before the first effect and may refuse it.
+pub(super) fn abandon_held(
+    guard: StoppedGuard,
+    holder: &Holder,
+    judge: &mut dyn FnMut(&Admitted<'_>) -> io::Result<()>,
+    gate: Gate<'_>,
+) -> Result<(bool, DataDir)> {
     let data = guard.recover(holder).map_err(refused)?;
+    let done = abandon_locked(&data, judge, gate)?;
+    Ok((done, data))
+}
+
+fn abandon_locked(
+    data: &DataDir,
+    judge: &mut dyn FnMut(&Admitted<'_>) -> io::Result<()>,
+    gate: Gate<'_>,
+) -> Result<bool> {
     let root = data.root();
     let Some(admitted) = admit(root, Command::Abandon)? else {
         return Ok(false);
     };
+    judge(&admitted)?;
     let mut marker = admitted.marker.clone();
-    clear_at(&data, admitted, &mut |step| gate(Step::Cleanup(step)))?;
+    // What has to stand until the end: the admitted bytes, or those of the one
+    // publication of `back`.
+    let mut bytes = admitted.bytes.clone();
+    clear_at(data, admitted, &mut |step| gate(Step::Cleanup(step)))?;
     if marker.direction == Direction::Forward {
         marker.direction = Direction::Back;
         swap::publish(root, &marker, &mut |step| gate(Step::Swap(step)))?;
+        bytes = marker.encode()?;
     }
 
     let staging = directory(root, &marker.staging_directory())?;
@@ -82,13 +107,13 @@ pub(super) fn abandon_at(guard: StoppedGuard, holder: &Holder, gate: Gate<'_>) -
         sync(dir.as_fd(), gate)?;
     }
 
-    let mut route = admitted_route(&data, &marker)?;
+    let mut route = admitted_route(data, &bytes)?;
     if let Route::MoveBack(states) = route {
         let (Some(staging), Some(replaced)) = (&staging, &replaced) else {
             return Err(refused("a directory of the restore is gone"));
         };
         move_back(root, staging, replaced, &marker, states, gate)?;
-        route = admitted_route(&data, &marker)?;
+        route = admitted_route(data, &bytes)?;
     }
     // R138's check of what was put back is its test for the end.
     if route != Route::CleanUpBack {
@@ -129,12 +154,12 @@ pub(super) fn abandon_at(guard: StoppedGuard, holder: &Holder, gate: Gate<'_>) -
     Ok(true)
 }
 
-/// The route from what lies on the disk now, under the marker that this run
-/// works from and the lock that still has its names.
-fn admitted_route(data: &DataDir, marker: &Marker) -> Result<Route> {
+/// The route from what lies on the disk now, under the marker bytes that this
+/// run works from and the lock that still has its names.
+fn admitted_route(data: &DataDir, bytes: &[u8]) -> Result<Route> {
     data.check_lock_names().map_err(refused)?;
     let admitted = admit(data.root(), Command::Abandon)?
-        .filter(|admitted| admitted.marker == *marker)
+        .filter(|admitted| admitted.bytes == bytes)
         .ok_or_else(|| refused("the standing marker changed"))?;
     Ok(admitted.route)
 }
