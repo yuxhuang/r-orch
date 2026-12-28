@@ -1107,7 +1107,9 @@ fn build_completion<T>(
 struct BuildDecision {
     at: Instant,
     parked: bool,
-    result: Result<(NativeRuntime, Result<StartupDispatch>)>,
+    /// The inner `Ok(None)`: a loss or the cut came before the save, so nothing
+    /// was entered. It is no failure of the build, and nothing may be installed.
+    result: Result<(NativeRuntime, Result<Option<StartupDispatch>>)>,
 }
 
 async fn complete_build(
@@ -1157,12 +1159,11 @@ async fn complete_build(
                     &save,
                     Err(StartupSaveError::Outstanding | StartupSaveError::Undecided(_))
                 );
-                save.map_err(|error| Error::other(format!("the saved dispatch state: {error}")))
+                save.map(Some)
+                    .map_err(|error| Error::other(format!("the saved dispatch state: {error}")))
             } else {
                 at = Instant::now();
-                Err(Error::other(
-                    "native startup stopped before saving dispatch",
-                ))
+                Ok(None)
             };
             Ok((owner, dispatch))
         }
@@ -1324,7 +1325,7 @@ where
     composition.endpoint = bound.endpoint.clone();
     control.look(&mut signals);
     let prepared = match dispatch {
-        Ok(dispatch) => {
+        Ok(Some(dispatch)) => {
             control.reached("peer transport preparation");
             if control.step(|_, seen| seen.fresh()) {
                 control
@@ -1337,6 +1338,9 @@ where
                 ))
             }
         }
+        Ok(None) => Err(Error::other(
+            "native startup stopped before saving dispatch",
+        )),
         Err(error) => Err(error),
     };
     #[cfg(test)]
@@ -4755,13 +4759,60 @@ mod tests {
         assert_eq!(saved_row(&fixture).as_deref(), Some("off:2"));
     }
 
+    /// Ownership lost after construction and before the startup save: nothing
+    /// is entered, the start is refused and its stop is clean.
+    #[tokio::test]
+    async fn a_loss_before_the_startup_save_saves_nothing_and_stops_cleanly() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new());
+        let (arrived, paused) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *control.hooks.before_save.lock().expect("save hook") = Some((arrived, resumed));
+        let mut front = fixture.front();
+        front.dispatch = Some(true);
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| panic!("ownership was lost before READY"),
+            move |data| build(project, data, false),
+        );
+        within(paused)
+            .await
+            .expect("paused before the startup decision");
+        control.lose(Instant::now());
+        resume.send(()).expect("allow the startup decision");
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the start was lost");
+        assert!(
+            error.to_string().contains("before saving dispatch"),
+            "{error}"
+        );
+        assert_clean(within(startup.wait_stopped()).await);
+        assert!(
+            !fixture
+                .status()
+                .try_exists()
+                .expect("no listener publication")
+        );
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture), None);
+    }
+
     #[tokio::test]
     async fn only_composer_activation_opens_the_latch_after_install() {
         for stop_first in [true, false] {
             let fixture = Fixture::new();
             let project = fixture.project.clone();
-            let mut saving = saving(&fixture, true, true, move |data| {
-                build(project, data, false)
+            let (send_data, held_data) = oneshot::channel();
+            let mut saving = saving(&fixture, true, true, move |data| async move {
+                let owner = build(project, data.clone(), false).await?;
+                assert!(send_data.send(data).is_ok(), "observe the invented guard");
+                Ok(owner)
             });
             assert!(
                 within(saving.answered)
@@ -4769,7 +4820,12 @@ mod tests {
                     .expect("pre-install pause")
                     .is_some()
             );
-            assert_eq!(saved_row(&fixture).as_deref(), Some("on:1"));
+            // The start still holds its directory, so the row is read under
+            // that guard. The share goes at once: it would outlast the stop.
+            fixture.assert_held();
+            let data = within(held_data).await.expect("the invented guard");
+            assert_eq!(row_while_held(&data).as_deref(), Some("on:1"));
+            drop(data);
             let control = saving.startup.control.clone();
             let latch = || control.book_step(|_, book, seen| book.sample(seen).dispatch_on);
             assert!(!latch(), "the save alone must leave the latch closed");
