@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -532,9 +533,12 @@ impl Family {
 }
 
 /// What happens to the next write of a row step.
+#[derive(Clone, Copy)]
 enum Between {
     /// The batch is applied and then rolled back.
     RollBack,
+    /// The write fails with the rollback's error before the batch can run.
+    RefuseUnentered,
     /// Three candidates of the scan change before the batch is applied.
     Change,
 }
@@ -545,6 +549,8 @@ struct Interposed {
     family: Family,
     /// Committed rows as each write found them.
     found: Mutex<Vec<Vec<Record>>>,
+    /// Rollbacks that saw the whole batch staged before refusing it.
+    staged: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -562,15 +568,27 @@ impl Storage for Interposed {
         self.found.lock().expect("write observations").push(found);
         let between = self.between.lock().expect("write script").pop_front();
         match between {
-            Some(Between::RollBack) => {
-                let work: WriteWork = Box::new(move |unit| {
-                    work(unit)?;
-                    assert!(unit.get(kind, "old000")?.is_none(), "staged deletion");
-                    assert!(unit.get(kind, "old099")?.is_none(), "staged deletion");
-                    assert!(unit.get(kind, "old100")?.is_some(), "batch bound");
+            Some(refusal @ (Between::RollBack | Between::RefuseUnentered)) => {
+                let refused = if let Between::RollBack = refusal {
+                    let staged = self.staged.clone();
+                    let work: WriteWork = Box::new(move |unit| {
+                        work(unit)?;
+                        assert!(unit.get(kind, "old000")?.is_none(), "staged deletion");
+                        assert!(unit.get(kind, "old099")?.is_none(), "staged deletion");
+                        assert!(unit.get(kind, "old100")?.is_some(), "batch bound");
+                        staged.fetch_add(1, Ordering::SeqCst);
+                        Err(StoreError::CounterExhausted)
+                    });
+                    self.inner.write(caller, lane, work).await
+                } else {
                     Err(StoreError::CounterExhausted)
-                });
-                self.inner.write(caller, lane, work).await
+                };
+                // The driver only logs a failed pass, so check the error here.
+                assert!(
+                    matches!(refused, Err(StoreError::CounterExhausted)),
+                    "the deliberate refusal: {refused:?}"
+                );
+                refused
             }
             Some(Between::Change) => {
                 self.inner
@@ -607,7 +625,24 @@ impl Storage for Interposed {
 
 #[tokio::test]
 async fn a_batch_short_of_stale_candidates_leaves_the_rest_to_the_next_scheduled_scan() {
-    for family in FAMILIES {
+    // Once for each family.
+    assert_eq!(stale_batch_after(Between::RollBack).await, [1, 1]);
+}
+
+/// The control for that count. This refusal hands the driver the same error
+/// and meets every other expectation of the scenario, so only the count tells
+/// it from a rollback.
+#[tokio::test]
+async fn a_refusal_before_the_batch_runs_leaves_no_staged_rollback_witness() {
+    assert_eq!(stale_batch_after(Between::RefuseUnentered).await, [0, 0]);
+}
+
+/// A first write refused as `first` says, then a retry that meets three changed
+/// candidates, then the next period's scan. Returns each family's count of
+/// rollbacks that saw the batch staged.
+async fn stale_batch_after(first: Between) -> [usize; 2] {
+    let mut witnessed = [0; 2];
+    for (family, staged) in FAMILIES.into_iter().zip(&mut witnessed) {
         let root = tempfile::tempdir().expect("a fresh expiry project");
         let (_data, storage) = open(root.path());
         // Two full pages of rows to keep sort before the ones to remove.
@@ -620,8 +655,9 @@ async fn a_batch_short_of_stale_candidates_leaves_the_rest_to_the_next_scheduled
         let steps = Arc::new(Interposed {
             inner: storage.clone(),
             family,
-            between: Mutex::new(VecDeque::from([Between::RollBack, Between::Change])),
+            between: Mutex::new(VecDeque::from([first, Between::Change])),
             found: Mutex::default(),
+            staged: Arc::default(),
         });
         let rows = Arc::new(Mutex::new(BTreeMap::from([(family.job, NOW - 1)])));
 
@@ -644,9 +680,11 @@ async fn a_batch_short_of_stale_candidates_leaves_the_rest_to_the_next_scheduled
         let (_, asked) = daemon(&storage, steps.clone(), later, &rows, false, 1).await;
         assert_eq!(asked, [(family.job, later + family.period)]);
         assert_eq!(records(&storage, PROJECT, family.filter).await, left[..202]);
+        *staged = steps.staged.load(Ordering::SeqCst);
         drop(steps);
         storage.close().await.expect("close the expiry database");
     }
+    witnessed
 }
 
 /// Canonical expiry text sorts by time for four-digit UTC years (0000–9999)
