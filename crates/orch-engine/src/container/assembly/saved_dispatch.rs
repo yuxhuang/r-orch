@@ -1,10 +1,58 @@
 //! SQLite binding for the saved dispatch state. T24 owns its first use.
 
 use async_trait::async_trait;
+use orch_core::error::{Error, Result};
 use orch_core::store::{self, Caller};
-use orch_infra::sqlite::{SavedDispatchStore, SqliteStorage};
+use orch_infra::data_dir::DataDir;
+use orch_infra::sqlite::{SavedDispatchStore, SqliteStorage, migrations};
 
-use crate::maintenance::dispatch::SavedDispatch;
+use crate::maintenance::dispatch::{self, DataOrigin, SavedDispatch, StartupDispatch};
+
+/// R44 for a start of the inactive runtime. Only the uncalled composer uses it.
+impl super::NativeRuntime {
+    /// Whether building over `data` upgrades an existing database. Ask before
+    /// the build, which applies the upgrade.
+    pub fn upgrade_pending(data: &DataDir) -> Result<bool> {
+        migrations::upgrade_pending(data)
+            .map_err(|error| Error::other(format!("the schema version: {error}")))
+    }
+
+    /// Decide this start's dispatch state from the saved one, `requested`
+    /// (`--dispatch`) over it, and save it before the caller lets anything be
+    /// given out. `upgraded` is [`Self::upgrade_pending`] from before the
+    /// build. Import and restore persist off with an origin that survives an
+    /// ordinary start. An explicit flag clears it, including when it asks for
+    /// the same switch value. An error establishes no state.
+    pub async fn start_dispatch(
+        &self,
+        upgraded: bool,
+        requested: Option<bool>,
+    ) -> store::Result<StartupDispatch> {
+        let saved = self
+            .inner
+            .storage
+            .saved_dispatch(self.inner.caller.clone())?;
+        let state = saved.load_with_origin().await?;
+        let origin = match state.and_then(|(_, origin)| origin) {
+            None => DataOrigin::Existing,
+            Some("import") => DataOrigin::Import,
+            Some("restore") => DataOrigin::Restore,
+            Some(_) => return Err(store::StoreError::Unrepresentable),
+        };
+        let startup = dispatch::decide(
+            state.map(|(enabled, _)| enabled),
+            origin,
+            upgraded,
+            requested,
+        );
+        if requested.is_some() {
+            saved.save(startup.enabled).await?;
+        } else {
+            saved.save_for_start(startup.enabled).await?;
+        }
+        Ok(startup)
+    }
+}
 
 struct SqliteSavedDispatch(SavedDispatchStore);
 

@@ -121,6 +121,21 @@ fn reserve_working(
     budget.reserve(Mechanism::Orch, bytes)
 }
 
+/// Whether the next [`migrate`] of this directory upgrades an existing database,
+/// which also saves dispatch off (R44). Ask before that open: afterwards nothing
+/// is pending. A directory with no database, or one with no schema yet, has
+/// nothing to upgrade, and no database is made.
+pub fn upgrade_pending(data: &DataDir) -> Result<bool> {
+    if !data.root().has_entry("orch.db".as_ref())? {
+        return Ok(false);
+    }
+    // The writer's role, as the open that follows: a reader cannot put a
+    // database that is not yet in WAL mode into it.
+    let conn = super::open_connection(data, ConnectionRole::Writer, Synchronous::Normal)?;
+    let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))? as usize;
+    Ok(version > 0 && version < SCHEMA_VERSION)
+}
+
 pub fn migrate(data: &DataDir, conn: &mut ConnectionHandle<'_>) -> Result<()> {
     conn.ensure_directory(data)?;
     apply_migrations(data, conn, &SHIPPED_STEPS, DiskSpace::read(data)?)
@@ -248,7 +263,7 @@ fn apply_migrations_inner(
     // step must leave dispatch off even if a later step or startup fails.
     let reset_dispatch = move |tx: &rusqlite::Transaction<'_>| {
         if version > 0 {
-            super::storage::save_dispatch_off(tx).map_err(|error| match error {
+            super::storage::save_dispatch_off(tx, None).map_err(|error| match error {
                 SqliteError::Sql(error) => error.into(),
                 error => rusqlite_migration::HookError::Hook(error.to_string()),
             })?;
@@ -792,6 +807,32 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn only_an_existing_older_database_has_an_upgrade_pending() {
+        let (_tmp, data) = test_data();
+        assert!(!upgrade_pending(&data).expect("no database"));
+        assert!(!data.database_path().exists(), "the probe made a database");
+
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("an empty database");
+        assert!(!upgrade_pending(&data).expect("no schema yet"));
+        apply_migrations(
+            &data,
+            &mut conn,
+            &SHIPPED_STEPS[..SCHEMA_VERSION - 1],
+            plenty(),
+        )
+        .expect("the predecessor schema");
+        drop(conn);
+        assert!(upgrade_pending(&data).expect("the predecessor"));
+
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("the predecessor again");
+        migrate(&data, &mut conn).expect("the upgrade");
+        drop(conn);
+        assert!(!upgrade_pending(&data).expect("the current schema"));
     }
 
     fn plenty() -> DiskSpace {

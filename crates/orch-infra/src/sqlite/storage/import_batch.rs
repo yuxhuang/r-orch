@@ -3688,6 +3688,7 @@ mod state_tests {
     #[tokio::test]
     async fn completion_commits_manifest_policy_and_visibility_atomically() {
         let source = tempfile::tempdir().unwrap();
+        orch_core::test_support::assert_hermetic(source.path());
         let prepared = prepared(source.path(), json!({"onboardingCompleted":false}), false).await;
         let path = source.path().to_str().unwrap();
         let (_root, data) = crate::sqlite::test_data();
@@ -3763,6 +3764,31 @@ mod state_tests {
         connection
             .execute_batch("DROP TRIGGER amplify_complete")
             .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER ignore_dispatch_origin BEFORE INSERT ON daemon_config
+                 WHEN NEW.key = 'dispatch-reason' BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .expect("ignore the import origin write");
+        let failed = storage
+            .finish_import(caller(), input())
+            .await
+            .expect("completion attempt");
+        assert!(
+            failed
+                .result
+                .expect_err("missing origin refuses completion")
+                .to_string()
+                .contains("dispatch state did not persist")
+        );
+        assert_eq!(
+            before,
+            dump(&data),
+            "no import effect survives the failed pair write"
+        );
+        connection
+            .execute_batch("DROP TRIGGER ignore_dispatch_origin")
+            .expect("remove the synthetic trigger");
         // SQLite total_changes includes rolled-back trigger effects. Advance
         // the observer baseline before measuring the successful transaction.
         storage
@@ -3799,6 +3825,16 @@ mod state_tests {
             )
             .unwrap();
         assert_eq!(bound, (path.to_owned(), 1));
+        let pair: (String, i64, String, i64) = connection
+            .query_row(
+                "SELECT state.value, state.revision, reason.value, reason.revision
+               FROM daemon_config AS state, daemon_config AS reason
+              WHERE state.key = 'dispatch' AND reason.key = 'dispatch-reason'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("read both rows from the completed import");
+        assert_eq!(pair, ("off".into(), 1, "import".into(), 1));
         drop(connection);
         storage.close().await.unwrap();
         let (complete, files) = crate::import::completion::read_completion(
@@ -6538,7 +6574,7 @@ impl SqliteStorage {
                 )?;
                 unit.tx.execute("INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",params![crate::import::completion::ImportComplete::key(&project),serde_json::to_string(&complete).map_err(|_|backend("invalid completion"))?])?;
                 if unit.tx.execute("DELETE FROM daemon_config WHERE key=?1",[key])? != 1 { return Err(backend("unfinished marker disappeared").into()); }
-                super::save_dispatch_off(unit.tx)?;
+                super::save_dispatch_off(unit.tx, Some("import"))?;
                 if unit.tx.total_changes() - before > 1000 { return Err(backend("completion exceeded physical transaction bound").into()); }
                 // Validate the completed transaction, including policy/marker
                 // writes and trigger effects, before committing any of them.
