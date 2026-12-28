@@ -2,8 +2,9 @@
 
 use std::{
     future::Future,
+    io,
     ops::ControlFlow,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError, Weak,
@@ -32,6 +33,7 @@ use orch_infra::sqlite::{ConnectionRole, SavedDispatchStore, open_connection};
 use orch_infra::{
     adapters::registry::AdapterRegistryFactory,
     data_dir::{DataDir, confined::ConfinedDir},
+    disk_sampler::DiskSampler,
     process::{
         EnvSnapshot, SnapshotEnvProcessManager,
         gate::{SpawnDomain, SpawnWork, TrackedSpawnAdmission},
@@ -54,7 +56,9 @@ use orch_infra::{
 };
 
 use crate::{
+    attention::inputs::DiskProbe,
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
+    disk_floor::FilesystemSpace,
     events::{EventBus, EventSubscription},
     joined_controls::{BookLines, SetRefusal, Setting},
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
@@ -80,6 +84,17 @@ pub use stop_report::{StopPart, StopReporter};
 pub use task_cancel::{CancelTask, TaskCancelled};
 
 type DatabaseOwner = NativeRuntime;
+
+#[async_trait::async_trait]
+impl DiskProbe for DiskSampler {
+    async fn space(&self, path: &Path) -> io::Result<FilesystemSpace> {
+        let measured = self.sample(path).await?;
+        Ok(FilesystemSpace {
+            available_bytes: measured.available_bytes,
+            total_bytes: measured.total_bytes,
+        })
+    }
+}
 
 /// The start services read a receipt past the writer's drain cutoff here.
 #[async_trait::async_trait]
