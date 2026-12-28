@@ -473,14 +473,18 @@ impl Authority {
                 (self.generations.get(alias) == Some(&original.generation)).then_some(at)
             })
             .flatten();
-        if acknowledged.is_some_and(|at| {
+        if let Some(at) = acknowledged.filter(|at| {
             started
-                .checked_sub(at)
+                .checked_sub(*at)
                 .is_some_and(|age| age < ACKNOWLEDGED_MS)
         }) {
             link.pending.remove(execution_key);
+            // The writer bounds the same use: it is told how old it is when it
+            // asks, so a wait to reach it counts too.
             link.native
-                .challenge(transition.clone())
+                .challenge_aged(transition.clone(), &mut || {
+                    link.elapsed.sample().ok()?.checked_sub(at)
+                })
                 .and_then(PeerChallenge::confirm)
                 .map_err(|_| unavailable())?;
             link.delivered.insert(execution_key.clone(), nonce.clone());
@@ -803,6 +807,40 @@ mod tests {
         }
         assert!(state.request(request, "n".repeat(32), 0).is_err());
         assert_eq!(state.links["w1"].pending.len(), 1024);
+    }
+    /// A writer that is busy when the producer reaches it.
+    struct BusyWriter(Arc<AtomicUsize>);
+    impl PeerLink for BusyWriter {
+        fn invalidate(&self) {}
+        fn invalidate_execution(&self, _: &str) {}
+        fn challenge(&self, _: PeerTransition) -> orch_core::store::Result<Box<dyn PeerChallenge>> {
+            Err(orch_core::store::StoreError::StaleEpoch)
+        }
+        fn challenge_aged(
+            &self,
+            request: PeerTransition,
+            age: &mut dyn FnMut() -> Option<u64>,
+        ) -> orch_core::store::Result<Box<dyn PeerChallenge>> {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let age = age().expect("the producer's clock");
+            self.0.store(age as usize, Ordering::SeqCst);
+            self.challenge(request)
+        }
+    }
+
+    #[test]
+    fn v17_the_age_of_a_submitted_is_read_when_the_writer_asks() {
+        let (mut state, mut request, confirmed) = fixture();
+        request.action = PeerAction::Reserve;
+        // An issuer that cannot count the age grants nothing for `Submitted`.
+        assert!(state.request(request.clone(), "one".into(), 0).is_err());
+        assert_eq!(confirmed.load(Ordering::SeqCst), 0);
+
+        let (mut state, _, _) = fixture();
+        let age = Arc::new(AtomicUsize::new(0));
+        state.links.get_mut("w1").unwrap().native = Box::new(BusyWriter(age.clone()));
+        assert!(state.request(request, "two".into(), 0).is_err());
+        assert!(age.load(Ordering::SeqCst) >= 50);
     }
     #[test]
     fn rehydrated_tuple_cannot_reconstruct_submit_or_replace_original_ack() {
@@ -1233,6 +1271,22 @@ mod tests {
             f.age(4000);
             assert!(f.request("one"));
             assert!(f.bind(f.evidence()).await);
+        }
+
+        /// The `Reserve` is admitted inside the window and written late: what
+        /// had passed since `Submitted` still counts in the writer.
+        #[tokio::test]
+        async fn v17_a_write_delayed_to_5000_ms_after_submitted_binds_nothing() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("Submitted");
+            f.age(4000);
+            assert!(f.request("one"), "admitted inside the window");
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            assert!(!f.bind(f.evidence()).await);
+            assert_eq!(
+                f.discovery().await,
+                vec![PeerDiscovery::Uncertain(f.r.clone())]
+            );
         }
 
         #[tokio::test]
