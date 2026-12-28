@@ -473,3 +473,359 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo test --workspace --doc --no-fail-fast
         shell: setpriv --reuid=1001 --regid=1001 --init-groups -- env HOME=/home/ci bash --noprofile --norc -eo pipefail {0}
+
+  # Temporary E673 job. This workflow overlay lives only on the NEVER MERGE draft.
+  e673-release-stack:
+    needs: [preflight, changes]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'ci/e673-never-merge' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.draft &&
+      startsWith(github.event.pull_request.title, 'NEVER MERGE')
+    runs-on: ubuntu-latest
+    container:
+      image: docker.io/library/rust:1-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+      options: --init
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          ref: ${{ needs.preflight.outputs.merge }}
+      - name: Record the preflight merge and isolate the job
+        timeout-minutes: 8
+        env:
+          EXPECTED_MERGE: ${{ needs.preflight.outputs.merge }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          EXPECTED_BASE: ${{ needs.preflight.outputs.base }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_MERGE"
+          test "$EXPECTED_BASE" = 1bf80c6838af2a269ebb31681c41f1fec19785a7
+          test "$(git rev-parse HEAD^1)" = "$EXPECTED_BASE"
+          test "$(git show -s --format=%P HEAD)" = "$EXPECTED_BASE $EXPECTED_HEAD"
+          test "$(git rev-parse HEAD^2)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'HEAD^2^{tree}')"
+          test "$(getconf PAGESIZE)" = 4096
+          rustup toolchain install
+          useradd --uid 1001 --user-group --create-home --home-dir /home/ci ci
+          proof=$(mktemp -d "$RUNNER_TEMP/e673.XXXXXXXX")
+          mkdir -m 700 "$proof"/{tmp,config,cache,data,state,runtime,report}
+          {
+            printf 'pr=%s\nrun_id=%s\nrun_attempt=%s\n' "$PR_NUMBER" "$RUN_ID" "$RUN_ATTEMPT"
+            printf 'head=%s\nhead_tree=%s\n' "$EXPECTED_HEAD" "$(git rev-parse 'HEAD^2^{tree}')"
+            printf 'merge=%s\nmerge_tree=%s\n' "$EXPECTED_MERGE" "$(git rev-parse 'HEAD^{tree}')"
+            printf 'merge_parents=%s %s\n' "$EXPECTED_BASE" "$EXPECTED_HEAD"
+          } > "$proof/report/identity.txt"
+          echo "E673_DIR=$proof" >> "$GITHUB_ENV"
+          chown ci:ci "$RUNNER_TEMP"
+          chown -R ci:ci "$GITHUB_WORKSPACE" "$CARGO_HOME" "$RUSTUP_HOME" "$proof"
+          cat > "$proof/run-clean" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          proof=$(dirname "$0")
+          exec /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- \
+            /usr/bin/env -i PATH="$CARGO_HOME/bin:/usr/bin:/bin" HOME=/home/ci \
+            CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" \
+            TMPDIR="$proof/tmp" XDG_CONFIG_HOME="$proof/config" XDG_CACHE_HOME="$proof/cache" \
+            XDG_DATA_HOME="$proof/data" XDG_STATE_HOME="$proof/state" XDG_RUNTIME_DIR="$proof/runtime" \
+            LANG=C.UTF-8 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+            "$@"
+          SH
+
+      - name: Require all four repeat-settlement selectors
+        timeout-minutes: 28
+        shell: bash
+        run: |
+          set -euo pipefail
+          limit=1200s
+          for test in \
+            refused_start_leaves_a_dead_run_unrecovered_and_the_next_start_recovers_it \
+            kept_run_is_closed_by_the_first_start_after_its_process_ends \
+            recovery_killed_inside_its_second_release_is_finished_by_the_next_start \
+            parked_finish_is_applied_by_the_next_start_and_not_again_by_the_one_after; do
+            log="$E673_DIR/report/$test.log"
+            timeout --kill-after=5s "$limit" bash "$E673_DIR/run-clean" cargo test --locked -p orch-daemon \
+              --test joined_start_stop "$test" -- --exact --test-threads 1 2>&1 | tee "$log"
+            limit=120s
+            grep -Fxq "test $test ... ok" "$log"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log"
+          done
+
+      - name: Measure one release worker at a time
+        timeout-minutes: 51
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$E673_DIR/stack-proof.py" <<'PYTHON'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import resource
+          import signal
+          import subprocess
+          import sys
+          from time import monotonic
+
+          DEFAULT = 2 * 1024 * 1024
+          HALF = DEFAULT // 2
+          MODULE = "ops::authorization::joined_session_tests::running_changes::release_stack"
+          CASES = {
+              "a_default_runtime_worker_holds_one_mebibyte_of_frames": "control",
+              "a_team_join_settles_on_a_default_runtime_worker": "team.join",
+              "an_attention_acknowledgement_settles_on_a_default_runtime_worker": "attention.ack",
+              "an_attached_task_create_settles_on_a_default_runtime_worker": "task.create+attachment",
+              "a_leased_task_cancel_settles_on_a_default_runtime_worker": "task.cancel",
+          }
+          ROOT = Path.cwd()
+          DEADLINE = monotonic() + 48 * 60
+          REPEATS = 20
+          # std names each thread from inside that thread, so this records the stack the
+          # thread really got. It reads nothing else and changes no thread's size.
+          OBSERVER = r"""
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <fcntl.h>
+          #include <pthread.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+
+          int pthread_setname_np(pthread_t thread, const char *name)
+          {
+              int (*next)(pthread_t, const char *) =
+                  (int (*)(pthread_t, const char *))dlsym(RTLD_NEXT, "pthread_setname_np");
+              const char *path = getenv("E673_THREADS");
+              pthread_attr_t attr;
+
+              if (path && pthread_getattr_np(thread, &attr) == 0) {
+                  size_t size = 0;
+                  char line[64];
+                  pthread_attr_getstacksize(&attr, &size);
+                  pthread_attr_destroy(&attr);
+                  int length = snprintf(line, sizeof line, "%s %zu\n", name, size);
+                  int out = open(path, O_WRONLY | O_APPEND | O_CREAT, 0600);
+                  if (out >= 0) {
+                      /* A lost line leaves the trial without evidence, which fails it. */
+                      if (write(out, line, (size_t)length) != length) {}
+                      close(out);
+                  }
+              }
+              return next(thread, name);
+          }
+          """
+
+
+          def remaining(limit):
+              seconds = min(limit, int(DEADLINE - monotonic()))
+              if seconds < 1:
+                  raise SystemExit("Measurement deadline exhausted")
+              return f"{seconds}s"
+
+
+          def build(out):
+              command = [
+                  "cargo", "test", "--release", "--locked", "-p", "orch-daemon",
+                  "--features", "orch-core/test-support", "--lib", "--no-run",
+                  "--message-format=json",
+              ]
+              with (out / "cargo.jsonl").open("wb") as output, (out / "compile.log").open("wb") as log:
+                  subprocess.run(["timeout", "--kill-after=5s", remaining(30 * 60), *command],
+                                 stdout=output, stderr=log, check=True)
+              artifacts = []
+              with (out / "cargo.jsonl").open() as records:
+                  for line in records:
+                      record = json.loads(line)
+                      if (record.get("reason") == "compiler-artifact" and
+                          record.get("target", {}).get("name") == "orch_daemon" and
+                          record.get("target", {}).get("kind") == ["lib"] and
+                          record.get("profile", {}).get("test") is True and
+                          record.get("executable")):
+                          artifacts.append(Path(record["executable"]).resolve())
+              if len(artifacts) != 1 or not artifacts[0].is_relative_to(ROOT / "target" / "release"):
+                  raise SystemExit("Expected exactly one release daemon libtest artifact")
+              binary = artifacts[0]
+              with binary.open("rb") as artifact:
+                  digest = hashlib.file_digest(artifact, "sha256").hexdigest()
+              (out / "binary.txt").write_text(f"{digest}  {binary.relative_to(ROOT)}\n")
+              return binary
+
+
+          def build_observer(out):
+              source = out / "thread-sizes.c"
+              source.write_text(OBSERVER)
+              library = out.parents[1] / "thread-sizes.so"
+              subprocess.run(["timeout", "--kill-after=5s", remaining(60), "cc", "-shared", "-fPIC", "-O2",
+                              "-Wall", "-Werror", "-o", str(library), str(source), "-ldl"], check=True)
+              return library
+
+
+          def trial(out, binary, observer, name, size, index):
+              selector = f"{MODULE}::{name}"
+              mode = "default" if size is None else "explicit"
+              requested = DEFAULT if size is None else size
+              log = out / f"{name}.{mode}.{requested}.{index}.log"
+              fixture_env = {
+                  "PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
+                  "TMPDIR": os.environ["TMPDIR"], "LANG": "C.UTF-8",
+                  "GLIBC_TUNABLES": "glibc.pthread.stack_cache_size=0",
+              }
+              for key in ("CONFIG", "CACHE", "DATA", "STATE", "RUNTIME"):
+                  variable = f"XDG_{key}_HOME" if key != "RUNTIME" else "XDG_RUNTIME_DIR"
+                  fixture_env[variable] = os.environ[variable]
+              # Direct execution needs the same isolated config basename as Cargo.
+              fixture_env["ORCHESTRY_GLOBAL_CONFIG_PATH"] = str(ROOT / "target" / "test-global" / "global.yml")
+              if size is not None:
+                  fixture_env["RUST_MIN_STACK"] = str(size)
+              threads = log.with_suffix(".threads")
+              fixture_env["LD_PRELOAD"] = str(observer)
+              fixture_env["E673_THREADS"] = str(threads)
+              args = [str(binary), selector, "--ignored", "--exact", "--nocapture", "--test-threads", "1"]
+              with log.open("xb") as output:
+                  result = subprocess.run(
+                      ["timeout", "--kill-after=5s", remaining(45), *args],
+                      cwd=ROOT / "crates" / "orch-daemon", env=fixture_env,
+                      stdout=output, stderr=subprocess.STDOUT,
+                  )
+              observed = threads.read_text(errors="replace") if threads.exists() else ""
+              evidence = classify(name, size, result.returncode, log.read_text(errors="replace"), observed)
+              with (out / "trials.jsonl").open("a") as records:
+                  records.write(json.dumps({
+                      "selector": selector, "mode": mode, "requested_bytes": requested,
+                      "index": index, "returncode": result.returncode, "log": log.name, **evidence,
+                  }) + "\n")
+              if evidence["verdict"] == "unattributed":
+                  raise SystemExit(f"Unattributed or incomplete trial, see {log.name}")
+              return evidence["verdict"]
+
+
+          def classify(name, size, status, output, threads):
+              label = CASES[name]
+              selector = f"{MODULE}::{name}"
+              requested = DEFAULT if size is None else size
+              lines = output.splitlines()
+              prefix = f"stack-proof {label}: "
+              entry = f"test {selector} ... "
+              header = (f"{prefix}requested_bytes={requested} "
+                        f"lowered={str(size is not None).lower()} debug_assertions=false stack_cache_off=true")
+              # Libtest can emit the prefix in a separate write from stderr's first line.
+              # Normalize the two legal layouts before comparing the ordered evidence.
+              lines = [line.rstrip() for line in lines if line.strip()]
+              if len(lines) > 1 and lines[1].startswith(entry):
+                  lines[1:2] = [entry.rstrip(), lines[1].removeprefix(entry)]
+              headers = [line for line in lines if "requested_bytes=" in line]
+              starts = [line for line in lines if line.startswith("test " + MODULE + "::")]
+              phases = [line.removeprefix(prefix) for line in lines[3:] if line.startswith(prefix)
+                        and "span_bytes=" not in line]
+              span_lines = [line for line in lines if "span_bytes=" in line]
+              summaries = [line for line in lines if line.startswith("test result: ")]
+              aborts = [line for line in lines if "has overflowed its stack" in line]
+              panics = [line for line in lines if "panicked at" in line]
+              pass_phases = ["setup start", "change start", "change done on tokio-rt-worker", "stop done"]
+              verdict = "unattributed"
+              span = None
+              # Runtime workers and blocking threads share this name. Every one of them
+              # must have got exactly the size this trial stands for.
+              sizes = [line.rpartition(" ") for line in threads.splitlines()]
+              workers = sorted({size_text for thread, _, size_text in sizes if thread == "tokio-rt-worker"})
+              matched = starts == [entry.rstrip()] and headers == [header] and lines[:3] == [
+                  "running 1 test", entry.rstrip(), header,
+              ]
+              only_expected_label = all(line.startswith(prefix) for line in lines if line.startswith("stack-proof "))
+              if matched and only_expected_label and not panics and workers == [str(requested)]:
+                  if (status == 0 and phases == pass_phases and not aborts and
+                      lines.count("ok") == 1 and len(summaries) == 1 and
+                      re.fullmatch(r"test result: ok\. 1 passed; 0 failed;.*", summaries[0])):
+                      if label == "control":
+                          if len(span_lines) == 1:
+                              measured = re.fullmatch(r"stack-proof control: span_bytes=(\d+)", span_lines[0])
+                              if measured and int(measured[1]) >= 63 * 16384:
+                                  span = int(measured[1])
+                                  verdict = "pass"
+                      elif not span_lines:
+                          verdict = "pass"
+                  elif (label == "control" and size == HALF and status == -signal.SIGABRT and
+                        phases == pass_phases[:2] and not summaries and not span_lines and
+                        len(aborts) == 1 and
+                    re.fullmatch(r"thread 'tokio-rt-worker' \(\d+\) has overflowed its stack", aborts[0])):
+                      # The control's only spawned change is its synchronous recursion.
+                      verdict = "control-overflow"
+                  elif (label != "control" and status == -signal.SIGABRT and not summaries and
+                        not span_lines and phases == pass_phases[:len(phases)] and len(aborts) == 1 and
+                        re.fullmatch(r"thread '[^']*' \(\d+\) has overflowed its stack", aborts[0])):
+                      # Names the selector only. Which thread's work caused it is not inferred.
+                      verdict = "overflow"
+              return {"phases": phases, "overflow_lines": aborts, "verdict": verdict, "span_bytes": span,
+                      "worker_stack_bytes": workers}
+
+
+          def repeat(out, binary, observer, name, size, expected):
+              """False reports an operation that overflowed the half stack."""
+              for index in range(1, REPEATS + 1):
+                  observed = trial(out, binary, observer, name, size, index)
+                  if observed == "overflow" and size == HALF:
+                      return False
+                  if observed != expected:
+                      raise SystemExit(f"Unexpected or mixed evidence for {name} at {size or DEFAULT}: {observed}")
+              return True
+
+
+          def main():
+              out = Path(sys.argv[1])
+              out.mkdir()
+              resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+              for command in (["rustc", "-vV"], ["uname", "-srm"], ["getconf", "GNU_LIBC_VERSION"]):
+                  print(subprocess.check_output(command, text=True).strip(), flush=True)
+              binary = build(out)
+              observer = build_observer(out)
+              control, *operations = CASES
+              for name in CASES:
+                  repeat(out, binary, observer, name, None, "pass")
+              print(f"Every selector passed on the default stack; its workers got {DEFAULT} B.", flush=True)
+              repeat(out, binary, observer, control, HALF, "control-overflow")
+              print(f"Control overflowed with workers at {HALF} B, so the setting takes effect.", flush=True)
+
+              failed = []
+              print("| Selector | Worker stack (B) | Result |")
+              print("|---|---:|---|", flush=True)
+              for name in operations:
+                  passed = repeat(out, binary, observer, name, HALF, "pass")
+                  if not passed:
+                      failed.append(name)
+                  result = f"{REPEATS} of {REPEATS} passed" if passed else "stack overflow"
+                  print(f"| {name} | {HALF} | {result} |", flush=True)
+
+              print("No operation peak is measured and no thread is named as the cause of an overflow.",
+                    "The four inactive fixtures omit production callers and rare paths, and threads with",
+                    "an explicit size, the storage threads among them, are not lowered.", flush=True)
+              if failed:
+                  raise SystemExit(f"E673 half-stack screen FAILED for: {', '.join(failed)}")
+              print("E673 half-stack screen passed for all four operations together.", flush=True)
+
+
+          if __name__ == "__main__":
+              main()
+          PYTHON
+          bash "$E673_DIR/run-clean" python3 -I "$E673_DIR/stack-proof.py" "$E673_DIR/report/stack" 2>&1 \
+            | tee -a "$GITHUB_STEP_SUMMARY" "$E673_DIR/report/measurement.txt"
+
+      - name: Retain the stack proof and exact-selector logs
+        if: always() && env.E673_DIR != ''
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e673-stack-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.E673_DIR }}/report
+          if-no-files-found: error
+          include-hidden-files: false
+          retention-days: 7

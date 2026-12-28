@@ -4,6 +4,7 @@
 mod agent;
 mod agent_lease_changes;
 mod attention;
+mod release_stack;
 
 use std::future::Future;
 use std::path::Path;
