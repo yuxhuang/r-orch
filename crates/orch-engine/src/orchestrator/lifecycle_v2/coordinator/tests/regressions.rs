@@ -6650,14 +6650,29 @@ mod rq {
             })
             .await;
         }
-        pub(super) async fn reassign_task(&self) {
+        /// Assign the claimed task to a second agent that exists.
+        pub(super) async fn reassign_task(&self) -> Record {
             self.tx(|u| {
-                let row = u.get(EntityKind::Task, TASK)?.unwrap();
+                let row = u.get(EntityKind::Task, TASK)?.expect("claimed task");
                 let Entity::Task(mut task) = row.entity else {
-                    panic!()
+                    panic!("expected task")
                 };
-                task.assignee = Some("someone_else".into());
+                task.assignee = Some("replacement".into());
                 u.update(Entity::Task(task), row.revision)?;
+                let mut replacement = orch_core::test_support::make_agent();
+                replacement.id = "replacement".into();
+                u.create(Entity::Agent(Box::new(replacement)))
+            })
+            .await
+        }
+        pub(super) async fn clear_current_task(&self) {
+            self.tx(|u| {
+                let row = u.get(EntityKind::Agent, "agent")?.expect("claiming agent");
+                let Entity::Agent(mut agent) = row.entity else {
+                    panic!("expected agent")
+                };
+                agent.current_task = None;
+                u.update(Entity::Agent(agent), row.revision)?;
                 Ok(())
             })
             .await;
@@ -7113,16 +7128,68 @@ mod rq12 {
         };
         assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
         assert_eq!(agent.current_task, None);
-        // (e) without ownership the task and agent are left alone.
+        // (e) without ownership, the original pair being absent, the task and
+        // agent are left alone.
         let rig = Rig::new(None).await;
         rig.put_retry().await;
-        rig.reassign_task().await;
+        rig.clear_current_task().await;
         let before = rig.snap().await;
         let (after, out) = closure(&rig).await;
         assert!(closed(&out), "{out:?}");
         assert!(is_run(&after, RunStatus::Cancelled));
         assert!(after.lease.is_none());
         unchanged_but(&before, &after, true, true, true);
+        // (e) a proven transfer (R41 D1): the old run closes, its agent is
+        // freed and the task waits for its new assignee.
+        let rig = Rig::new(None).await;
+        rig.put_retry().await;
+        let replacement = rig.reassign_task().await;
+        let before = rig.snap().await;
+        let (after, out) = closure(&rig).await;
+        assert!(closed(&out), "{out:?}");
+        assert!(is_run(&after, RunStatus::Cancelled));
+        assert!(after.lease.is_none() && after.other_lease.is_none());
+        assert_eq!(after.gaps, gap());
+        let (
+            Some(Record {
+                entity: Entity::Task(old),
+                ..
+            }),
+            Some(Record {
+                entity: Entity::Task(task),
+                ..
+            }),
+        ) = (&before.task, &after.task)
+        else {
+            panic!("expected task")
+        };
+        let mut expected = old.clone();
+        expected.status = TaskStatus::Todo;
+        expected.updated_at.clone_from(&task.updated_at);
+        assert_eq!(task, &expected);
+        let Some(Record {
+            entity: Entity::Agent(agent),
+            ..
+        }) = &after.agent
+        else {
+            panic!("expected agent")
+        };
+        assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
+        assert_eq!(agent.current_task, None);
+        // Only the task and the original agent are written: the closure
+        // neither schedules nor deletes a retry.
+        assert_eq!(after.retry, before.retry);
+        assert_eq!(after.result, before.result);
+        assert_eq!(after.totals, before.totals);
+        assert_eq!(after.intents, before.intents);
+        let view = rig.sql.read(caller()).await.expect("snapshot");
+        assert_eq!(
+            view.get(EntityKind::Agent, "replacement")
+                .await
+                .expect("read replacement"),
+            Some(replacement)
+        );
+        drop(view);
         // (e) a replacement lease: related rows and that lease are untouched.
         let rig = Rig::new(None).await;
         let replacement = rig.replace_lease().await;

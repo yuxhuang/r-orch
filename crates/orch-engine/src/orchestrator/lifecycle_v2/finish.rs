@@ -9,7 +9,8 @@ use crate::container::finish_spool::port::FinishRecord;
 use crate::orchestrator::retry_deletion;
 use evidence::{Evidence, Staged};
 use orch_core::store::{
-    Caller, Entity, EntityKind, Lane, Principal, Storage, StoreError, UnitOfWork,
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage, StoreError,
+    UnitOfWork,
     attention::{DeadlineGate, RetryDeletionRoute, RetryOperation},
     finish::*,
     retries::Retry,
@@ -580,6 +581,37 @@ pub(super) fn close_recovered(
     Ok(())
 }
 
+/// Whether the stored assignee names exactly one agent, by ID or by name, and
+/// that agent is not the run's own. An absent, unresolved or ambiguous
+/// assignee, or an alias of the run's agent, proves no transfer.
+fn proven_transfer(unit: &dyn UnitOfWork, task: &orch_domain::Task, agent: &str) -> Result<bool> {
+    let Some(assignee) = task
+        .assignee
+        .as_deref()
+        .filter(|assignee| !assignee.is_empty() && *assignee != agent)
+    else {
+        return Ok(false);
+    };
+    let mut named = Vec::new();
+    let mut page = PageRequest::default();
+    loop {
+        let next = unit.list(&Filter::Agents, &page)?;
+        for row in next.items {
+            let Entity::Agent(candidate) = row.entity else {
+                return Err(invalid());
+            };
+            if candidate.id == assignee || candidate.name == assignee {
+                named.push(candidate.id);
+            }
+        }
+        match next.next_cursor {
+            Some(cursor) => page.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    Ok(matches!(named.as_slice(), [only] if only != agent))
+}
+
 fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
     let row = u.get(EntityKind::Run, r.run)?;
     let task_id = match row.as_ref().map(|r| &r.entity) {
@@ -642,12 +674,20 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
                 && agent.current_task.as_deref() == Some(r.task)
                 && !newer_agent
             {
-                task.status = TaskStatus::Cancelled;
+                // R41's D1 exception: a proven transfer of this attempt, under
+                // the exact lease, frees the task and writes no retry.
+                let transferred =
+                    mine && task.attempts == run.attempt && proven_transfer(u, &task, r.agent)?;
+                task.status = if transferred {
+                    TaskStatus::Todo
+                } else {
+                    TaskStatus::Cancelled
+                };
                 task.updated_at = r.finished_at.to_owned();
                 agent.status = AgentStatus::Idle;
                 agent.current_task = None;
                 u.update(Entity::Task(task), tr.revision)?;
-                if let Some(lost) = retry_deletion::delete_retry(u, r.task)? {
+                if !transferred && let Some(lost) = retry_deletion::delete_retry(u, r.task)? {
                     let operation = RetryOperation::Finish {
                         run: r.run.into(),
                         epoch: r.fence.map(|(_, epoch)| epoch),
@@ -938,8 +978,229 @@ mod reassignment_tests {
         }
     }
 
+    /// Close the claimed run as the live supervisor does, or as a start does
+    /// with the exact lease that it observes under the record's fence.
+    #[cfg(target_os = "linux")]
+    async fn close_old_run(storage: &dyn Storage, record: FinishRecord, recovery: bool) {
+        if !recovery {
+            close_ended(storage, caller(), record)
+                .await
+                .expect("live closure");
+            return;
+        }
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let row = unit.get(EntityKind::Run, "run")?.expect("run");
+                let Entity::Run(run) = row.entity else {
+                    panic!("expected run");
+                };
+                let lease = unit
+                    .get_lease("task")?
+                    .filter(|lease| lease.run == record.run)
+                    .map(|lease| orch_core::store::leases::Lease {
+                        epoch: record.epoch,
+                        ..lease
+                    });
+                close_recovered(unit, &run, lease.as_ref(), "2026-01-01T00:00:02.000Z")
+            })
+            .await
+            .expect("recovery closure");
+    }
+
+    /// R41 D1: closing an old run frees a provably reassigned task for its new
+    /// assignee. Everything short of that proof keeps its earlier outcome.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn d1_closure_frees_only_a_proven_transfer() {
+        use orch_core::store::leases::NewLease;
+
+        for kind in ["memory", "file", "sqlite"] {
+            for recovery in [false, true] {
+                for case in [
+                    "by-id",
+                    "by-name",
+                    "alias",
+                    "absent",
+                    "unresolved",
+                    "ambiguous",
+                    "unleased",
+                    "stale",
+                    "newer-claim",
+                    "terminal",
+                ] {
+                    let label = format!("{kind}/{recovery}/{case}");
+                    let fixture = Fixture::new(kind).await;
+                    let storage = fixture.storage.as_ref();
+                    let mut record = tests::seed(storage).await;
+                    reassign(storage).await;
+                    let old = record.clone();
+                    storage
+                        .transaction(caller(), Lane::Claims, move |unit| {
+                            let row = unit
+                                .get(EntityKind::Agent, "replacement")?
+                                .expect("replacement");
+                            let Entity::Agent(mut replacement) = row.entity else {
+                                panic!("expected agent");
+                            };
+                            replacement.name = "Replacement".into();
+                            unit.update(Entity::Agent(replacement), row.revision)?;
+                            if case == "ambiguous" {
+                                let mut namesake = orch_core::test_support::make_agent();
+                                namesake.id = "namesake".into();
+                                namesake.name = "Replacement".into();
+                                unit.create(Entity::Agent(Box::new(namesake)))?;
+                            }
+                            let row = unit.get(EntityKind::Task, "task")?.expect("claimed task");
+                            let Entity::Task(mut task) = row.entity else {
+                                panic!("expected task");
+                            };
+                            task.title = "edited while the run held it".into();
+                            task.assignee = match case {
+                                "by-name" | "ambiguous" => Some("Replacement".into()),
+                                // The original agent's name.
+                                "alias" => Some("TestAgent".into()),
+                                "absent" => None,
+                                "unresolved" => Some("nobody".into()),
+                                _ => Some("replacement".into()),
+                            };
+                            if case == "terminal" {
+                                task.status = TaskStatus::Done;
+                            }
+                            unit.update(Entity::Task(task), row.revision)?;
+                            unit.create(Entity::Task(Box::new({
+                                let mut canary = orch_core::test_support::make_task();
+                                canary.id = "canary".into();
+                                canary
+                            })))?;
+                            if matches!(case, "unleased" | "newer-claim") {
+                                unit.release_lease(&old.task, &old.lineage, old.epoch)?;
+                            }
+                            if case == "newer-claim" {
+                                unit.claim_lease(
+                                    &NewLease {
+                                        task: old.task,
+                                        agent: "replacement".into(),
+                                        run: "newer".into(),
+                                    },
+                                    2000,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .expect("arrange invented rows");
+                    if case == "stale" {
+                        record.epoch += 1;
+                    }
+
+                    let view = storage.read(caller()).await.expect("before snapshot");
+                    let canary = view
+                        .get(EntityKind::Task, "canary")
+                        .await
+                        .expect("read canary");
+                    let lease = view.read_lease("task").await.expect("read lease");
+                    drop(view);
+                    let before = rows(storage).await;
+                    let finished_at = if recovery {
+                        "2026-01-01T00:00:02.000Z"
+                    } else {
+                        record.outcome.finished_at.as_str()
+                    }
+                    .to_owned();
+
+                    close_old_run(storage, record.clone(), recovery).await;
+
+                    let after = rows(storage).await;
+                    assert_eq!(
+                        run_row(storage).await.status,
+                        RunStatus::Cancelled,
+                        "{label}"
+                    );
+                    assert_eq!(after[3], before[3], "{label}: the new agent");
+                    let (Some(Entity::Task(old_task)), Some(Entity::Task(task))) = (
+                        before[1].as_ref().map(|row| &row.entity),
+                        after[1].as_ref().map(|row| &row.entity),
+                    ) else {
+                        panic!("expected task");
+                    };
+                    let (Some(Entity::Agent(old_agent)), Some(Entity::Agent(agent))) = (
+                        before[2].as_ref().map(|row| &row.entity),
+                        after[2].as_ref().map(|row| &row.entity),
+                    ) else {
+                        panic!("expected agent");
+                    };
+                    let status = match case {
+                        "by-id" | "by-name" => Some(TaskStatus::Todo),
+                        "alias" | "absent" | "unresolved" | "ambiguous" => {
+                            Some(TaskStatus::Cancelled)
+                        }
+                        _ => None,
+                    };
+                    if let Some(status) = status {
+                        let mut expected = old_task.clone();
+                        expected.status = status;
+                        expected.updated_at = finished_at;
+                        assert_eq!(task, &expected, "{label}");
+                        let mut expected = old_agent.clone();
+                        expected.status = AgentStatus::Idle;
+                        expected.current_task = None;
+                        assert_eq!(agent, &expected, "{label}");
+                    } else {
+                        assert_eq!(after[1], before[1], "{label}: task");
+                        assert_eq!(after[2], before[2], "{label}: agent");
+                    }
+
+                    let view = storage.read(caller()).await.expect("after snapshot");
+                    assert_eq!(
+                        view.read_lease("task").await.expect("read lease"),
+                        lease.filter(|_| matches!(case, "stale" | "newer-claim")),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        view.get(EntityKind::Task, "canary")
+                            .await
+                            .expect("read canary"),
+                        canary,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        view.read_retry("task").await.expect("read retry"),
+                        None,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        view.read_run_result("run").await.expect("read result"),
+                        None,
+                        "{label}"
+                    );
+                    assert_eq!(
+                        view.read_totals().await.expect("totals"),
+                        ProjectTotals::default(),
+                        "{label}"
+                    );
+                    assert!(
+                        view.read_pending_intents(0, 100)
+                            .await
+                            .expect("read intents")
+                            .is_empty(),
+                        "{label}"
+                    );
+                    drop(view);
+
+                    close_old_run(storage, record, recovery).await;
+                    assert_eq!(rows(storage).await, after, "{label}: repeated closure");
+                    if let Some(sqlite) = &fixture.sqlite {
+                        sqlite.close().await.expect("close SQLite");
+                    }
+                }
+            }
+        }
+    }
+
     /// I1: a closure that consumes the exact lease also frees its pair, whatever
     /// the attempt counter says. Without a lease, R41 still needs the assignee.
+    /// A proven transfer (D1) needs the matching attempt, so another attempt
+    /// keeps the ordinary cancellation.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn i1_closure_never_consumes_a_lease_and_leaves_its_pair_busy() {
@@ -996,6 +1257,11 @@ mod reassignment_tests {
                         }
 
                         let freed = leased || !reassigned;
+                        let closed_as = if leased && reassigned && attempts == 1 {
+                            TaskStatus::Todo
+                        } else {
+                            TaskStatus::Cancelled
+                        };
                         let settled = rows(storage).await;
                         let (Some(Entity::Task(task)), Some(Entity::Agent(agent))) = (
                             settled[1].as_ref().map(|row| &row.entity),
@@ -1006,7 +1272,7 @@ mod reassignment_tests {
                         assert_eq!(
                             (task.status, agent.status, agent.current_task.as_deref()),
                             if freed {
-                                (TaskStatus::Cancelled, AgentStatus::Idle, None)
+                                (closed_as, AgentStatus::Idle, None)
                             } else {
                                 (TaskStatus::InProgress, AgentStatus::Running, Some("task"))
                             },
@@ -1096,7 +1362,7 @@ mod reassignment_tests {
             assert_eq!(
                 task.status,
                 if ended {
-                    TaskStatus::Cancelled
+                    TaskStatus::Todo
                 } else {
                     TaskStatus::Review
                 }
