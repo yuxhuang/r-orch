@@ -5695,6 +5695,174 @@ async fn bound_x6_reconciles_running_then_retries_only_the_absent_finish() {
     bound_c0(false, true, None, true).await;
 }
 
+// E709: exercise the real local and outbound routes with an installed Book.
+async fn e709_controls(
+    owner: &crate::container::assembly::Inactive,
+) -> (Arc<joined_controls::Controls>, u64) {
+    use joined_controls::{Book, Controls};
+
+    let saved = owner
+        .storage
+        .saved_dispatch(caller())
+        .expect("owner switch");
+    saved.save(false).await.expect("persist dispatch Off");
+    assert_eq!(
+        saved.load().await.expect("read saved dispatch"),
+        Some(false)
+    );
+    let controls = Arc::new(Controls::new(std::time::Instant::now));
+    controls.step(Book::activate);
+    owner.lifecycle.ask_controls(controls.clone());
+    assert!(!controls.step(Book::sample).dispatch_on);
+    let batch = controls
+        .step(Book::register_batch)
+        .expect("live batch while Off");
+    (controls, batch)
+}
+
+#[tokio::test]
+async fn e709_local_batch_starts_one_child_with_dispatch_off() {
+    use joined_controls::{Launch, LaunchSample, Row};
+
+    let fixture = BoundFixture::new();
+    let root = fixture.root.path();
+    fixture.init_git();
+    let (owner, _) = fixture.build(None).await;
+    let task = owner
+        .storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = ORIGINAL_TASK.into();
+            task.status = TaskStatus::Todo;
+            task.assignee = None;
+            task.attempts = 0;
+            task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+            let row = unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = child_request(ORIGINAL_TASK).agent;
+            agent.adapter = "shell".into();
+            agent.status = orch_domain::AgentStatus::Idle;
+            agent.current_task = None;
+            agent.config.command = Some("printf x >> \"$HOME/e709.starts\"".into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            Ok(row)
+        })
+        .await
+        .expect("seed local task and fake agent");
+    let (controls, ended) = e709_controls(&owner).await;
+    controls.step(|book, seen| book.release_batch(ended, seen));
+    let batch = controls
+        .step(joined_controls::Book::register_batch)
+        .expect("new live batch");
+    let runtime = owner.lifecycle.runtime();
+
+    for (key, origin, refusal) in [
+        (
+            "wrong",
+            Origin::Batch(batch + 1),
+            joined_controls::Refusal::Interrupted,
+        ),
+        (
+            "ended",
+            Origin::Batch(ended),
+            joined_controls::Refusal::Interrupted,
+        ),
+        (
+            "automatic",
+            Origin::Automatic,
+            joined_controls::Refusal::SwitchedOff,
+        ),
+    ] {
+        let launch = Arc::new(Launch::open(controls.clone(), origin, Row::Off).expect("launch"));
+        let result = runtime
+            .dispatch_controlled(
+                Dispatch {
+                    task: ORIGINAL_TASK.into(),
+                    agent: child_request(ORIGINAL_TASK).agent,
+                    key: format!("e709-local-{key}-0123456789"),
+                    explicit: false,
+                },
+                Some(launch.clone()),
+            )
+            .await
+            .expect("local job")
+            .wait()
+            .await
+            .expect("refused completion");
+        assert!(
+            matches!(result.as_ref(), Ok(Outcome::Blocked(Blocked::Controls(reason))) if *reason == refusal),
+            "{result:?}"
+        );
+        assert_eq!(launch.release(), LaunchSample::default());
+        let view = owner.storage.read(caller()).await.expect("refused state");
+        assert_eq!(
+            view.get(EntityKind::Task, ORIGINAL_TASK)
+                .await
+                .expect("task row")
+                .as_ref(),
+            Some(&task)
+        );
+        assert!(view.read_leases().await.expect("leases").is_empty());
+        assert!(
+            rows(
+                view.as_ref(),
+                Filter::Runs {
+                    task: Some(ORIGINAL_TASK.into()),
+                    agent: None,
+                    finished_since: None,
+                }
+            )
+            .await
+            .expect("runs")
+            .is_empty()
+        );
+        assert!(!root.join("e709.starts").exists());
+    }
+
+    let launch = Arc::new(
+        Launch::open(controls.clone(), Origin::Batch(batch), Row::Off).expect("batch launch"),
+    );
+    let job = runtime
+        .dispatch_controlled(
+            Dispatch {
+                task: ORIGINAL_TASK.into(),
+                agent: child_request(ORIGINAL_TASK).agent,
+                key: "e709-local-positive-0123456789".into(),
+                explicit: false,
+            },
+            Some(launch.clone()),
+        )
+        .await
+        .expect("local batch job");
+    let result = tokio::time::timeout(HANG_GUARD, job.wait())
+        .await
+        .expect("local batch completes")
+        .expect("local response");
+    assert!(
+        matches!(result.as_ref(), Ok(Outcome::Finished(_))),
+        "{result:?}"
+    );
+    let sample = launch.release();
+    assert!(sample.effect_possible);
+    assert_eq!(sample.runs.len(), 1);
+    let view = owner.storage.read(caller()).await.expect("committed state");
+    let run = view
+        .get(EntityKind::Run, &sample.runs[0])
+        .await
+        .expect("run read");
+    assert!(
+        matches!(run, Some(Record { entity: Entity::Run(run), .. }) if run.task_id == ORIGINAL_TASK)
+    );
+    assert_eq!(
+        std::fs::read(root.join("e709.starts")).expect("child marker"),
+        b"x"
+    );
+    drop(view);
+    controls.step(|book, seen| book.release_batch(batch, seen));
+    owner.lifecycle.shutdown().await;
+    fixture.close(owner).await;
+}
+
 mod peer_contest {
     use super::*;
     use crate::{
@@ -5905,6 +6073,122 @@ mod peer_contest {
             .install(transport.clone(), transport.clone(), vec![])
             .unwrap();
         transport
+    }
+
+    impl crate::joined_controls::Acceptance for Transport {
+        fn accept_original(
+            &self,
+            request: RemoteSubmit,
+            permit: &dyn Fn() -> bool,
+        ) -> crate::joined_controls::Accepted {
+            assert!(permit(), "the batch supplies the second permission");
+            crate::joined_controls::Accepted::Accepted(
+                self.submit_original(request).expect("synthetic Submit"),
+            )
+        }
+
+        fn discard_unsent(&self, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn e709_outbound_batch_reserves_and_submits_once_with_dispatch_off() {
+        use crate::joined_controls::{Launch, LaunchSample, Row};
+
+        let fixture = BoundFixture::new();
+        let directory =
+            regressions::BoundPeerDirectory::publish(fixture.root.path(), ALIAS, WORKER, AGENT)
+                .await;
+        let (owner, _) = fixture.build(None).await;
+        seed_bound_children(owner.storage.as_ref()).await;
+        let transport = install_transport(&owner, directory.peer_id().await).await;
+        let (controls, ended) = e709_controls(&owner).await;
+        controls.step(|book, seen| book.release_batch(ended, seen));
+        let batch = controls
+            .step(crate::joined_controls::Book::register_batch)
+            .expect("new live batch");
+        let request = |key| Request {
+            task: ORIGINAL_TASK.into(),
+            agent: format!("{AGENT}@{ALIAS}"),
+            key: format!("e709-remote-{key}-0123456789"),
+            explicit: false,
+        };
+        let view = owner.storage.read(caller()).await.expect("initial view");
+        let before = view
+            .get(EntityKind::Task, ORIGINAL_TASK)
+            .await
+            .expect("initial task");
+        assert!(before.is_some());
+        drop(view);
+
+        for (key, origin, blocked) in [
+            ("wrong", Origin::Batch(batch + 1), "interrupted"),
+            ("ended", Origin::Batch(ended), "interrupted"),
+            ("automatic", Origin::Automatic, "switched_off"),
+        ] {
+            let launch =
+                Arc::new(Launch::open(controls.clone(), origin, Row::Off).expect("launch"));
+            let result = owner
+                .outbound
+                .dispatch_controlled(request(key), Some((launch.clone(), transport.clone())))
+                .await
+                .expect("remote refusal");
+            assert_eq!(result, Dispatched::Blocked(blocked));
+            assert_eq!(launch.release(), LaunchSample::default());
+            assert!(transport.pin.lock().expect("pin witness").is_none());
+            assert!(
+                transport
+                    .submitted
+                    .lock()
+                    .expect("Submit witness")
+                    .is_empty()
+            );
+            let view = owner.storage.read(caller()).await.expect("refused view");
+            assert_eq!(
+                view.get(EntityKind::Task, ORIGINAL_TASK)
+                    .await
+                    .expect("unchanged task"),
+                before
+            );
+            assert!(view.read_leases().await.expect("no leases").is_empty());
+            assert!(
+                view.read_peer_discovery()
+                    .await
+                    .expect("no peer reservations")
+                    .is_empty()
+            );
+        }
+
+        let launch = Arc::new(
+            Launch::open(controls.clone(), Origin::Batch(batch), Row::Off).expect("batch launch"),
+        );
+        let Dispatched::Submitted { run, .. } = owner
+            .outbound
+            .dispatch_controlled(
+                request("positive"),
+                Some((launch.clone(), transport.clone())),
+            )
+            .await
+            .expect("controlled outbound response")
+        else {
+            panic!("live batch must submit while dispatch is Off");
+        };
+        let view = owner.storage.read(caller()).await.expect("committed view");
+        let reservations = view.read_peer_discovery().await.expect("one reservation");
+        assert!(
+            matches!(reservations.as_slice(), [orch_core::store::leases::restart::PeerDiscovery::Uncertain(row)] if row.execution_key == run)
+        );
+        assert!(
+            matches!(transport.submitted.lock().expect("Submit witness").as_slice(), [request] if request.exec_key == run)
+        );
+        assert_eq!(launch.release().runs, [run]);
+        drop(view);
+        controls.step(|book, seen| book.release_batch(batch, seen));
+        owner.peer.shutdown().await;
+        owner.lifecycle.shutdown().await;
+        directory.close().await;
+        fixture.close(owner).await;
     }
 
     fn assert_x3a_transcript(released: bool, answered: bool, submits: usize) {

@@ -143,6 +143,7 @@ pub(crate) struct Link {
     link: Mutex<Option<Box<dyn orch_core::store::leases::restart::PeerLink>>>,
     worker: Mutex<String>,
     pinned: Mutex<BTreeMap<String, String>>,
+    pin_launch: Mutex<Option<Arc<Launch>>>,
     pub(crate) refuse_pin: std::sync::atomic::AtomicBool,
     pub(crate) fail_submit: std::sync::atomic::AtomicBool,
     /// The enqueue unwinds, as a defect in the transport would.
@@ -177,6 +178,7 @@ impl Link {
             link: Mutex::default(),
             worker: Mutex::new(INSTANCE.into()),
             pinned: Mutex::default(),
+            pin_launch: Mutex::default(),
             refuse_pin: Default::default(),
             fail_submit: Default::default(),
             panic_submit: Default::default(),
@@ -228,6 +230,12 @@ impl RemoteExecutionAuthority for Link {
     /// The pin of the real authority: refuses, storing nothing, when the
     /// instance on the link is not the one the dispatch was selected under.
     fn pin_selected(&self, _alias: &str, key: &str, worker: &str) -> orch_core::Result<()> {
+        if let Some(launch) = self.pin_launch.lock().expect("launch witness").take() {
+            assert!(
+                launch.sample().effect_possible,
+                "admission must precede pinning"
+            );
+        }
         self.calls.lock().unwrap().push(format!("pin:{key}"));
         if self.refuse_pin.load(std::sync::atomic::Ordering::Acquire) {
             return Err(orch_core::Error::other("link unavailable"));
@@ -679,6 +687,257 @@ fn refused(phase: &Arc<std::result::Result<Phase, runtime::Error>>) -> &Refusal 
         Ok(Phase::Claimed(Claimed::Refused(reason))) => reason,
         other => panic!("not refused: {other:?}"),
     }
+}
+
+impl Acceptance for Link {
+    fn accept_original(
+        &self,
+        request: orch_core::remote::RemoteSubmit,
+        permit: &dyn Fn() -> bool,
+    ) -> joined_controls::Accepted {
+        if permit() {
+            return joined_controls::Accepted::Accepted(
+                self.submit_original(request).expect("synthetic Submit"),
+            );
+        }
+        joined_controls::Accepted::Returned {
+            request: Box::new(request),
+            reason: "permission refused".into(),
+        }
+    }
+
+    fn discard_unsent(&self, _: &str, _: &str) -> bool {
+        false
+    }
+}
+
+fn e709_controls() -> (Arc<joined_controls::Controls>, std::time::Instant) {
+    let now = std::time::Instant::now();
+    let controls = Arc::new(joined_controls::Controls::new(move || now));
+    controls.step(joined_controls::Book::activate);
+    (controls, now)
+}
+
+fn e709_claim(f: &Fixture, launch: Arc<Launch>, body: runtime::ClaimBody) -> runtime::Job {
+    f.runs
+        .claim_gated(
+            f.submit("run_e709"),
+            INSTANCE.into(),
+            body,
+            Some(Arc::new(runtime::Gate {
+                launch,
+                acceptance: f.link.clone(),
+                exhausted: Mutex::default(),
+            })),
+        )
+        .expect("peer phase")
+}
+
+#[tokio::test]
+async fn e709_final_admission_refusals_leave_no_pin_or_seat() {
+    use joined_controls::{Book, LaunchSample, LineEnd, Row};
+
+    for case in [
+        "wrong",
+        "ended",
+        "interrupted",
+        "automatic",
+        "unreadable",
+        "stop",
+        "loss",
+    ] {
+        let f = fixture().await;
+        f.seed("tsk_e709", |_| {}).await;
+        let before = f.durable().await;
+        let (controls, now) = e709_controls();
+        let batch = controls.step(Book::register_batch).expect("batch");
+        let (origin, row, expected) = match case {
+            "wrong" => (
+                Origin::Batch(batch + 1),
+                Row::Off,
+                joined_controls::Refusal::Interrupted,
+            ),
+            "ended" => {
+                controls.step(|book, seen| book.release_batch(batch, seen));
+                (
+                    Origin::Batch(batch),
+                    Row::Off,
+                    joined_controls::Refusal::Interrupted,
+                )
+            }
+            "interrupted" => (
+                Origin::Batch(batch),
+                Row::Off,
+                joined_controls::Refusal::Interrupted,
+            ),
+            "automatic" => (
+                Origin::Automatic,
+                Row::Off,
+                joined_controls::Refusal::SwitchedOff,
+            ),
+            "unreadable" => (
+                Origin::Owner,
+                Row::Unreadable,
+                joined_controls::Refusal::Unreadable,
+            ),
+            "stop" => (
+                Origin::Batch(batch),
+                Row::Off,
+                joined_controls::Refusal::ShuttingDown,
+            ),
+            "loss" => (
+                Origin::Owner,
+                Row::Off,
+                joined_controls::Refusal::OwnershipLost,
+            ),
+            _ => unreachable!("unknown refusal {case}"),
+        };
+        let launch = Arc::new(Launch::open(controls.clone(), origin, row).expect("launch"));
+        match case {
+            "interrupted" => {
+                controls.step(|book, seen| book.stop_watching(launch.request(), seen));
+            }
+            "stop" => assert!(controls.fences().publish_stop(now)),
+            "loss" => controls.fences().publish_loss(),
+            _ => {}
+        }
+        let phase = e709_claim(
+            &f,
+            launch.clone(),
+            Box::new(|_, _| panic!("a refused admission must never enter the writer")),
+        )
+        .wait()
+        .await
+        .expect("peer result");
+        assert!(
+            matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::Controlled(reason))) if *reason == expected),
+            "{case}: {phase:?}"
+        );
+        assert_eq!(
+            f.link.preflights.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "{case}"
+        );
+        assert!(f.link.calls().is_empty(), "{case}");
+        assert!(
+            f.link.pinned.lock().expect("retained pins").is_empty(),
+            "{case}"
+        );
+        assert_eq!(
+            runtime::test_support::retained(&f.runs, ALIAS, "run_e709"),
+            (false, false, false),
+            "{case}"
+        );
+        assert_eq!(f.durable().await, before, "{case}");
+        assert_eq!(launch.release(), LaunchSample::default(), "{case}");
+        controls.fences().publish_stop(now);
+        assert_eq!(
+            controls.step(|book, seen| book.lines(false, seen)).seats,
+            Some(LineEnd::Done),
+            "{case}"
+        );
+        f.runs.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn e709_pin_refusal_releases_the_claiming_mark_and_settles_the_admitted_seat() {
+    use joined_controls::{Book, Certainty, LaunchSample, LineEnd, Row};
+
+    let f = fixture().await;
+    f.seed("tsk_e709", |_| {}).await;
+    let before = f.durable().await;
+    let (controls, now) = e709_controls();
+    let batch = controls.step(Book::register_batch).expect("live batch");
+    let launch =
+        Arc::new(Launch::open(controls.clone(), Origin::Batch(batch), Row::Off).expect("launch"));
+    *f.link.pin_launch.lock().expect("launch witness") = Some(launch.clone());
+    f.link
+        .refuse_pin
+        .store(true, std::sync::atomic::Ordering::Release);
+    let phase = e709_claim(
+        &f,
+        launch.clone(),
+        Box::new(|_, _| panic!("a refused pin must never enter the writer")),
+    )
+    .wait()
+    .await
+    .expect("peer result");
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::LinkRefused(reason))) if reason.contains("link unavailable")),
+        "{phase:?}"
+    );
+    assert_eq!(f.link.calls(), ["pin:run_e709"]);
+    assert!(f.link.pinned.lock().expect("retained pins").is_empty());
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_e709"),
+        (false, false, false)
+    );
+    assert_eq!(f.durable().await, before);
+    let sample = launch.release();
+    assert_eq!(sample, LaunchSample::default());
+    assert_eq!(
+        sample.certainty(Certainty::NotExecuted),
+        Certainty::NotExecuted
+    );
+    controls.step(|book, seen| book.release_batch(batch, seen));
+    controls
+        .step(Book::register_batch)
+        .expect("the old batch no longer holds a seat");
+    assert!(controls.fences().publish_stop(now));
+    assert_eq!(
+        controls.step(|book, seen| book.lines(false, seen)).seats,
+        Some(LineEnd::Done)
+    );
+    f.runs.shutdown().await;
+}
+
+#[tokio::test]
+async fn e709_stop_after_admission_keeps_the_committed_claim_without_submit() {
+    use joined_controls::{Certainty, LineEnd, Row};
+
+    let f = fixture().await;
+    let task = f.seed("tsk_e709", |_| {}).await;
+    let (controls, now) = e709_controls();
+    let launch = Arc::new(
+        Launch::open(controls.clone(), Origin::Owner, Row::Off).expect("owner launch while Off"),
+    );
+    let input = f.input(&task, "run_e709", "e709-stop");
+    let stop = controls.clone();
+    let phase = e709_claim(
+        &f,
+        launch.clone(),
+        Box::new(move |u, session| {
+            let claim = reserve_remote_start(u, session, input)?;
+            assert!(matches!(claim, Claimed::Created(_)));
+            assert!(stop.fences().publish_stop(now));
+            Ok(claim)
+        }),
+    )
+    .wait()
+    .await
+    .expect("peer result");
+    assert!(
+        matches!(phase.as_ref(), Err(runtime::Error::Unsent { lease, .. }) if lease.run == "run_e709"),
+        "{phase:?}"
+    );
+    assert_eq!(f.link.calls(), ["pin:run_e709"]);
+    let durable = f.durable().await;
+    assert!(
+        matches!(durable.reservations.as_slice(), [PeerDiscovery::Uncertain(row)] if row.execution_key == "run_e709")
+    );
+    assert!(matches!(f.key("e709-stop").await, KeyCheck::Replay(run) if run == "run_e709"));
+    let sample = launch.release();
+    assert_eq!(sample.certainty(Certainty::NotExecuted), Certainty::Unknown);
+    assert!(
+        sample.runs.is_empty(),
+        "Stop samples the effect before settlement"
+    );
+    assert_eq!(
+        controls.step(|book, seen| book.lines(false, seen)).seats,
+        Some(LineEnd::Done)
+    );
+    f.runs.shutdown().await;
 }
 
 #[tokio::test]
