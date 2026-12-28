@@ -272,6 +272,7 @@ async fn a_standalone_backup_is_restored_into_a_fresh_data_directory_and_reopene
     let record = Record {
         backup: &copy.directory,
         manifest_sha256: &manifest_sha256,
+        destination_sha256: &"12".repeat(32),
         confirmation: Confirmation::Typed,
     };
     swap(&target, &pre, &record, &staged).unwrap();

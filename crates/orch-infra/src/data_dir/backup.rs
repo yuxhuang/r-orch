@@ -15,7 +15,7 @@ pub(crate) mod admission;
 #[allow(dead_code, reason = "no restore calls this until T23 connects one")]
 pub(crate) mod restore;
 #[allow(dead_code, reason = "no restore calls this until T23 connects one")]
-mod workspaces;
+pub(crate) mod workspaces;
 
 fn invalid() -> DataDirError {
     DataDirError::InvalidLocation(

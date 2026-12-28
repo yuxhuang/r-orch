@@ -8,8 +8,10 @@
 //! async wrapper [`start`]), [`initialize`], the runtime `.gitignore` entries
 //! `orch init` shares ([`RUNTIME_GITIGNORE_ENTRIES`]) and, behind the `testing`
 //! feature, [`testing::DaemonHarness`]. [`import_offline`] is the typed offline
-//! importer operation; its request and outcome carry no storage handle. Nothing
-//! here re-exports a store implementation or an arbitrary execute closure.
+//! importer operation; its request and outcome carry no storage handle.
+//! [`restore_offline`] is the typed offline restore, which no command reaches
+//! yet. Nothing here re-exports a store implementation or an arbitrary execute
+//! closure.
 //!
 
 // Stricter than the workspace lints, for library code only (integration tests are separate crates and
@@ -43,6 +45,13 @@ pub mod lifecycle;
 mod listener;
 pub mod ops;
 mod peer;
+mod restore;
+pub use restore::{OfflinePlace, RestoreOutcome, RestorePreview, RestoreRequest, restore_offline};
+#[allow(
+    dead_code,
+    reason = "inactive until T23 wires the restore preconditions"
+)]
+mod restore_listener;
 mod session;
 #[allow(dead_code, reason = "inactive until T24 wires the daemon start")]
 mod start_locks;

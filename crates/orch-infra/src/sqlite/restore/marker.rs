@@ -90,6 +90,10 @@ pub(crate) struct Marker {
     /// D-1.3: a recomputation equals the first only from the same manifest.
     #[serde(rename = "manifest_sha256")]
     pub manifest_sha256: String,
+    /// The project and the project directory that the restore is for, by
+    /// digest. `--continue` and `--abandon` run for no other.
+    #[serde(rename = "destination_sha256")]
+    pub destination_sha256: String,
     /// The completion report.
     #[serde(rename = "lineage")]
     pub lineage: String,
@@ -144,6 +148,9 @@ impl Marker {
     pub(super) fn check(&self) -> Result<()> {
         if self.format != FORMAT {
             return Err(outside_bounds("format"));
+        }
+        if !is_hex(&self.destination_sha256, 64) {
+            return Err(outside_bounds("destination_sha256"));
         }
         self.common().check()
     }
@@ -298,6 +305,7 @@ mod tests {
             replaced_at: "20260101T000000.000000000Z".into(),
             backup: "20251231T000000.000000000Z-g5".into(),
             manifest_sha256: "ab".repeat(32),
+            destination_sha256: "12".repeat(32),
             lineage: "cd".repeat(16),
             generation: "Ab_-0".repeat(4) + "z",
             confirmation: Confirmation::Yes,
@@ -337,6 +345,7 @@ mod tests {
                 "replaced_at": "20260101T000000.000000000Z",
                 "backup": "20251231T000000.000000000Z-g5",
                 "manifest_sha256": "ab".repeat(32),
+                "destination_sha256": "12".repeat(32),
                 "lineage": "cd".repeat(16),
                 "generation": "Ab_-0Ab_-0Ab_-0Ab_-0z",
                 "confirmation": "yes",
@@ -357,6 +366,7 @@ mod tests {
             "replaced_at",
             "backup",
             "manifest_sha256",
+            "destination_sha256",
             "lineage",
             "generation",
             "confirmation",
@@ -398,8 +408,10 @@ mod tests {
     #[test]
     fn a_field_outside_its_bounds_is_neither_written_nor_read() {
         type Change = fn(&mut Marker);
-        let changes: [Change; 27] = [
+        let changes: [Change; 29] = [
             |m| m.format = 2,
+            |m| m.destination_sha256 = "a".repeat(63),
+            |m| m.destination_sha256 = "A".repeat(64),
             |m| m.staging = "0".repeat(31),
             |m| m.staging = "A".repeat(32),
             |m| m.staging = "../".to_owned() + &"0".repeat(29),

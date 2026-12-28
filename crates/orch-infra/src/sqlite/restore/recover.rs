@@ -14,6 +14,7 @@ use crate::data_dir::{
 };
 use std::{
     ffi::{OsStr, OsString},
+    fs::File,
     io::{self, Read},
     os::fd::{AsFd, BorrowedFd},
 };
@@ -42,6 +43,9 @@ pub(super) struct Admitted<'a> {
     root: &'a ConfinedDir,
     command: Command,
     pub(super) marker: Marker,
+    /// The bytes that `marker` was read from. A later read that differs in any
+    /// of them is another marker, also where it holds the same values.
+    pub(super) bytes: Vec<u8>,
     pub(super) route: Route,
     temporaries: Vec<(OsString, EntryIdentity)>,
 }
@@ -53,6 +57,12 @@ pub(super) enum Step<'a> {
 }
 
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
+
+/// The final sync is owed even if legacy custody can no longer be verified.
+pub(super) enum Boundary {
+    BeforeUnlink,
+    FinalSync,
+}
 
 /// Reads only. None means nothing has the standing marker's name.
 pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admitted<'_>>> {
@@ -75,6 +85,7 @@ pub(super) fn admit(root: &ConfinedDir, command: Command) -> Result<Option<Admit
         root,
         command,
         marker,
+        bytes,
         route,
         temporaries,
     }))
@@ -103,11 +114,41 @@ fn standing(root: &ConfinedDir) -> Result<Option<Vec<u8>>> {
         Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
+    let file = root.open_file_no_mount(NAME, FileAccess::Untrusted)?;
+    Ok(Some(read_bytes(file)?))
+}
+
+fn read_bytes(file: File) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    root.open_file_no_mount(NAME, FileAccess::Untrusted)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read the marker under the held root immediately before changing its name.
+pub(super) fn verify_marker(root: &ConfinedDir, expected: &[u8]) -> Result<()> {
+    if standing(root)?.as_deref() != Some(expected) {
+        return Err(refused("the marker's bytes changed after it was admitted"));
+    }
+    Ok(())
+}
+
+/// Unlink only the file previously read and only while its bytes agree.
+pub(super) fn remove_marker(
+    root: &ConfinedDir,
+    identity: EntryIdentity,
+    expected: &[u8],
+) -> Result<()> {
+    let file = root.open_file_no_mount(NAME, FileAccess::Untrusted)?;
+    if EntryIdentity::of(&file)? != identity {
+        return Err(refused("the marker changed after it was read"));
+    }
+    if read_bytes(file)? != expected {
+        return Err(refused("the marker's bytes changed after it was admitted"));
+    }
+    if !root.remove_recorded_file(OsStr::new(NAME), identity)? {
+        return Err(refused("the marker changed after it was read"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -216,7 +257,7 @@ pub(super) fn clear_at(data: &DataDir, admitted: Admitted<'_>, gate: Gate<'_>) -
     }
     let current = admit(root, admitted.command)?
         .ok_or_else(|| refused("the standing marker disappeared after admission"))?;
-    if current.marker != admitted.marker
+    if current.bytes != admitted.bytes
         || current.route != admitted.route
         || current.temporaries != admitted.temporaries
     {

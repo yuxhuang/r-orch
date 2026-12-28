@@ -18,6 +18,7 @@ fn marker(full: bool, replaced: u8) -> Marker {
         replaced_at: "20260101T000000.000000000Z".into(),
         backup: "synthetic-backup".into(),
         manifest_sha256: "b".repeat(64),
+        destination_sha256: "f".repeat(64),
         lineage: "c".repeat(32),
         generation: "d".repeat(21),
         confirmation: Confirmation::Typed,

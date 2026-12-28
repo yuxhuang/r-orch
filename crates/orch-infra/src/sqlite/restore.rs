@@ -10,7 +10,8 @@
 //! temporary marker files. [`continue_restore`] finishes a stopped restore and
 //! [`abandon_restore`] undoes one. No command reaches either.
 //! [`confirm`] lists what R78 names, takes the answer and stages only the plan
-//! that was answered.
+//! that was answered. [`facade`] joins these into the offline command's forms.
+//! Only the daemon crate's typed entry calls it, and no command is registered.
 //!
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
@@ -42,9 +43,11 @@ pub(crate) mod abandon_restore;
 mod close;
 pub(crate) mod confirm;
 pub(crate) mod continue_restore;
+pub(crate) mod facade;
 pub(crate) mod finish;
 mod layout;
 mod marker;
+mod process_check;
 mod recover;
 #[cfg(test)]
 mod stop_intents;
@@ -185,6 +188,54 @@ fn stage_at(
     fsync: Fsync<'_>,
     #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
 ) -> Result<Staged> {
+    stage_checked(
+        data,
+        pre,
+        now_ms,
+        directory,
+        None,
+        fsync,
+        #[cfg(test)]
+        probe,
+    )
+}
+
+/// The caller's look at the staged database, before anything is done to it.
+type Third<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
+/// [`confirm::stage`] for [`facade`]: `evidence` is bound into the plan, and the
+/// staged copy has to pass `third`.
+fn stage_bound(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    backup: &Path,
+    confirmed: confirm::Confirmed,
+    evidence: [u8; 32],
+    third: Third<'_>,
+    now_ms: i64,
+) -> std::result::Result<Staged, confirm::Refusal> {
+    confirm::held_to(data, pre, backup, confirmed, evidence)?;
+    Ok(stage_checked(
+        data,
+        pre,
+        now_ms,
+        format!("{STAGING}{}", random_hex()),
+        Some(third),
+        &mut |fd| nix::unistd::fsync(fd).map_err(io::Error::from),
+        #[cfg(test)]
+        &mut |_, _| Ok(()),
+    )?)
+}
+
+fn stage_checked(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    now_ms: i64,
+    directory: String,
+    third: Option<Third<'_>>,
+    fsync: Fsync<'_>,
+    #[cfg(test)] probe: &mut dyn FnMut(Point, &Path) -> io::Result<()>,
+) -> Result<Staged> {
     pre.established()?;
     let number = pre.generations.next()?;
     let at = Timestamp::from_millisecond(now_ms).map_err(|e| refused(e.to_string()))?;
@@ -199,6 +250,10 @@ fn stage_at(
     probe(Point::Verified, &path)?;
     restore::copy_into(pre.backup, pre.kind, pre.files, &staging)
         .map_err(|e| refused(e.to_string()))?;
+    // The third read, from the bytes that will be installed.
+    if let Some(third) = third {
+        third(&path.join("orch.db"))?;
+    }
     upgrade(&staging, &path, now_ms)?;
 
     let full = pre.kind == Kind::Full;
@@ -349,6 +404,7 @@ fn stamp(database: &Path, now_ms: i64, full: Option<&[Entry<'_>]>) -> Result<Sta
             "the staged database still holds pending stop intents",
         ));
     }
+    close::read_back_closure(&tx, &ended, &lineage)?;
     tx.commit()?;
     check(&conn, full)?;
     conn.close().map_err(|(_, error)| error)?;

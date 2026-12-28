@@ -125,6 +125,13 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-daemon/src/restore_listener.rs",
+        Verdict::Scoped(
+            "checks procfs and the identity of one directory descriptor held by this process; \
+             it makes no host-wide process observation",
+        ),
+    ),
+    (
         IMPORTED_R39,
         Verdict::Scoped(
             "the offline CLI and Git use a cleared environment and fixture-owned directories. \
