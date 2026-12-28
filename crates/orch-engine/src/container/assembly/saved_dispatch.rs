@@ -1,10 +1,17 @@
 //! SQLite binding for the saved dispatch state. T24 owns its first use.
 
+use crate::joined_controls::{ErrorClass, SaveEnd};
+use crate::scheduler::stored::{AdmissionPolicy, Provider, Refresh};
 use async_trait::async_trait;
 use orch_core::error::{Error, Result};
-use orch_core::store::{self, Caller};
+use orch_core::store::{self, Caller, StoreError};
 use orch_infra::data_dir::DataDir;
-use orch_infra::sqlite::{SavedDispatchStore, SqliteStorage, migrations};
+use orch_infra::sqlite::{
+    DispatchEnd, SavedDispatch as StoredRow, SavedDispatchStore, SqliteStorage, migrations,
+};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use super::switch_writer::{Ended, SettledSwitch, SwitchPort};
 
 use crate::maintenance::dispatch::{self, DataOrigin, SavedDispatch, StartupDispatch};
 
@@ -75,15 +82,149 @@ impl SavedDispatch for SqliteSavedDispatch {
     }
 }
 
+/// The SQLite row and provider bound to the same authenticated owner.
+pub(super) struct SavedRow {
+    saved: SavedDispatchStore,
+    owner: Caller,
+    provider: Provider<Arc<SqliteStorage>>,
+    policy: AdmissionPolicy,
+    unsynced_on: Mutex<Option<StoredRow>>,
+}
+
+impl SavedRow {
+    pub(super) fn bind(
+        storage: Arc<SqliteStorage>,
+        owner: Caller,
+        policy: AdmissionPolicy,
+    ) -> store::Result<Self> {
+        let saved = storage.saved_dispatch(owner.clone())?;
+        let provider =
+            Provider::bind(storage, owner.clone(), policy.clone()).ok_or(StoreError::Backend(
+                orch_core::Error::other("switch provider requires its bound owner"),
+            ))?;
+        Ok(Self {
+            saved,
+            owner,
+            provider,
+            policy,
+            unsynced_on: Mutex::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn provider_revision(&self) -> Option<(bool, u64)> {
+        self.provider.dispatch_revision()
+    }
+
+    fn settle(&self, end: DispatchEnd) -> Ended {
+        let mut exact = self
+            .unsynced_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match end {
+            DispatchEnd::Durable(row) => {
+                *exact = None;
+                (
+                    SaveEnd::Durable {
+                        revision: row.revision,
+                    },
+                    None,
+                )
+            }
+            DispatchEnd::Unsynced(row) => {
+                *exact = row.enabled.then_some(row);
+                (
+                    SaveEnd::Unsynced,
+                    Some(StoreError::Backend(Error::other(
+                        "the dispatch save committed and was not synced",
+                    ))),
+                )
+            }
+            DispatchEnd::NotCommitted(error) => {
+                let class = if matches!(error, StoreError::Backend(_)) {
+                    ErrorClass::Unknown
+                } else {
+                    ErrorClass::NotExecuted
+                };
+                (SaveEnd::NotCommitted { class }, Some(error))
+            }
+            DispatchEnd::NotEntered(error) => (SaveEnd::NotEntered, error),
+            DispatchEnd::RefusedForGood(error) => (
+                SaveEnd::Refused {
+                    class: ErrorClass::NotExecuted,
+                },
+                Some(error),
+            ),
+            DispatchEnd::Undecided(error) => (SaveEnd::Undecided, Some(error)),
+        }
+    }
+}
+
+#[async_trait]
+impl SwitchPort for SavedRow {
+    async fn present(
+        &self,
+        value: bool,
+        keep_origin: bool,
+        enter: Box<dyn FnOnce() -> bool + Send>,
+    ) -> Ended {
+        let end = if keep_origin {
+            self.saved.save_entered_for_start(value, enter).await
+        } else {
+            self.saved.save_entered(value, enter).await
+        };
+        self.settle(end)
+    }
+
+    async fn sync_on(&self, enter: Box<dyn FnOnce() -> bool + Send>) -> Ended {
+        let exact = *self
+            .unsynced_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(exact) = exact else {
+            return (
+                SaveEnd::NotEntered,
+                Some(StoreError::Backend(orch_core::Error::other(
+                    "missing unsynced dispatch revision",
+                ))),
+            );
+        };
+        self.settle(self.saved.sync_entered(exact, enter).await)
+    }
+
+    async fn refresh(&self, saved: SettledSwitch) -> store::Result<()> {
+        let current = self.saved.current().await?;
+        if current.map(|row: StoredRow| (row.enabled, row.revision))
+            != Some((saved.enabled, saved.revision))
+        {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "settled dispatch revision changed before refresh",
+            )));
+        }
+        let mut policy = self.policy.clone();
+        policy.dispatch = saved.enabled;
+        match self
+            .provider
+            .refresh_dispatch(&self.owner, policy, saved.revision)
+            .await?
+        {
+            Refresh::Fenced => Ok(()),
+            Refresh::Unauthorized => Err(StoreError::Backend(orch_core::Error::other(
+                "switch provider requires its bound owner",
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use orch_core::{store::Principal, test_support::assert_hermetic};
     use orch_infra::{
         data_dir::{DataDir, Holder, LockKind},
         sqlite::{ConnectionRole, StorageOptions, Synchronous, open_connection},
     };
-    use std::{path::Path, sync::Arc};
+    use std::path::Path;
 
     fn owner(project: &str) -> Caller {
         Caller {
@@ -110,6 +251,68 @@ mod tests {
         );
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
         (storage, data)
+    }
+
+    /// The real port over an invented database, for a test elsewhere that
+    /// must witness the stored row.
+    pub(in super::super) struct Invented {
+        storage: Arc<SqliteStorage>,
+        _temp: tempfile::TempDir,
+    }
+
+    impl Invented {
+        pub(in super::super) fn open() -> Self {
+            let temp = tempfile::tempdir().expect("a private database folder");
+            assert_hermetic(temp.path());
+            let (storage, _) = open(&temp.path().join("data"));
+            Self {
+                storage: Arc::new(storage),
+                _temp: temp,
+            }
+        }
+
+        pub(in super::super) fn port(&self, project: &str) -> SavedRow {
+            SavedRow::bind(self.storage.clone(), owner(project), AdmissionPolicy::new())
+                .expect("bind the port")
+        }
+
+        pub(in super::super) async fn saved(&self) -> Option<bool> {
+            let row = bind(&self.storage, owner("reader")).expect("bind the row");
+            row.load().await.expect("read the row")
+        }
+
+        pub(in super::super) async fn close(self) {
+            self.storage
+                .close()
+                .await
+                .expect("close the invented database");
+        }
+    }
+
+    /// A committed save that was not synced answers with its own diagnostic,
+    /// and only an `on` keeps the row a later sync has to match.
+    #[tokio::test]
+    async fn an_unsynced_end_carries_its_own_diagnostic() {
+        let invented = Invented::open();
+        let port = invented.port("unsynced-proof");
+        for enabled in [true, false] {
+            port.saved.save(enabled).await.expect("save the switch");
+            let row = port.saved.current().await.expect("read the row");
+            let (end, failure) = port.settle(DispatchEnd::Unsynced(row.expect("a saved row")));
+            assert!(matches!(end, SaveEnd::Unsynced), "{enabled}");
+            assert!(
+                matches!(
+                    failure,
+                    Some(StoreError::Backend(ref error))
+                        if error.to_string().contains("committed and was not synced")
+                ),
+                "{enabled}"
+            );
+            let kept = port.unsynced_on.lock().expect("the kept row").is_some();
+            assert_eq!(kept, enabled);
+        }
+        drop(port);
+        invented.close().await;
     }
 
     #[tokio::test]

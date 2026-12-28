@@ -1075,6 +1075,7 @@ struct Continuations {
     /// The saved dispatch state that a start asks under the claim gate (R44).
     /// A runtime without one asks nothing.
     switch: std::sync::OnceLock<Arc<dyn SavedDispatch>>,
+    switch_controls: std::sync::OnceLock<Arc<joined_controls::Controls>>,
     /// Workers whose failed supervision may have lost the lease before proving reap.
     reaps_pending: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -1114,6 +1115,25 @@ impl Drop for AwaitingGate<'_> {
     }
 }
 impl Continuations {
+    async fn switch_refusal(&self, origin: Origin) -> Option<joined_controls::Refusal> {
+        if let Some(controls) = self.switch_controls.get() {
+            return controls.step(|book, seen| {
+                let sample = book.sample(seen);
+                if seen.lost() {
+                    Some(joined_controls::Refusal::OwnershipLost)
+                } else if seen.t0().is_some() {
+                    Some(joined_controls::Refusal::ShuttingDown)
+                } else if origin != Origin::Owner && !sample.dispatch_on {
+                    Some(joined_controls::Refusal::SwitchedOff)
+                } else {
+                    None
+                }
+            });
+        }
+        let switch = self.switch.get()?;
+        saved_off::refusal(&switch.load().await, origin)
+    }
+
     /// No claim starts while this holds. R37 and R38 are not claims.
     fn claims_held(&self) -> bool {
         self.reaps_pending.load(Ordering::Acquire) != 0
@@ -1669,6 +1689,12 @@ impl Runtime {
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
         self.admit_gate(true).await
     }
+    /// The saved switch writer excludes both claim routes, also while draining
+    /// an admitted off after Stop. This takes the gate without admitting a claim.
+    pub(super) async fn switch_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        lock_serial(self.serial.clone()).await
+    }
+
     /// The same gate for R37 and R38, which start no work: a reap still
     /// pending refuses new claims, not the owner's next cancel or pause.
     pub(super) async fn admit_transition(
@@ -1836,13 +1862,17 @@ impl Runtime {
     pub(super) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
         let _ = self.continuations.switch.set(switch);
     }
+    pub(super) fn ask_controls(&self, controls: Arc<joined_controls::Controls>) {
+        let installed = self.continuations.switch_controls.set(controls).is_ok();
+        assert!(installed, "one controls book per lifecycle");
+    }
+
     /// What the saved switch refuses a start of `origin` with, for a route that
     /// claims outside this coordinator; `None` lets it go on, as does a runtime
     /// that asks no switch. Ask under [`Self::admit_task_claim_unless`] and
     /// hold that gate through the claim's commit (R44).
     pub(super) async fn switch_refusal(&self, origin: Origin) -> Option<joined_controls::Refusal> {
-        let switch = self.continuations.switch.get()?;
-        saved_off::refusal(&switch.load().await, origin)
+        self.continuations.switch_refusal(origin).await
     }
     /// The authority of a bound runtime, which opens the timer's expiry writer.
     pub(super) fn authority(&self) -> Option<&Arc<Authority>> {
@@ -2286,11 +2316,11 @@ async fn execute(
     // switch. It is read under the claim gate, held from here through the
     // claim's commit, so a save made under that gate cannot fall in between.
     // A refusal is a start not made: nothing is written and no retry is spent.
-    if let Some(switch) = continuations.switch.get() {
+    if continuations.switch.get().is_some() || continuations.switch_controls.get().is_some() {
         let refusal = if deps.admission.is_closed() {
             Some(joined_controls::Refusal::ShuttingDown)
         } else {
-            saved_off::refusal(&switch.load().await, origin)
+            continuations.switch_refusal(origin).await
         };
         if let Some(refusal) = refusal {
             return Ok(Outcome::Blocked(Blocked::Controls(refusal)));

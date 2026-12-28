@@ -56,6 +56,7 @@ use orch_infra::{
 use crate::{
     db_status::{self, DatabaseFacts, DbStatus, DbStatusError, Origin, SyncMode},
     events::{EventBus, EventSubscription},
+    joined_controls::{SetRefusal, Setting},
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
     scheduler::metrics::TickSample,
 };
@@ -190,6 +191,8 @@ pub(crate) struct Inactive {
     database_walk: Arc<tokio::sync::Semaphore>,
     authority: Arc<super::restart_authority::Authority>,
     timers: timers::Timers,
+    /// The switch writer of `dispatch.set`, once something starts one.
+    switch: std::sync::OnceLock<switch_writer::SwitchWriter>,
     deletion_exclusion: DeletionExclusion,
     clock: Arc<dyn Clock>,
     backup_failure: Arc<Mutex<Option<BackupToolFailure>>>,
@@ -403,6 +406,9 @@ impl Inactive {
         self.outbound.seal();
         self.storage.seal_event_prune(&self.caller.project);
         self.timers.close();
+        if let Some(switch) = self.switch.get() {
+            switch.stop(tokio::time::Instant::now());
+        }
     }
 
     fn seal(&self) {
@@ -447,7 +453,21 @@ impl Inactive {
         // Storage is closed only after this: what the timer handed over before
         // its fence has then returned.
         self.timers.settled().await;
+        // After the owners it shares the claim gate with, and before storage.
+        if let Some(switch) = self.switch.get() {
+            switch.join().await;
+        }
         report
+    }
+
+    /// Unresolved saved-switch work makes the stop incomplete.
+    fn count_switch(&self, mut shutdown: NativeShutdown) -> NativeShutdown {
+        let owed = self
+            .switch
+            .get()
+            .map_or(0, switch_writer::SwitchWriter::incomplete);
+        shutdown.failed += owed;
+        shutdown
     }
 
     fn spawn_drain(self: &Arc<Self>) -> JoinHandle<Report> {
@@ -756,6 +776,46 @@ impl NativeRuntime {
         let switch =
             saved_dispatch::bind(&inner.storage, inner.caller.clone()).map_err(store_error)?;
         inner.lifecycle.ask_switch(Arc::new(switch));
+        Ok(Self {
+            inner: Arc::new(inner),
+            retained_drain: Default::default(),
+        })
+    }
+
+    /// The inactive integration seam. Composition owns the book and supplies
+    /// the attested scheduler facts and its startup decision. It returns once
+    /// the start's own save has ended, or at the cut of a stop.
+    #[allow(dead_code, reason = "inactive until the joined composer is admitted")]
+    async fn served_with_switch(
+        inner: Inactive,
+        controls: Arc<crate::joined_controls::Controls>,
+        policy: crate::scheduler::stored::AdmissionPolicy,
+        initial: Setting,
+        choice: switch_writer::StartChoice,
+    ) -> std::result::Result<Self, ServeFailure> {
+        let port =
+            saved_dispatch::SavedRow::bind(inner.storage.clone(), inner.caller.clone(), policy)
+                .map_err(ServeFailure::Failed)?;
+        let lifecycle = inner.lifecycle.clone();
+        let gate: switch_writer::ClaimGate = Arc::new(move || {
+            let lifecycle = lifecycle.clone();
+            Box::pin(async move { lifecycle.switch_gate().await })
+        });
+        inner.lifecycle.ask_controls(controls.clone());
+        let installed =
+            switch_writer::SwitchWriter::install(controls, Arc::new(port), gate, initial, choice)
+                .await;
+        let writer = match installed {
+            switch_writer::Installed::Serving(writer) => writer,
+            switch_writer::Installed::Failed(error) => return Err(ServeFailure::Failed(error)),
+            switch_writer::Installed::Outstanding(save) => {
+                return Err(ServeFailure::Outstanding {
+                    runtime: Box::new(inner),
+                    save,
+                });
+            }
+        };
+        assert!(inner.switch.set(writer).is_ok(), "a runtime is served once");
         Ok(Self {
             inner: Arc::new(inner),
             retained_drain: Default::default(),
@@ -1385,6 +1445,28 @@ impl NativeRuntime {
         self.inner.outbound.dispatch(request).await
     }
 
+    /// `dispatch.set` (T24 7.3) for an owner of the served project: the order
+    /// book's answer, with the error of this request's own save. A refusal
+    /// reached no storage. Inactive: nothing in production calls it.
+    #[allow(dead_code, reason = "inactive entry exercised by hosted proofs")]
+    pub(crate) async fn set_dispatch(
+        &self,
+        caller: &Caller,
+        value: Setting,
+    ) -> std::result::Result<std::result::Result<switch_writer::Told, SetRefusal>, NativeReadError>
+    {
+        if caller != &self.inner.caller {
+            return Err(NativeReadError::NotPermitted);
+        }
+        // A runtime that asks no switch offers no set.
+        let switch = self
+            .inner
+            .switch
+            .get()
+            .ok_or(NativeReadError::NotPermitted)?;
+        Ok(switch.set(value).await)
+    }
+
     /// Ask the retained lifecycle to cancel a task. It continues to own reap
     /// and fenced settlement; the boolean reports acceptance, not closure.
     pub async fn cancel(&self, task: &str) -> bool {
@@ -1416,6 +1498,9 @@ impl NativeRuntime {
             self.inner.drain_shutdown().await
         };
         let mut shutdown = NativeShutdown::from(report);
+        if shutdown.workspace_outstanding.is_empty() {
+            shutdown = self.inner.count_switch(shutdown);
+        }
         let prune = self
             .inner
             .storage
@@ -1492,6 +1577,10 @@ impl NativeRuntime {
         self.inner
             .storage
             .set_write_drain_deadline((admitted + STOP_DRAIN).into_std());
+        // Before `seal_admission`, so that the book's T0 is the admission.
+        if let Some(switch) = self.inner.switch.get() {
+            switch.stop(admitted);
+        }
         self.inner.seal_admission();
         self.inner.storage.seal_backup_export();
     }
@@ -1529,7 +1618,9 @@ impl NativeRuntime {
                 };
                 progress.reached("the lifecycle and message drain");
                 let (settled, ()) = tokio::join!(drain, inner.outbound.drain());
-                let settled = settled.ok().map(NativeShutdown::from);
+                let settled = settled
+                    .ok()
+                    .map(|report| inner.count_switch(NativeShutdown::from(report)));
                 if let Some(report) = &settled {
                     let _ = progress.settled.set(report.clone());
                 }
@@ -1606,6 +1697,20 @@ impl crate::orchestrator::lifecycle_v2::outbound::RemoteReads for PersistedRemot
 
 fn store_error(error: orch_core::store::StoreError) -> Error {
     Error::other(error.to_string())
+}
+
+/// Why a start with a switch made no runtime (controls rule 3).
+#[allow(dead_code, reason = "inactive until the joined composer is admitted")]
+enum ServeFailure {
+    /// The build failed: the start's own save, or its binding, ended with an
+    /// error.
+    Failed(orch_core::store::StoreError),
+    /// The start's own save was still entered at `cut`: the build has not
+    /// returned. Nothing was made ready, and the owner keeps both parts.
+    Outstanding {
+        runtime: Box<Inactive>,
+        save: Box<switch_writer::OutstandingSave>,
+    },
 }
 
 /// Normal compiled construction, kept separate from FullEngine and its active
@@ -1972,6 +2077,7 @@ async fn build_gated(
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
         authority,
         timers,
+        switch: Default::default(),
         deletion_exclusion: DeletionExclusion::default(),
         clock,
         backup_failure: Default::default(),
@@ -4653,6 +4759,357 @@ mod start_check;
 #[allow(dead_code, reason = "no assembly builds the inactive blob sweep")]
 mod sweep;
 mod timers;
+
+mod switch_writer;
+
+#[cfg(test)]
+mod served_switch_tests {
+    use super::*;
+    use crate::joined_controls::{Cause, Certainty};
+    use orch_core::test_support::assert_hermetic;
+    use orch_infra::sqlite::{ConnectionRole, StorageOptions, Synchronous, open_connection};
+    use std::path::Path;
+
+    fn told(
+        result: std::result::Result<switch_writer::Told, SetRefusal>,
+    ) -> (Cause, Certainty, bool) {
+        let (answer, _) = result.expect("an admitted owner set");
+        (answer.cause, answer.certainty, answer.sample.dispatch_on)
+    }
+
+    async fn composed(root: &Path) -> (super::Inactive, orch_core::store::Caller, Arc<DataDir>) {
+        use super::tests as assembly_tests;
+
+        assert_hermetic(root);
+        std::fs::create_dir(root.join(".orchestry")).expect("the invented project");
+        let data = Arc::new(
+            DataDir::acquire(&root.join("data"), &assembly_tests::holder())
+                .expect("the invented data directory"),
+        );
+        let caller = orch_core::store::Caller {
+            project: "switch-writer-proof".into(),
+            principal: Principal::Owner {
+                identity: "synthetic-owner".into(),
+            },
+        };
+        let inner = super::build_inactive_sqlite(
+            root.to_path_buf(),
+            data.clone(),
+            caller.clone(),
+            assembly_tests::image(root),
+            assembly_tests::environment(root),
+            assembly_tests::seams(root),
+        )
+        .await
+        .expect("an inactive runtime");
+        (inner, caller, data)
+    }
+
+    async fn serve(
+        inner: super::Inactive,
+        initial: Setting,
+        choice: switch_writer::StartChoice,
+        stopped: bool,
+    ) -> std::result::Result<super::NativeRuntime, super::ServeFailure> {
+        let controls = Arc::new(crate::joined_controls::Controls::new(
+            std::time::Instant::now,
+        ));
+        if stopped {
+            controls.fences().publish_stop(std::time::Instant::now());
+        }
+        super::NativeRuntime::served_with_switch(
+            inner,
+            controls,
+            crate::scheduler::stored::AdmissionPolicy::new(),
+            initial,
+            choice,
+        )
+        .await
+    }
+
+    async fn served_fixture(
+        root: &Path,
+    ) -> (super::NativeRuntime, orch_core::store::Caller, Arc<DataDir>) {
+        let (inner, caller, data) = composed(root).await;
+        let runtime = match serve(
+            inner,
+            Setting::On,
+            switch_writer::StartChoice::Automatic,
+            false,
+        )
+        .await
+        {
+            Ok(runtime) => runtime,
+            Err(_) => panic!("install the switch"),
+        };
+        (runtime, caller, data)
+    }
+
+    /// Rule 3 point 4 on the real row: Stop refuses the unentered `on`, the
+    /// build goes on and the row stays as it was.
+    #[tokio::test]
+    async fn a_start_after_stop_leaves_the_row_and_still_builds() {
+        let root = super::tests::fixture_root();
+        let (inner, caller, _) = composed(root.path()).await;
+        let row = inner.storage.saved_dispatch(caller).expect("owner");
+        let served = serve(
+            inner,
+            Setting::On,
+            switch_writer::StartChoice::Automatic,
+            true,
+        )
+        .await;
+        let Ok(runtime) = served else {
+            panic!("a refusal by Stop fails no build");
+        };
+        assert_eq!(row.load().await.expect("read the row"), None);
+        assert_eq!(runtime.shutdown().await.failed, 0);
+    }
+
+    /// A damaged row is a known storage failure of the start's own save.
+    #[tokio::test]
+    async fn a_damaged_row_fails_the_build() {
+        let root = super::tests::fixture_root();
+        let (inner, _, data) = composed(root.path()).await;
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("an invented database connection");
+        connection
+            .execute(
+                "INSERT INTO daemon_config(key, value, revision) VALUES('dispatch', 'bad', 1)",
+                [],
+            )
+            .expect("damage the saved row");
+        let served = serve(
+            inner,
+            Setting::Off,
+            switch_writer::StartChoice::Automatic,
+            false,
+        )
+        .await;
+        assert!(matches!(served, Err(super::ServeFailure::Failed(_))));
+        let value: String = connection
+            .query_row(
+                "SELECT value FROM daemon_config WHERE key = 'dispatch'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the unchanged row");
+        assert_eq!(value, "bad");
+    }
+
+    /// The start's value keeps the saved origin unless it was chosen
+    /// explicitly.
+    #[tokio::test]
+    async fn an_automatic_start_keeps_the_saved_origin_and_an_explicit_one_clears_it() {
+        for (choice, origin) in [
+            (switch_writer::StartChoice::Automatic, Some("import")),
+            (switch_writer::StartChoice::Explicit, None),
+        ] {
+            let root = super::tests::fixture_root();
+            let (inner, caller, data) = composed(root.path()).await;
+            let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("an invented database connection");
+            connection
+                .execute_batch(
+                    "INSERT INTO daemon_config(key, value, revision) VALUES('dispatch', 'off', 1);
+                     INSERT INTO daemon_config(key, value, revision)
+                     VALUES('dispatch-reason', 'import', 1)",
+                )
+                .expect("seed the import reset");
+            drop(connection);
+            let row = inner.storage.saved_dispatch(caller).expect("owner");
+            let Ok(runtime) = serve(inner, Setting::Off, choice, false).await else {
+                panic!("install over a saved origin: {choice:?}");
+            };
+            assert_eq!(
+                row.load_with_origin().await.expect("read the pair"),
+                Some((false, origin)),
+                "{choice:?}"
+            );
+            assert_eq!(runtime.shutdown().await.failed, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn served_switch_waits_for_the_real_claim_gate() {
+        let root = super::tests::fixture_root();
+        let (runtime, caller, _) = served_fixture(root.path()).await;
+        let row = runtime
+            .inner
+            .storage
+            .saved_dispatch(caller.clone())
+            .expect("owner");
+        let held = runtime.inner.lifecycle.hold_claim_gate().await;
+        let blocked = runtime
+            .set_dispatch(&caller, Setting::Off)
+            .await
+            .expect("owner");
+        assert_eq!(told(blocked), (Cause::TimedOut, Certainty::Unknown, false));
+        assert_eq!(
+            row.load()
+                .await
+                .expect("read while the claim holds the gate"),
+            Some(true)
+        );
+        // The disk still reads on, so removing the Book check would grant
+        // automatic admission in this interval. This performs no claim.
+        assert_eq!(
+            runtime
+                .inner
+                .lifecycle
+                .switch_refusal(crate::joined_controls::Origin::Automatic)
+                .await,
+            Some(crate::joined_controls::Refusal::SwitchedOff),
+        );
+        drop(held);
+        assert_eq!(runtime.shutdown().await.failed, 0);
+        assert_eq!(
+            row.load()
+                .await
+                .expect("read after draining the admitted off"),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn served_switch_refuses_nonowners_and_durable_off_survives_reopen() {
+        let root = super::tests::fixture_root();
+        let (runtime, caller, data) = served_fixture(root.path()).await;
+        let row = runtime
+            .inner
+            .storage
+            .saved_dispatch(caller.clone())
+            .expect("owner");
+        let worker = orch_core::store::Caller {
+            project: caller.project.clone(),
+            principal: Principal::Worker {
+                identity: "worker".into(),
+            },
+        };
+        assert!(matches!(
+            runtime.set_dispatch(&worker, Setting::Off).await,
+            Err(crate::NativeReadError::NotPermitted)
+        ));
+        assert_eq!(row.load().await.expect("read after refusal"), Some(true));
+        let off = runtime
+            .set_dispatch(&caller, Setting::Off)
+            .await
+            .expect("owner");
+        assert_eq!(told(off), (Cause::OwnEnd, Certainty::Done, false));
+        assert_eq!(runtime.shutdown().await.failed, 0);
+        drop(row);
+        runtime.inner.storage.close().await.expect("close storage");
+        drop(runtime);
+        let reopened =
+            SqliteStorage::open(data, StorageOptions::default()).expect("reopen the database");
+        let row = reopened.saved_dispatch(caller).expect("owner");
+        assert_eq!(row.load().await.expect("read after reopen"), Some(false));
+        drop(row);
+        reopened.close().await.expect("close reopened storage");
+    }
+
+    #[tokio::test]
+    async fn served_stop_counts_an_off_whose_revision_is_exhausted() {
+        let root = super::tests::fixture_root();
+        let (runtime, caller, data) = served_fixture(root.path()).await;
+        let row = runtime
+            .inner
+            .storage
+            .saved_dispatch(caller.clone())
+            .expect("owner");
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("an invented database connection");
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE daemon_config SET revision = ?1 WHERE key = 'dispatch'",
+                    [i64::MAX],
+                )
+                .expect("exhaust the saved row"),
+            1,
+        );
+        drop(connection);
+        let off = runtime
+            .set_dispatch(&caller, Setting::Off)
+            .await
+            .expect("owner");
+        assert!(off.as_ref().expect("an admitted set").0.final_off);
+        assert_eq!(told(off), (Cause::OwnEnd, Certainty::NotExecuted, false));
+        assert!(runtime.inner.switch.get().expect("one writer").owes_off());
+        assert_eq!(runtime.shutdown().await.failed, 1);
+        assert_eq!(
+            row.load().await.expect("no new revision was saved"),
+            Some(true)
+        );
+    }
+
+    /// Publication of the revision only: no selection reads this provider and
+    /// no claim route runs here.
+    #[tokio::test]
+    async fn durable_on_and_off_refresh_the_provider_at_the_saved_revision() {
+        let temp = tempfile::tempdir().expect("a private database folder");
+        orch_core::test_support::assert_hermetic(temp.path());
+        let data = Arc::new(
+            orch_infra::data_dir::DataDir::acquire(
+                &temp.path().join("data"),
+                &super::tests::holder(),
+            )
+            .expect("lock an invented database"),
+        );
+        let storage =
+            Arc::new(SqliteStorage::open(data, Default::default()).expect("open storage"));
+        let caller = Caller {
+            project: "provider-refresh-proof".into(),
+            principal: orch_core::store::Principal::Owner {
+                identity: "invented".into(),
+            },
+        };
+        let row = storage
+            .saved_dispatch(caller.clone())
+            .expect("bind the row");
+        let port = Arc::new(
+            saved_dispatch::SavedRow::bind(
+                storage.clone(),
+                caller,
+                crate::scheduler::stored::AdmissionPolicy::new(),
+            )
+            .expect("bind the provider"),
+        );
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        let writer_gate = gate.clone();
+        let controls = Arc::new(crate::joined_controls::Controls::new(
+            std::time::Instant::now,
+        ));
+        let switch_writer::Installed::Serving(writer) = switch_writer::SwitchWriter::install(
+            controls,
+            port.clone(),
+            Arc::new(move || Box::pin(writer_gate.clone().lock_owned())),
+            Setting::On,
+            switch_writer::StartChoice::Automatic,
+        )
+        .await
+        else {
+            panic!("save set zero and install the writer");
+        };
+        assert_eq!(port.provider_revision(), Some((true, 1)));
+        let (answer, _) = writer.set(Setting::Off).await.expect("admit off");
+        assert_eq!(answer.certainty, Certainty::Done);
+        // An off reply can precede refresh. Take its place behind the writer
+        // before sampling the provider.
+        let held = gate.lock().await;
+        assert_eq!(
+            row.current()
+                .await
+                .expect("read the saved row")
+                .map(|saved| (saved.enabled, saved.revision)),
+            Some((false, 2))
+        );
+        assert_eq!(port.provider_revision(), Some((false, 2)));
+        drop(held);
+        writer.join().await;
+        storage.close().await.expect("close the invented database");
+    }
+}
 
 #[cfg(test)]
 mod start_check_tests;

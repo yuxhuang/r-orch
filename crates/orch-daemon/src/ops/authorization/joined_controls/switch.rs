@@ -1,13 +1,22 @@
 //! The replies of `dispatch.set`. The book decides the certainty (controls
 //! rule 1); the event that ended the watching only selects the code.
 
-use orch_engine::joined_controls::{Answer, Cause, Certainty, Sample, SetRefusal};
+use orch_core::store::StoreError;
+use orch_engine::joined_controls::{Answer, Cause, Certainty, Sample, SetRefusal, Setting};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::ops::args::{DispatchSetArgs, DispatchSwitch};
 use orch_proto::ops::results::DispatchState;
+
+use crate::ops::protocol3::store_error;
 
 pub(crate) const STOPPING: &str = "daemon is stopping";
 pub(crate) const OWNERSHIP_LOST: &str = "daemon ownership was lost";
 const REPLACED: &str = "replaced by a newer dispatch.set";
+/// An `off` that storage refused for good (controls 3.4).
+const UNCHANGED: &str = "Automatic starts are paused in this daemon only. The saved setting \
+     could not be changed.";
+/// No save or refresh of this request ended with an error inside its bound.
+const UNSETTLED: &str = "dispatch.set was not settled in time";
 
 pub(crate) fn execution(certainty: Certainty) -> Execution {
     match certainty {
@@ -33,6 +42,9 @@ pub(crate) fn reply(answer: &Answer, failure: ErrorBody) -> Result<DispatchState
         Cause::OwnershipLost => {
             ErrorBody::new(ErrorCode::Conflict, OWNERSHIP_LOST, Execution::Unknown)
         }
+        Cause::OwnEnd if answer.final_off => {
+            ErrorBody::new(failure.code, UNCHANGED, Execution::Unknown)
+        }
         Cause::OwnEnd | Cause::TimedOut => failure,
     };
     body.execution = execution(answer.certainty);
@@ -46,6 +58,26 @@ pub(crate) fn refused(refusal: SetRefusal) -> ErrorBody {
         SetRefusal::OwnershipLost => (ErrorCode::Conflict, OWNERSHIP_LOST),
     };
     ErrorBody::new(code, message, Execution::NotExecuted)
+}
+
+/// The value `dispatch.set` asks for.
+pub(crate) fn setting(args: &DispatchSetArgs) -> Setting {
+    match args.dispatch {
+        DispatchSwitch::On => Setting::On,
+        DispatchSwitch::Off => Setting::Off,
+    }
+}
+
+/// The reply to one `dispatch.set` from the engine's end of it.
+pub(crate) fn settled(
+    end: Result<(Answer, Option<StoreError>), SetRefusal>,
+) -> Result<DispatchState, ErrorBody> {
+    let (answer, failure) = end.map_err(refused)?;
+    let failure = match failure {
+        Some(error) => store_error(&error),
+        None => ErrorBody::new(ErrorCode::General, UNSETTLED, Execution::Unknown),
+    };
+    reply(&answer, failure)
 }
 
 /// What status and bootstrap show.
@@ -84,6 +116,25 @@ mod tests {
                 dispatch_on: false,
                 batch_active: true,
             },
+            final_off: false,
+        }
+    }
+
+    #[test]
+    fn a_final_off_says_the_saved_setting_is_unchanged() {
+        for (certainty, execution) in [
+            (Certainty::Unknown, Execution::Unknown),
+            (Certainty::NotExecuted, Execution::NotExecuted),
+        ] {
+            let refused = Answer {
+                final_off: true,
+                ..answer(Cause::OwnEnd, certainty)
+            };
+            let body = reply(&refused, failure()).expect_err("a refused off");
+            assert_eq!(
+                (body.code, body.message.as_str(), body.execution),
+                (ErrorCode::General, UNCHANGED, execution)
+            );
         }
     }
 
@@ -117,6 +168,42 @@ mod tests {
             let state = reply(&answer(cause, Certainty::Done), failure()).expect("a done answer");
             assert_eq!((state.dispatch_on, state.batch_active), (false, true));
         }
+    }
+
+    #[test]
+    fn the_engines_end_keeps_the_books_execution_over_the_errors() {
+        let args = |dispatch| DispatchSetArgs { dispatch };
+        assert_eq!(setting(&args(DispatchSwitch::On)), Setting::On);
+        assert_eq!(setting(&args(DispatchSwitch::Off)), Setting::Off);
+
+        // E641: an `off` that may still land stays unknown, also when its own
+        // save says nothing was written.
+        let error = StoreError::CounterExhausted;
+        for (certainty, execution) in [
+            (Certainty::Unknown, Execution::Unknown),
+            (Certainty::NotExecuted, Execution::NotExecuted),
+        ] {
+            let body = settled(Ok((
+                answer(Cause::OwnEnd, certainty),
+                Some(StoreError::CounterExhausted),
+            )))
+            .expect_err("a failed save");
+            let stored = store_error(&error);
+            assert_eq!(
+                (body.code, body.message, body.execution),
+                (stored.code, stored.message, execution)
+            );
+        }
+        let body = settled(Ok((answer(Cause::TimedOut, Certainty::Unknown), None)))
+            .expect_err("no end in time");
+        assert_eq!(
+            (body.code, body.message.as_str(), body.execution),
+            (ErrorCode::General, UNSETTLED, Execution::Unknown)
+        );
+        let body = settled(Err(SetRefusal::ShuttingDown)).expect_err("a refusal");
+        assert_eq!(body.execution, Execution::NotExecuted);
+        let state = settled(Ok((answer(Cause::OwnEnd, Certainty::Done), None))).expect("done");
+        assert_eq!((state.dispatch_on, state.batch_active), (false, true));
     }
 
     #[test]

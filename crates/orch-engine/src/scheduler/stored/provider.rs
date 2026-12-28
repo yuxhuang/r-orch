@@ -72,6 +72,38 @@ where
         Ok(Refresh::Fenced)
     }
 
+    /// Publish the daemon's facts at the settled saved-switch revision.
+    pub(crate) async fn refresh_dispatch(
+        &self,
+        caller: &Caller,
+        policy: AdmissionPolicy,
+        revision: u64,
+    ) -> Result<Refresh, StoreError> {
+        if *caller != self.owner {
+            return Ok(Refresh::Unauthorized);
+        }
+        self.admission
+            .replace_at(self.owner.clone(), policy, Some(revision))
+            .await?;
+        if self
+            .admission
+            .current()
+            .is_some_and(|context| context.dispatch_revision == Some(revision))
+        {
+            Ok(Refresh::Fenced)
+        } else {
+            Err(StoreError::Backend(orch_core::Error::other(
+                "saved dispatch refresh did not become current",
+            )))
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_revision(&self) -> Option<(bool, u64)> {
+        let current = self.admission.current()?;
+        Some((current.policy.dispatch, current.dispatch_revision?))
+    }
+
     /// [`select`] on the bound admission.
     pub async fn select<S: Scheduler>(
         &self,
