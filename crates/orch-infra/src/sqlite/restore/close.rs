@@ -258,11 +258,9 @@ fn unfinished_without_agent(tx: &Transaction<'_>, project: &str, lease: &Lease) 
 /// Close the run of one lease as R41 closes a run whose process is gone. The
 /// engine's `close_unit` and `proven_transfer`, in `orch-engine`'s
 /// `orchestrator/lifecycle_v2/finish.rs`, make the same judgement and cannot be
-/// called from this crate, so a change to either file is owed to both. R41's
-/// proven assignment transfer exception holds in both. Without that proof they
-/// still differ: this closure cancels a task in progress whether or not the
-/// original agent still names it, and leaves that agent alone once the task was
-/// assigned again.
+/// called from this crate, so a change to either file is owed to both. They
+/// differ in one case (R100): a leased agent with no row keeps the cancellation
+/// here, where R41 writes nothing of the task.
 fn close_run(
     tx: &Transaction<'_>,
     caller: &Caller,
@@ -278,26 +276,21 @@ fn close_run(
         return Ok(());
     }
     let at = iso_from_epoch_ms(now_ms);
-    // The task is written only when this attempt still has it in progress. One
-    // that was assigned again is closed too and keeps its new assignee: it waits
+    // The task, its retry row and the agent are written only while this attempt
+    // owns them. A task that was assigned again keeps its new assignee: it waits
     // for that agent where the transfer is proven, and is cancelled otherwise.
     if run.is("task_id", &lease.task)?
         && run.is("agent_id", &lease.agent)?
         && let Some(mut task) = Stored::task(tx, project, &lease.task)?
         && task.is("status", &TaskStatus::InProgress)?
+        && let Some(original) = owned_agent(tx, project, lease, held)?
     {
-        let reassigned = task
-            .detail
-            .get("assignee")
-            .is_some_and(|held| !held.is_null() && held.as_str() != Some(lease.agent.as_str()));
-        let transferred = if reassigned {
-            proven_transfer(tx, project, lease, held, &run, &task)?
+        // A transfer needs the original agent's own row to show the pair.
+        let transferred = original.is_some() && proven_transfer(tx, project, lease, &run, &task)?;
+        let status = if transferred {
+            TaskStatus::Todo
         } else {
-            None
-        };
-        let status = match transferred {
-            Some(_) => TaskStatus::Todo,
-            None => TaskStatus::Cancelled,
+            TaskStatus::Cancelled
         };
         task.set("status", &status)?;
         task.set("updated_at", &at)?;
@@ -319,7 +312,7 @@ fn close_run(
             params![project, lease.task, detail, bytes, sha256],
         )?;
         // A transfer schedules no retry and takes none away.
-        if transferred.is_none() {
+        if !transferred {
             tx.execute(
                 "DELETE FROM retry_blob_refs WHERE project_id=?1 AND task_id=?2",
                 params![project, lease.task],
@@ -330,14 +323,8 @@ fn close_run(
             )?;
         }
 
-        // Only an agent that still names this task is freed. A peer's has no row.
-        let original = match transferred {
-            None if !reassigned => Stored::agent(tx, project, &lease.agent)?,
-            proven => proven,
-        };
-        if let Some(mut agent) = original
-            && agent.is("current_task", &lease.task)?
-        {
+        // A peer's agent has no row to free.
+        if let Some(mut agent) = original {
             agent.set("status", &AgentStatus::Idle)?;
             agent.detail.remove("current_task");
             let (detail, bytes, sha256) = agent.encode()?;
@@ -399,35 +386,51 @@ fn close_run(
     Ok(())
 }
 
-/// The original agent of `lease`, if a transfer of its task is proven (R41,
-/// "Proven assignment transfer exception"): the lease is of this lineage and the
-/// only one its agent holds, the task is on the run's attempt, the agent still
-/// names the task, and the assignee names exactly one agent, by ID or by name,
-/// that is not the original. The engine's `proven_transfer`, in
+/// Whether the run of `lease` owns its task, and if so the agent row to free.
+/// It does while that row names the task and the agent holds no other lease,
+/// which would be a newer claim. A peer's agent has no row to show either, so
+/// its task is taken as owned: `Some(None)`.
+fn owned_agent(
+    tx: &Transaction<'_>,
+    project: &str,
+    lease: &Lease,
+    held: &[Lease],
+) -> Result<Option<Option<Stored>>> {
+    let Some(agent) = Stored::agent(tx, project, &lease.agent)? else {
+        return Ok(Some(None));
+    };
+    let claimed_again = held
+        .iter()
+        .any(|other| other.agent == lease.agent && other.task != lease.task);
+    Ok((agent.is("current_task", &lease.task)? && !claimed_again).then_some(Some(agent)))
+}
+
+/// Whether a transfer of an owned task is proven (R41, "Proven assignment
+/// transfer exception"): the lease is of this lineage, the task is on the run's
+/// attempt, and the assignee names exactly one agent, by ID or by name, that is
+/// not the original. The engine's `proven_transfer`, in
 /// `orchestrator/lifecycle_v2/finish.rs`, reads the assignee the same way.
 fn proven_transfer(
     tx: &Transaction<'_>,
     project: &str,
     lease: &Lease,
-    held: &[Lease],
     run: &Stored,
     task: &Stored,
-) -> Result<Option<Stored>> {
+) -> Result<bool> {
     let Some(assignee) = task
         .detail
         .get("assignee")
         .and_then(Value::as_str)
         .filter(|assignee| !assignee.is_empty() && *assignee != lease.agent)
     else {
-        return Ok(None);
+        return Ok(false);
     };
     let attempt = task.detail.get("attempts");
     if attempt.is_none()
         || attempt != run.detail.get("attempt")
-        || held.iter().filter(|held| held.agent == lease.agent).count() != 1
         || lease.lineage != leases::lineage(tx)?
     {
-        return Ok(None);
+        return Ok(false);
     }
     // Two rows are enough to tell one agent from several.
     let named = tx
@@ -439,13 +442,7 @@ fn proven_transfer(
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !matches!(named.as_slice(), [only] if *only != key(&lease.agent)) {
-        return Ok(None);
-    }
-    Ok(match Stored::agent(tx, project, &lease.agent)? {
-        Some(agent) if agent.is("current_task", &lease.task)? => Some(agent),
-        _ => None,
-    })
+    Ok(matches!(named.as_slice(), [only] if *only != key(&lease.agent)))
 }
 
 /// One task, agent or run as stored: its detail document, whose references to

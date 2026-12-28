@@ -1586,9 +1586,7 @@ enum Transfer {
     Freed,
     /// Not proven: cancelled, with its agent idle.
     Cancelled,
-    /// Not proven: cancelled, with its agent left as it is.
-    CancelledAgentKept,
-    /// The task is not in progress: only the run and the lease end.
+    /// The run does not own the task: only the run and the lease end.
     RunOnly,
     /// No lease: nothing is written.
     Untouched,
@@ -1620,7 +1618,7 @@ fn transfer_case(
             // The original agent's name.
             "alias" => Some("TestAgent".into()),
             "absent" => None,
-            "pair-absent" => Some("agt_test1".into()),
+            "pair-absent" | "busy-elsewhere" | "newer-claim-unmoved" => Some("agt_test1".into()),
             "unresolved" => Some("nobody".into()),
             _ => Some("replacement".into()),
         };
@@ -1638,17 +1636,31 @@ fn transfer_case(
             agent.current_task = None;
             u.update(Entity::Agent(agent), row.revision)?;
         }
-        if case == "newer-claim" {
+        if case == "busy-elsewhere" {
+            let row = u.get(EntityKind::Agent, "agt_test1")?.expect("the agent");
+            let Entity::Agent(mut agent) = row.entity else {
+                panic!("expected agent");
+            };
+            agent.current_task = Some("tsk_elsewhere".into());
+            u.update(Entity::Agent(agent), row.revision)?;
+        }
+        if case.starts_with("newer-claim") {
             // The port grants one lease to an agent, so the old one stands
             // aside while the newer claim is made.
             let old = u.get_lease("tsk_test1")?.expect("the lease");
             u.release_lease(&old.task, &old.lineage, old.epoch)?;
             let mut newer = leased_task(TaskStatus::InProgress);
-            newer.id = "tsk_newer".into();
+            // Leases are read in task order, so both sides of `tsk_test1`.
+            newer.id = if case.ends_with("-later") {
+                "tsk_zlater".into()
+            } else {
+                "tsk_newer".into()
+            };
+            let task = newer.id.clone();
             u.create(Entity::Task(Box::new(newer)))?;
             let mut run = make_run();
             run.id = "run_newer".into();
-            run.task_id = "tsk_newer".into();
+            run.task_id = task;
             let claimed = u.allocate_claimed_run(run, 0)?;
             assert!(matches!(claimed, ClaimedRunOutcome::Granted { .. }));
         }
@@ -1665,8 +1677,9 @@ const BYSTANDERS: &str = "SELECT
     || '|' || (SELECT count(*) FROM results)
     || '|' || (SELECT count(*) FROM intents)";
 
-/// R41's D1 exception on a restored lease. Only a proven transfer frees the task
-/// and keeps its retry row. Without that proof the closure is what it was.
+/// R100's closure by R41's ownership test and its D1 exception. Only a proven
+/// transfer frees the task and keeps its retry row, an owned task without that
+/// proof is cancelled, and a task the run does not own is left as it is.
 #[tokio::test]
 async fn d1_restore_frees_only_a_proven_transfer() {
     // A backup of damaged or unusual metadata that no port writes.
@@ -1678,28 +1691,31 @@ async fn d1_restore_frees_only_a_proven_transfer() {
         SELECT l.project_id,r.task_id,r.id,l.agent_id,l.worker_id,r.epoch,l.lineage,
             'offered',l.granted_at,l.renewed_at,l.expires_at
         FROM leases l JOIN runs r ON r.project_id=l.project_id AND r.id='run_test1'
-        WHERE l.project_id='p' AND l.task_id='tsk_newer';";
+        WHERE l.project_id='p' AND l.task_id<>'tsk_test1';";
     let at = iso_from_epoch_ms(NOW);
     for (case, damage, outcome) in [
         ("by-id", "", Transfer::Freed),
         ("by-name", "", Transfer::Freed),
-        ("alias", "", Transfer::CancelledAgentKept),
+        ("alias", "", Transfer::Cancelled),
         ("absent", "", Transfer::Cancelled),
-        ("unresolved", "", Transfer::CancelledAgentKept),
-        ("ambiguous", "", Transfer::CancelledAgentKept),
+        ("unresolved", "", Transfer::Cancelled),
+        ("ambiguous", "", Transfer::Cancelled),
         ("unleased", UNLEASED, Transfer::Untouched),
-        ("stale", STALE, Transfer::CancelledAgentKept),
-        ("newer-claim", NEWER_CLAIM, Transfer::CancelledAgentKept),
+        ("stale", STALE, Transfer::Cancelled),
+        ("newer-claim", NEWER_CLAIM, Transfer::RunOnly),
+        ("newer-claim-later", NEWER_CLAIM, Transfer::RunOnly),
+        ("newer-claim-unmoved", NEWER_CLAIM, Transfer::RunOnly),
         ("terminal", "", Transfer::RunOnly),
         ("cancelled", "", Transfer::RunOnly),
-        ("attempt-mismatch", "", Transfer::CancelledAgentKept),
-        ("pair-absent", "", Transfer::CancelledAgentKept),
-        ("reassigned-pair-absent", "", Transfer::CancelledAgentKept),
+        ("attempt-mismatch", "", Transfer::Cancelled),
+        ("pair-absent", "", Transfer::RunOnly),
+        ("reassigned-pair-absent", "", Transfer::RunOnly),
+        ("busy-elsewhere", "", Transfer::RunOnly),
     ] {
         let mut fixture = Fixture::adjusted("p", transfer_case(case)).await;
         fixture.tamper(damage);
         let backup = fixture.backup.join("orch.db");
-        if case == "newer-claim" {
+        if case.starts_with("newer-claim") {
             let count = "SELECT CAST(count(*) AS TEXT) FROM leases WHERE project_id='p'";
             assert_eq!(text(&backup, count), "2", "{case}: the newer lease");
         }
@@ -1716,7 +1732,7 @@ async fn d1_restore_frees_only_a_proven_transfer() {
         let project = &mut expected[0];
         let status = match outcome {
             Transfer::Freed => Some(TaskStatus::Todo),
-            Transfer::Cancelled | Transfer::CancelledAgentKept => Some(TaskStatus::Cancelled),
+            Transfer::Cancelled => Some(TaskStatus::Cancelled),
             Transfer::RunOnly | Transfer::Untouched => None,
         };
         if let Some(status) = status {
@@ -1756,5 +1772,40 @@ async fn d1_restore_frees_only_a_proven_transfer() {
             text(&backup, BYSTANDERS),
             "{case}: bystanders"
         );
+    }
+}
+
+/// R100: with no row for the leased agent nothing can show what it names, so a
+/// restore cancels the task and removes its retry row, whoever it is assigned
+/// to now.
+#[tokio::test]
+async fn a_leased_agent_without_a_row_keeps_the_cancellation() {
+    const PEER: &str = "
+        INSERT INTO restart_sessions(identity,lineage,previous)
+            SELECT lower(hex(randomblob(16))),value,NULL
+            FROM daemon_config WHERE key='lineage';
+        INSERT INTO restart_head(singleton,session)
+            SELECT 1,max(sequence) FROM restart_sessions;
+        INSERT INTO peer_reservations(project_id,task_id,agent_id,run_id,lineage,epoch,
+                expires_at,session,controller_id,alias,execution_key,state)
+            SELECT project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,
+                (SELECT session FROM restart_head),'controller','alias','key','uncertain'
+            FROM leases WHERE project_id='p';
+        DELETE FROM agents WHERE project_id='p' AND id='agt_test1';";
+    const LEFT: &str = "SELECT
+        (SELECT status FROM tasks WHERE project_id='p') || '/' ||
+        (SELECT count(*) FROM retry_queue WHERE project_id='p') || '/' ||
+        (SELECT count(*) FROM leases)";
+    for case in ["pair-absent", "by-id"] {
+        let mut fixture = Fixture::adjusted("p", transfer_case(case)).await;
+        fixture.tamper(PEER);
+        assert_eq!(
+            text(&fixture.backup.join("orch.db"), LEFT),
+            "in_progress/1/2",
+            "{case}: the backup"
+        );
+        let staged = fixture.run().expect(case);
+        let restored = fixture.root().join(&staged.directory).join("orch.db");
+        assert_eq!(text(&restored, LEFT), "cancelled/0/0", "{case}");
     }
 }

@@ -2133,8 +2133,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_peer_attempt_of_the_backup_ends_with_its_lease() {
-        // Assigned again after it was claimed: the task ends and keeps the new
-        // assignee, and the old agent is left as it is.
+        // Assigned again after it was claimed, to no agent that proves a
+        // transfer: the task ends and keeps the new assignee, and the old agent
+        // that still named it is idle.
         let mut fixture = Fixture::with(Some(Box::new(|u| {
             let record = u.get(EntityKind::Task, "tsk_test1")?.expect("the task");
             let Entity::Task(mut task) = record.entity else {
@@ -2147,7 +2148,7 @@ mod tests {
         .await;
         fixture.change_backup(RESERVED);
         fixture.restore(Consent::Flag).0.expect("a restore");
-        assert_eq!(fixture.read(STATES), "cancelled/cancelled/running/0/0/off");
+        assert_eq!(fixture.read(STATES), "cancelled/cancelled/idle/0/0/off");
         assert_eq!(
             fixture.read("SELECT state FROM peer_reservations"),
             "closed"
