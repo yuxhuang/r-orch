@@ -77,8 +77,7 @@ pub(super) fn continue_at(
     gate: Gate<'_>,
 ) -> std::result::Result<Option<Continued>, ContinueError> {
     let guard = StoppedGuard::acquire(data_dir)?;
-    let (data, marker) =
-        continue_held(guard, holder, &mut |_| Ok(()), &mut |_, step| gate(step))?;
+    let (data, marker) = continue_held(guard, holder, &mut |_| Ok(()), &mut |_, step| gate(step))?;
     Ok(marker.map(|marker| Continued { data, marker }))
 }
 

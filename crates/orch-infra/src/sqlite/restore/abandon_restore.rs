@@ -17,7 +17,7 @@
 use super::{
     Result, SqliteError, finish,
     layout::MemberState,
-    marker::{self, Direction, MEMBERS, Marker},
+    marker::{Direction, MEMBERS, Marker},
     recover::{self, Admitted, Boundary, Command, Route, admit, clear_at},
     swap::{self, Phase, move_member},
     sweep::open_backups,
@@ -68,9 +68,7 @@ pub(super) fn abandon_held(
     gate: &mut dyn FnMut(Boundary, Step<'_>) -> io::Result<()>,
 ) -> Result<(bool, DataDir)> {
     let data = guard.recover(holder).map_err(refused)?;
-    let done = abandon_locked(&data, judge, &mut |step| {
-        gate(Boundary::BeforeUnlink, step)
-    })?;
+    let done = abandon_locked(&data, judge, &mut |step| gate(Boundary::BeforeUnlink, step))?;
     if done {
         sync(data.root().as_fd(), &mut |step| {
             gate(Boundary::FinalSync, step)

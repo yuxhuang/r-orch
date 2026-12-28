@@ -1814,7 +1814,10 @@ mod tests {
                 let expected = if before_unlink {
                     "appeared or disappeared"
                 } else if sync_fails {
-                    assert!(message.contains("synthetic final sync failure"), "{message}");
+                    assert!(
+                        message.contains("synthetic final sync failure"),
+                        "{message}"
+                    );
                     "its removal may not be durable"
                 } else {
                     "1.0 was not kept out throughout"
