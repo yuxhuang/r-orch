@@ -1,0 +1,612 @@
+//! Inactive routing from a connection's authenticated record to joined handlers.
+//! Composition supplies the per-operation handle and daemon facts. This module
+//! neither opens a runtime nor keeps one in a session.
+
+use std::future::Future;
+use std::ops::ControlFlow;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
+
+use orch_core::ids::IdGenerator;
+use orch_core::store::attention::DiskSubject;
+use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
+use orch_engine::container::OperationBoundary;
+use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
+use orch_infra::sqlite::{ActiveClaim, AttachmentRead, WriteAttempt};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::frame::Part;
+use orch_proto::ops::Request;
+use orch_proto::ops::args::DispatchSetArgs;
+use orch_proto::ops::results::{DaemonStatus, DispatchState, DoctorReport, StopOutcome};
+use orch_proto::v3::request::RequestFrame3;
+use orch_proto::v3::response::OkFrame3;
+use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
+
+use super::joined_changes::{self, AdmittedChange, agent_changes, context, controls, maintenance};
+use super::joined_reads::AdmittedRead;
+use super::joined_reads::bootstrap::AdmittedBootstrap;
+use super::joined_reads::daemon_status::AdmittedDaemonStatus;
+use super::joined_reads::diagnostics::AdmittedDoctor;
+use super::joined_reads::status::AdmittedStatus;
+use super::read_catalog_reply;
+use super::session::{Authenticated, Served, enter};
+use super::{OpContext, Subject};
+use crate::hub::Hub;
+use crate::ops::Observations;
+use crate::ops::protocol3::{Executed, change_reply};
+use crate::ops::read_reply::ReadReply;
+use crate::ops::state_projection::DaemonProcess;
+use crate::session::request_context;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Read,
+    TeamPage,
+    Events,
+    Attachment,
+    Status,
+    Bootstrap,
+    DaemonStatus,
+    Doctor,
+    EmbeddedCatalogue,
+    Change(Change),
+    SessionControl,
+    DispatchSet,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Context,
+    Settings,
+    Onboarding,
+    TaskCreate,
+    TaskEdit,
+    TaskCancel,
+    Agent,
+    AgentStop,
+    Goal,
+    Message,
+    Team,
+    ExpireContext,
+}
+
+// This match is deliberately exhaustive over the wire catalogue. Unsupported
+// operations must be named here, including ones that currently use file state.
+fn route(request: &Request) -> Result<Route, &'static str> {
+    use Request as R;
+    match request {
+        R::ContextGet(_)
+        | R::ContextList(_)
+        | R::TaskList(_)
+        | R::TaskGet(_)
+        | R::TaskDefinitionGet(_)
+        | R::AgentList(_)
+        | R::AgentGet(_)
+        | R::AgentDefinitionGet(_)
+        | R::GoalList(_)
+        | R::GoalGet(_)
+        | R::GoalTasks(_)
+        | R::GoalProgress(_)
+        | R::MessageList(_)
+        | R::MessageInbox(_)
+        | R::TeamGet(_)
+        | R::TeamForAgent(_)
+        | R::RunList(_)
+        | R::RunGet(_)
+        | R::RunHistory(_)
+        | R::RunTimings(_)
+        | R::ConfigGet(_)
+        | R::ConfigDefinitionGet(_)
+        | R::ConfigPromptModeGet(_) => Ok(Route::Read),
+        R::TeamList(_) => Ok(Route::TeamPage),
+        R::RunEvents(_) | R::RunEventsTail(_) => Ok(Route::Events),
+        R::TaskAttachmentRead(_) => Ok(Route::Attachment),
+        R::StateGet(_) | R::StatusGet(_) => Ok(Route::Status),
+        R::UiBootstrap(_) => Ok(Route::Bootstrap),
+        R::DaemonStatus(_) => Ok(Route::DaemonStatus),
+        R::DoctorRun(_) => Ok(Route::Doctor),
+        R::ContextSet(_) | R::ContextDelete(_) => Ok(Route::Change(Change::Context)),
+        R::ConfigSet(_)
+        | R::ConfigDefinitionApply(_)
+        | R::ConfigPromptModeSet(_)
+        | R::ConfigPromptModeToggle(_) => Ok(Route::Change(Change::Settings)),
+        R::StateCompleteOnboarding(_) => Ok(Route::Change(Change::Onboarding)),
+        R::TaskCreate(_) => Ok(Route::Change(Change::TaskCreate)),
+        R::TaskAssign(_)
+        | R::TaskApprove(_)
+        | R::TaskReviewComplete(_)
+        | R::TaskReject(_)
+        | R::TaskRetry(_)
+        | R::TaskDelete(_)
+        | R::TaskUpdateFields(_)
+        | R::TaskDefinitionApply(_) => Ok(Route::Change(Change::TaskEdit)),
+        R::TaskCancel(_) => Ok(Route::Change(Change::TaskCancel)),
+        R::AgentCreate(_)
+        | R::AgentUpdateFields(_)
+        | R::AgentDefinitionApply(_)
+        | R::AgentRemove(_)
+        | R::AgentEnable(_)
+        | R::AgentDisable(_)
+        | R::AgentAutonomous(_) => Ok(Route::Change(Change::Agent)),
+        R::AgentStop(_) => Ok(Route::Change(Change::AgentStop)),
+        R::GoalCreate(_) | R::GoalUpdate(_) | R::GoalStatus(_) | R::GoalDelete(_) => {
+            Ok(Route::Change(Change::Goal))
+        }
+        R::MessageSend(_) | R::MessageBroadcast(_) | R::MessageMarkRead(_) => {
+            Ok(Route::Change(Change::Message))
+        }
+        R::TeamCreate(_)
+        | R::TeamJoin(_)
+        | R::TeamLeave(_)
+        | R::TeamAddTask(_)
+        | R::TeamRemoveTask(_)
+        | R::TeamSetLead(_)
+        | R::TeamDisband(_) => Ok(Route::Change(Change::Team)),
+        R::MaintenanceExpireContext(_) => Ok(Route::Change(Change::ExpireContext)),
+        R::Subscribe(_) | R::Unsubscribe(_) | R::RequestCancel(_) => Ok(Route::SessionControl),
+        R::DispatchSet(_) => Ok(Route::DispatchSet),
+        R::DaemonStop(_) => Ok(Route::Stop),
+        R::DispatchTick(_)
+        | R::DispatchRunTask(_)
+        | R::DispatchRunAll(_)
+        | R::DispatchUntilTerminal(_) => Err("joined launch operations are deferred to 7.7"),
+
+        R::LogsFollow(_) => Err("joined log observation and disconnect are not composed"),
+        R::AttachmentStageImage(_)
+        | R::TransferBegin(_)
+        | R::TransferChunk(_)
+        | R::TransferFinish(_) => Err("joined staging and transfer custody are not composed"),
+        R::RemoteAdd(_)
+        | R::RemoteRemove(_)
+        | R::RemoteList(_)
+        | R::RemoteStatus(_)
+        | R::RemoteListen(_) => Err("joined peer transport is not composed"),
+        R::ConfigGlobalGet(_)
+        | R::ConfigGlobalShow(_)
+        | R::ConfigGlobalSet(_)
+        | R::UiPreferencesPatch(_) => Err("joined host settings are not composed"),
+        R::CatalogAgents(_) | R::CatalogTemplates(_) | R::OrgList(_) | R::UpdateCheck(_) => {
+            Ok(Route::EmbeddedCatalogue)
+        }
+        R::ModelsCatalog(_)
+        | R::OrgTemplateList(_)
+        | R::OrgTemplateShow(_)
+        | R::OrgTemplateDefinitionGet(_)
+        | R::OrgTemplateAgentList(_)
+        | R::OrgTemplateAgentDefinitionGet(_)
+        | R::OrgDeploy(_)
+        | R::OrgTemplateInit(_)
+        | R::OrgTemplateDefinitionApply(_)
+        | R::OrgTemplateAgentAdd(_)
+        | R::OrgTemplateAgentDefinitionApply(_)
+        | R::OrgTemplateAgentDelete(_) => {
+            Err("joined catalogue and host operations are not composed")
+        }
+    }
+}
+
+fn admit_route(
+    served: &Served<'_>,
+    connection: &OpContext,
+    authenticated: Option<&Authenticated>,
+    request: &RequestFrame3,
+) -> Result<Route, ErrorBody> {
+    enter(
+        served,
+        connection,
+        authenticated,
+        Subject::Request(&request.req),
+        |_| route(&request.req),
+    )?
+    .map_err(|reason| unavailable(request.req.name(), reason))
+}
+
+fn unavailable(operation: &str, reason: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::General,
+        &format!("{operation} is not available: {reason}"),
+        Execution::NotExecuted,
+    )
+}
+
+/// Operations supplied by the engine's non-owning handle. A response future
+/// has no borrow of the handle. Each operation must check admission and hand
+/// accepted work to the engine's stop/drain owner.
+pub(super) trait Runtime: Sync {
+    fn read<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static;
+
+    fn read_active<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot, Vec<ActiveClaim>) -> SnapshotWork<'s, T>
+            + Send
+            + 'static;
+
+    fn team_page<T, P>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        prepare: P,
+    ) -> impl Future<Output = Result<(T, OwnedSemaphorePermit), NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static;
+
+    fn events(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static;
+    fn attachment(
+        &self,
+        caller: Caller,
+        task: String,
+        name: String,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + 'static;
+    fn saved_dispatch(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static;
+    fn admit_health_read(&self, caller: &Caller) -> Result<(), NativeReadError>;
+    fn health(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<Value, NativeReadError>> + Send + 'static;
+    fn write(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static;
+    fn cancel_task(
+        &self,
+        caller: Caller,
+        request: CancelTask,
+    ) -> impl Future<Output = Result<TaskCancelled, NativeReadError>> + Send + 'static;
+    fn stop_agent(
+        &self,
+        caller: Caller,
+        agent: String,
+        work: WriteWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static;
+    fn expire_context(
+        &self,
+        caller: Caller,
+        now: String,
+    ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static;
+}
+
+/// Process and session facts owned by the daemon, separately from storage.
+pub(super) trait Host: Sync {
+    fn process(&self) -> DaemonProcess;
+    fn status(&self) -> DaemonStatus;
+    fn dispatch_live(&self) -> bool;
+    fn global_config(
+        &self,
+    ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
+    fn doctor(&self) -> impl Future<Output = DoctorReport> + Send;
+    fn sample_disk(
+        &self,
+        subject: DiskSubject,
+    ) -> impl Future<Output = Result<FilesystemSpace, StoreError>> + Send;
+    fn task_ids(&self) -> Arc<dyn IdGenerator>;
+    /// The composer owns saved-state settlement and live dispatch admission.
+    fn set_dispatch(
+        &self,
+        setting: &DispatchSetArgs,
+    ) -> impl Future<Output = Result<DispatchState, ErrorBody>> + Send;
+    /// The composer owns Stop through the actual shutdown outcome.
+    fn stop(&self) -> impl Future<Output = Result<StopOutcome, ErrorBody>> + Send;
+}
+
+#[derive(Debug)]
+pub(super) enum Reply {
+    Read(ReadReply),
+    Change(Vec<u8>),
+}
+
+/// Bound once by the connection owner. Both the request router and its
+/// connection controls receive the same authenticated session record.
+pub(super) struct Connection<'a> {
+    base: &'a OpContext,
+    authenticated: Authenticated,
+    controls: controls::SessionControls<'a>,
+    instance: &'a str,
+}
+
+impl<'a> Connection<'a> {
+    pub(super) fn bind(
+        base: &'a OpContext,
+        authenticated: Authenticated,
+        hub: &'a Hub,
+        observations: &'a Mutex<Observations>,
+        next_subscription: &'a AtomicU64,
+        instance: &'a str,
+    ) -> Result<Self, ErrorBody> {
+        let controls = controls::SessionControls::new(
+            base,
+            authenticated.clone(),
+            hub,
+            observations,
+            next_subscription,
+        )?;
+        Ok(Self {
+            base,
+            authenticated,
+            controls,
+            instance,
+        })
+    }
+
+    /// Prepare the observation context before the transport schedules the
+    /// request. The cancellation registry must register this exact flag.
+    pub(super) fn call<'b>(
+        &'b self,
+        served: Served<'b>,
+        boundary: &'b Arc<OperationBoundary>,
+        request: RequestFrame3,
+        parts: Option<mpsc::Sender<Part>>,
+    ) -> Call<'b> {
+        let context = request_context(self.base, request.id, &request.req, parts);
+        Call {
+            connection: self,
+            served,
+            boundary,
+            request,
+            context,
+        }
+    }
+}
+
+pub(super) struct Call<'a> {
+    connection: &'a Connection<'a>,
+    served: Served<'a>,
+    boundary: &'a Arc<OperationBoundary>,
+    request: RequestFrame3,
+    context: OpContext,
+}
+
+impl Call<'_> {
+    pub(super) fn context(&self) -> &OpContext {
+        &self.context
+    }
+
+    pub(super) async fn run(
+        &self,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<Reply, ErrorBody> {
+        let request = &self.request;
+        let ctx = self.context();
+        let route = admit_route(
+            &self.served,
+            ctx,
+            Some(&self.connection.authenticated),
+            request,
+        )?;
+        let commit = self.boundary.current_commit_seq();
+        let read = || {
+            AdmittedRead::admit(
+                &self.served,
+                ctx,
+                Some(&self.connection.authenticated),
+                request,
+                commit,
+            )
+        };
+        let snapshot = |caller, work| runtime.read(caller, work);
+        let health = |caller| runtime.health(caller);
+        let reply = match route {
+            Route::Read => read()?.run(snapshot).await,
+            Route::TeamPage => {
+                read()?
+                    .run_team_list(|caller, page, prepare| runtime.team_page(caller, page, prepare))
+                    .await
+            }
+            Route::Events => {
+                read()?
+                    .run_events(|caller, run, last, bound| runtime.events(caller, run, last, bound))
+                    .await
+            }
+            Route::Attachment => {
+                read()?
+                    .run_attachment(|caller, task, name| runtime.attachment(caller, task, name))
+                    .await
+            }
+            Route::Status => {
+                AdmittedStatus::admit(
+                    &self.served,
+                    ctx,
+                    Some(&self.connection.authenticated),
+                    request,
+                    commit,
+                )?
+                .run_with_health(
+                    host.process(),
+                    |caller, work| runtime.read_active(caller, work),
+                    health,
+                )
+                .await
+            }
+            Route::Bootstrap => {
+                AdmittedBootstrap::admit(
+                    &self.served,
+                    ctx,
+                    Some(&self.connection.authenticated),
+                    request,
+                    commit,
+                )?
+                .run(
+                    |caller, work| runtime.read(caller, work),
+                    |caller| runtime.saved_dispatch(caller),
+                    || host.global_config(),
+                    || host.dispatch_live(),
+                )
+                .await
+            }
+            Route::DaemonStatus => {
+                AdmittedDaemonStatus::admit(
+                    &self.served,
+                    ctx,
+                    Some(&self.connection.authenticated),
+                    request,
+                    commit,
+                )?
+                .run(
+                    host.status(),
+                    host.process(),
+                    |caller, work| runtime.read_active(caller, work),
+                    |caller| runtime.saved_dispatch(caller),
+                    || host.dispatch_live(),
+                    health,
+                )
+                .await
+            }
+            Route::EmbeddedCatalogue => {
+                read_catalog_reply::read(
+                    &self.served,
+                    ctx,
+                    Some(&self.connection.authenticated),
+                    request,
+                    commit,
+                )
+                .await
+            }
+            Route::Doctor => {
+                AdmittedDoctor::admit(
+                    &self.served,
+                    ctx,
+                    Some(&self.connection.authenticated),
+                    request,
+                    commit,
+                )?
+                .run(
+                    |caller| runtime.admit_health_read(caller),
+                    || host.doctor(),
+                    health,
+                )
+                .await
+            }
+            Route::Change(change) => {
+                let settled = controls::with_write_hints(
+                    self.boundary,
+                    self.change(ctx, request, runtime, host, change),
+                )
+                .await;
+                return Ok(Reply::Change(change_reply(
+                    request,
+                    settled.value,
+                    settled.commit_seq,
+                )));
+            }
+            Route::SessionControl => {
+                let body = self.connection.controls.call(
+                    &self.served,
+                    request.req.clone(),
+                    self.connection.instance,
+                    commit,
+                )?;
+                ReadReply::new(OkFrame3::applied(request.id, body, commit), || {
+                    request.req.name().to_owned()
+                })
+            }
+            Route::DispatchSet => {
+                let Request::DispatchSet(args) = &request.req else {
+                    unreachable!("only dispatch.set selects the switch route");
+                };
+                let body = crate::ops::encode(host.set_dispatch(args).await?)?;
+                ReadReply::new(
+                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                    || request.req.name().to_owned(),
+                )
+            }
+            Route::Stop => {
+                let body = crate::ops::encode(host.stop().await?)?;
+                ReadReply::new(
+                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                    || request.req.name().to_owned(),
+                )
+            }
+        };
+        reply.map(Reply::Read)
+    }
+
+    async fn change(
+        &self,
+        ctx: &OpContext,
+        request: &RequestFrame3,
+        runtime: &impl Runtime,
+        host: &impl Host,
+        change: Change,
+    ) -> Result<Executed, ErrorBody> {
+        let (served, auth) = (&self.served, Some(&self.connection.authenticated));
+        let admit = || AdmittedChange::admit(served, ctx, auth, request);
+        let write = |caller, work| runtime.write(caller, work);
+        let sample = async |subject| host.sample_disk(subject).await;
+        let result = match change {
+            Change::Context => {
+                return context::change_context(served, ctx, auth, request, write).await;
+            }
+            Change::Settings => {
+                return joined_changes::settings::change_settings(
+                    served, ctx, auth, request, write,
+                )
+                .await;
+            }
+            Change::Onboarding => return admit()?.run_complete_onboarding(write).await,
+            Change::TaskCreate => {
+                admit()?
+                    .run_local_task_create(host.task_ids(), sample, write)
+                    .await
+            }
+            Change::TaskEdit => admit()?.run_local_task_edit(write).await,
+            Change::TaskCancel => {
+                admit()?
+                    .run_task_cancel(|caller, order| runtime.cancel_task(caller, order))
+                    .await
+            }
+            Change::Agent => return agent_changes::run(served, ctx, auth, request, write).await,
+            Change::AgentStop => {
+                return admit()?
+                    .run_agent_stop(|caller, agent, work| runtime.stop_agent(caller, agent, work))
+                    .await;
+            }
+            Change::Goal => admit()?.run_goal_change(sample, write).await,
+            Change::Message => admit()?.run_message_change(write).await,
+            Change::Team => admit()?.run_team_change(write).await,
+            Change::ExpireContext => {
+                return maintenance::expire_context(served, ctx, auth, request, |caller, now| {
+                    runtime.expire_context(caller, now)
+                })
+                .await;
+            }
+        };
+        result?.ok_or_else(|| {
+            unavailable(
+                request.req.name(),
+                "this request shape has no joined handler",
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

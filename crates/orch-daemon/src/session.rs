@@ -30,7 +30,7 @@ use orch_proto::handshake::{
     RejectCode, Session, StopState, Welcome,
 };
 use orch_proto::ndjson::{self, CodecError, FrameReader};
-use orch_proto::ops::{CATALOGUE, OpClass, Request};
+use orch_proto::ops::{CATALOGUE, Request};
 use orch_proto::path::WirePath;
 use orch_proto::v3::response::ErrFrame3;
 use serde::Serialize;
@@ -832,6 +832,16 @@ async fn write_loop_inner<W: AsyncWrite + Unpin>(
     let _ = write.shutdown().await;
 }
 
+/// Derive per-request attribution and observation state from the accepted session.
+pub(crate) fn request_context(
+    base: &OpContext,
+    id: RequestId,
+    request: &Request,
+    parts: Option<mpsc::Sender<Part>>,
+) -> OpContext {
+    base.for_request(id, request.class(), parts)
+}
+
 fn run_request(
     handler: ServiceHandler,
     base: OpContext,
@@ -841,10 +851,9 @@ fn run_request(
 ) -> impl Future<Output = ()> + Send + 'static {
     let RequestFrame { id, req } = frame;
     let name = req.name();
-    let class: OpClass = req.class();
     let started = Instant::now();
     let (parts, mut part_rx) = mpsc::channel::<Part>(16);
-    let ctx = base.for_request(id, class, Some(parts));
+    let ctx = request_context(&base, id, &req, Some(parts));
     // Construct execution synchronously, before inflight.spawn can race with
     // disconnect. The handler registers observation when this future is made.
     let execution = handler.execute_request(&ctx, req);
