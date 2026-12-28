@@ -20,7 +20,7 @@ use super::{
     },
     DATABASE, FullManifest, MANIFEST, Row, admission, refused,
 };
-use crate::blob::BlobHash;
+use crate::{blob::BlobHash, sqlite::migrations::DiskSpace};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -113,7 +113,14 @@ fn read_then(
         next,
     } = open(dir, name, available_bytes, filesystem_bytes)?;
     drop(bytes);
-    walk(&file, next, opened.len(), owed(&manifest)?, |_, _| Ok(None))?;
+    walk(
+        &file,
+        next,
+        opened.len(),
+        owed(&manifest)?,
+        |_, _| Ok(None),
+        |_| Ok(()),
+    )?;
 
     before_recheck();
     check_unchanged(&file, &opened)?;
@@ -126,7 +133,7 @@ fn read_then(
 }
 
 /// An archive held open, its manifest admitted and no payload read.
-struct Admitted {
+pub(crate) struct Admitted {
     file: File,
     /// As the file was when it was opened.
     opened: Metadata,
@@ -137,6 +144,21 @@ struct Admitted {
     manifest_digest: BlobHash,
     /// Offset of the header after the manifest.
     next: u64,
+}
+
+/// Admit the held archive's manifest and space before creating any scratch.
+pub(crate) fn admit(
+    dir: &ConfinedDir,
+    name: &OsStr,
+    space: DiskSpace,
+) -> Result<Admitted, DataDirError> {
+    let admitted = open(dir, name, space.available, space.total)?;
+    for row in &admitted.manifest.files {
+        if row.name != DATABASE && row.name[19..] != row.sha256 {
+            return Err(refused("a blob is stated under another hash"));
+        }
+    }
+    Ok(admitted)
 }
 
 fn open(
@@ -217,8 +239,21 @@ fn read_staged(file: &File, expected_digest: BlobHash) -> Result<(), DataDirErro
             "the staged archive manifest differs from the backup manifest",
         ));
     }
-    walk(&file, next, opened.len(), owed(&manifest)?, |_, _| Ok(None))?;
+    walk(
+        &file,
+        next,
+        opened.len(),
+        owed(&manifest)?,
+        |_, _| Ok(None),
+        |_| Ok(()),
+    )?;
     check_unchanged(&file, &opened)
+}
+
+enum WalkPoint {
+    Header,
+    Member,
+    PayloadWindow(u64),
 }
 
 /// Read every member from `at` to the end of the archive, and hold the members
@@ -231,9 +266,14 @@ fn walk(
     length: u64,
     mut owed: BTreeMap<&str, Option<&Row>>,
     mut output: impl FnMut(&str, Option<&Row>) -> Result<Option<File>, DataDirError>,
+    mut progress: impl FnMut(WalkPoint) -> Result<(), DataDirError>,
 ) -> Result<(), DataDirError> {
     let mut buffer = vec![0; COPY];
-    while let Some(found) = member(file, at, length)? {
+    loop {
+        progress(WalkPoint::Header)?;
+        let Some(found) = member(file, at, length)? else {
+            break;
+        };
         let (name, row) = owed.remove_entry(found.name.as_str()).ok_or_else(|| {
             refused("the packed archive holds an entry the manifest does not owe, or one twice")
         })?;
@@ -243,8 +283,11 @@ fn walk(
                 output(name, None)?;
             }
             Some(row) if found.kind == FILE => {
+                progress(WalkPoint::Member)?;
                 let into = output(name, Some(row))?;
-                verify_payload(file, &found, row, length, &mut buffer, into)?;
+                verify_payload(file, &found, row, length, &mut buffer, into, |done| {
+                    progress(WalkPoint::PayloadWindow(done))
+                })?;
             }
             _ => return Err(wrong_kind()),
         }
@@ -295,6 +338,7 @@ fn verify_payload(
     length: u64,
     buffer: &mut [u8],
     mut output: Option<File>,
+    mut progress: impl FnMut(u64) -> Result<(), DataDirError>,
 ) -> Result<(), DataDirError> {
     let differs = || {
         // The name is the layout's: admission accepted it.
@@ -319,6 +363,7 @@ fn verify_payload(
         }
         digest.update(&buffer[..step]);
         done += step as u64;
+        progress(done)?;
     }
     if BlobHash::from_digest(digest.finalize().into()).to_string() != row.sha256 {
         return Err(differs());

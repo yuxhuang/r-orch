@@ -84,6 +84,12 @@ impl StoppedGuard {
         })
     }
 
+    /// Borrow the data directory while this guard holds its stopped lock.
+    pub(crate) fn root(&self) -> Result<&ConfinedDir, DataDirError> {
+        check_lock_identity(&self.path, &self.root, &self.lock)?;
+        Ok(&self.root)
+    }
+
     /// Publish only after fast refusals, using the same locked description.
     /// I/O errors during publication can leave an incomplete holder record.
     pub(crate) fn admit(
