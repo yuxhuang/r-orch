@@ -19,7 +19,7 @@
 //! spool, metadata/liveness publication for a native daemon, cancellation.
 //! A claim that cannot send leaves its reservation held, and nothing submits
 //! it again.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use orch_core::{
     clock::Clock,
@@ -42,6 +42,7 @@ use super::{
 mod drain;
 
 use crate::{
+    joined_controls::{Acceptance, Effect, Launch, Start},
     orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
     peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
 };
@@ -209,6 +210,17 @@ impl Outbound {
     }
 
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Dispatched> {
+        self.dispatch_controlled(request, None).await
+    }
+
+    /// [`Self::dispatch`] under the start controls of one launch request and
+    /// the transport's ordered acceptance. Nothing in production passes them.
+    /// A refused admission answers [`Dispatched::Blocked`] and writes nothing.
+    pub(crate) async fn dispatch_controlled(
+        &self,
+        request: Request,
+        controls: Option<(Arc<Launch>, Arc<dyn Acceptance>)>,
+    ) -> Result<Dispatched> {
         start::dispatcher(&self.caller)?;
         let hash = request_hash(&request)?;
         let gate = match enter(
@@ -227,7 +239,12 @@ impl Outbound {
         .await?
         {
             Entry::Admitted(gate) => gate,
-            Entry::Replay(receipt) => return Ok(Dispatched::Replay(receipt)),
+            Entry::Replay(receipt) => {
+                if let (Some((launch, _)), Some(run)) = (&controls, &receipt) {
+                    launch.observe(run.clone());
+                }
+                return Ok(Dispatched::Replay(receipt));
+            }
             Entry::Blocked(reason) => return Ok(Dispatched::Blocked(reason)),
         };
         // Taken under the claim gate, so a queued dispatch holds no place.
@@ -357,12 +374,20 @@ impl Outbound {
             controller,
             alias: remote_alias.clone(),
         };
+        let controlled = controls.map(|(launch, acceptance)| {
+            Arc::new(runtime::Gate {
+                launch,
+                acceptance,
+                exhausted: Mutex::new(None),
+            })
+        });
         let job = self
             .peer
-            .claim(
+            .claim_gated(
                 submit,
                 instance,
                 Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
+                controlled.clone(),
             )
             .map_err(peer)?;
         // The peer phase is already retained. Hand off the gate and the drain
@@ -388,14 +413,38 @@ impl Outbound {
                     Err(StartError::RequestKeyConflict.into())
                 }
                 Ok(Phase::Claimed(Claimed::Exhausted(row))) => {
-                    let notices = permanent_failure::exhausted(
+                    // The exhaustion is a further durable write of a gated
+                    // start: it passes final admission again, on its own seat.
+                    let mut seat = controlled.and_then(|gate| {
+                        gate.exhausted
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    });
+                    if let Some(Err(refusal)) = seat.as_mut().map(Start::admit_next) {
+                        if let Some(seat) = seat {
+                            seat.end_held();
+                        }
+                        return blocked(Blocked::Controls(refusal));
+                    }
+                    let written = permanent_failure::exhausted(
                         storage.as_ref(),
                         caller,
                         row.clone(),
                         "retry budget exhausted".into(),
                         clock.now_ms(),
                     )
-                    .await?;
+                    .await;
+                    if let Some(seat) = seat {
+                        match &written {
+                            Ok(_) => {
+                                seat.settle(Effect::CommittedNoRun);
+                                seat.end(false);
+                            }
+                            Err(error) => seat.fail(error),
+                        }
+                    }
+                    let notices = written?;
                     let affected = notices
                         .iter()
                         .filter(|event| {
@@ -412,6 +461,10 @@ impl Outbound {
                 }
                 // The link refused its pin before anything committed.
                 Ok(Phase::Claimed(Claimed::LinkRefused(_))) => blocked(Blocked::Remote),
+                // Final admission refused the claim: nothing was written.
+                Ok(Phase::Claimed(Claimed::Controlled(refusal))) => {
+                    blocked(Blocked::Controls(*refusal))
+                }
                 // The transport would not carry the request: nothing committed.
                 Ok(Phase::Claimed(Claimed::Unsendable(reason))) => {
                     Ok(Dispatched::Unsendable(reason.clone()))
