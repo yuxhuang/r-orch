@@ -750,8 +750,8 @@ impl NativeRuntime {
         .and_then(Self::served)
     }
 
-    /// The served form of a composed runtime: its local dispatch asks the
-    /// saved dispatch state (R44).
+    /// The served form of a composed runtime: its dispatch, local and remote,
+    /// asks the saved dispatch state (R44).
     fn served(inner: Inactive) -> Result<Self> {
         let switch =
             saved_dispatch::bind(&inner.storage, inner.caller.clone()).map_err(store_error)?;
@@ -1334,8 +1334,10 @@ impl NativeRuntime {
     /// response; shutdown still drains the admitted job.
     ///
     /// A served runtime does not start it while dispatch is off (R44): the job
-    /// answers blocked, `switched_off` or `switch_unreadable`, and nothing is
-    /// written. A stored receipt replays whatever the state.
+    /// answers blocked, `switched_off` or `switch_unreadable`, and this start
+    /// claims and writes nothing, though finishes parked by earlier runs may
+    /// settle on its way. A stored receipt replays whatever the state, also one
+    /// committed while this start waited for the claim gate.
     pub async fn dispatch(
         &self,
         request: NativeDispatch,
@@ -1368,6 +1370,14 @@ impl NativeRuntime {
     /// reservation kept for recovery and never resent. An error, or an outcome
     /// the caller never received, says nothing about whether a claim exists:
     /// replay the key.
+    ///
+    /// A served runtime claims and sends nothing for this request while
+    /// dispatch is off (R44): it answers blocked, `switched_off` or
+    /// `switch_unreadable`, though finishes parked by earlier runs may settle
+    /// on its way. A stored receipt replays whatever the state, also one
+    /// committed while this request waited for the claim gate. Work another
+    /// controller sends here is not this entry: it is stored as before,
+    /// whatever the state.
     pub async fn dispatch_remote(
         &self,
         request: NativeRemoteDispatch,
@@ -2152,7 +2162,7 @@ mod tests {
             seams(root),
         )
         .await
-        .unwrap();
+        .expect("an inactive runtime over the invented project");
         // Dispatch on: a new database has no saved state, which is off (R44).
         runtime
             .inner
@@ -5000,6 +5010,680 @@ mod seal_tests {
         assert!(provider.reserve().await.try_admit());
         work.seal();
         assert!(!provider.reserve().await.try_admit());
+    }
+}
+
+/// The served remote entry under the saved dispatch state (R44): a real
+/// inactive owner over an invented project, the real directory files and a
+/// scripted link in place of a socket. These dispatch, so only hosted CI runs
+/// them.
+#[cfg(test)]
+mod remote_entry {
+    use super::*;
+    use crate::{
+        joined_controls::{Acceptance, Accepted, Book, Controls, Launch, Origin, Row},
+        orchestrator::lifecycle_v2::outbound::{
+            Dispatched, Request,
+            tests::{ALIAS, Link, REMOTE, full},
+        },
+    };
+    use orch_core::{
+        remote::RemoteSubmit,
+        store::{Entity, EntityKind, Lane, StorageExt},
+    };
+    use orch_domain::{RemoteConfig, RemoteStatus, TaskStatus, WorkspaceMode};
+    use orch_infra::storage::remote::FileRemoteStore;
+
+    const TASK: &str = "tsk_remote";
+
+    fn owner() -> Caller {
+        Caller {
+            project: "synthetic-remote-entry".into(),
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+        }
+    }
+
+    /// The scripted link as the transport's ordered acceptance.
+    struct Accepts(Arc<Link>);
+    impl Acceptance for Accepts {
+        fn accept_original(&self, request: RemoteSubmit, permit: &dyn Fn() -> bool) -> Accepted {
+            let reason = if !permit() {
+                "not permitted".into()
+            } else {
+                match self.0.submit_original(request.clone()) {
+                    Ok(handle) => return Accepted::Accepted(handle),
+                    Err(error) => error.to_string(),
+                }
+            };
+            Accepted::Returned {
+                request: Box::new(request),
+                reason,
+            }
+        }
+        fn discard_unsent(&self, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    struct Served {
+        /// Dropping the publisher withdraws the health lease, and the remote
+        /// then reads as offline.
+        _publisher: FileRemoteStore,
+        _root: tempfile::TempDir,
+        runtime: NativeRuntime,
+        link: Arc<Link>,
+    }
+
+    async fn served() -> Served {
+        let root = tempfile::tempdir().expect("an invented project");
+        let path = root.path();
+        std::fs::create_dir(path.join(".orchestry")).expect("the invented project");
+        let data = DataDir::acquire(&path.join("data"), &tests::holder())
+            .expect("the invented data directory");
+        let engine = build_with(
+            path.into(),
+            Arc::new(data),
+            owner(),
+            tests::image(path),
+            tests::environment(path),
+            tests::seams(path),
+            ElapsedSeam::default(),
+        )
+        .await
+        .expect("an inactive owner");
+        let link = Link::new(
+            engine.storage.clone(),
+            engine.peer.take_issuer().expect("the one issuer"),
+        );
+        engine.peer.prepare().await.expect("no earlier original");
+        engine
+            .peer
+            .install(link.clone(), link.clone(), Vec::new())
+            .expect("the scripted link");
+
+        let paths = Paths::new(path);
+        let directory = FileRemoteStore::new(paths.clone());
+        directory
+            .add(RemoteConfig {
+                alias: ALIAS.into(),
+                addr: "127.0.0.1:7690".into(),
+                added_at: "2026-12-28T00:00:00Z".into(),
+            })
+            .await
+            .expect("the remote is configured");
+        let mut agent = orch_core::test_support::make_agent();
+        agent.id = "w-agent".into();
+        agent.name = "WAgent".into();
+        agent.capabilities = vec!["linux".into()];
+        directory
+            .write_status(&RemoteStatus {
+                alias: ALIAS.into(),
+                addr: "127.0.0.1:7690".into(),
+                online: true,
+                last_seen: None,
+                last_error: None,
+                peer_name: Some("worker".into()),
+                instance_id: Some("worker-instance-1".into()),
+                os: Some("linux".into()),
+                agents: vec![agent],
+                peer_version: None,
+                link_state: orch_domain::LinkState::Online,
+                next_retry_at: None,
+                attempts: 0,
+            })
+            .await
+            .expect("the remote is advertised");
+        // A lock held by this live process stands in for the publisher.
+        tokio::fs::write(paths.lock_path(), std::process::id().to_string())
+            .await
+            .expect("the publisher reads as live");
+        Served {
+            _publisher: directory,
+            runtime: NativeRuntime::served(engine).expect("the served form"),
+            link,
+            _root: root,
+        }
+    }
+
+    impl Served {
+        async fn save(&self, on: bool) {
+            self.runtime
+                .inner
+                .storage
+                .saved_dispatch(owner())
+                .expect("the owner's switch")
+                .save(on)
+                .await
+                .expect("the state is saved");
+        }
+
+        async fn seed(&self, edit: impl FnOnce(&mut orch_domain::Task) + Send + 'static) {
+            self.runtime
+                .inner
+                .storage
+                .transaction(owner(), Lane::Entities, move |unit| {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = TASK.into();
+                    task.workspace_mode = Some(WorkspaceMode::Shared);
+                    edit(&mut task);
+                    unit.create(Entity::Task(Box::new(task))).map(|_| ())
+                })
+                .await
+                .expect("the task is seeded");
+        }
+
+        fn request(key: &str) -> Request {
+            Request {
+                task: TASK.into(),
+                agent: REMOTE.into(),
+                key: full(key),
+                explicit: false,
+            }
+        }
+
+        /// A request of the public entry, which carries no origin.
+        async fn automatic(&self, key: &str, explicit: bool) -> Dispatched {
+            let mut request = Self::request(key);
+            request.explicit = explicit;
+            self.runtime
+                .dispatch_remote(request)
+                .await
+                .expect("a decided request")
+        }
+
+        /// A request under launch controls that name `origin` and that read
+        /// the saved row as on, so only the route's own read can refuse it.
+        async fn launched(&self, key: &str, origin: Origin) -> Dispatched {
+            let started = std::time::Instant::now();
+            let controls = Arc::new(Controls::new(move || started));
+            controls.step(Book::activate);
+            let launch = Launch::open(controls, origin, Row::On).expect("a request id");
+            self.runtime
+                .inner
+                .outbound
+                .dispatch_controlled(
+                    Self::request(key),
+                    Some((Arc::new(launch), Arc::new(Accepts(self.link.clone())))),
+                )
+                .await
+                .expect("a decided request")
+        }
+
+        async fn task(&self) -> orch_core::store::Record {
+            self.runtime
+                .inner
+                .storage
+                .read(owner())
+                .await
+                .expect("a read")
+                .get(EntityKind::Task, TASK)
+                .await
+                .expect("a read")
+                .expect("the seeded task")
+        }
+
+        /// Nothing was given out: no pin or Submit, no lease, and the task row
+        /// stands as `before` had it.
+        async fn assert_nothing_given_out(&self, before: &orch_core::store::Record) {
+            assert_eq!(self.link.calls(), Vec::<String>::new());
+            assert_eq!(&self.task().await, before);
+            let view = self
+                .runtime
+                .inner
+                .storage
+                .read(owner())
+                .await
+                .expect("a read");
+            assert!(view.read_lease(TASK).await.expect("a read").is_none());
+        }
+
+        /// The public entry's answer to a request seen waiting for the claim
+        /// gate, with `meanwhile` done before the gate is given back. By then
+        /// the request has missed the stored receipt once.
+        async fn request_behind_gate(
+            &self,
+            key: &str,
+            meanwhile: impl std::future::Future<Output = ()>,
+        ) -> std::result::Result<Dispatched, NativeRemoteError> {
+            let gate = self.runtime.inner.lifecycle.hold_claim_gate().await;
+            let (pending, waiting) = tokio::sync::oneshot::channel();
+            let mut answer = Box::pin(Lifecycle::observing_gate_wait(
+                pending,
+                self.runtime.dispatch_remote(Self::request(key)),
+            ));
+            tokio::select! {
+                early = &mut answer => panic!("the request did not wait: {early:?}"),
+                seen = waiting => seen.expect("the request waits at the claim gate"),
+            }
+            meanwhile.await;
+            drop(gate);
+            answer.await
+        }
+    }
+
+    #[tokio::test]
+    async fn while_dispatch_is_off_only_the_owners_origin_sends() {
+        let served = served().await;
+        served.seed(|_| {}).await;
+        served.save(false).await;
+        let before = served.task().await;
+        // `explicit` selects task statuses and is no override. The second body
+        // is no conflict, so the first refusal stored no receipt.
+        for explicit in [false, true] {
+            let refused = served.automatic("off", explicit).await;
+            assert_eq!(refused, Dispatched::Blocked("switched_off"), "{explicit}");
+        }
+        // Controls that say nothing of an owner are no override either.
+        let refused = served.launched("off", Origin::Automatic).await;
+        assert_eq!(refused, Dispatched::Blocked("switched_off"));
+        served.assert_nothing_given_out(&before).await;
+
+        let owned = served.launched("off", Origin::Owner).await;
+        let Dispatched::Submitted { run, .. } = owned else {
+            panic!("{owned:?}")
+        };
+        assert_eq!(served.link.count("submit"), 1);
+        // Its receipt replays while dispatch is off, and past the seal, which
+        // otherwise refuses before the switch is asked.
+        let replayed = Dispatched::Replay(Some(run));
+        assert_eq!(served.automatic("off", false).await, replayed);
+        served.runtime.seal(tokio::time::Instant::now());
+        assert_eq!(served.automatic("off", false).await, replayed);
+        assert_eq!(
+            served.automatic("after-seal", false).await,
+            Dispatched::Blocked("shutting_down")
+        );
+        assert_eq!(served.link.count("submit"), 1);
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_state_refuses_every_origin_and_a_missing_one_is_off() {
+        let served = served().await;
+        served.seed(|_| {}).await;
+        // A new database holds no row yet; there has to be one to damage.
+        served.save(true).await;
+        let data = served
+            .runtime
+            .inner
+            .directory
+            .upgrade()
+            .expect("the held data");
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a second writer connection");
+        let before = served.task().await;
+
+        let damaged = connection
+            .execute(
+                "UPDATE daemon_config SET value = 'bad' WHERE key = 'dispatch'",
+                [],
+            )
+            .expect("the row is damaged");
+        assert_eq!(damaged, 1);
+        let unreadable = Dispatched::Blocked("switch_unreadable");
+        assert_eq!(served.automatic("damaged", false).await, unreadable);
+        for origin in [Origin::Automatic, Origin::Owner] {
+            let refused = served.launched("damaged", origin).await;
+            assert_eq!(refused, unreadable, "{origin:?}");
+        }
+        served.assert_nothing_given_out(&before).await;
+
+        let removed = connection
+            .execute("DELETE FROM daemon_config WHERE key = 'dispatch'", [])
+            .expect("the row is removed");
+        assert_eq!(removed, 1);
+        let refused = served.automatic("never-saved", false).await;
+        assert_eq!(refused, Dispatched::Blocked("switched_off"));
+        served.assert_nothing_given_out(&before).await;
+        let owned = served.launched("never-saved", Origin::Owner).await;
+        assert!(matches!(owned, Dispatched::Submitted { .. }), "{owned:?}");
+        assert_eq!(served.link.count("submit"), 1);
+        drop(connection);
+        drop(data);
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn off_saved_while_a_request_waits_at_the_claim_gate_refuses_it() {
+        let served = served().await;
+        served.seed(|_| {}).await;
+        served.save(true).await;
+        let before = served.task().await;
+        let refused = served
+            .request_behind_gate("raced", served.save(false))
+            .await
+            .expect("a decided request");
+        assert_eq!(refused, Dispatched::Blocked("switched_off"));
+        served.assert_nothing_given_out(&before).await;
+
+        // The control: the same wait with dispatch left on sends the same key.
+        served.save(true).await;
+        let sent = served
+            .request_behind_gate("raced", async {})
+            .await
+            .expect("a decided request");
+        assert!(matches!(sent, Dispatched::Submitted { .. }), "{sent:?}");
+        assert_eq!(served.link.count("submit"), 1);
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_spent_retry_is_not_exhausted_while_dispatch_is_off() {
+        let served = served().await;
+        served
+            .seed(|task| {
+                task.status = TaskStatus::Retrying;
+                task.attempts = 3;
+                task.max_attempts = 3;
+            })
+            .await;
+        served
+            .runtime
+            .inner
+            .storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                unit.put_retry(&orch_core::store::retries::Retry {
+                    task: TASK.into(),
+                    attempt: 3,
+                    due_at: 0,
+                    error: "earlier failure".into(),
+                })
+            })
+            .await
+            .expect("the spent retry is seeded");
+        served.save(false).await;
+        let before = served.task().await;
+        let refused = served.automatic("spent", false).await;
+        assert_eq!(refused, Dispatched::Blocked("switched_off"));
+        served.assert_nothing_given_out(&before).await;
+
+        // The control: with dispatch on, the same request records the failure.
+        served.save(true).await;
+        assert_eq!(
+            served.automatic("spent", false).await,
+            Dispatched::Exhausted(1)
+        );
+        let after = served.task().await;
+        assert!(
+            matches!(&after.entity, Entity::Task(task) if task.status == TaskStatus::Failed),
+            "{after:?}"
+        );
+        assert_eq!(served.link.count("submit"), 0);
+        served.runtime.shutdown().await;
+    }
+
+    /// SR-1 and R44 across a wait for the claim gate that is seen to be
+    /// pending, on the local and the remote public entry.
+    mod gate_wait {
+        use super::*;
+        use crate::orchestrator::lifecycle_v2::assembly::typed::{
+            Core, Failure, Finish, Settled, Start, Store,
+        };
+        use orch_core::store::request_keys::{KEY_TTL_MS, RequestScope};
+
+        const LOCAL: &str = "local-agent";
+        const RUN: &str = "run_committed";
+
+        /// What is stored under the request key while the start waits.
+        #[derive(Clone, Copy, Debug)]
+        enum Stored {
+            Same,
+            Changed,
+            Absent,
+            Expired,
+            Foreign,
+        }
+
+        /// What stands in the start's way once it has the gate: claims held as
+        /// by an unproven child, the writer past its drain cutoff, or both.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Obstacle {
+            Held,
+            Cut,
+            Both,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Answer {
+            Replay,
+            Conflict,
+            /// The refusal the held claims give.
+            Refused,
+            /// No answer about the key, and no leave to run it again.
+            Unknown,
+        }
+
+        const CASES: [(Stored, Obstacle, Answer); 10] = [
+            (Stored::Same, Obstacle::Held, Answer::Replay),
+            (Stored::Changed, Obstacle::Held, Answer::Conflict),
+            (Stored::Absent, Obstacle::Held, Answer::Refused),
+            (Stored::Expired, Obstacle::Held, Answer::Refused),
+            (Stored::Foreign, Obstacle::Held, Answer::Refused),
+            (Stored::Same, Obstacle::Both, Answer::Replay),
+            (Stored::Changed, Obstacle::Both, Answer::Conflict),
+            (Stored::Absent, Obstacle::Both, Answer::Refused),
+            (Stored::Same, Obstacle::Cut, Answer::Replay),
+            (Stored::Absent, Obstacle::Cut, Answer::Unknown),
+        ];
+
+        impl Served {
+            async fn seed_local(&self) {
+                self.runtime
+                    .inner
+                    .storage
+                    .transaction(owner(), Lane::Entities, |unit| {
+                        let mut agent = orch_core::test_support::make_agent();
+                        agent.id = LOCAL.into();
+                        agent.adapter = "shell".into();
+                        agent.status = orch_domain::AgentStatus::Idle;
+                        agent.current_task = None;
+                        agent.config.command = Some("exit 0".into());
+                        unit.create(Entity::Agent(Box::new(agent))).map(|_| ())
+                    })
+                    .await
+                    .expect("the local agent is seeded");
+            }
+
+            async fn local_agent(&self) -> orch_core::store::Record {
+                self.runtime
+                    .inner
+                    .storage
+                    .read(owner())
+                    .await
+                    .expect("a read")
+                    .get(EntityKind::Agent, LOCAL)
+                    .await
+                    .expect("a read")
+                    .expect("the seeded agent")
+            }
+
+            /// Commits what another request of this key would have left, with no
+            /// claim of its own here.
+            async fn commit(&self, stored: Stored, agent: &str, key: &str) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("a clock past the epoch");
+                let mut at = i64::try_from(now.as_millis()).expect("a clock in range");
+                let mut caller = owner();
+                let mut explicit = false;
+                match stored {
+                    Stored::Absent => return,
+                    Stored::Same => {}
+                    Stored::Changed => explicit = true,
+                    Stored::Expired => at -= KEY_TTL_MS + 60_000,
+                    Stored::Foreign => {
+                        caller.principal = Principal::Owner {
+                            identity: "another-owner".into(),
+                        }
+                    }
+                }
+                let body = serde_json::to_vec(&("run.start", TASK, agent, explicit))
+                    .expect("the request body");
+                let hash = crate::container::held_launch::request_hash(&body);
+                let scope = RequestScope::of(&caller, &full(key)).expect("the key's scope");
+                self.runtime
+                    .inner
+                    .storage
+                    .transaction(caller, Lane::Entities, move |unit| {
+                        unit.store_request_key(&scope, "run.start", &hash, RUN, at)
+                    })
+                    .await
+                    .expect("the receipt is committed");
+            }
+
+            /// Commits `stored` and puts `obstacle` in the waiting start's way.
+            async fn obstruct(&self, stored: Stored, obstacle: Obstacle, agent: &str) {
+                self.commit(stored, agent, "waited").await;
+                if obstacle != Obstacle::Held {
+                    self.runtime
+                        .inner
+                        .storage
+                        .set_write_drain_deadline(std::time::Instant::now());
+                }
+                if obstacle != Obstacle::Cut {
+                    self.runtime.inner.lifecycle.hold_claims(true);
+                }
+            }
+
+            /// [`Self::request_behind_gate`] for the local public entry.
+            async fn start_behind_gate(
+                &self,
+                key: &str,
+                meanwhile: impl std::future::Future<Output = ()>,
+            ) -> NativeCompletion {
+                let gate = self.runtime.inner.lifecycle.hold_claim_gate().await;
+                // An ended job frees its task only once it is joined, so a
+                // busy task is asked again.
+                let admitted = async {
+                    loop {
+                        let (pending, waiting) = tokio::sync::oneshot::channel();
+                        let request = NativeDispatch {
+                            task: TASK.into(),
+                            agent: LOCAL.into(),
+                            key: full(key),
+                            explicit: false,
+                        };
+                        let start = self.runtime.dispatch(request);
+                        match Lifecycle::observing_gate_wait(pending, start).await {
+                            Ok(job) => break (job, waiting),
+                            Err(error) if format!("{error:?}").contains("Stopped") => {
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
+                            Err(error) => panic!("not admitted: {error:?}"),
+                        }
+                    }
+                };
+                let (job, waiting) =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), admitted)
+                        .await
+                        .expect("the task becomes free");
+                waiting.await.expect("the start waits at the claim gate");
+                meanwhile.await;
+                drop(gate);
+                job.wait().await.expect("a joined job")
+            }
+        }
+
+        #[tokio::test]
+        async fn off_saved_while_a_local_start_is_seen_waiting_refuses_it() {
+            let served = served().await;
+            served.seed(|_| {}).await;
+            served.seed_local().await;
+            served.save(true).await;
+            let before = served.task().await;
+            let refused = served.start_behind_gate("raced", served.save(false)).await;
+            assert_eq!(refused.block_kind(), Some("switched_off"));
+            served.assert_nothing_given_out(&before).await;
+
+            // The control: the same wait with dispatch left on runs it through
+            // to a committed finish.
+            served.save(true).await;
+            let started = served.start_behind_gate("raced", async {}).await;
+            assert_eq!(
+                started.typed(),
+                Settled::Finished(Finish::Committed),
+                "{started:?}"
+            );
+            served.runtime.shutdown().await;
+        }
+
+        /// The absence of a launch is read from the rows, the lease and the link:
+        /// a replay or a refusal returns ahead of preparation, and no spawn is
+        /// counted here. Retry rows are not compared apart from the task row.
+        #[tokio::test]
+        async fn a_receipt_committed_during_a_local_wait_outranks_the_refusals() {
+            for case @ (stored, obstacle, answer) in CASES {
+                let served = served().await;
+                served.seed(|_| {}).await;
+                served.seed_local().await;
+                served.save(true).await;
+                let (task, agent) = (served.task().await, served.local_agent().await);
+                let meanwhile = served.obstruct(stored, obstacle, LOCAL);
+                let got = served.start_behind_gate("waited", meanwhile).await;
+                match answer {
+                    Answer::Replay => {
+                        assert_eq!(got.replay_receipt(), Some(Some(RUN)), "{case:?}: {got:?}")
+                    }
+                    Answer::Conflict => assert_eq!(
+                        got.typed(),
+                        Settled::Failed(Failure::Start(Start::RequestKeyConflict)),
+                        "{case:?}"
+                    ),
+                    Answer::Refused => {
+                        assert_eq!(got.block_kind(), Some("recovery"), "{case:?}: {got:?}")
+                    }
+                    Answer::Unknown => assert_eq!(
+                        got.typed(),
+                        Settled::Failed(Failure::Start(Start::Store(Store::Backend(
+                            Core::DomainOther("SQLite writer is closed".into())
+                        )))),
+                        "{case:?}"
+                    ),
+                }
+                // Nothing claimed or given out.
+                served.assert_nothing_given_out(&task).await;
+                assert_eq!(served.local_agent().await, agent, "{case:?}");
+                if obstacle != Obstacle::Cut {
+                    served.runtime.inner.lifecycle.hold_claims(false);
+                }
+                // A cut writer may leave the shutdown something to report.
+                let _ = served.runtime.shutdown().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_receipt_committed_during_a_remote_wait_outranks_the_refusals() {
+            for case @ (stored, obstacle, answer) in CASES {
+                let served = served().await;
+                served.seed(|_| {}).await;
+                served.save(true).await;
+                let task = served.task().await;
+                let meanwhile = served.obstruct(stored, obstacle, REMOTE);
+                let got = served.request_behind_gate("waited", meanwhile).await;
+                let failed_with = |text: &str| {
+                    let error = got.as_ref().expect_err("a refusal or a conflict");
+                    assert!(error.to_string().contains(text), "{case:?}: {error}");
+                };
+                match answer {
+                    Answer::Replay => assert_eq!(
+                        got.as_ref().expect("a replay"),
+                        &Dispatched::Replay(Some(RUN.into())),
+                        "{case:?}"
+                    ),
+                    Answer::Conflict => failed_with("start request key conflicts"),
+                    Answer::Refused => failed_with("lifecycle stopped or full"),
+                    Answer::Unknown => failed_with("SQLite writer is closed"),
+                }
+                // No pin, claim or send.
+                served.assert_nothing_given_out(&task).await;
+                if obstacle != Obstacle::Cut {
+                    served.runtime.inner.lifecycle.hold_claims(false);
+                }
+                let _ = served.runtime.shutdown().await;
+            }
+        }
     }
 }
 

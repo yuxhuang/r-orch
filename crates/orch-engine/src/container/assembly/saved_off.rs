@@ -1,5 +1,5 @@
-//! The saved-off check of a local dispatch (R44). A runtime built over saved
-//! state asks it under the claim gate. The remote route does not ask it yet.
+//! The saved-off check of a dispatch (R44). A runtime built over saved state
+//! asks it under the claim gate, on the local and the remote route.
 
 use orch_core::store;
 
