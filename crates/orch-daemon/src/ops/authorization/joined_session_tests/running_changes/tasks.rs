@@ -2211,6 +2211,33 @@ fn peer_bytes(paths: &Paths) -> Vec<(PathBuf, Vec<u8>)> {
         .collect()
 }
 
+async fn assert_offline_assignment_invariants(
+    fixture: &Fixture,
+    expected_peer_bytes: &[(PathBuf, Vec<u8>)],
+    vector: &str,
+) {
+    let (_, records) = fixture
+        .runtime
+        .database_records(owner(&fixture.served.key))
+        .await
+        .expect("read the fixture's committed row counts");
+    // The fixture starts with zero rows in each table. The counts include
+    // terminal runs and completed intents, even if nothing is pending.
+    for table in ["runs", "leases", "intents"] {
+        let count = records
+            .project_rows
+            .iter()
+            .find(|(name, _)| *name == table)
+            .map(|(_, count)| *count);
+        assert_eq!(count, Some(0), "{vector}: {table}");
+    }
+    assert_eq!(
+        peer_bytes(&Paths::new(fixture.root.path())),
+        expected_peer_bytes,
+        "{vector}: peer registry and snapshots"
+    );
+}
+
 async fn observe_and_assign(
     fixture: &Fixture,
     request: &RequestFrame3,
@@ -2269,11 +2296,11 @@ async fn exercise_offline_assignment() {
     let before = peer_bytes(&paths);
 
     let assign = |key, input| assignment("tsk_peer", key, input);
-    for (index, (input, id)) in [
-        ("agt_x@w1", "agt_x@w1"),
-        ("Bob@w1", "agt_local_name"),
-        ("a@b@w1", "agt_y@w1"),
-        ("dupe@w1", "agt_z@w1"),
+    for (index, (vector, input, id)) in [
+        ("S3 remote ID collision", "agt_x@w1", "agt_x@w1"),
+        ("S2 local name collision", "Bob@w1", "agt_local_name"),
+        ("S4 embedded at sign", "a@b@w1", "agt_y@w1"),
+        ("S5 duplicate remote names", "dupe@w1", "agt_z@w1"),
     ]
     .into_iter()
     .enumerate()
@@ -2286,13 +2313,14 @@ async fn exercise_offline_assignment() {
             index as u64 + 2,
         )
         .await;
-        assert_eq!(peer_bytes(&paths), before);
+        assert_offline_assignment_invariants(&fixture, &before, vector).await;
     }
     let remote = assign("offline-id", "agt_y@w1");
     let by_name = assign("offline-name", "a@b@w1");
     applied_assignment(&fixture, &remote, "agt_y@w1", 6).await;
+    assert_offline_assignment_invariants(&fixture, &before, "S1 offline ID").await;
     let final_reply = applied_assignment(&fixture, &by_name, "agt_y@w1", 7).await;
-    assert_eq!(peer_bytes(&paths), before);
+    assert_offline_assignment_invariants(&fixture, &before, "S1 offline name").await;
 
     let (_root, data, project) = fixture.finish().await;
     assert_work(&data, &project, 0, 0, 0);
@@ -2330,7 +2358,9 @@ async fn exercise_peer_assignment_replay() {
     seed_peer(&paths, "w2", &[("agt_y", "Other")], true).await;
 
     let first = assign("peer-first", "agt_x@w1");
+    let before = peer_bytes(&paths);
     let stored = applied_assignment(&fixture, &first, "agt_x@w1", 2).await;
+    assert_offline_assignment_invariants(&fixture, &before, "S6/S7 initial assignment").await;
     let damage = paths.remotes_dir().join("w2.json");
     std::fs::write(&damage, b"{ damaged").expect("damage the other worker snapshot");
     let damaged = peer_bytes(&paths);
@@ -2338,8 +2368,10 @@ async fn exercise_peer_assignment_replay() {
         observe_and_assign(&fixture, &first).await,
         Ok(Some(Executed::Replayed(Some(stored.clone()))))
     );
+    assert_offline_assignment_invariants(&fixture, &damaged, "S7 replay with damaged status").await;
     let conflict = observe_and_assign(&fixture, &assign("peer-first", "Builder@w1")).await;
     refused(conflict, ErrorCode::Conflict);
+    assert_offline_assignment_invariants(&fixture, &damaged, "N5 same key with changed body").await;
     expect_assignment_detail(
         &fixture,
         &assign("damaged", "agt_x@w1"),
@@ -2347,12 +2379,14 @@ async fn exercise_peer_assignment_replay() {
         "remote agents could not be read",
     )
     .await;
+    assert_offline_assignment_invariants(&fixture, &damaged, "N4 other worker status damaged")
+        .await;
     assert_eq!(
         fixture.task("tsk_peer").await,
         Some((decoded(&stored).entity, 2))
     );
     applied_assignment(&fixture, &assign("local", "agt_local"), "agt_local", 3).await;
-    assert_eq!(peer_bytes(&paths), damaged);
+    assert_offline_assignment_invariants(&fixture, &damaged, "S8 local assignment").await;
 
     // Remove the registrations while retaining the snapshots as decoys.
     std::fs::write(
@@ -2366,6 +2400,8 @@ async fn exercise_peer_assignment_replay() {
         observe_and_assign(&fixture, &first).await,
         Ok(Some(Executed::Replayed(Some(stored))))
     );
+    assert_offline_assignment_invariants(&fixture, &unregistered, "S6 replay after alias removal")
+        .await;
     let retry = assign("peer-retry", "agt_x@w1");
     expect_assignment_detail(
         &fixture,
@@ -2374,12 +2410,13 @@ async fn exercise_peer_assignment_replay() {
         "Unknown remote agent: agt_x@w1",
     )
     .await;
-    assert_eq!(peer_bytes(&paths), unregistered);
+    assert_offline_assignment_invariants(&fixture, &unregistered, "N2/S9 alias removed").await;
 
     seed_peer(&paths, "w1", &[("agt_x", "Builder")], true).await;
     let registered = peer_bytes(&paths);
     applied_assignment(&fixture, &retry, "agt_x@w1", 4).await;
-    assert_eq!(peer_bytes(&paths), registered);
+    assert_offline_assignment_invariants(&fixture, &registered, "S9 retry with restored alias")
+        .await;
     let (_root, data, project) = fixture.finish().await;
     assert_work(&data, &project, 0, 0, 0);
     assert_eq!(
@@ -2422,7 +2459,7 @@ async fn exercise_offline_assignment_refusals() {
             &format!("Unknown remote agent: {input}"),
         )
         .await;
-        assert_eq!(peer_bytes(&paths), before, "{key}");
+        assert_offline_assignment_invariants(&fixture, &before, key).await;
     }
     assert_eq!(
         std::fs::read(decoy).expect("the decoy remains"),
@@ -2435,6 +2472,7 @@ async fn exercise_offline_assignment_refusals() {
         "Unknown agent ID: \"agt_missing\". No agent with this ID exists.",
     )
     .await;
+    assert_offline_assignment_invariants(&fixture, &before, "unknown local ID").await;
     expect_assignment_detail(
         &fixture,
         &assignment("tsk_peer", "unknown-local-name", "Nobody"),
@@ -2442,6 +2480,7 @@ async fn exercise_offline_assignment_refusals() {
         "Unknown agent: \"Nobody\". Use an agent ID (agt_xxx) or an exact agent name.",
     )
     .await;
+    assert_offline_assignment_invariants(&fixture, &before, "unknown local name").await;
 
     expect_assignment_detail(
         &fixture,
@@ -2450,6 +2489,7 @@ async fn exercise_offline_assignment_refusals() {
         "Task not found: tsk_missing",
     )
     .await;
+    assert_offline_assignment_invariants(&fixture, &before, "N6 missing task and agent").await;
 
     let stale = request(
         "task.assign",
@@ -2458,10 +2498,11 @@ async fn exercise_offline_assignment_refusals() {
     );
     let result = observe_and_assign(&fixture, &stale).await;
     refused(result, ErrorCode::StaleRevision);
+    assert_offline_assignment_invariants(&fixture, &before, "N7 stale revision").await;
     assert_eq!(fixture.task("tsk_peer").await.expect("seeded task").1, 1);
     let recovered = assignment("tsk_peer", "stale-peer", "agt_x@w1");
     applied_assignment(&fixture, &recovered, "agt_x@w1", 2).await;
-    assert_eq!(peer_bytes(&paths), before);
+    assert_offline_assignment_invariants(&fixture, &before, "N7 retry with valid revision").await;
     let (_root, data, project) = fixture.finish().await;
     assert_work(&data, &project, 0, 0, 0);
     assert_eq!(
@@ -2504,7 +2545,7 @@ async fn exercise_offline_assignment_rollback() {
     )
     .await;
     refused(result, ErrorCode::General);
-    assert_eq!(peer_bytes(&paths), bytes);
+    assert_offline_assignment_invariants(&fixture, &bytes, "N8 rolled-back assignment").await;
     let (_root, data, project) = fixture.finish().await;
     assert_work(&data, &project, 0, 0, 0);
     assert_eq!(
@@ -2553,11 +2594,14 @@ async fn exercise_peer_assignment_projects() {
         seed_peer(&paths, "w1", &[(id, "Builder")], true).await;
     }
     let request = assignment("tsk_peer", "same-key", "Builder@w1");
-    for (fixture, id) in [(one, "agt_x@w1"), (two, "agt_y@w1")] {
-        let paths = Paths::new(fixture.root.path());
-        let before = peer_bytes(&paths);
-        applied_assignment(&fixture, &request, id, 2).await;
-        assert_eq!(peer_bytes(&paths), before);
+    let one_before = peer_bytes(&Paths::new(one.root.path()));
+    let two_before = peer_bytes(&Paths::new(two.root.path()));
+    for (fixture, id) in [(&one, "agt_x@w1"), (&two, "agt_y@w1")] {
+        applied_assignment(fixture, &request, id, 2).await;
+        assert_offline_assignment_invariants(&one, &one_before, id).await;
+        assert_offline_assignment_invariants(&two, &two_before, id).await;
+    }
+    for fixture in [one, two] {
         let (_root, data, project) = fixture.finish().await;
         assert_work(&data, &project, 0, 0, 0);
     }
@@ -2587,7 +2631,13 @@ async fn exercise_stopped_peer_assignment() {
     ))
     .await;
     refused(result, ErrorCode::ShuttingDown);
-    assert_eq!(peer_bytes(&paths), before);
+    assert_eq!(
+        peer_bytes(&paths),
+        before,
+        "N10: peer registry and snapshots"
+    );
+    // Shutdown sealed the runtime's read admission. Count all three tables
+    // immediately after releasing and reopening the fixture database.
     let (_root, data, project) = fixture.finish().await;
     assert_work(&data, &project, 0, 0, 0);
     assert_eq!(
@@ -2640,9 +2690,12 @@ async fn exercise_assignment_admission() {
         epoch: 1,
         expires_at: NOW + 100,
     };
-    for admission in [
-        AdmittedChange::admit(&served, &fixture.connection, Some(&worker), &request),
-        fixture.admit_task(&request, &lease, &lease),
+    for (vector, admission) in [
+        (
+            "N1 worker",
+            AdmittedChange::admit(&served, &fixture.connection, Some(&worker), &request),
+        ),
+        ("N1 task", fixture.admit_task(&request, &lease, &lease)),
     ] {
         let result = match admission {
             Ok(admitted) => {
@@ -2655,6 +2708,7 @@ async fn exercise_assignment_admission() {
             Err(error) => Err(error),
         };
         refused(result, ErrorCode::NotPermitted);
+        assert_offline_assignment_invariants(&fixture, &before, vector).await;
     }
     let (task, rev) = fixture
         .task("tsk_peer")
@@ -2712,7 +2766,7 @@ async fn exercise_assignment_observation_without_writer() {
         panic!("the offline assignment applies after observation");
     };
     assert_eq!(decoded(&reply).entity.assignee.as_deref(), Some("agt_x@w1"));
-    assert_eq!(peer_bytes(&Paths::new(fixture.root.path())), before);
+    assert_offline_assignment_invariants(&fixture, &before, "held observer assignment").await;
     let (_root, data, project) = fixture.finish().await;
     assert_work(&data, &project, 0, 0, 0);
 }
