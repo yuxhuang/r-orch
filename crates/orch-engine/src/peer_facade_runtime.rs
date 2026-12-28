@@ -7,6 +7,7 @@ use crate::{
         finish_spool::port::{DecisionContext, FinishRecord, RetryObservation},
         restart_authority::Authority,
     },
+    joined_controls::{Acceptance, Accepted, Effect, Launch, Refusal, Start},
     orchestrator::lifecycle_v2::evaluate_finish,
 };
 use futures::StreamExt;
@@ -127,6 +128,18 @@ pub(crate) enum Claimed {
     /// cannot fit one frame, or it does not answer). Asked before the pin and
     /// the claims transaction, so no pin, queue entry or durable row exists.
     Unsendable(String),
+    /// Final admission refused the start of a gated claim, directly before the
+    /// claims transaction: nothing was written or sent.
+    Controlled(Refusal),
+}
+/// The controls of one remote start while its claim and original Submit run.
+/// Nothing in production makes one.
+pub(crate) struct Gate {
+    pub(crate) launch: Arc<Launch>,
+    pub(crate) acceptance: Arc<dyn Acceptance>,
+    /// The seat of a claim that found the retries spent: the caller writes the
+    /// exhaustion on it, so it is handed back here.
+    pub(crate) exhausted: Mutex<Option<Start>>,
 }
 /// The claim's whole durable body, run in one claims transaction with the
 /// session that issued this runtime's reservations. It must create the
@@ -431,6 +444,19 @@ impl PeerRuns {
         worker: String,
         body: ClaimBody,
     ) -> Result<Job> {
+        self.claim_gated(request, worker, body, None)
+    }
+    /// [`Self::claim`] under the start controls of `gate`: final admission
+    /// directly before the claims transaction, then the second permission and
+    /// the transport's own ordered acceptance with nothing awaited between. A
+    /// refusal of either after the commit is [`Error::Unsent`].
+    pub(crate) fn claim_gated(
+        self: &Arc<Self>,
+        request: RemoteSubmit,
+        worker: String,
+        body: ClaimBody,
+        gate: Option<Arc<Gate>>,
+    ) -> Result<Job> {
         let key = (request.alias.clone(), request.exec_key.clone());
         if self
             .attempted
@@ -488,17 +514,51 @@ impl PeerRuns {
                     return Ok(Phase::Claimed(Claimed::LinkRefused(refused.to_string())));
                 }
                 let session = owner.authority.session.clone();
+                // Final admission, directly before the claims transaction. A
+                // refusal writes and sends nothing, so the key is released.
+                let start = match gate.map(|gate| gate.launch.admit().map(|start| (start, gate))) {
+                    None => None,
+                    Some(Ok(admitted)) => Some(admitted),
+                    Some(Err(refusal)) => {
+                        owner
+                            .claiming
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&key);
+                        return Ok(Phase::Claimed(Claimed::Controlled(refusal)));
+                    }
+                };
                 let claimed = owner
                     .storage
                     .transaction(owner.caller.clone(), Lane::Claims, move |u| {
                         body(u, &session)
                     })
-                    // An error here leaves the key in `claiming` on purpose: an
-                    // unknown commit may have created the reservation, so the key
-                    // is never claimed again by this runtime.
-                    .await?;
+                    .await;
+                // An error here leaves the key in `claiming` on purpose: an
+                // unknown commit may have created the reservation, so the key
+                // is never claimed again by this runtime.
+                let claimed = match claimed {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        if let Some((start, _)) = start {
+                            start.fail(&error);
+                        }
+                        return Err(error.into());
+                    }
+                };
                 let Claimed::Created(created) = claimed else {
                     // Nothing committed under this key; it can never be sent.
+                    if let Some((start, gate)) = start {
+                        start.settle(Effect::NotCommitted);
+                        if matches!(claimed, Claimed::Exhausted(_)) {
+                            *gate.exhausted.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
+                        } else {
+                            if let Claimed::Replay(Some(run)) = &claimed {
+                                gate.launch.observe(run.clone());
+                            }
+                            start.end(false);
+                        }
+                    }
                     owner
                         .claiming
                         .lock()
@@ -506,6 +566,11 @@ impl PeerRuns {
                         .remove(&key);
                     return Ok(Phase::Claimed(claimed));
                 };
+                if let Some((start, _)) = &start {
+                    start.settle(Effect::Committed {
+                        run: created.lease.run.clone(),
+                    });
+                }
                 let valid = created.reservation.valid()
                     && created.reservation.alias == request.alias
                     && created.reservation.execution_key == request.exec_key;
@@ -520,6 +585,9 @@ impl PeerRuns {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&key);
                 if !valid {
+                    if let Some((start, _)) = start {
+                        start.end(true);
+                    }
                     return Err(Error::Association);
                 }
                 #[cfg(feature = "r39-test-barrier")]
@@ -536,29 +604,55 @@ impl PeerRuns {
                 // Success is a positive enqueue on the pinned link. A refusal
                 // after the commit keeps the fenced reservation held and is
                 // reported as such; it is never resent or reclaimed here.
-                let handle = match transport.authority.submit_original(request) {
+                // Under controls the second permission is a book step and the
+                // transport asks its common condition again under the lock
+                // that orders its close. Nothing is awaited between them.
+                let sent = match &start {
+                    None => transport
+                        .authority
+                        .submit_original(request)
+                        .map_err(|refused| refused.to_string()),
+                    Some((start, gate)) if start.go().is_ok() => match gate
+                        .acceptance
+                        .accept_original(request, &|| start.may_accept())
+                    {
+                        Accepted::Accepted(handle) => Ok(handle),
+                        Accepted::Returned { reason, .. } => Err(reason),
+                    },
+                    Some(_) => Err("the start's second permission was refused".to_owned()),
+                };
+                let handle = match sent {
                     Ok(handle) => handle,
-                    Err(refused) => {
+                    Err(reason) => {
+                        if let Some((start, _)) = start {
+                            start.end_held();
+                        }
                         return Err(Error::Unsent {
                             lease: Box::new(created.lease.clone()),
-                            reason: refused.to_string(),
+                            reason,
                         });
                     }
                 };
-                if handle.pid != 0 {
+                let retained = handle.pid == 0 && {
+                    let mut streams = owner.streams.lock().unwrap_or_else(|e| e.into_inner());
+                    let absent = !streams.contains_key(&key);
+                    if absent {
+                        streams.insert(
+                            key,
+                            Arc::new(tokio::sync::Mutex::new(Stream {
+                                handle,
+                                terminal_hint: false,
+                            })),
+                        );
+                    }
+                    absent
+                };
+                if let Some((start, _)) = start {
+                    start.end(!retained);
+                }
+                if !retained {
                     return Err(Error::Association);
                 }
-                let mut streams = owner.streams.lock().unwrap_or_else(|e| e.into_inner());
-                if streams.contains_key(&key) {
-                    return Err(Error::Association);
-                }
-                streams.insert(
-                    key,
-                    Arc::new(tokio::sync::Mutex::new(Stream {
-                        handle,
-                        terminal_hint: false,
-                    })),
-                );
                 Ok(Phase::Claimed(Claimed::Created(created)))
             })
         })

@@ -8,13 +8,20 @@
 //! lock of the caller: nothing here waits for anything. Nothing is wired to
 //! it, so it releases no hold and gives out no work.
 //!
+//! [`Controls`], [`Launch`] and [`Start`] are how a starting route would hold
+//! the book: no production path makes them.
+//!
 //! Rule numbers in the comments are those of the controls contract: 1 the
 //! sampling rule of `dispatch.set`, 2 admission of Stop, 3 the start's own
 //! save, 5 when a stop line is final.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use orch_core::remote::{RemoteExecuteHandle, RemoteSubmit};
+use orch_core::store::StoreError;
 
 /// The end of a stop's drain, counted from T0.
 pub const DRAIN_BOUND: Duration = Duration::from_secs(10);
@@ -257,13 +264,13 @@ pub struct BookLines {
     pub seats: Option<LineEnd>,
 }
 
-/// One launch request, named by the daemon.
+/// One launch request. [`Book::open_request`] gives each id once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RequestId(pub u64);
+pub struct RequestId(u64);
 
 /// One admitted start, until it has settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SeatId(u64);
+struct SeatId(u64);
 
 /// One durable write of a start in its request's effect log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,10 +307,10 @@ pub enum Refusal {
 
 /// A granted final admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Admission {
-    pub seat: SeatId,
+struct Admission {
+    seat: SeatId,
     /// The index of this write in the request's effect log.
-    pub entry: usize,
+    entry: usize,
 }
 
 /// What a request's effect log says at one instant.
@@ -315,6 +322,14 @@ pub struct LaunchSample {
 }
 
 impl LaunchSample {
+    /// About a request the book no longer holds: it cannot deny an effect.
+    fn unknown() -> Self {
+        Self {
+            effect_possible: true,
+            runs: Vec::new(),
+        }
+    }
+
     fn of(log: &[Effect]) -> Self {
         Self {
             effect_possible: log
@@ -417,6 +432,8 @@ struct Request {
     /// The batch its starts belong to.
     batch: Option<u64>,
     log: Vec<Effect>,
+    /// The owner has taken the last reply and gives the request up.
+    released: bool,
 }
 
 impl Request {
@@ -460,8 +477,11 @@ pub struct Book {
     batch_released: bool,
     seats: BTreeMap<SeatId, Seat>,
     seat_serial: u64,
+    /// The newest request id given out. No id is given twice.
+    request_serial: u64,
     /// A seat that was outstanding when Stop began failed its custody.
     drain_failed: bool,
+    /// Only the requests that still owe something: see `retire_request`.
     requests: BTreeMap<RequestId, Request>,
     answers: Vec<Answer>,
 }
@@ -502,6 +522,7 @@ impl Book {
     /// not recorded yet, and the seal if T0 is set. Both pending are one
     /// event. Every step but `enter` and `go` begins here.
     fn apply(&mut self, seen: Seen) {
+        self.retire_sets();
         let loss = seen.lost && !self.lost;
         let seal = seen.t0.is_some() && self.phase != Phase::Sealed;
         if loss {
@@ -533,6 +554,21 @@ impl Book {
                 self.answer(number, cause, seen);
             }
         }
+    }
+
+    /// Drops every set nothing can name again: it has no observer, and it is
+    /// not the newest, the ticketed one, the owed `off` or the unsynced `on`.
+    /// An observer's answer was sampled when its watching ended. So the sets a
+    /// step walks stay few however many were admitted.
+    fn retire_sets(&mut self) {
+        let named = [
+            Some(self.last),
+            self.ticket.map(|ticket| ticket.number),
+            self.owed.map(|debt| debt.number),
+            self.unsynced_on,
+        ];
+        self.sets
+            .retain(|number, set| set.watched || named.contains(&Some(*number)));
     }
 
     fn drop_picked(&mut self, dropped: impl FnOnce(TicketKind) -> bool) {
@@ -584,18 +620,14 @@ impl Book {
     }
 
     /// Whether set `number` can still be presented. A ticket that exists, or
-    /// another candidate that comes first, does not change this.
-    pub fn selectable(&self, number: u64, seen: Seen) -> bool {
+    /// another candidate that comes first, does not change this. It applies no
+    /// pending event, so only a step that has applied its own may ask.
+    fn selectable(&self, number: u64, seen: Seen) -> bool {
         seen.common() && (self.fresh(number, seen) || self.retry(number) || self.debt(number))
     }
 
-    /// What an observer of set `number` would be told now, by any event but
-    /// the admission of a newer set.
-    pub fn certainty(&self, number: u64, seen: Seen) -> Certainty {
-        self.certainty_at(number, Cause::OwnEnd, seen)
-    }
-
-    /// Rule 1: the first line that is true decides.
+    /// Rule 1: the first line that is true decides. A caller outside the book
+    /// reads it only from the [`Answer`] of an ordered step.
     fn certainty_at(&self, number: u64, cause: Cause, seen: Seen) -> Certainty {
         let Some(set) = self.sets.get(&number) else {
             return Certainty::NotExecuted;
@@ -660,7 +692,8 @@ impl Book {
             return Err(SetRefusal::ShuttingDown);
         }
         let older: Vec<u64> = self.watched().collect();
-        let number = self.last + 1;
+        // A spent counter refuses: no number is used twice.
+        let number = self.last.checked_add(1).ok_or(SetRefusal::ShuttingDown)?;
         self.drop_picked(|_| true);
         self.latch_open = false;
         self.stop_batch();
@@ -707,7 +740,7 @@ impl Book {
             let debt = self.owed.filter(|debt| !debt.stuck)?;
             (debt.number, Setting::Off, TicketKind::Off)
         };
-        self.serial += 1;
+        self.serial = self.serial.checked_add(1)?;
         self.ticket = Some(Ticket {
             serial: self.serial,
             number,
@@ -902,11 +935,49 @@ impl Book {
                 .is_some_and(|number| seen.common() && self.retry(number))
     }
 
+    /// Takes the identity of one launch request, before anything is asked for
+    /// it. `None` once the ids are spent: none is ever given again.
+    pub fn open_request(&mut self, seen: Seen) -> Option<RequestId> {
+        self.apply(seen);
+        self.request_serial = self.request_serial.checked_add(1)?;
+        let request = RequestId(self.request_serial);
+        self.requests.insert(request, Request::default());
+        Some(request)
+    }
+
+    /// The owner takes the last reply about `request` and gives the request up:
+    /// nothing is admitted for it again. Its log stays while a seat of it is
+    /// outstanding or one of its writes has no known end.
+    pub fn release_request(&mut self, request: RequestId, seen: Seen) -> LaunchSample {
+        let reply = self.stop_watching(request, seen);
+        if let Some(state) = self.requests.get_mut(&request) {
+            state.released = true;
+        }
+        self.retire_request(request);
+        reply
+    }
+
+    /// A released request with nothing left to settle is dropped whole. Its id
+    /// stays spent.
+    fn retire_request(&mut self, request: RequestId) {
+        let settled = self.requests.get(&request).is_some_and(|state| {
+            state.released
+                && !state
+                    .log
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Admitted | Effect::Undecided))
+        });
+        if settled && !self.seats.values().any(|seat| seat.request == request) {
+            self.requests.remove(&request);
+        }
+    }
+
     /// Final admission: the last step that can refuse a start, directly before
     /// a durable write. Each write of a start passes it and gets its own log
     /// entry. `seat` is `None` for a start's first write and the seat of the
     /// same start for a further one, such as the claim after an exhaustion.
-    pub fn admit(
+    /// Only a [`Start`] holds a seat, so no one else can present it.
+    fn admit(
         &mut self,
         request: RequestId,
         seat: Option<SeatId>,
@@ -921,10 +992,11 @@ impl Book {
         if seen.t0.is_some() || self.phase != Phase::Active {
             return Err(Refusal::ShuttingDown);
         }
+        // A retired request is as closed as an interrupted one.
         if self
             .requests
             .get(&request)
-            .is_some_and(|r| r.interrupted.is_some())
+            .is_none_or(|r| r.interrupted.is_some())
         {
             return Err(Refusal::Interrupted);
         }
@@ -942,11 +1014,19 @@ impl Book {
         if seat.is_some_and(|seat| !self.continues(seat, request, origin)) {
             return Err(Refusal::SeatMismatch);
         }
-        let seat = seat.unwrap_or_else(|| {
-            self.seat_serial += 1;
-            SeatId(self.seat_serial)
-        });
-        let state = self.requests.entry(request).or_default();
+        let seat = match seat {
+            Some(seat) => seat,
+            None => {
+                self.seat_serial = self
+                    .seat_serial
+                    .checked_add(1)
+                    .ok_or(Refusal::ShuttingDown)?;
+                SeatId(self.seat_serial)
+            }
+        };
+        let Some(state) = self.requests.get_mut(&request) else {
+            return Err(Refusal::Interrupted);
+        };
         if let Origin::Batch(id) = origin {
             state.batch = Some(id);
         }
@@ -992,13 +1072,24 @@ impl Book {
         {
             *slot = effect;
         }
+        self.retire_request(request);
     }
 
-    /// Notes a run this request found already running.
-    pub fn observe(&mut self, request: RequestId, run: String, seen: Seen) {
+    /// Notes a run this request found already running. A request that only
+    /// observes belongs to its batch like one that starts: it is stopped with
+    /// it, and at once if the batch has ended.
+    pub fn observe(&mut self, request: RequestId, origin: Origin, run: String, seen: Seen) {
         self.apply(seen);
-        let log = &mut self.requests.entry(request).or_default().log;
-        log.push(Effect::Observed { run });
+        let Some(state) = self.requests.get_mut(&request) else {
+            return;
+        };
+        state.log.push(Effect::Observed { run });
+        if let Origin::Batch(id) = origin {
+            state.batch = Some(id);
+            if self.batch != Batch::Active(id) {
+                state.interrupt();
+            }
+        }
     }
 
     /// The one step for a cancel and a lost observer: it stops watching the
@@ -1007,10 +1098,8 @@ impl Book {
     pub fn stop_watching(&mut self, request: RequestId, seen: Seen) -> LaunchSample {
         self.apply(seen);
         self.requests
-            .entry(request)
-            .or_default()
-            .interrupt()
-            .clone()
+            .get_mut(&request)
+            .map_or_else(LaunchSample::unknown, |r| r.interrupt().clone())
     }
 
     /// What a reply about this request says: the sample taken when its
@@ -1021,7 +1110,7 @@ impl Book {
         self.apply(seen);
         self.requests
             .get(&request)
-            .map_or_else(LaunchSample::default, |r| {
+            .map_or_else(LaunchSample::unknown, |r| {
                 r.interrupted
                     .clone()
                     .unwrap_or_else(|| LaunchSample::of(&r.log))
@@ -1030,7 +1119,7 @@ impl Book {
 
     /// The second permission: the last step before a child is started, and
     /// directly before a remote transport accepts a Submit.
-    pub fn go(&self, seat: SeatId, seen: Seen) -> bool {
+    fn go(&self, seat: SeatId, seen: Seen) -> bool {
         seen.common() && self.seats.contains_key(&seat)
     }
 
@@ -1038,11 +1127,12 @@ impl Book {
     /// held could not be settled; an operation error that settled cleanly is
     /// not that. It counts only for a seat still outstanding when Stop begins:
     /// the step that sees T0 seals first (rule 5).
-    pub fn end_seat(&mut self, seat: SeatId, custody_failed: bool, seen: Seen) {
+    fn end_seat(&mut self, seat: SeatId, custody_failed: bool, seen: Seen) {
         self.apply(seen);
-        if self.seats.remove(&seat).is_some() {
+        if let Some(ended) = self.seats.remove(&seat) {
             self.drain_failed |= custody_failed && self.phase == Phase::Sealed;
             self.idle_batch();
+            self.retire_request(ended.request);
         }
     }
 
@@ -1071,7 +1161,7 @@ impl Book {
         if self.batch != Batch::Idle {
             return Err(BatchRefusal::Busy);
         }
-        self.batches += 1;
+        self.batches = self.batches.checked_add(1).ok_or(BatchRefusal::Busy)?;
         self.batch = Batch::Active(self.batches);
         self.batch_released = false;
         Ok(self.batches)
@@ -1121,6 +1211,204 @@ impl Book {
     }
 }
 
+/// The one book of a process with the fences and the clock its steps read, for
+/// the routes that start work. Nothing in production makes one.
+pub struct Controls {
+    fences: Fences,
+    clock: Box<dyn Fn() -> Instant + Send + Sync>,
+    book: Mutex<Book>,
+}
+
+impl Controls {
+    /// The first reading of `clock` is the origin of the fences.
+    pub fn new(clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        Self {
+            fences: Fences::new(clock()),
+            clock: Box::new(clock),
+            book: Mutex::default(),
+        }
+    }
+
+    pub fn fences(&self) -> &Fences {
+        &self.fences
+    }
+
+    /// One book step: the lock first, then the observation (rule 2).
+    pub fn step<T>(&self, step: impl FnOnce(&mut Book, Seen) -> T) -> T {
+        let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = self.see();
+        step(&mut book, seen)
+    }
+
+    fn see(&self) -> Seen {
+        self.fences.see(|| (self.clock)())
+    }
+}
+
+/// One launch request as the route that starts it holds it. `origin` is the
+/// caller's authority and `row` the saved row the caller read for it.
+pub struct Launch {
+    controls: Arc<Controls>,
+    request: RequestId,
+    origin: Origin,
+    row: Row,
+}
+
+impl Launch {
+    /// `None` once the request ids are spent.
+    pub fn open(controls: Arc<Controls>, origin: Origin, row: Row) -> Option<Self> {
+        let request = controls.step(Book::open_request)?;
+        Some(Self {
+            controls,
+            request,
+            origin,
+            row,
+        })
+    }
+
+    pub fn request(&self) -> RequestId {
+        self.request
+    }
+
+    /// Final admission of a new start, directly before its first durable write.
+    pub fn admit(&self) -> Result<Start, Refusal> {
+        let admission = self
+            .controls
+            .step(|book, seen| book.admit(self.request, None, self.origin, self.row, seen))?;
+        Ok(Start {
+            controls: self.controls.clone(),
+            request: self.request,
+            origin: self.origin,
+            row: self.row,
+            seat: admission.seat,
+            entry: admission.entry,
+        })
+    }
+
+    /// Notes a run this request found already running.
+    pub fn observe(&self, run: String) {
+        self.controls
+            .step(|book, seen| book.observe(self.request, self.origin, run, seen));
+    }
+
+    pub fn sample(&self) -> LaunchSample {
+        self.controls
+            .step(|book, seen| book.launch_sample(self.request, seen))
+    }
+
+    /// Takes the last reply and gives the request up.
+    pub fn release(&self) -> LaunchSample {
+        self.controls
+            .step(|book, seen| book.release_request(self.request, seen))
+    }
+}
+
+/// How a transport answered its one acceptance of an original Submit.
+pub enum Accepted {
+    /// Enqueued. From here on zero bytes sent is no proof of nothing sent.
+    Accepted(RemoteExecuteHandle),
+    /// Not accepted: nothing of it was enqueued and the Submit comes back.
+    Returned {
+        request: Box<RemoteSubmit>,
+        reason: String,
+    },
+}
+
+/// The transport's side of a gated remote start. Both steps are synchronous and
+/// run under the lock that orders the transport's close.
+pub trait Acceptance: Send + Sync {
+    /// Asks `permit` under that lock and enqueues only if it allows.
+    fn accept_original(&self, request: RemoteSubmit, permit: &dyn Fn() -> bool) -> Accepted;
+
+    /// Withdraws an accepted Submit. `true` is proof that no byte of it left
+    /// and that no send path remains. `false` proves nothing.
+    #[must_use]
+    fn discard_unsent(&self, alias: &str, exec_key: &str) -> bool;
+}
+
+/// The one holder of a start's seat. It is not cloned, and dropping it ends
+/// nothing: a seat left open stays owed, and the stop's line waits for it.
+#[must_use]
+pub struct Start {
+    controls: Arc<Controls>,
+    request: RequestId,
+    origin: Origin,
+    row: Row,
+    seat: SeatId,
+    /// The log entry of the latest write.
+    entry: usize,
+}
+
+impl Start {
+    /// Final admission of a further write of this start, on its own seat. It
+    /// never continues another start's seat, whatever request and origin that
+    /// one has.
+    pub fn admit_next(&mut self) -> Result<(), Refusal> {
+        let admission = self.controls.step(|book, seen| {
+            book.admit(self.request, Some(self.seat), self.origin, self.row, seen)
+        })?;
+        self.entry = admission.entry;
+        Ok(())
+    }
+
+    /// How the latest admitted write ended.
+    pub fn settle(&self, effect: Effect) {
+        self.controls
+            .step(|book, seen| book.settle_entry(self.request, self.entry, effect, seen));
+    }
+
+    /// The second permission, as a book step. The error says why it is
+    /// refused.
+    pub fn go(&self) -> Result<(), Refusal> {
+        self.controls.step(|book, seen| {
+            if book.go(self.seat, seen) {
+                Ok(())
+            } else if seen.lost {
+                Err(Refusal::OwnershipLost)
+            } else {
+                Err(Refusal::ShuttingDown)
+            }
+        })
+    }
+
+    /// The common condition of `go` read again without the book, for a
+    /// transport under the lock that also orders its close. A step that holds
+    /// that lock takes no book lock.
+    #[must_use]
+    pub fn may_accept(&self) -> bool {
+        self.controls.see().common()
+    }
+
+    /// The start has settled.
+    pub fn end(self, custody_failed: bool) {
+        self.controls
+            .step(|book, seen| book.end_seat(self.seat, custody_failed, seen));
+    }
+
+    /// The end of a start that was refused and is held: the typed answer ends
+    /// the seat before `cut`. From `cut` on the seat stays open, so the stop's
+    /// line is missed.
+    pub fn end_held(self) {
+        self.controls.step(|book, seen| {
+            if !seen.past_cut() {
+                book.end_seat(self.seat, false, seen);
+            }
+        });
+    }
+
+    /// The latest admitted write returned `error`. A backend error says nothing
+    /// about the write, so its custody is not settled either.
+    pub fn fail(self, error: &StoreError) {
+        let unknown = matches!(error, StoreError::Backend(_));
+        self.settle(if unknown {
+            Effect::Undecided
+        } else {
+            Effect::NotCommitted
+        });
+        self.end(unknown);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Paper traces of the controls contract as book steps with a fake clock.
@@ -1161,10 +1449,18 @@ mod tests {
     /// `cut` of a stop admitted at 0.
     const CUT: u64 = 10_000;
 
+    /// An active book with requests [`R`] and 2 open.
     fn active(clock: &Clock) -> Book {
         let mut book = Book::default();
         book.activate(clock.at(0));
+        assert_eq!(book.open_request(clock.at(0)), Some(R));
+        assert_eq!(book.open_request(clock.at(0)), Some(RequestId(2)));
         book
+    }
+
+    /// What an observer of set `number` would be told by a step at `seen`.
+    fn would_tell(book: &Book, number: u64, seen: Seen) -> Certainty {
+        book.certainty_at(number, Cause::OwnEnd, seen)
     }
 
     fn set(book: &mut Book, clock: &Clock, value: Setting) -> u64 {
@@ -1547,7 +1843,7 @@ mod tests {
         assert_eq!((retry.number, retry.kind), (2, TicketKind::Retry));
         clock.stop(0);
         book.seal(clock.at(1));
-        assert_eq!(book.certainty(2, clock.at(1)), Certainty::Unknown);
+        assert_eq!(would_tell(&book, 2, clock.at(1)), Certainty::Unknown);
         assert!(book.enter(retry.serial, clock.at(CUT - 1)));
         book.end(retry.serial, DURABLE, clock.at(CUT - 1));
         assert_eq!(book.owed_off(), None);
@@ -2315,11 +2611,16 @@ mod tests {
         // K-46: one run observed and one exhaustion committed, then the seal.
         let clock = Clock::new();
         let mut book = active(&clock);
-        book.observe(R, "run_1".to_owned(), clock.at(0));
+        book.observe(R, Origin::Owner, "run_1".to_owned(), clock.at(0));
         let first = admitted(&mut book, &clock, R);
         book.settle_entry(R, first.entry, Effect::CommittedNoRun, clock.at(0));
         let only_observed = RequestId(2);
-        book.observe(only_observed, "run_2".to_owned(), clock.at(0));
+        book.observe(
+            only_observed,
+            Origin::Owner,
+            "run_2".to_owned(),
+            clock.at(0),
+        );
         clock.stop(0);
         book.seal(clock.at(1));
         assert_eq!(
@@ -2410,11 +2711,18 @@ mod tests {
             set(&mut book, &clock, Setting::Off);
         }
         assert_eq!(book.owed_off(), Some((3, false)));
-        assert_eq!(book.certainty(1, clock.at(0)), Certainty::Unknown);
-        assert_eq!(book.certainty(2, clock.at(0)), Certainty::Unknown);
-        // Once the newest debt cannot be presented, neither can what it carries.
+        // Each was answered when it was replaced, while the debt that carried
+        // it could still be presented. A later cut changes no given answer.
         clock.stop(0);
-        assert_eq!(book.certainty(1, clock.at(CUT)), Certainty::NotExecuted);
+        book.seal(clock.at(CUT));
+        assert_eq!(
+            told(&mut book),
+            [
+                (1, Cause::Replaced, Certainty::Unknown),
+                (2, Cause::Replaced, Certainty::Unknown),
+                (3, Cause::Sealed, Certainty::NotExecuted),
+            ]
+        );
     }
 
     #[test]
@@ -2437,7 +2745,7 @@ mod tests {
     fn an_observed_run_is_no_effect_of_the_request() {
         let clock = Clock::new();
         let mut book = active(&clock);
-        book.observe(R, "run_1".to_owned(), clock.at(0));
+        book.observe(R, Origin::Owner, "run_1".to_owned(), clock.at(0));
         let sample = book.launch_sample(R, clock.at(0));
         assert_eq!(certainty(&sample), Certainty::NotExecuted);
         assert_eq!(sample.runs, Vec::<String>::new(), "not committed by it");
@@ -2606,7 +2914,7 @@ mod tests {
                 let got = book.admit(R, None, origin, Row::On, clock.at(1));
                 assert_eq!(got, Err(expected), "{fence:?} {origin:?}");
                 assert!(book.seats.is_empty() && book.seat_serial == 0);
-                assert!(!book.requests.contains_key(&R), "nothing logged");
+                assert_eq!(book.requests[&R].log, [], "nothing logged");
             }
         }
     }
@@ -2633,7 +2941,7 @@ mod tests {
         // The same serial, later proven rolled back.
         book.end(ticket.serial, FAILED, clock.at(1));
         assert_eq!(book.ticket(), None);
-        assert_eq!(book.certainty(1, clock.at(1)), Certainty::Unknown);
+        assert_eq!(would_tell(&book, 1, clock.at(1)), Certainty::Unknown);
     }
 
     /// Every way a batch's watching ends.
@@ -2873,5 +3181,235 @@ mod tests {
         clock.stop(0);
         assert!(!book.go(start.seat, clock.at(CUT)));
         assert_eq!(book.lines(false, clock.at(CUT)).seats, None);
+    }
+
+    #[test]
+    fn the_sets_a_step_walks_do_not_grow_with_history() {
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        // Entered and then superseded: kept until its end is known.
+        set(&mut book, &clock, Setting::Off);
+        let held = entered(&mut book, &clock);
+        for _ in 0..200 {
+            set(&mut book, &clock, Setting::Off);
+            set(&mut book, &clock, Setting::On);
+            assert!(book.sets.len() <= 4, "{}", book.sets.len());
+        }
+        assert!(book.sets.contains_key(&held.number), "the entered ticket");
+        assert!(book.sets.contains_key(&400), "the owed off");
+        assert_eq!(book.ticket().map(|t| t.serial), Some(held.serial));
+        // Its late end still lands on it.
+        book.end(held.serial, DURABLE, clock.at(0));
+        assert_eq!(book.owed_off(), Some((400, false)));
+        for _ in 0..200 {
+            set(&mut book, &clock, Setting::Off);
+            save(&mut book, &clock, DURABLE);
+            set(&mut book, &clock, Setting::On);
+            save(&mut book, &clock, SaveEnd::Unsynced);
+            assert!(book.sets.len() <= 4, "{}", book.sets.len());
+        }
+        // Every admitted set was answered once, in its own step.
+        assert_eq!(book.take_answers().len(), 801);
+    }
+
+    #[test]
+    fn a_released_request_leaves_the_book_when_nothing_is_owed() {
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        for _ in 0..200 {
+            let request = book.open_request(clock.at(0)).expect("an id");
+            let first = admitted(&mut book, &clock, request);
+            book.settle_entry(request, first.entry, Effect::NotCommitted, clock.at(0));
+            book.end_seat(first.seat, false, clock.at(0));
+            book.release_request(request, clock.at(0));
+        }
+        // Only the two that `active` opened and nobody released.
+        assert_eq!((book.requests.len(), book.seats.len()), (2, 0));
+    }
+
+    #[test]
+    fn a_late_settlement_or_end_retires_and_no_id_comes_back() {
+        for seat_ends_first in [false, true] {
+            let clock = Clock::new();
+            let mut book = active(&clock);
+            let start = admitted(&mut book, &clock, R);
+            let reply = book.release_request(R, clock.at(0));
+            assert_eq!(certainty(&reply), Certainty::Unknown);
+            // Nothing more is admitted, on its own seat either.
+            assert_eq!(
+                book.admit(R, Some(start.seat), Origin::Owner, Row::On, clock.at(0)),
+                Err(Refusal::Interrupted)
+            );
+            if seat_ends_first {
+                book.end_seat(start.seat, false, clock.at(0));
+                assert!(book.requests.contains_key(&R), "an unsettled write");
+                book.settle_entry(R, start.entry, Effect::Undecided, clock.at(0));
+                assert!(book.requests.contains_key(&R), "still undecided");
+                book.settle_entry(R, start.entry, Effect::NotCommitted, clock.at(0));
+            } else {
+                book.settle_entry(R, start.entry, Effect::NotCommitted, clock.at(0));
+                assert!(book.requests.contains_key(&R), "a live seat");
+                book.end_seat(start.seat, false, clock.at(0));
+            }
+            assert!(!book.requests.contains_key(&R));
+            // Retired: refused, and it denies no effect.
+            assert_eq!(
+                book.admit(R, None, Origin::Owner, Row::On, clock.at(0)),
+                Err(Refusal::Interrupted)
+            );
+            book.observe(R, Origin::Owner, "run_1".to_owned(), clock.at(0));
+            for sample in [
+                book.launch_sample(R, clock.at(0)),
+                book.stop_watching(R, clock.at(0)),
+                book.release_request(R, clock.at(0)),
+            ] {
+                assert_eq!(certainty(&sample), Certainty::Unknown);
+            }
+            assert!(!book.requests.contains_key(&R), "never made again");
+            assert_eq!(book.open_request(clock.at(0)), Some(RequestId(3)));
+        }
+    }
+
+    #[test]
+    fn a_spent_counter_refuses_and_reuses_nothing() {
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        book.request_serial = u64::MAX;
+        assert_eq!(book.open_request(clock.at(0)), None);
+        book.seat_serial = u64::MAX;
+        assert_eq!(
+            book.admit(R, None, Origin::Owner, Row::On, clock.at(0)),
+            Err(Refusal::ShuttingDown)
+        );
+        assert!(book.seats.is_empty() && book.requests[&R].log.is_empty());
+        book.batches = u64::MAX;
+        assert_eq!(book.register_batch(clock.at(0)), Err(BatchRefusal::Busy));
+        book.serial = u64::MAX;
+        set(&mut book, &clock, Setting::Off);
+        assert_eq!(book.pick(clock.at(0)), None);
+        book.last = u64::MAX;
+        assert_eq!(
+            book.admit_set(Setting::Off, clock.at(0)),
+            Err(SetRefusal::ShuttingDown)
+        );
+    }
+
+    #[test]
+    fn an_observation_only_request_belongs_to_its_batch() {
+        let clock = Clock::new();
+        let mut book = active(&clock);
+        let id = book.register_batch(clock.at(0)).expect("a batch");
+        book.observe(R, Origin::Batch(id), "run_1".to_owned(), clock.at(0));
+        assert!(book.requests[&R].interrupted.is_none());
+        set(&mut book, &clock, Setting::Off);
+        assert!(book.requests[&R].interrupted.is_some(), "stopped with it");
+        // Observed after its batch ended: stopped at once.
+        let late = RequestId(2);
+        book.observe(late, Origin::Batch(id), "run_2".to_owned(), clock.at(0));
+        assert!(book.requests[&late].interrupted.is_some());
+    }
+
+    /// A process whose clock reads the number of milliseconds in `.1`.
+    fn process() -> (Arc<Controls>, Arc<AtomicU64>) {
+        let base = Instant::now();
+        let ms = Arc::new(AtomicU64::new(0));
+        let read = ms.clone();
+        let controls = Arc::new(Controls::new(move || {
+            base + Duration::from_millis(read.load(SeqCst))
+        }));
+        controls.step(Book::activate);
+        (controls, ms)
+    }
+
+    fn launch(controls: &Arc<Controls>) -> Launch {
+        Launch::open(controls.clone(), Origin::Owner, Row::On).expect("an id")
+    }
+
+    fn stop(controls: &Controls) {
+        controls.fences().publish_stop((controls.clock)());
+    }
+
+    fn open_seats(controls: &Controls) -> usize {
+        controls.step(|book, _| book.seats.len())
+    }
+
+    #[test]
+    fn a_start_continues_only_its_own_seat() {
+        let (controls, _) = process();
+        let launch = launch(&controls);
+        // The same request and origin twice, each on its own seat.
+        let mut first = launch.admit().expect("a start");
+        let second = launch.admit().expect("another start");
+        assert_ne!(first.seat, second.seat);
+        second.settle(Effect::NotCommitted);
+        // The other one could be continued; this one still cannot.
+        assert_eq!(first.admit_next(), Err(Refusal::SeatMismatch));
+        first.settle(Effect::CommittedNoRun);
+        assert_eq!(first.admit_next(), Ok(()));
+        // An omitted seat is a new start: the first one stays owed.
+        let third = controls
+            .step(|book, seen| book.admit(launch.request(), None, Origin::Owner, Row::On, seen));
+        assert!(third.is_ok_and(|a| a.seat != first.seat && a.seat != second.seat));
+        assert_eq!(open_seats(&controls), 3);
+    }
+
+    #[test]
+    fn a_dropped_start_ends_nothing() {
+        let (controls, _) = process();
+        let launch = launch(&controls);
+        drop(launch.admit().expect("a start"));
+        assert_eq!(open_seats(&controls), 1);
+    }
+
+    #[test]
+    fn go_and_may_accept_say_no_from_the_cut_and_after_a_loss() {
+        let (controls, ms) = process();
+        let start = launch(&controls).admit().expect("a start");
+        stop(&controls);
+        ms.store(CUT - 1, SeqCst);
+        assert_eq!(start.go(), Ok(()));
+        assert!(start.may_accept());
+        ms.store(CUT, SeqCst);
+        assert_eq!(start.go(), Err(Refusal::ShuttingDown));
+        assert!(!start.may_accept());
+
+        let (controls, _) = process();
+        let start = launch(&controls).admit().expect("a start");
+        controls.fences().publish_loss();
+        assert!(!start.may_accept(), "also before a step records it");
+        assert_eq!(start.go(), Err(Refusal::OwnershipLost));
+    }
+
+    #[test]
+    fn a_held_start_ends_before_the_cut_and_stays_open_from_it() {
+        for (at, left) in [(CUT - 1, 0), (CUT, 1)] {
+            let (controls, ms) = process();
+            let start = launch(&controls).admit().expect("a start");
+            stop(&controls);
+            ms.store(at, SeqCst);
+            start.end_held();
+            assert_eq!(open_seats(&controls), left, "at {at}");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_classed_by_its_error() {
+        for (error, effect_possible) in [
+            (StoreError::StaleEpoch, false),
+            (
+                StoreError::Backend(orch_core::Error::other("lost receipt")),
+                true,
+            ),
+        ] {
+            let (controls, _) = process();
+            let launch = launch(&controls);
+            launch.admit().expect("a start").fail(&error);
+            assert_eq!(launch.sample().effect_possible, effect_possible, "{error}");
+            assert_eq!(open_seats(&controls), 0);
+            stop(&controls);
+            let line = controls.step(|book, seen| book.lines(false, seen).seats);
+            // Ended before the stop: history, whatever its custody was.
+            assert_eq!(line, Some(LineEnd::Done));
+        }
     }
 }

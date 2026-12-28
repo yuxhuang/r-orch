@@ -19,6 +19,7 @@ use crate::container::{
     held_launch::{Factory, LaunchRefused, LaunchSettlement, ReapUnresolved, classify_shell_exit},
     restart_authority::{Authority, RenewError, observe_not_started},
 };
+use crate::joined_controls::{self, Launch};
 use crate::run_cap;
 use crate::run_events::RunEventSequence;
 mod disposal;
@@ -123,6 +124,8 @@ pub(super) enum Blocked {
     Criteria,
     Exhausted,
     Recovery,
+    /// The start controls of a gated dispatch refused it.
+    Controls(joined_controls::Refusal),
 }
 impl Blocked {
     /// The kind's name, for an owner that must tell the kinds apart without
@@ -138,6 +141,14 @@ impl Blocked {
             Blocked::Criteria => "criteria",
             Blocked::Exhausted => "exhausted",
             Blocked::Recovery => "recovery",
+            Blocked::Controls(refusal) => match refusal {
+                joined_controls::Refusal::ShuttingDown => "shutting_down",
+                joined_controls::Refusal::OwnershipLost => "ownership_lost",
+                joined_controls::Refusal::Interrupted => "interrupted",
+                joined_controls::Refusal::SwitchedOff => "switched_off",
+                joined_controls::Refusal::Unreadable => "switch_unreadable",
+                joined_controls::Refusal::SeatMismatch => "seat_mismatch",
+            },
         }
     }
 }
@@ -457,6 +468,8 @@ pub(super) struct Control {
     /// Set before the collector goes to the finish owner: what becomes of its
     /// lines is the finish's to record from then on.
     finish_submitted: AtomicBool,
+    /// The start controls of a gated dispatch; unset on every production path.
+    gate: std::sync::OnceLock<Arc<start::Gate>>,
     #[cfg(test)]
     seams: Seams,
 }
@@ -640,6 +653,7 @@ impl Control {
             live: std::sync::Mutex::new(LiveEvents::default()),
             retained: std::sync::Mutex::new(None),
             finish_submitted: AtomicBool::new(false),
+            gate: std::sync::OnceLock::new(),
             #[cfg(test)]
             seams: Seams::default(),
         }
@@ -749,9 +763,25 @@ impl Control {
         orch_core::Result<orch_core::process::SpawnedChild>,
         (orch_core::process::HeldChild, StartError),
     > {
+        self.release_when(child, grace, || true)
+    }
+
+    /// [`Self::release`] that asks `go` last, after the cancel check.
+    pub(super) fn release_when(
+        &self,
+        child: orch_core::process::HeldChild,
+        grace: Option<&SupervisionGrace>,
+        go: impl FnOnce() -> bool,
+    ) -> std::result::Result<
+        orch_core::Result<orch_core::process::SpawnedChild>,
+        (orch_core::process::HeldChild, StartError),
+    > {
         let _phase = self.phase.lock().unwrap_or_else(|error| error.into_inner());
         if self.token.is_cancelled() {
             return Err((child, StartError::Cancelled));
+        }
+        if !go() {
+            return Err((child, StartError::ReleaseRefused));
         }
         let released = SupervisionGrace::release(grace, child);
         if matches!(&released, Ok(Ok(_))) {
@@ -1328,6 +1358,16 @@ impl Runtime {
         })
     }
     pub(super) async fn dispatch(&self, request: Dispatch) -> Result<Job> {
+        self.dispatch_controlled(request, None).await
+    }
+
+    /// [`Self::dispatch`] under the start controls of one launch request.
+    /// Nothing in production passes them.
+    pub(super) async fn dispatch_controlled(
+        &self,
+        request: Dispatch,
+        launch: Option<Arc<Launch>>,
+    ) -> Result<Job> {
         #[cfg(test)]
         if let Some(command) = self
             .bound_test
@@ -1351,6 +1391,9 @@ impl Runtime {
         {
             if let Some(run) = &receipt {
                 self.continuations.disposals.offer(run);
+                if let Some(launch) = &launch {
+                    launch.observe(run.clone());
+                }
             }
             let (send, response) = oneshot::channel();
             let _ = send.send(Arc::new(Ok(Outcome::Replay(receipt))));
@@ -1406,6 +1449,10 @@ impl Runtime {
         #[cfg(test)]
         if let Some(probe) = &self.bound_test {
             probe.prepare_control(&request, &control);
+        }
+        if let Some(launch) = launch {
+            // A new control: nothing has set it.
+            let _ = control.gate.set(Arc::new(start::Gate::new(launch)));
         }
         cancels.insert(request.task.clone(), control.clone());
         let deps = self.deps.clone();
@@ -1983,6 +2030,7 @@ async fn execute(
     continuations: Arc<Continuations>,
 ) -> Result<Outcome> {
     let token = control.token.clone();
+    let controls = control.gate.get().cloned();
     #[cfg(not(test))]
     let gate = serial.clone().lock_owned().await;
     #[cfg(test)]
@@ -2030,6 +2078,9 @@ async fn execute(
     .await
     .map_err(|error| Error::Start(Box::new(error)))?
     {
+        if let (Some(controls), Some(run)) = (&controls, &receipt) {
+            controls.observe(run);
+        }
         return Ok(Outcome::Replay(receipt));
     }
     if token.is_cancelled() {
@@ -2083,7 +2134,7 @@ async fn execute(
         control: &control,
         armed: true,
     };
-    let started = start::start_adapter_lifecycle(
+    let started = start::start_adapter_lifecycle_gated(
         start::StartContext {
             storage: match &fence {
                 Some(fence) => fence.as_ref(),
@@ -2252,28 +2303,53 @@ async fn execute(
             }
         },
         deps.process.clone(),
+        controls.clone(),
     )
     .await;
     let started = match started {
-        Ok(AdapterLifecycleOutcome::Released(started)) => started,
+        Ok(AdapterLifecycleOutcome::Released(started)) => {
+            if let Some(controls) = &controls {
+                controls.end(false);
+            }
+            started
+        }
         Ok(AdapterLifecycleOutcome::NotStarted(outcome)) => {
             return Ok(match outcome {
                 PrepareOutcome::Replay(receipt) => Outcome::Replay(receipt),
                 PrepareOutcome::AtCapacity => Outcome::AtCapacity,
+                PrepareOutcome::Controlled(refusal) => Outcome::Blocked(Blocked::Controls(refusal)),
                 PrepareOutcome::Exhausted(row) => {
+                    // A gated start's exhaustion is a further durable write:
+                    // it passes final admission again, on its own seat.
+                    if let Some(controls) = &controls
+                        && let Err(refusal) = controls.admit()
+                    {
+                        controls.end_held();
+                        return Ok(Outcome::Blocked(Blocked::Controls(refusal)));
+                    }
                     // Keep the gate until the exhaustion write is durable, as the
                     // outbound claim does. It is released before the events are
                     // published. The write asks for no workspace removal (E464).
                     #[cfg(test)]
                     Control::start_barrier(&control.seams.before_exhaustion).await;
-                    let events = super::permanent_failure::exhausted(
+                    let written = super::permanent_failure::exhausted(
                         deps.storage.as_ref(),
                         deps.caller.clone(),
                         row,
                         "retry budget exhausted".into(),
                         deps.clock.now_ms(),
                     )
-                    .await?;
+                    .await;
+                    if let Some(controls) = &controls {
+                        match &written {
+                            Ok(_) => {
+                                controls.settle(joined_controls::Effect::CommittedNoRun);
+                                controls.end(false);
+                            }
+                            Err(error) => controls.fail(error),
+                        }
+                    }
+                    let events = written?;
                     drop(gate);
                     let affected = events
                         .iter()
@@ -2296,8 +2372,20 @@ async fn execute(
             // A returned delivery failure already carries its cleanup result.
             // Keep its existing settlement and custody rules.
             control.child_unreaped.store(false, Ordering::Relaxed);
+            // A refused `go` undoes nothing: the claim stands for recovery and
+            // its seat stays open, so the stop's line is missed at `cut`.
+            if let Some(refusal) = controls.as_ref().and_then(|c| c.refused_go()) {
+                // A cleanup that failed may have left the child: the gate's
+                // drop then keeps claims held.
+                control.child_unreaped.store(
+                    failure.cleanup.is_some() || failure.delivery_cleanup.is_some(),
+                    Ordering::Relaxed,
+                );
+                drop(gate);
+                return Ok(Outcome::Blocked(Blocked::Controls(refusal)));
+            }
             gate.release();
-            return settle_failed_start(
+            let settled = settle_failed_start(
                 &deps,
                 &finish,
                 &serial,
@@ -2309,6 +2397,10 @@ async fn execute(
                 failure,
             )
             .await;
+            if let Some(controls) = &controls {
+                controls.end(custody_failed(&settled));
+            }
+            return settled;
         }
         Err(error) => {
             // A claim refused by the stop is no start failure: nothing was written.
@@ -3537,6 +3629,24 @@ fn claim_stop(bound: bool, phase: StartPhase, latched: bool, unresolved: bool) -
             (false, true) => ClaimStop::Retain,
             (false, false) => ClaimStop::Confirm,
         },
+    }
+}
+
+/// Whether the settlement of a failed start left what it held unsettled. An
+/// operation error that settled cleanly is not that.
+fn custody_failed(settled: &Result<Outcome>) -> bool {
+    match settled {
+        Ok(_) => false,
+        Err(Error::Start(error)) => matches!(
+            error.as_ref(),
+            StartError::AfterClaim(failure)
+                if failure.cleanup.is_some()
+                    || failure.delivery_cleanup.is_some()
+                    || failure
+                        .native_errors()
+                        .any(|error| ReapUnresolved::of(error).is_some())
+        ),
+        Err(_) => true,
     }
 }
 
