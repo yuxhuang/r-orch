@@ -601,7 +601,7 @@ async fn joined_host_discovery_refuses_once_stop_seals_spawn_work() {
     let root = tempfile::tempdir().expect("a new invented project");
     let host_facts = facts(root.path(), Box::new(|| Box::pin(std::future::pending())));
     let work = Arc::clone(&host_facts.discovery_work);
-    let host = JoinedHost::new(host_facts);
+    let host = JoinedHost::new(host_facts, Arc::new(orch_infra::clock::SystemClock));
 
     let discovery = host.discovery().expect("discovery is open before Stop");
     assert_eq!(discovery.codex_home(), root.path().join(".codex"));

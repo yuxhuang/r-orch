@@ -107,6 +107,16 @@ pub(crate) fn open(session: Session, peer: Peer) -> (OpContext, Channel) {
 }
 
 impl Channel {
+    #[cfg(test)]
+    pub(crate) fn output_capacity_probe(&self) -> impl Fn() -> Option<(usize, usize)> + use<> {
+        let queue = self.outbox.queue.downgrade();
+        move || {
+            queue
+                .upgrade()
+                .map(|queue| (queue.capacity(), queue.max_capacity()))
+        }
+    }
+
     /// Serve requests until the peer is gone or breaks the protocol. Once
     /// `drain` is set, admission is closed: further requests are refused as
     /// `shutting_down`, and the connection ends when nothing is left to answer

@@ -109,6 +109,15 @@ where
     bind_with_drain(base, daemon, None)
 }
 
+#[cfg(test)]
+pub(super) fn bind_for_drain_test<'a>(
+    base: &'a OpContext,
+    daemon: &'a Daemon<impl Runtime + Send + 'static, impl Host + Send + 'static>,
+    drain: watch::Receiver<bool>,
+) -> Result<Requests<'a>, ErrorBody> {
+    bind_with_drain(base, daemon, Some(drain))
+}
+
 fn bind_with_drain<'a, R, H>(
     base: &'a OpContext,
     daemon: &'a Daemon<R, H>,

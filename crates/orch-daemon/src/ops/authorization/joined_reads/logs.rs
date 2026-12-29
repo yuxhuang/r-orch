@@ -33,7 +33,7 @@ pub(in crate::ops::authorization) trait LogSource:
 
     /// Called when a part send cannot reserve capacity immediately and enters a
     /// pending reservation wait. No-op in production.
-    fn on_backpressure_pending(&mut self) {}
+    fn on_backpressure_pending(&mut self, #[cfg(test)] _parts: &tokio::sync::mpsc::Sender<Part>) {}
 }
 
 pub(in crate::ops::authorization) struct AdmittedLogs<'a, S> {
@@ -184,7 +184,12 @@ where
                         incomplete,
                         &mut lookup,
                         &mut check_authority,
-                        || events.on_backpressure_pending(),
+                        || {
+                            events.on_backpressure_pending(
+                                #[cfg(test)]
+                                parts,
+                            );
+                        },
                     )
                     .await
             } => {
@@ -558,7 +563,7 @@ mod tests {
             self.events.recv().await
         }
 
-        fn on_backpressure_pending(&mut self) {
+        fn on_backpressure_pending(&mut self, _parts: &tokio::sync::mpsc::Sender<Part>) {
             if let Some(notify) = self.on_pending.take() {
                 let _ = notify.send(());
             }

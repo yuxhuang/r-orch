@@ -76,17 +76,26 @@ impl Clock for StepClock {
     }
 }
 
+type BackpressureProbe = Box<dyn FnMut(&mpsc::Sender<Part>, usize) + Send>;
+
 struct LiveStream {
     events: EventSubscription,
+    events_seen: usize,
     backpressure_pending: Option<oneshot::Sender<()>>,
+    backpressure_probe: Option<BackpressureProbe>,
 }
 
 impl LogSource for LiveStream {
     async fn next(&mut self) -> Option<Arc<OrchestratorEvent>> {
-        self.events.recv().await
+        let event = self.events.recv().await;
+        self.events_seen += usize::from(event.is_some());
+        event
     }
 
-    fn on_backpressure_pending(&mut self) {
+    fn on_backpressure_pending(&mut self, parts: &mpsc::Sender<Part>) {
+        if let Some(probe) = &mut self.backpressure_probe {
+            probe(parts, self.events_seen);
+        }
         if let Some(notify) = self.backpressure_pending.take() {
             let _ = notify.send(());
         }
@@ -106,6 +115,7 @@ struct LogsHarness {
     staging: Arc<StagingChanges>,
     subscribed: Mutex<Option<oneshot::Sender<()>>>,
     backpressure_pending: Mutex<Option<oneshot::Sender<()>>>,
+    backpressure_probe: Mutex<Option<BackpressureProbe>>,
 }
 
 impl LogsHarness {
@@ -123,6 +133,7 @@ impl LogsHarness {
             staging: Arc::default(),
             subscribed: Mutex::new(None),
             backpressure_pending: Mutex::new(None),
+            backpressure_probe: Mutex::new(None),
         }
     }
 
@@ -195,10 +206,21 @@ impl Runtime for LogsHarness {
             .lock()
             .expect("the backpressure hook lock is uncontended")
             .take();
+        let backpressure_probe = self
+            .backpressure_probe
+            .lock()
+            .expect("the backpressure probe lock is uncontended")
+            .take();
         Ok(LiveStream {
             events,
+            events_seen: 0,
             backpressure_pending,
+            backpressure_probe,
         })
+    }
+
+    fn dispatch_sample(&self) -> orch_engine::joined_controls::Sample {
+        unexpected("dispatch_sample")
     }
 
     fn read<T, W>(
@@ -385,6 +407,26 @@ impl Runtime for LogsHarness {
 }
 
 impl Host for LogsHarness {
+    fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore {
+        unexpected("remote_files")
+    }
+
+    fn discovery(&self) -> Result<Arc<dyn orch_infra::models::DiscoveryRuntime>, ErrorBody> {
+        unexpected("discovery")
+    }
+
+    fn remote_registry(&self) -> orch_infra::storage::remote::FileRemoteStore {
+        unexpected("remote_registry")
+    }
+
+    async fn peer_alias_in_use(
+        &self,
+        _caller: Caller,
+        _alias: String,
+    ) -> Result<bool, NativeReadError> {
+        unexpected("peer_alias_in_use")
+    }
+
     fn process(&self) -> crate::ops::state_projection::DaemonProcess {
         unexpected("process")
     }
@@ -1703,14 +1745,10 @@ async fn logs_follow_cleans_up_on_request_cancel_and_peer_disconnect() {
     }
 }
 
-/// Deterministic routed backpressure drain proof: fills the unread peer stream,
-/// session outbox (64 slots), forwarder, and 16-slot part channel until the
-/// routed `logs::run` task actually enters a pending `parts.reserve()` wait
-/// (`Poll::Pending`), then triggers Stop (`drain`) while keeping the peer open,
-/// verifies immediate subscriber and observation cleanup (before `WRITE_TIMEOUT`),
-/// bounded session termination, and clean `DataDir` reacquisition while the
-/// peer remains open.
-#[tokio::test]
+/// Signal drain from the pending reservation poll once the unread peer has
+/// backpressured both queues. Keep the peer open through the bounded cleanup,
+/// session termination and data-directory reacquisition.
+#[tokio::test(flavor = "current_thread")]
 async fn logs_follow_routed_drain_releases_stalled_follower_and_reacquires_directory() {
     let root = tempfile::tempdir().expect("an invented project");
     let project = root.path().to_str().expect("UTF-8 project path");
@@ -1731,28 +1769,63 @@ async fn logs_follow_routed_drain_releases_stalled_follower_and_reacquires_direc
     let harness = Arc::new(LogsHarness::new(Arc::clone(&bus)).with_storage(Arc::clone(&storage)));
     let (sub_tx, sub_rx) = oneshot::channel();
     *harness.subscribed.lock().expect("subscribe lock") = Some(sub_tx);
-    let (pending_tx, pending_rx) = oneshot::channel();
-    *harness
-        .backpressure_pending
-        .lock()
-        .expect("backpressure lock") = Some(pending_tx);
-
+    let (drained_tx, drained_rx) = oneshot::channel();
     let daemon = daemon_for(project, owner_of(project), &harness);
     let (mut to_daemon, read) = tokio::io::duplex(4096);
     // Tiny write buffer whose peer never reads, forcing backpressure all the
     // way back through write_loop -> outbox (64) -> forward_stream -> parts (16).
     let (write, unread) = tokio::io::duplex(4);
     let (drain, draining) = watch::channel(false);
-    let serving = requests::serve(
-        FrameReader::new(BufReader::new(read)),
-        write,
+    let (base, channel) = joined::open(
         session(CallerKind::Cli, SessionMode::Normal).session,
         Peer {
             uid: None,
             pid: None,
         },
+    );
+    let output_capacity = channel.output_capacity_probe();
+    let signal_drain = drain.clone();
+    let mut drained_tx = Some(drained_tx);
+    let observation = Arc::clone(&daemon.observations);
+    let observed_bus = Arc::clone(&bus);
+    *harness
+        .backpressure_probe
+        .lock()
+        .expect("backpressure probe lock") = Some(Box::new(move |parts, events_seen| {
+        let (output_slots, output_max) = output_capacity().expect("output queue is still live");
+        // Each event in this fixture produces one part. With the writer and
+        // forwarder each holding one, this poll is for the next part after
+        // all queue slots and both in-flight positions have filled.
+        if output_slots != 0
+            || parts.capacity() != 0
+            || events_seen <= output_max + parts.max_capacity() + 2
+        {
+            return;
+        }
+        let Some(drained_tx) = drained_tx.take() else {
+            return;
+        };
+        assert_eq!(observed_bus.subscriber_count(), 1);
+        assert_eq!(
+            observation.lock().expect("observations uncontended").len(),
+            1
+        );
+        // The hook is synchronous inside Poll::Pending. On this current-thread
+        // runtime neither consumer can make progress between the checks and Stop.
+        signal_drain
+            .send(true)
+            .expect("signal daemon drain at the pending reservation");
+        drained_tx
+            .send(tokio::time::Instant::now())
+            .expect("report drain signal");
+    }));
+    let mut bound = requests::bind_for_drain_test(&base, &daemon, draining.clone())
+        .expect("bind the routed requests with drain");
+    let serving = channel.serve(
+        FrameReader::new(BufReader::new(read)),
+        write,
         draining,
-        &daemon,
+        &mut bound,
     );
     let driving = async {
         to_daemon
@@ -1778,31 +1851,14 @@ async fn logs_follow_routed_drain_releases_stalled_follower_and_reacquires_direc
         for attempt in 0..100 {
             bus.emit(retry_event(LOCAL_RUN, attempt));
         }
-        // Deterministic barrier: only fires after parts.reserve() returned Poll::Pending.
-        tokio::time::timeout(BOUND, pending_rx)
+        let signalled_at = tokio::time::timeout(BOUND, drained_rx)
             .await
-            .expect("routed follower reached pending part reservation in time")
-            .expect("backpressure barrier fired");
-        assert_eq!(
-            bus.subscriber_count(),
-            1,
-            "subscriber is still live while stalled before Stop"
-        );
-        assert_eq!(
-            daemon
-                .observations
-                .lock()
-                .expect("observations uncontended")
-                .len(),
-            1,
-            "observation is still registered while stalled before Stop"
-        );
-
-        drain.send(true).expect("signal daemon drain");
+            .expect("both queues filled and drain was signalled in time")
+            .expect("drain was signalled from the pending reservation");
 
         // Drain must end the stalled follower immediately, well before the 5 s
         // WRITE_TIMEOUT could fire.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout_at(signalled_at + Duration::from_secs(2), async {
             loop {
                 let subs = bus.subscriber_count();
                 let obs = daemon
@@ -1823,10 +1879,10 @@ async fn logs_follow_routed_drain_releases_stalled_follower_and_reacquires_direc
         (to_daemon, unread)
     };
 
-    let (served, kept_peer) = tokio::time::timeout(BOUND, async { tokio::join!(serving, driving) })
+    let ((), kept_peer) = tokio::time::timeout(BOUND, async { tokio::join!(serving, driving) })
         .await
         .expect("stalled routed session terminates within drain bound while peer stays open");
-    served.expect("served");
+    drop(bound);
     assert_eq!(bus.subscriber_count(), 0);
     assert!(
         daemon
