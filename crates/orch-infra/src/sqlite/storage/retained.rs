@@ -1,6 +1,6 @@
 //! SQLite-only producer extension. Core callbacks remain FnOnce and Send.
 use super::*;
-use crate::blob::{BlobHash, BlobReferences, ReferenceError};
+use crate::blob::{BlobError, BlobHash, BlobReferences, ReferenceError};
 use crate::sqlite::writer::policy::Episode;
 use crate::sqlite::{DeletionExclusion, DeletionHold, blob_delete::ObjectHold};
 use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
@@ -8,7 +8,7 @@ use orch_core::store::{
     UnitOfWork,
     leases::{Lease, LeaseWrite},
 };
-use std::future::Future;
+use std::{future::Future, io::Read};
 
 tokio::task_local! {
     static NOT_STARTED_REFUSAL: std::cell::Cell<bool>;
@@ -49,13 +49,14 @@ impl WriteAttempt {
     }
 }
 
+type AttachmentHold = (DeletionHold, ObjectHold);
+
 /// Only a successful publication in this storage can construct this batch.
 pub struct PublishedAttachments {
     owner: std::sync::Weak<Owner>,
     caller: Caller,
     files: Vec<(String, BlobHash, i64)>,
-    /// Held since before the first `put`; it ends in the unit that registers the files.
-    _hold: (DeletionHold, ObjectHold),
+    hold: AttachmentHold,
 }
 
 /// The existing keyed executor returns the owning task only for a new change.
@@ -85,11 +86,7 @@ impl SqliteStorage {
                 return Err(StoreError::Unrepresentable);
             }
         }
-        // The caller's handle and the lock of the directory's objects (issue 135).
-        let hold = (
-            exclusion.hold(),
-            port(self.owner.writer.object_lock().hold())?,
-        );
+        let hold = self.attachment_hold(exclusion)?;
         let mut published = Vec::with_capacity(files.len());
         for (name, bytes) in files {
             let hash = self
@@ -104,8 +101,52 @@ impl SqliteStorage {
             owner: Arc::downgrade(&self.owner),
             caller,
             files: published,
-            _hold: hold,
+            hold,
         })
+    }
+
+    /// Publish one ordinary attachment at a time, retaining only naming metadata.
+    /// The producer supplies admitted names and readers over the checked objects.
+    /// It may open each reader lazily; a reader or iterator error refuses the batch.
+    /// Earlier objects then remain unnamed for the existing sweep.
+    pub fn publish_ordinary_attachments<R: Read>(
+        &self,
+        caller: Caller,
+        files: impl IntoIterator<Item = store::Result<(String, R)>>,
+        exclusion: &DeletionExclusion,
+    ) -> store::Result<PublishedAttachments> {
+        port(self.owner.shared.available())?;
+        let hold = self.attachment_hold(exclusion)?;
+        let mut published = Vec::new();
+        for input in files {
+            let (name, reader) = input?;
+            let (hash, size) =
+                self.owner
+                    .shared
+                    .disk
+                    .put_reader(reader)
+                    .map_err(|error| match error {
+                        BlobError::TooLarge { .. } => {
+                            backend("ordinary attachment exceeds the 64 MiB per-file limit")
+                        }
+                        _ => backend("attachment publication failed"),
+                    })?;
+            published.push((name, hash, size as i64));
+        }
+        Ok(PublishedAttachments {
+            owner: Arc::downgrade(&self.owner),
+            caller,
+            files: published,
+            hold,
+        })
+    }
+
+    fn attachment_hold(&self, exclusion: &DeletionExclusion) -> store::Result<AttachmentHold> {
+        // The caller's handle and the lock of the directory's objects (issue 135).
+        Ok((
+            exclusion.hold(),
+            port(self.owner.writer.object_lock().hold())?,
+        ))
     }
 }
 
@@ -119,6 +160,7 @@ pub struct RetainedWrite {
     lane: store::Lane,
     pub(super) episode: Episode,
     pending: Option<tokio::task::JoinHandle<Result<()>>>,
+    unknown_attachment_hold: Option<Arc<Mutex<Option<AttachmentHold>>>>,
     may_submit: bool,
     unknown: bool,
 }
@@ -137,6 +179,7 @@ impl SqliteStorage {
             lane,
             episode: Episode::new(self.owner.shared.state.clone(), deadline),
             pending: None,
+            unknown_attachment_hold: None,
             may_submit: true,
             unknown: false,
         }
@@ -188,8 +231,8 @@ impl RetainedWrite {
         {
             return Err(StoreError::Unrepresentable);
         }
-        self.attempt_unit(Box::new(move |unit| {
-            let PublishedAttachments { files, _hold, .. } = files;
+        let PublishedAttachments { files, hold, .. } = files;
+        let work = Box::new(move |unit: &mut Unit<'_, '_>| {
             if let Some(task) = work(unit)? {
                 for (name, hash, size) in files {
                     let result = (|| {
@@ -220,8 +263,8 @@ impl RetainedWrite {
                 }
             }
             Ok(())
-        }))
-        .await
+        });
+        self.attempt_with_custody(work, None, Some(hold)).await
     }
 
     /// Extend the final stop unit with the same indexed absence check used
@@ -257,6 +300,15 @@ impl RetainedWrite {
         work: UnitWork,
         prune: Option<&super::prune::PruneLease>,
     ) -> store::Result<WriteAttempt> {
+        self.attempt_with_custody(work, prune, None).await
+    }
+
+    async fn attempt_with_custody(
+        &mut self,
+        work: UnitWork,
+        prune: Option<&super::prune::PruneLease>,
+        attachment_hold: Option<AttachmentHold>,
+    ) -> store::Result<WriteAttempt> {
         if !self.may_submit || self.pending.is_some() {
             return Err(backend(
                 "write requires its prior receipt or outcome reconciliation",
@@ -275,35 +327,46 @@ impl RetainedWrite {
         let startup = Arc::new(Mutex::new(None));
         let staged_startup = startup.clone();
         let settled_shared = shared.clone();
+        let unknown_hold = attachment_hold.as_ref().map(|_| Arc::new(Mutex::new(None)));
+        let writer_hold = unknown_hold.clone();
         let submit = || {
-            self.storage.owner.writer.submit_episode(
-                lane,
-                self.episode.clone(),
-                move |tx| {
-                    let changes = tx.total_changes();
-                    let mut unit = Unit::new(tx, &caller, &shared);
-                    // A3 contains only arbitrary caller work, never adapter setup or completion.
-                    let result = super::super::writer::contain::contain(&shared.state, || {
-                        work(&mut unit).map_err(SqliteError::Store)
-                    });
-                    // A row changed in this transaction, whatever becomes of it: the
-                    // invocation may have crossed its first destination write (E26).
-                    if tx.total_changes() != changes {
-                        shared.memory.note_destination_write();
-                    }
-                    *staged_startup
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        unit.restart_issued.borrow_mut().take();
-                    #[cfg(test)]
-                    if let Some(probe) = &shared.write_completion_probe {
-                        probe(tx);
-                    }
-                    result?;
-                    unit.ensure_committable()
-                },
-                || {},
-            )
+            let work = move |tx: &rusqlite::Transaction<'_>| {
+                let changes = tx.total_changes();
+                let mut unit = Unit::new(tx, &caller, &shared);
+                // A3 contains only arbitrary caller work, never adapter setup or completion.
+                let result = super::super::writer::contain::contain(&shared.state, || {
+                    work(&mut unit).map_err(SqliteError::Store)
+                });
+                // A row changed in this transaction, whatever becomes of it: the
+                // invocation may have crossed its first destination write (E26).
+                if tx.total_changes() != changes {
+                    shared.memory.note_destination_write();
+                }
+                *staged_startup
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    unit.restart_issued.borrow_mut().take();
+                #[cfg(test)]
+                if let Some(probe) = &shared.write_completion_probe {
+                    probe(tx);
+                }
+                result?;
+                unit.ensure_committable()
+            };
+            let writer = &self.storage.owner.writer;
+            let episode = self.episode.clone();
+            match attachment_hold.zip(writer_hold) {
+                Some((hold, slot)) => {
+                    writer.submit_episode_with_settlement(lane, episode, work, move |outcome| {
+                        if outcome == WriteOutcome::Unknown {
+                            *slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
+                        }
+                    })
+                }
+                None => writer.submit_episode(lane, episode, work, || {}),
+            }
         };
         let submitted = match prune {
             Some(prune) => prune.hand_over(submit),
@@ -325,7 +388,11 @@ impl RetainedWrite {
                 return port::<WriteAttempt>(Err(error));
             }
         };
+        // The writer fills the slot only for an unknown outcome. Keep that
+        // custody through receipt collection, even if the producer disappears.
+        self.unknown_attachment_hold = unknown_hold.clone();
         self.pending = Some(tokio::task::spawn_blocking(move || {
+            let _hold = unknown_hold;
             let result = receipt.wait();
             // Activation follows a known successful COMMIT, even if the caller
             // abandoned its future. Unknown outcomes never activate startup.
@@ -403,16 +470,21 @@ impl RetainedWrite {
         if let Err(error) = &result {
             self.storage.owner.shared.memory.observe(error);
         }
+        let (outcome, retry_code, accounting) = self.episode.snapshot();
         if let Some(payload) = result
             .as_ref()
             .err()
             .and_then(SqliteError::callback_panic)
             .and_then(|p| p.take())
         {
-            self.episode.finish();
+            if outcome == WriteOutcome::Unknown && self.unknown_attachment_hold.is_some() {
+                self.unknown = true;
+            } else {
+                self.unknown_attachment_hold.take();
+                self.episode.finish();
+            }
             std::panic::resume_unwind(payload);
         }
-        let (outcome, retry_code, accounting) = self.episode.snapshot();
         let terminal = matches!(
             &result,
             Err(SqliteError::Overloaded
@@ -445,6 +517,9 @@ impl RetainedWrite {
         };
         self.may_submit = attempt.retryable();
         self.unknown = outcome == WriteOutcome::Unknown;
+        if !self.unknown {
+            self.unknown_attachment_hold.take();
+        }
         if !self.may_submit && !self.unknown {
             self.episode.finish();
         }
@@ -484,6 +559,7 @@ impl RetainedWrite {
             return Err(backend("write has no settled unknown outcome"));
         }
         self.unknown = false;
+        self.unknown_attachment_hold.take();
         if committed {
             self.storage.owner.shared.state.writer_committed();
         }
@@ -530,6 +606,308 @@ mod tests {
             }))
             .expect("invented task encodes"),
         ))
+    }
+
+    fn object_lock_is_held(data: &DataDir) -> bool {
+        match data
+            .root()
+            .lock(nix::fcntl::FlockArg::LockExclusiveNonblock)
+        {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(error) => panic!("probe the directory object lock: {error}"),
+        }
+    }
+
+    fn abandoned_ordinary_wait_releases_known_custody(commit: bool) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("invented test runtime");
+        runtime.block_on(async {
+            let (_root, data) = crate::sqlite::test_data();
+            let data = Arc::new(data);
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+                .expect("invented storage");
+            let exclusion = DeletionExclusion::default();
+            let files = storage
+                .publish_ordinary_attachments(
+                    owner(),
+                    [Ok(("sample.bin".into(), b"invented bytes".as_slice()))],
+                    &exclusion,
+                )
+                .expect("publish an invented attachment");
+
+            // Keep the only blocking worker occupied until after the SQLite
+            // writer has processed the job queued behind the attachment.
+            let (occupied, blocking_running) = oneshot::channel();
+            let (unblock, blocked) = mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                occupied.send(()).expect("signal occupied worker");
+                let _ = blocked.recv();
+            });
+            blocking_running.await.expect("blocking worker started");
+
+            let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+            let (entered, running) = oneshot::channel();
+            let (release, paused) = mpsc::channel::<()>();
+            let mut attempt = Box::pin(write.attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    unit.create(attached_task("tsk_abandoned", &["sample.bin"]))?;
+                    entered.send(()).expect("signal open transaction");
+                    paused.recv().expect("resume the attachment write");
+                    if commit {
+                        Ok(Some("tsk_abandoned".into()))
+                    } else {
+                        Err(StoreError::Unrepresentable)
+                    }
+                }),
+            ));
+            assert!(futures::poll!(&mut attempt).is_pending());
+            tokio::time::timeout(Duration::from_secs(5), running)
+                .await
+                .expect("writer reaches its callback")
+                .expect("attachment transaction entered");
+            drop(attempt);
+            assert!(
+                object_lock_is_held(&data),
+                "pending SQL holds the object lock"
+            );
+
+            let next_data = data.clone();
+            let next = storage
+                .owner
+                .writer
+                .submit(super::super::super::Lane::Maintenance, None, move |_| {
+                    Ok(object_lock_is_held(&next_data))
+                })
+                .expect("queue the following writer operation");
+            release.send(()).expect("settle the attachment write");
+            let held_after_settlement = next.wait().expect("following writer operation");
+            unblock.send(()).expect("let the receipt worker run");
+            blocker.await.expect("blocking worker released");
+            let result = write.receive().await.expect("recover the original receipt");
+            if commit {
+                assert_eq!(result.outcome, WriteOutcome::Committed);
+                result.result.expect("attachment committed");
+            } else {
+                assert_eq!(result.outcome, WriteOutcome::RolledBack);
+                assert!(result.result.is_err());
+            }
+            assert!(
+                !held_after_settlement,
+                "known settlement releases the object lock before the next writer operation"
+            );
+            assert_eq!(exclusion.unless_held(|| ()), Some(()));
+            drop(write);
+            storage.close().await.expect("close invented storage");
+        });
+    }
+
+    #[test]
+    fn cancelled_ordinary_wait_releases_object_lock_after_commit() {
+        abandoned_ordinary_wait_releases_known_custody(true);
+    }
+
+    #[test]
+    fn cancelled_ordinary_wait_releases_object_lock_after_rollback() {
+        abandoned_ordinary_wait_releases_known_custody(false);
+    }
+
+    #[tokio::test]
+    async fn ordinary_publication_streams_empty_and_max_files_across_concurrent_batches() {
+        use crate::blob::MAX_BLOB_BYTES;
+        use std::os::unix::fs::MetadataExt;
+
+        let (root, data) = crate::sqlite::test_data();
+        let exclusion = DeletionExclusion::default();
+        let at_settlement = exclusion.clone();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                write_completion_probe: Some(Arc::new(move |_| {
+                    assert!(
+                        at_settlement.unless_held(|| ()).is_none(),
+                        "the final unit still excludes deletion after inserting references"
+                    );
+                })),
+                ..StorageOptions::default()
+            },
+        )
+        .expect("invented storage");
+
+        let start_together = std::sync::Barrier::new(2);
+        let publish = |names, first_byte, second_byte| {
+            start_together.wait();
+            let start = Instant::now();
+            let files = storage
+                .publish_ordinary_attachments(
+                    owner(),
+                    [
+                        (names, 0, 0),
+                        ("first.bin", first_byte, MAX_BLOB_BYTES),
+                        ("second.bin", second_byte, MAX_BLOB_BYTES),
+                    ]
+                    .into_iter()
+                    .map(|(name, byte, size)| Ok((name.into(), std::io::repeat(byte).take(size)))),
+                    &exclusion,
+                )
+                .expect("publish generated ordinary files");
+            (files, start.elapsed())
+        };
+        let [(first, first_time), (second, second_time)] = std::thread::scope(|scope| {
+            let first = scope.spawn(|| publish("first-empty.bin", b'a', b'b'));
+            let second = scope.spawn(|| publish("second-empty.bin", b'a', b'c'));
+            [
+                first.join().expect("first publisher finishes"),
+                second.join().expect("second publisher finishes"),
+            ]
+        });
+        assert_eq!(first.files[0].1, BlobHash::of(b""));
+        assert_eq!(first.files[0].2, 0);
+        assert_eq!(
+            first.files[1].1, second.files[1].1,
+            "identical maximum files deduplicate"
+        );
+        assert_ne!(first.files[2].1, second.files[2].1);
+        assert_eq!(first.files[1].2 as u64, MAX_BLOB_BYTES);
+        let mut allocated = 0;
+        for (_, hash, size) in [
+            &first.files[0],
+            &first.files[1],
+            &first.files[2],
+            &second.files[2],
+        ] {
+            let hex = hash.to_string();
+            let metadata = root
+                .path()
+                .join("data/blobs/sha256")
+                .join(&hex[..2])
+                .join(&hex[2..4])
+                .join(hex)
+                .metadata()
+                .expect("published object is on disk");
+            assert_eq!(metadata.len(), *size as u64);
+            allocated += metadata.blocks() * 512;
+        }
+
+        let mut settlement = Duration::ZERO;
+        for (files, task, empty) in [
+            (first, "tsk_first", "first-empty.bin"),
+            (second, "tsk_second", "second-empty.bin"),
+        ] {
+            let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+            let start = Instant::now();
+            let result = write
+                .attempt_attached(
+                    files,
+                    Box::new(move |unit| {
+                        unit.create(attached_task(task, &[empty, "first.bin", "second.bin"]))?;
+                        Ok(Some(task.into()))
+                    }),
+                )
+                .await
+                .expect("settle ordinary write");
+            settlement += start.elapsed();
+            assert_eq!(result.outcome, WriteOutcome::Committed);
+            result.result.expect("register whole batch");
+            assert_eq!(
+                storage
+                    .read_attachment(owner(), task, empty)
+                    .await
+                    .expect("read registered empty attachment")
+                    .0,
+                AttachmentRead::Found(Vec::new())
+            );
+        }
+        assert_eq!(exclusion.unless_held(|| ()), Some(()));
+        eprintln!(
+            "ordinary resource sample: bytes presented={} unique unregistered bytes={} allocated object bytes={allocated} publish={first_time:?},{second_time:?} settlement total={settlement:?}",
+            4 * MAX_BLOB_BYTES,
+            3 * MAX_BLOB_BYTES
+        );
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn ordinary_publication_probes_growth_without_naming_the_batch() {
+        use crate::blob::MAX_BLOB_BYTES;
+
+        let (root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let exclusion = DeletionExclusion::default();
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+
+        struct Generated {
+            bytes: std::io::Take<std::io::Repeat>,
+            observed: u64,
+        }
+
+        impl Read for Generated {
+            fn read(&mut self, window: &mut [u8]) -> std::io::Result<usize> {
+                assert!(window.len() <= 64 * 1024);
+                if self.observed == MAX_BLOB_BYTES {
+                    assert_eq!(window.len(), 1, "probe only the first byte above the limit");
+                }
+                let count = self.bytes.read(window)?;
+                self.observed += count as u64;
+                Ok(count)
+            }
+        }
+
+        let result = storage.publish_ordinary_attachments(
+            owner(),
+            [("before.bin", 3), ("growing.bin", MAX_BLOB_BYTES + 1)]
+                .into_iter()
+                .map(|(name, size)| {
+                    Ok((
+                        name.into(),
+                        Generated {
+                            bytes: std::io::repeat(b'x').take(size),
+                            observed: 0,
+                        },
+                    ))
+                }),
+            &exclusion,
+        );
+        let Err(error) = result else {
+            panic!("one excess byte must refuse the whole batch");
+        };
+        assert!(error.to_string().contains("64 MiB per-file limit"));
+        assert_eq!(exclusion.unless_held(|| ()), Some(()));
+        assert_eq!(
+            storage
+                .owner
+                .shared
+                .disk
+                .get(&BlobHash::of(b"xxx"))
+                .expect("earlier object is unnamed"),
+            b"xxx"
+        );
+        assert_eq!(
+            root.path()
+                .join("data/blobs/tmp")
+                .read_dir()
+                .expect("open scratch directory")
+                .count(),
+            0
+        );
+        let conn =
+            crate::sqlite::open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("read synthetic registration");
+        let counts: (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM blobs), (SELECT COUNT(*) FROM task_attachments)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("count unpublished files and names");
+        assert_eq!(counts, (0, 0));
+        drop(conn);
+        storage.close().await.expect("close invented storage");
     }
 
     #[tokio::test]
@@ -594,11 +972,11 @@ mod tests {
         let hash = body.clone();
         let new = b"invented rollback object";
         let files = storage
-            .publish_attachments(
+            .publish_ordinary_attachments(
                 owner(),
-                vec![
-                    ("new.png".into(), new.to_vec()),
-                    ("old.png".into(), b"no replacement".to_vec()),
+                [
+                    Ok(("new.png".into(), new.as_slice())),
+                    Ok(("old.png".into(), b"no replacement".as_slice())),
                 ],
                 &exclusion,
             )
@@ -1244,16 +1622,19 @@ mod tests {
     #[tokio::test]
     async fn unknown_real_commit_requires_same_caller_snapshot_reconciliation() {
         let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
         let mut once = true;
+        let exclusion = DeletionExclusion::default();
         let storage = SqliteStorage::open(
-            Arc::new(data),
+            data.clone(),
             StorageOptions {
                 writer_commit_probe: Some(Box::new(move |tx| {
                     if !once {
                         return None;
                     }
                     once = false;
-                    tx.execute_batch("COMMIT").unwrap();
+                    tx.execute_batch("COMMIT")
+                        .expect("commit before losing the receipt");
                     Some(Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(10),
                         None,
@@ -1262,28 +1643,79 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
-        let mut write = storage.retained_write(owner(), store::Lane::Events, None);
+        .expect("invented storage");
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [Ok(("sample.bin".into(), b"durable bytes".as_slice()))],
+                &exclusion,
+            )
+            .expect("durable unnamed object");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
         let first = write
-            .attempt(Box::new(|unit| unit.create(team("durable")).map(|_| ())))
+            .attempt_attached(
+                files,
+                Box::new(|unit| {
+                    unit.create(attached_task("tsk_durable", &["sample.bin"]))?;
+                    Ok(Some("tsk_durable".into()))
+                }),
+            )
             .await
-            .unwrap();
+            .expect("receive unknown outcome");
         assert_eq!(first.outcome, WriteOutcome::Unknown);
         assert!(!first.retryable());
+        assert!(exclusion.unless_held(|| ()).is_none());
+        assert!(object_lock_is_held(&data));
         assert!(
             write
                 .attempt(Box::new(|_| panic!("unknown may not replay")))
                 .await
                 .is_err()
         );
+        let (entered, checking) = oneshot::channel();
+        let mut abandoned = Box::pin(write.reconcile(|snapshot| async move {
+            assert_eq!(snapshot.caller(), &owner());
+            entered.send(()).expect("reconciliation snapshot opened");
+            std::future::pending::<store::Result<bool>>().await
+        }));
+        tokio::select! {
+            result = &mut abandoned => panic!("reconciliation settled early: {result:?}"),
+            started = tokio::time::timeout(Duration::from_secs(5), checking) => {
+                started.expect("reconciliation starts").expect("snapshot opened");
+            }
+        }
+        drop(abandoned);
+        assert!(exclusion.unless_held(|| ()).is_none());
+        assert!(object_lock_is_held(&data));
         assert!(
             write
                 .reconcile(|snapshot| async move {
                     assert_eq!(snapshot.caller(), &owner());
-                    Ok(snapshot.get(EntityKind::Team, "durable").await?.is_some())
+                    Ok(snapshot
+                        .get(EntityKind::Task, "tsk_durable")
+                        .await?
+                        .is_some())
                 })
                 .await
-                .unwrap()
+                .expect("reconcile through the original caller snapshot")
+        );
+        assert_eq!(exclusion.unless_held(|| ()), Some(()));
+        // The reconciliation snapshot independently holds the same directory
+        // lock until its reader stops. Wait for that reader to release it too.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while object_lock_is_held(&data) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("reconciliation releases the directory object lock");
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_durable", "sample.bin")
+                .await
+                .expect("read the committed attachment")
+                .0,
+            AttachmentRead::Found(b"durable bytes".to_vec())
         );
         assert!(!storage.failure_state().claims_suppressed());
         assert!(
@@ -1293,7 +1725,7 @@ mod tests {
                 .is_err()
         );
         drop(write);
-        storage.close().await.unwrap();
+        storage.close().await.expect("close invented storage");
     }
     #[tokio::test]
     async fn cancelled_await_recovers_one_receipt_without_replaying_the_callback() {

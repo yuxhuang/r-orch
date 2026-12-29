@@ -878,6 +878,7 @@ impl Drop for EndSignal {
 }
 
 type Job = Box<dyn FnOnce(&mut ConnectionHandle<'_>, &Gate) + Send>;
+type Settlement = Box<dyn FnOnce(WriteOutcome) + Send>;
 
 /// `PRAGMA synchronous` reads `FULL` as this.
 const FULL_SYNCHRONOUS: i64 = 2;
@@ -1378,7 +1379,23 @@ impl WriterHandle {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
-        self.enqueue_transaction(lane, episode, work, after_first_check, false)
+        self.enqueue_transaction(lane, episode, work, after_first_check, false, None)
+    }
+
+    /// Hand off attachment custody at settlement, before sending the receipt
+    /// or running another writer job.
+    pub(in crate::sqlite) fn submit_episode_with_settlement<T, F>(
+        &self,
+        lane: Lane,
+        episode: Episode,
+        work: F,
+        settle: impl FnOnce(WriteOutcome) + Send + 'static,
+    ) -> Result<WriteReceipt<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    {
+        self.enqueue_transaction(lane, episode, work, || {}, false, Some(Box::new(settle)))
     }
 
     /// Submit one claim-owned coverage unit on the cancel lane. The receipt
@@ -1393,7 +1410,7 @@ impl WriterHandle {
     {
         let episode = Episode::new(self.state.clone(), None);
         let receipt =
-            self.enqueue_transaction(Lane::Entities, episode.clone(), work, || {}, true)?;
+            self.enqueue_transaction(Lane::Entities, episode.clone(), work, || {}, true, None)?;
         Ok((receipt, episode))
     }
 
@@ -1421,6 +1438,7 @@ impl WriterHandle {
             },
             || {},
             false,
+            None,
         )
     }
 
@@ -1449,6 +1467,7 @@ impl WriterHandle {
             },
             || {},
             false,
+            None,
         )
     }
 
@@ -1459,6 +1478,7 @@ impl WriterHandle {
         work: F,
         after_first_check: impl FnOnce(),
         custody: bool,
+        settle: Option<Settlement>,
     ) -> Result<WriteReceipt<T>>
     where
         T: Send + 'static,
@@ -1472,6 +1492,7 @@ impl WriterHandle {
             },
             after_first_check,
             custody,
+            settle,
         )
     }
 
@@ -1482,6 +1503,7 @@ impl WriterHandle {
         work: F,
         after_first_check: impl FnOnce(),
         custody: bool,
+        settle: Option<Settlement>,
     ) -> Result<WriteReceipt<T>>
     where
         T: Send + 'static,
@@ -1497,15 +1519,19 @@ impl WriterHandle {
         let state = self.state.clone();
         let continuation = episode.retrying();
         let job: Job = Box::new(move |connection, gate| {
-            if lane == Lane::Claims
+            let result = if lane == Lane::Claims
                 && state.claims_suppressed()
                 && !continuation
                 && state.failure().is_none()
             {
-                let _ = response.send(Err(SqliteError::WriterClosed));
-                return;
+                Err(SqliteError::WriterClosed)
+            } else {
+                work(connection, gate, &state, &episode)
+            };
+            if let Some(settle) = settle {
+                settle(episode.snapshot().0);
             }
-            let _ = response.send(work(connection, gate, &state, &episode));
+            let _ = response.send(result);
         });
         let mut state = self
             .admission
