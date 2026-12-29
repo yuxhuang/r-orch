@@ -225,6 +225,19 @@ pub(super) trait Runtime: Sync {
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static;
 
+    /// [`Self::read`] for the bootstrap snapshot. The answer comes only after
+    /// that snapshot's own reader has retired it and returned its connection,
+    /// so the read that follows cannot overlap it. A retirement that fails
+    /// after the work succeeded fails the read.
+    fn read_retired<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static;
+
     fn read_active<T, W>(
         &self,
         caller: Caller,
@@ -455,7 +468,7 @@ impl Call<'_> {
                     commit,
                 )?
                 .run(
-                    |caller, work| runtime.read(caller, work),
+                    |caller, work| runtime.read_retired(caller, work),
                     |caller| runtime.saved_dispatch(caller),
                     || host.global_config(),
                     || host.dispatch_live(),
@@ -607,6 +620,8 @@ impl Call<'_> {
         })
     }
 }
+
+mod runtime;
 
 #[cfg(test)]
 mod tests;

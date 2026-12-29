@@ -392,6 +392,378 @@ async fn lifecycle(step: &Steps) {
     at("the runtime teardown");
 }
 
+/// One started owner over an invented folder, with the ready task and idle
+/// agent seeded, and the folder it holds.
+async fn served() -> (tempfile::TempDir, PathBuf, NativeRuntime) {
+    let root = fixture_root();
+    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+    let path = root.path().join("data");
+    let mut first = holder();
+    first.started_at = FIRST.into();
+    let data = Arc::new(DataDir::acquire(&path, &first).unwrap());
+    let runtime = start(root.path(), data).await;
+    seed(&runtime).await;
+    (root, path, runtime)
+}
+
+/// The rows a handle's operations could change, as stored now.
+async fn handled_rows(runtime: &NativeRuntime) -> [Option<Record>; 3] {
+    [
+        row(runtime, EntityKind::Task, TASK).await,
+        row(runtime, EntityKind::Agent, AGENT).await,
+        row(runtime, EntityKind::Task, "tsk_handle01").await,
+    ]
+}
+
+/// A write for `id` that sets `ran` when the writer runs it.
+fn creating(id: &'static str, ran: &Arc<AtomicBool>) -> WriteWork {
+    let ran = ran.clone();
+    Box::new(move |unit| {
+        ran.store(true, Ordering::SeqCst);
+        unit.create(task(id))?;
+        Ok(())
+    })
+}
+
+/// Whether the seeded task is visible to a read of the lent snapshot.
+fn found<'s>(snapshot: &'s dyn ReadSnapshot) -> SnapshotWork<'s, bool> {
+    Box::pin(async move {
+        snapshot
+            .get(EntityKind::Task, TASK)
+            .await
+            .unwrap()
+            .is_some()
+    })
+}
+
+fn assert_stopping<T>(answer: std::result::Result<T, NativeReadError>, operation: &str) {
+    assert!(
+        matches!(answer, Err(NativeReadError::Stopping)),
+        "{operation} did not answer Stopping"
+    );
+}
+
+#[test]
+fn a_request_handle_serves_a_running_owner_and_refuses_every_operation_once_sealed() {
+    within(BOUND, |_| current_thread().block_on(sealed_handle()));
+}
+
+async fn sealed_handle() {
+    let (_root, _path, runtime) = served().await;
+    let handle = runtime.joined_request_handle();
+    let ran = Arc::new(AtomicBool::new(false));
+    macro_rules! touch {
+        () => {{
+            let ran = ran.clone();
+            move |_snapshot| {
+                Box::pin(async move {
+                    ran.store(true, Ordering::SeqCst);
+                })
+            }
+        }};
+    }
+
+    // The running owner serves each family of operation through the handle.
+    let untouched = handled_rows(&runtime).await;
+    assert!(handle.read(caller(), found).await.unwrap());
+    assert!(handle.read_retired(caller(), found).await.unwrap());
+    assert!(
+        handle
+            .read_active(caller(), |snapshot, _claims| found(snapshot))
+            .await
+            .unwrap()
+    );
+    assert_eq!(handle.saved_dispatch(caller()).await.unwrap(), None);
+    handle.admit_health_read(&caller()).unwrap();
+    handle.health(caller()).await.unwrap();
+    let written = handle
+        .write(caller(), creating("tsk_handle01", &ran))
+        .await
+        .unwrap();
+    written.result.unwrap();
+    assert!(ran.swap(false, Ordering::SeqCst), "the control write ran");
+    // The comparison below is not vacuous: a row written through storage shows.
+    let changed = handled_rows(&runtime).await;
+    assert_ne!(changed, untouched);
+    let before = seeded(&runtime).await;
+
+    // Sealed, every operation refuses before it hands anything out.
+    runtime.seal(tokio::time::Instant::now());
+    assert_stopping(handle.read(caller(), touch!()).await, "read");
+    assert_stopping(
+        handle.read_retired(caller(), touch!()).await,
+        "read_retired",
+    );
+    assert_stopping(
+        handle
+            .read_active(caller(), {
+                let ran = ran.clone();
+                move |_snapshot, _claims| {
+                    Box::pin(async move {
+                        ran.store(true, Ordering::SeqCst);
+                    })
+                }
+            })
+            .await,
+        "read_active",
+    );
+    assert_stopping(
+        handle
+            .read_team_page(caller(), PageRequest::default(), {
+                let ran = ran.clone();
+                move |_page| {
+                    ran.store(true, Ordering::SeqCst);
+                    std::ops::ControlFlow::Break(())
+                }
+            })
+            .await,
+        "read_team_page",
+    );
+    assert_stopping(
+        handle
+            .read_event_array(caller(), "run_joined01".into(), None, 1024)
+            .await,
+        "read_event_array",
+    );
+    assert_stopping(
+        handle
+            .read_attachment(caller(), TASK.into(), "none.txt".into())
+            .await,
+        "read_attachment",
+    );
+    assert_stopping(handle.saved_dispatch(caller()).await, "saved_dispatch");
+    assert_stopping(handle.admit_health_read(&caller()), "admit_health_read");
+    assert_stopping(handle.health(caller()).await, "health");
+    assert_stopping(
+        handle.write(caller(), creating("tsk_handle02", &ran)).await,
+        "write",
+    );
+    assert_stopping(
+        handle
+            .stop_agent(caller(), AGENT.into(), creating("tsk_handle03", &ran))
+            .await,
+        "stop_agent",
+    );
+    assert_stopping(
+        handle
+            .cancel_task(
+                caller(),
+                CancelTask {
+                    task: TASK.into(),
+                    expected: None,
+                    key: None,
+                    hash: String::new(),
+                    encode: Box::new(|_, _| Ok(String::new())),
+                    watch: Box::new(|work| {
+                        let _ = &work;
+                        work
+                    }),
+                },
+            )
+            .await,
+        "cancel_task",
+    );
+    assert_stopping(
+        handle
+            .expire_context(caller(), "1970-01-01T00:00:00Z".into())
+            .await,
+        "expire_context",
+    );
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "a refused operation ran its work"
+    );
+    assert_eq!(handled_rows(&runtime).await, changed);
+    assert_nothing_given_out(&runtime, &before).await;
+    stop_owner(&runtime).await;
+}
+
+#[test]
+fn a_request_handle_kept_past_the_stop_holds_nothing_and_never_binds_the_next_owner() {
+    within(BOUND, |_| current_thread().block_on(stale_handle()));
+}
+
+async fn stale_handle() {
+    let (root, path, runtime) = served().await;
+    let stale = runtime.joined_request_handle();
+    assert!(
+        stale
+            .saved_dispatch(caller())
+            .await
+            .expect("a running owner answers")
+            .is_none()
+    );
+    stop_owner(&runtime).await;
+    assert_stopping(
+        stale.saved_dispatch(caller()).await,
+        "a stopped owner's read",
+    );
+    let storage = runtime.inner.storage.clone();
+    storage.close().await.unwrap();
+
+    // The handle is still alive, and the folder is free again at once.
+    let data = release_and_retake(runtime, storage, &path, NEXT);
+    assert_stopping(
+        stale.saved_dispatch(caller()).await,
+        "a dropped owner's read",
+    );
+    let runtime = start(root.path(), data).await;
+    let fresh = runtime.joined_request_handle();
+    fresh
+        .saved_dispatch(caller())
+        .await
+        .expect("the reopened owner answers its own handle");
+    assert_stopping(
+        stale.saved_dispatch(caller()).await,
+        "the old handle's read",
+    );
+    stop_owner(&runtime).await;
+    let storage = runtime.inner.storage.clone();
+    storage.close().await.unwrap();
+    drop(release_and_retake(runtime, storage, &path, FIRST));
+}
+
+#[test]
+fn an_accepted_handle_write_outlives_its_dropped_answer_and_the_stop_waits_for_it() {
+    within(BOUND, |_| current_thread().block_on(dropped_answer()));
+}
+
+async fn dropped_answer() {
+    let (root, path, runtime) = served().await;
+    let handle = runtime.joined_request_handle();
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (release, parked) = std::sync::mpsc::channel::<()>();
+    let work: WriteWork = Box::new(move |unit| {
+        unit.create(task("tsk_parked02"))?;
+        let _ = entered.send(());
+        parked
+            .recv_timeout(BOUND)
+            .map_err(|error| StoreError::Backend(Error::other(error.to_string())))
+    });
+    let mut answer = Box::pin(handle.write(caller(), work));
+    tokio::select! {
+        early = &mut answer => panic!("the parked write ended early: {:?}", early.map(|_| ())),
+        entered = running => entered.unwrap(),
+    }
+    // The session loses interest. The runtime keeps the accepted write.
+    drop(answer);
+    assert!(
+        row(&runtime, EntityKind::Task, "tsk_parked02")
+            .await
+            .is_none()
+    );
+
+    // Stop closes admission and waits for the write before storage may close.
+    {
+        let mut stop = pin!(runtime.shutdown());
+        assert!(poll_once(stop.as_mut()).await.is_pending());
+        assert_stopping(
+            handle
+                .write(caller(), creating("tsk_late0002", &Arc::default()))
+                .await,
+            "a write after the stop began",
+        );
+        assert!(
+            tokio::time::timeout(PARKED, &mut stop).await.is_err(),
+            "the stop ended while an accepted write was unfinished"
+        );
+        release.send(()).unwrap();
+        stop.await;
+        assert!(
+            row(&runtime, EntityKind::Task, "tsk_parked02")
+                .await
+                .is_some()
+        );
+        assert!(
+            row(&runtime, EntityKind::Task, "tsk_late0002")
+                .await
+                .is_none()
+        );
+    }
+
+    // The write is durable across the close and the reopen of the folder.
+    let storage = runtime.inner.storage.clone();
+    storage.close().await.unwrap();
+    let data = release_and_retake(runtime, storage, &path, NEXT);
+    let runtime = start(root.path(), data).await;
+    assert!(
+        row(&runtime, EntityKind::Task, "tsk_parked02")
+            .await
+            .is_some()
+    );
+    stop_owner(&runtime).await;
+    let storage = runtime.inner.storage.clone();
+    storage.close().await.unwrap();
+    drop(release_and_retake(runtime, storage, &path, FIRST));
+}
+
+#[test]
+fn a_dropped_bootstrap_read_finishes_and_retires_without_closing_the_shared_pool() {
+    within(BOUND, |_| current_thread().block_on(dropped_bootstrap()));
+}
+
+async fn dropped_bootstrap() {
+    let (_root, _path, runtime) = served().await;
+    let handle = runtime.joined_request_handle();
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(AtomicBool::new(false));
+    let (parked, done) = (release.clone(), finished.clone());
+    let mut consumer = Box::pin(handle.read_retired(caller(), move |snapshot| {
+        Box::pin(async move {
+            let found = snapshot
+                .get(EntityKind::Task, TASK)
+                .await
+                .unwrap()
+                .is_some();
+            let _ = entered.send(());
+            parked.notified().await;
+            done.store(true, Ordering::SeqCst);
+            found
+        })
+    }));
+    tokio::select! {
+        early = &mut consumer => panic!("the parked read ended early: {:?}", early.map(|_| ())),
+        entered = running => entered.unwrap(),
+    }
+    // An unrelated reader is served from the pool while this snapshot is held.
+    assert!(
+        handle
+            .read(caller(), |snapshot| Box::pin(async move {
+                snapshot
+                    .get(EntityKind::Task, TASK)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }))
+            .await
+            .unwrap()
+    );
+    // The consumer goes away. The runtime still owns the read to its end.
+    drop(consumer);
+    assert!(!finished.load(Ordering::SeqCst));
+    release.notify_one();
+    let until = Instant::now() + BOUND;
+    while !finished.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the abandoned read never finished");
+        tokio::task::yield_now().await;
+    }
+    // Its retirement leaves the pool open: the next bootstrap read is served.
+    assert!(
+        handle
+            .read_retired(caller(), |snapshot| Box::pin(async move {
+                snapshot
+                    .get(EntityKind::Task, TASK)
+                    .await
+                    .unwrap()
+                    .is_some()
+            }))
+            .await
+            .unwrap()
+    );
+    stop_owner(&runtime).await;
+}
+
 enum RecoveryFixture {
     DeadRun,
     MissingRunForPendingStart,
@@ -713,6 +1085,7 @@ fn the_lifecycle_bound_fails_a_stalled_start_and_a_stalled_teardown() {
 const GUARD: &str = "orch-engine/src/container/assembly/joined_sqlite_tests.rs";
 const ASSEMBLY: &str = "orch-engine/src/container/assembly.rs";
 const CONTAINER: &str = "orch-engine/src/container.rs";
+const REQUEST_HANDLE: &str = "orch-engine/src/container/assembly/request_handle.rs";
 const WORKSPACE_TESTS: &str = "orch-engine/src/container/assembly/workspace_tests.rs";
 const CRATE_ROOT: &str = "orch-engine/src/lib.rs";
 const LIFECYCLE: &str = "orch-engine/src/orchestrator/lifecycle_v2/assembly.rs";
@@ -734,6 +1107,8 @@ const SITES: &[(&str, &[&str])] = &[
             ASSEMBLY,
             // The inactive attachment read of the runtime, an `impl` block.
             "orch-engine/src/container/assembly/attachment_read.rs",
+            // The weak request handle over a runtime view, an `impl` block.
+            REQUEST_HANDLE,
             // The inactive startup dispatch decision, an `impl` block (R44).
             "orch-engine/src/container/assembly/saved_dispatch.rs",
             "orch-engine/src/container/assembly/settings.rs",
@@ -774,6 +1149,18 @@ const SITES: &[(&str, &[&str])] = &[
             GUARD,
         ],
     ),
+    // The weak request handle: the type, its constructor and the daemon adapter.
+    (
+        "JoinedRequestHandle",
+        &[
+            CONTAINER,
+            ASSEMBLY,
+            REQUEST_HANDLE,
+            "orch-daemon/src/ops/authorization/joined_router/runtime.rs",
+            GUARD,
+        ],
+    ),
+    ("joined_request_handle", &[ASSEMBLY, GUARD]),
     ("NativeFacade", &[CONTAINER, ASSEMBLY, GUARD]),
     // The public alias of `NativeFacade`.
     ("NativePeerOwner", &[CONTAINER, CRATE_ROOT, GUARD]),
@@ -904,6 +1291,16 @@ fn the_reachability_guard_notices_each_way_in_and_only_whole_words() {
             "#[cfg(unix)] use orch_engine::{container::{NativeRuntime as Owner}};",
         ),
         (
+            "JoinedRequestHandle",
+            "orch-daemon/src/lifecycle.rs",
+            "fn start() { let _ = orch_engine::container::JoinedRequestHandle::read; }",
+        ),
+        (
+            "joined_request_handle",
+            "orch-cli/src/lib.rs",
+            "fn open(runtime: &Runtime) { let _ = runtime.joined_request_handle(); }",
+        ),
+        (
             "NativeFacade",
             lock,
             "use crate::container::{assembly::{NativeFacade}};",
@@ -943,6 +1340,7 @@ fn the_reachability_guard_notices_each_way_in_and_only_whole_words() {
         );
     }
     let others = "struct NativeRuntimePorts; fn build_without_native_facades() {} \
-                  fn build() {} fn build_inactive_sqlite_rows() {}";
+                  fn build() {} fn build_inactive_sqlite_rows() {} \
+                  struct JoinedRequestHandles; fn joined_request_handle_rows() {}";
     assert!(with(lock, others).is_empty(), "another word was counted");
 }

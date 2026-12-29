@@ -23,11 +23,11 @@ pub mod operation;
 mod tracked;
 #[cfg(target_os = "linux")]
 pub use assembly::{
-    CancelTask, NativeCompletion, NativeDispatch, NativeDispatchError, NativeEvents,
-    NativeFacade as NativePeerOwner, NativeJob, NativeReadError, NativeRemoteDispatch,
-    NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown, NativeStop,
-    NativeStopError, PrunePreview, PrunePreviewError, PruneSession, SnapshotWork, StartupReceipt,
-    StartupSaveError, StopPart, StopReporter, TaskCancelled, preview_event_prune,
+    CancelTask, JoinedRequestHandle, NativeCompletion, NativeDispatch, NativeDispatchError,
+    NativeEvents, NativeFacade as NativePeerOwner, NativeJob, NativeReadError,
+    NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown,
+    NativeStop, NativeStopError, PrunePreview, PrunePreviewError, PruneSession, SnapshotWork,
+    StartupReceipt, StartupSaveError, StopPart, StopReporter, TaskCancelled, preview_event_prune,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 

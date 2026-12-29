@@ -206,3 +206,266 @@ fn joined_router_prepares_the_flag_used_by_request_cancel() {
     assert!(call.context().is_cancelled());
     assert!(!base.is_cancelled());
 }
+
+/// A runtime and host that serve nothing: a refusal for every read, with each
+/// call named, so that a test sees which seam the router reached and in what
+/// order.
+#[derive(Default)]
+struct Refusing {
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl Refusing {
+    fn note(&self, call: &'static str) {
+        self.calls
+            .lock()
+            .expect("the fixture log is uncontended")
+            .push(call);
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls
+            .lock()
+            .expect("the fixture log is uncontended")
+            .clone()
+    }
+
+    fn refuse<T: Send + 'static>(
+        &self,
+        call: &'static str,
+    ) -> std::future::Ready<Result<T, NativeReadError>> {
+        self.note(call);
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+}
+
+fn never<T>(what: &str) -> T {
+    unreachable!("{what} is not reached by a refused read")
+}
+
+impl Runtime for Refusing {
+    fn read<T, W>(
+        &self,
+        _caller: Caller,
+        _work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
+    {
+        self.refuse("read")
+    }
+
+    fn read_retired<T, W>(
+        &self,
+        _caller: Caller,
+        _work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
+    {
+        self.refuse("read_retired")
+    }
+
+    fn read_active<T, W>(
+        &self,
+        _caller: Caller,
+        _work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot, Vec<ActiveClaim>) -> SnapshotWork<'s, T>
+            + Send
+            + 'static,
+    {
+        self.refuse("read_active")
+    }
+
+    fn team_page<T, P>(
+        &self,
+        _caller: Caller,
+        _page: PageRequest,
+        _prepare: P,
+    ) -> impl Future<Output = Result<(T, OwnedSemaphorePermit), NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+    {
+        self.refuse("team_page")
+    }
+
+    fn events(
+        &self,
+        _caller: Caller,
+        _run: String,
+        _last: Option<u32>,
+        _max_bytes: usize,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
+        self.refuse("events")
+    }
+
+    fn attachment(
+        &self,
+        _caller: Caller,
+        _task: String,
+        _name: String,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + 'static {
+        self.refuse("attachment")
+    }
+
+    fn saved_dispatch(
+        &self,
+        _caller: Caller,
+    ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
+        self.refuse("saved_dispatch")
+    }
+
+    fn admit_health_read(&self, _caller: &Caller) -> Result<(), NativeReadError> {
+        self.note("admit_health_read");
+        Err(NativeReadError::Stopping)
+    }
+
+    fn health(
+        &self,
+        _caller: Caller,
+    ) -> impl Future<Output = Result<Value, NativeReadError>> + Send + 'static {
+        self.refuse("health")
+    }
+
+    fn write(
+        &self,
+        _caller: Caller,
+        _work: WriteWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.refuse("write")
+    }
+
+    fn cancel_task(
+        &self,
+        _caller: Caller,
+        _request: CancelTask,
+    ) -> impl Future<Output = Result<TaskCancelled, NativeReadError>> + Send + 'static {
+        self.refuse("cancel_task")
+    }
+
+    fn stop_agent(
+        &self,
+        _caller: Caller,
+        _agent: String,
+        _work: WriteWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.refuse("stop_agent")
+    }
+
+    fn expire_context(
+        &self,
+        _caller: Caller,
+        _now: String,
+    ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static
+    {
+        self.refuse("expire_context")
+    }
+}
+
+impl Host for Refusing {
+    fn process(&self) -> DaemonProcess {
+        never("process")
+    }
+
+    fn status(&self) -> DaemonStatus {
+        never("status")
+    }
+
+    fn dispatch_live(&self) -> bool {
+        never("dispatch_live")
+    }
+
+    fn global_config(
+        &self,
+    ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send {
+        self.note("global_config");
+        std::future::ready(Err(orch_core::Error::other("no host preferences")))
+    }
+
+    async fn doctor(&self) -> DoctorReport {
+        never("doctor")
+    }
+
+    async fn sample_disk(&self, _subject: DiskSubject) -> Result<FilesystemSpace, StoreError> {
+        never("sample_disk")
+    }
+
+    fn task_ids(&self) -> Arc<dyn IdGenerator> {
+        never("task_ids")
+    }
+
+    async fn set_dispatch(&self, _setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
+        never("set_dispatch")
+    }
+
+    async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
+        never("stop")
+    }
+}
+
+/// Run one request of the invented owner through the router over `refusing`.
+async fn run_refused(refusing: &Refusing, operation: &str, args: &str) -> Result<Reply, ErrorBody> {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let facts = Served {
+        project,
+        lease: None,
+        now_ms: 0,
+    };
+    let mut base = session(CallerKind::Cli, SessionMode::Normal);
+    base.event_output = Some(crate::hub::EventOutput::new(Arc::new(
+        tokio::sync::Semaphore::new(1),
+    )));
+    let hub = Hub::default();
+    let observations = Mutex::new(Observations::new());
+    let next = AtomicU64::new(1);
+    let connection = Connection::bind(
+        &base,
+        owner(&base, project),
+        &hub,
+        &observations,
+        &next,
+        "invented",
+    )
+    .expect("the owner is bound to the fixture session");
+    let boundary = Arc::new(OperationBoundary::new());
+    let call = connection.call(facts, &boundary, frame(operation, args), None);
+    call.run(refusing, refusing).await
+}
+
+#[tokio::test]
+async fn joined_router_reads_bootstrap_through_the_retirement_answer_and_stops_at_its_failure() {
+    let refusing = Refusing::default();
+    let error = run_refused(&refusing, "ui.bootstrap", "{}")
+        .await
+        .expect_err("a runtime that is stopping gives no bootstrap read");
+    assert_eq!(error.execution, Execution::NotExecuted);
+    // The project read waits for its retirement. Nothing after it, neither the
+    // saved switch nor the host preferences, is read once it failed.
+    assert_eq!(refusing.calls(), ["read_retired"]);
+}
+
+#[tokio::test]
+async fn joined_router_answers_not_executed_for_each_read_a_stopping_runtime_refuses() {
+    for (operation, seam) in [
+        ("task.list", "read"),
+        ("team.list", "team_page"),
+        ("ui.bootstrap", "read_retired"),
+    ] {
+        let refusing = Refusing::default();
+        let error = run_refused(&refusing, operation, "{}")
+            .await
+            .expect_err("a stopping runtime gives no read");
+        assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
+        assert_eq!(refusing.calls(), [seam], "{operation}");
+    }
+}
