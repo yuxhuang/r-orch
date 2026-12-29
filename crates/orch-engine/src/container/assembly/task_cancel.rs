@@ -12,7 +12,7 @@ use orch_core::store::{Caller, Principal, Revision, StoreError, WriteWork};
 use orch_domain::{Task, TaskStatus};
 use orch_infra::sqlite::WriteOutcome;
 
-use super::{Inactive, NativeReadError, NativeRuntime};
+use super::{Lifecycle, NativeReadError, NativeRuntime, SpawnWork, SqliteStorage, write};
 use crate::orchestrator::lifecycle_v2::cancel;
 
 /// Words the cancelled task for the reply and the key.
@@ -68,73 +68,130 @@ impl NativeRuntime {
         caller: Caller,
         request: CancelTask,
     ) -> Result<TaskCancelled, NativeReadError> {
-        if caller.project != self.inner.caller.project
-            || !matches!(caller.principal, Principal::Owner { .. })
-        {
+        let written = Arc::default();
+        let settled = write::settle(
+            self.begin_cancel_task(caller, request, Arc::clone(&written)),
+            "task cancel receipt lost",
+        )
+        .await;
+        match (settled, take(&written)) {
+            // The job that ran this cancellation is gone with its answer. Its
+            // writer kept the unit, so what it recorded stands in for the
+            // answer: a receipt, or its own refusal, or nothing submitted.
+            (Err(NativeReadError::Store(error)), Some(recorded)) => match recorded {
+                Ok(outcome) => Ok(TaskCancelled::Failed { error, outcome }),
+                Err(refused) => Err(refused),
+            },
+            (settled, _) => settled,
+        }
+    }
+
+    pub(super) fn begin_cancel_task(
+        &self,
+        caller: Caller,
+        request: CancelTask,
+        written: Arc<Mutex<Option<Written>>>,
+    ) -> Result<write::Receipt<TaskCancelled>, NativeReadError> {
+        if !matches!(caller.principal, Principal::Owner { .. }) {
             return Err(NativeReadError::NotPermitted);
         }
-        if self.inner.work.is_sealed() {
-            return Err(NativeReadError::Stopping);
+        self.admit_request(caller, |inner, caller| {
+            inner.transitions.start(cancel(
+                inner.lifecycle.clone(),
+                inner.storage.clone(),
+                inner.writes.clone(),
+                inner.work.clone(),
+                caller,
+                request,
+                written,
+                #[cfg(test)]
+                inner
+                    .cancel_between_units
+                    .lock()
+                    .expect("cancel phase")
+                    .take(),
+            ))
+        })
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the test-only phase is the eighth input of this private order"
+)]
+async fn cancel(
+    lifecycle: Arc<Lifecycle>,
+    storage: Arc<SqliteStorage>,
+    writes: Arc<write::Writes>,
+    work: Arc<SpawnWork>,
+    caller: Caller,
+    request: CancelTask,
+    written: Arc<Mutex<Option<Written>>>,
+    #[cfg(test)] between_units: Option<super::stop_tests::CancelPhase>,
+) -> Result<TaskCancelled, NativeReadError> {
+    let CancelTask {
+        task,
+        expected,
+        key,
+        hash,
+        encode,
+        watch,
+    } = request;
+    let reply = Arc::new(OnceLock::new());
+    let worded = Arc::clone(&reply);
+    let seen = Arc::new(cancel::Seen::default());
+    let looked = Arc::default();
+    let mut order = cancel::Order {
+        task,
+        revision: expected,
+        key,
+        hash: Some(hash),
+        caller: Some(caller),
+        result: Box::new(move |task: &Task, revision| {
+            let encoded = encode(task, revision)?;
+            let _ = worded.set(encoded.clone());
+            Ok(encoded)
+        }),
+        writer: Some(writer(
+            storage.clone(),
+            writes.clone(),
+            None,
+            Arc::clone(&looked),
+        )),
+        seen: Arc::clone(&seen),
+    };
+    match lifecycle.cancel_answered(&order).await {
+        Ok(None) => {}
+        Ok(Some(outcome)) => return Ok(answer(outcome, &seen, &reply)),
+        // The lookup changes nothing, whatever became of its unit.
+        Err(error) => {
+            return Err(match take(&looked) {
+                Some(Err(refused)) => refused,
+                _ => NativeReadError::Store(error),
+            });
         }
-        let CancelTask {
-            task,
-            expected,
-            key,
-            hash,
-            encode,
-            watch,
-        } = request;
-        let reply = Arc::new(OnceLock::new());
-        let worded = Arc::clone(&reply);
-        let seen = Arc::new(cancel::Seen::default());
-        let looked = Arc::default();
-        let mut order = cancel::Order {
-            task,
-            revision: expected,
-            key,
-            hash: Some(hash),
-            caller: Some(caller),
-            result: Box::new(move |task: &Task, revision| {
-                let encoded = encode(task, revision)?;
-                let _ = worded.set(encoded.clone());
-                Ok(encoded)
-            }),
-            writer: Some(writer(Arc::clone(&self.inner), None, Arc::clone(&looked))),
-            seen: Arc::clone(&seen),
-        };
-        match self.inner.lifecycle.cancel_answered(&order).await {
-            Ok(None) => {}
-            Ok(Some(outcome)) => return Ok(answer(outcome, &seen, &reply)),
-            // The lookup changes nothing, whatever became of its unit.
-            Err(error) => {
-                return Err(match take(&looked) {
-                    Some(Err(refused)) => refused,
-                    _ => NativeReadError::Store(error),
-                });
-            }
-        }
-        let written = Arc::default();
-        order.writer = Some(writer(
-            Arc::clone(&self.inner),
-            Some(watch),
-            Arc::clone(&written),
-        ));
-        match self.inner.lifecycle.cancel_unleased(order).await {
-            Ok(outcome) => Ok(answer(outcome, &seen, &reply)),
-            Err(error) => {
-                let error = match error {
-                    cancel::Error::Store(error) => error,
-                    cancel::Error::Admission(error) => {
-                        StoreError::Backend(orch_core::Error::other(error.to_string()))
-                    }
-                };
-                match take(&written) {
-                    Some(Ok(outcome)) => Ok(TaskCancelled::Failed { error, outcome }),
-                    Some(Err(refused)) => Err(refused),
-                    // No unit was submitted, so nothing was changed.
-                    None if self.inner.work.is_sealed() => Err(NativeReadError::Stopping),
-                    None => Err(NativeReadError::Store(error)),
+    }
+    #[cfg(test)]
+    if let Some(phase) = between_units {
+        phase.wait().await;
+    }
+    let recorded = Arc::clone(&written);
+    order.writer = Some(writer(storage, writes, Some(watch), recorded));
+    match lifecycle.cancel_unleased(order).await {
+        Ok(outcome) => Ok(answer(outcome, &seen, &reply)),
+        Err(error) => {
+            let error = match error {
+                cancel::Error::Store(error) => error,
+                cancel::Error::Admission(error) => {
+                    StoreError::Backend(orch_core::Error::other(error.to_string()))
                 }
+            };
+            match take(&written) {
+                Some(Ok(outcome)) => Ok(TaskCancelled::Failed { error, outcome }),
+                Some(Err(refused)) => Err(refused),
+                // No unit was submitted, so nothing was changed.
+                None if work.is_sealed() => Err(NativeReadError::Stopping),
+                None => Err(NativeReadError::Store(error)),
             }
         }
     }
@@ -147,13 +204,15 @@ fn take(written: &Mutex<Option<Written>>) -> Option<Written> {
 /// The order's writer on this owner: the same custody and receipt every other
 /// joined change gets.
 fn writer(
-    inner: Arc<Inactive>,
+    storage: Arc<SqliteStorage>,
+    writes: Arc<write::Writes>,
     watch: Option<Watch>,
     written: Arc<Mutex<Option<Written>>>,
 ) -> cancel::Writer {
     let watch = Mutex::new(watch);
     Arc::new(move |caller: Caller, work: WriteWork| -> Submitted {
-        let inner = Arc::clone(&inner);
+        let storage = storage.clone();
+        let writes = writes.clone();
         let written = Arc::clone(&written);
         let watch = watch.lock().unwrap_or_else(|e| e.into_inner()).take();
         Box::pin(async move {
@@ -164,7 +223,12 @@ fn writer(
             // Recorded before the await: a release task cancelled in it must
             // not read as one that submitted nothing.
             *written.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(None));
-            let (receipt, result) = match inner.write(caller, work).await {
+            let receipt = writes.write_job(storage, caller, |mut write| async move {
+                write.attempt(work).await
+            });
+            let (receipt, result) = match write::settle(Ok(receipt), "native write receipt lost")
+                .await
+            {
                 Ok(attempt) => (Ok(Some(attempt.outcome)), attempt.result),
                 Err(NativeReadError::Store(error)) => (Ok(None), Err(error)),
                 Err(refused) => {

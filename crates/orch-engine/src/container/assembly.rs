@@ -203,7 +203,14 @@ pub(crate) struct Inactive {
     directory: Weak<DataDir>,
     staging: orch_infra::data_dir::staging::Staging,
     reads: Mutex<JoinSet<()>>,
-    writes: write::Writes,
+    writes: Arc<write::Writes>,
+    transitions: write::Writes,
+    requests: Arc<RequestGate>,
+    #[cfg(test)]
+    cancel_between_units: Mutex<Option<stop_tests::CancelPhase>>,
+    #[cfg(test)]
+    request_stop_steps:
+        Mutex<Option<tokio::sync::mpsc::UnboundedSender<stop_tests::RequestStopStep>>>,
     database_walk: Arc<tokio::sync::Semaphore>,
     authority: Arc<super::restart_authority::Authority>,
     timers: timers::Timers,
@@ -219,6 +226,61 @@ pub(crate) struct Inactive {
     export_failure: Arc<Mutex<Option<ExportToolFailure>>>,
     /// The served project's `.orchestry/`.
     state_root: PathBuf,
+}
+
+/// Only handout holds the gate. The answer and the job use their own custody.
+#[derive(Default)]
+struct RequestGate {
+    closed: AtomicBool,
+    handing_out: tokio::sync::RwLock<()>,
+}
+
+impl RequestGate {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    async fn quiesce(&self) {
+        let _handoffs = self.handing_out.write().await;
+    }
+}
+
+struct RequestOwner {
+    gate: Arc<RequestGate>,
+    owner: Weak<Inactive>,
+    #[cfg(test)]
+    upgrades: std::sync::atomic::AtomicUsize,
+}
+
+impl RequestOwner {
+    fn admit<T>(
+        &self,
+        begin: impl FnOnce(&Inactive) -> T,
+    ) -> std::result::Result<T, NativeReadError> {
+        if self.gate.is_closed() {
+            return Err(NativeReadError::Stopping);
+        }
+        let _handoff = self
+            .gate
+            .handing_out
+            .try_read()
+            .map_err(|_| NativeReadError::Stopping)?;
+        if self.gate.is_closed() {
+            return Err(NativeReadError::Stopping);
+        }
+        // Drop the strong owner before the handoff permit, including on unwind.
+        #[cfg(test)]
+        self.upgrades.fetch_add(1, Ordering::Relaxed);
+        let owner = self.owner.upgrade().ok_or(NativeReadError::Stopping)?;
+        if owner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        Ok(begin(&owner))
+    }
 }
 
 /// The lifecycle's launch admissions. A seal closes it to new starts while the
@@ -419,10 +481,23 @@ impl Inactive {
         Ok(crate::orchestrator::lifecycle_v2::assembly::effective_agent_config(&agent, &config))
     }
 
-    /// What a stop closes before it waits for anything: new claims on both
-    /// routes and the timer. The spawn tracker stays open, because an admitted
-    /// start still has its child to launch.
+    fn start_read<T: Send + 'static>(
+        &self,
+        job: impl Future<Output = T> + Send + 'static,
+    ) -> oneshot::Receiver<T> {
+        let (reply, read) = oneshot::channel();
+        let mut reads = self.reads.lock().expect("native status reads");
+        while reads.try_join_next().is_some() {}
+        reads.spawn(async move {
+            let _ = reply.send(job.await);
+        });
+        read
+    }
+
+    /// Stop closes outer requests, new claims, and the timer before waiting.
+    /// The spawn tracker stays open for already admitted lifecycle work.
     fn seal_admission(&self) {
+        self.requests.close();
         self.outbound.seal();
         self.storage.seal_event_prune(&self.caller.project);
         self.timers.close();
@@ -984,6 +1059,26 @@ impl NativeRuntime {
         }
     }
 
+    fn request_owner(&self) -> RequestOwner {
+        RequestOwner {
+            gate: self.inner.requests.clone(),
+            owner: Arc::downgrade(&self.inner),
+            #[cfg(test)]
+            upgrades: Default::default(),
+        }
+    }
+
+    fn admit_request<T>(
+        &self,
+        caller: Caller,
+        begin: impl FnOnce(&Inactive, Caller) -> T,
+    ) -> std::result::Result<T, NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        self.request_owner().admit(|owner| begin(owner, caller))
+    }
+
     /// Admit one database status read for the local owner of the served project.
     /// The runtime owns the read even if the response future is dropped.
     pub fn db_status(
@@ -991,36 +1086,38 @@ impl NativeRuntime {
         caller: Caller,
         origin: Origin,
     ) -> impl Future<Output = std::result::Result<DbStatus, DbStatusError>> + Send + use<> {
-        let read = if origin == Origin::Local
-            && matches!(caller.principal, Principal::Owner { .. })
-            && caller.project == self.inner.caller.project
-        {
-            let (reply, read) = oneshot::channel();
-            let storage = self.inner.storage.clone();
-            let mut reads = self.inner.reads.lock().expect("native status reads");
-            while reads.try_join_next().is_some() {}
-            reads.spawn(async move {
-                let result = db_status::execute(storage.as_ref(), caller, origin, |caller| async {
-                    let facts = storage.database_status(caller).await?;
-                    Ok(DatabaseFacts {
-                        tasks: facts.tasks,
-                        schema_version: facts.schema_version,
-                        journal_mode: facts.journal_mode,
-                        writer_sync: match facts.writer_sync {
-                            Synchronous::Normal => SyncMode::Normal,
-                            Synchronous::Full => SyncMode::Full,
-                        },
+        let read =
+            if origin != Origin::Local || !matches!(caller.principal, Principal::Owner { .. }) {
+                Err(DbStatusError::NotPermitted)
+            } else {
+                self.admit_request(caller, |owner, caller| {
+                    let storage = owner.storage.clone();
+                    owner.start_read(async move {
+                        db_status::execute(storage.as_ref(), caller, origin, |caller| async {
+                            let facts = storage.database_status(caller).await?;
+                            Ok(DatabaseFacts {
+                                tasks: facts.tasks,
+                                schema_version: facts.schema_version,
+                                journal_mode: facts.journal_mode,
+                                writer_sync: match facts.writer_sync {
+                                    Synchronous::Normal => SyncMode::Normal,
+                                    Synchronous::Full => SyncMode::Full,
+                                },
+                            })
+                        })
+                        .await
                     })
                 })
-                .await;
-                let _ = reply.send(result);
-            });
-            Some(read)
-        } else {
-            None
-        };
+                .map_err(|error| match error {
+                    NativeReadError::NotPermitted => DbStatusError::NotPermitted,
+                    NativeReadError::Stopping => {
+                        StoreError::Backend(Error::other(error.to_string())).into()
+                    }
+                    NativeReadError::Store(error) => error.into(),
+                })
+            };
         async move {
-            read.ok_or(DbStatusError::NotPermitted)?
+            read?
                 .await
                 .map_err(|_| StoreError::Backend(Error::other("native status read lost")))?
         }
@@ -1075,10 +1172,7 @@ impl NativeRuntime {
         if caller.project != self.inner.caller.project {
             return Err(NativeReadError::NotPermitted);
         }
-        if self.inner.work.is_sealed() {
-            return Err(NativeReadError::Stopping);
-        }
-        Ok(())
+        self.request_owner().admit(|_| ())
     }
 
     /// The inactive protocol 3 health object. Only the owner's CLI session may
@@ -1092,39 +1186,46 @@ impl NativeRuntime {
 
     /// Sample the served project's storage health without opening a snapshot or
     /// taking the writer. The caller is already authorized by the transport.
-    pub(crate) async fn health(
+    pub(crate) fn health(
         &self,
         caller: &Caller,
-    ) -> std::result::Result<StorageHealth, NativeReadError> {
-        self.admit_health_read(caller)?;
-
-        let finishes = health::bounded_finishes(self.inner.lifecycle.finish_report()).await;
-        let state = self.inner.storage.failure_state();
-        let backup = self
-            .inner
-            .backup_failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|sample| ToolFailure {
-                at_ms: sample.at_ms,
-                code: health::ToolCode::Backup(sample.code),
-            });
-        let sample = StorageHealth {
-            writer: state.failure().map(latched_health),
-            pooled_read_failures: health::reported_streak(state.pool_failure_streak()),
-            checkpoint: None,
-            finishes,
-            last_tool_failure: ToolFailures {
-                backup,
-                export: None,
-                query: None,
-            },
-        };
-        if self.inner.work.is_sealed() {
-            return Err(NativeReadError::Stopping);
-        }
-        Ok(sample)
+    ) -> impl Future<Output = std::result::Result<StorageHealth, NativeReadError>> + Send + use<>
+    {
+        let sample = self.admit_request(caller.clone(), |owner, _| {
+            let lifecycle = owner.lifecycle.clone();
+            let storage = owner.storage.clone();
+            let backup_failure = owner.backup_failure.clone();
+            let requests = owner.requests.clone();
+            let work = owner.work.clone();
+            owner.start_read(async move {
+                let finishes = health::bounded_finishes(lifecycle.finish_report()).await;
+                let state = storage.failure_state();
+                let backup = backup_failure
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .map(|sample| ToolFailure {
+                        at_ms: sample.at_ms,
+                        code: health::ToolCode::Backup(sample.code),
+                    });
+                let sample = StorageHealth {
+                    writer: state.failure().map(latched_health),
+                    pooled_read_failures: health::reported_streak(state.pool_failure_streak()),
+                    checkpoint: None,
+                    finishes,
+                    last_tool_failure: ToolFailures {
+                        backup,
+                        export: None,
+                        query: None,
+                    },
+                };
+                if requests.is_closed() || work.is_sealed() {
+                    return Err(NativeReadError::Stopping);
+                }
+                Ok(sample)
+            })
+        });
+        write::settle(sample, "native health read lost")
     }
 
     /// Lend one snapshot of the served project, opened for `caller`, to `work`,
@@ -1376,23 +1477,12 @@ impl NativeRuntime {
         J: FnOnce(Arc<SqliteStorage>, Caller) -> F + Send + 'static,
         F: Future<Output = std::result::Result<T, StoreError>> + Send + 'static,
     {
-        let admitted = if caller.project != self.inner.caller.project {
-            Err(NativeReadError::NotPermitted)
-        } else {
-            let mut reads = self.inner.reads.lock().expect("native status reads");
-            if self.inner.work.is_sealed() {
-                Err(NativeReadError::Stopping)
-            } else {
-                let (reply, read) = oneshot::channel();
-                let storage = self.inner.storage.clone();
-                while reads.try_join_next().is_some() {}
-                reads.spawn(async move {
-                    let result = job(storage, caller).await;
-                    let _ = reply.send(result.map_err(NativeReadError::Store));
-                });
-                Ok(read)
-            }
-        };
+        let admitted = self.admit_request(caller, |owner, caller| {
+            let storage = owner.storage.clone();
+            owner.start_read(
+                async move { job(storage, caller).await.map_err(NativeReadError::Store) },
+            )
+        });
         async move {
             admitted?
                 .await
@@ -1422,7 +1512,28 @@ impl NativeRuntime {
         caller: Caller,
         work: WriteWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        self.inner.write(caller, work).await
+        write::settle(self.begin_write(caller, work), "native write receipt lost").await
+    }
+
+    fn begin_write(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+    ) -> std::result::Result<write::Receipt<WriteAttempt>, NativeReadError> {
+        self.begin_write_job(caller, |mut write| async move { write.attempt(work).await })
+    }
+
+    fn begin_write_job<F>(
+        &self,
+        caller: Caller,
+        run: impl FnOnce(RetainedWrite) -> F + Send + 'static,
+    ) -> std::result::Result<write::Receipt<WriteAttempt>, NativeReadError>
+    where
+        F: Future<Output = orch_core::store::Result<WriteAttempt>> + Send + 'static,
+    {
+        self.admit_request(caller, |owner, caller| {
+            owner.writes.write_job(owner.storage.clone(), caller, run)
+        })
     }
 
     /// Publish staged bytes outside the writer, with the runtime's deletion exclusion.
@@ -1449,11 +1560,10 @@ impl NativeRuntime {
         names: Vec<String>,
         work: AttachedWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        self.inner
-            .write_job(caller, |mut write| async move {
-                write.check_attachment_names(names, work).await
-            })
-            .await
+        let receipt = self.begin_write_job(caller, |mut write| async move {
+            write.check_attachment_names(names, work).await
+        });
+        write::settle(receipt, "native write receipt lost").await
     }
 
     /// Settle attachment registration in the same retained unit as the task.
@@ -1463,7 +1573,10 @@ impl NativeRuntime {
         files: PublishedAttachments,
         work: AttachedWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        self.inner.write_attached(caller, files, work).await
+        let receipt = self.begin_write_job(caller, |mut write| async move {
+            write.attempt_attached(files, work).await
+        });
+        write::settle(receipt, "native write receipt lost").await
     }
 
     /// Inactive agent.stop. Keep the exact execution and its receipt in the
@@ -1474,7 +1587,24 @@ impl NativeRuntime {
         agent: String,
         work: WriteWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        self.inner.stop_agent(caller, agent, work).await
+        let receipt = self.begin_stop_agent(caller, agent, work);
+        write::settle(receipt, "agent stop receipt lost").await
+    }
+
+    fn begin_stop_agent(
+        &self,
+        caller: Caller,
+        agent: String,
+        work: WriteWork,
+    ) -> std::result::Result<write::Receipt<WriteAttempt>, NativeReadError> {
+        if !matches!(caller.principal, orch_core::store::Principal::Owner { .. })
+            || agent.contains('@')
+        {
+            return Err(NativeReadError::NotPermitted);
+        }
+        self.admit_request(caller, |owner, caller| {
+            owner.begin_stop_agent(caller, agent, work)
+        })
     }
 
     /// Observe the restart debt for an owner's attention list (E376). Call it
@@ -1512,7 +1642,8 @@ impl NativeRuntime {
         caller: Caller,
         now: String,
     ) -> std::result::Result<(usize, Option<NativeReadError>), NativeReadError> {
-        self.inner.expire_context(caller, now).await
+        let receipt = self.admit_request(caller, |owner, caller| owner.begin_expiry(caller, now));
+        write::settle_expiry(receipt).await
     }
 
     /// Hand the reserved peer issuer to the transport, once, before it starts.
@@ -1633,6 +1764,9 @@ impl NativeRuntime {
         let outstanding = if drain.is_some() {
             self.inner.workspace.outstanding_duties()
         } else {
+            self.inner.seal_admission();
+            self.inner.requests.quiesce().await;
+            self.inner.transitions.drain().await;
             self.inner.stop_workspace().await
         };
         let report = if !outstanding.is_empty() {
@@ -1859,9 +1993,10 @@ impl NativeRuntime {
     /// call before it waits for the transport. Repeatable and final. Once it
     /// returns, no claim that has not passed final admission is made, on
     /// either route: the request is not started, answers `shutting_down` and
-    /// writes and sends nothing. Replay, admitted starts, finishes and cancel
-    /// go on, and the lifecycle stays open. `admitted` is when the stop was
-    /// admitted: queued writes are refused [`STOP_DRAIN`] after it. The first
+    /// writes and sends nothing. It also closes outer request admission.
+    /// Admitted requests, lifecycle replays, starts and finishes can settle
+    /// with the lifecycle open. Queued writes are refused [`STOP_DRAIN`] after
+    /// `admitted`. The first
     /// call's time stands, so pass the same one to [`Self::stop_admitted`].
     /// Nothing in production calls it.
     pub fn seal(&self, admitted: tokio::time::Instant) {
@@ -1905,6 +2040,14 @@ impl NativeRuntime {
         let to = progress.report.clone();
         let (settled, prune) = {
             let owners = async {
+                progress.reached("request admission");
+                #[cfg(test)]
+                inner.report_request_stop(stop_tests::RequestStopStep::Quiescing);
+                inner.requests.quiesce().await;
+                progress.reached("admitted lifecycle requests");
+                #[cfg(test)]
+                inner.report_request_stop(stop_tests::RequestStopStep::DrainingTransitions);
+                inner.transitions.drain().await;
                 progress.reached("workspace custody");
                 // A drain retained from an earlier call tells nobody.
                 let (drain, untold) = match retained_drain.into_inner() {
@@ -1955,9 +2098,16 @@ impl NativeRuntime {
                 // R139: at the drain deadline the writer gives up what it retries
                 // and runs nothing still queued, while these waits go on.
                 Err(_) => {
-                    let end = inner
-                        .storage
-                        .end_writes_by(drain_by.into_std(), (admitted + STOP_BOUND).into_std());
+                    let end = async {
+                        let ended = inner
+                            .storage
+                            .end_writes_by(drain_by.into_std(), (admitted + STOP_BOUND).into_std())
+                            .await;
+                        #[cfg(test)]
+                        inner.report_request_stop(stop_tests::RequestStopStep::WriterEnded(ended));
+                        #[cfg(not(test))]
+                        let _ = ended;
+                    };
                     tokio::join!(end, &mut owners).1
                 }
             }
@@ -2395,6 +2545,12 @@ async fn build_gated(
         staging,
         reads: Default::default(),
         writes: Default::default(),
+        transitions: Default::default(),
+        requests: Default::default(),
+        #[cfg(test)]
+        cancel_between_units: Default::default(),
+        #[cfg(test)]
+        request_stop_steps: Default::default(),
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
         authority,
         timers,

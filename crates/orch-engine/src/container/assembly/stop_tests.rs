@@ -114,6 +114,215 @@ async fn open(root: &Path) -> NativeRuntime {
     .unwrap()
 }
 
+pub(super) struct CancelPhase {
+    entered: oneshot::Sender<()>,
+    held: oneshot::Receiver<()>,
+}
+
+impl CancelPhase {
+    pub(super) async fn wait(self) {
+        let _ = self.entered.send(());
+        let _ = self.held.await;
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum RequestStopStep {
+    Quiescing,
+    DrainingTransitions,
+    WriterEnded(bool),
+}
+
+impl Inactive {
+    pub(super) fn report_request_stop(&self, step: RequestStopStep) {
+        if let Some(steps) = self
+            .request_stop_steps
+            .lock()
+            .expect("Stop phases")
+            .as_ref()
+        {
+            let _ = steps.send(step);
+        }
+    }
+}
+
+fn watch_request_stop(
+    runtime: &NativeRuntime,
+) -> tokio::sync::mpsc::UnboundedReceiver<RequestStopStep> {
+    let (steps, seen) = tokio::sync::mpsc::unbounded_channel();
+    *runtime
+        .inner
+        .request_stop_steps
+        .lock()
+        .expect("Stop phases") = Some(steps);
+    seen
+}
+
+fn cancel_request(task: &str) -> CancelTask {
+    CancelTask {
+        task: task.into(),
+        expected: None,
+        key: Some(format!("synthetic-cancel-{task}")),
+        hash: "0".repeat(64),
+        encode: Box::new(|task, _| Ok(task.status.to_string())),
+        watch: Box::new(|work| work),
+    }
+}
+
+fn insert_task(id: &'static str) -> WriteWork {
+    Box::new(move |unit| {
+        let mut task = orch_core::test_support::make_task();
+        task.id = id.into();
+        unit.create(Entity::Task(Box::new(task))).map(|_| ())
+    })
+}
+
+fn reopen(root: &Path) -> SqliteStorage {
+    let data = DataDir::acquire(&root.join("data"), &tests::holder())
+        .expect("Stop released the invented data directory");
+    SqliteStorage::open(Arc::new(data), StorageOptions::default()).expect("reopen stopped storage")
+}
+
+async fn task_status(storage: &SqliteStorage, id: &str) -> Option<TaskStatus> {
+    let snapshot = storage.read(caller()).await.expect("read reopened project");
+    snapshot
+        .get(EntityKind::Task, id)
+        .await
+        .expect("read invented task")
+        .map(|row| {
+            let Entity::Task(task) = row.entity else {
+                panic!("the invented row must be a task");
+            };
+            task.status
+        })
+}
+
+async fn advance_seal_refuses_new_requests_and_status_before_registration(
+    runtime: &NativeRuntime,
+) -> tokio::time::Instant {
+    let weak = runtime.request_owner();
+    let stop_at = tokio::time::Instant::now();
+    runtime.seal(stop_at);
+    assert!(
+        !runtime.inner.work.is_sealed(),
+        "the advance seal preserves lifecycle work"
+    );
+
+    // Check the result inside admission, while the runtime is still alive.
+    assert!(matches!(
+        weak.admit(|_| panic!("sealed request reached its owner")),
+        Err(NativeReadError::Stopping)
+    ));
+    assert_eq!(weak.upgrades.load(Ordering::Relaxed), 0);
+    let refused = runtime.write(caller(), insert_task(AFTER));
+    let status = runtime.db_status(caller(), Origin::Local);
+    let unauthorized = runtime.db_status(caller(), Origin::Remote);
+    let read = runtime.read(caller(), |_| Box::pin(async { panic!("sealed read ran") }));
+    assert!(runtime.inner.reads.lock().expect("read jobs").is_empty());
+    assert!(matches!(
+        unauthorized.await,
+        Err(DbStatusError::NotPermitted)
+    ));
+    assert!(
+        matches!(status.await, Err(DbStatusError::Store(StoreError::Backend(error))) if error.to_string() == "the native runtime is stopping")
+    );
+    assert!(matches!(read.await, Err(NativeReadError::Stopping)));
+    assert!(matches!(refused.await, Err(NativeReadError::Stopping)));
+    stop_at
+}
+
+async fn stop_cuts_off_writer_while_an_admitted_upgrade_is_parked(
+    runtime: NativeRuntime,
+    root: &Path,
+) {
+    let mut steps = watch_request_stop(&runtime);
+    let weak = runtime.request_owner();
+    let refused = runtime.request_owner();
+    let (entered, entry) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        weak.admit(|_| {
+            entered.send(()).expect("admission phase receiver");
+            held.recv_timeout(BOUND)
+                .expect("let admitted handout return");
+        })
+    });
+    entry.await.expect("the handout has upgraded");
+    let started = tokio::time::Instant::now();
+    let admitted = started - STOP_BOUND + Duration::from_millis(300);
+    let wait_by = started + Duration::from_millis(500);
+    let (give_back, mut directory) = oneshot::channel();
+    let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
+    assert_eq!(steps.recv().await, Some(RequestStopStep::Quiescing));
+    assert!(matches!(
+        refused.admit(|_| panic!("the crossed seal allowed another upgrade")),
+        Err(NativeReadError::Stopping)
+    ));
+    assert_eq!(refused.upgrades.load(Ordering::Relaxed), 0);
+    assert_eq!(steps.recv().await, Some(RequestStopStep::WriterEnded(true)));
+    let outcome = tokio::time::timeout_at(wait_by, stop.wait())
+        .await
+        .expect("Stop stays bounded while the handout owns a strong reference")
+        .as_ref()
+        .expect_err("the admitted handout has not returned");
+    assert!(
+        tokio::time::Instant::now() <= wait_by,
+        "Stop answered within 500 ms"
+    );
+    assert!(!outcome.directory_free);
+    assert!(
+        outcome
+            .storage
+            .as_deref()
+            .is_some_and(|text| text.contains("request admission"))
+    );
+    let path = root.join("data");
+    assert!(matches!(
+        DataDir::acquire(&path, &tests::holder()),
+        Err(DataDirError::Held(_))
+    ));
+
+    assert!(matches!(
+        directory.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    release.send(()).expect("release parked handout");
+    worker
+        .await
+        .expect("handout worker")
+        .expect("admitted handout");
+    let returned = directory.await.expect("settlement returned the directory");
+    assert_eq!(Arc::strong_count(&returned), 1);
+    drop(returned);
+    DataDir::acquire(&path, &tests::holder()).expect("reacquire the settled directory");
+}
+
+async fn park_cancel(
+    runtime: &NativeRuntime,
+    task: &str,
+) -> (oneshot::Sender<()>, write::Receipt<TaskCancelled>) {
+    create_task(
+        &runtime.inner.storage,
+        task,
+        "synthetic cancel target".into(),
+    )
+    .await;
+    let (entered, entry) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    *runtime
+        .inner
+        .cancel_between_units
+        .lock()
+        .expect("cancel phase") = Some(CancelPhase { entered, held });
+    let receipt = runtime
+        .begin_cancel_task(caller(), cancel_request(task), Default::default())
+        .expect("admit cancellation");
+    entry
+        .await
+        .expect("the keyed lookup finished without polling its receipt");
+    (release, receipt)
+}
+
 #[test]
 fn native_stop_keeps_close_failure_after_interrupted_waits() {
     with_stop_test_runtime(|| async {
@@ -453,9 +662,19 @@ fn native_stop_reports_a_retained_owner() {
     with_stop_test_runtime(|| async {
         // The standalone stop releases the directory itself. A caller that asks
         // for it back holds it afterwards, and is not an owner the stop reports.
-        for (given_back, retained) in [(false, true), (true, true), (true, false)] {
+        for scenario in [
+            Some((false, true)),
+            Some((true, true)),
+            Some((true, false)),
+            None,
+        ] {
             let root = tempfile::tempdir().expect("invented retained-owner directory");
             let runtime = open(root.path()).await;
+            let Some((given_back, retained)) = scenario else {
+                stop_cuts_off_writer_while_an_admitted_upgrade_is_parked(runtime, root.path())
+                    .await;
+                continue;
+            };
             assert_last_tick_reads_the_held_sample(&runtime);
             let drain = runtime.shutdown().await;
             assert!(matches!(
@@ -558,8 +777,161 @@ fn native_stop_joins_the_retained_drain_and_uses_its_report() {
         }));
         drop(drain);
         entry.await.unwrap();
-        let report = stop_with_parked_verification(runtime, root.path(), release).await;
+        let (release_held, held_receipt) = park_cancel(&runtime, READY).await;
+        let (release_dropped, dropped_receipt) = park_cancel(&runtime, LONG).await;
+        drop(dropped_receipt);
+        drop(
+            runtime
+                .begin_write(caller(), insert_task(DURING))
+                .expect("admit durable write"),
+        );
+        let mut steps = watch_request_stop(&runtime);
+
+        let allow_transitions = async move {
+            assert_eq!(steps.recv().await, Some(RequestStopStep::Quiescing));
+            assert_eq!(
+                steps.recv().await,
+                Some(RequestStopStep::DrainingTransitions)
+            );
+            release_held
+                .send(())
+                .expect("release cancel with held observer");
+            release_dropped
+                .send(())
+                .expect("release cancel with dropped observer");
+        };
+        let report =
+            stop_with_parked_verification(runtime, root.path(), release, allow_transitions).await;
         assert_eq!(report.workspace_outstanding, ["synthetic retained report"]);
+        assert!(matches!(
+            held_receipt.await,
+            Ok(Ok(TaskCancelled::Applied(reply))) if reply == "cancelled"
+        ));
+        let storage = reopen(root.path());
+        assert_eq!(
+            task_status(&storage, READY).await,
+            Some(TaskStatus::Cancelled)
+        );
+        assert_eq!(
+            task_status(&storage, LONG).await,
+            Some(TaskStatus::Cancelled)
+        );
+        assert!(task_status(&storage, DURING).await.is_some());
+        assert_eq!(task_status(&storage, AFTER).await, None);
+        storage.close().await.expect("close reopened project");
+    });
+}
+
+/// A cancellation whose job goes away while its writer holds the unit keeps
+/// the receipt open: the unit may still commit, so the answer is the writer's
+/// own missing receipt, never a claim that nothing was submitted.
+#[test]
+fn a_cancel_whose_job_is_lost_after_submission_keeps_its_receipt_open() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("synthetic root");
+        let runtime = Arc::new(open(root.path()).await);
+        create_task(
+            &runtime.inner.storage,
+            READY,
+            "synthetic cancel target".into(),
+        )
+        .await;
+        let (entered, entry) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut request = cancel_request(READY);
+        request.watch = Box::new(move |work| {
+            Box::new(move |unit: &mut dyn orch_core::store::UnitOfWork| {
+                entered.send(()).expect("the test sees writer entry");
+                held.recv_timeout(BOUND)
+                    .expect("the test releases the writer");
+                work(unit)
+            })
+        });
+        let owner = caller();
+        let answering = {
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move { runtime.cancel_task(owner, request).await })
+        };
+        entry.await.expect("the writer entered its unit");
+        runtime.inner.transitions.abort_all();
+        let lost = answering
+            .await
+            .expect("the caller still polls its answer")
+            .expect("the job's writer recorded its submission");
+        assert!(
+            matches!(
+                lost,
+                TaskCancelled::Failed {
+                    outcome: None,
+                    ref error,
+                } if error.to_string().contains("task cancel receipt lost")
+            ),
+            "{lost:?}"
+        );
+        release.send(()).expect("the writer still holds its unit");
+        // The unit committed after all, and the same key answers from it.
+        let replay = runtime
+            .cancel_task(caller(), cancel_request(READY))
+            .await
+            .expect("the replay settles");
+        assert!(
+            matches!(&replay, TaskCancelled::Replayed(Some(reply)) if reply == "cancelled"),
+            "{replay:?}"
+        );
+    });
+}
+
+/// A cancellation whose job goes away before it submitted anything answers
+/// with no receipt: the unit that changes the task was never handed over.
+#[test]
+fn a_cancel_whose_job_is_lost_before_submission_submitted_nothing() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("synthetic root");
+        let runtime = Arc::new(open(root.path()).await);
+        create_task(
+            &runtime.inner.storage,
+            READY,
+            "synthetic cancel target".into(),
+        )
+        .await;
+        let (entered, entry) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        *runtime
+            .inner
+            .cancel_between_units
+            .lock()
+            .expect("cancel phase") = Some(CancelPhase { entered, held });
+        let owner = caller();
+        let answering = {
+            let runtime = Arc::clone(&runtime);
+            tokio::spawn(async move { runtime.cancel_task(owner, cancel_request(READY)).await })
+        };
+        entry
+            .await
+            .expect("the keyed lookup finished without polling its receipt");
+        runtime.inner.transitions.abort_all();
+        let lost = answering
+            .await
+            .expect("the caller still polls its answer")
+            .expect_err("the job is gone with its answer");
+        assert!(
+            matches!(
+                lost,
+                NativeReadError::Store(ref error)
+                    if error.to_string().contains("task cancel receipt lost")
+            ),
+            "{lost:?}"
+        );
+        // The parked phase went with the job; its sender answers nothing.
+        let _ = release.send(());
+        let applied = runtime
+            .cancel_task(caller(), cancel_request(READY))
+            .await
+            .expect("the unchanged key applies once");
+        assert!(
+            matches!(&applied, TaskCancelled::Applied(reply) if reply == "cancelled"),
+            "{applied:?}"
+        );
     });
 }
 
@@ -568,17 +940,28 @@ fn native_stop_closes_storage_even_when_the_retained_drain_panics() {
     with_stop_test_runtime(|| async {
         let root = tempfile::tempdir().unwrap();
         let runtime = open(root.path()).await;
+        let admitted = runtime
+            .begin_write(caller(), insert_task(DURING))
+            .expect("admit the synthetic write");
+        let stop_at =
+            advance_seal_refuses_new_requests_and_status_before_registration(&runtime).await;
+        assert!(matches!(
+            runtime.cancel_task(caller(), cancel_request(READY)).await,
+            Err(NativeReadError::Stopping)
+        ));
+        admitted
+            .await
+            .expect("admitted write returned an answer")
+            .expect("admitted writer receipt")
+            .result
+            .expect("admitted write committed");
         let storage = runtime.inner.storage.clone();
         *runtime.retained_drain.lock().await = Some(tokio::spawn(async {
             panic!("synthetic retained drain failure");
         }));
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
-        let mut stop = runtime.stop_admitted_reporting(
-            tokio::time::Instant::now(),
-            give_back,
-            told.reporter(),
-        );
+        let mut stop = runtime.stop_admitted_reporting(stop_at, give_back, told.reporter());
         assert_eq!(
             stop.wait().await,
             &Err(NativeStopError {
@@ -599,6 +982,10 @@ fn native_stop_closes_storage_even_when_the_retained_drain_panics() {
         drop(returned.await.expect("the stop sends the directory back"));
         assert!(storage.read(caller()).await.is_err());
         DataDir::acquire(&root.path().join("data"), &tests::holder()).unwrap();
+        let reopened = reopen(root.path());
+        assert!(task_status(&reopened, DURING).await.is_some());
+        assert_eq!(task_status(&reopened, AFTER).await, None);
+        reopened.close().await.expect("close reopened project");
     });
 }
 
@@ -1852,6 +2239,7 @@ async fn stop_with_parked_verification(
     runtime: NativeRuntime,
     root: &Path,
     allow_drain: oneshot::Sender<()>,
+    allow_transitions: impl Future<Output = ()>,
 ) -> NativeShutdown {
     use orch_core::store::wal::WalStore;
 
@@ -1874,7 +2262,14 @@ async fn stop_with_parked_verification(
     let read = runtime.verify_database(caller(), verify_options());
     entry.await.unwrap();
     let owner = Arc::downgrade(&runtime.inner);
-    let mut stop = runtime.stop();
+    let admitted = tokio::time::Instant::now();
+    runtime.seal(admitted);
+    assert!(matches!(
+        runtime.write(caller(), insert_task(AFTER)).await,
+        Err(NativeReadError::Stopping)
+    ));
+    let mut stop = runtime.stop_admitted(admitted);
+    allow_transitions.await;
     cancelled
         .await
         .expect("seal cancels a verification before storage close");

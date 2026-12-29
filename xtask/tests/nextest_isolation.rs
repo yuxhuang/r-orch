@@ -1429,7 +1429,7 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 lines,
                 &found,
                 &[
-                    ("open(root.path()).await", 10),
+                    ("open(root.path()).await", 12),
                     ("NativeRuntime::build(", 1),
                     ("NativeRuntime::build_checked(", 1),
                 ],
