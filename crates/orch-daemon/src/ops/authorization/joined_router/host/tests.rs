@@ -37,7 +37,7 @@ impl JoinedSessions for Front<Refusing, JoinedHost> {
 
 /// What a probe run that never ends has seen.
 #[derive(Default)]
-struct Stall {
+pub(super) struct Stall {
     started: AtomicBool,
     dropped: AtomicBool,
 }
@@ -97,15 +97,18 @@ fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>
 }
 
 /// A joined server over `runtime`, on an invented project.
-struct Daemon {
+pub(super) struct Daemon {
     root: tempfile::TempDir,
     server: Arc<Server>,
-    runtime: Arc<Refusing>,
+    pub(super) runtime: Arc<Refusing>,
     host: Arc<JoinedHost>,
     stall: Arc<Stall>,
 }
 
-fn front(root: &std::path::Path, runtime: Refusing) -> (Front<Refusing, JoinedHost>, Arc<Stall>) {
+pub(super) fn front(
+    root: &std::path::Path,
+    runtime: Refusing,
+) -> (Front<Refusing, JoinedHost>, Arc<Stall>) {
     let stall = Arc::new(Stall::default());
     let front = Front {
         project: root.to_str().expect("the fixture path is UTF-8").into(),
@@ -128,7 +131,7 @@ fn euid() -> u32 {
     nix::unistd::geteuid().as_raw()
 }
 
-fn daemon(runtime: Refusing) -> Daemon {
+pub(super) fn daemon(runtime: Refusing) -> Daemon {
     let root = tempfile::tempdir().expect("a new invented project");
     let (front, stall) = front(root.path(), runtime);
     serve_front(root, front, stall)
@@ -174,7 +177,7 @@ fn serve_front(
     }
 }
 
-type Client = BufReader<DuplexStream>;
+pub(super) type Client = BufReader<DuplexStream>;
 
 fn connect(daemon: &Daemon, uid: u32) -> Client {
     let (client, stream) = tokio::io::duplex(64 * 1024);
@@ -246,7 +249,7 @@ async fn hello_as(
         .expect("exactly one of welcome and reject")
 }
 
-async fn session(daemon: &Daemon) -> Client {
+pub(super) async fn session(daemon: &Daemon) -> Client {
     session_as(daemon, CallerKind::Cli).await
 }
 
@@ -262,7 +265,7 @@ async fn session_as(daemon: &Daemon, kind: CallerKind) -> Client {
     client
 }
 
-async fn ask(client: &mut Client, id: u64, op: &str, args: &str) -> Value {
+pub(super) async fn ask(client: &mut Client, id: u64, op: &str, args: &str) -> Value {
     send(
         client,
         &format!(r#"{{"id":{id},"req":{{"op":"{op}","args":{args}}}}}"#),
@@ -343,25 +346,6 @@ async fn a_drain_ends_the_session_and_releases_its_slot() {
     assert_eq!(rest(&mut client).await, b"");
     assert!(daemon.server.wait_idle(BOUND).await);
     assert_eq!(daemon.host.status().sessions, 0);
-}
-
-#[tokio::test]
-async fn switching_dispatch_and_stopping_are_not_available_to_a_session() {
-    let daemon = daemon(Refusing::default());
-    let mut client = session(&daemon).await;
-    for (id, op, args) in [
-        (1, "dispatch.set", r#"{"dispatch":"off"}"#),
-        (2, "daemon.stop", "{}"),
-    ] {
-        let reply = ask(&mut client, id, op, args).await;
-        assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
-        let message = reply["err"]["message"].as_str().expect("a message");
-        assert!(
-            message.starts_with(&format!("{op} is not available: ")),
-            "{message}"
-        );
-    }
-    assert!(daemon.runtime.calls().is_empty());
 }
 
 #[tokio::test]

@@ -17,7 +17,7 @@ use orch_proto::ops::results::OwnershipStatus;
 use orch_proto::ops::{CATALOGUE, OpClass};
 use orch_proto::path::WirePath;
 
-fn frame(operation: &str, args: &str) -> RequestFrame3 {
+pub(super) fn frame(operation: &str, args: &str) -> RequestFrame3 {
     RequestFrame3::decode(
         format!(r#"{{"id":1,"req":{{"op":"{operation}","args":{args}}}}}"#).as_bytes(),
     )
@@ -625,6 +625,23 @@ async fn run_in(
     operation: &str,
     args: &str,
 ) -> Result<Reply, ErrorBody> {
+    run_frame(project, refusing, frame(operation, args)).await
+}
+
+pub(super) async fn run_frame(
+    project: &str,
+    refusing: &Refusing,
+    request: RequestFrame3,
+) -> Result<Reply, ErrorBody> {
+    run_frame_with_cancellation(project, refusing, request, false).await
+}
+
+async fn run_frame_with_cancellation(
+    project: &str,
+    refusing: &Refusing,
+    request: RequestFrame3,
+    cancelled: bool,
+) -> Result<Reply, ErrorBody> {
     let facts = Served {
         project,
         lease: None,
@@ -647,7 +664,12 @@ async fn run_in(
     )
     .expect("the owner is bound to the fixture session");
     let boundary = Arc::new(OperationBoundary::new());
-    let call = connection.call(facts, &boundary, frame(operation, args), None);
+    let call = connection.call(facts, &boundary, request, None);
+    if cancelled {
+        call.context()
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     call.run(refusing, refusing).await
 }
 
@@ -682,7 +704,7 @@ async fn joined_router_answers_not_executed_for_each_read_a_stopping_runtime_ref
 /// What the engine answers when the retirement receipt of an admitted read is
 /// lost: an uncategorised store failure, which no joined read handler maps to
 /// `NotExecuted` by itself.
-fn lost_receipt() -> NativeReadError {
+pub(super) fn lost_receipt() -> NativeReadError {
     NativeReadError::Store(StoreError::Backend(orch_core::Error::other(
         "snapshot retirement unanswered",
     )))
@@ -764,90 +786,90 @@ fn a_failed_host_read_of_a_read_route_keeps_its_text_and_is_not_executed() {
 }
 
 /// Every read operation of the catalogue, with arguments that decode and the
-/// route that answers it; `None` where no joined handler is composed.
-const READS: &[(&str, &str, Option<Route>)] = &[
-    ("status.get", "{}", Some(Route::Status)),
-    ("state.get", "{}", Some(Route::Status)),
-    ("ui.bootstrap", "{}", Some(Route::Bootstrap)),
-    ("task.list", "{}", Some(Route::Read)),
-    ("task.get", r#"{"id":"tsk_1"}"#, Some(Route::Read)),
-    (
-        "task.definition.get",
-        r#"{"id":"tsk_1"}"#,
-        Some(Route::Read),
-    ),
+/// route that answers it.
+const READS: &[(&str, &str, Route)] = &[
+    ("status.get", "{}", Route::Status),
+    ("state.get", "{}", Route::Status),
+    ("ui.bootstrap", "{}", Route::Bootstrap),
+    ("task.list", "{}", Route::Read),
+    ("task.get", r#"{"id":"tsk_1"}"#, Route::Read),
+    ("task.definition.get", r#"{"id":"tsk_1"}"#, Route::Read),
     (
         "task.attachment.read",
         r#"{"task_id":"tsk_1","filename":"invented.png"}"#,
-        Some(Route::Attachment),
+        Route::Attachment,
     ),
-    ("agent.list", "{}", Some(Route::Read)),
-    ("agent.get", r#"{"id":"agt_1"}"#, Some(Route::Read)),
+    ("agent.list", "{}", Route::Read),
+    ("agent.get", r#"{"id":"agt_1"}"#, Route::Read),
+    ("agent.definition.get", r#"{"id":"agt_1"}"#, Route::Read),
+    ("goal.list", "{}", Route::Read),
+    ("goal.get", r#"{"id":"goal_1"}"#, Route::Read),
+    ("goal.tasks", r#"{"id":"goal_1"}"#, Route::Read),
+    ("goal.progress", r#"{"id":"goal_1"}"#, Route::Read),
+    ("message.inbox", r#"{"agent_id":"agt_1"}"#, Route::Read),
+    ("message.list", "{}", Route::Read),
+    ("context.get", r#"{"key":"invented"}"#, Route::Read),
+    ("context.list", "{}", Route::Read),
+    ("team.list", "{}", Route::TeamPage),
+    ("team.get", r#"{"id":"team_1"}"#, Route::Read),
+    ("team.for_agent", r#"{"agent_id":"agt_1"}"#, Route::Read),
+    ("config.get", r#"{"key":"project.name"}"#, Route::Read),
+    ("config.definition.get", "{}", Route::Read),
     (
-        "agent.definition.get",
-        r#"{"id":"agt_1"}"#,
-        Some(Route::Read),
+        "config.global.get",
+        r#"{"key":"invented"}"#,
+        Route::GlobalRead,
     ),
-    ("goal.list", "{}", Some(Route::Read)),
-    ("goal.get", r#"{"id":"goal_1"}"#, Some(Route::Read)),
-    ("goal.tasks", r#"{"id":"goal_1"}"#, Some(Route::Read)),
-    ("goal.progress", r#"{"id":"goal_1"}"#, Some(Route::Read)),
-    (
-        "message.inbox",
-        r#"{"agent_id":"agt_1"}"#,
-        Some(Route::Read),
-    ),
-    ("message.list", "{}", Some(Route::Read)),
-    ("context.get", r#"{"key":"invented"}"#, Some(Route::Read)),
-    ("context.list", "{}", Some(Route::Read)),
-    ("team.list", "{}", Some(Route::TeamPage)),
-    ("team.get", r#"{"id":"team_1"}"#, Some(Route::Read)),
-    (
-        "team.for_agent",
-        r#"{"agent_id":"agt_1"}"#,
-        Some(Route::Read),
-    ),
-    ("config.get", r#"{"key":"project.name"}"#, Some(Route::Read)),
-    ("config.definition.get", "{}", Some(Route::Read)),
-    ("config.global.get", r#"{"key":"invented"}"#, None),
-    ("config.global.show", "{}", None),
-    ("config.prompt_mode.get", "{}", Some(Route::Read)),
-    ("run.list", "{}", Some(Route::Read)),
-    ("run.get", r#"{"id":"run_1"}"#, Some(Route::Read)),
-    ("run.events", r#"{"run_id":"run_1"}"#, Some(Route::Events)),
+    ("config.global.show", "{}", Route::GlobalRead),
+    ("config.prompt_mode.get", "{}", Route::Read),
+    ("run.list", "{}", Route::Read),
+    ("run.get", r#"{"id":"run_1"}"#, Route::Read),
+    ("run.events", r#"{"run_id":"run_1"}"#, Route::Events),
     (
         "run.events_tail",
         r#"{"run_id":"run_1","count":1}"#,
-        Some(Route::Events),
+        Route::Events,
     ),
-    ("run.history", "{}", Some(Route::Read)),
-    ("run.timings", "{}", Some(Route::Read)),
-    ("logs.follow", "{}", None),
-    ("daemon.status", "{}", Some(Route::DaemonStatus)),
-    ("remote.list", "{}", None),
-    ("remote.status", "{}", None),
-    ("doctor.run", "{}", Some(Route::Doctor)),
-    ("models.catalog", "{}", None),
-    ("catalog.agents", "{}", Some(Route::EmbeddedCatalogue)),
-    ("catalog.templates", "{}", Some(Route::EmbeddedCatalogue)),
-    ("org.list", "{}", Some(Route::EmbeddedCatalogue)),
-    ("org.template.list", "{}", None),
-    ("org.template.show", r#"{"selector":{}}"#, None),
-    ("org.template.definition.get", r#"{"selector":{}}"#, None),
-    ("org.template.agent.list", r#"{"selector":{}}"#, None),
+    ("run.history", "{}", Route::Read),
+    ("run.timings", "{}", Route::Read),
+    ("logs.follow", "{}", Route::LogsFollow),
+    ("daemon.status", "{}", Route::DaemonStatus),
+    ("remote.list", "{}", Route::RegistryRead),
+    ("remote.status", "{}", Route::RemoteStatus),
+    ("doctor.run", "{}", Route::Doctor),
+    ("models.catalog", "{}", Route::CatalogueRead),
+    ("catalog.agents", "{}", Route::EmbeddedCatalogue),
+    ("catalog.templates", "{}", Route::EmbeddedCatalogue),
+    ("org.list", "{}", Route::EmbeddedCatalogue),
+    ("org.template.list", "{}", Route::CatalogueRead),
+    (
+        "org.template.show",
+        r#"{"selector":{}}"#,
+        Route::CatalogueRead,
+    ),
+    (
+        "org.template.definition.get",
+        r#"{"selector":{}}"#,
+        Route::CatalogueRead,
+    ),
+    (
+        "org.template.agent.list",
+        r#"{"selector":{}}"#,
+        Route::CatalogueRead,
+    ),
     (
         "org.template.agent.definition.get",
         r#"{"selector":{},"agent":"invented"}"#,
-        None,
+        Route::CatalogueRead,
     ),
-    ("update.check", "{}", Some(Route::EmbeddedCatalogue)),
+    ("update.check", "{}", Route::EmbeddedCatalogue),
 ];
 
 /// What a failing runtime and host are asked for, in order, by a read route.
 /// Exhaustive, so that a new route must say how it fails.
 fn seams(route: Route) -> &'static [&'static str] {
     match route {
-        Route::Read => &["read"],
+        Route::Read | Route::PeerAgentRead => &["read"],
         Route::TeamPage => &["team_page"],
         Route::Events => &["events"],
         Route::Attachment => &["attachment"],
@@ -858,13 +880,22 @@ fn seams(route: Route) -> &'static [&'static str] {
         Route::DaemonStatus => &["read_active", "health"],
         Route::Doctor => &["admit_health_read", "doctor", "health"],
         // The build's own catalogues ask nothing of either.
-        Route::EmbeddedCatalogue => &[],
+        Route::EmbeddedCatalogue
+        | Route::GlobalRead
+        | Route::CatalogueRead
+        | Route::LogsFollow
+        | Route::RegistryRead
+        | Route::RemoteStatus => &[],
         Route::Change(_)
         | Route::Staging
         | Route::SessionControl
         | Route::DispatchSet
         | Route::Dispatch
-        | Route::Stop => {
+        | Route::Stop
+        | Route::RegistryWrite
+        | Route::HostWrite
+        | Route::TemplateWrite
+        | Route::OrgDeploy => {
             unreachable!("{route:?} is not a read route")
         }
     }
@@ -883,9 +914,9 @@ fn joined_router_read_table_names_every_read_of_the_catalogue() {
     assert_eq!(listed, catalogued);
 
     for (operation, args, expected) in READS {
-        let routed = route(&frame(operation, args).req).ok();
+        let routed = route(&frame(operation, args).req).expect("the read has a route");
         assert_eq!(routed, *expected, "{operation}");
-        assert!(routed.is_none_or(Route::is_read), "{operation}");
+        assert!(routed.is_read(), "{operation}");
     }
 }
 
@@ -900,13 +931,13 @@ async fn joined_router_answers_not_executed_for_every_read_that_fails() {
         for &(operation, args, routed) in READS {
             let refusing = Refusing::failing(failure);
             let reply = run_refused(&refusing, operation, args).await;
-            let Some(routed) = routed else {
-                let error = reply.expect_err("no joined handler is composed");
+            if !routed.checks_cancellation() {
+                let error = reply.expect_err("the route is dormant");
                 assert_eq!(error.code, ErrorCode::General, "{operation}");
                 assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
                 assert!(refusing.calls().is_empty(), "{operation}");
                 continue;
-            };
+            }
             if routed == Route::EmbeddedCatalogue {
                 // No seam can fail this route, so its failure is put to the
                 // boundary which the route's reply passes.
@@ -1241,7 +1272,8 @@ async fn a_cancelled_or_retired_read_or_switch_hands_nothing_out() {
     let project = root.path().to_str().expect("the fixture path is UTF-8");
     let composed = READS
         .iter()
-        .filter_map(|&(operation, args, routed)| Some((operation, args, routed?)))
+        .copied()
+        .filter(|(_, _, routed)| routed.checks_cancellation())
         .chain([("dispatch.set", r#"{"dispatch":"off"}"#, Route::DispatchSet)]);
     for (operation, args, routed) in composed {
         // The control, then the two ways a request is called off before its
@@ -1300,7 +1332,7 @@ async fn a_retired_connection_does_not_call_off_a_stop() {
 }
 
 /// A refusing runtime with real scratch under the invented project `root`.
-fn with_scratch(root: &std::path::Path) -> Refusing {
+pub(super) fn with_scratch(root: &std::path::Path) -> Refusing {
     let holder = Holder {
         kind: LockKind::Daemon,
         pid: std::process::id(),
@@ -1316,6 +1348,16 @@ fn with_scratch(root: &std::path::Path) -> Refusing {
         scratch: Some((scratch, data)),
         ..Refusing::default()
     }
+}
+
+pub(super) fn with_database(root: &std::path::Path) -> Refusing {
+    let mut host = with_scratch(root);
+    let (_, directory) = host.scratch.as_ref().expect("invented scratch");
+    host.storage = Some(Arc::new(
+        SqliteStorage::open(Arc::clone(directory), StorageOptions::default())
+            .expect("invented database"),
+    ));
+    host
 }
 
 #[test]
@@ -1340,8 +1382,58 @@ fn document_and_clipboard_staging_are_routed() {
             "{operation}"
         );
     }
-    let text = frame("transfer.begin", r#"{"purpose":"text","total_bytes":8}"#);
-    route(&text.req).expect_err("text has no joined consumer");
+}
+
+#[tokio::test]
+async fn text_transfer_still_has_no_consumer() {
+    assert_dormant(
+        "transfer.begin",
+        r#"{"purpose":"text","total_bytes":8}"#,
+        "joined text transfers have no consumer",
+    )
+    .await;
+}
+
+pub(super) async fn assert_dormant(operation: &str, args: &str, reason: &str) {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let facts = Served {
+        project,
+        lease: None,
+        now_ms: 0,
+    };
+    let session = session(CallerKind::Cli, SessionMode::Normal);
+    let request = frame(operation, args);
+    let denied = admit_route(&facts, &session, None, &request)
+        .expect_err("authorization comes before the dormant reply");
+    assert_eq!(denied.code, ErrorCode::NotPermitted, "{operation}");
+    assert_eq!(denied.execution, Execution::NotExecuted, "{operation}");
+
+    let refusing = Refusing::default();
+    for cancelled in [false, true] {
+        let error = run_frame_with_cancellation(project, &refusing, request.clone(), cancelled)
+            .await
+            .expect_err("a dormant route gives no reply");
+        assert_eq!(
+            error,
+            ErrorBody::new(
+                ErrorCode::General,
+                &format!("{operation} is not available: {reason}"),
+                Execution::NotExecuted,
+            ),
+            "{operation} cancelled={cancelled}"
+        );
+        assert!(refusing.calls().is_empty(), "{operation}");
+    }
+}
+
+pub(super) fn change_error(reply: Reply) -> ErrorBody {
+    let Reply::Change(line) = reply else {
+        panic!("expected the change reply envelope");
+    };
+    serde_json::from_slice::<orch_proto::v3::response::ErrFrame3>(&line)
+        .expect("the change refusal decodes")
+        .err
 }
 
 #[tokio::test]
