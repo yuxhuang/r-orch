@@ -1824,3 +1824,257 @@ async fn config_upload_is_session_local_one_use_and_unkeyed() {
     assert_upload_refusal(&reply, "transfer does not exist or expired");
     storage.close().await.expect("close invented storage");
 }
+
+/// An invented template in its own temporary folder.
+fn invented_template() -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a new invented template");
+    std::fs::create_dir(root.path().join("agents")).expect("an agents folder");
+    std::fs::write(
+        root.path().join("org.yml"),
+        r#"{"schema_version":1,"name":"invented","description":"before","lead":"lead"}"#,
+    )
+    .expect("an org file");
+    std::fs::write(
+        root.path().join("agents/lead.yml"),
+        r#"{"name":"lead","role":"leads"}"#,
+    )
+    .expect("an agent file");
+    root
+}
+
+fn inline(document: Value) -> Value {
+    serde_json::json!({"format": "json", "document": document.to_string()})
+}
+
+fn uploaded(token: &Value) -> Value {
+    serde_json::json!({"format": "json", "input_transfer": token})
+}
+
+#[test]
+fn template_file_writes_are_routed_and_the_other_template_writes_are_not() {
+    let selector = serde_json::json!({});
+    let input = serde_json::json!({"format": "json", "document": "{}"});
+    let definition = serde_json::json!({"kind": "patch", "input": input});
+    for (operation, args) in [
+        (
+            "org.template.definition.apply",
+            serde_json::json!({"selector": selector, "definition": definition}),
+        ),
+        (
+            "org.template.agent.add",
+            serde_json::json!({"selector": selector, "input": input}),
+        ),
+        (
+            "org.template.agent.definition.apply",
+            serde_json::json!({"selector": selector, "agent": "lead", "definition": definition}),
+        ),
+    ] {
+        let request = frame(operation, &args.to_string());
+        assert_eq!(
+            route(&request.req).expect("composed"),
+            Route::Change(Change::Template),
+            "{operation}"
+        );
+    }
+    for (operation, args) in [
+        ("org.template.init", r#"{"name":"invented"}"#),
+        (
+            "org.template.agent.delete",
+            r#"{"selector":{},"agent":"lead"}"#,
+        ),
+    ] {
+        assert_eq!(
+            route(&frame(operation, args).req).expect("routed to its refusal"),
+            Route::TemplateWrite,
+            "{operation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn template_writes_take_inline_and_uploaded_documents_without_a_key_or_a_row() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let template = invented_template();
+    let selector = json!({"template_dir": WirePath::new(template.path()).expect("a path")});
+    let file = |name: &str| std::fs::read_to_string(template.path().join(name));
+    let host = Arc::new(with_scratch(root.path()));
+    let daemon = daemon_over(project, owner_of(project), &host);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("bind an invented owner");
+    let (other, _channel) = joined_session();
+    let mut second = requests::bind(&other, &daemon).expect("bind a second session");
+
+    // An agent from an upload, which only its own session can spend, once.
+    let token = upload_bytes(&mut requests, br#"{"name":"helper","role":"helps"}"#).await;
+    let add = json!({"selector": selector, "input": uploaded(&token)});
+    let readonly = session(CallerKind::Cli, SessionMode::ReadOnly);
+    let denied = admit_route(
+        &Served {
+            project,
+            lease: None,
+            now_ms: 0,
+        },
+        &readonly,
+        Some(&owner(&readonly, project)),
+        &frame("org.template.agent.add", &add.to_string()),
+    )
+    .expect_err("read-only cannot write a template");
+    assert_eq!(denied.code, ErrorCode::NotPermitted);
+    let foreign = upload_call(&mut second, "org.template.agent.add", add.clone()).await;
+    assert_upload_refusal(&foreign, "transfer does not exist or expired");
+    let added = upload_call(&mut requests, "org.template.agent.add", add.clone()).await;
+    assert_eq!(added["ok"]["name"], "helper", "{added}");
+    assert!(file("agents/helper.yml").is_ok());
+    assert_eq!(scratch_count(&host), 0);
+    let again = upload_call(&mut requests, "org.template.agent.add", add).await;
+    assert_upload_refusal(&again, "transfer does not exist or expired");
+
+    // A supplied key keeps nothing: the repeat runs and finds the member.
+    let keyed = decoded(
+        &json!({"id": 1, "key": "invented-change-key", "req": {
+            "op": "org.template.agent.add", "args": {"selector": selector,
+            "input": inline(json!({"name": "second", "role": "helps"}))}}})
+        .to_string(),
+    );
+    assert!(keyed.effective_key().is_none());
+    let first = terminal(joined::Requests::accept(&mut requests, keyed.clone()).await);
+    assert!(first.get("ok").is_some(), "{first}");
+    let repeat = terminal(joined::Requests::accept(&mut requests, keyed).await);
+    assert_eq!(repeat["err"]["execution"], "not_executed", "{repeat}");
+    assert_ne!(repeat["replayed"], true, "{repeat}");
+
+    // A patch of the agent from an upload keeps its name.
+    let token = upload_bytes(&mut requests, br#"{"role":"reviews"}"#).await;
+    let patch = json!({"selector": selector, "agent": "helper",
+        "definition": {"kind": "patch", "input": uploaded(&token)}});
+    let patched = upload_call(&mut requests, "org.template.agent.definition.apply", patch).await;
+    assert_eq!(patched["ok"]["role"], "reviews", "{patched}");
+    assert!(
+        file("agents/helper.yml")
+            .expect("the member")
+            .contains("reviews")
+    );
+    let renamed = json!({"selector": selector, "agent": "helper",
+        "definition": {"kind": "patch", "input": inline(json!({"name": "renamed"}))}});
+    let renamed = upload_call(
+        &mut requests,
+        "org.template.agent.definition.apply",
+        renamed,
+    )
+    .await;
+    assert_eq!(renamed["err"]["execution"], "not_executed", "{renamed}");
+
+    // The org root: a stale digest writes nothing, a fresh patch does.
+    let before = file("org.yml").expect("the org file");
+    let mut org = json!({"selector": selector, "definition": {"kind": "patch",
+        "input": inline(json!({"description": "after"})), "base_digest": "0".repeat(64)}});
+    let stale = upload_call(&mut requests, "org.template.definition.apply", org.clone()).await;
+    assert_eq!(stale["err"]["code"], "conflict", "{stale}");
+    assert_eq!(stale["err"]["execution"], "not_executed", "{stale}");
+    assert_eq!(file("org.yml").expect("the org file"), before);
+    org["definition"]
+        .as_object_mut()
+        .expect("a definition")
+        .remove("base_digest");
+    let applied = upload_call(&mut requests, "org.template.definition.apply", org).await;
+    assert_eq!(applied["ok"]["description"], "after", "{applied}");
+    assert!(file("org.yml").expect("the org file").contains("after"));
+
+    // A builtin is read only, and nothing asked the database for a write.
+    let builtin = json!({"selector": {"name": "builtin:a-team"},
+        "input": inline(json!({"name": "third", "role": "helps"}))});
+    let refused = upload_call(&mut requests, "org.template.agent.add", builtin).await;
+    assert_eq!(refused["err"]["execution"], "not_executed", "{refused}");
+    assert!(!host.calls().contains(&"write"));
+}
+
+#[tokio::test]
+async fn a_retired_connection_or_a_stopping_runtime_writes_no_template() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let template = invented_template();
+    let args = json!({"selector": {"template_dir": WirePath::new(template.path()).expect("a path")},
+        "input": inline(json!({"name": "helper", "role": "helps"}))});
+    let member = template.path().join("agents/helper.yml");
+    let (base, _channel) = joined_session();
+
+    let host = Arc::new(with_scratch(root.path()));
+    let daemon = daemon_over(project, owner_of(project), &host);
+    let mut requests = requests::bind(&base, &daemon).expect("bind an invented owner");
+    let work = joined::Requests::accept(
+        &mut requests,
+        frame("org.template.agent.add", &args.to_string()),
+    );
+    joined::Requests::retire(&mut requests);
+    assert_upload_refusal(&terminal(work.await), "request cancelled before execution");
+    assert!(!member.exists());
+
+    // Without scratch the fixture answers as a sealed runtime does.
+    let stopping = Arc::new(Refusing::default());
+    let daemon = daemon_over(project, owner_of(project), &stopping);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("bind an invented owner");
+    let reply = upload_call(&mut requests, "org.template.agent.add", args).await;
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert!(!member.exists());
+}
+
+#[tokio::test]
+async fn a_held_template_lock_does_not_stall_the_project() {
+    use serde_json::json;
+    use std::task::Poll;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let template = invented_template();
+    let org = || std::fs::read_to_string(template.path().join("org.yml")).expect("the org file");
+    let before = org();
+    // As another project's daemon would hold it.
+    let held = std::fs::File::create(template.path().join(".template.lock")).expect("a lock file");
+    held.lock().expect("hold the template lock");
+    let host = Arc::new(with_scratch(root.path()));
+    let daemon = daemon_over(project, owner_of(project), &host);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("bind an invented owner");
+    let apply = json!({"selector": {"template_dir": WirePath::new(template.path()).expect("a path")},
+        "definition": {"kind": "patch", "input": inline(json!({"description": "after"}))}});
+    let mut waiting = Box::pin(joined::Requests::accept(
+        &mut requests,
+        frame("org.template.definition.apply", &apply.to_string()),
+    ));
+
+    // Past admission and the runtime's check, the first wait is for the lock.
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await;
+    assert!(pending);
+    assert_eq!(host.calls(), ["open_staging"]);
+
+    let unrelated = tokio::time::timeout(
+        Duration::from_secs(2),
+        joined::Requests::accept(&mut requests, decoded(SET)),
+    )
+    .await
+    .expect("another change of the project passes the gate");
+    assert_eq!(terminal(unrelated)["id"], 2);
+    assert_eq!(host.calls(), ["open_staging", "write"]);
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await;
+    assert!(pending);
+    assert_eq!(org(), before);
+
+    let seen = daemon.boundary.current_commit_seq();
+    drop(held);
+    let applied = terminal(
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the released template is written"),
+    );
+    assert_eq!(applied["ok"]["description"], "after", "{applied}");
+    assert!(org().contains("after"));
+    assert!(daemon.boundary.current_commit_seq() > seen, "{applied}");
+}

@@ -103,6 +103,8 @@ enum Change {
     PeerMessage,
     Team,
     ExpireContext,
+    /// Writes of organization template files. They use no database.
+    Template,
 }
 
 impl Route {
@@ -250,6 +252,9 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::TeamSetLead(_)
         | R::TeamDisband(_) => Ok(Route::Change(Change::Team)),
         R::MaintenanceExpireContext(_) => Ok(Route::Change(Change::ExpireContext)),
+        R::OrgTemplateDefinitionApply(_)
+        | R::OrgTemplateAgentAdd(_)
+        | R::OrgTemplateAgentDefinitionApply(_) => Ok(Route::Change(Change::Template)),
         R::Subscribe(_) | R::Unsubscribe(_) | R::RequestCancel(_) => Ok(Route::SessionControl),
         R::DispatchSet(_) => Ok(Route::DispatchSet),
         R::DaemonStop(_) => Ok(Route::Stop),
@@ -281,11 +286,7 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::OrgTemplateAgentList(_)
         | R::OrgTemplateAgentDefinitionGet(_) => Ok(Route::CatalogueRead),
         R::OrgDeploy(_) => Ok(Route::OrgDeploy),
-        R::OrgTemplateInit(_)
-        | R::OrgTemplateDefinitionApply(_)
-        | R::OrgTemplateAgentAdd(_)
-        | R::OrgTemplateAgentDefinitionApply(_)
-        | R::OrgTemplateAgentDelete(_) => Ok(Route::TemplateWrite),
+        R::OrgTemplateInit(_) | R::OrgTemplateAgentDelete(_) => Ok(Route::TemplateWrite),
     }
 }
 
@@ -980,6 +981,15 @@ impl<'a> Call<'a> {
                 return Box::pin(definition_transfers::apply_agent(self, runtime, host)).await;
             }
             Change::Team => Box::pin(admit()?.run_team_change(write)).await,
+            Change::Template => {
+                let change = admit()?;
+                // Only the runtime's project and seal check: a daemon that is
+                // stopping starts no file write.
+                runtime
+                    .open_staging(&self.authenticated.caller)
+                    .map_err(super::joined_reads::native_error)?;
+                return Box::pin(change.run_template_change(&host.staging())).await;
+            }
             Change::ExpireContext => {
                 return Box::pin(maintenance::expire_context(
                     served,

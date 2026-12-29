@@ -39,6 +39,7 @@ pub(super) mod attention;
 pub(super) mod context;
 pub(super) mod controls;
 pub(super) mod database;
+mod documents;
 pub(super) mod settings;
 
 #[path = "../goal_changes.rs"]
@@ -51,6 +52,8 @@ mod message_changes;
 
 #[path = "../team_changes.rs"]
 mod team_changes;
+
+mod templates;
 
 pub(super) struct AdmittedChange {
     caller: Caller,

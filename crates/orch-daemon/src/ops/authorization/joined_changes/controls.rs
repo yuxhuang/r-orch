@@ -134,36 +134,70 @@ pub(super) async fn settle_with_hint(
     cancelled: &AtomicBool,
     write: impl Future<Output = Result<Executed, ErrorBody>>,
 ) -> Result<Executed, ErrorBody> {
-    let write = async {
-        if cancelled.load(Ordering::SeqCst) {
-            return Err(ErrorBody::new(
-                ErrorCode::Conflict,
-                "request cancelled before execution",
-                Execution::NotExecuted,
-            ));
-        }
-        write.await
-    };
+    let write = unless_cancelled(cancelled, write);
     let Ok(boundary) = WRITE_HINTS.try_with(Arc::clone) else {
         return write.await;
     };
     boundary
         .run_from(CommitSource::Rpc, false, async {
             let result = write.await;
-            // Only the shared executor's settlement can advance the sequence.
-            // Without entity evidence, tell subscribers to reread the store.
-            if matches!(
-                result,
-                Ok(Executed::Applied(_))
-                    | Err(ErrorBody {
-                        execution: Execution::Completed | Execution::Unknown,
-                        ..
-                    })
-            ) {
-                boundary.note_store(engine_store(invalidation_store(operation)));
+            if may_have_written(&result) {
+                note_hint(&boundary, operation);
             }
             result
         })
         .await
         .value
+}
+
+/// Settle a write that changes no project state and has a lock of its own,
+/// which may be held for seconds by another project. It runs without the
+/// project gate; only the hint of a finished write passes through it.
+pub(super) async fn settle_external_with_hint(
+    operation: &str,
+    cancelled: &AtomicBool,
+    write: impl Future<Output = Result<Executed, ErrorBody>>,
+) -> Result<Executed, ErrorBody> {
+    let result = unless_cancelled(cancelled, write).await;
+    if may_have_written(&result)
+        && let Ok(boundary) = WRITE_HINTS.try_with(Arc::clone)
+    {
+        boundary
+            .run_from(CommitSource::Rpc, false, async {
+                note_hint(&boundary, operation);
+            })
+            .await;
+    }
+    result
+}
+
+async fn unless_cancelled(
+    cancelled: &AtomicBool,
+    write: impl Future<Output = Result<Executed, ErrorBody>>,
+) -> Result<Executed, ErrorBody> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "request cancelled before execution",
+            Execution::NotExecuted,
+        ));
+    }
+    write.await
+}
+
+fn may_have_written(result: &Result<Executed, ErrorBody>) -> bool {
+    matches!(
+        result,
+        Ok(Executed::Applied(_))
+            | Err(ErrorBody {
+                execution: Execution::Completed | Execution::Unknown,
+                ..
+            })
+    )
+}
+
+/// Only the shared executor's settlement can advance the sequence. Without
+/// entity evidence, tell subscribers to reread the store.
+fn note_hint(boundary: &OperationBoundary, operation: &str) {
+    boundary.note_store(engine_store(invalidation_store(operation)));
 }
