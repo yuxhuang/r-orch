@@ -4,32 +4,19 @@
 
 use super::*;
 use crate::attention::inputs::DiskProbe;
-use crate::container::{
-    EngineSeams,
-    assembly::{ElapsedSeam, Inactive, TestSeam, build_with_seam},
-};
 use crate::disk_floor::FilesystemSpace;
 use crate::joined_controls;
 use crate::orchestrator::lifecycle_v2::{assembly::admission::DiskAdmission, coordinator};
 use async_trait::async_trait;
-use orch_core::{
-    store::{Entity, EntityKind, Filter, Lane, Record, StorageExt},
-    test_support::{FixedClock, SeqIdGenerator},
-};
+use orch_core::store::{Entity, EntityKind, Filter, Lane, Record, StorageExt};
 use orch_domain::TaskStatus;
-use std::{
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::Duration,
-};
+use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 const DATA: &str = "/invented/data";
 const WORKSPACES: &str = "/invented/workspaces";
 const GIB: u64 = 1024 * 1024 * 1024;
 const AT_FLOOR: u64 = 5 * GIB;
 const SHORT: u64 = 5 * GIB - 1;
-const NOW: i64 = 1_796_000_000_000;
 const TASK: &str = "tsk_r85";
 const HANG_GUARD: Duration = Duration::from_secs(10);
 
@@ -92,20 +79,14 @@ impl DiskProbe for Probe {
     }
 }
 
-#[derive(Clone)]
-struct Directory {
+/// The passage directory, with the worker going offline on demand.
+struct Offline {
+    directory: Directory,
     online: Arc<AtomicBool>,
 }
 
-impl Directory {
-    fn new() -> Self {
-        Self {
-            online: Arc::new(AtomicBool::new(true)),
-        }
-    }
-
-    fn projected(&self) -> Agent {
-        let mut agent = projection();
+impl Offline {
+    fn shown(&self, mut agent: Agent) -> Agent {
         if let Some(remote) = agent.remote.as_mut() {
             remote.online = self.online.load(Ordering::SeqCst);
         }
@@ -114,17 +95,22 @@ impl Directory {
 }
 
 #[async_trait]
-impl RemoteReads for Directory {
+impl RemoteReads for Offline {
     async fn observe(&self) -> orch_core::Result<Vec<(Agent, Option<String>)>> {
-        Ok(vec![(self.projected(), Some(INSTANCE.into()))])
+        let seen = self.directory.observe().await?;
+        Ok(seen
+            .into_iter()
+            .map(|(agent, instance)| (self.shown(agent), instance))
+            .collect())
     }
 
     async fn roster(&self, limit: usize) -> orch_core::Result<Option<Vec<Agent>>> {
-        Ok((limit >= 1).then(|| vec![self.projected()]))
+        let roster = self.directory.roster(limit).await?;
+        Ok(roster.map(|agents| agents.into_iter().map(|agent| self.shown(agent)).collect()))
     }
 
     async fn controller_id(&self) -> orch_core::Result<String> {
-        Ok(CONTROLLER.into())
+        self.directory.controller_id().await
     }
 }
 
@@ -134,8 +120,7 @@ struct Held {
     outbound: Outbound,
     link: Arc<Link>,
     probe: Arc<Probe>,
-    directory: Directory,
-    stops: Stops,
+    online: Arc<AtomicBool>,
 }
 
 async fn held() -> Held {
@@ -145,50 +130,7 @@ async fn held() -> Held {
 async fn held_with(stops: Stops) -> Held {
     let temp = tempfile::tempdir().expect("invented project");
     let root = temp.path();
-    let paths = Paths::new(root);
-    std::fs::create_dir_all(paths.root()).expect("project root");
-    let image = root.join("unused-held-image");
-    std::fs::write(&image, "#!/bin/sh\nexit 127\n").expect("held image");
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).expect("image mode");
-    let data = Arc::new(
-        DataDir::acquire(
-            &root.join("data"),
-            &Holder {
-                kind: LockKind::Daemon,
-                pid: std::process::id(),
-                started_at: "synthetic".into(),
-                binary_version: "test".into(),
-                executable: "synthetic".into(),
-            },
-        )
-        .expect("data dir"),
-    );
-    let (send, _faults) = std::sync::mpsc::channel();
-    let owner = build_with_seam(
-        root.into(),
-        data,
-        caller(),
-        image,
-        EnvSnapshot {
-            base: vec![("HOME".into(), root.as_os_str().into())],
-            forced: vec![],
-        },
-        EngineSeams {
-            clock: Arc::new(FixedClock::at(NOW)),
-            ids: Arc::new(SeqIdGenerator::new()),
-            global_config_path: Some(root.join("global.yml")),
-            claude_prompt_directory: Some(root.join("prompts")),
-        },
-        ElapsedSeam {
-            source: Some(Box::new(stops.clone())),
-        },
-        TestSeam {
-            faults: Some(send),
-            gate: None,
-        },
-    )
-    .await
-    .expect("inactive owner");
+    let (owner, _faults) = open_with_stops(root, acquire(root), stops.clone()).await;
     owner
         .storage
         .transaction(caller(), Lane::Entities, |unit| {
@@ -201,35 +143,15 @@ async fn held_with(stops: Stops) -> Held {
         })
         .await
         .expect("seed remote task");
-    let recovery = owner.peer.prepare().await.expect("prepare");
-    let link = Link::new(
+    let link = install(&owner).await;
+    let online = Arc::new(AtomicBool::new(true));
+    let outbound = outbound(
+        &owner,
         owner.storage.clone(),
-        owner.peer.take_issuer().expect("issuer"),
-    );
-    let handles = recovery
-        .iter()
-        .map(|_| orch_core::remote::RemoteExecuteHandle {
-            pid: 0,
-            events: Box::pin(futures::stream::pending()),
-        })
-        .collect();
-    owner
-        .peer
-        .install(link.clone(), link.clone(), handles)
-        .expect("install scripted link");
-    let directory = Directory::new();
-    let outbound = Outbound::new(
-        owner.storage.clone(),
-        caller(),
-        owner.lifecycle.clone(),
-        owner.peer.clone(),
-        Arc::new(directory.clone()),
-        Arc::new(LiquidTemplateEngine::new()),
-        Arc::new(FileSkillLoader::new()),
-        orch_domain::default_config(),
-        Arc::new(FixedClock::at(NOW)),
-        Arc::new(SeqIdGenerator::new()),
-        Arc::new(crate::events::EventBus::new()),
+        Offline {
+            directory: Directory::new(vec![projection()]),
+            online: online.clone(),
+        },
     );
     let probe = Arc::new(Probe {
         readings: std::sync::Mutex::new([Reading::Free(AT_FLOOR); 2]),
@@ -249,8 +171,7 @@ async fn held_with(stops: Stops) -> Held {
         outbound,
         link,
         probe,
-        directory,
-        stops,
+        online,
     }
 }
 
@@ -294,6 +215,32 @@ impl Held {
     async fn close(self) {
         self.owner.lifecycle.shutdown().await;
     }
+}
+
+/// Installs a Book whose latch is open, as a saved and refreshed `on` leaves it,
+/// so that an automatic start passes the switch before the sample and only the
+/// cut during the sample can refuse it.
+fn dispatch_on(held: &Held) -> Arc<joined_controls::Controls> {
+    use joined_controls::{Book, Controls, SaveEnd, Setting};
+
+    let controls = Arc::new(Controls::new(std::time::Instant::now));
+    controls.step(Book::activate);
+    let on = controls
+        .step(|book, seen| book.admit_set(Setting::On, seen))
+        .expect("admit on");
+    let ticket = controls.step(Book::pick).expect("pick on");
+    assert!(controls.step(|book, seen| book.enter(ticket.serial, seen)));
+    controls.step(|book, seen| {
+        book.end(ticket.serial, SaveEnd::Durable { revision: 1 }, seen);
+    });
+    controls.step(|book, seen| book.refreshed(on, Some(1), seen));
+    assert!(
+        controls.step(Book::sample).dispatch_on,
+        "dispatch is on before the sample"
+    );
+    held.owner.lifecycle.ask_controls(controls.clone());
+    held.outbound.ask_controls(controls.clone());
+    controls
 }
 
 #[tokio::test]
@@ -376,10 +323,7 @@ async fn r85_a_stored_receipt_and_a_changed_body_precede_the_floor() {
 async fn r85_a_seal_or_loss_during_a_sample_refuses_without_a_write() {
     for seal in [true, false] {
         let held = held().await;
-        let controls = Arc::new(joined_controls::Controls::new(std::time::Instant::now));
-        controls.step(joined_controls::Book::activate);
-        held.owner.lifecycle.ask_controls(controls.clone());
-        held.outbound.ask_controls(controls.clone());
+        let controls = dispatch_on(&held);
         let before = held.state().await;
         held.probe.read(Reading::Hung, Reading::Free(AT_FLOOR));
         let result = {
@@ -426,7 +370,7 @@ async fn r85_authority_or_link_loss_during_a_sample_refuses_without_a_write() {
             () = held.probe.entered.notified() => {}
             result = &mut outbound => panic!("sample ended before the link loss: {result:?}"),
         }
-        held.directory.online.store(false, Ordering::SeqCst);
+        held.online.store(false, Ordering::SeqCst);
         held.probe
             .read(Reading::Free(AT_FLOOR), Reading::Free(AT_FLOOR));
         held.probe.release.notify_one();
