@@ -467,8 +467,9 @@ mod lost_tests {
 #[cfg(test)]
 mod attached_tests {
     use super::super::{
-        AttachmentRead, BlobHash, BlobRetirement, CommitFault, DataDir, DeletionExclusion,
-        DiskBlobStore, Holder, LockKind, StorageOptions, open_attachment_storage,
+        AttachmentRead, BlobHash, BlobRetirement, CommitControl, CommitFault, DataDir,
+        DeletionExclusion, DiskBlobStore, Holder, LockKind, StorageOptions,
+        open_attachment_storage,
     };
     use super::*;
     use orch_core::{
@@ -479,6 +480,55 @@ mod attached_tests {
     const CONTENT: &[u8] = b"invented staged attachment";
     const NAME: &str = "picture.png";
 
+    const BOUND: Duration = Duration::from_secs(10);
+
+    fn fixture(project: &tempfile::TempDir) -> (Holder, Arc<DataDir>, Caller) {
+        assert_hermetic(project.path());
+        let holder = Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        };
+        let data = Arc::new(
+            DataDir::acquire(&project.path().join("data"), &holder)
+                .expect("hold invented directory"),
+        );
+        let caller = Caller {
+            project: "attachments".into(),
+            principal: Principal::Owner {
+                identity: "invented-owner".into(),
+            },
+        };
+        SqliteStorage::seed_relocation_fixture(&data, &caller.project, project.path())
+            .expect("seed invented project");
+        (holder, data, caller)
+    }
+
+    fn publish(
+        data: &Arc<DataDir>,
+        caller: &Caller,
+    ) -> (Arc<SqliteStorage>, CommitControl, PublishedAttachments) {
+        let (storage, faults) =
+            open_attachment_storage(data.clone(), StorageOptions::default()).expect("open storage");
+        let files = storage
+            .publish_attachments(
+                caller.clone(),
+                vec![(NAME.into(), CONTENT.to_vec())],
+                &DeletionExclusion::default(),
+            )
+            .expect("publish copied bytes");
+        (Arc::new(storage), faults, files)
+    }
+
+    fn attached_task() -> orch_domain::Task {
+        orch_domain::Task {
+            attachments: Some(vec![NAME.into()]),
+            ..make_task()
+        }
+    }
+
     #[tokio::test]
     async fn attached_writer_keeps_unknown_publication_and_key_after_receipt_loss() {
         for (fault, committed) in [
@@ -486,42 +536,12 @@ mod attached_tests {
             (CommitFault::RolledBackUnknown, false),
         ] {
             let project = tempfile::tempdir().expect("new invented project");
-            assert_hermetic(project.path());
+            let (holder, data, caller) = fixture(&project);
             let dir = project.path().join("data");
-            let holder = Holder {
-                kind: LockKind::Daemon,
-                pid: std::process::id(),
-                started_at: "synthetic".into(),
-                binary_version: "test".into(),
-                executable: "/synthetic/orch".into(),
-            };
-            let data = Arc::new(DataDir::acquire(&dir, &holder).expect("hold invented directory"));
-            let caller = Caller {
-                project: "attachments".into(),
-                principal: Principal::Owner {
-                    identity: "invented-owner".into(),
-                },
-            };
-            SqliteStorage::seed_relocation_fixture(&data, &caller.project, project.path())
-                .expect("seed invented project");
-            let (storage, faults) =
-                open_attachment_storage(data.clone(), StorageOptions::default())
-                    .expect("open storage");
-            let storage = Arc::new(storage);
-            let exclusion = DeletionExclusion::default();
-            let files = storage
-                .publish_attachments(
-                    caller.clone(),
-                    vec![(NAME.into(), CONTENT.to_vec())],
-                    &exclusion,
-                )
-                .expect("publish copied bytes");
+            let (storage, faults, files) = publish(&data, &caller);
             let writes = Writes::default();
             let key_token = Arc::new(());
-            let task = orch_domain::Task {
-                attachments: Some(vec![NAME.into()]),
-                ..make_task()
-            };
+            let task = attached_task();
             let id = task.id.clone();
             faults.arm(fault).expect("arm only the attached commit");
             NativeRuntime::with_attachment_key(Some(Box::new(key_token.clone())), async {
@@ -539,7 +559,7 @@ mod attached_tests {
             })
             .await;
 
-            tokio::time::timeout(Duration::from_secs(10), writes.drain())
+            tokio::time::timeout(BOUND, writes.drain())
                 .await
                 .expect("active writes drain while the unknown entry stays parked");
             assert_eq!(
@@ -586,5 +606,169 @@ mod attached_tests {
             );
             reopened.close().await.expect("close reopened storage");
         }
+    }
+
+    #[tokio::test]
+    async fn attached_writer_releases_custody_after_known_commit_or_rollback() {
+        for rollback in [false, true] {
+            let project = tempfile::tempdir().expect("new invented project");
+            let (_, data, caller) = fixture(&project);
+            let (storage, _faults, files) = publish(&data, &caller);
+            let writes = Writes::default();
+            let key_token = Arc::new(());
+            let task = attached_task();
+            let id = task.id.clone();
+            let attempt =
+                NativeRuntime::with_attachment_key(Some(Box::new(key_token.clone())), async {
+                    let receipt = writes.attached_job(
+                        storage.clone(),
+                        caller.clone(),
+                        files,
+                        Box::new(move |unit| {
+                            let id = task.id.clone();
+                            unit.create(Entity::Task(Box::new(task)))?;
+                            if rollback {
+                                return Err(StoreError::Unrepresentable);
+                            }
+                            Ok(Some(id))
+                        }),
+                    );
+                    settle(Ok(receipt), "native write receipt lost").await
+                });
+            let attempt = tokio::time::timeout(BOUND, attempt)
+                .await
+                .expect("attached write answers")
+                .expect("receive known settlement");
+            if rollback {
+                assert_eq!(attempt.outcome, WriteOutcome::RolledBack);
+                assert!(matches!(attempt.result, Err(StoreError::Unrepresentable)));
+            } else {
+                assert_eq!(attempt.outcome, WriteOutcome::Committed);
+                attempt.result.expect("commit succeeds");
+            }
+            tokio::time::timeout(BOUND, writes.drain())
+                .await
+                .expect("known write drains");
+            assert!(
+                writes
+                    .parked_attachments
+                    .lock()
+                    .expect("parked writes")
+                    .is_empty(),
+                "known outcomes must not park"
+            );
+            assert_eq!(
+                Arc::strong_count(&key_token),
+                1,
+                "known outcome releases key"
+            );
+            let (answer, _charge) = storage
+                .read_attachment(caller, &id, NAME)
+                .await
+                .expect("read durable naming state");
+            assert_eq!(
+                answer,
+                if rollback {
+                    AttachmentRead::NoTask
+                } else {
+                    AttachmentRead::Found(CONTENT.to_vec())
+                },
+            );
+            storage.close().await.expect("close storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn aborted_attached_writer_keeps_committed_unknown_publication_and_key() {
+        let project = tempfile::tempdir().expect("new invented project");
+        let (_, data, caller) = fixture(&project);
+        let (storage, faults, files) = publish(&data, &caller);
+        let writes = Writes::default();
+        let key_token = Arc::new(());
+        let task = attached_task();
+        let (entered, wait_for_entry) = oneshot::channel();
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        faults
+            .arm(CommitFault::CommittedUnknown)
+            .expect("arm attached commit");
+        let (id, receipt) =
+            NativeRuntime::with_attachment_key(Some(Box::new(key_token.clone())), async {
+                let id = task.id.clone();
+                let receipt = writes.attached_job(
+                    storage.clone(),
+                    caller.clone(),
+                    files,
+                    Box::new(move |unit| {
+                        let id = task.id.clone();
+                        unit.create(Entity::Task(Box::new(task)))?;
+                        entered.send(()).expect("observe submitted callback");
+                        wait_for_release
+                            .recv_timeout(BOUND)
+                            .expect("release callback after abort");
+                        Ok(Some(id))
+                    }),
+                );
+                (id, receipt)
+            })
+            .await;
+        tokio::time::timeout(BOUND, wait_for_entry)
+            .await
+            .expect("SQLite callback enters")
+            .expect("entry observed before abort");
+        writes.abort_all();
+        tokio::time::timeout(BOUND, writes.drain())
+            .await
+            .expect("abort drains while SQLite still holds the callback");
+        let error = settle(Ok(receipt), "native write receipt lost")
+            .await
+            .err()
+            .expect("aborted job loses its receipt");
+        assert!(matches!(error, NativeReadError::Store(_)));
+        assert!(error.to_string().contains("native write receipt lost"));
+        let mut parked = {
+            let mut entries = writes.parked_attachments.lock().expect("parked writes");
+            assert_eq!(
+                entries.len(),
+                1,
+                "abort transfers custody before settlement"
+            );
+            entries.pop().expect("writer parked by abort")
+        };
+        assert_eq!(Arc::strong_count(&key_token), 2, "abort retains key");
+
+        // Observe the original settlement through the parked writer so the
+        // sweep and snapshot cannot run before the SQLite transaction ends.
+        release.send(()).expect("release original SQLite callback");
+        let attempt = tokio::time::timeout(BOUND, parked.write.receive())
+            .await
+            .expect("original write settles")
+            .expect("read parked writer receipt");
+        assert_eq!(attempt.outcome, WriteOutcome::Unknown);
+        assert!(attempt.result.is_err());
+        writes
+            .parked_attachments
+            .lock()
+            .expect("parked writes")
+            .push(parked);
+        assert_eq!(
+            storage
+                .retire_blob_page(caller.clone(), DeletionExclusion::default(), None, 0)
+                .await
+                .expect("query sweep after the aborted write settles"),
+            BlobRetirement::Deferred,
+        );
+        let disk = DiskBlobStore::open(data.root()).expect("open invented blob directory");
+        assert_eq!(
+            disk.get(&BlobHash::of(CONTENT)).expect("read full object"),
+            CONTENT
+        );
+        let (answer, _charge) = storage
+            .read_attachment(caller, &id, NAME)
+            .await
+            .expect("read durable naming state after sweep");
+        assert_eq!(answer, AttachmentRead::Found(CONTENT.to_vec()));
+        storage.close().await.expect("close storage");
+        drop(writes);
+        assert_eq!(Arc::strong_count(&key_token), 1, "runtime end releases key");
     }
 }
