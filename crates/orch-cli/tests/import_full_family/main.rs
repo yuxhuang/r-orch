@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 mod legacy_runs;
+mod legacy_states;
 
 mod native_runs;
 
