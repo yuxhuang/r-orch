@@ -409,6 +409,7 @@ pub(super) trait Runtime: Sync {
         &self,
         caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static;
+    fn dispatch_sample(&self) -> orch_engine::joined_controls::Sample;
     fn admit_health_read(&self, caller: &Caller) -> Result<(), NativeReadError>;
     fn health(
         &self,
@@ -494,6 +495,10 @@ pub(super) trait Host: Sync {
     fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore;
     fn process(&self) -> DaemonProcess;
     fn status(&self) -> DaemonStatus;
+    #[allow(
+        dead_code,
+        reason = "the final P6 host integration removes this dormant seam"
+    )]
     fn dispatch_live(&self) -> bool;
     fn global_config(
         &self,
@@ -721,7 +726,7 @@ impl<'a> Call<'a> {
                             |caller, work| runtime.read_retired(caller, work),
                             |caller| runtime.saved_dispatch(caller),
                             || host.global_config(),
-                            || host.dispatch_live(),
+                            || runtime.dispatch_sample(),
                         ),
                     )
                     .await
@@ -740,7 +745,7 @@ impl<'a> Call<'a> {
                             host.process(),
                             |caller, work| runtime.read_active(caller, work),
                             |caller| runtime.saved_dispatch(caller),
-                            || host.dispatch_live(),
+                            || runtime.dispatch_sample(),
                             health,
                         ),
                     )

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use orch_core::store::leases::{ClaimOutcome, Lease, NewLease};
 use orch_core::store::{Entity, Lane, Storage, StorageExt, StoreError};
+use orch_engine::joined_controls::Sample;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{ActiveClaim, SqliteStorage, StorageOptions};
 use orch_proto::ops::results::{DaemonStatus, DispatchState, DoctorReport, OwnershipStatus};
@@ -324,7 +325,10 @@ impl Invented {
                         process(),
                         |caller, work| self.lend(caller, work),
                         |_| ready(Ok(Some(true))),
-                        || true,
+                        || Sample {
+                            dispatch_on: true,
+                            batch_active: false,
+                        },
                         health,
                     )
                     .await
@@ -656,7 +660,7 @@ async fn daemon_status_marks_an_unread_base_and_still_tells_the_owner() {
                         latched.set(true);
                         ready(Err(broken()))
                     },
-                    || true,
+                    || panic!("an unsuccessful read cannot sample the book"),
                     |_| {
                         asked.set(asked.get() + 1);
                         ready(Ok(wire(if latched.get() { FAILED } else { CLEAR })))
@@ -788,7 +792,7 @@ async fn daemon_status_never_marks_a_refusal_as_unread() {
                         switched.set(switched.get() + 1);
                         ready(Err(failure()))
                     },
-                    || true,
+                    || panic!("an unsuccessful read cannot sample the book"),
                     |_| {
                         asked.set(asked.get() + 1);
                         ready(Ok(wire(FAILED)))
@@ -813,7 +817,7 @@ async fn daemon_status_never_marks_a_refusal_as_unread() {
             process(),
             |_, _| ready(Ok(Err(refusal()))),
             |_| ready(Ok(None)),
-            || true,
+            || panic!("an unsuccessful read cannot sample the book"),
             |_| ready(Ok(wire(FAILED))),
         )
         .await
@@ -825,12 +829,13 @@ async fn daemon_status_never_marks_a_refusal_as_unread() {
 async fn daemon_status_reads_the_running_tasks_and_the_saved_switch() {
     let invented = Invented::new().await;
     let from = Connected::cli(owner(PROJECT), None);
-    for (saved, live) in [
-        (Some(true), true),
-        (Some(true), false),
-        (Some(false), true),
-        (None, true),
+    for (saved, dispatch_on, batch_active) in [
+        (Some(true), true, false),
+        (Some(true), false, true),
+        (Some(false), true, false),
+        (None, true, false),
     ] {
+        let row_read = Cell::new(false);
         let reply = from
             .daemon_view()
             .expect("admitted")
@@ -838,8 +843,17 @@ async fn daemon_status_reads_the_running_tasks_and_the_saved_switch() {
                 memory(),
                 process(),
                 |caller, work| invented.lend(caller, work),
-                |_| ready(Ok(saved)),
-                || live,
+                |_| {
+                    row_read.set(true);
+                    ready(Ok(saved))
+                },
+                || {
+                    assert!(row_read.get(), "sample after reading the saved switch");
+                    Sample {
+                        dispatch_on,
+                        batch_active,
+                    }
+                },
                 |_| ready(Ok(wire(CLEAR))),
             )
             .await
@@ -847,8 +861,8 @@ async fn daemon_status_reads_the_running_tasks_and_the_saved_switch() {
         let (ok, _) = sent(&reply);
         assert_eq!(
             ok["dispatch"],
-            json!({"dispatch_on": saved == Some(true) && live, "batch_active": false}),
-            "{saved:?} {live}"
+            json!({"dispatch_on": dispatch_on, "batch_active": batch_active}),
+            "{saved:?} {dispatch_on} {batch_active}"
         );
         assert_eq!(ok["running_tasks"], json!(["tsk_1"]));
     }

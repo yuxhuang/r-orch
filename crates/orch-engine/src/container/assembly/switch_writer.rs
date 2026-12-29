@@ -21,8 +21,8 @@ use tokio::{
 };
 
 use crate::joined_controls::{
-    Answer, Book, BookLines, Controls, DRAIN_BOUND, LineEnd, SaveEnd, Seen, SetRefusal, Setting,
-    Ticket, TicketKind,
+    Answer, Book, BookLines, Controls, DRAIN_BOUND, LineEnd, Sample, SaveEnd, Seen, SetRefusal,
+    Setting, Ticket, TicketKind,
 };
 
 /// The bound of one observer's watching (controls 6.2). It ends no save and
@@ -128,6 +128,7 @@ pub(super) trait SwitchPort: Send + Sync + 'static {
 }
 
 struct Watcher {
+    deadline: Instant,
     failure: Option<StoreError>,
     reply: oneshot::Sender<Told>,
 }
@@ -182,6 +183,26 @@ impl Shared {
             report(StopPart::OwedOff, end, at);
         }
         out
+    }
+
+    /// Expire a pending watch before a late end can change its certainty.
+    /// The writer still records the end and settles any debt in this step.
+    fn settle(
+        &self,
+        number: u64,
+        failure: Option<StoreError>,
+        settle: impl FnOnce(&mut Book, Seen),
+    ) {
+        self.step(|book, seen, watchers| {
+            if let Some(watcher) = watchers.get_mut(&number) {
+                if Instant::from_std(seen.now()) >= watcher.deadline {
+                    book.expire(number, seen);
+                } else {
+                    watcher.failure = failure;
+                }
+            }
+            settle(book, seen);
+        });
     }
 
     /// The stop lines of a book whose start's build has returned.
@@ -244,12 +265,12 @@ impl Shared {
 }
 
 /// Ends the watching of an observer that goes away.
-struct Watching<'a> {
-    shared: &'a Shared,
+struct Watching {
+    shared: Arc<Shared>,
     number: u64,
 }
 
-impl Drop for Watching<'_> {
+impl Drop for Watching {
     fn drop(&mut self) {
         self.shared.step(|book, seen, watchers| {
             book.lose_observer(self.number, seen);
@@ -345,37 +366,65 @@ impl SwitchWriter {
 
     /// Admit one set and watch it for at most [`ANSWER_BOUND`]. The writer
     /// owns the save, also when this future is dropped.
-    pub(super) async fn set(&self, value: Setting) -> Result<Told, SetRefusal> {
+    pub(super) fn set(
+        &self,
+        value: Setting,
+    ) -> impl Future<Output = Result<Told, SetRefusal>> + Send + 'static + use<> {
         let shared = &self.shared;
-        let (number, mut told) = shared.step(|book, seen, watchers| {
-            let number = book.admit_set(value, seen)?;
-            shared.newest.store(number, SeqCst);
-            let (reply, told) = oneshot::channel();
-            watchers.insert(
-                number,
-                Watcher {
-                    failure: None,
-                    reply,
-                },
-            );
-            Ok((number, told))
-        })?;
-        let _watching = Watching { shared, number };
-        shared.wake();
-        let bound = if shared.dead.load(SeqCst) {
-            Duration::ZERO
-        } else {
-            ANSWER_BOUND
-        };
-        let told = tokio::select! {
-            biased;
-            told = &mut told => told,
-            () = tokio::time::sleep(bound) => {
-                shared.step(|book, seen, _| book.expire(number, seen));
-                told.await
-            }
-        };
-        Ok(told.expect("the book answers every set it watches"))
+        let admitted = shared
+            .step(|book, seen, watchers| {
+                let now = Instant::from_std(seen.now());
+                // After admission the book can answer older sets as replaced.
+                // Expire their overdue observations while they are still current.
+                for (&number, watcher) in watchers.iter() {
+                    if now >= watcher.deadline {
+                        book.expire(number, seen);
+                    }
+                }
+                let number = book.admit_set(value, seen)?;
+                let deadline = now + ANSWER_BOUND;
+                shared.newest.store(number, SeqCst);
+                let (reply, told) = oneshot::channel();
+                watchers.insert(
+                    number,
+                    Watcher {
+                        deadline,
+                        failure: None,
+                        reply,
+                    },
+                );
+                Ok((number, told, deadline))
+            })
+            .map(|(number, told, deadline)| {
+                let watching = Watching {
+                    shared: shared.clone(),
+                    number,
+                };
+                shared.wake();
+                (watching, told, deadline)
+            });
+        async move {
+            let (watching, mut told, deadline) = admitted?;
+            let shared = &watching.shared;
+            let deadline = if shared.dead.load(SeqCst) {
+                Instant::now()
+            } else {
+                deadline
+            };
+            let told = tokio::select! {
+                biased;
+                told = &mut told => told,
+                () = tokio::time::sleep_until(deadline) => {
+                    shared.step(|book, seen, _| book.expire(watching.number, seen));
+                    told.await
+                }
+            };
+            Ok(told.expect("the book answers every set it watches"))
+        }
+    }
+
+    pub(super) fn sample(&self) -> Sample {
+        self.shared.step(|book, seen, _| book.sample(seen))
     }
 
     /// Publish the stop's T0, seal the book and wake the writer. The first
@@ -618,10 +667,7 @@ impl Writer {
         if ticket.number == 0 && !matches!(end, SaveEnd::Durable { .. }) && !refused {
             self.start_failure = Some(failure.take().unwrap_or_else(unsettled));
         }
-        self.shared.step(|book, seen, watchers| {
-            if let Some(watcher) = watchers.get_mut(&ticket.number) {
-                watcher.failure = failure;
-            }
+        self.shared.settle(ticket.number, failure, |book, seen| {
             book.end(ticket.serial, end, seen);
         });
         match end {
@@ -660,10 +706,7 @@ impl Writer {
         let read = self.shared.before_cut(&mut read, Some(ANSWER_BOUND)).await;
         let refreshed = matches!(read, Some(Ok(())));
         let failure = read.and_then(Result::err);
-        self.shared.step(|book, seen, watchers| {
-            if let Some(watcher) = watchers.get_mut(&number) {
-                watcher.failure = failure;
-            }
+        self.shared.settle(number, failure, |book, seen| {
             book.refreshed(number, refreshed.then_some(saved.revision), seen);
         });
         if refreshed {
@@ -703,6 +746,7 @@ mod tests {
     struct Script {
         saves: Mutex<VecDeque<Save>>,
         refreshes: Mutex<VecDeque<bool>>,
+        refresh_hold: Mutex<Option<oneshot::Receiver<()>>>,
         presented: Mutex<Vec<(bool, Instant)>>,
         /// For each presentation, whether it keeps the saved origin.
         kept: Mutex<Vec<bool>>,
@@ -769,6 +813,10 @@ mod tests {
         }
 
         async fn refresh(&self, _: SettledSwitch) -> store::Result<()> {
+            let hold = self.refresh_hold.lock().expect("refresh hold").take();
+            if let Some(hold) = hold {
+                hold.await.expect("the test releases the refresh");
+            }
             let next = self
                 .refreshes
                 .lock()
@@ -830,6 +878,204 @@ mod tests {
     /// Let every task that can run do so; time is paused.
     async fn idle() {
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_an_unpolled_switch_reply_leaves_its_off_with_the_writer() {
+        let rig = rig([]);
+        let reply = rig.writer.set(Setting::Off);
+        assert_eq!(rig.writer.shared.newest.load(SeqCst), 1);
+        drop(reply);
+        assert!(
+            rig.writer
+                .shared
+                .watchers
+                .lock()
+                .expect("watchers")
+                .is_empty()
+        );
+
+        idle().await;
+        assert_eq!(rig.port.values(), [false]);
+        assert!(!rig.writer.owes_off());
+        rig.writer.join().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_entered_off_answers_unknown_if_its_writer_is_lost_before_reply_poll() {
+        let (_end, save) = oneshot::channel();
+        let rig = rig([Save::Waits(save)]);
+        let reply = rig.writer.set(Setting::Off);
+        idle().await;
+        assert_eq!(rig.port.values(), [false]);
+
+        let writer = rig
+            .writer
+            .task
+            .lock()
+            .await
+            .take()
+            .expect("installed writer");
+        writer.abort();
+        assert!(
+            writer
+                .await
+                .expect_err("the writer was lost")
+                .is_cancelled()
+        );
+        assert_eq!(
+            told(reply.await),
+            (Cause::TimedOut, Certainty::Unknown, false)
+        );
+        assert!(rig.writer.owes_off());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_never_polled_reply_times_out_before_an_off_blocked_past_admission_deadline() {
+        let rig = rig([]);
+        let claim = rig.gate.lock().await;
+        let reply = rig.writer.set(Setting::Off);
+        tokio::time::advance(ANSWER_BOUND + Duration::from_millis(1)).await;
+        assert!(rig.writer.owes_off());
+        assert!(rig.port.values().is_empty());
+
+        drop(claim);
+        idle().await;
+        assert_eq!(rig.port.values(), [false]);
+        assert!(!rig.writer.owes_off(), "the durable off settled");
+        assert_eq!(
+            told(reply.await),
+            (Cause::TimedOut, Certainty::Unknown, false)
+        );
+        rig.writer.join().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_reply_times_out_when_the_entered_off_ends_after_its_deadline() {
+        let (end, save) = oneshot::channel();
+        let rig = rig([Save::Waits(save)]);
+        let admitted = Instant::now();
+        let mut reply = Box::pin(rig.writer.set(Setting::Off));
+        assert!(futures::poll!(&mut reply).is_pending());
+        idle().await;
+        assert_eq!(rig.port.values(), [false]);
+        tokio::time::sleep_until(admitted + ANSWER_BOUND + Duration::from_millis(1)).await;
+        assert!(rig.writer.owes_off());
+
+        end.send(DURABLE).expect("the writer awaits the save");
+        idle().await;
+        assert!(!rig.writer.owes_off(), "the durable off settled");
+        let answer = reply.await.expect("an admitted set");
+        assert!(answer.1.is_none());
+        assert_eq!(
+            told(Ok(answer)),
+            (Cause::TimedOut, Certainty::Unknown, false)
+        );
+        rig.writer.join().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timely_durable_off_still_succeeds_if_the_reply_is_polled_late() {
+        let (end, save) = oneshot::channel();
+        let rig = rig([Save::Waits(save)]);
+        let admitted = Instant::now();
+        let mut reply = Box::pin(rig.writer.set(Setting::Off));
+        assert!(futures::poll!(&mut reply).is_pending());
+        idle().await;
+        assert!(rig.writer.owes_off());
+        end.send(DURABLE).expect("the writer awaits the save");
+        idle().await;
+        assert!(!rig.writer.owes_off(), "the durable off settled");
+        assert!(Instant::now() < admitted + ANSWER_BOUND);
+
+        tokio::time::advance(ANSWER_BOUND).await;
+        assert_eq!(told(reply.await), (Cause::OwnEnd, Certainty::Done, false));
+        assert_eq!(rig.port.values(), [false]);
+        rig.writer.join().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_off_observer_expires_at_the_deadline_before_its_debt_is_replaced() {
+        let rig = rig([]);
+        let claim = rig.gate.lock().await;
+        let reply = rig.writer.set(Setting::Off);
+        tokio::time::advance(ANSWER_BOUND).await;
+        assert!(rig.port.values().is_empty());
+
+        let replacement = rig.writer.set(Setting::Off);
+        assert_eq!(
+            told(reply.await),
+            (Cause::TimedOut, Certainty::Unknown, false)
+        );
+        assert!(rig.writer.owes_off());
+        drop(claim);
+        assert_eq!(
+            told(replacement.await),
+            (Cause::OwnEnd, Certainty::Done, false)
+        );
+        assert_eq!(rig.port.values(), [false]);
+        assert!(!rig.writer.owes_off());
+        rig.writer.join().await;
+    }
+
+    // Hosted only: the scripted writer saves dispatch on. Keep its refresh
+    // pending until the replacement is admitted at the chosen clock reading.
+    async fn replace_a_durable_unrefreshed_on(
+        after_admission: Duration,
+        expected: (Cause, Certainty),
+    ) {
+        let (end, save) = oneshot::channel();
+        let rig = rig([Save::Waits(save)]);
+        let (release, hold) = oneshot::channel();
+        *rig.port.refresh_hold.lock().expect("refresh hold") = Some(hold);
+        let admitted = Instant::now();
+        let reply = rig.writer.set(Setting::On);
+        idle().await;
+        assert_eq!(rig.port.values(), [true]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        end.send(DURABLE).expect("the writer awaits the save");
+        idle().await;
+        assert!(
+            rig.port
+                .refresh_hold
+                .lock()
+                .expect("refresh hold")
+                .is_none()
+        );
+        assert!(!rig.latch());
+
+        let replaces_at = admitted + after_admission;
+        tokio::time::advance(replaces_at - Instant::now()).await;
+        assert_eq!(Instant::now(), replaces_at);
+        let replacement = rig.writer.set(Setting::Off);
+        assert!(rig.writer.owes_off());
+        release.send(()).expect("the refresh is still pending");
+        assert_eq!(
+            told(replacement.await),
+            (Cause::OwnEnd, Certainty::Done, false)
+        );
+        assert!(!rig.writer.owes_off());
+        assert_eq!(rig.port.values(), [true, false]);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(Instant::now() > admitted + ANSWER_BOUND);
+        assert_eq!(told(reply.await), (expected.0, expected.1, false));
+        rig.writer.join().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_durable_unrefreshed_on_times_out_when_replaced_at_or_after_the_deadline() {
+        for elapsed in [ANSWER_BOUND, ANSWER_BOUND + Duration::from_millis(1)] {
+            replace_a_durable_unrefreshed_on(elapsed, (Cause::TimedOut, Certainty::Unknown)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_durable_unrefreshed_on_replaced_before_the_deadline_succeeds_when_polled_late() {
+        replace_a_durable_unrefreshed_on(
+            ANSWER_BOUND - Duration::from_millis(1),
+            (Cause::Replaced, Certainty::Done),
+        )
+        .await;
     }
 
     #[tokio::test(start_paused = true)]

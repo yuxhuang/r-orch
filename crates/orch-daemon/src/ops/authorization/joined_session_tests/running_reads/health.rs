@@ -9,6 +9,7 @@ use std::future::ready;
 use std::os::unix::net::UnixListener;
 
 use orch_core::store::{ConfigEntry, Entity, EntityKind, Lane, Storage, StorageExt};
+use orch_engine::joined_controls::Sample;
 use orch_infra::blob::{BlobHash, INLINE_TEXT_MAX_BYTES};
 use orch_infra::sqlite::test_support::hook_next_export;
 use orch_proto::ops::results::{DaemonStatus, DispatchState, DoctorReport, OwnershipStatus};
@@ -99,7 +100,10 @@ async fn exercise_health_routes() {
                     process(),
                     |caller, work| runtime.read_active(caller, work),
                     |caller| runtime.saved_dispatch(&caller),
-                    || false,
+                    || Sample {
+                        dispatch_on: false,
+                        batch_active: false,
+                    },
                     health,
                 )
                 .await
