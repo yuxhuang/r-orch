@@ -23,8 +23,9 @@
 //! stop that no part's line shows is shown on the composer's own.
 //!
 //! The built runtime decides this start's dispatch state (R44) before preparing
-//! a transport. READY carries the state and its reason. A state that cannot be
-//! read or saved fails the start.
+//! a transport. Under the Stop latch it installs the launch routes before
+//! activating the runtime. READY carries the state and its reason. A state that
+//! cannot be read or saved or a launch install that fails prevents READY.
 //!
 //! An admitted Stop seals the built runtime before the locked step, so the
 //! writer's cutoff counts from T0 also while that state is still being saved
@@ -39,6 +40,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use orch_core::error::{Error, Result};
+use orch_engine::attention::inputs::DiskProbe;
 use orch_engine::container::{
     NativeRuntime, NativeShutdown, NativeStopError, StartupReceipt, StartupSaveError, StopPart,
     StopReporter,
@@ -1224,6 +1226,7 @@ struct Hooks {
     /// The started runtime, before the ready receipt.
     with_owner: Mutex<Option<UseOwner>>,
     before_install: Mutex<Option<Pause>>,
+    before_launch_install: Mutex<Option<UseOwner>>,
     /// Between the activation and the use of the READY permit.
     before_ready: Mutex<Option<Pause>>,
     /// A write to enter through the started runtime, before the ready receipt.
@@ -1295,8 +1298,8 @@ impl Hooks {
         }
     }
 
-    fn use_owner(&self, owner: &NativeRuntime) {
-        let hook = self.with_owner.lock().expect("owner hook").take();
+    fn use_owner(slot: &Mutex<Option<UseOwner>>, owner: &NativeRuntime) {
+        let hook = slot.lock().expect("owner hook").take();
         if let Some(hook) = hook {
             hook(owner);
         }
@@ -1329,8 +1332,7 @@ struct Startup {
 }
 
 impl Startup {
-    /// `control` is made before the caller takes `locks`. `publish` is the one
-    /// publication of READY; it may block.
+    #[cfg(test)]
     fn begin<B, F, P>(
         control: Arc<StopControl>,
         locks: StartLocks,
@@ -1345,12 +1347,39 @@ impl Startup {
         F: Future<Output = Result<NativeRuntime>> + Send + 'static,
         P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
     {
+        Self::begin_with_disk(
+            control,
+            locks,
+            (listener, front),
+            Arc::new(tests::IdleDisk),
+            signals,
+            publish,
+            build,
+        )
+    }
+
+    /// `control` is made before the caller takes `locks`. `publish` is the one
+    /// publication of READY; it may block.
+    fn begin_with_disk<B, F, P>(
+        control: Arc<StopControl>,
+        locks: StartLocks,
+        (listener, front): (Listener, Front),
+        disk: Arc<dyn DiskProbe>,
+        signals: impl StopSignals,
+        publish: P,
+        build: B,
+    ) -> Self
+    where
+        B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+        F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+        P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+    {
         let (ready, startup) = oneshot::channel();
         // The directory carries the 1.0 guard, so this one Arc, made before
         // SQLite opens, holds both locks until its last holder drops.
         let driver = tokio::spawn(supervise(
             Arc::new(locks.data),
-            (listener, front),
+            (listener, front, disk),
             build,
             publish,
             signals,
@@ -1762,7 +1791,7 @@ fn answer_stopped_build(ready: Option<oneshot::Sender<Result<()>>>, decision: &B
 
 async fn supervise<B, F, P>(
     data: Arc<DataDir>,
-    (listener, front): (Listener, Front),
+    (listener, front, disk): (Listener, Front, Arc<dyn DiskProbe>),
     build: B,
     publish: P,
     mut signals: impl StopSignals,
@@ -1944,6 +1973,12 @@ where
                     "native startup stopped before transport install",
                 ));
             }
+            let owner = composition.owner();
+            #[cfg(test)]
+            Hooks::use_owner(&control.hooks.before_launch_install, owner);
+            owner
+                .install_launches(disk)
+                .map_err(|error| Error::other(format!("install native launch routes: {error}")))?;
             composition.install()
         })?;
         #[cfg(test)]
@@ -1973,7 +2008,7 @@ where
             #[cfg(test)]
             control.hooks.enter_held_write(composition.owner()).await;
             #[cfg(test)]
-            control.hooks.use_owner(composition.owner());
+            Hooks::use_owner(&control.hooks.with_owner, composition.owner());
             #[cfg(test)]
             Hooks::pause(&control.hooks.before_ready, composition.prepared_address()).await;
             control.look(&mut signals);
@@ -2095,7 +2130,8 @@ mod tests {
     };
     use crate::start_locks::tests::{Entry, tree};
     use orch_core::store::{Caller, EntityKind, Principal, Storage, StoreError};
-    use orch_engine::container::EngineSeams;
+    use orch_engine::container::{EngineSeams, LaunchError, NativeReadError};
+    use orch_engine::disk_floor::FilesystemSpace;
     use orch_engine::maintenance::dispatch::DispatchReason;
     use orch_infra::{
         data_dir::{DataDirError, Holder, LockKind},
@@ -2249,6 +2285,15 @@ mod tests {
         project: PathBuf,
         data: PathBuf,
         holder: Holder,
+    }
+
+    pub(super) struct IdleDisk;
+
+    #[async_trait::async_trait]
+    impl DiskProbe for IdleDisk {
+        async fn space(&self, _: &Path) -> std::io::Result<FilesystemSpace> {
+            panic!("startup and Stop must not sample launch disk space")
+        }
     }
 
     fn composer_holder() -> Holder {
@@ -2944,6 +2989,12 @@ mod tests {
         *startup
             .control
             .hooks
+            .before_launch_install
+            .lock()
+            .expect("launch install hook") = Some(Box::new(|_| panic!("Stop won before install")));
+        *startup
+            .control
+            .hooks
             .before_install
             .lock()
             .expect("install hook") = Some((arrive, resumed));
@@ -2971,6 +3022,81 @@ mod tests {
                 .status()
                 .try_exists()
                 .expect("a transport never started publishes nothing")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_routes_install_once_before_ready() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let mut saving = saving(&fixture, false, true, move |data| {
+            build(project, data, false)
+        });
+        *saving
+            .startup
+            .control
+            .hooks
+            .with_owner
+            .lock()
+            .expect("owner hook") = Some(Box::new(|owner| {
+            assert!(matches!(
+                owner.install_launches(Arc::new(IdleDisk)),
+                Err(LaunchError::Runtime(NativeReadError::NotPermitted))
+            ));
+        }));
+        within(saving.answered)
+            .await
+            .expect("the saved switch answered");
+        pending(saving.startup.wait_ready()).await;
+        assert_eq!(saving.published.load(Ordering::SeqCst), 0);
+
+        saving.resume.send(()).expect("allow installation");
+        within(saving.startup.wait_ready())
+            .await
+            .expect("READY after installation");
+        assert_eq!(saving.published.load(Ordering::SeqCst), 1);
+        saving.startup.request_stop(Instant::now());
+        assert_clean(within(saving.startup.wait_stopped()).await);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn launch_install_failure_cleans_up_before_ready() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let start = watched(&fixture, move |data| build(project, data, false));
+        let mut startup = start.startup;
+        *startup
+            .control
+            .hooks
+            .before_launch_install
+            .lock()
+            .expect("launch install hook") = Some(Box::new(|owner| {
+            owner
+                .install_launches(Arc::new(IdleDisk))
+                .expect("the saved switch is ready before launch installation");
+        }));
+
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("duplicate installation");
+        assert!(
+            error.to_string().contains("install native launch routes"),
+            "{error}"
+        );
+        assert_eq!(start.published.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *startup.control.hooks.peers.lock().expect("peer record"),
+            ["prepare"]
+        );
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        fixture.assert_no_socket();
+        assert!(
+            !fixture
+                .status()
+                .try_exists()
+                .expect("no peer status published")
         );
     }
 
