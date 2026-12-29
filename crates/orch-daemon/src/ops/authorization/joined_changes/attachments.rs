@@ -21,6 +21,12 @@ use crate::ops::protocol3::{
 };
 use crate::ops::task_changes::{EditError, LocalTaskCreate, attached_edit, reply};
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "ordinary source admission is not wired yet")
+)]
+mod ordinary;
+
 #[derive(Clone)]
 enum AttachedTask {
     Create(Box<LocalTaskCreate>),
