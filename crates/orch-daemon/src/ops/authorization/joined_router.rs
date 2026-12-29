@@ -496,122 +496,149 @@ impl<'a> Call<'a> {
             || AdmittedRead::admit(&self.served, ctx, Some(self.authenticated), request, commit);
         let snapshot = |caller, work| runtime.read(caller, work);
         let health = |caller| runtime.health(caller);
-        let reply = match route {
-            Route::Read => read()?.run(snapshot).await,
-            Route::TeamPage => {
-                read()?
-                    .run_team_list(|caller, page, prepare| runtime.team_page(caller, page, prepare))
+        // Each handler's future is boxed: held inline, the largest of them and
+        // of every change family would make each request's future too large
+        // for a thread's stack.
+        let reply =
+            match route {
+                Route::Read => Box::pin(read()?.run(snapshot)).await,
+                Route::TeamPage => {
+                    Box::pin(read()?.run_team_list(|caller, page, prepare| {
+                        runtime.team_page(caller, page, prepare)
+                    }))
                     .await
-            }
-            Route::Events => {
-                read()?
-                    .run_events(|caller, run, last, bound| runtime.events(caller, run, last, bound))
+                }
+                Route::Events => {
+                    Box::pin(read()?.run_events(|caller, run, last, bound| {
+                        runtime.events(caller, run, last, bound)
+                    }))
                     .await
-            }
-            Route::Attachment => {
-                read()?
-                    .run_attachment(|caller, task, name| runtime.attachment(caller, task, name))
+                }
+                Route::Attachment => {
+                    Box::pin(read()?.run_attachment(|caller, task, name| {
+                        runtime.attachment(caller, task, name)
+                    }))
                     .await
-            }
-            Route::Status => {
-                AdmittedStatus::admit(&self.served, ctx, Some(self.authenticated), request, commit)?
-                    .run_with_health(
-                        host.process(),
-                        |caller, work| runtime.read_active(caller, work),
-                        health,
+                }
+                Route::Status => {
+                    Box::pin(
+                        AdmittedStatus::admit(
+                            &self.served,
+                            ctx,
+                            Some(self.authenticated),
+                            request,
+                            commit,
+                        )?
+                        .run_with_health(
+                            host.process(),
+                            |caller, work| runtime.read_active(caller, work),
+                            health,
+                        ),
                     )
                     .await
-            }
-            Route::Bootstrap => {
-                AdmittedBootstrap::admit(
-                    &self.served,
-                    ctx,
-                    Some(self.authenticated),
-                    request,
-                    commit,
-                )?
-                .run(
-                    |caller, work| runtime.read_retired(caller, work),
-                    |caller| runtime.saved_dispatch(caller),
-                    || host.global_config(),
-                    || host.dispatch_live(),
-                )
-                .await
-            }
-            Route::DaemonStatus => {
-                AdmittedDaemonStatus::admit(
-                    &self.served,
-                    ctx,
-                    Some(self.authenticated),
-                    request,
-                    commit,
-                )?
-                .run(
-                    host.status(),
-                    host.process(),
-                    |caller, work| runtime.read_active(caller, work),
-                    |caller| runtime.saved_dispatch(caller),
-                    || host.dispatch_live(),
-                    health,
-                )
-                .await
-            }
-            Route::EmbeddedCatalogue => {
-                read_catalog_reply::read(
-                    &self.served,
-                    ctx,
-                    Some(self.authenticated),
-                    request,
-                    commit,
-                )
-                .await
-            }
-            Route::Doctor => {
-                AdmittedDoctor::admit(&self.served, ctx, Some(self.authenticated), request, commit)?
-                    .run(
-                        |caller| runtime.admit_health_read(caller),
-                        || host.doctor(),
-                        health,
+                }
+                Route::Bootstrap => {
+                    Box::pin(
+                        AdmittedBootstrap::admit(
+                            &self.served,
+                            ctx,
+                            Some(self.authenticated),
+                            request,
+                            commit,
+                        )?
+                        .run(
+                            |caller, work| runtime.read_retired(caller, work),
+                            |caller| runtime.saved_dispatch(caller),
+                            || host.global_config(),
+                            || host.dispatch_live(),
+                        ),
                     )
                     .await
-            }
-            Route::Change(change) => {
-                let settled = controls::with_write_hints(
-                    self.boundary,
-                    self.change(ctx, request, runtime, host, change),
-                )
-                .await;
-                return Ok(Reply::Change(change_reply(
-                    request,
-                    settled.value,
-                    settled.commit_seq,
-                )));
-            }
-            Route::SessionControl => match self.connection {
-                Some(connection) => connection.control(&self.served, request, commit),
-                None => Err(unavailable(
-                    request.req.name(),
-                    "a session control runs on its connection",
-                )),
-            },
-            Route::DispatchSet => {
-                let Request::DispatchSet(args) = &request.req else {
-                    unreachable!("only dispatch.set selects the switch route");
-                };
-                let body = crate::ops::encode(host.set_dispatch(args).await?)?;
-                ReadReply::new(
-                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
-                    || request.req.name().to_owned(),
-                )
-            }
-            Route::Stop => {
-                let body = crate::ops::encode(host.stop().await?)?;
-                ReadReply::new(
-                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
-                    || request.req.name().to_owned(),
-                )
-            }
-        };
+                }
+                Route::DaemonStatus => {
+                    Box::pin(
+                        AdmittedDaemonStatus::admit(
+                            &self.served,
+                            ctx,
+                            Some(self.authenticated),
+                            request,
+                            commit,
+                        )?
+                        .run(
+                            host.status(),
+                            host.process(),
+                            |caller, work| runtime.read_active(caller, work),
+                            |caller| runtime.saved_dispatch(caller),
+                            || host.dispatch_live(),
+                            health,
+                        ),
+                    )
+                    .await
+                }
+                Route::EmbeddedCatalogue => {
+                    Box::pin(read_catalog_reply::read(
+                        &self.served,
+                        ctx,
+                        Some(self.authenticated),
+                        request,
+                        commit,
+                    ))
+                    .await
+                }
+                Route::Doctor => {
+                    Box::pin(
+                        AdmittedDoctor::admit(
+                            &self.served,
+                            ctx,
+                            Some(self.authenticated),
+                            request,
+                            commit,
+                        )?
+                        .run(
+                            |caller| runtime.admit_health_read(caller),
+                            || host.doctor(),
+                            health,
+                        ),
+                    )
+                    .await
+                }
+                Route::Change(change) => {
+                    let settled = controls::with_write_hints(
+                        self.boundary,
+                        Box::pin(self.change(ctx, request, runtime, host, change)),
+                    )
+                    .await;
+                    return Ok(Reply::Change(change_reply(
+                        request,
+                        settled.value,
+                        settled.commit_seq,
+                    )));
+                }
+                Route::SessionControl => match self.connection {
+                    Some(connection) => connection.control(&self.served, request, commit),
+                    None => Err(unavailable(
+                        request.req.name(),
+                        "a session control runs on its connection",
+                    )),
+                },
+                Route::DispatchSet => {
+                    let Request::DispatchSet(args) = &request.req else {
+                        unreachable!("only dispatch.set selects the switch route");
+                    };
+                    let body = crate::ops::encode(host.set_dispatch(args).await?)?;
+                    ReadReply::new(
+                        OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                        || request.req.name().to_owned(),
+                    )
+                }
+                Route::Stop => {
+                    let body = crate::ops::encode(host.stop().await?)?;
+                    ReadReply::new(
+                        OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                        || request.req.name().to_owned(),
+                    )
+                }
+            };
         read_not_executed(route, reply).map(Reply::Read)
     }
 
@@ -631,41 +658,50 @@ impl<'a> Call<'a> {
             let mut sampler = host.disk_sampler();
             move |subject| sampler(subject)
         };
+        // Boxed per family, as the reads are in `run`.
         let result = match change {
             Change::Context => {
-                return context::change_context(served, ctx, auth, request, write).await;
+                return Box::pin(context::change_context(served, ctx, auth, request, write)).await;
             }
             Change::Settings => {
-                return joined_changes::settings::change_settings(
+                return Box::pin(joined_changes::settings::change_settings(
                     served, ctx, auth, request, write,
-                )
+                ))
                 .await;
             }
-            Change::Onboarding => return admit()?.run_complete_onboarding(write).await,
+            Change::Onboarding => {
+                return Box::pin(admit()?.run_complete_onboarding(write)).await;
+            }
             Change::TaskCreate => {
-                admit()?
-                    .run_local_task_create(host.task_ids(), sample(), write)
-                    .await
+                Box::pin(admit()?.run_local_task_create(host.task_ids(), sample(), write)).await
             }
-            Change::TaskEdit => admit()?.run_local_task_edit(write).await,
+            Change::TaskEdit => Box::pin(admit()?.run_local_task_edit(write)).await,
             Change::TaskCancel => {
-                admit()?
-                    .run_task_cancel(|caller, order| runtime.cancel_task(caller, order))
-                    .await
+                Box::pin(
+                    admit()?.run_task_cancel(|caller, order| runtime.cancel_task(caller, order)),
+                )
+                .await
             }
-            Change::Agent => return agent_changes::run(served, ctx, auth, request, write).await,
+            Change::Agent => {
+                return Box::pin(agent_changes::run(served, ctx, auth, request, write)).await;
+            }
             Change::AgentStop => {
-                return admit()?
-                    .run_agent_stop(|caller, agent, work| runtime.stop_agent(caller, agent, work))
-                    .await;
+                return Box::pin(admit()?.run_agent_stop(|caller, agent, work| {
+                    runtime.stop_agent(caller, agent, work)
+                }))
+                .await;
             }
-            Change::Goal => admit()?.run_goal_change(sample(), write).await,
-            Change::Message => admit()?.run_message_change(write).await,
-            Change::Team => admit()?.run_team_change(write).await,
+            Change::Goal => Box::pin(admit()?.run_goal_change(sample(), write)).await,
+            Change::Message => Box::pin(admit()?.run_message_change(write)).await,
+            Change::Team => Box::pin(admit()?.run_team_change(write)).await,
             Change::ExpireContext => {
-                return maintenance::expire_context(served, ctx, auth, request, |caller, now| {
-                    runtime.expire_context(caller, now)
-                })
+                return Box::pin(maintenance::expire_context(
+                    served,
+                    ctx,
+                    auth,
+                    request,
+                    |caller, now| runtime.expire_context(caller, now),
+                ))
                 .await;
             }
         };

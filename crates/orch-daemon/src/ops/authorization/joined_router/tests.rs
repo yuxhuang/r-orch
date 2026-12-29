@@ -24,7 +24,7 @@ fn frame(operation: &str, args: &str) -> RequestFrame3 {
     .expect("literal fixture request decodes")
 }
 
-fn decoded(line: &str) -> RequestFrame3 {
+pub(super) fn decoded(line: &str) -> RequestFrame3 {
     RequestFrame3::decode(line.as_bytes()).expect("literal fixture request decodes")
 }
 
@@ -229,7 +229,7 @@ fn joined_router_prepares_the_flag_used_by_request_cancel() {
 /// call named, so that a test sees which seam the router reached and in what
 /// order.
 #[derive(Default)]
-struct Refusing {
+pub(super) struct Refusing {
     calls: Mutex<Vec<&'static str>>,
     /// The failure a read answers with, when it is not a refusal to start: an
     /// answer lost after the runtime admitted the work.
@@ -254,7 +254,7 @@ impl Refusing {
             .push(call);
     }
 
-    fn calls(&self) -> Vec<&'static str> {
+    pub(super) fn calls(&self) -> Vec<&'static str> {
         self.calls
             .lock()
             .expect("the fixture log is uncontended")
@@ -873,7 +873,7 @@ async fn joined_router_answers_not_executed_for_a_bootstrap_whose_host_read_fail
 
 /// The daemon's side of a connection over `refusing`, serving `project` for a
 /// caller the daemon authenticated as `caller`.
-fn daemon_over(
+pub(super) fn daemon_over(
     project: &str,
     caller: Caller,
     refusing: &Arc<Refusing>,
@@ -892,7 +892,7 @@ fn daemon_over(
     }
 }
 
-fn owner_of(project: &str) -> Caller {
+pub(super) fn owner_of(project: &str) -> Caller {
     Caller {
         project: project.into(),
         principal: Principal::Owner {
@@ -901,7 +901,7 @@ fn owner_of(project: &str) -> Caller {
     }
 }
 
-fn joined_session() -> (OpContext, joined::Channel) {
+pub(super) fn joined_session() -> (OpContext, joined::Channel) {
     let connection = session(CallerKind::Cli, SessionMode::Normal);
     joined::open(
         connection.session,
@@ -997,7 +997,7 @@ async fn served(
 }
 
 const LIST: &str = r#"{"id":1,"req":{"op":"task.list","args":{}}}"#;
-const SET: &str =
+pub(super) const SET: &str =
     r#"{"id":2,"req":{"op":"context.set","args":{"key":"invented","value":"example"}}}"#;
 
 #[tokio::test]

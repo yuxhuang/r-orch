@@ -190,3 +190,6 @@ impl Drop for Observed {
             .remove(&self.key);
     }
 }
+
+#[cfg(test)]
+mod size_tests;

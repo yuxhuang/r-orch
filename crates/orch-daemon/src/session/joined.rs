@@ -44,6 +44,9 @@ pub(crate) enum Answer {
 
 pub(crate) type Work = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
+/// A refusal on its way into the output: whether it got there.
+type Refusal = Pin<Box<dyn Future<Output = bool> + Send>>;
+
 /// The requests of one connection.
 pub(crate) trait Requests {
     /// Called in frame order. A session control has taken effect, and any other
@@ -87,8 +90,10 @@ impl Channel {
     /// Serve requests until the peer is gone or breaks the protocol. Once
     /// `drain` is set, admission is closed: further requests are refused as
     /// `shutting_down`, and the connection ends when nothing is left to answer
-    /// or refuse, within the drain bound. Requests still unanswered then are
-    /// detached: accepted work belongs to the runtime.
+    /// or refuse. One deadline, set when the drain is seen, bounds all of that
+    /// and the writing of it: a peer that does not read cannot extend it.
+    /// Requests still unanswered then are detached: accepted work belongs to
+    /// the runtime.
     ///
     /// Dropping this future closes the connection.
     pub(crate) async fn serve<R, W>(
@@ -119,6 +124,10 @@ impl Channel {
         let mut inflight = JoinSet::new();
         // Set once admission has closed: the drain bound of this connection.
         let mut closing: Option<Instant> = None;
+        // Held here rather than awaited where it is made, so that the drain and
+        // its bound are still watched while the output has no room. No further
+        // frame is read until it is queued.
+        let mut refusal: Option<Refusal> = None;
         loop {
             let next = tokio::select! {
                 biased;
@@ -132,10 +141,17 @@ impl Channel {
                 () = until_set(&mut event_closed) => break,
                 () = tokio::time::sleep_until(closing.unwrap_or_else(Instant::now)),
                     if closing.is_some() => break,
-                next = incoming.recv() => next,
+                sent = queued_refusal(&mut refusal), if refusal.is_some() => {
+                    refusal = None;
+                    if !sent {
+                        break;
+                    }
+                    continue;
+                }
+                next = incoming.recv(), if refusal.is_none() => next,
                 Some(_) = inflight.join_next(), if closing.is_some() => continue,
                 () = tokio::time::sleep(REFUSAL_LINGER),
-                    if closing.is_some() && inflight.is_empty() => break,
+                    if closing.is_some() && inflight.is_empty() && refusal.is_none() => break,
             };
             while inflight.try_join_next().is_some() {}
             let line = match next {
@@ -164,9 +180,7 @@ impl Channel {
                         Execution::NotExecuted,
                     );
                     tracing::debug!(id = id.0.get(), code = ?err.code, "request rejected before decode");
-                    if !outbox.frame(&ErrFrame3 { id, err }).await {
-                        break;
-                    }
+                    refusal = Some(refuse(&outbox, id, err));
                     continue;
                 }
             };
@@ -182,7 +196,7 @@ impl Channel {
             } else {
                 limits::MAX_INFLIGHT_PER_SESSION
             };
-            let refusal = if closing.is_some() {
+            let refused = if closing.is_some() {
                 Some((ErrorCode::ShuttingDown, "daemon is stopping"))
             } else if inflight.len() >= cap {
                 Some((
@@ -192,13 +206,11 @@ impl Channel {
             } else {
                 None
             };
-            if let Some((code, message)) = refusal {
+            if let Some((code, message)) = refused {
                 lock(&outstanding).remove(&id);
                 let err = ErrorBody::new(code, message, Execution::NotExecuted);
                 log_end(op, id, Some((code, err.execution)), started);
-                if !outbox.frame(&ErrFrame3 { id, err }).await {
-                    break;
-                }
+                refusal = Some(refuse(&outbox, id, err));
                 continue;
             }
             let subscribes = matches!(frame.req, Request::Subscribe(_));
@@ -219,33 +231,68 @@ impl Channel {
                 work,
             ));
         }
+        // It holds the output open.
+        drop(refusal);
         reading.shutdown().await;
         events.begin_drain();
         requests.retire();
-        let until = closing.unwrap_or_else(|| Instant::now() + DRAIN_TIMEOUT);
-        finish(events, inflight, outbox, writer, until).await;
+        finish(events, inflight, outbox, writer, closing, drain).await;
     }
 }
 
+/// Queue one refusal.
+fn refuse(outbox: &Outbox, id: RequestId, err: ErrorBody) -> Refusal {
+    let outbox = outbox.clone();
+    Box::pin(async move { outbox.frame(&ErrFrame3 { id, err }).await })
+}
+
+async fn queued_refusal(refusal: &mut Option<Refusal>) -> bool {
+    match refusal {
+        Some(sending) => sending.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Resolve when the drain bound has passed: `closing`, or the bound from a
+/// drain that is only seen now.
+async fn drain_bound(closing: Option<Instant>, drain: &mut watch::Receiver<bool>) {
+    let until = match closing {
+        Some(until) => until,
+        None => {
+            until_set(drain).await;
+            Instant::now() + DRAIN_TIMEOUT
+        }
+    };
+    tokio::time::sleep_until(until).await;
+}
+
+/// Deliver what accepted requests answer, then stop the writer. A connection
+/// that ends on its own gives each step its own bound; the drain bound, once it
+/// applies, cuts both.
 async fn finish(
     events: Arc<EventOutput>,
     mut inflight: JoinSet<()>,
     outbox: Outbox,
     mut writer: JoinSet<()>,
-    until: Instant,
+    closing: Option<Instant>,
+    mut drain: watch::Receiver<bool>,
 ) {
-    let _ = tokio::time::timeout_at(until, async {
-        while inflight.join_next().await.is_some() {}
-    })
-    .await;
-    inflight.detach_all();
-    drop(outbox);
-    if tokio::time::timeout(DRAIN_TIMEOUT, writer.join_next())
-        .await
-        .is_err()
-    {
-        writer.shutdown().await;
+    let delivery = async {
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+            while inflight.join_next().await.is_some() {}
+        })
+        .await;
+        inflight.detach_all();
+        drop(outbox);
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, writer.join_next()).await;
+    };
+    tokio::select! {
+        biased;
+        () = delivery => {}
+        () = drain_bound(closing, &mut drain) => {}
     }
+    inflight.detach_all();
+    writer.shutdown().await;
     events.close();
 }
 

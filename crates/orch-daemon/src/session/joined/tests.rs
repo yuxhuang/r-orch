@@ -384,3 +384,141 @@ async fn a_request_logs_its_classes_and_none_of_its_text() {
         "{logged:?}"
     );
 }
+
+/// Holds its first request until released, and counts what it is handed.
+struct Held {
+    release: Option<oneshot::Receiver<()>>,
+    accepted: Option<oneshot::Sender<()>>,
+    admitted: usize,
+}
+
+impl Requests for Held {
+    fn accept(&mut self, frame: RequestFrame3) -> Work {
+        self.admitted += 1;
+        let release = self.release.take();
+        if let Some(accepted) = self.accepted.take() {
+            accepted.send(()).expect("the test waits for the request");
+        }
+        Box::pin(async move {
+            if let Some(release) = release {
+                release.await.expect("the test releases the request");
+            }
+            Answer::Change(format!("{{\"id\":{}}}\n", frame.id.0.get()).into_bytes())
+        })
+    }
+
+    fn retire(&mut self) {}
+}
+
+/// What a test does with a stopping connection whose peer never reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Stalled {
+    /// Send more requests to refuse than the output can queue.
+    Refusals,
+    /// Release the accepted request, so that its reply blocks the writer.
+    Reply,
+    /// Stop only after the peer closed its side.
+    AfterThePeerLeft,
+}
+
+/// Serve one held request of a peer that reads nothing, stop, and give the time
+/// from the stop to the end of the connection.
+async fn stop_to_end(stalled: Stalled) -> Duration {
+    let (mut to_daemon, read) = tokio::io::duplex(64 * 1024);
+    // Too small for one reply line, and nothing reads it.
+    let (write, _unread) = tokio::io::duplex(4);
+    let (drain, draining) = watch::channel(false);
+    let (release, held) = oneshot::channel();
+    let (accepted, taken) = oneshot::channel();
+    let mut requests = Held {
+        release: Some(held),
+        accepted: Some(accepted),
+        admitted: 0,
+    };
+    let serving = channel().serve(
+        FrameReader::new(BufReader::new(read)),
+        write,
+        draining,
+        &mut requests,
+    );
+    let stopping = async {
+        let list =
+            |id: u32| format!("{{\"id\":{id},\"req\":{{\"op\":\"task.list\",\"args\":{{}}}}}}\n");
+        to_daemon
+            .write_all(list(1).as_bytes())
+            .await
+            .expect("the frame fits the pipe");
+        taken.await.expect("the request is accepted");
+        if stalled == Stalled::AfterThePeerLeft {
+            to_daemon
+                .shutdown()
+                .await
+                .expect("the peer closes its side");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let stopped = Instant::now();
+        drain.send(true).expect("the connection watches the stop");
+        // Late in the bound, so that a bound that restarts here ends late.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut release = Some(release);
+        match stalled {
+            Stalled::Refusals => {
+                // The output queue holds 64 lines.
+                for id in 2..=100 {
+                    to_daemon
+                        .write_all(list(id).as_bytes())
+                        .await
+                        .expect("the frame fits the pipe");
+                }
+            }
+            Stalled::Reply => release
+                .take()
+                .expect("released once")
+                .send(())
+                .expect("the accepted request is still held"),
+            Stalled::AfterThePeerLeft => {}
+        }
+        // The sender outlives the connection: the request stays held.
+        (stopped, release)
+    };
+    let ending = async {
+        serving.await;
+        Instant::now()
+    };
+    let ((stopped, _held), ended) =
+        tokio::time::timeout(WITHIN, async { tokio::join!(stopping, ending) })
+            .await
+            .expect("the connection ends");
+    assert_eq!(requests.admitted, 1, "a stop admits nothing more");
+    ended - stopped
+}
+
+/// Timer rounding on the paused clock.
+const SLACK: Duration = Duration::from_millis(100);
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_bounds_refusals_that_find_no_room_in_the_output() {
+    let took = stop_to_end(Stalled::Refusals).await;
+    assert!(
+        took >= DRAIN_TIMEOUT && took < DRAIN_TIMEOUT + SLACK,
+        "{took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_bounds_an_accepted_reply_the_peer_does_not_read() {
+    let took = stop_to_end(Stalled::Reply).await;
+    assert!(
+        took >= DRAIN_TIMEOUT && took < DRAIN_TIMEOUT + SLACK,
+        "{took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_bounds_a_connection_already_ending_because_its_peer_left() {
+    let took = stop_to_end(Stalled::AfterThePeerLeft).await;
+    assert!(
+        took >= DRAIN_TIMEOUT && took < DRAIN_TIMEOUT + SLACK,
+        "{took:?}"
+    );
+}
