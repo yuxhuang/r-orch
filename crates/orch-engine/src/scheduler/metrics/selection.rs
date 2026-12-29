@@ -60,7 +60,6 @@ impl<C: MonotonicClock> TickRecorder<C> {
     }
 
     /// The recorder of one pass, which may plan several times.
-    #[cfg_attr(not(test), expect(dead_code, reason = "inactive until T14 wiring"))]
     pub(crate) fn pass(&mut self) -> RecordedPass<'_, C> {
         RecordedPass {
             recorder: self,
@@ -103,9 +102,13 @@ pub(crate) struct RecordedPass<'a, C> {
 }
 
 impl<C: MonotonicClock> RecordedPass<'_, C> {
+    /// The first tick sample from this pass, once decided.
+    pub(crate) fn sample(&self) -> Option<&super::TickSample> {
+        self.recorder.last()
+    }
+
     /// [`Provider::plan`], recording the first tick decision of the pass. A
     /// failed read, a refusal and a launch leave the last sample as it was.
-    #[cfg_attr(not(test), expect(dead_code, reason = "inactive until T14 wiring"))]
     pub(crate) async fn plan<H, T, S>(
         &mut self,
         provider: &Provider<H>,

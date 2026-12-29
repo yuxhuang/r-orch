@@ -183,7 +183,13 @@ pub(crate) struct Outbound {
     /// Restart authority sampled again after a wait. Bound only by an inactive
     /// composition; the peer phase still samples before its pin.
     authority: OnceLock<Arc<crate::container::restart_authority::Authority>>,
+    /// Set once a composition serves a saved switch: from then on a fresh
+    /// start waits for [`Self::paired`] (R85). Standalone fixtures never set it.
+    pairing: OnceLock<Arc<AtomicBool>>,
 }
+
+/// The refusal of a fresh start before the paired launch installation.
+pub(crate) const NOT_INSTALLED: &str = "not_installed";
 
 impl Outbound {
     #[allow(
@@ -220,7 +226,20 @@ impl Outbound {
             disk: OnceLock::new(),
             controls: OnceLock::new(),
             authority: OnceLock::new(),
+            pairing: OnceLock::new(),
         }
+    }
+
+    /// A served switch shares the local route's publication boundary. Arm
+    /// this before binding the switch or saving its first row.
+    pub(crate) fn require_pairing(&self, ready: Arc<AtomicBool>) {
+        let _ = self.pairing.set(ready);
+    }
+
+    fn paired(&self) -> bool {
+        self.pairing
+            .get()
+            .is_none_or(|ready| ready.load(Ordering::Acquire))
     }
 
     /// Every remote start that reaches its claim from here on measures `disk`
@@ -355,6 +374,12 @@ impl Outbound {
             Entry::Replay(receipt) => return replayed(receipt),
             Entry::Blocked(reason) => return Ok(Dispatched::Blocked(reason)),
         };
+        // A receipt has replayed above. A start that is still fresh waits for
+        // the paired installation, so it can never skip the disk sample: it
+        // takes no place and reaches no claim or Submit.
+        if !self.paired() {
+            return Ok(Dispatched::Blocked(NOT_INSTALLED));
+        }
         // Taken under the claim gate, so a queued dispatch holds no place.
         let Some(place) = self.drain.admit() else {
             if self.drain.is_sealed() {

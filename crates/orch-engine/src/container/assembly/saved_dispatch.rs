@@ -105,19 +105,23 @@ impl super::NativeRuntime {
             )
             .await?
         {
-            Installed::Serving(writer) => {
+            (Installed::Serving(writer), port) => {
+                assert!(
+                    self.inner.launch_port.set(port).is_ok(),
+                    "one served launch planner"
+                );
                 assert!(
                     self.inner.switch.set(writer).is_ok(),
                     "a runtime is served once"
                 );
                 Ok(startup)
             }
-            Installed::Failed(error) => Err(error.into()),
-            Installed::Outstanding(save) => {
+            (Installed::Failed(error), _) => Err(error.into()),
+            (Installed::Outstanding(save), _) => {
                 self.inner.keep_outstanding_save(save);
                 Err(StartupSaveError::Outstanding)
             }
-            Installed::Undecided(save, error) => {
+            (Installed::Undecided(save, error), _) => {
                 self.inner.keep_outstanding_save(save);
                 Err(StartupSaveError::Undecided(error))
             }
@@ -175,7 +179,7 @@ impl SavedDispatch for SqliteSavedDispatch {
 pub(super) struct SavedRow {
     saved: SavedDispatchStore,
     owner: Caller,
-    provider: Provider<Arc<SqliteStorage>>,
+    pub(super) provider: Arc<Provider<Arc<SqliteStorage>>>,
     policy: AdmissionPolicy,
     unsynced_on: Mutex<Option<StoredRow>>,
     startup_receipt: Mutex<Option<StartupReceipt>>,
@@ -195,11 +199,15 @@ impl SavedRow {
         Ok(Self {
             saved,
             owner,
-            provider,
+            provider: Arc::new(provider),
             policy,
             unsynced_on: Mutex::default(),
             startup_receipt: Mutex::default(),
         })
+    }
+
+    pub(super) async fn read_for_launch(&self) -> store::Result<Option<bool>> {
+        self.saved.load().await
     }
 
     #[cfg(test)]

@@ -1,0 +1,831 @@
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use orch_core::clock::Clock;
+use orch_core::ids::IdGenerator;
+use orch_core::scheduler::{Assignment, HoldReason, Request as PlanRequest};
+use orch_core::storage::ConfigStore;
+use orch_core::store::{Entity, EntityKind, Filter, PageRequest, Storage};
+use orch_domain::{Agent, AgentStatus, RunStatus};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use super::{Caller, Inactive, NativeReadError, SqliteStorage, StoreError, saved_dispatch, write};
+use crate::attention::inputs::DiskProbe;
+use crate::joined_controls::{BatchRefusal, Controls, Launch, LaunchSample, Origin, Row};
+use crate::orchestrator::lifecycle_v2::assembly::{
+    Began, Lifecycle, Request, admission::DiskAdmission,
+};
+use crate::scheduler::{
+    LegacyScheduler,
+    metrics::{SystemMonotonic, TickRecorder, TickSample},
+    stored::{Pass, Planned, StoredInputError},
+};
+
+const PAGE_LIMIT: usize = 256;
+
+/// Why an inactive launch could not answer with a round sample.
+#[derive(Debug, thiserror::Error)]
+pub enum LaunchError {
+    #[error(transparent)]
+    Runtime(#[from] NativeReadError),
+    #[error("the launch batch was refused: {0:?}")]
+    Batch(BatchRefusal),
+    #[error("the saved switch cannot be read: {0}")]
+    Unreadable(StoreError),
+    #[error("the launch routes are not installed")]
+    NotInstalled,
+    /// The round or a start lost its answer. Its effects are unknown.
+    #[error("the launch lost its answer")]
+    Lost,
+}
+
+/// Which authority the owner asks the Book for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchKind {
+    Owner,
+    Batch,
+}
+
+/// What to plan in one pass.
+pub enum Round {
+    Tick,
+    /// Only an explicit single-task request overrides its retry wait.
+    Tasks {
+        ids: Vec<String>,
+        explicit: bool,
+    },
+}
+
+/// A released or already running run.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Launched {
+    pub task: String,
+    pub run: String,
+    pub observed: bool,
+}
+
+/// The starts answered in this pass and the request's effect evidence so far.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RoundResult {
+    pub launched: Vec<Launched>,
+    pub ended_by: Option<&'static str>,
+    pub sample: LaunchSample,
+}
+
+/// One request log, optionally holding the only active batch. The ticket does
+/// not share ownership of the runtime or its storage.
+pub struct LaunchTicket {
+    routes: Weak<Routes>,
+    controls: Arc<Controls>,
+    launch: Arc<Launch>,
+    cancelled: CancellationToken,
+}
+
+impl LaunchTicket {
+    /// Sample effect certainty, including after a refused or lost round.
+    pub fn sample(&self) -> LaunchSample {
+        self.launch.sample()
+    }
+}
+
+impl Drop for LaunchTicket {
+    fn drop(&mut self) {
+        self.launch.release();
+        if let Origin::Batch(id) = self.launch.origin() {
+            self.controls.step(|book, seen| {
+                book.end_batch(id, seen);
+                book.release_batch(id, seen);
+            });
+        }
+        self.cancelled.cancel();
+    }
+}
+
+/// A dropped reply stops new admissions under its log. The round and any
+/// already admitted start still have their retained owners.
+pub(super) struct Watching {
+    controls: Arc<Controls>,
+    launch: Option<Arc<Launch>>,
+    cancelled: CancellationToken,
+}
+
+impl Watching {
+    fn answered(mut self) {
+        self.launch = None;
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Some(launch) = self.launch.take() {
+            self.controls
+                .step(|book, seen| book.stop_watching(launch.request(), seen));
+            self.cancelled.cancel();
+        }
+    }
+}
+
+pub(super) type Receipt<T> = write::Receipt<Result<T, LaunchError>>;
+
+/// The request key of one internal launch. One generated id is only 14 bytes,
+/// under the 16-byte minimum of a request key, so three are joined the way the
+/// observation nonce is (`peer_facade_native.rs`): 42 bytes, 126 random bits.
+fn launch_key(ids: &dyn IdGenerator) -> String {
+    (0..3).map(|_| ids.generate("launch")).collect()
+}
+
+pub(super) async fn answer<T>(receipt: Receipt<T>) -> Result<T, LaunchError> {
+    receipt.await.map_err(|_| LaunchError::Lost)??
+}
+
+pub(super) async fn answer_round(
+    receipt: Receipt<RoundResult>,
+    watching: Watching,
+) -> Result<RoundResult, LaunchError> {
+    let answer = answer(receipt).await;
+    if answer.is_ok() {
+        watching.answered();
+    }
+    answer
+}
+
+pub(super) struct Routes {
+    controls: Arc<Controls>,
+    port: Arc<saved_dispatch::SavedRow>,
+    storage: Arc<SqliteStorage>,
+    caller: Caller,
+    lifecycle: Arc<Lifecycle>,
+    clock: Arc<dyn Clock>,
+    ids: Arc<dyn IdGenerator>,
+    last_tick: Arc<Mutex<Option<TickSample>>>,
+    #[cfg(test)]
+    pub(super) planning: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[derive(Default)]
+pub(super) struct Automatic {
+    wake: Notify,
+    settled: AtomicBool,
+}
+
+impl Automatic {
+    pub(super) fn failed(&self) -> bool {
+        !self.settled.load(Ordering::Acquire)
+    }
+}
+
+struct LoopExit(Arc<Automatic>);
+
+impl LoopExit {
+    async fn run(self, routes: Arc<Routes>, config: Arc<dyn ConfigStore>) {
+        if routes.run_automatic(config.as_ref(), &self.0).await {
+            self.0.settled.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for LoopExit {
+    fn drop(&mut self) {
+        if self.0.failed() {
+            tracing::error!("the automatic launch loop lost its owner");
+        }
+    }
+}
+
+fn refusal(controls: &Controls, origin: Origin, row: Row) -> Option<&'static str> {
+    controls.step(|book, seen| {
+        let live = book.sample(seen);
+        if seen.lost() {
+            return Some("ownership_lost");
+        }
+        if seen.t0().is_some() {
+            return Some("shutting_down");
+        }
+        match origin {
+            Origin::Batch(id) if !book.batch_is_active(id) => Some("interrupted"),
+            Origin::Automatic if row != Row::On || !live.dispatch_on => Some("switched_off"),
+            _ => None,
+        }
+    })
+}
+
+impl Inactive {
+    pub(super) fn install_launches(&self, disk: Arc<dyn DiskProbe>) -> Result<(), LaunchError> {
+        self.stage_launches(disk)?;
+        self.publish_launches();
+        Ok(())
+    }
+
+    pub(super) fn stage_launches(&self, disk: Arc<dyn DiskProbe>) -> Result<(), LaunchError> {
+        let (Some(_), Some(controls), Some(port)) = (
+            self.switch.get(),
+            self.switch_book.get(),
+            self.launch_port.get(),
+        ) else {
+            return Err(LaunchError::NotInstalled);
+        };
+        let directory = self.directory.upgrade().ok_or(NativeReadError::Stopping)?;
+        let database = directory.database_path();
+        let data = database.parent().expect("the database has a directory");
+        let mut installed = false;
+        self.launch_routes.get_or_init(|| {
+            let disk = Arc::new(DiskAdmission::new(
+                disk,
+                data.to_path_buf(),
+                self.state_root.join("workspaces"),
+            ));
+            self.lifecycle.ask_disk(disk.clone());
+            self.outbound.ask_disk(disk);
+            self.outbound.ask_controls(controls.clone());
+            self.outbound.bind_authority(self.authority.clone());
+            installed = true;
+            Arc::new(Routes {
+                controls: controls.clone(),
+                port: port.clone(),
+                storage: self.storage.clone(),
+                caller: self.caller.clone(),
+                lifecycle: self.lifecycle.clone(),
+                clock: self.clock.clone(),
+                ids: self.ids.clone(),
+                last_tick: self.last_tick.clone(),
+                #[cfg(test)]
+                planning: Mutex::default(),
+            })
+        });
+        if installed {
+            Ok(())
+        } else {
+            Err(LaunchError::Runtime(NativeReadError::NotPermitted))
+        }
+    }
+
+    pub(super) fn publish_launches(&self) {
+        // Both routes are installed. Neither serves fresh requests until
+        // this single publication after the route initializer returns.
+        self.launches_ready.store(true, Ordering::Release);
+    }
+
+    fn ready_launch_routes(&self) -> Result<&Arc<Routes>, LaunchError> {
+        if !self.launches_ready.load(Ordering::Acquire) {
+            return Err(LaunchError::NotInstalled);
+        }
+        Ok(self.launch_routes.get().expect("published launch routes"))
+    }
+
+    pub(super) fn start_automatic(&self) -> Result<(), LaunchError> {
+        let routes = self.ready_launch_routes()?.clone();
+        let state = Arc::new(Automatic::default());
+        self.automatic
+            .set(state.clone())
+            .map_err(|_| NativeReadError::NotPermitted)?;
+        let exit = LoopExit(state);
+        let config = self.source.clone();
+        drop(self.transitions.start(async move {
+            exit.run(routes, config).await;
+            Ok(())
+        }));
+        Ok(())
+    }
+
+    pub(super) fn wake_automatic(&self) {
+        if let Some(state) = self.automatic.get() {
+            state.wake.notify_one();
+        }
+    }
+
+    pub(super) fn open_launch(
+        &self,
+        caller: Caller,
+        kind: LaunchKind,
+    ) -> Result<Receipt<LaunchTicket>, LaunchError> {
+        if caller != self.caller {
+            return Err(NativeReadError::NotPermitted.into());
+        }
+        let routes = self.ready_launch_routes()?.clone();
+        Ok(self
+            .transitions
+            .start(async move { Ok(routes.open_owner(kind).await) }))
+    }
+
+    pub(super) fn launch_round(
+        &self,
+        ticket: &LaunchTicket,
+        round: Round,
+    ) -> Result<(Receipt<RoundResult>, Watching), LaunchError> {
+        let routes = self.ready_launch_routes()?.clone();
+        if !ticket.routes.ptr_eq(&Arc::downgrade(&routes)) {
+            return Err(NativeReadError::NotPermitted.into());
+        }
+        let watch = Watching {
+            controls: ticket.controls.clone(),
+            launch: Some(ticket.launch.clone()),
+            cancelled: ticket.cancelled.clone(),
+        };
+        let launch = ticket.launch.clone();
+        let cancelled = ticket.cancelled.clone();
+        let receipt = self
+            .transitions
+            .start(async move { Ok(routes.run(&launch, &cancelled, round).await) });
+        Ok((receipt, watch))
+    }
+}
+
+impl Routes {
+    async fn read_row(&self) -> Result<Row, LaunchError> {
+        self.port
+            .read_for_launch()
+            .await
+            .map(|on| if on == Some(true) { Row::On } else { Row::Off })
+            .map_err(LaunchError::Unreadable)
+    }
+
+    async fn open_owner(self: &Arc<Self>, kind: LaunchKind) -> Result<LaunchTicket, LaunchError> {
+        let row = tokio::select! {
+            biased;
+            () = self.controls.fences().stopped() => return Err(NativeReadError::Stopping.into()),
+            row = self.read_row() => row?,
+        };
+        let origin = match kind {
+            LaunchKind::Owner => {
+                self.controls.step(|_, seen| {
+                    if !seen.fresh() {
+                        return Err(NativeReadError::Stopping);
+                    }
+                    Ok(())
+                })?;
+                Origin::Owner
+            }
+            LaunchKind::Batch if row == Row::On => {
+                return Err(LaunchError::Batch(BatchRefusal::DispatchOn));
+            }
+            LaunchKind::Batch => Origin::Batch(
+                self.controls
+                    .step(|book, seen| book.register_batch(seen))
+                    .map_err(LaunchError::Batch)?,
+            ),
+        };
+        let Some(launch) = Launch::open(self.controls.clone(), origin, row) else {
+            if let Origin::Batch(id) = origin {
+                self.controls
+                    .step(|book, seen| book.release_batch(id, seen));
+            }
+            return Err(NativeReadError::NotPermitted.into());
+        };
+        Ok(LaunchTicket {
+            routes: Arc::downgrade(self),
+            controls: self.controls.clone(),
+            launch: Arc::new(launch),
+            cancelled: CancellationToken::new(),
+        })
+    }
+
+    /// Returns whether the loop ended by Stop.
+    async fn run_automatic(&self, config: &dyn ConfigStore, state: &Automatic) -> bool {
+        loop {
+            let round = async {
+                let delay = config
+                    .read()
+                    .await
+                    .map_or(Duration::from_secs(10), |config| {
+                        Duration::from_millis(config.scheduling.poll_interval_ms.max(100))
+                    });
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = state.wake.notified() => {}
+                }
+                let row = self.read_row().await?;
+                let refused = refusal(&self.controls, Origin::Automatic, row);
+                if row == Row::Off && refused == Some("switched_off") {
+                    tracing::trace!(name: "automatic_launch_saved_off", "automatic launch skipped after reading saved Off");
+                }
+                if refused.is_none() {
+                    let launch = Launch::open(self.controls.clone(), Origin::Automatic, row)
+                        .ok_or(LaunchError::Lost)?;
+                    let ticket = LaunchTicket {
+                        routes: Weak::new(),
+                        controls: self.controls.clone(),
+                        launch: Arc::new(launch),
+                        cancelled: CancellationToken::new(),
+                    };
+                    self.plan_round(&ticket.launch, row, Round::Tick, &mut Vec::new())
+                        .await?;
+                }
+                Ok::<(), LaunchError>(())
+            };
+            tokio::select! {
+                biased;
+                () = self.controls.fences().stopped() => return true,
+                result = round => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "automatic launch round failed");
+                        if matches!(error, LaunchError::Lost) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run(
+        &self,
+        launch: &Arc<Launch>,
+        cancelled: &CancellationToken,
+        round: Round,
+    ) -> Result<RoundResult, LaunchError> {
+        let mut launched = Vec::new();
+        let pass = async {
+            let row = self.read_row().await?;
+            self.plan_round(launch, row, round, &mut launched).await
+        };
+        let ended_by = tokio::select! {
+            biased;
+            () = self.controls.fences().stopped() => Some(
+                refusal(&self.controls, launch.origin(), Row::Off).unwrap_or("shutting_down")
+            ),
+            () = cancelled.cancelled() => Some("interrupted"),
+            result = pass => result?,
+        };
+        Ok(RoundResult {
+            launched,
+            ended_by,
+            sample: launch.sample(),
+        })
+    }
+
+    async fn plan_round(
+        &self,
+        launch: &Arc<Launch>,
+        row: Row,
+        round: Round,
+        launched: &mut Vec<Launched>,
+    ) -> Result<Option<&'static str>, LaunchError> {
+        let mut requests = Requests::from(round);
+        let mut skips = Skips::default();
+        let mut recorder = TickRecorder::new(SystemMonotonic::new());
+        let mut measured = recorder.pass();
+        let mut recorded = false;
+        while let Some(request) = requests.next(&skips.tasks) {
+            if let Some(reason) = refusal(&self.controls, launch.origin(), row) {
+                return Ok(Some(reason));
+            }
+            let explicit = matches!(
+                request,
+                PlanRequest::Launch {
+                    override_retry_wait: true,
+                    ..
+                }
+            );
+            if explicit
+                && let PlanRequest::Launch { task_id, .. } = &request
+                && let Some(run) = self.running(task_id).await?
+            {
+                launch.observe(run.clone());
+                launched.push(Launched {
+                    task: task_id.clone(),
+                    run,
+                    observed: true,
+                });
+                skips.tasks.insert(task_id.clone());
+                continue;
+            }
+            let pass = Pass {
+                origin: launch.origin(),
+                controller: None,
+                below_disk_floor: false,
+                skip_tasks: &skips.tasks,
+                skip_agents: &skips.agents,
+            };
+            // Stand in for a planner snapshot that has yet to answer. Stop
+            // must drop the planning wait before it can wait for storage.
+            #[cfg(test)]
+            {
+                let entered = self.planning.lock().expect("held planning probe").take();
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                    std::future::pending::<()>().await;
+                }
+            }
+            let plan = measured
+                .plan(
+                    &self.port.provider,
+                    LegacyScheduler,
+                    PAGE_LIMIT,
+                    request.clone(),
+                    &pass,
+                    self.clock.now_ms(),
+                )
+                .await
+                .map_err(plan_error)?;
+            if !recorded && let Some(sample) = measured.sample() {
+                *self.last_tick.lock().expect("last scheduler tick") = Some(sample.clone());
+                recorded = true;
+            }
+            let Planned::Decided(decision) = plan else {
+                return Ok(Some("not_admitted"));
+            };
+            let mut pair = decision.assignments.into_iter().next();
+            if pair.is_none() {
+                for held in decision.held {
+                    if held.reason == HoldReason::FinalFailureUnrecorded
+                        && !skips.tasks.contains(&held.task_id)
+                    {
+                        pair = self.exhausted(held.task_id, &skips.agents).await?;
+                        if pair.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(Assignment {
+                task_id: task,
+                agent_id: agent,
+            }) = pair
+            else {
+                requests.advance();
+                continue;
+            };
+            if agent.contains('@') {
+                skips.agents.insert(agent);
+                continue;
+            }
+            let start = Request {
+                task: task.clone(),
+                agent: agent.clone(),
+                key: launch_key(self.ids.as_ref()),
+                explicit,
+            };
+            let (receipt, _job) = match self.lifecycle.start_controlled(start, launch.clone()).await
+            {
+                Ok(started) => started,
+                Err(error) if error.is_stopped() => return Ok(Some("shutting_down")),
+                Err(_) => return Err(LaunchError::Lost),
+            };
+            match receipt.wait().await.map_err(|_| LaunchError::Lost)? {
+                Began::Released { run } => {
+                    launched.push(Launched {
+                        task: task.clone(),
+                        run,
+                        observed: false,
+                    });
+                }
+                Began::Replayed { run: Some(run) } => {
+                    launched.push(Launched {
+                        task: task.clone(),
+                        run,
+                        observed: true,
+                    });
+                }
+                Began::Replayed { run: None } => {}
+                Began::Ended(completion) => {
+                    if completion.failed() {
+                        return Err(LaunchError::Lost);
+                    }
+                    match completion.block_kind() {
+                        Some("remote") => {
+                            skips.agents.insert(agent);
+                        }
+                        Some("unavailable") if explicit => {
+                            if let Some(run) = self.running(&task).await? {
+                                launch.observe(run.clone());
+                                launched.push(Launched {
+                                    task: task.clone(),
+                                    run,
+                                    observed: true,
+                                });
+                            } else {
+                                skips.refused(agent);
+                            }
+                        }
+                        Some(
+                            "unavailable" | "dependency" | "goal" | "scope" | "approval"
+                            | "criteria" | "exhausted" | "recovery",
+                        ) => {
+                            skips.refused(agent);
+                        }
+                        // Capacity and a settled exhaustion both have no kind.
+                        // The Book records whether the latter committed.
+                        reason => return Ok(reason.or(Some("start_ended"))),
+                    }
+                }
+            }
+            skips.tasks.insert(task);
+        }
+        Ok(None)
+    }
+
+    async fn running(&self, task: &str) -> Result<Option<String>, NativeReadError> {
+        let snapshot = self.storage.read(self.caller.clone()).await?;
+        let Some(lease) = snapshot.read_lease(task).await? else {
+            return Ok(None);
+        };
+        let row = snapshot.get(EntityKind::Run, &lease.run).await?;
+        Ok(row.and_then(|row| match row.entity {
+            Entity::Run(run) if run.status == RunStatus::Running => Some(run.id),
+            _ => None,
+        }))
+    }
+
+    async fn exhausted(
+        &self,
+        task: String,
+        skipped: &BTreeSet<String>,
+    ) -> Result<Option<Assignment>, NativeReadError> {
+        let snapshot = self.storage.read(self.caller.clone()).await?;
+        let Some(row) = snapshot.get(EntityKind::Task, &task).await? else {
+            return Ok(None);
+        };
+        let Entity::Task(row) = row.entity else {
+            return Ok(None);
+        };
+        let idle = |agent: &Agent| {
+            agent.status == AgentStatus::Idle
+                && agent.current_task.is_none()
+                && agent.remote.is_none()
+                && !skipped.contains(&agent.id)
+        };
+        let pair = |agent: String| Assignment {
+            task_id: task.clone(),
+            agent_id: agent,
+        };
+        if let Some(agent) = row.assignee {
+            return Ok(snapshot
+                .get(EntityKind::Agent, &agent)
+                .await?
+                .and_then(|row| match row.entity {
+                    Entity::Agent(row) if idle(&row) => Some(pair(agent)),
+                    _ => None,
+                }));
+        }
+        let mut page = PageRequest {
+            limit: PAGE_LIMIT,
+            ..PageRequest::default()
+        };
+        loop {
+            let found = snapshot.list(&Filter::Agents, &page).await?;
+            for row in found.items {
+                if let Entity::Agent(agent) = row.entity
+                    && idle(&agent)
+                {
+                    return Ok(Some(pair(agent.id)));
+                }
+            }
+            let Some(cursor) = found.next_cursor else {
+                return Ok(None);
+            };
+            page.cursor = Some(cursor);
+        }
+    }
+}
+
+fn plan_error(error: StoredInputError) -> LaunchError {
+    NativeReadError::Store(match error {
+        StoredInputError::Read { source, .. } => source,
+        StoredInputError::Incomplete { .. } => {
+            StoreError::Backend(orch_core::Error::other(error.to_string()))
+        }
+    })
+    .into()
+}
+
+enum Requests {
+    Tick(bool),
+    Tasks {
+        ids: VecDeque<String>,
+        explicit: bool,
+    },
+}
+
+impl From<Round> for Requests {
+    fn from(round: Round) -> Self {
+        match round {
+            Round::Tick => Self::Tick(true),
+            Round::Tasks { ids, explicit } => Self::Tasks {
+                explicit: explicit && ids.len() == 1,
+                ids: ids.into(),
+            },
+        }
+    }
+}
+
+impl Requests {
+    fn next(&mut self, skipped: &BTreeSet<String>) -> Option<PlanRequest> {
+        match self {
+            Self::Tick(open) => open.then_some(PlanRequest::Tick),
+            Self::Tasks { ids, explicit } => {
+                while ids.front().is_some_and(|task| skipped.contains(task)) {
+                    ids.pop_front();
+                }
+                Some(PlanRequest::Launch {
+                    task_id: ids.front()?.clone(),
+                    override_retry_wait: *explicit,
+                })
+            }
+        }
+    }
+
+    fn advance(&mut self) {
+        match self {
+            Self::Tick(open) => *open = false,
+            Self::Tasks { ids, .. } => {
+                ids.pop_front();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Skips {
+    tasks: BTreeSet<String>,
+    agents: BTreeSet<String>,
+    refused_once: BTreeSet<String>,
+}
+
+impl Skips {
+    fn refused(&mut self, agent: String) {
+        if self.refused_once.contains(&agent) {
+            self.agents.insert(agent);
+        } else {
+            self.refused_once.insert(agent);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::EngineSeams;
+    use crate::joined_controls::{Certainty, Effect};
+    use orch_core::store::{Principal, request_keys::RequestScope};
+
+    #[test]
+    fn a_generated_launch_key_is_a_valid_request_key() {
+        // The production default seam: the real `NanoIdGenerator`.
+        let ids = EngineSeams::default().ids;
+        let caller = Caller {
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+            project: "project".into(),
+        };
+        // The id alone is 14 bytes and is refused: the cause of the Lost starts.
+        RequestScope::of(&caller, &ids.generate("launch"))
+            .expect_err("a bare generated id is under the key minimum");
+        let mut seen = BTreeSet::new();
+        for _ in 0..200 {
+            let key = launch_key(ids.as_ref());
+            RequestScope::of(&caller, &key).expect("a launch key is a valid request key");
+            assert!(seen.insert(key), "launch keys do not repeat");
+        }
+    }
+
+    #[tokio::test]
+    async fn aborting_a_retained_round_sender_preserves_unknown() {
+        let controls = Arc::new(Controls::new(std::time::Instant::now));
+        controls.step(|book, seen| book.activate(seen));
+        let launch = Arc::new(
+            Launch::open(controls.clone(), Origin::Owner, Row::Off).expect("owner launch log"),
+        );
+        let cancelled = CancellationToken::new();
+        let watching = Watching {
+            controls,
+            launch: Some(launch.clone()),
+            cancelled: cancelled.clone(),
+        };
+        let transitions = write::Writes::default();
+        let (recorded, evidence) = tokio::sync::oneshot::channel();
+        let request = launch.clone();
+        let receipt = transitions.start(async move {
+            let start = request.admit().expect("admit synthetic effect");
+            // Record the Book side of a committed effect without starting or
+            // writing anything. The integration proof covers a real claim.
+            start.settle(Effect::Committed {
+                run: "run_synthetic".into(),
+            });
+            start.end(false);
+            recorded.send(()).expect("reached receipt wait");
+            std::future::pending().await
+        });
+        tokio::time::timeout(Duration::from_secs(5), evidence)
+            .await
+            .expect("synthetic effect recorded in time")
+            .expect("effect before lost sender");
+        transitions.abort_all();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), answer_round(receipt, watching))
+                .await
+                .expect("lost reply returned in time"),
+            Err(LaunchError::Lost)
+        ));
+        assert!(cancelled.is_cancelled());
+        let sample = launch.release();
+        assert_eq!(sample.runs, ["run_synthetic"]);
+        assert_eq!(sample.certainty(Certainty::NotExecuted), Certainty::Unknown);
+        transitions.drain().await;
+    }
+}
