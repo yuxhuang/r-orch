@@ -1,8 +1,8 @@
-//! Inactive `config.definition.apply` (R70, E576 Q3 and Q4). The inline
-//! document is read, and everything it can be refused for by itself is refused,
-//! before the writer is asked. One unit then compares the digest and the agent
-//! limit's source with what it reads, checks the settings the whole definition
-//! makes, and writes only the rows that differ.
+//! Inactive `config.definition.apply` (R70, E576 Q3 and Q4). The inline or
+//! uploaded document is read and checked before asking for the writer. One
+//! unit compares the digest and the agent limit's source with what it reads,
+//! checks the settings the whole definition makes, and writes the rows that
+//! differ.
 //!
 //! An `update` is the whole document: an optional setting left out is unset and
 //! one with a default goes back to it. A `patch` asks only for what it names,
@@ -10,20 +10,27 @@
 //! agent limit is apart: the document shows an absent row and a stored six
 //! alike, so `agent_limit` states a wish for the row itself.
 //!
-//! A document sent by transfer is refused: it waits for the session custody of
-//! transfers.
+//! Uploaded bytes come from the admitted session and are taken once.
 
-use orch_core::store::{ConfigEntry, Entity, EntityKind, Record, UnitOfWork};
+use std::borrow::Cow;
+use std::future::Future;
+
+use orch_core::store::{Caller, ConfigEntry, Entity, EntityKind, Record, UnitOfWork, WriteWork};
 use orch_domain::set_by_path;
+use orch_engine::NativeReadError;
+use orch_infra::sqlite::WriteAttempt;
 use orch_proto::bounded::Id;
-use orch_proto::error::ErrorBody;
-use orch_proto::ops::args::{DefinitionInput, MutationKind};
+use orch_proto::error::{ErrorBody, Execution};
+use orch_proto::ops::Request;
+use orch_proto::ops::args::{DefinitionInput, MutationKind, TransferToken};
 use orch_proto::v3::config_definition::{AgentLimitArgs, AgentLimitSource, AgentLimitWish};
 use serde_json::{Map, Value};
 
-use super::{check_settings, encode, not_of_its_type, refusal};
+use super::super::{AdmittedChange, staging::StagingChanges};
+use super::{check_settings, encode, not_of_its_type, refusal, run_setting_edit};
 use crate::ops::authored::{changed_definition, check_digest, parse_document};
 use crate::ops::get_reply::config::{self, Setting};
+use crate::ops::protocol3::Executed;
 use crate::ops::task_changes::EditError;
 
 #[cfg(test)]
@@ -53,10 +60,48 @@ pub(super) struct Apply {
     limit: AgentLimitArgs,
 }
 
+impl AdmittedChange {
+    pub(in crate::ops::authorization) async fn run_config_definition_transfer<F>(
+        self,
+        staging: &StagingChanges,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let Request::ConfigDefinitionApply(args) = &self.request.req else {
+            return Err(refusal("this operation does not apply a config definition"));
+        };
+        let apply = Apply::prepare_with(&args.definition, self.request.agent_limit, |token| {
+            staging.take_live_document(self.session, token, &self.cancelled)
+        })
+        .await
+        .map_err(|mut error| {
+            // YAML parsing can return a service error. No write was submitted.
+            error.execution = Execution::NotExecuted;
+            error
+        })?;
+        run_setting_edit(self, write, move |unit| apply.run(unit)).await
+    }
+}
+
 impl Apply {
     pub(super) async fn prepare(
         definition: &DefinitionInput,
         limit: AgentLimitArgs,
+    ) -> Result<Self, ErrorBody> {
+        Self::prepare_with(definition, limit, |_| {
+            Err(refusal(
+                "a definition input transfer is not available yet; send the document inline",
+            ))
+        })
+        .await
+    }
+
+    async fn prepare_with(
+        definition: &DefinitionInput,
+        limit: AgentLimitArgs,
+        take: impl FnOnce(&TransferToken) -> Result<Vec<u8>, ErrorBody>,
     ) -> Result<Self, ErrorBody> {
         if limit.wish.is_some() && limit.base_source.is_none() {
             return Err(refusal(
@@ -66,15 +111,11 @@ impl Apply {
         }
         let input = &definition.input;
         let bytes = match (&input.document, &input.input_transfer) {
-            (Some(text), None) => text.as_str().as_bytes(),
-            (None, Some(_)) => {
-                return Err(refusal(
-                    "a definition input transfer is not available yet; send the document inline",
-                ));
-            }
+            (Some(text), None) => Cow::Borrowed(text.as_str().as_bytes()),
+            (None, Some(token)) => Cow::Owned(take(token)?),
             _ => return Err(refusal("supply exactly one document or input_transfer")),
         };
-        let Value::Object(document) = parse_document(input.format, bytes).await? else {
+        let Value::Object(document) = parse_document(input.format, &bytes).await? else {
             return Err(refusal("document root: expected an object"));
         };
         // On what was sent: a patch would drop an unknown `null` without trace.

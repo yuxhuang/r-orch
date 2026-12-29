@@ -199,8 +199,8 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::DispatchUntilTerminal(_) => Ok(Route::Dispatch),
 
         R::LogsFollow(_) => Err("joined log observation and disconnect are not composed"),
-        R::TransferBegin(args) if args.purpose != TransferPurpose::ClipboardImage => {
-            Err("joined document transfers are not composed")
+        R::TransferBegin(args) if args.purpose == TransferPurpose::Text => {
+            Err("joined text transfers have no consumer")
         }
         R::AttachmentStageImage(_)
         | R::TransferBegin(_)
@@ -854,6 +854,13 @@ impl<'a> Call<'a> {
             }
             Change::Context => {
                 return Box::pin(context::change_context(served, ctx, auth, request, write)).await;
+            }
+            Change::Settings
+                if matches!(&request.req, Request::ConfigDefinitionApply(args)
+                    if args.definition.input.input_transfer.is_some()) =>
+            {
+                return Box::pin(admit()?.run_config_definition_transfer(&host.staging(), write))
+                    .await;
             }
             Change::Settings => {
                 return Box::pin(joined_changes::settings::change_settings(
