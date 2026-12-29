@@ -10,10 +10,7 @@ use std::future::Future;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use orch_core::store::{
@@ -38,6 +35,8 @@ use tokio_util::sync::CancellationToken;
 
 const WAIT: Duration = Duration::from_secs(30);
 const TASK: &str = "tsk_test1";
+const SECOND_TASK: &str = "tsk_test2";
+const SECOND_AGENT: &str = "agt_test2";
 const GIB: u64 = 1024 * 1024 * 1024;
 
 fn caller() -> Caller {
@@ -72,6 +71,7 @@ enum Space {
     Unavailable,
     Held,
     HoldAfterFirst,
+    LostAfterFirst,
     Lost,
 }
 
@@ -105,13 +105,15 @@ impl DiskProbe for Probe {
             Space::Healthy => 8 * GIB,
             Space::Low => 4 * GIB,
             Space::Unavailable => return Err(io::Error::other("synthetic sample unavailable")),
-            Space::HoldAfterFirst if calls <= 2 => 8 * GIB,
+            Space::HoldAfterFirst | Space::LostAfterFirst if calls <= 2 => 8 * GIB,
             Space::Held | Space::HoldAfterFirst => {
                 self.entered.notify_one();
                 self.clear.cancelled().await;
                 8 * GIB
             }
-            Space::Lost => panic!("synthetic start worker lost at disk sample"),
+            Space::Lost | Space::LostAfterFirst => {
+                panic!("synthetic start worker lost at disk sample")
+            }
         };
         Ok(FilesystemSpace {
             available_bytes,
@@ -124,8 +126,6 @@ struct Project {
     root: tempfile::TempDir,
     runtime: NativeRuntime,
     controls: Arc<Controls>,
-    /// Book steps so far: the clock is read once by every step.
-    steps: Arc<AtomicUsize>,
     data: Arc<DataDir>,
 }
 
@@ -169,10 +169,7 @@ impl Project {
             assignee: Some(make_agent().id),
             ..make_task()
         };
-        let mut agent = make_agent();
-        agent.config.command = Some(
-            "printf ready > \"$HOME/ready\"; while [ ! -e \"$HOME/release\" ]; do /bin/sleep 0.02; done; printf finished".into(),
-        );
+        let agent = held_agent(make_agent(), "ready");
         runtime
             .write(
                 caller(),
@@ -186,18 +183,42 @@ impl Project {
             .expect("seed receipt")
             .result
             .expect("seed a task and idle agent");
-        let steps = Arc::new(AtomicUsize::new(0));
-        let counted = steps.clone();
         Self {
             root,
             runtime,
-            controls: Arc::new(Controls::new(move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                Instant::now()
-            })),
-            steps,
+            controls: Arc::new(Controls::new(Instant::now)),
             data: directory,
         }
+    }
+
+    async fn seed_second(&self) {
+        self.runtime
+            .write(
+                caller(),
+                Box::new(|unit| {
+                    let agent = held_agent(
+                        orch_domain::Agent {
+                            id: SECOND_AGENT.into(),
+                            name: "second-shell".into(),
+                            ..make_agent()
+                        },
+                        "ready-second",
+                    );
+                    let task = orch_domain::Task {
+                        id: SECOND_TASK.into(),
+                        assignee: Some(agent.id.clone()),
+                        workspace_mode: Some(WorkspaceMode::Shared),
+                        ..make_task()
+                    };
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    Ok(())
+                }),
+            )
+            .await
+            .expect("second pair receipt")
+            .result
+            .expect("second task and agent");
     }
 
     async fn serve(&self, enabled: bool, disk: Arc<Probe>) {
@@ -243,6 +264,13 @@ impl Project {
             )
             .expect("inspect the saved switch and revision")
     }
+}
+
+fn held_agent(mut agent: orch_domain::Agent, marker: &str) -> orch_domain::Agent {
+    agent.config.command = Some(format!(
+        r#"printf ready > "$HOME/{marker}"; while [ ! -e "$HOME/release" ]; do /bin/sleep 0.02; done; printf finished"#
+    ));
+    agent
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -465,6 +493,29 @@ async fn stop_joins_the_automatic_loop_while_it_awaits_a_start_receipt() {
     assert!(!root.path().join("ready").exists());
 }
 
+struct SavedOff(Arc<Notify>);
+
+impl tracing::Subscriber for SavedOff {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.name() == "automatic_launch_saved_off"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if self.enabled(event.metadata()) {
+            self.0.notify_one();
+        }
+    }
+}
+
 #[tokio::test]
 async fn saved_off_leaves_the_automatic_loop_idle_through_stop() {
     let project = Project::new().await;
@@ -472,17 +523,15 @@ async fn saved_off_leaves_the_automatic_loop_idle_through_stop() {
     project.serve(false, disk.clone()).await;
     let handle = project.handle();
     let before = rows(&handle).await;
-    handle.start_automatic().expect("one automatic loop");
-    // An idle loop takes no book step. The next one is its read of the saved
-    // row: it says Off, and only then may Stop be requested.
-    let idle = project.steps.load(Ordering::SeqCst);
-    handle.wake_automatic();
-    within(async {
-        while project.steps.load(Ordering::SeqCst) == idle {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
+    let observed = Arc::new(Notify::new());
+    {
+        // This test and its retained loop run on the same current-thread
+        // executor. Only the loop's saved-Off decision can signal this.
+        let _capture = tracing::subscriber::set_default(SavedOff(observed.clone()));
+        handle.start_automatic().expect("one automatic loop");
+        handle.wake_automatic();
+        within(observed.notified()).await;
+    }
     assert_eq!(project.saved_row().0, "off");
     let (root, failed) = project.stop().await;
     assert_eq!(failed, 0);
@@ -498,30 +547,7 @@ async fn saved_off_leaves_the_automatic_loop_idle_through_stop() {
 #[tokio::test]
 async fn losing_the_round_reply_after_a_claim_preserves_unknown_and_custody() {
     let project = Project::new().await;
-    project
-        .runtime
-        .write(
-            caller(),
-            Box::new(|unit| {
-                let agent = orch_domain::Agent {
-                    id: "agt_test2".into(),
-                    ..make_agent()
-                };
-                let task = orch_domain::Task {
-                    id: "tsk_test2".into(),
-                    assignee: Some(agent.id.clone()),
-                    workspace_mode: Some(WorkspaceMode::Shared),
-                    ..make_task()
-                };
-                unit.create(Entity::Agent(Box::new(agent)))?;
-                unit.create(Entity::Task(Box::new(task)))?;
-                Ok(())
-            }),
-        )
-        .await
-        .expect("second pair receipt")
-        .result
-        .expect("second task and agent");
+    project.seed_second().await;
     let disk = Probe::new(Space::HoldAfterFirst);
     project.serve(false, disk.clone()).await;
     let handle = project.handle();
@@ -529,7 +555,7 @@ async fn losing_the_round_reply_after_a_claim_preserves_unknown_and_custody() {
     let round = handle.launch_round(
         &ticket,
         Round::Tasks {
-            ids: vec![TASK.into(), "tsk_test2".into()],
+            ids: vec![TASK.into(), SECOND_TASK.into()],
             explicit: false,
         },
     );
@@ -552,19 +578,28 @@ async fn losing_the_round_reply_after_a_claim_preserves_unknown_and_custody() {
         .await
         .expect("round after the lost observer");
     assert_eq!(follow.launched.len(), 1);
-    assert_eq!(follow.launched[0].task, "tsk_test2");
+    assert_eq!(follow.launched[0].task, SECOND_TASK);
     assert!(!follow.launched[0].observed);
-    let second = follow.launched[0].run.clone();
+    let second = &follow.launched[0].run;
+    within(async {
+        while !project.root.path().join("ready").exists()
+            || !project.root.path().join("ready-second").exists()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     let active = rows(&handle).await;
     assert_eq!(active.leases, 2);
-    assert_eq!(
-        active
-            .records
-            .iter()
-            .filter(|row| matches!(&row.entity, Entity::Run(run) if run.id == second))
-            .count(),
-        1
-    );
+    assert!(active.records.iter().any(|row| matches!(
+        &row.entity,
+        Entity::Run(run) if run.id == sample.runs[0] && run.status == RunStatus::Running
+    )));
+    assert!(active.records.iter().any(|row| matches!(
+        &row.entity,
+        Entity::Run(run) if &run.id == second && run.agent_id == SECOND_AGENT
+            && run.status == RunStatus::Running
+    )));
     std::fs::write(project.root.path().join("release"), []).expect("let the children settle");
     let (root, failed) = project.stop().await;
     assert_eq!(failed, 0);
@@ -595,6 +630,46 @@ async fn a_lost_start_receipt_does_not_retry() {
     assert_eq!(disk.visits.lock().expect("one worker attempt").len(), 1);
     let (root, _) = project.stop().await;
     assert!(!root.path().join("ready").exists());
+}
+
+#[tokio::test]
+async fn a_lost_start_receipt_after_a_claim_returns_unknown_without_retry() {
+    let project = Project::new().await;
+    project.seed_second().await;
+    let disk = Probe::new(Space::LostAfterFirst);
+    project.serve(false, disk.clone()).await;
+    let handle = project.handle();
+    let ticket = project.ticket(LaunchKind::Owner).await;
+    let reply = within(handle.launch_round(
+        &ticket,
+        Round::Tasks {
+            ids: vec![TASK.into(), SECOND_TASK.into()],
+            explicit: false,
+        },
+    ))
+    .await;
+    assert!(matches!(reply, Err(LaunchError::Lost)));
+    let sample = ticket.sample();
+    assert_eq!(
+        sample.certainty(orch_engine::joined_controls::Certainty::NotExecuted),
+        orch_engine::joined_controls::Certainty::Unknown
+    );
+    assert_eq!(sample.runs.len(), 1);
+    assert_eq!(disk.visits.lock().expect("exact start samples").len(), 3);
+    let active = rows(&handle).await;
+    assert_eq!(active.leases, 1);
+    assert!(active.records.iter().any(|row| matches!(
+        &row.entity,
+        Entity::Run(run) if run.id == sample.runs[0] && run.task_id == TASK
+            && run.status == RunStatus::Running
+    )));
+    assert!(!active.records.iter().any(|row| matches!(
+        &row.entity,
+        Entity::Run(run) if run.task_id == SECOND_TASK
+    )));
+    std::fs::write(project.root.path().join("release"), []).expect("let the first child settle");
+    let (root, _) = project.stop().await;
+    assert_eq!(rows_after_stop(root.path()).await.leases, 0);
 }
 
 #[tokio::test]

@@ -185,7 +185,7 @@ pub(crate) struct Outbound {
     authority: OnceLock<Arc<crate::container::restart_authority::Authority>>,
     /// Set once a composition serves a saved switch: from then on a fresh
     /// start waits for [`Self::paired`] (R85). Standalone fixtures never set it.
-    pairing: OnceLock<()>,
+    pairing: OnceLock<Arc<AtomicBool>>,
 }
 
 /// The refusal of a fresh start before the paired launch installation.
@@ -230,25 +230,16 @@ impl Outbound {
         }
     }
 
-    /// A fresh start is refused until the paired launch installation has put
-    /// the disk check, the Book and the restart authority on this path. The
-    /// first call decides, and it must precede the switch's first save. Inactive:
-    /// nothing in production calls it.
-    #[allow(
-        dead_code,
-        reason = "inactive until a composition serves the saved switch"
-    )]
-    pub(crate) fn require_pairing(&self) {
-        let _ = self.pairing.set(());
+    /// A served switch shares the local route's publication boundary. Arm
+    /// this before binding the switch or saving its first row.
+    pub(crate) fn require_pairing(&self, ready: Arc<AtomicBool>) {
+        let _ = self.pairing.set(ready);
     }
 
-    /// Whether a fresh start may go past the claim gate: no pairing was
-    /// required, or all three installations are in place.
     fn paired(&self) -> bool {
-        self.pairing.get().is_none()
-            || (self.disk.get().is_some()
-                && self.controls.get().is_some()
-                && self.authority.get().is_some())
+        self.pairing
+            .get()
+            .is_none_or(|ready| ready.load(Ordering::Acquire))
     }
 
     /// Every remote start that reaches its claim from here on measures `disk`

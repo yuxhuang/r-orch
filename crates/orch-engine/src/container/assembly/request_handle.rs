@@ -79,11 +79,7 @@ impl JoinedRequestHandle {
         let started = self.owner.admit(|owner| owner.launch_round(ticket, round));
         async move {
             let (receipt, watching) = started??;
-            let answer = launches::answer(receipt).await;
-            if answer.is_ok() {
-                watching.answered();
-            }
-            answer
+            launches::answer_round(receipt, watching).await
         }
     }
 

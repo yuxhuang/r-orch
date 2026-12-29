@@ -351,12 +351,18 @@ async fn a_served_switch_refuses_fresh_outbound_starts_until_launch_installation
     }
 
     let e = entry().await;
-    e.advertise(true, vec![advertised("w-agent", "WAgent")])
-        .await;
+    e.advertise(
+        true,
+        vec![
+            advertised("w-agent", "WAgent"),
+            advertised("w-other", "Other"),
+        ],
+    )
+    .await;
     e.seed("tsk_stored", |_| {}).await;
     e.seed("tsk_fresh", |_| {}).await;
     let stored = e.request("tsk_stored", "WAgent@worker", "stored");
-    let fresh = e.request("tsk_fresh", "WAgent@worker", "fresh");
+    let fresh = e.request("tsk_fresh", "w-other@worker", "fresh");
     let Entry {
         root,
         engine,
@@ -398,7 +404,19 @@ async fn a_served_switch_refuses_fresh_outbound_starts_until_launch_installation
             .await
             .expect("intent rows")
             .len();
-        (task, lease, leases, intents)
+        let runs = view
+            .list(
+                &Filter::Runs {
+                    task: Some("tsk_fresh".into()),
+                    agent: None,
+                    finished_since: None,
+                },
+                &PageRequest::default(),
+            )
+            .await
+            .expect("fresh task run rows")
+            .items;
+        (task, lease, leases, intents, runs)
     };
     let before = read(storage.clone()).await;
     assert_eq!(
@@ -411,6 +429,7 @@ async fn a_served_switch_refuses_fresh_outbound_starts_until_launch_installation
     assert_eq!(link.calls(), calls, "no pin or Submit");
     assert_eq!(read(storage.clone()).await, before);
     assert!(before.1.is_none());
+    assert!(before.4.is_empty());
 
     // Falsify the witness with a storage-only change of the same row.
     storage
@@ -438,16 +457,41 @@ async fn a_served_switch_refuses_fresh_outbound_starts_until_launch_installation
         Dispatched::Replay(Some(replayed)) if replayed == run
     ));
 
-    // Completing the paired installation lets a fresh start through.
+    // Every route resource is installed, but publication has not happened.
+    // The old inference from the outbound cells alone leaked this interval.
     runtime
-        .install_launches(Arc::new(Ample))
-        .expect("install both routes");
+        .inner
+        .stage_launches(Arc::new(Ample))
+        .expect("stage both routes");
+    assert!(matches!(
+        runtime
+            .inner
+            .open_launch(caller(), super::launches::LaunchKind::Owner),
+        Err(super::launches::LaunchError::NotInstalled)
+    ));
+    let staged = read(storage.clone()).await;
+    assert_eq!(
+        runtime
+            .dispatch_remote(fresh.clone())
+            .await
+            .expect("refuse a fresh start during installation"),
+        Dispatched::Blocked("not_installed")
+    );
+    assert_eq!(read(storage.clone()).await, staged);
+    assert_eq!(link.calls(), calls, "no pin or Submit before publication");
+
+    runtime.inner.publish_launches();
+    let opened = runtime
+        .inner
+        .open_launch(caller(), super::launches::LaunchKind::Owner)
+        .expect("admit the local ticket after publication");
+    drop(super::launches::answer(opened).await.expect("local ticket"));
     assert!(matches!(
         runtime
             .dispatch_remote(fresh)
             .await
             .expect("a fresh start after installation"),
-        Dispatched::Submitted { task, .. } if task == "tsk_fresh"
+        Dispatched::Submitted { task, agent, .. } if task == "tsk_fresh" && agent == "w-other@worker"
     ));
     drop((storage, link, publisher));
     assert_eq!(runtime.shutdown().await.failed, 0);

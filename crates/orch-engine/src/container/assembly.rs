@@ -219,6 +219,7 @@ pub(crate) struct Inactive {
     writes: Arc<write::Writes>,
     transitions: write::Writes,
     launch_routes: std::sync::OnceLock<Arc<launches::Routes>>,
+    launches_ready: Arc<AtomicBool>,
     launch_port: std::sync::OnceLock<Arc<saved_dispatch::SavedRow>>,
     automatic: std::sync::OnceLock<Arc<launches::Automatic>>,
     requests: Arc<RequestGate>,
@@ -640,9 +641,9 @@ impl Inactive {
             let lifecycle = lifecycle.clone();
             Box::pin(async move { lifecycle.switch_gate().await })
         });
+        // Select paired mode before installing either launch route.
+        self.outbound.require_pairing(self.launches_ready.clone());
         self.lifecycle.ask_controls(controls.clone());
-        // A fresh outbound start now waits for the paired launch installation.
-        self.outbound.require_pairing();
         // `ask_controls` takes one book for a runtime.
         let _ = self.switch_book.set(controls.clone());
         let port = Arc::new(port);
@@ -2639,6 +2640,7 @@ async fn build_gated(
         writes: Default::default(),
         transitions: Default::default(),
         launch_routes: Default::default(),
+        launches_ready: Default::default(),
         launch_port: Default::default(),
         automatic: Default::default(),
         requests: Default::default(),

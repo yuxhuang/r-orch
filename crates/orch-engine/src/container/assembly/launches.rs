@@ -115,7 +115,7 @@ pub(super) struct Watching {
 }
 
 impl Watching {
-    pub(super) fn answered(mut self) {
+    fn answered(mut self) {
         self.launch = None;
     }
 }
@@ -134,6 +134,17 @@ pub(super) type Receipt<T> = write::Receipt<Result<T, LaunchError>>;
 
 pub(super) async fn answer<T>(receipt: Receipt<T>) -> Result<T, LaunchError> {
     receipt.await.map_err(|_| LaunchError::Lost)??
+}
+
+pub(super) async fn answer_round(
+    receipt: Receipt<RoundResult>,
+    watching: Watching,
+) -> Result<RoundResult, LaunchError> {
+    let answer = answer(receipt).await;
+    if answer.is_ok() {
+        watching.answered();
+    }
+    answer
 }
 
 pub(super) struct Routes {
@@ -198,6 +209,12 @@ fn refusal(controls: &Controls, origin: Origin, row: Row) -> Option<&'static str
 
 impl Inactive {
     pub(super) fn install_launches(&self, disk: Arc<dyn DiskProbe>) -> Result<(), LaunchError> {
+        self.stage_launches(disk)?;
+        self.publish_launches();
+        Ok(())
+    }
+
+    pub(super) fn stage_launches(&self, disk: Arc<dyn DiskProbe>) -> Result<(), LaunchError> {
         let (Some(_), Some(controls), Some(port)) = (
             self.switch.get(),
             self.switch_book.get(),
@@ -240,12 +257,21 @@ impl Inactive {
         }
     }
 
+    pub(super) fn publish_launches(&self) {
+        // Both routes are installed. Neither serves fresh requests until
+        // this single publication after the route initializer returns.
+        self.launches_ready.store(true, Ordering::Release);
+    }
+
+    fn ready_launch_routes(&self) -> Result<&Arc<Routes>, LaunchError> {
+        if !self.launches_ready.load(Ordering::Acquire) {
+            return Err(LaunchError::NotInstalled);
+        }
+        Ok(self.launch_routes.get().expect("published launch routes"))
+    }
+
     pub(super) fn start_automatic(&self) -> Result<(), LaunchError> {
-        let routes = self
-            .launch_routes
-            .get()
-            .ok_or(LaunchError::NotInstalled)?
-            .clone();
+        let routes = self.ready_launch_routes()?.clone();
         let state = Arc::new(Automatic::default());
         self.automatic
             .set(state.clone())
@@ -273,11 +299,7 @@ impl Inactive {
         if caller != self.caller {
             return Err(NativeReadError::NotPermitted.into());
         }
-        let routes = self
-            .launch_routes
-            .get()
-            .ok_or(LaunchError::NotInstalled)?
-            .clone();
+        let routes = self.ready_launch_routes()?.clone();
         Ok(self
             .transitions
             .start(async move { Ok(routes.open_owner(kind).await) }))
@@ -288,11 +310,7 @@ impl Inactive {
         ticket: &LaunchTicket,
         round: Round,
     ) -> Result<(Receipt<RoundResult>, Watching), LaunchError> {
-        let routes = self
-            .launch_routes
-            .get()
-            .ok_or(LaunchError::NotInstalled)?
-            .clone();
+        let routes = self.ready_launch_routes()?.clone();
         if !ticket.routes.ptr_eq(&Arc::downgrade(&routes)) {
             return Err(NativeReadError::NotPermitted.into());
         }
@@ -374,7 +392,11 @@ impl Routes {
                     () = state.wake.notified() => {}
                 }
                 let row = self.read_row().await?;
-                if refusal(&self.controls, Origin::Automatic, row).is_none() {
+                let refused = refusal(&self.controls, Origin::Automatic, row);
+                if row == Row::Off && refused == Some("switched_off") {
+                    tracing::trace!(name: "automatic_launch_saved_off", "automatic launch skipped after reading saved Off");
+                }
+                if refused.is_none() {
                     let launch = Launch::open(self.controls.clone(), Origin::Automatic, row)
                         .ok_or(LaunchError::Lost)?;
                     let ticket = LaunchTicket {
@@ -724,5 +746,56 @@ impl Skips {
         } else {
             self.refused_once.insert(agent);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::joined_controls::{Certainty, Effect};
+
+    #[tokio::test]
+    async fn aborting_a_retained_round_sender_preserves_unknown() {
+        let controls = Arc::new(Controls::new(std::time::Instant::now));
+        controls.step(|book, seen| book.activate(seen));
+        let launch = Arc::new(
+            Launch::open(controls.clone(), Origin::Owner, Row::Off).expect("owner launch log"),
+        );
+        let cancelled = CancellationToken::new();
+        let watching = Watching {
+            controls,
+            launch: Some(launch.clone()),
+            cancelled: cancelled.clone(),
+        };
+        let transitions = write::Writes::default();
+        let (recorded, evidence) = tokio::sync::oneshot::channel();
+        let request = launch.clone();
+        let receipt = transitions.start(async move {
+            let start = request.admit().expect("admit synthetic effect");
+            // Record the Book side of a committed effect without starting or
+            // writing anything. The integration proof covers a real claim.
+            start.settle(Effect::Committed {
+                run: "run_synthetic".into(),
+            });
+            start.end(false);
+            recorded.send(()).expect("reached receipt wait");
+            std::future::pending().await
+        });
+        tokio::time::timeout(Duration::from_secs(5), evidence)
+            .await
+            .expect("synthetic effect recorded in time")
+            .expect("effect before lost sender");
+        transitions.abort_all();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), answer_round(receipt, watching))
+                .await
+                .expect("lost reply returned in time"),
+            Err(LaunchError::Lost)
+        ));
+        assert!(cancelled.is_cancelled());
+        let sample = launch.release();
+        assert_eq!(sample.runs, ["run_synthetic"]);
+        assert_eq!(sample.certainty(Certainty::NotExecuted), Certainty::Unknown);
+        transitions.drain().await;
     }
 }
