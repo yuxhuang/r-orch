@@ -48,6 +48,184 @@ pub fn with_release_deadline<T>(deadline: tokio::time::Instant, release: impl Fn
 
 type Registry = Arc<Mutex<BTreeMap<u32, Weak<Control>>>>;
 
+/// Synthetic E723 P3 boundary counters for one invented fixture. Present only
+/// with `test-support`; never part of a normal or release build.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Default)]
+pub struct WorkChildObservation {
+    inner: Arc<WorkChildCounters>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+struct WorkChildCounters {
+    children: std::sync::atomic::AtomicU64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl WorkChildObservation {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(WorkChildCounters {
+                children: std::sync::atomic::AtomicU64::new(0),
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
+        }
+    }
+
+    /// Successful work-child creations at the actual child result, before the
+    /// bootstrap exchange and before any launch marker can run.
+    pub fn children(&self) -> u64 {
+        self.inner
+            .children
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the observation is still armed for its one fixture.
+    pub fn is_armed(&self) -> bool {
+        self.inner.armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop counting; the values remain readable for the fixture's records.
+    pub fn disarm(&self) {
+        self.inner
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn record_child(&self) {
+        if self.is_armed() {
+            self.inner
+                .children
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Armed held-route observations keyed by the held entry directory identity
+/// `(dev, ino)` of the invented workspace. One-shot per key.
+#[cfg(any(test, feature = "test-support"))]
+static HELD_WORK_CHILD_HOOKS: Mutex<Vec<((u64, u64), WorkChildObservation)>> =
+    Mutex::new(Vec::new());
+
+/// Key a directory path by its `(dev, ino)`, exactly what the held launch
+/// checks for the child's cwd. Absent path yields `None`.
+#[cfg(any(test, feature = "test-support"))]
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Arm the E723 P3 held-route work-child counter for the next held spawn into
+/// `entry_dir`. One-shot; the handle stays readable through teardown.
+/// Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn observe_held_work_children(entry_dir: &Path) -> WorkChildObservation {
+    let observation = WorkChildObservation::new();
+    if let Some(identity) = directory_identity(entry_dir) {
+        HELD_WORK_CHILD_HOOKS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((identity, observation.clone()));
+    }
+    observation
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn take_held_work_child_hook(identity: (u64, u64)) -> Option<WorkChildObservation> {
+    let mut hooks = HELD_WORK_CHILD_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let index = hooks.iter().position(|(key, _)| *key == identity)?;
+    Some(hooks.swap_remove(index).1)
+}
+
+/// Synthetic E723 P3 boundary counter for the ordinary (immediate) spawn
+/// route. Present only with `test-support`; never part of a normal or release
+/// build. One registry here counts successful `Command::spawn` results for an
+/// armed command, so an unintended fallback cannot evade the count.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Default)]
+pub struct OrdinaryWorkSpawnObservation {
+    inner: Arc<OrdinaryWorkSpawnCounters>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Default)]
+struct OrdinaryWorkSpawnCounters {
+    children: std::sync::atomic::AtomicU64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl OrdinaryWorkSpawnObservation {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(OrdinaryWorkSpawnCounters {
+                children: std::sync::atomic::AtomicU64::new(0),
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
+        }
+    }
+
+    /// Successful ordinary-route child creations for the armed command.
+    pub fn children(&self) -> u64 {
+        self.inner
+            .children
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the observation is still armed for its one fixture.
+    pub fn is_armed(&self) -> bool {
+        self.inner.armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop counting; the values remain readable for the fixture's records.
+    pub fn disarm(&self) {
+        self.inner
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn record_child(&self) {
+        if self.is_armed() {
+            self.inner
+                .children
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Armed ordinary-route observations keyed by the exact command string of the
+/// invented fake agent. One-shot per command. Lives beside the held registry
+/// so the reviewed isolation ledger row for this file covers both.
+#[cfg(any(test, feature = "test-support"))]
+static ORDINARY_WORK_SPAWN_HOOKS: Mutex<Vec<(String, OrdinaryWorkSpawnObservation)>> =
+    Mutex::new(Vec::new());
+
+/// Arm the E723 P3 ordinary-route work-child counter for the next `spawn_with`
+/// of the exact command `command`. One-shot; the handle stays readable through
+/// teardown. Test-support only.
+#[cfg(any(test, feature = "test-support"))]
+pub fn observe_ordinary_work_spawns(command: &str) -> OrdinaryWorkSpawnObservation {
+    let observation = OrdinaryWorkSpawnObservation::new();
+    ORDINARY_WORK_SPAWN_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push((command.to_string(), observation.clone()));
+    observation
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn take_ordinary_work_spawn_hook(command: &str) -> Option<OrdinaryWorkSpawnObservation> {
+    let mut hooks = ORDINARY_WORK_SPAWN_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let index = hooks.iter().position(|(hooked, _)| hooked == command)?;
+    Some(hooks.swap_remove(index).1)
+}
+
 /// Explicitly supplied installed image and launch budget. No PATH discovery or
 /// immediate-spawn fallback. This remains inactive until lifecycle assembly.
 pub struct LinuxHeldProcessManager {
@@ -1336,6 +1514,13 @@ impl LinuxHeldProcessManager {
                     }
                 };
                 let pid = child.id();
+                // E723 P3: the work child exists at the actual child result,
+                // before the bootstrap exchange and any launch marker. Count
+                // it for the armed invented workspace, if any.
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(observation) = take_held_work_child_hook(expected) {
+                    observation.record_child();
+                }
                 // The child exists. The record says so before any exchange with
                 // it, so a launch future that is gone still learns where the
                 // child's own proof will appear.
@@ -2570,6 +2755,25 @@ mod tests {
         SpawnAdmission, StdioMode,
     };
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn held_work_child_observation_is_one_shot_keyed_by_entry_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let armed = observe_held_work_children(temp.path());
+        assert!(armed.is_armed());
+        assert_eq!(armed.children(), 0);
+        let identity = directory_identity(temp.path()).unwrap();
+        assert_ne!(identity, directory_identity(other.path()).unwrap());
+        let taken = take_held_work_child_hook(identity).unwrap();
+        taken.record_child();
+        taken.record_child();
+        assert_eq!(armed.children(), 2);
+        assert!(take_held_work_child_hook(identity).is_none());
+        armed.disarm();
+        taken.record_child();
+        assert_eq!(armed.children(), 2);
+    }
 
     #[test]
     fn kernel_start_distinguishes_stat_read_errors() {

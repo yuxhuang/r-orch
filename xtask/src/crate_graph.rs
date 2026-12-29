@@ -104,7 +104,9 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[
     // The R39 barrier is dev-only and default-off, and stays out of production builds.
     ("orch-peer", &["orch-core", "orch-engine"]),
     // The verified-facts hook is used only by the daemon's SQLite tests.
-    ("orch-daemon", &["orch-infra"]),
+    // E723 P2/P3: the daemon's joined tests observe peer boundaries through
+    // the test-only peer feature; never a normal dependency.
+    ("orch-daemon", &["orch-infra", "orch-peer"]),
     (
         "orch-cli",
         &["orch-core", "orch-daemon", "orch-engine", "orch-infra"],
@@ -653,6 +655,7 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
             }
             let expected_features: &[&str] = match (*name, edge.kind.as_str(), edge.name.as_str()) {
                 ("orch-engine" | "orch-daemon", "dev", "orch-infra") => &["test-support"],
+                ("orch-daemon", "dev", "orch-peer") => &["test-support"],
                 ("orch-peer", "dev", "orch-engine") => &["r39-test-barrier"],
                 (_, "dev", "orch-core") => &["test-support"],
                 (_, "dev", "orch-daemon") => &["testing"],
@@ -730,6 +733,7 @@ const TEST_API_FEATURES: &[(&str, &str)] = &[
     ("orch-daemon", "testing"),
     ("orch-core", "test-support"),
     ("orch-infra", "test-support"),
+    ("orch-peer", "test-support"),
 ];
 
 /// Cargo's local aliases and dependency forwarding form a finite fixed point.
@@ -2534,6 +2538,7 @@ mod tests {
                         ("orch-engine" | "orch-daemon", "orch-infra") => {
                             vec!["test-support".into()]
                         }
+                        ("orch-daemon", "orch-peer") => vec!["test-support".into()],
                         ("orch-peer", "orch-engine") => vec!["r39-test-barrier".into()],
                         (_, "orch-core") => vec!["test-support".into()],
                         (_, "orch-daemon") => vec!["testing".into()],

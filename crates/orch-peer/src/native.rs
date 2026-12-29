@@ -11,6 +11,120 @@ use orch_infra::storage::remote::FileRemoteStore;
 
 use crate::{AbortOnDrop, Shutdown, link::LinkHub, transport::LinkContext};
 
+/// Synthetic E723 P2 boundary counters for one invented runtime, armed before
+/// startup and readable through teardown. Present only with `test-support`.
+///
+/// Counters never reset: one handle spans registration, preparation, start and
+/// the stop window the fixture observes. See [`NativePeerRuntime::observe_test_boundaries`].
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Default)]
+pub struct PeerBoundaryObservation {
+    inner: Arc<PeerBoundaryCounters>,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+struct PeerBoundaryCounters {
+    peer_starts: std::sync::atomic::AtomicU64,
+    accepted_submits: std::sync::atomic::AtomicU64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "test-support")]
+impl PeerBoundaryObservation {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(PeerBoundaryCounters {
+                armed: std::sync::atomic::AtomicBool::new(true),
+                ..Default::default()
+            }),
+        }
+    }
+
+    /// Actual `NativePeerRuntime::start` transitions observed, once each.
+    pub fn peer_starts(&self) -> u64 {
+        self.inner
+            .peer_starts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Successful insertions of the actual `Frame::Submit` into a link queue,
+    /// after the transport permit and the insertion, whether or not a receiver
+    /// ever consumed it.
+    pub fn accepted_submits(&self) -> u64 {
+        self.inner
+            .accepted_submits
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the observation is still armed for its one runtime.
+    pub fn is_armed(&self) -> bool {
+        self.inner.armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Stop counting; the values remain readable for the fixture's records.
+    pub fn disarm(&self) {
+        self.inner
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn record_start(&self) {
+        if self.is_armed() {
+            self.inner
+                .peer_starts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn record_accepted_submit(&self) {
+        if self.is_armed() {
+            self.inner
+                .accepted_submits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+/// Registered observations by the exact listener status path of an invented
+/// project. One-shot: consumed by the next `prepare_with_worker` for that path.
+#[cfg(feature = "test-support")]
+static PEER_BOUNDARY_HOOKS: std::sync::Mutex<Vec<(std::path::PathBuf, PeerBoundaryObservation)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Key the listener status path exactly as both sides construct it.
+#[cfg(feature = "test-support")]
+fn boundary_key(listener_status: &std::path::Path) -> std::path::PathBuf {
+    let joined = if listener_status.is_absolute() {
+        listener_status.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(listener_status))
+            .unwrap_or_else(|_| listener_status.to_path_buf())
+    };
+    let mut key = std::path::PathBuf::new();
+    for part in joined.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                key.pop();
+            }
+            other => key.push(other.as_os_str()),
+        }
+    }
+    key
+}
+
+#[cfg(feature = "test-support")]
+fn take_boundary_hook(listener_status: &std::path::Path) -> Option<PeerBoundaryObservation> {
+    let key = boundary_key(listener_status);
+    let mut hooks = PEER_BOUNDARY_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let index = hooks.iter().position(|(hooked, _)| *hooked == key)?;
+    Some(hooks.swap_remove(index).1)
+}
+
 /// Transport held by the native runtime through shutdown. Native inbound
 /// execution uses injected owner operations and existing peer metadata only;
 /// it never constructs FullEngine or a file execution/rehydration adapter.
@@ -32,9 +146,25 @@ pub struct NativePeerRuntime {
     listener_start: Option<tokio::sync::oneshot::Sender<PreparedListener>>,
     listener: Option<PreparedListener>,
     listen_addr: Option<std::net::SocketAddr>,
+    #[cfg(feature = "test-support")]
+    boundary: Option<PeerBoundaryObservation>,
 }
 
 impl NativePeerRuntime {
+    /// Arm the E723 P2 boundary counters for the next runtime prepared with
+    /// this exact `listener_status` path. One-shot; the handle is readable
+    /// through teardown. Test-support only: a normal or release build has no
+    /// registry and no counters.
+    #[cfg(feature = "test-support")]
+    pub fn observe_test_boundaries(listener_status: &std::path::Path) -> PeerBoundaryObservation {
+        let observation = PeerBoundaryObservation::new();
+        PEER_BOUNDARY_HOOKS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((boundary_key(listener_status), observation.clone()));
+        observation
+    }
+
     /// Install the issuer and the complete discovery set before any network
     /// task exists. Any invalid/duplicate row refuses the whole construction.
     /// No stream escapes on failure and no socket has been opened.
@@ -99,6 +229,8 @@ impl NativePeerRuntime {
             listener_start: None,
             listener: None,
             listen_addr: None,
+            #[cfg(feature = "test-support")]
+            boundary: None,
         })
     }
 
@@ -116,6 +248,16 @@ impl NativePeerRuntime {
     ) -> Result<Self> {
         let worker: Arc<dyn PeerWorker> = owner.clone();
         let mut runtime = Self::prepare(owner, issuer).await?;
+        #[cfg(feature = "test-support")]
+        {
+            // Bind before any fallible step can start the runtime: the armed
+            // registration is consumed for this exact invented project.
+            let boundary = take_boundary_hook(&listener_status);
+            if let Some(boundary) = &boundary {
+                runtime.hub.bind_test_boundary(boundary.clone());
+            }
+            runtime.boundary = boundary;
+        }
         worker.prepare().await?;
         // Retain cleanup as soon as worker preparation succeeds, including
         // cancellation or failure of the remaining metadata/bind preparation.
@@ -213,6 +355,12 @@ impl NativePeerRuntime {
                     self.ctx.clone(),
                     self.hub.clone(),
                 ))));
+            #[cfg(feature = "test-support")]
+            if let Some(boundary) = &self.boundary {
+                boundary.record_start();
+            }
+            // The hub's boundary is armed from prepare; start is the actual
+            // listener handoff and manager launch acknowledged above.
         }
     }
 
@@ -411,5 +559,37 @@ mod tests {
         assert_eq!(tokio::fs::read(&replacement.path).await.unwrap(), published);
         replacement.clear(addr).await.unwrap();
         assert!(!replacement.path.exists());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_observation_counts_starts_and_submits_and_disarms() {
+        let observation = PeerBoundaryObservation::new();
+        assert!(observation.is_armed());
+        assert_eq!(observation.peer_starts(), 0);
+        assert_eq!(observation.accepted_submits(), 0);
+        observation.record_start();
+        observation.record_accepted_submit();
+        assert_eq!(observation.peer_starts(), 1);
+        assert_eq!(observation.accepted_submits(), 1);
+        observation.disarm();
+        observation.record_start();
+        observation.record_accepted_submit();
+        assert_eq!(observation.peer_starts(), 1);
+        assert_eq!(observation.accepted_submits(), 1);
+        assert!(!observation.is_armed());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_registration_is_one_shot_and_isolated_by_listener_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let one = temp.path().join("one").join("_listener.json");
+        let two = temp.path().join("two").join("_listener.json");
+        let armed = NativePeerRuntime::observe_test_boundaries(&one);
+        assert_eq!(armed.peer_starts(), 0);
+        assert!(take_boundary_hook(&one).is_some());
+        assert!(take_boundary_hook(&one).is_none());
+        assert!(take_boundary_hook(&two).is_none());
     }
 }

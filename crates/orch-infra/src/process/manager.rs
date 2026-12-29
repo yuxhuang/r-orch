@@ -389,6 +389,11 @@ fn spawn_with(
             cmd.spawn()
         })
         .map_err(|source| spawn_error(command, source))?;
+    // E723 P3: a successful ordinary-route work child for the armed command.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    if let Some(observation) = super::held::take_ordinary_work_spawn_hook(command) {
+        observation.record_child();
+    }
     // A child with no pid is reported as `Failed to spawn process: <command>`;
     // here that case is the `Err` above, and
     // a successfully spawned child always has one until it is reaped.
@@ -617,6 +622,25 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use tokio::io::AsyncReadExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_work_spawn_observation_is_one_shot_and_keyed_by_command() {
+        let armed = crate::process::held::observe_ordinary_work_spawns("/synthetic/fake-agent");
+        assert!(armed.is_armed());
+        assert_eq!(armed.children(), 0);
+        assert!(crate::process::held::take_ordinary_work_spawn_hook("/synthetic/other").is_none());
+        let taken =
+            crate::process::held::take_ordinary_work_spawn_hook("/synthetic/fake-agent").unwrap();
+        taken.record_child();
+        assert_eq!(armed.children(), 1);
+        assert!(
+            crate::process::held::take_ordinary_work_spawn_hook("/synthetic/fake-agent").is_none()
+        );
+        armed.disarm();
+        taken.record_child();
+        assert_eq!(armed.children(), 1);
+    }
 
     fn spawn_options_in(cwd: impl AsRef<Path>) -> SpawnOptions {
         SpawnOptions {
