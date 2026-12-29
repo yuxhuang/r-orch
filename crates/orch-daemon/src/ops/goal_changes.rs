@@ -2,8 +2,7 @@
 //! assignee's `autonomous` flag go in one unit of work (1.0 wrote them apart
 //! and dropped the second failure). Turning the flag on starts nothing.
 //!
-//! `goal.status` to `paused`, and a forced `achieved`, cancel tasks and are
-//! outside this cut.
+//! A forced achievement retains the conflict when its cancellations commit.
 
 use std::future::Future;
 
@@ -13,7 +12,9 @@ use orch_core::store::attention::DiskSubject;
 use orch_core::store::{
     self, Caller, Entity, EntityKind, Filter, PageRequest, StoreError, UnitOfWork, WriteWork,
 };
-use orch_domain::{DomainError, Goal, GoalStatus, is_goal_terminal, is_terminal};
+use orch_domain::{
+    DomainError, Goal, GoalStatus, TaskStatus, can_transition, is_goal_terminal, is_terminal,
+};
 use orch_engine::NativeReadError;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::ids::NanoIdGenerator;
@@ -25,9 +26,62 @@ use orch_proto::v3::revision::{Revision, Versioned};
 
 use super::AdmittedChange;
 use crate::ops::authorization::work_admission;
-use crate::ops::protocol3::{Executed, refuse};
+use crate::ops::protocol3::{Executed, refuse, request_hash, store_error};
 
 impl AdmittedChange {
+    pub(in crate::ops::authorization) fn is_goal_pause(&self) -> bool {
+        matches!(&self.request.req, Request::GoalStatus(args) if args.status == GoalStatus::Paused)
+    }
+
+    pub(in crate::ops::authorization) async fn run_goal_pause<F>(
+        self,
+        pause: impl FnOnce(Caller, String, Option<store::Revision>, Option<(String, String)>) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<Result<(bool, Option<String>), DomainError>, NativeReadError>>,
+    {
+        let Request::GoalStatus(args) = &self.request.req else {
+            return Err(refuse("expected goal.status"));
+        };
+        let expected = self
+            .request
+            .expected_revision
+            .map(|revision| serde_json::from_value(revision.get().into()))
+            .transpose()
+            .map_err(|_| refuse("revision is out of range"))?;
+        let key = self
+            .request
+            .effective_key()
+            .map(|key| request_hash(&self.request).map(|hash| (key.as_str().to_owned(), hash)))
+            .transpose()?;
+        let goal = args.id.as_str().to_owned();
+        super::controls::settle_with_hint(self.request.req.name(), &self.cancelled, async {
+            match pause(self.caller, goal, expected, key).await {
+                Ok(Ok((true, text))) => Ok(Executed::Replayed(text)),
+                Ok(Ok((false, Some(text)))) => Ok(Executed::Applied(text)),
+                Ok(Ok((false, None))) => Err(ErrorBody::new(
+                    ErrorCode::General,
+                    "goal pause receipt lost",
+                    Execution::Unknown,
+                )),
+                Ok(Err(DomainError::Other(message))) => Err(ErrorBody::new(
+                    ErrorCode::Conflict,
+                    &message,
+                    Execution::NotExecuted,
+                )),
+                Ok(Err(error)) => Err(ErrorBody::from_domain(&error, Execution::NotExecuted)),
+                Err(NativeReadError::NotPermitted) => Err(crate::ops::authorization::refusal()),
+                Err(NativeReadError::Stopping) => Err(ErrorBody::new(
+                    ErrorCode::ShuttingDown,
+                    "daemon is stopping",
+                    Execution::NotExecuted,
+                )),
+                Err(NativeReadError::Store(error)) => Err(store_error(&error)),
+            }
+        })
+        .await
+    }
+
     /// Run one admitted goal change. A result of `None` leaves a request
     /// outside this cut: it opens no writer. `sample` is the daemon's disk
     /// measurement, asked only for the operation that adds work (R85).
@@ -62,19 +116,51 @@ impl AdmittedChange {
         };
         let expected = self.request.expected_revision;
         let now = iso_from_epoch_ms(self.now_ms);
+        self.run_goal_unit(write, move |unit| {
+            if let Some(shortage) = shortage {
+                return Err(shortage.into_store_error().into());
+            }
+            change.apply(unit, expected, now)
+        })
+        .await
+        .map(Some)
+    }
+
+    pub(in crate::ops::authorization) async fn run_forced_achievement<F>(
+        self,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
+        let Request::GoalStatus(args) = &self.request.req else {
+            return Err(refuse("expected goal.status"));
+        };
+        let id = args.id.as_str().to_owned();
+        let expected = self.request.expected_revision;
+        let now = iso_from_epoch_ms(self.now_ms);
+        self.run_goal_unit(write, move |unit| {
+            set_status(unit, &id, GoalStatus::Achieved, expected, now, true)
+        })
+        .await
+    }
+
+    async fn run_goal_unit<F>(
+        self,
+        write: impl FnOnce(Caller, WriteWork) -> F,
+        apply: impl FnOnce(&mut dyn UnitOfWork) -> Result<String, Refusal> + Send + 'static,
+    ) -> Result<Executed, ErrorBody>
+    where
+        F: Future<Output = Result<WriteAttempt, NativeReadError>>,
+    {
         let (refused, mut detail) = tokio::sync::oneshot::channel();
         let outcome = self
-            .run(write, move |unit| {
-                if let Some(shortage) = shortage {
-                    return Err(shortage.into_store_error());
-                }
-                match change.apply(unit, expected, now) {
-                    Ok(result) => Ok(result),
-                    Err(Refusal::Store(error)) => Err(error),
-                    Err(Refusal::Handler(error)) => {
-                        let _ = refused.send(error);
-                        Err(StoreError::Unrepresentable)
-                    }
+            .run(write, move |unit| match apply(unit) {
+                Ok(result) => Ok(result),
+                Err(Refusal::Store(error)) => Err(error),
+                Err(Refusal::Handler(error)) => {
+                    let _ = refused.send(error);
+                    Err(StoreError::Unrepresentable)
                 }
             })
             .await;
@@ -86,7 +172,7 @@ impl AdmittedChange {
             {
                 Err(detail.try_recv().unwrap_or(error))
             }
-            other => other.map(Some),
+            other => other,
         }
     }
 }
@@ -133,7 +219,7 @@ impl Change {
             Self::Create(args) => create(unit, args, now),
             Self::Update(args) => update(unit, args, expected, now),
             Self::Delete(id) => delete(unit, &id, expected),
-            Self::Status(id, status) => set_status(unit, &id, status, expected, now),
+            Self::Status(id, status) => set_status(unit, &id, status, expected, now, false),
         }
     }
 }
@@ -219,6 +305,7 @@ fn set_status(
     status: GoalStatus,
     expected: Option<Revision>,
     now: String,
+    force: bool,
 ) -> Result<String, Refusal> {
     let (mut goal, revision) = current(unit, id, expected)?;
     let old = goal.status;
@@ -229,7 +316,13 @@ fn set_status(
         .into());
     }
     if status == GoalStatus::Achieved {
-        achieved_guard(unit, id)?;
+        if force {
+            if let Some(conflict) = force_cancel(unit, id, &now)? {
+                return Ok(conflict);
+            }
+        } else {
+            achieved_guard(unit, id)?;
+        }
     }
     goal.status = status;
     goal.updated_at = Some(now);
@@ -273,9 +366,9 @@ fn current(
     Ok((goal, row.revision))
 }
 
-/// Every open task of the goal blocks `achieved`, except the autonomous ones,
-/// which are the means of achieving it.
-fn achieved_guard(unit: &dyn UnitOfWork, goal: &str) -> Result<(), Refusal> {
+/// Read every page before updating task rows. The autonomous tasks, which
+/// exist to achieve the goal, do not block either form of achievement.
+fn pending_tasks(unit: &dyn UnitOfWork, goal: &str) -> Result<Vec<store::Record>, StoreError> {
     let filter = Filter::Tasks {
         status: None,
         goal: Some(goal.into()),
@@ -285,27 +378,78 @@ fn achieved_guard(unit: &dyn UnitOfWork, goal: &str) -> Result<(), Refusal> {
     loop {
         let next = unit.list(&filter, &page)?;
         for row in next.items {
-            let Entity::Task(task) = row.entity else {
-                return Err(StoreError::Unrepresentable.into());
+            let Entity::Task(task) = &row.entity else {
+                return Err(StoreError::Unrepresentable);
             };
             if !is_terminal(task.status) && !task.is_autonomous() {
-                pending.push(format!("{} ({})", task.id, task.status));
+                pending.push(row);
             }
         }
         let Some(cursor) = next.next_cursor else {
-            break;
+            return Ok(pending);
         };
         page.cursor = Some(cursor);
+    }
+}
+
+fn achieved_guard(unit: &dyn UnitOfWork, goal: &str) -> Result<(), Refusal> {
+    let mut pending = Vec::new();
+    for row in pending_tasks(unit, goal)? {
+        let Entity::Task(task) = row.entity else {
+            return Err(StoreError::Unrepresentable.into());
+        };
+        pending.push(format!("{} ({})", task.id, task.status));
     }
     if pending.is_empty() {
         return Ok(());
     }
-    Err(DomainError::GoalHasPendingTasks {
+    Err(pending_error(goal, pending).into())
+}
+
+fn force_cancel(
+    unit: &mut dyn UnitOfWork,
+    goal: &str,
+    now: &str,
+) -> Result<Option<String>, StoreError> {
+    let mut running = Vec::new();
+    for row in pending_tasks(unit, goal)? {
+        let Entity::Task(mut task) = row.entity else {
+            return Err(StoreError::Unrepresentable);
+        };
+        if task.status == TaskStatus::InProgress {
+            running.push(format!("{} ({})", task.id, task.status));
+        } else if can_transition(task.status, TaskStatus::Cancelled)
+            && unit.get_lease(&task.id)?.is_none()
+        {
+            // A standing lease makes record-only cancellation ineligible.
+            // A normal leased task was already counted as in progress.
+            let id = task.id.clone();
+            task.status = TaskStatus::Cancelled;
+            task.updated_at = now.to_owned();
+            unit.update(Entity::Task(task), row.revision)?;
+            unit.delete_retry(&id)?;
+        }
+    }
+    if running.is_empty() {
+        return Ok(None);
+    }
+    // Keep the complete wire message even when serializing it as JSON would
+    // exceed the key's retention limit. Success receipts are versioned objects.
+    const {
+        assert!(
+            orch_proto::error::MAX_ERROR_MESSAGE_BYTES <= store::request_keys::MAX_RESULT_BYTES
+        );
+    }
+    let conflict = ErrorBody::from_domain(&pending_error(goal, running), Execution::Completed);
+    Ok(Some(conflict.message.as_str().to_owned()))
+}
+
+fn pending_error(goal: &str, pending: Vec<String>) -> DomainError {
+    DomainError::GoalHasPendingTasks {
         id: goal.to_owned(),
         count: pending.len(),
         summary: pending.join(", "),
     }
-    .into())
 }
 
 fn assignee_of(goal: &Goal) -> Option<&str> {

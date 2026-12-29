@@ -673,6 +673,26 @@ impl StartReceipt {
     }
 }
 
+/// The joined reply of one pause outcome; the flag tells a replay.
+fn joined_answer(outcome: pause::Outcome) -> Result<pause::JoinedAnswer, crate::NativeReadError> {
+    use orch_domain::DomainError;
+
+    Ok(match outcome {
+        pause::Outcome::Applied(text) => Ok((false, Some(text))),
+        pause::Outcome::Replayed(text) => Ok((true, text)),
+        pause::Outcome::KeyConflict => Err(DomainError::Other(
+            "this request key was used with a different request".into(),
+        )),
+        pause::Outcome::CannotPause(old) => Err(DomainError::InvalidArguments(format!(
+            "Cannot transition goal from '{old}' to 'paused'"
+        ))),
+        pause::Outcome::ActiveExecution => Err(DomainError::Other(
+            "goal pause cannot verify a child task's execution".into(),
+        )),
+        _ => return Err(StoreError::Unrepresentable.into()),
+    })
+}
+
 impl Lifecycle {
     #[allow(
         clippy::too_many_arguments,
@@ -940,22 +960,73 @@ impl Lifecycle {
         &self,
         request: pause::Request,
     ) -> Result<pause::Outcome, cancel::Error> {
-        let gate = match self.inner.admit_transition().await {
-            Ok(Ok(gate)) => gate,
-            Ok(Err(_)) => return Ok(pause::Outcome::RecoveryPending),
-            Err(error) => return Err(cancel::Error::Admission(error.into())),
+        let Some(hold) = self.hold_pause().await? else {
+            return Ok(pause::Outcome::RecoveryPending);
         };
-        let releasing = self.inner.hold_release().await?;
         Ok(self
             .pause
             .apply_owned(
-                (gate, releasing),
+                hold,
                 request,
                 self.inner.retained_runs(),
                 self.inner.pause_retirement(),
             )
             .await?)
     }
+
+    async fn hold_pause(&self) -> Result<Option<impl Send + 'static>, cancel::Error> {
+        let gate = match self.inner.admit_transition().await {
+            Ok(Ok(gate)) => gate,
+            Ok(Err(_)) => return Ok(None),
+            Err(error) => return Err(cancel::Error::Admission(error.into())),
+        };
+        let releasing = self.inner.hold_release().await?;
+        Ok(Some((gate, releasing)))
+    }
+
+    /// The same R38 pause with the joined owner's authenticated request and
+    /// optional revision and canonical key. A false replay flag is applied.
+    /// A stored reply is answered before the barrier, as a cancel's is: the
+    /// barrier recovers nothing for a caller that lost a committed pause's
+    /// answer, and a fresh pause waits for recovery as before.
+    pub(crate) async fn pause_joined_goal(
+        &self,
+        caller: Caller,
+        goal: String,
+        expected: Option<orch_core::store::Revision>,
+        key: Option<(String, String)>,
+    ) -> Result<super::pause::JoinedAnswer, crate::NativeReadError> {
+        let order = pause::Order::joined(caller, goal, expected, key);
+        if let Some(outcome) = self.pause.answered(&order).await? {
+            return joined_answer(outcome);
+        }
+        let Some(hold) = self
+            .hold_pause()
+            .await
+            .map_err(|_| crate::NativeReadError::Stopping)?
+        else {
+            return Ok(Err(orch_domain::DomainError::Other(
+                "goal pause is waiting for recovery".into(),
+            )));
+        };
+        let result = self
+            .pause
+            .apply_order_owned(
+                hold,
+                order,
+                self.inner.retained_runs(),
+                self.inner.pause_retirement(),
+            )
+            .await;
+        Ok(match result {
+            Ok(outcome) => joined_answer(outcome)?,
+            Err(StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::GoalNotFound(id),
+            ))) => Err(orch_domain::DomainError::GoalNotFound(id)),
+            Err(error) => return Err(error.into()),
+        })
+    }
+
     pub(crate) async fn switch_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.switch_gate().await
     }

@@ -353,6 +353,38 @@ impl JoinedRequestHandle {
         }
     }
 
+    /// Start one R38 pause under the request gate. A lost answer leaves the
+    /// transition in the owner's drain ledger and has unknown execution. A
+    /// stored reply is answered before the lifecycle's barrier can refuse it.
+    pub fn pause_goal(
+        &self,
+        caller: Caller,
+        goal: String,
+        expected: Option<orch_core::store::Revision>,
+        key: Option<(String, String)>,
+    ) -> impl Future<
+        Output = Result<crate::orchestrator::lifecycle_v2::pause::JoinedAnswer, NativeReadError>,
+    > + Send
+    + 'static {
+        let receipt = self
+            .owner
+            .lend(|runtime| {
+                if !matches!(caller.principal, orch_core::store::Principal::Owner { .. }) {
+                    return Err(NativeReadError::NotPermitted);
+                }
+                runtime.admit_request(caller, |owner, caller| {
+                    let lifecycle = owner.lifecycle.clone();
+                    owner.transitions.start(async move {
+                        lifecycle
+                            .pause_joined_goal(caller, goal, expected, key)
+                            .await
+                    })
+                })
+            })
+            .and_then(|started| started);
+        write::settle(receipt, "goal pause receipt lost")
+    }
+
     /// Sweep expired context. An outer error precedes submission; an inner one
     /// means some changes may have committed.
     pub fn expire_context(

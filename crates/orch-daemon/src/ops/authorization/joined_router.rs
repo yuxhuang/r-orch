@@ -420,6 +420,15 @@ pub(super) trait Runtime: Sync {
         caller: Caller,
         work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static;
+    fn pause_goal(
+        &self,
+        _caller: Caller,
+        _goal: String,
+        _expected: Option<orch_core::store::Revision>,
+        _key: Option<(String, String)>,
+    ) -> impl Future<Output = goal_transitions::PauseReply> + Send + 'static {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
     fn cancel_task(
         &self,
         caller: Caller,
@@ -988,7 +997,7 @@ impl<'a> Call<'a> {
                 return Box::pin(peers::stop_agent(admit()?, runtime)).await;
             }
             Change::GoalTransition => {
-                Box::pin(goal_transitions::run(admit()?, runtime, host)).await
+                Box::pin(goal_transitions::run(admit()?, runtime, self.boundary)).await
             }
             Change::TaskDefinitionTransfer => {
                 Box::pin(definition_transfers::apply_task(admit()?, runtime, host)).await
