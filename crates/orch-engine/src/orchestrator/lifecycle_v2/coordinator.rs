@@ -2,7 +2,10 @@
 //! the daemon owns admission, native supervision and finish through shutdown.
 #![allow(dead_code, reason = "T12 acceptance and T24 activation remain held")]
 use super::{
-    assembly::admission::{DiskAdmission, Held, Refusal as Floor},
+    assembly::{
+        Began,
+        admission::{DiskAdmission, Held, Refusal as Floor},
+    },
     finish::{
         collector::Collector,
         owner::{Disposition, Failure as FinishFailure, Handoff, Owner, Report as FinishReport},
@@ -1133,15 +1136,25 @@ impl Continuations {
                     Some(joined_controls::Refusal::OwnershipLost)
                 } else if seen.t0().is_some() {
                     Some(joined_controls::Refusal::ShuttingDown)
-                } else if origin == Origin::Automatic && !sample.dispatch_on {
-                    Some(joined_controls::Refusal::SwitchedOff)
                 } else {
-                    None
+                    match origin {
+                        Origin::Automatic if !sample.dispatch_on => {
+                            Some(joined_controls::Refusal::SwitchedOff)
+                        }
+                        Origin::Batch(id) if !book.batch_is_active(id) => {
+                            Some(joined_controls::Refusal::Interrupted)
+                        }
+                        _ => None,
+                    }
                 }
             });
         }
-        let switch = self.switch.get()?;
-        saved_off::refusal(&switch.load().await, origin)
+        match self.switch.get() {
+            Some(switch) => saved_off::refusal(&switch.load().await, origin),
+            None => {
+                matches!(origin, Origin::Batch(_)).then_some(joined_controls::Refusal::Interrupted)
+            }
+        }
     }
 
     /// No claim starts while this holds. R37 and R38 are not claims.
@@ -1453,7 +1466,7 @@ impl Runtime {
         if caller.project != self.deps.caller.project {
             return Err(StoreError::StaleEpoch.into());
         }
-        self.dispatch_as(request, None, Origin::Owner).await
+        self.dispatch_as(request, None, Origin::Owner, None).await
     }
 
     /// [`Self::dispatch`] under the start controls of one launch request.
@@ -1464,7 +1477,18 @@ impl Runtime {
         launch: Option<Arc<Launch>>,
     ) -> Result<Job> {
         let origin = launch.as_deref().map_or(Origin::Automatic, Launch::origin);
-        self.dispatch_as(request, launch, origin).await
+        self.dispatch_as(request, launch, origin, None).await
+    }
+
+    pub(super) async fn start_controlled(
+        &self,
+        request: Dispatch,
+        launch: Arc<Launch>,
+        began: oneshot::Sender<Began>,
+    ) -> Result<Job> {
+        let origin = launch.origin();
+        self.dispatch_as(request, Some(launch), origin, Some(began))
+            .await
     }
 
     async fn dispatch_as(
@@ -1472,6 +1496,7 @@ impl Runtime {
         request: Dispatch,
         launch: Option<Arc<Launch>>,
         origin: Origin,
+        mut began: Option<oneshot::Sender<Began>>,
     ) -> Result<Job> {
         #[cfg(test)]
         if let Some(command) = self
@@ -1502,7 +1527,9 @@ impl Runtime {
                 }
             }
             let (send, response) = oneshot::channel();
-            let _ = send.send(Arc::new(Ok(Outcome::Replay(receipt))));
+            let result = Arc::new(Ok(Outcome::Replay(receipt)));
+            report_unreleased(began, &result);
+            let _ = send.send(result);
             return Ok(Job {
                 response,
                 #[cfg(test)]
@@ -1584,6 +1611,7 @@ impl Runtime {
                 control.clone(),
                 authority,
                 continuations.clone(),
+                &mut began,
             );
             #[cfg(test)]
             let execution =
@@ -1610,6 +1638,7 @@ impl Runtime {
                 control.release_reap_admission();
             }
             let result = Arc::new(result);
+            report_unreleased(began, &result);
             let _ = send.send(result.clone());
             Joined::Run {
                 task: id,
@@ -2263,6 +2292,17 @@ mod new_start_tests {
     }
 }
 
+/// A worker that did not send Released still owes its start decision.
+fn report_unreleased(began: Option<oneshot::Sender<Began>>, result: &Completion) {
+    if let Some(began) = began {
+        let decision = match result.as_ref() {
+            Ok(Outcome::Replay(run)) => Began::Replayed { run: run.clone() },
+            _ => Began::Ended(super::assembly::Completion(result.clone())),
+        };
+        let _ = began.send(decision);
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the admitted start's own state, handed to its job"
@@ -2276,6 +2316,7 @@ async fn execute(
     control: Arc<Control>,
     authority: Option<Arc<crate::container::restart_authority::Authority>>,
     continuations: Arc<Continuations>,
+    began: &mut Option<oneshot::Sender<Began>>,
 ) -> Result<Outcome> {
     let token = control.token.clone();
     let controls = control.gate.get().cloned();
@@ -2332,7 +2373,10 @@ async fn execute(
     // switch. It is read under the claim gate, held from here through the
     // claim's commit, so a save made under that gate cannot fall in between.
     // A refusal is a start not made: nothing is written and no retry is spent.
-    if continuations.switch.get().is_some() || continuations.switch_controls.get().is_some() {
+    if continuations.switch.get().is_some()
+        || continuations.switch_controls.get().is_some()
+        || matches!(origin, Origin::Batch(_))
+    {
         let refusal = if deps.admission.is_closed() {
             Some(joined_controls::Refusal::ShuttingDown)
         } else {
@@ -2622,6 +2666,13 @@ async fn execute(
         Ok(AdapterLifecycleOutcome::Released(started)) => {
             if let Some(controls) = &controls {
                 controls.end(false);
+            }
+            // The child is released and its start seat has settled. The
+            // lifecycle still owns supervision and the finish.
+            if let Some(began) = began.take() {
+                let _ = began.send(Began::Released {
+                    run: started.lease.run.clone(),
+                });
             }
             started
         }
