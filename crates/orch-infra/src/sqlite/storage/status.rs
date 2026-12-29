@@ -14,6 +14,7 @@ use crate::sqlite::{
 };
 
 mod records;
+pub(super) use records::import as import_record;
 #[cfg(test)]
 mod tests;
 

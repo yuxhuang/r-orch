@@ -45,6 +45,27 @@ fn accounted(
     (result, settlement.map(|settlement| settlement.accounting))
 }
 
+#[derive(Clone, Copy)]
+struct CommitPolicy {
+    sync: bool,
+    retry_busy: bool,
+}
+
+impl CommitPolicy {
+    const ORDINARY: Self = Self {
+        sync: false,
+        retry_busy: true,
+    };
+    const SYNCED: Self = Self {
+        sync: true,
+        retry_busy: true,
+    };
+    const SYNCED_ONCE: Self = Self {
+        sync: true,
+        retry_busy: false,
+    };
+}
+
 impl SqliteStorage {
     pub(super) async fn daemon_write(
         &self,
@@ -54,7 +75,7 @@ impl SqliteStorage {
         evidence: Arc<dyn Evidence>,
     ) -> (store::Result<()>, Option<WriteAccounting>) {
         accounted(
-            self.spawn_daemon_write(caller, lane, work, evidence, false, None)
+            self.spawn_daemon_write(caller, lane, work, evidence, CommitPolicy::ORDINARY, None)
                 .await,
         )
     }
@@ -83,8 +104,28 @@ impl SqliteStorage {
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
     ) -> (store::Result<()>, Option<Settlement>) {
-        self.spawn_daemon_write(caller, lane, work, evidence, true, None)
+        self.spawn_daemon_write(caller, lane, work, evidence, CommitPolicy::SYNCED, None)
             .await
+    }
+
+    /// `daemon_write_settled`, refusing a retryable `SQLITE_BUSY` on `COMMIT`
+    /// instead of waiting and retrying with a stale pre-commit observation.
+    pub(super) async fn daemon_write_settled_once(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: UnitWork,
+        evidence: Arc<dyn Evidence>,
+    ) -> (store::Result<()>, Option<Settlement>) {
+        self.spawn_daemon_write(
+            caller,
+            lane,
+            work,
+            evidence,
+            CommitPolicy::SYNCED_ONCE,
+            None,
+        )
+        .await
     }
 
     pub(super) async fn daemon_prune_batch(
@@ -96,8 +137,15 @@ impl SqliteStorage {
     ) -> (store::Result<()>, Option<WriteAccounting>) {
         let lane = store::Lane::Maintenance;
         accounted(
-            self.spawn_daemon_write(caller, lane, work, evidence, false, Some(pass))
-                .await,
+            self.spawn_daemon_write(
+                caller,
+                lane,
+                work,
+                evidence,
+                CommitPolicy::ORDINARY,
+                Some(pass),
+            )
+            .await,
         )
     }
 
@@ -107,7 +155,7 @@ impl SqliteStorage {
         lane: store::Lane,
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
-        sync_commit: bool,
+        commit: CommitPolicy,
         prune: Option<Arc<PruneLease>>,
     ) -> (store::Result<()>, Option<Settlement>) {
         let storage = self.clone();
@@ -115,7 +163,7 @@ impl SqliteStorage {
         // retained token and, for prune, the pass registration.
         let operation = tokio::spawn(async move {
             storage
-                .daemon_operation(caller, lane, work, evidence, sync_commit, prune)
+                .daemon_operation(caller, lane, work, evidence, commit, prune)
                 .await
         });
         #[cfg(test)]
@@ -135,7 +183,7 @@ impl SqliteStorage {
         lane: store::Lane,
         work: UnitWork,
         evidence: Arc<dyn Evidence>,
-        sync_commit: bool,
+        commit: CommitPolicy,
         prune: Option<Arc<PruneLease>>,
     ) -> (store::Result<()>, Option<Settlement>) {
         let mut attempted = None;
@@ -145,7 +193,8 @@ impl SqliteStorage {
             prune,
             armed: true,
         };
-        guard.write.episode.sync_commit = sync_commit;
+        guard.write.episode.sync_commit = commit.sync;
+        guard.write.episode.no_commit_retry = !commit.retry_busy;
         let answer = AssertUnwindSafe(self.run_daemon_operation(
             &mut guard.write,
             &caller,
