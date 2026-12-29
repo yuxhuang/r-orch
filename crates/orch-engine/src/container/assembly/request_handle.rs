@@ -14,9 +14,9 @@ use std::future::Future;
 use std::ops::ControlFlow;
 
 use super::{
-    ActiveClaim, Arc, AttachmentRead, Caller, CancelTask, NativeReadError, NativeRuntime,
-    OwnedSemaphorePermit, Page, PageRequest, ReadSnapshot, Record, RequestOwner, SnapshotWork,
-    TaskCancelled, WriteAttempt, WriteWork, write,
+    ActiveClaim, Arc, AttachmentRead, Caller, CancelTask, NativeReadError, OwnedSemaphorePermit,
+    Page, PageRequest, ReadSnapshot, Record, RequestOwner, SnapshotWork, TaskCancelled,
+    WriteAttempt, WriteWork, write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -41,19 +41,6 @@ impl JoinedRequestHandle {
         Self { owner }
     }
 
-    /// Run `begin` on a runtime view that shares the upgraded owner, under the
-    /// gate's handoff permit. The view and the owner are dropped before this
-    /// returns, so `begin` may only start work and return what it owns.
-    fn lend<T>(&self, begin: impl FnOnce(&NativeRuntime) -> T) -> Result<T, NativeReadError> {
-        self.owner.admit_owner(|owner| {
-            let view = NativeRuntime {
-                inner: Arc::clone(owner),
-                retained_drain: Default::default(),
-            };
-            begin(&view)
-        })
-    }
-
     pub fn read<T, W>(
         &self,
         caller: Caller,
@@ -63,11 +50,11 @@ impl JoinedRequestHandle {
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
     {
-        detached(self.lend(|runtime| runtime.read(caller, work)))
+        detached(self.owner.lend(|runtime| runtime.read(caller, work)))
     }
 
     /// [`Self::read`] for the bootstrap snapshot, answered only after its own
-    /// reader has retired it. See [`NativeRuntime::read_retired`].
+    /// reader has retired it.
     pub fn read_retired<T, W>(
         &self,
         caller: Caller,
@@ -77,7 +64,10 @@ impl JoinedRequestHandle {
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
     {
-        detached(self.lend(|runtime| runtime.read_retired(caller, work)))
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_retired(caller, work)),
+        )
     }
 
     pub fn read_active<T, W>(
@@ -91,7 +81,7 @@ impl JoinedRequestHandle {
             + Send
             + 'static,
     {
-        detached(self.lend(|runtime| runtime.read_active(caller, work)))
+        detached(self.owner.lend(|runtime| runtime.read_active(caller, work)))
     }
 
     pub fn read_team_page<T, P>(
@@ -104,7 +94,10 @@ impl JoinedRequestHandle {
         T: Send + 'static,
         P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
     {
-        detached(self.lend(|runtime| runtime.read_team_page(caller, page, prepare)))
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_team_page(caller, page, prepare)),
+        )
     }
 
     pub fn read_event_array(
@@ -114,7 +107,10 @@ impl JoinedRequestHandle {
         last: Option<u32>,
         max_bytes: usize,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
-        detached(self.lend(|runtime| runtime.read_event_array(caller, run, last, max_bytes)))
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_event_array(caller, run, last, max_bytes)),
+        )
     }
 
     pub fn read_attachment(
@@ -126,25 +122,29 @@ impl JoinedRequestHandle {
         Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
     > + Send
     + 'static {
-        detached(self.lend(|runtime| runtime.read_attachment(caller, task, name)))
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_attachment(caller, task, name)),
+        )
     }
 
     pub fn saved_dispatch(
         &self,
         caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
-        detached(self.lend(|runtime| runtime.saved_dispatch(&caller)))
+        detached(self.owner.lend(|runtime| runtime.saved_dispatch(&caller)))
     }
 
     pub fn admit_health_read(&self, caller: &Caller) -> Result<(), NativeReadError> {
-        self.lend(|runtime| runtime.admit_health_read(caller))?
+        self.owner
+            .lend(|runtime| runtime.admit_health_read(caller))?
     }
 
     pub fn health(
         &self,
         caller: Caller,
     ) -> impl Future<Output = Result<serde_json::Value, NativeReadError>> + Send + 'static {
-        let sample = self.lend(|runtime| runtime.health(&caller));
+        let sample = self.owner.lend(|runtime| runtime.health(&caller));
         async move { Ok(sample?.await?.report()) }
     }
 
@@ -157,6 +157,7 @@ impl JoinedRequestHandle {
         work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
         let receipt = self
+            .owner
             .lend(|runtime| runtime.begin_write(caller, work))
             .and_then(|r| r);
         write::settle(receipt, "native write receipt lost")
@@ -169,6 +170,7 @@ impl JoinedRequestHandle {
         work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
         let receipt = self
+            .owner
             .lend(|runtime| runtime.begin_stop_agent(caller, agent, work))
             .and_then(|r| r);
         write::settle(receipt, "agent stop receipt lost")
@@ -181,6 +183,7 @@ impl JoinedRequestHandle {
     ) -> impl Future<Output = Result<TaskCancelled, NativeReadError>> + Send + 'static {
         let written = Arc::default();
         let receipt = self
+            .owner
             .lend(|runtime| runtime.begin_cancel_task(caller, request, Arc::clone(&written)))
             .and_then(|r| r);
         async move {
@@ -208,6 +211,7 @@ impl JoinedRequestHandle {
     ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static
     {
         let receipt = self
+            .owner
             .lend(|runtime| {
                 runtime.admit_request(caller, |owner, caller| owner.begin_expiry(caller, now))
             })

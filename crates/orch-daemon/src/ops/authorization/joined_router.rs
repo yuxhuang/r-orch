@@ -73,6 +73,31 @@ enum Change {
     ExpireContext,
 }
 
+impl Route {
+    /// Whether the route only reads: it changes no state and starts no work.
+    fn is_read(self) -> bool {
+        !matches!(
+            self,
+            Route::Change(_) | Route::SessionControl | Route::DispatchSet | Route::Stop
+        )
+    }
+}
+
+/// A failed joined read ran nothing. Whatever the 1.0 read handlers answer in
+/// that case, or whatever a lost receipt or a failed host read maps to, the
+/// reply keeps its code, text and hint and is `NotExecuted`.
+fn read_not_executed(
+    route: Route,
+    reply: Result<ReadReply, ErrorBody>,
+) -> Result<ReadReply, ErrorBody> {
+    reply.map_err(|mut error| {
+        if route.is_read() {
+            error.execution = Execution::NotExecuted;
+        }
+        error
+    })
+}
+
 // This match is deliberately exhaustive over the wire catalogue. Unsupported
 // operations must be named here, including ones that currently use file state.
 fn route(request: &Request) -> Result<Route, &'static str> {
@@ -559,7 +584,7 @@ impl Call<'_> {
                 )
             }
         };
-        reply.map(Reply::Read)
+        read_not_executed(route, reply).map(Reply::Read)
     }
 
     async fn change(

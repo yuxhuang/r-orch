@@ -213,9 +213,19 @@ fn joined_router_prepares_the_flag_used_by_request_cancel() {
 #[derive(Default)]
 struct Refusing {
     calls: Mutex<Vec<&'static str>>,
+    /// The failure a read answers with, when it is not a refusal to start: an
+    /// answer lost after the runtime admitted the work.
+    failure: Option<fn() -> NativeReadError>,
 }
 
 impl Refusing {
+    fn failing(failure: fn() -> NativeReadError) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::default()
+        }
+    }
+
     fn note(&self, call: &'static str) {
         self.calls
             .lock()
@@ -235,7 +245,10 @@ impl Refusing {
         call: &'static str,
     ) -> std::future::Ready<Result<T, NativeReadError>> {
         self.note(call);
-        std::future::ready(Err(NativeReadError::Stopping))
+        let error = self
+            .failure
+            .map_or(NativeReadError::Stopping, |failure| failure());
+        std::future::ready(Err(error))
     }
 }
 
@@ -467,5 +480,88 @@ async fn joined_router_answers_not_executed_for_each_read_a_stopping_runtime_ref
             .expect_err("a stopping runtime gives no read");
         assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
         assert_eq!(refusing.calls(), [seam], "{operation}");
+    }
+}
+
+/// What the engine answers when the retirement receipt of an admitted read is
+/// lost: an uncategorised store failure, which no joined read handler maps to
+/// `NotExecuted` by itself.
+fn lost_receipt() -> NativeReadError {
+    NativeReadError::Store(StoreError::Backend(orch_core::Error::other(
+        "snapshot retirement unanswered",
+    )))
+}
+
+type Failure = fn() -> NativeReadError;
+
+/// A categorised store failure, which carries a hint.
+fn unavailable_store() -> NativeReadError {
+    NativeReadError::Store(StoreError::Backend(orch_core::Error::other(
+        "storage_unavailable: the invented pool is closed",
+    )))
+}
+
+#[tokio::test]
+async fn joined_router_answers_not_executed_for_a_read_that_failed_after_admission() {
+    let cases: [(Failure, ErrorCode, Option<&str>); 2] = [
+        (lost_receipt, ErrorCode::General, None),
+        (
+            unavailable_store,
+            ErrorCode::StorageUnavailable,
+            Some("restart the daemon"),
+        ),
+    ];
+    for (failure, code, hint) in cases {
+        for (operation, seam) in [
+            ("task.list", "read"),
+            ("team.list", "team_page"),
+            ("ui.bootstrap", "read_retired"),
+        ] {
+            let refusing = Refusing::failing(failure);
+            let error = run_refused(&refusing, operation, "{}")
+                .await
+                .expect_err("a read that failed after admission gives no reply");
+            assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
+            // The code, the text and the hint are those of the shared classifier.
+            assert_eq!(error.code, code, "{operation}");
+            assert_eq!(
+                error.hint.as_ref().map(|hint| hint.as_str()),
+                hint,
+                "{operation}"
+            );
+            // Nothing after the failed read ran: neither the saved switch nor
+            // the host preferences were read.
+            assert_eq!(refusing.calls(), [seam], "{operation}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_host_read_of_a_read_route_keeps_its_text_and_is_not_executed() {
+    let failed = crate::ops::service_error(orch_core::Error::other("no host preferences"));
+    assert_eq!(failed.execution, Execution::Unknown);
+    let expected = ErrorBody {
+        execution: Execution::NotExecuted,
+        ..failed.clone()
+    };
+    for route in [
+        Route::Bootstrap,
+        Route::DaemonStatus,
+        Route::Read,
+        Route::Status,
+    ] {
+        let error =
+            read_not_executed(route, Err(failed.clone())).expect_err("a failed read stays failed");
+        assert_eq!(error, expected, "{route:?}");
+    }
+    // A control or a change keeps the certainty it was given.
+    for route in [
+        Route::DispatchSet,
+        Route::Stop,
+        Route::Change(Change::Context),
+    ] {
+        let error = read_not_executed(route, Err(failed.clone()))
+            .expect_err("a failed control stays failed");
+        assert_eq!(error, failed, "{route:?}");
     }
 }

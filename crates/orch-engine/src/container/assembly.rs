@@ -292,6 +292,22 @@ impl RequestOwner {
         }
         Ok(begin(&owner))
     }
+
+    /// Run `begin` on a runtime view that shares the upgraded owner, under the
+    /// gate's handoff permit. The view and the owner are dropped before this
+    /// returns, so `begin` may only start work and return what it owns.
+    fn lend<T>(
+        &self,
+        begin: impl FnOnce(&NativeRuntime) -> T,
+    ) -> std::result::Result<T, NativeReadError> {
+        self.admit_owner(|owner| {
+            let view = NativeRuntime {
+                inner: Arc::clone(owner),
+                retained_drain: Default::default(),
+            };
+            begin(&view)
+        })
+    }
 }
 
 /// The lifecycle's launch admissions. A seal closes it to new starts while the

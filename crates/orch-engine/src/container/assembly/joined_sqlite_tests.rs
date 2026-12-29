@@ -396,11 +396,13 @@ async fn lifecycle(step: &Steps) {
 /// agent seeded, and the folder it holds.
 async fn served() -> (tempfile::TempDir, PathBuf, NativeRuntime) {
     let root = fixture_root();
-    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+    std::fs::create_dir(root.path().join(".orchestry"))
+        .expect("the invented project folder is created");
     let path = root.path().join("data");
     let mut first = holder();
     first.started_at = FIRST.into();
-    let data = Arc::new(DataDir::acquire(&path, &first).unwrap());
+    let data =
+        Arc::new(DataDir::acquire(&path, &first).expect("the invented data folder is acquired"));
     let runtime = start(root.path(), data).await;
     seed(&runtime).await;
     (root, path, runtime)
@@ -431,7 +433,7 @@ fn found<'s>(snapshot: &'s dyn ReadSnapshot) -> SnapshotWork<'s, bool> {
         snapshot
             .get(EntityKind::Task, TASK)
             .await
-            .unwrap()
+            .expect("the seeded task is read")
             .is_some()
     })
 }
@@ -465,22 +467,43 @@ async fn sealed_handle() {
 
     // The running owner serves each family of operation through the handle.
     let untouched = handled_rows(&runtime).await;
-    assert!(handle.read(caller(), found).await.unwrap());
-    assert!(handle.read_retired(caller(), found).await.unwrap());
+    assert!(
+        handle
+            .read(caller(), found)
+            .await
+            .expect("the running owner serves a read")
+    );
+    assert!(
+        handle
+            .read_retired(caller(), found)
+            .await
+            .expect("the running owner serves a retired read")
+    );
     assert!(
         handle
             .read_active(caller(), |snapshot, _claims| found(snapshot))
             .await
-            .unwrap()
+            .expect("the running owner serves an active read")
     );
-    assert_eq!(handle.saved_dispatch(caller()).await.unwrap(), None);
-    handle.admit_health_read(&caller()).unwrap();
-    handle.health(caller()).await.unwrap();
+    assert_eq!(
+        handle
+            .saved_dispatch(caller())
+            .await
+            .expect("the running owner answers the saved switch"),
+        None
+    );
+    handle
+        .admit_health_read(&caller())
+        .expect("the running owner admits a health read");
+    handle
+        .health(caller())
+        .await
+        .expect("the running owner answers health");
     let written = handle
         .write(caller(), creating("tsk_handle01", &ran))
         .await
-        .unwrap();
-    written.result.unwrap();
+        .expect("the running owner accepts the control write");
+    written.result.expect("the control write commits");
     assert!(ran.swap(false, Ordering::SeqCst), "the control write ran");
     // The comparison below is not vacuous: a row written through storage shows.
     let changed = handled_rows(&runtime).await;
@@ -599,7 +622,10 @@ async fn stale_handle() {
         "a stopped owner's read",
     );
     let storage = runtime.inner.storage.clone();
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the stopped owner's storage closes");
 
     // The handle is still alive, and the folder is free again at once.
     let data = release_and_retake(runtime, storage, &path, NEXT);
@@ -619,7 +645,10 @@ async fn stale_handle() {
     );
     stop_owner(&runtime).await;
     let storage = runtime.inner.storage.clone();
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the stopped owner's storage closes");
     drop(release_and_retake(runtime, storage, &path, FIRST));
 }
 
@@ -643,7 +672,7 @@ async fn dropped_answer() {
     let mut answer = Box::pin(handle.write(caller(), work));
     tokio::select! {
         early = &mut answer => panic!("the parked write ended early: {:?}", early.map(|_| ())),
-        entered = running => entered.unwrap(),
+        entered = running => entered.expect("the parked write reports that it is running"),
     }
     // The session loses interest. The runtime keeps the accepted write.
     drop(answer);
@@ -667,7 +696,7 @@ async fn dropped_answer() {
             tokio::time::timeout(PARKED, &mut stop).await.is_err(),
             "the stop ended while an accepted write was unfinished"
         );
-        release.send(()).unwrap();
+        release.send(()).expect("the parked write is released");
         stop.await;
         assert!(
             row(&runtime, EntityKind::Task, "tsk_parked02")
@@ -683,7 +712,10 @@ async fn dropped_answer() {
 
     // The write is durable across the close and the reopen of the folder.
     let storage = runtime.inner.storage.clone();
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the owner's storage closes before the reopen");
     let data = release_and_retake(runtime, storage, &path, NEXT);
     let runtime = start(root.path(), data).await;
     assert!(
@@ -693,7 +725,10 @@ async fn dropped_answer() {
     );
     stop_owner(&runtime).await;
     let storage = runtime.inner.storage.clone();
-    storage.close().await.unwrap();
+    storage
+        .close()
+        .await
+        .expect("the reopened owner's storage closes");
     drop(release_and_retake(runtime, storage, &path, FIRST));
 }
 
@@ -714,7 +749,7 @@ async fn dropped_bootstrap() {
             let found = snapshot
                 .get(EntityKind::Task, TASK)
                 .await
-                .unwrap()
+                .expect("the parked snapshot reads the seeded task")
                 .is_some();
             let _ = entered.send(());
             parked.notified().await;
@@ -724,7 +759,7 @@ async fn dropped_bootstrap() {
     }));
     tokio::select! {
         early = &mut consumer => panic!("the parked read ended early: {:?}", early.map(|_| ())),
-        entered = running => entered.unwrap(),
+        entered = running => entered.expect("the parked read reports that it is running"),
     }
     // An unrelated reader is served from the pool while this snapshot is held.
     assert!(
@@ -733,11 +768,11 @@ async fn dropped_bootstrap() {
                 snapshot
                     .get(EntityKind::Task, TASK)
                     .await
-                    .unwrap()
+                    .expect("the pooled snapshot reads the seeded task")
                     .is_some()
             }))
             .await
-            .unwrap()
+            .expect("an unrelated read is served from the pool")
     );
     // The consumer goes away. The runtime still owns the read to its end.
     drop(consumer);
@@ -755,11 +790,11 @@ async fn dropped_bootstrap() {
                 snapshot
                     .get(EntityKind::Task, TASK)
                     .await
-                    .unwrap()
+                    .expect("the next snapshot reads the seeded task")
                     .is_some()
             }))
             .await
-            .unwrap()
+            .expect("the next bootstrap read is served")
     );
     stop_owner(&runtime).await;
 }
@@ -1107,8 +1142,6 @@ const SITES: &[(&str, &[&str])] = &[
             ASSEMBLY,
             // The inactive attachment read of the runtime, an `impl` block.
             "orch-engine/src/container/assembly/attachment_read.rs",
-            // The weak request handle over a runtime view, an `impl` block.
-            REQUEST_HANDLE,
             // The inactive startup dispatch decision, an `impl` block (R44).
             "orch-engine/src/container/assembly/saved_dispatch.rs",
             "orch-engine/src/container/assembly/settings.rs",
