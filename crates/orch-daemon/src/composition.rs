@@ -4927,6 +4927,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unwind_after_cut_with_build_unpublished_settles_at_the_storage_bound() {
+        let fixture = Fixture::new();
+        let control = Arc::new(StopControl::new());
+        let (selected, resume) = arm(&control.hooks.completion_selected);
+        let project = fixture.project.clone();
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            |_| panic!("Stop precedes READY"),
+            move |data| build(project, data, false),
+        );
+        within(selected)
+            .await
+            .expect("the completed build was selected");
+        assert!(!control.ledger.build_published());
+
+        // Split opening from replay, as in the cutoff-first cached Build case.
+        // Expiry wins Build before Stop admission can replay its timely result.
+        control.publish_stop(Instant::now());
+        assert!(control.ledger.open(false));
+        let t0 = control.t0().expect("the original Stop time");
+        let (at, end) = *control.source.get().expect("the cached Build sample");
+        assert!(at <= t0);
+        assert_eq!(end, LineEnd::Done);
+        let storage_deadline = t0 + STORAGE_BOUND;
+        timeout_at(storage_deadline, async {
+            while control.ledger.line_is_open(Line::Build) {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("the real drain sweep finalized Build");
+        assert!(Instant::now() >= t0 + DRAIN_BOUND);
+
+        let mut stop = timeout_at(storage_deadline, async {
+            let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+            assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+            stop
+        })
+        .await
+        .expect("the caller attached before the storage deadline");
+        assert!(!control.ledger.build_published());
+        assert_only_storage_lines_open(&control);
+        let before_unwind = control.ledger.word();
+
+        // Dropping the hook's sender panics in supervise and drops Bound.
+        drop(resume);
+        assert!(matches!(
+            timeout_at(storage_deadline, startup.wait_stopped())
+                .await
+                .expect("the supervisor unwound before the storage deadline"),
+            Err(StopFailure::Supervisor(_))
+        ));
+        assert_eq!(control.ledger.word(), before_unwind);
+        assert_only_storage_lines_open(&control);
+
+        let terminal = timeout_at(t0 + STOP_BOUND, reply(&mut stop))
+            .await
+            .expect("the terminal frame arrived by the original Stop deadline");
+        assert!(Instant::now() >= storage_deadline);
+        assert_stop_incomplete(terminal, PARKED_WIRE);
+        assert_eq!(control.ledger.outcome(), Some(parked_outcome()));
+        assert!(!control.ledger.build_published());
+        fixture.released().await;
+        fixture.assert_no_socket();
+    }
+
+    #[tokio::test]
     async fn a_cached_build_without_stop_still_reaches_ready_and_drains() {
         let fixture = Fixture::with_legacy_lock_file();
         let mut startup = fixture.start();
