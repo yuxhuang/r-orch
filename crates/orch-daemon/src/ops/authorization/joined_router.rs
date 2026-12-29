@@ -13,6 +13,7 @@ use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
 use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
+use orch_domain::goal::GoalStatus;
 use orch_engine::container::{
     LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round, RoundResult,
 };
@@ -62,6 +63,16 @@ enum Route {
     DaemonStatus,
     Doctor,
     EmbeddedCatalogue,
+    GlobalRead,
+    CatalogueRead,
+    HostWrite,
+    TemplateWrite,
+    OrgDeploy,
+    LogsFollow,
+    RegistryRead,
+    RegistryWrite,
+    RemoteStatus,
+    PeerAgentRead,
     Change(Change),
     /// Session scratch for attachments. It adds input, so it is not a read.
     Staging,
@@ -78,11 +89,18 @@ enum Change {
     Onboarding,
     TaskCreate,
     TaskEdit,
+    TaskDefinitionTransfer,
+    PeerTaskCreate,
+    PeerTaskAssign,
     TaskCancel,
     Agent,
     AgentStop,
+    AgentDefinitionTransfer,
+    PeerAgentStop,
     Goal,
+    GoalTransition,
     Message,
+    PeerMessage,
     Team,
     ExpireContext,
 }
@@ -98,7 +116,26 @@ impl Route {
                 | Route::DispatchSet
                 | Route::Dispatch
                 | Route::Stop
+                | Route::HostWrite
+                | Route::TemplateWrite
+                | Route::OrgDeploy
+                | Route::RegistryWrite
         )
+    }
+
+    /// The dormant reads used to fail at route selection, before cancellation.
+    /// Their handlers retain that refusal precedence until they are composed.
+    fn checks_cancellation(self) -> bool {
+        self == Route::DispatchSet
+            || (self.is_read()
+                && !matches!(
+                    self,
+                    Route::GlobalRead
+                        | Route::CatalogueRead
+                        | Route::LogsFollow
+                        | Route::RegistryRead
+                        | Route::RemoteStatus
+                ))
     }
 }
 
@@ -118,10 +155,11 @@ fn read_not_executed(
 }
 
 // This match is deliberately exhaustive over the wire catalogue. Unsupported
-// operations must be named here, including ones that currently use file state.
+// forms must be named here, including ones that currently use file state.
 fn route(request: &Request) -> Result<Route, &'static str> {
     use Request as R;
     match request {
+        R::AgentGet(args) if args.id.contains('@') => Ok(Route::PeerAgentRead),
         R::ContextGet(_)
         | R::ContextList(_)
         | R::TaskList(_)
@@ -158,6 +196,15 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::ConfigPromptModeSet(_)
         | R::ConfigPromptModeToggle(_) => Ok(Route::Change(Change::Settings)),
         R::StateCompleteOnboarding(_) => Ok(Route::Change(Change::Onboarding)),
+        R::TaskCreate(args) if args.assignee.as_ref().is_some_and(|id| id.contains('@')) => {
+            Ok(Route::Change(Change::PeerTaskCreate))
+        }
+        R::TaskAssign(args) if args.agent_id.contains('@') => {
+            Ok(Route::Change(Change::PeerTaskAssign))
+        }
+        R::TaskDefinitionApply(args) if args.definition.input.input_transfer.is_some() => {
+            Ok(Route::Change(Change::TaskDefinitionTransfer))
+        }
         R::TaskCreate(_) => Ok(Route::Change(Change::TaskCreate)),
         R::TaskAssign(_)
         | R::TaskApprove(_)
@@ -168,6 +215,9 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::TaskUpdateFields(_)
         | R::TaskDefinitionApply(_) => Ok(Route::Change(Change::TaskEdit)),
         R::TaskCancel(_) => Ok(Route::Change(Change::TaskCancel)),
+        R::AgentDefinitionApply(args) if args.definition.input.input_transfer.is_some() => {
+            Ok(Route::Change(Change::AgentDefinitionTransfer))
+        }
         R::AgentCreate(_)
         | R::AgentUpdateFields(_)
         | R::AgentDefinitionApply(_)
@@ -175,9 +225,19 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::AgentEnable(_)
         | R::AgentDisable(_)
         | R::AgentAutonomous(_) => Ok(Route::Change(Change::Agent)),
+        R::AgentStop(args) if args.id.contains('@') => Ok(Route::Change(Change::PeerAgentStop)),
         R::AgentStop(_) => Ok(Route::Change(Change::AgentStop)),
+        R::GoalStatus(args)
+            if args.status == GoalStatus::Paused
+                || (args.status == GoalStatus::Achieved && args.force) =>
+        {
+            Ok(Route::Change(Change::GoalTransition))
+        }
         R::GoalCreate(_) | R::GoalUpdate(_) | R::GoalStatus(_) | R::GoalDelete(_) => {
             Ok(Route::Change(Change::Goal))
+        }
+        R::MessageSend(args) if args.to_agent_id.contains('@') => {
+            Ok(Route::Change(Change::PeerMessage))
         }
         R::MessageSend(_) | R::MessageBroadcast(_) | R::MessageMarkRead(_) => {
             Ok(Route::Change(Change::Message))
@@ -198,7 +258,7 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::DispatchRunAll(_)
         | R::DispatchUntilTerminal(_) => Ok(Route::Dispatch),
 
-        R::LogsFollow(_) => Err("joined log observation and disconnect are not composed"),
+        R::LogsFollow(_) => Ok(Route::LogsFollow),
         R::TransferBegin(args) if args.purpose == TransferPurpose::Text => {
             Err("joined text transfers have no consumer")
         }
@@ -206,15 +266,11 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::TransferBegin(_)
         | R::TransferChunk(_)
         | R::TransferFinish(_) => Ok(Route::Staging),
-        R::RemoteAdd(_)
-        | R::RemoteRemove(_)
-        | R::RemoteList(_)
-        | R::RemoteStatus(_)
-        | R::RemoteListen(_) => Err("joined peer transport is not composed"),
-        R::ConfigGlobalGet(_)
-        | R::ConfigGlobalShow(_)
-        | R::ConfigGlobalSet(_)
-        | R::UiPreferencesPatch(_) => Err("joined host settings are not composed"),
+        R::RemoteList(_) => Ok(Route::RegistryRead),
+        R::RemoteStatus(_) => Ok(Route::RemoteStatus),
+        R::RemoteAdd(_) | R::RemoteRemove(_) | R::RemoteListen(_) => Ok(Route::RegistryWrite),
+        R::ConfigGlobalGet(_) | R::ConfigGlobalShow(_) => Ok(Route::GlobalRead),
+        R::ConfigGlobalSet(_) | R::UiPreferencesPatch(_) => Ok(Route::HostWrite),
         R::CatalogAgents(_) | R::CatalogTemplates(_) | R::OrgList(_) | R::UpdateCheck(_) => {
             Ok(Route::EmbeddedCatalogue)
         }
@@ -223,15 +279,13 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::OrgTemplateShow(_)
         | R::OrgTemplateDefinitionGet(_)
         | R::OrgTemplateAgentList(_)
-        | R::OrgTemplateAgentDefinitionGet(_)
-        | R::OrgDeploy(_)
-        | R::OrgTemplateInit(_)
+        | R::OrgTemplateAgentDefinitionGet(_) => Ok(Route::CatalogueRead),
+        R::OrgDeploy(_) => Ok(Route::OrgDeploy),
+        R::OrgTemplateInit(_)
         | R::OrgTemplateDefinitionApply(_)
         | R::OrgTemplateAgentAdd(_)
         | R::OrgTemplateAgentDefinitionApply(_)
-        | R::OrgTemplateAgentDelete(_) => {
-            Err("joined catalogue and host operations are not composed")
-        }
+        | R::OrgTemplateAgentDelete(_) => Ok(Route::TemplateWrite),
     }
 }
 
@@ -589,7 +643,7 @@ impl<'a> Call<'a> {
         // switch that was cancelled, or whose connection was retired, starts
         // nothing. A change settles this for itself, and a stop is not called
         // off.
-        if (route.is_read() || route == Route::DispatchSet) && ctx.is_cancelled() {
+        if route.checks_cancellation() && ctx.is_cancelled() {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "request cancelled before execution",
@@ -707,6 +761,24 @@ impl<'a> Call<'a> {
                     )
                     .await
                 }
+                Route::GlobalRead => Box::pin(host_reads::global(self, runtime, host)).await,
+                Route::CatalogueRead => Box::pin(host_reads::catalogue(self, runtime, host)).await,
+                Route::HostWrite => {
+                    return Box::pin(host_writes::run(self, runtime, host)).await;
+                }
+                Route::TemplateWrite => {
+                    return Box::pin(template_writes::run(self, runtime, host)).await;
+                }
+                Route::OrgDeploy => {
+                    return Box::pin(deploy::run(self, runtime, host)).await;
+                }
+                Route::LogsFollow => Box::pin(logs::run(self, runtime, host)).await,
+                Route::RegistryRead => Box::pin(registry::read(self, runtime, host)).await,
+                Route::RegistryWrite => {
+                    return Box::pin(registry::write(self, runtime, host)).await;
+                }
+                Route::RemoteStatus => Box::pin(remote_status::run(self, runtime, host)).await,
+                Route::PeerAgentRead => Box::pin(peers::read_agent(read()?, runtime)).await,
                 Route::Change(change) => {
                     let settled = controls::with_write_hints(
                         self.boundary,
@@ -892,6 +964,21 @@ impl<'a> Call<'a> {
             }
             Change::Goal => Box::pin(admit()?.run_goal_change(sample(), write)).await,
             Change::Message => Box::pin(admit()?.run_message_change(write)).await,
+            Change::PeerTaskCreate => Box::pin(peers::create_task(self, runtime, host)).await,
+            Change::PeerTaskAssign => Box::pin(peers::assign_task(admit()?, runtime)).await,
+            Change::PeerMessage => Box::pin(peers::send_message(admit()?, runtime)).await,
+            Change::PeerAgentStop => {
+                return Box::pin(peers::stop_agent(admit()?, runtime)).await;
+            }
+            Change::GoalTransition => {
+                Box::pin(goal_transitions::run(admit()?, runtime, host)).await
+            }
+            Change::TaskDefinitionTransfer => {
+                Box::pin(definition_transfers::apply_task(admit()?, runtime, host)).await
+            }
+            Change::AgentDefinitionTransfer => {
+                return Box::pin(definition_transfers::apply_agent(self, runtime, host)).await;
+            }
             Change::Team => Box::pin(admit()?.run_team_change(write)).await,
             Change::ExpireContext => {
                 return Box::pin(maintenance::expire_context(
@@ -913,11 +1000,21 @@ impl<'a> Call<'a> {
     }
 }
 
+mod definition_transfers;
+mod deploy;
+mod goal_transitions;
 mod host;
+mod host_reads;
+mod host_writes;
 #[path = "joined_dispatch.rs"]
 mod joined_dispatch;
+mod logs;
+mod peers;
+mod registry;
+mod remote_status;
 mod requests;
 mod runtime;
+mod template_writes;
 
 #[allow(unused_imports, reason = "composition is inactive until T24")]
 pub(crate) use host::{HostFacts, ProbeRun};

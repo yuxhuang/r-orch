@@ -93,9 +93,8 @@ impl Host for JoinedHost {
         }
     }
 
-    /// There is no tick loop behind this front.
     fn dispatch_live(&self) -> bool {
-        false
+        live_status::dispatch_live(self)
     }
 
     async fn global_config(&self) -> orch_core::Result<orch_domain::GlobalConfig> {
@@ -128,18 +127,12 @@ impl Host for JoinedHost {
         Arc::clone(&self.staging)
     }
 
-    async fn set_dispatch(&self, _: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
-        Err(unavailable(
-            "dispatch.set",
-            "this daemon cannot switch dispatch",
-        ))
+    async fn set_dispatch(&self, setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
+        switch::run(self, setting).await
     }
 
     async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
-        Err(unavailable(
-            "daemon.stop",
-            "a session cannot stop this daemon; use `orch daemon stop`",
-        ))
+        stop::run(self).await
     }
 }
 
@@ -232,6 +225,10 @@ impl JoinedSessions for Front<HandleRuntime, JoinedHost> {
         self.host.update_session_counts(sessions, busy_rejections);
     }
 }
+
+mod live_status;
+mod stop;
+mod switch;
 
 #[cfg(test)]
 mod tests;
