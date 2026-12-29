@@ -7136,6 +7136,61 @@ mod tests {
         database(fixture, dispatch_row)
     }
 
+    #[tokio::test]
+    async fn joined_associations_read_served_storage_and_refuse_after_shared_stop() {
+        let fixture = Fixture::new();
+        let data = Arc::new(fixture.locks().data);
+        let owner = within(build(fixture.project.clone(), Arc::clone(&data), false))
+            .await
+            .expect("build the invented runtime");
+        let control = StopControl::new();
+        control.hold_seal(&owner);
+        let associations = owner.joined_peer_associations();
+        let lookup = |caller| associations(caller, "fixture-peer".into());
+        assert!(!within(lookup(caller())).await.expect("no association yet"));
+
+        {
+            let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("open invented storage for the fixture");
+            let inserted = connection
+                .execute(
+                    "INSERT INTO peer_reservations
+                        (project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,session,
+                         controller_id,alias,execution_key,state)
+                     SELECT ?1,'fixture-task','fixture-agent','fixture-run',s.lineage,1,100,
+                            s.sequence,'fixture-controller','fixture-peer','fixture-key','uncertain'
+                     FROM restart_head AS h JOIN restart_sessions AS s ON s.sequence = h.session
+                     WHERE h.singleton = 1",
+                    [caller().project],
+                )
+                .expect("seed an association without any work to dispatch");
+            assert_eq!(inserted, 1);
+        }
+        drop(data);
+        assert!(within(lookup(caller())).await.expect("stored association"));
+        assert!(matches!(
+            within(lookup(Caller {
+                project: "another-project".into(),
+                ..caller()
+            }))
+            .await,
+            Err(NativeReadError::NotPermitted)
+        ));
+
+        control.admit(Instant::now());
+        assert!(matches!(
+            within(lookup(caller())).await,
+            Err(NativeReadError::Stopping)
+        ));
+        within(owner.shutdown()).await;
+        drop(owner);
+        fixture.released().await;
+        assert!(matches!(
+            within(lookup(caller())).await,
+            Err(NativeReadError::Stopping)
+        ));
+    }
+
     fn row_while_held(data: &DataDir) -> Option<String> {
         let connection = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
             .expect("read the invented database under the held guard");

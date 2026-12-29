@@ -185,6 +185,19 @@ impl JoinedRequestHandle {
         detached(self.owner.lend(|runtime| runtime.saved_dispatch(&caller)))
     }
 
+    /// Check the served project's association before the registry takes its
+    /// file lock. If the owner has stopped or gone away, refuse the read.
+    pub fn peer_alias_in_use(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send + 'static {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.peer_alias_in_use(caller, alias)),
+        )
+    }
+
     /// Admit an owner switch request while the gate lends the runtime. The
     /// reply keeps only the observation. The writer owns the save even if the
     /// reply is dropped before its first poll.

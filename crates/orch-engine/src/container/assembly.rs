@@ -1388,6 +1388,22 @@ impl NativeRuntime {
         JoinedRequestHandle::new(self.request_owner())
     }
 
+    /// The dormant joined host's association supplier. The closure holds only
+    /// the request handle and leaves the runtime's Stop in charge of admission.
+    pub fn joined_peer_associations(
+        &self,
+    ) -> impl Fn(
+        Caller,
+        String,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<bool, NativeReadError>> + Send>,
+    > + Send
+    + Sync
+    + use<> {
+        let handle = self.joined_request_handle();
+        move |caller, alias| Box::pin(handle.peer_alias_in_use(caller, alias))
+    }
+
     /// Read the daemon-wide saved switch for an already admitted caller of the
     /// served project. Storage restricts the switch to the runtime's own caller.
     /// This entry supplies only the saved value; the daemon decides whether it
