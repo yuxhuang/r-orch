@@ -214,6 +214,53 @@ pub(super) fn take_export_hook(data: &DataDir) -> Option<ExportHook> {
     Some(hooks.swap_remove(index).1)
 }
 
+/// One observation of the actual close, on its caller or worker thread.
+#[doc(hidden)]
+pub enum StorageCloseEvent<'a> {
+    Entered,
+    WorkerFault,
+    Returned(&'a orch_core::store::Result<()>),
+}
+
+pub(super) struct StorageCloseHook {
+    pub(super) fail_worker: bool,
+    pub(super) entered: std::sync::atomic::AtomicBool,
+    pub(super) observe: Box<dyn Fn(StorageCloseEvent<'_>) + Send + Sync>,
+}
+
+static CLOSE_HOOKS: Mutex<Vec<(std::path::PathBuf, std::sync::Arc<StorageCloseHook>)>> =
+    Mutex::new(Vec::new());
+
+/// Attach one close observation to the next storage owner for this directory.
+#[doc(hidden)]
+pub fn hook_next_storage_close(
+    data: &std::path::Path,
+    fail_worker: bool,
+    observe: impl Fn(StorageCloseEvent<'_>) + Send + Sync + 'static,
+) -> std::io::Result<()> {
+    let data = data.canonicalize()?;
+    CLOSE_HOOKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push((
+            data,
+            std::sync::Arc::new(StorageCloseHook {
+                fail_worker,
+                entered: false.into(),
+                observe: Box::new(observe),
+            }),
+        ));
+    Ok(())
+}
+
+pub(super) fn take_storage_close_hook(data: &DataDir) -> Option<std::sync::Arc<StorageCloseHook>> {
+    let database = data.database_path();
+    let data = database.parent()?.canonicalize().ok()?;
+    let mut hooks = CLOSE_HOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+    let index = hooks.iter().position(|(hooked, _)| *hooked == data)?;
+    Some(hooks.swap_remove(index).1)
+}
+
 #[cfg(test)]
 mod tests;
 
