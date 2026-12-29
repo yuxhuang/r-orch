@@ -1,5 +1,6 @@
 //! Controlled outbound cuts with real SQLite and an accepting silent link.
 use super::*;
+mod admission;
 mod caller_drop;
 mod drain;
 mod first_close;
@@ -127,7 +128,11 @@ impl RemoteReads for Directory {
     }
 }
 
-fn outbound(owner: &Inactive, storage: Arc<dyn Storage>, directory: Directory) -> Outbound {
+fn outbound(
+    owner: &Inactive,
+    storage: Arc<dyn Storage>,
+    directory: impl RemoteReads + 'static,
+) -> Outbound {
     Outbound::new(
         storage,
         caller(),
