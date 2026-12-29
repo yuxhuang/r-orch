@@ -326,6 +326,8 @@ struct Bound {
     endpoint: Arc<Endpoint>,
     serve: Option<Serve>,
     server: Option<Arc<Server>>,
+    // The supervisor took the completed runtime out of build custody.
+    runtime_handed_off: bool,
     /// Declared last, so it goes after all the above.
     custody: Custody,
 }
@@ -347,6 +349,7 @@ impl Bound {
             endpoint: Arc::new(endpoint),
             serve: Some(front.serve),
             server: None,
+            runtime_handed_off: false,
             custody,
         })
     }
@@ -409,11 +412,19 @@ impl Bound {
     /// both removal and intake teardown, in either order.
     fn unwind_close(&mut self) -> Option<impl Future<Output = ()> + use<>> {
         let intake = self.intake.take()?;
+        let at = Instant::now();
         self.end_sessions();
-        self.control.settle(LineEnd::Failed, false);
+        let t0 = self.control.admit(at);
+        // A terminal panic after handoff has no ordinary drain left to enter.
+        // Build still has to win publication before this can settle.
+        let terminal_unwind =
+            self.runtime_handed_off && std::thread::panicking() && at < t0 + DRAIN_BOUND;
+        self.control
+            .settle_at(t0, LineEnd::Failed, false, terminal_unwind);
         release_after_removal(&self.endpoint, Box::new(self.custody.clone()));
         let control = self.control.clone();
-        let close = (control.ledger.outcome().is_some()).then(|| intake.close_within(REPLY_BOUND));
+        let published = control.observers.later.borrow().settled.is_some();
+        let close = published.then(|| intake.close_within(REPLY_BOUND));
         let custody = self.custody.clone();
         Some(async move {
             if let Some(close) = close {
@@ -849,8 +860,19 @@ impl StopControl {
     /// the stop that no other line shows, as after a staging sweep that failed
     /// behind a clean storage close, is shown on the composer's line.
     fn settle(&self, composition: LineEnd, stop_failed: bool) {
-        let t0 = self.admit(Instant::now()).into_std();
-        let ordinary = self.ordinary.load(Ordering::SeqCst) && self.ledger.build_published();
+        let t0 = self.admit(Instant::now());
+        self.settle_at(t0, composition, stop_failed, false);
+    }
+
+    fn settle_at(
+        &self,
+        t0: Instant,
+        composition: LineEnd,
+        stop_failed: bool,
+        terminal_unwind: bool,
+    ) {
+        let ordinary = (terminal_unwind || self.ordinary.load(Ordering::SeqCst))
+            && self.ledger.build_published();
         if !ordinary && !self.ledger.not_admitted() {
             self.publish_outcome();
             return;
@@ -865,7 +887,7 @@ impl StopControl {
         // not done.
         if composition == LineEnd::Failed || !self.publishing.load(Ordering::SeqCst) {
             self.ledger
-                .record(Line::Composition, composition, t0, reading);
+                .record(Line::Composition, composition, t0.into_std(), reading);
         }
         self.ledger.finish_ordinary();
         self.publish_outcome();
@@ -1763,7 +1785,7 @@ where
                 .await;
         }
     }
-    let BuildDecision { at, result, .. } = decision;
+    let BuildDecision { at, parked, result } = decision;
     let (owner, dispatch) = match result {
         Ok(built) => built,
         Err(error) => {
@@ -1793,6 +1815,7 @@ where
     // Declared after `bound`, so an unwind drops it first.
     let mut composition = Composition::new(owner);
     composition.endpoint = bound.endpoint.clone();
+    bound.runtime_handed_off = !parked;
     control.look(&mut signals);
     let prepared = match dispatch {
         Ok(Some(dispatch)) => {
@@ -4009,6 +4032,14 @@ mod tests {
             unwind.send(()).expect("the session layer waits");
             within(arrived).await.expect("the removal is held");
             assert_stop_failed(reply(&mut stop).await);
+            let outcome = startup.control.ledger.outcome().expect("the reply settled");
+            assert_eq!(outcome.failed, [Line::Composition]);
+            assert!(!outcome.missed.contains(&Line::Build));
+            assert!(
+                Line::STORAGE
+                    .iter()
+                    .all(|line| outcome.missed.contains(line))
+            );
             within(closed).await.expect("the intake closed");
             fixture.assert_both_held(&legacy_before).await;
 
