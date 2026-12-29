@@ -1,7 +1,15 @@
+use std::pin::Pin;
+
 use super::*;
+use crate::ops::authorization::joined_reads::native_error;
 use crate::ops::authorization::tests::session;
-use orch_core::store::Principal;
+use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_proto::handshake::{CallerKind, SessionMode};
+use orch_proto::ops::results::OwnershipStatus;
+use orch_proto::ops::{CATALOGUE, OpClass};
+use orch_proto::path::WirePath;
 
 fn frame(operation: &str, args: &str) -> RequestFrame3 {
     RequestFrame3::decode(
@@ -216,6 +224,9 @@ struct Refusing {
     /// The failure a read answers with, when it is not a refusal to start: an
     /// answer lost after the runtime admitted the work.
     failure: Option<fn() -> NativeReadError>,
+    /// An invented database. With one, the bootstrap snapshot and the saved
+    /// switch are answered, so that the router reaches the host preferences.
+    storage: Option<Arc<SqliteStorage>>,
 }
 
 impl Refusing {
@@ -271,14 +282,25 @@ impl Runtime for Refusing {
 
     fn read_retired<T, W>(
         &self,
-        _caller: Caller,
-        _work: W,
+        caller: Caller,
+        work: W,
     ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
     where
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
     {
-        self.refuse("read_retired")
+        let answer: Pin<Box<dyn Future<Output = Result<T, NativeReadError>> + Send>> =
+            match self.storage.clone() {
+                Some(storage) => {
+                    self.note("read_retired");
+                    Box::pin(async move {
+                        let snapshot = storage.read(caller).await?;
+                        Ok(work(snapshot.as_ref()).await)
+                    })
+                }
+                None => Box::pin(self.refuse("read_retired")),
+            };
+        answer
     }
 
     fn read_active<T, W>(
@@ -334,12 +356,21 @@ impl Runtime for Refusing {
         &self,
         _caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
+        if self.storage.is_some() {
+            self.note("saved_dispatch");
+            return std::future::ready(Ok(Some(true)));
+        }
         self.refuse("saved_dispatch")
     }
 
+    /// A failing fake admits the doctor, so that its failure comes later, from
+    /// the health sample.
     fn admit_health_read(&self, _caller: &Caller) -> Result<(), NativeReadError> {
         self.note("admit_health_read");
-        Err(NativeReadError::Stopping)
+        match self.failure {
+            Some(_) => Ok(()),
+            None => Err(NativeReadError::Stopping),
+        }
     }
 
     fn health(
@@ -386,11 +417,34 @@ impl Runtime for Refusing {
 
 impl Host for Refusing {
     fn process(&self) -> DaemonProcess {
-        never("process")
+        DaemonProcess {
+            pid: 4242,
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+        }
     }
 
     fn status(&self) -> DaemonStatus {
-        never("status")
+        let path = |text: &str| WirePath::new(text).expect("an invented path");
+        DaemonStatus {
+            pid: 4242,
+            project_root: path("/invented"),
+            socket: path("/invented/orch.sock"),
+            protocol: 3,
+            binary: "test".into(),
+            instance: "daemon_1".into(),
+            executable: path("/invented/orch"),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            dispatch: DispatchState {
+                dispatch_on: false,
+                batch_active: false,
+            },
+            running_tasks: Vec::new(),
+            sessions: 1,
+            session_cap: 64,
+            busy_rejections: 0,
+            ownership: OwnershipStatus::Held,
+            removed_env: Vec::new(),
+        }
     }
 
     fn dispatch_live(&self) -> bool {
@@ -405,7 +459,12 @@ impl Host for Refusing {
     }
 
     async fn doctor(&self) -> DoctorReport {
-        never("doctor")
+        self.note("doctor");
+        DoctorReport {
+            checks: Vec::new(),
+            adapters_ready: 1,
+            adapters_total: 1,
+        }
     }
 
     async fn sample_disk(&self, _subject: DiskSubject) -> Result<FilesystemSpace, StoreError> {
@@ -429,6 +488,16 @@ impl Host for Refusing {
 async fn run_refused(refusing: &Refusing, operation: &str, args: &str) -> Result<Reply, ErrorBody> {
     let root = tempfile::tempdir().expect("a new invented project");
     let project = root.path().to_str().expect("the fixture path is UTF-8");
+    run_in(project, refusing, operation, args).await
+}
+
+/// [`run_refused`] in a project the caller made.
+async fn run_in(
+    project: &str,
+    refusing: &Refusing,
+    operation: &str,
+    args: &str,
+) -> Result<Reply, ErrorBody> {
     let facts = Served {
         project,
         lease: None,
@@ -564,4 +633,219 @@ fn a_failed_host_read_of_a_read_route_keeps_its_text_and_is_not_executed() {
             .expect_err("a failed control stays failed");
         assert_eq!(error, failed, "{route:?}");
     }
+}
+
+/// Every read operation of the catalogue, with arguments that decode and the
+/// route that answers it; `None` where no joined handler is composed.
+const READS: &[(&str, &str, Option<Route>)] = &[
+    ("status.get", "{}", Some(Route::Status)),
+    ("state.get", "{}", Some(Route::Status)),
+    ("ui.bootstrap", "{}", Some(Route::Bootstrap)),
+    ("task.list", "{}", Some(Route::Read)),
+    ("task.get", r#"{"id":"tsk_1"}"#, Some(Route::Read)),
+    (
+        "task.definition.get",
+        r#"{"id":"tsk_1"}"#,
+        Some(Route::Read),
+    ),
+    (
+        "task.attachment.read",
+        r#"{"task_id":"tsk_1","filename":"invented.png"}"#,
+        Some(Route::Attachment),
+    ),
+    ("agent.list", "{}", Some(Route::Read)),
+    ("agent.get", r#"{"id":"agt_1"}"#, Some(Route::Read)),
+    (
+        "agent.definition.get",
+        r#"{"id":"agt_1"}"#,
+        Some(Route::Read),
+    ),
+    ("goal.list", "{}", Some(Route::Read)),
+    ("goal.get", r#"{"id":"goal_1"}"#, Some(Route::Read)),
+    ("goal.tasks", r#"{"id":"goal_1"}"#, Some(Route::Read)),
+    ("goal.progress", r#"{"id":"goal_1"}"#, Some(Route::Read)),
+    (
+        "message.inbox",
+        r#"{"agent_id":"agt_1"}"#,
+        Some(Route::Read),
+    ),
+    ("message.list", "{}", Some(Route::Read)),
+    ("context.get", r#"{"key":"invented"}"#, Some(Route::Read)),
+    ("context.list", "{}", Some(Route::Read)),
+    ("team.list", "{}", Some(Route::TeamPage)),
+    ("team.get", r#"{"id":"team_1"}"#, Some(Route::Read)),
+    (
+        "team.for_agent",
+        r#"{"agent_id":"agt_1"}"#,
+        Some(Route::Read),
+    ),
+    ("config.get", r#"{"key":"project.name"}"#, Some(Route::Read)),
+    ("config.definition.get", "{}", Some(Route::Read)),
+    ("config.global.get", r#"{"key":"invented"}"#, None),
+    ("config.global.show", "{}", None),
+    ("config.prompt_mode.get", "{}", Some(Route::Read)),
+    ("run.list", "{}", Some(Route::Read)),
+    ("run.get", r#"{"id":"run_1"}"#, Some(Route::Read)),
+    ("run.events", r#"{"run_id":"run_1"}"#, Some(Route::Events)),
+    (
+        "run.events_tail",
+        r#"{"run_id":"run_1","count":1}"#,
+        Some(Route::Events),
+    ),
+    ("run.history", "{}", Some(Route::Read)),
+    ("run.timings", "{}", Some(Route::Read)),
+    ("logs.follow", "{}", None),
+    ("daemon.status", "{}", Some(Route::DaemonStatus)),
+    ("remote.list", "{}", None),
+    ("remote.status", "{}", None),
+    ("doctor.run", "{}", Some(Route::Doctor)),
+    ("models.catalog", "{}", None),
+    ("catalog.agents", "{}", Some(Route::EmbeddedCatalogue)),
+    ("catalog.templates", "{}", Some(Route::EmbeddedCatalogue)),
+    ("org.list", "{}", Some(Route::EmbeddedCatalogue)),
+    ("org.template.list", "{}", None),
+    ("org.template.show", r#"{"selector":{}}"#, None),
+    ("org.template.definition.get", r#"{"selector":{}}"#, None),
+    ("org.template.agent.list", r#"{"selector":{}}"#, None),
+    (
+        "org.template.agent.definition.get",
+        r#"{"selector":{},"agent":"invented"}"#,
+        None,
+    ),
+    ("update.check", "{}", Some(Route::EmbeddedCatalogue)),
+];
+
+/// What a failing runtime and host are asked for, in order, by a read route.
+/// Exhaustive, so that a new route must say how it fails.
+fn seams(route: Route) -> &'static [&'static str] {
+    match route {
+        Route::Read => &["read"],
+        Route::TeamPage => &["team_page"],
+        Route::Events => &["events"],
+        Route::Attachment => &["attachment"],
+        Route::Status => &["read_active"],
+        Route::Bootstrap => &["read_retired"],
+        // A failed running view is marked unreadable, so the saved switch is
+        // not read and the health sample is what fails.
+        Route::DaemonStatus => &["read_active", "health"],
+        Route::Doctor => &["admit_health_read", "doctor", "health"],
+        // The build's own catalogues ask nothing of either.
+        Route::EmbeddedCatalogue => &[],
+        Route::Change(_) | Route::SessionControl | Route::DispatchSet | Route::Stop => {
+            unreachable!("{route:?} is not a read route")
+        }
+    }
+}
+
+#[test]
+fn joined_router_read_table_names_every_read_of_the_catalogue() {
+    let mut listed: Vec<&str> = READS.iter().map(|(operation, ..)| *operation).collect();
+    let mut catalogued: Vec<&str> = CATALOGUE
+        .iter()
+        .filter(|(_, class)| *class == OpClass::Read)
+        .map(|(operation, _)| *operation)
+        .collect();
+    listed.sort();
+    catalogued.sort();
+    assert_eq!(listed, catalogued);
+
+    for (operation, args, expected) in READS {
+        let routed = route(&frame(operation, args).req).ok();
+        assert_eq!(routed, *expected, "{operation}");
+        assert!(routed.is_none_or(Route::is_read), "{operation}");
+    }
+}
+
+#[tokio::test]
+async fn joined_router_answers_not_executed_for_every_read_that_fails() {
+    for failure in [lost_receipt as Failure, unavailable_store] {
+        // What the shared classifier answers, with only the execution changed.
+        let expected = ErrorBody {
+            execution: Execution::NotExecuted,
+            ..native_error(failure())
+        };
+        for &(operation, args, routed) in READS {
+            let refusing = Refusing::failing(failure);
+            let reply = run_refused(&refusing, operation, args).await;
+            let Some(routed) = routed else {
+                let error = reply.expect_err("no joined handler is composed");
+                assert_eq!(error.code, ErrorCode::General, "{operation}");
+                assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
+                assert!(refusing.calls().is_empty(), "{operation}");
+                continue;
+            };
+            if routed == Route::EmbeddedCatalogue {
+                // No seam can fail this route, so its failure is put to the
+                // boundary which the route's reply passes.
+                reply.expect("an embedded catalogue needs no runtime");
+                let error = read_not_executed(routed, Err(native_error(failure())))
+                    .expect_err("a failed read stays failed");
+                assert_eq!(error, expected, "{operation}");
+            } else {
+                let error = reply.expect_err("a failed read gives no reply");
+                assert_eq!(error, expected, "{operation}");
+            }
+            assert_eq!(refusing.calls(), seams(routed), "{operation}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn joined_router_answers_not_executed_for_a_bootstrap_whose_host_read_failed() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic/orch".into(),
+    };
+    let data = DataDir::acquire(&root.path().join("data"), &holder).expect("a new data directory");
+    let storage = Arc::new(
+        SqliteStorage::open(Arc::new(data), StorageOptions::default()).expect("a new database"),
+    );
+    let seeding = Caller {
+        project: project.into(),
+        principal: Principal::Owner {
+            identity: "owner".into(),
+        },
+    };
+    storage
+        .transaction(seeding, Lane::Entities, |unit| {
+            for (key, value) in [
+                ("project.name", r#""invented""#),
+                ("defaults.agent.adapter", r#""claude""#),
+                ("defaults.agent.prompt_mode", r#""normal""#),
+            ] {
+                unit.create(Entity::Config(ConfigEntry {
+                    key: key.into(),
+                    value: value.into(),
+                }))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("the settings a bootstrap reads are stored");
+
+    let refusing = Refusing {
+        storage: Some(Arc::clone(&storage)),
+        ..Refusing::default()
+    };
+    let error = run_in(project, &refusing, "ui.bootstrap", "{}")
+        .await
+        .expect_err("the host preferences cannot be read");
+    let failed = crate::ops::service_error(orch_core::Error::other("no host preferences"));
+    assert_eq!(
+        error,
+        ErrorBody {
+            execution: Execution::NotExecuted,
+            ..failed
+        }
+    );
+    assert_eq!(
+        refusing.calls(),
+        ["read_retired", "saved_dispatch", "global_config"]
+    );
+    storage.close().await.expect("the fixture database closes");
 }
