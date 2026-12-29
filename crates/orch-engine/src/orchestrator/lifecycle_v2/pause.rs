@@ -14,7 +14,7 @@ use orch_core::{
         request_keys::{KeyCheck, RequestScope},
     },
 };
-use orch_domain::{GoalStatus, Task, TaskStatus};
+use orch_domain::{DomainError, GoalStatus, Task, TaskStatus};
 
 use super::{
     super::claim_v2,
@@ -35,10 +35,54 @@ pub(crate) struct Request {
     pub(crate) key: String,
 }
 
+pub(crate) type JoinedAnswer = Result<(bool, Option<String>), DomainError>;
+
+#[derive(Clone)]
+pub(super) struct Order {
+    goal: String,
+    expected: Option<Revision>,
+    key: Option<(String, String)>,
+    caller: Option<Caller>,
+}
+
+impl Order {
+    pub(super) fn joined(
+        caller: Caller,
+        goal: String,
+        expected: Option<Revision>,
+        key: Option<(String, String)>,
+    ) -> Self {
+        Self {
+            goal,
+            expected,
+            key,
+            caller: Some(caller),
+        }
+    }
+}
+
+impl TryFrom<Request> for Order {
+    type Error = StoreError;
+
+    fn try_from(request: Request) -> Result<Self, StoreError> {
+        let body = serde_json::to_vec(&(&request.goal, GoalStatus::Paused, request.revision))
+            .map_err(|_| StoreError::Unrepresentable)?;
+        Ok(Self {
+            goal: request.goal,
+            expected: Some(request.revision),
+            key: Some((request.key, request_hash(&body))),
+            caller: None,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Paused,
     Replay,
+    Applied(String),
+    Replayed(Option<String>),
+    CannotPause(GoalStatus),
     KeyConflict,
     ActiveExecution,
     NotPausable,
@@ -95,7 +139,7 @@ impl Transaction {
             retained: Arc::default(),
             settled: Vec::new(),
         };
-        match self.round(storage, &request, phase).await? {
+        match self.round(storage, &request.try_into()?, phase).await? {
             Attempt::Done(outcome, _) => Ok(outcome),
             Attempt::Settle(_) => Err(StoreError::Unrepresentable),
         }
@@ -105,6 +149,17 @@ impl Transaction {
         &self,
         hold: impl Send + 'static,
         request: Request,
+        retained: Vec<(Lease, Collector)>,
+        retire: impl Fn(&Lease) + Send + 'static,
+    ) -> Result<Outcome, StoreError> {
+        self.apply_order_owned(hold, request.try_into()?, retained, retire)
+            .await
+    }
+
+    pub(super) async fn apply_order_owned(
+        &self,
+        hold: impl Send + 'static,
+        request: Order,
         retained: Vec<(Lease, Collector)>,
         retire: impl Fn(&Lease) + Send + 'static,
     ) -> Result<Outcome, StoreError> {
@@ -119,16 +174,27 @@ impl Transaction {
             .unwrap_or_default();
         let operation = async move {
             let _hold = hold;
-            pause.apply_retained(request, retained, retire).await
+            pause.apply_order_retained(request, retained, retire).await
         };
         #[cfg(test)]
         let operation = retention::PAUSE_HOOKS.scope(std::cell::RefCell::new(hooks), operation);
         joined(tokio::spawn(operation)).await
     }
 
+    #[cfg(test)]
     async fn apply_retained(
         &self,
         request: Request,
+        retained: Vec<(Lease, Collector)>,
+        retire: impl Fn(&Lease),
+    ) -> Result<Outcome, StoreError> {
+        self.apply_order_retained(request.try_into()?, retained, retire)
+            .await
+    }
+
+    async fn apply_order_retained(
+        &self,
+        request: Order,
         retained: Vec<(Lease, Collector)>,
         retire: impl Fn(&Lease),
     ) -> Result<Outcome, StoreError> {
@@ -194,7 +260,7 @@ impl Transaction {
         }
         .await;
 
-        if let Ok((Outcome::Paused, released)) = &result {
+        if let Ok((Outcome::Paused | Outcome::Applied(_), released)) = &result {
             cuts.retain_mut(|(lease, cut)| {
                 if released.iter().any(|ended| same_lease(ended, lease)) {
                     cut.mark_released();
@@ -239,14 +305,16 @@ impl Transaction {
     async fn round(
         &self,
         storage: &dyn Storage,
-        request: &Request,
+        request: &Order,
         phase: Phase,
     ) -> Result<Attempt, StoreError> {
         let request = request.clone();
-        let scope = RequestScope::of(&self.caller, &request.key)?;
-        let body = serde_json::to_vec(&(&request.goal, GoalStatus::Paused, request.revision))
-            .map_err(|_| StoreError::Unrepresentable)?;
-        let hash = request_hash(&body);
+        let caller = request.caller.as_ref().unwrap_or(&self.caller).clone();
+        let keyed = request
+            .key
+            .as_ref()
+            .map(|(key, hash)| RequestScope::of(&caller, key).map(|scope| (scope, hash.clone())))
+            .transpose()?;
         let now = self.clock.now_ms();
         let session = self.authority.session.clone();
         #[cfg(test)]
@@ -258,25 +326,45 @@ impl Transaction {
             session
         };
         storage
-            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+            .transaction(caller, Lane::Entities, move |unit| {
                 if unit.get_restart_session()?.as_ref() != Some(&session) {
                     return Err(StoreError::StaleEpoch);
                 }
-                match unit.check_request_key(&scope, OP, &hash, now)? {
-                    KeyCheck::Replay(_) | KeyCheck::ReplayWithoutResult => {
-                        return Ok(Attempt::declined(Outcome::Replay));
+                if let Some((scope, hash)) = &keyed {
+                    let replay = match unit.check_request_key(scope, OP, hash, now)? {
+                        KeyCheck::Replay(text) => Some(Some(text)),
+                        KeyCheck::ReplayWithoutResult => Some(None),
+                        KeyCheck::Mismatch => return Ok(Attempt::declined(Outcome::KeyConflict)),
+                        KeyCheck::New => None,
+                    };
+                    if let Some(replay) = replay {
+                        let outcome = if request.caller.is_some() {
+                            Outcome::Replayed(replay)
+                        } else {
+                            Outcome::Replay
+                        };
+                        return Ok(Attempt::declined(outcome));
                     }
-                    KeyCheck::Mismatch => return Ok(Attempt::declined(Outcome::KeyConflict)),
-                    KeyCheck::New => {}
                 }
 
-                let row =
-                    claim_v2::selected(unit, EntityKind::Goal, &request.goal, request.revision)?;
+                let row = match request.expected {
+                    Some(expected) => {
+                        claim_v2::selected(unit, EntityKind::Goal, &request.goal, expected)?
+                    }
+                    None => unit.get(EntityKind::Goal, &request.goal)?.ok_or_else(|| {
+                        StoreError::Backend(DomainError::GoalNotFound(request.goal.clone()).into())
+                    })?,
+                };
                 let Entity::Goal(mut goal) = row.entity else {
                     return Err(StoreError::Unrepresentable);
                 };
                 if !goal.status.can_transition_to(GoalStatus::Paused) {
-                    return Ok(Attempt::declined(Outcome::NotPausable));
+                    let outcome = if request.caller.is_some() {
+                        Outcome::CannotPause(goal.status)
+                    } else {
+                        Outcome::NotPausable
+                    };
+                    return Ok(Attempt::declined(outcome));
                 }
                 // 1.0 reads an empty assignee as unassigned.
                 let assignee = goal.assignee.clone().filter(|id| !id.is_empty());
@@ -328,7 +416,7 @@ impl Transaction {
                 let at = iso_from_epoch_ms(now);
                 goal.status = GoalStatus::Paused;
                 goal.updated_at = Some(at.clone());
-                unit.update(Entity::Goal(goal), row.revision)?;
+                let record = unit.update(Entity::Goal(goal), row.revision)?;
                 for (mut task, revision) in pending {
                     let id = task.id.clone();
                     task.status = TaskStatus::Cancelled;
@@ -344,8 +432,32 @@ impl Transaction {
                 if let Some(assignee) = &assignee {
                     end_autonomy_after_last_goal(unit, assignee)?;
                 }
-                unit.store_request_key(&scope, OP, &hash, "paused", now)?;
-                Ok(Attempt::Done(Outcome::Paused, released))
+                let outcome = if request.caller.is_some() {
+                    let Entity::Goal(goal) = record.entity else {
+                        return Err(StoreError::Unrepresentable);
+                    };
+                    #[derive(serde::Serialize)]
+                    struct Versioned {
+                        entity: Box<orch_domain::Goal>,
+                        revision: Revision,
+                    }
+                    let text = serde_json::to_string(&Versioned {
+                        entity: goal,
+                        revision: record.revision,
+                    })
+                    .map_err(|_| StoreError::Unrepresentable)?;
+                    Outcome::Applied(text)
+                } else {
+                    Outcome::Paused
+                };
+                if let Some((scope, hash)) = keyed {
+                    let text = match &outcome {
+                        Outcome::Applied(text) => text.as_str(),
+                        _ => "paused",
+                    };
+                    unit.store_request_key(&scope, OP, &hash, text, now)?;
+                }
+                Ok(Attempt::Done(outcome, released))
             })
             .await
     }
@@ -423,3 +535,116 @@ mod assembled;
 mod retention;
 #[cfg(test)]
 mod transactions;
+
+#[cfg(test)]
+mod joined_tests {
+    use super::*;
+    use crate::orchestrator::lifecycle_v2::assembly::recovery_fixture;
+    use orch_core::{store::Principal, test_support::clock::FixedClock};
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn joined_pause_uses_optional_revision_and_the_authenticated_receipt() {
+        let root = tempfile::tempdir().expect("an invented project");
+        let data = recovery_fixture::data(&root.path().join("data"));
+        let owner = |identity: &str| Caller {
+            project: "joined-pause-fixture".into(),
+            principal: Principal::Owner {
+                identity: identity.into(),
+            },
+        };
+        let base = owner("runtime");
+        let caller = owner("session");
+        let (storage, _) = recovery_fixture::sqlite(&data);
+        let authority = Authority::begin(Arc::clone(&storage), base.clone())
+            .await
+            .expect("a fresh restart session");
+        let transaction = Transaction::new(
+            Arc::new(authority),
+            base.clone(),
+            Arc::new(FixedClock::at(0)),
+        );
+        let pause = |goal: &str, expected, key| {
+            transaction.apply_order_owned(
+                (),
+                Order::joined(caller.clone(), goal.to_owned(), expected, key),
+                Vec::new(),
+                |_| {},
+            )
+        };
+        storage.transaction(base.clone(), Lane::Entities, |unit| {
+            let at = iso_from_epoch_ms(0);
+            for (id, assignee) in [("goal_keyed", Some("agt_local")), ("goal_plain", None)] {
+                let goal = serde_json::from_value(json!({
+                    "id": id, "title": "invented", "description": "", "status": "active",
+                    "assignee": assignee, "created_at": at
+                })).expect("the seeded goal");
+                unit.create(Entity::Goal(Box::new(goal)))?;
+            }
+            let task = serde_json::from_value(json!({
+                "id": "tsk_child", "title": "invented child", "description": "", "status": "todo",
+                "priority": 2, "assignee": "agt_local", "goalId": "goal_keyed", "labels": ["autonomous"],
+                "created_at": at, "updated_at": at, "attempts": 0, "max_attempts": 3
+            })).expect("the seeded child");
+            unit.create(Entity::Task(Box::new(task)))?;
+            Ok(())
+        }).await.expect("store fixture goal and task");
+
+        let key = "joined-pause-proof-key";
+        let hash = "1".repeat(64);
+        let request_key = || Some((key.to_owned(), hash.clone()));
+        let stale = pause(
+            "goal_keyed",
+            Some(Revision::ONE.next().expect("revision two")),
+            request_key(),
+        )
+        .await
+        .expect_err("the comparison refused before the first write");
+        assert!(matches!(stale, StoreError::StaleRevision { .. }));
+        let Outcome::Applied(text) = pause("goal_keyed", Some(Revision::ONE), request_key())
+            .await
+            .expect("the pause settled")
+        else {
+            panic!("the pause applied");
+        };
+        let reply: Value = serde_json::from_str(&text).expect("a JSON receipt");
+        assert_eq!(reply["entity"]["status"], "paused");
+        assert_eq!(reply["revision"], 2);
+        assert_eq!(
+            pause("goal_keyed", Some(Revision::ONE), request_key())
+                .await
+                .expect("the replay settled"),
+            Outcome::Replayed(Some(text)),
+        );
+
+        let view = storage
+            .read(caller.clone())
+            .await
+            .expect("the project is readable");
+        let task = view
+            .get(EntityKind::Task, "tsk_child")
+            .await
+            .expect("read the child")
+            .expect("the child exists");
+        assert!(matches!(task.entity, Entity::Task(task) if task.status == TaskStatus::Cancelled));
+        drop(view);
+        let base_scope = RequestScope::of(&base, key).expect("a valid key scope");
+        let absent = storage
+            .transaction(base, Lane::Entities, move |unit| {
+                unit.check_request_key(&base_scope, OP, &hash, 0)
+            })
+            .await
+            .expect("look up the other owner's key");
+        assert!(matches!(absent, KeyCheck::New));
+        let Outcome::Applied(text) = pause("goal_plain", None, None)
+            .await
+            .expect("the plain pause settled")
+        else {
+            panic!("the plain pause applied");
+        };
+        let reply: Value = serde_json::from_str(&text).expect("a JSON receipt");
+        assert_eq!(reply["entity"]["status"], "paused");
+        assert_eq!(reply["revision"], 2);
+        storage.close().await.expect("the fixture storage closes");
+    }
+}

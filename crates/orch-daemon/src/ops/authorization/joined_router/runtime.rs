@@ -222,6 +222,16 @@ impl Runtime for HandleRuntime {
         self.handle.write(caller, work)
     }
 
+    fn pause_goal(
+        &self,
+        caller: Caller,
+        goal: String,
+        expected: Option<orch_core::store::Revision>,
+        key: Option<(String, String)>,
+    ) -> impl Future<Output = super::goal_transitions::PauseReply> + Send + 'static {
+        self.handle.pause_goal(caller, goal, expected, key)
+    }
+
     fn cancel_task(
         &self,
         caller: Caller,

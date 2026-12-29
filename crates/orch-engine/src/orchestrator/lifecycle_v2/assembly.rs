@@ -940,22 +940,80 @@ impl Lifecycle {
         &self,
         request: pause::Request,
     ) -> Result<pause::Outcome, cancel::Error> {
-        let gate = match self.inner.admit_transition().await {
-            Ok(Ok(gate)) => gate,
-            Ok(Err(_)) => return Ok(pause::Outcome::RecoveryPending),
-            Err(error) => return Err(cancel::Error::Admission(error.into())),
+        let Some(hold) = self.hold_pause().await? else {
+            return Ok(pause::Outcome::RecoveryPending);
         };
-        let releasing = self.inner.hold_release().await?;
         Ok(self
             .pause
             .apply_owned(
-                (gate, releasing),
+                hold,
                 request,
                 self.inner.retained_runs(),
                 self.inner.pause_retirement(),
             )
             .await?)
     }
+
+    async fn hold_pause(&self) -> Result<Option<impl Send + 'static>, cancel::Error> {
+        let gate = match self.inner.admit_transition().await {
+            Ok(Ok(gate)) => gate,
+            Ok(Err(_)) => return Ok(None),
+            Err(error) => return Err(cancel::Error::Admission(error.into())),
+        };
+        let releasing = self.inner.hold_release().await?;
+        Ok(Some((gate, releasing)))
+    }
+
+    /// The same R38 pause with the joined owner's authenticated request and
+    /// optional revision and canonical key. A false replay flag is applied.
+    pub(crate) async fn pause_joined_goal(
+        &self,
+        caller: Caller,
+        goal: String,
+        expected: Option<orch_core::store::Revision>,
+        key: Option<(String, String)>,
+    ) -> Result<super::pause::JoinedAnswer, crate::NativeReadError> {
+        use crate::NativeReadError;
+        use orch_domain::DomainError;
+
+        let Some(hold) = self
+            .hold_pause()
+            .await
+            .map_err(|_| NativeReadError::Stopping)?
+        else {
+            return Ok(Err(DomainError::Other(
+                "goal pause is waiting for recovery".into(),
+            )));
+        };
+        let result = self
+            .pause
+            .apply_order_owned(
+                hold,
+                pause::Order::joined(caller, goal, expected, key),
+                self.inner.retained_runs(),
+                self.inner.pause_retirement(),
+            )
+            .await;
+        Ok(match result {
+            Ok(pause::Outcome::Applied(text)) => Ok((false, Some(text))),
+            Ok(pause::Outcome::Replayed(text)) => Ok((true, text)),
+            Ok(pause::Outcome::KeyConflict) => Err(DomainError::Other(
+                "this request key was used with a different request".into(),
+            )),
+            Ok(pause::Outcome::CannotPause(old)) => Err(DomainError::InvalidArguments(format!(
+                "Cannot transition goal from '{old}' to 'paused'"
+            ))),
+            Ok(pause::Outcome::ActiveExecution) => Err(DomainError::Other(
+                "goal pause cannot verify a child task's execution".into(),
+            )),
+            Err(StoreError::Backend(orch_core::Error::Domain(DomainError::GoalNotFound(id)))) => {
+                Err(DomainError::GoalNotFound(id))
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(StoreError::Unrepresentable.into()),
+        })
+    }
+
     pub(crate) async fn switch_gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.inner.switch_gate().await
     }

@@ -258,7 +258,7 @@ pub(super) struct Refusing {
     staging: Arc<StagingChanges>,
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
-    scratch: Option<(Staging, Arc<DataDir>)>,
+    pub(super) scratch: Option<(Staging, Arc<DataDir>)>,
     /// The invented project whose registry files the host may open.
     remotes: Option<std::path::PathBuf>,
     /// What the host answers about unfinished peer work. Without one it fails.
@@ -464,6 +464,16 @@ impl Runtime for Refusing {
                 None => refused.await,
             }
         }
+    }
+
+    fn pause_goal(
+        &self,
+        _caller: Caller,
+        _goal: String,
+        _expected: Option<orch_core::store::Revision>,
+        _key: Option<(String, String)>,
+    ) -> impl Future<Output = super::goal_transitions::PauseReply> + Send + 'static {
+        self.refuse("pause_goal")
     }
 
     fn cancel_task(
