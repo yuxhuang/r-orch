@@ -26,9 +26,12 @@ use super::super::{
     session::{Authenticated, Served, enter, enter_staging},
 };
 
+use super::attachments::ordinary::AttachmentKeys;
+
 #[derive(Default)]
 pub(in crate::ops::authorization) struct StagingChanges {
     transfers: Mutex<Transfers>,
+    pub(super) attachment_keys: AttachmentKeys,
 }
 
 pub(in crate::ops::authorization) enum StagingReply {

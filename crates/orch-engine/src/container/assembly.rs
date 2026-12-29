@@ -27,7 +27,7 @@ use orch_core::{
 };
 #[cfg(test)]
 use orch_infra::data_dir::DataDirError;
-use orch_infra::sqlite::{AttachedWork, PublishedAttachments, RetainedWrite};
+use orch_infra::sqlite::{AttachedWork, PublishedAttachments, RetainedWrite, WriteOutcome};
 #[cfg(test)]
 use orch_infra::sqlite::{ConnectionRole, SavedDispatchStore, open_connection};
 use orch_infra::{
@@ -53,6 +53,14 @@ use orch_infra::{
 use orch_infra::{
     blob::BlobHash,
     sqlite::{EXPORT_NOTICE, ExportBackup},
+};
+
+// The attached-write fixture uses the same assembly boundary as the writer.
+#[cfg(test)]
+use orch_infra::{
+    blob::DiskBlobStore,
+    data_dir::{Holder, LockKind},
+    sqlite::{BlobRetirement, test_support::open as open_attachment_storage},
 };
 
 use crate::{
@@ -1629,8 +1637,10 @@ impl NativeRuntime {
         files: PublishedAttachments,
         work: AttachedWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        let receipt = self.begin_write_job(caller, |mut write| async move {
-            write.attempt_attached(files, work).await
+        let receipt = self.admit_request(caller, |owner, caller| {
+            owner
+                .writes
+                .attached_job(owner.storage.clone(), caller, files, work)
         });
         write::settle(receipt, "native write receipt lost").await
     }

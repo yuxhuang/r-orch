@@ -8,7 +8,7 @@ use std::sync::{Arc, atomic::Ordering};
 use orch_core::ids::IdGenerator;
 use orch_core::store::request_keys::KeyCheck;
 use orch_core::store::{self, Caller, Entity, StoreError, UnitOfWork};
-use orch_engine::{NativeReadError, disk_floor::FilesystemSpace};
+use orch_engine::{NativeReadError, NativeRuntime, disk_floor::FilesystemSpace};
 use orch_infra::sqlite::{AttachedWork, PublishedAttachments, WriteAttempt};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::{Request, args::TaskUpdateFieldsArgs};
@@ -17,7 +17,7 @@ use orch_proto::v3::revision::Revision;
 use super::{AdmittedChange, diagnosed, reported, staging::StagingChanges, work_admission};
 use crate::ops::authorization::joined_reads::native_error;
 use crate::ops::protocol3::{
-    Executed, change_key, key_conflict, refuse, settle_change_attempt, store_error_with_execution,
+    Executed, change_key, refuse, settle_change_attempt, store_error_with_execution,
 };
 use crate::ops::task_changes::{EditError, LocalTaskCreate, attached_edit, reply};
 
@@ -25,7 +25,7 @@ use crate::ops::task_changes::{EditError, LocalTaskCreate, attached_edit, reply}
     not(test),
     expect(dead_code, reason = "ordinary source admission is not wired yet")
 )]
-mod ordinary;
+pub(super) mod ordinary;
 
 #[derive(Clone)]
 enum AttachedTask {
@@ -67,7 +67,7 @@ impl AdmittedChange {
         staging: &StagingChanges,
         ids: Arc<dyn IdGenerator>,
         sample: impl AsyncFnMut(store::attention::DiskSubject) -> Result<FilesystemSpace, StoreError>,
-        preflight_write: impl FnOnce(Caller, Vec<String>, AttachedWork) -> W,
+        preflight_write: impl Fn(Caller, Vec<String>, AttachedWork) -> W,
         publish: impl FnOnce(Caller, Vec<(String, Vec<u8>)>) -> P,
         attached: impl FnOnce(Caller, PublishedAttachments, AttachedWork) -> A,
     ) -> Result<Option<Executed>, ErrorBody>
@@ -115,11 +115,12 @@ impl AdmittedChange {
         let now = self.now_ms;
         let candidate = task.clone();
         let proposed = names.clone();
+        let preflight_key = key.clone();
         let attempt = preflight_write(
             self.caller.clone(),
             names.clone().unwrap_or_default(),
             Box::new(move |unit| {
-                let outcome = match key {
+                let outcome = match preflight_key {
                     Some((scope, op, hash)) => unit.check_request_key(&scope, &op, &hash, now)?,
                     None => KeyCheck::New,
                 };
@@ -150,20 +151,43 @@ impl AdmittedChange {
         if let Err(error) = settle_change_attempt(attempt) {
             return diagnosed(Err(error), detail.try_recv().ok()).map(Some);
         }
-        match checked
-            .await
-            .map_err(|_| refuse("attachment preflight lost its result"))?
-        {
-            KeyCheck::Replay(result) => {
-                return Ok(Some(Executed::Replayed(Some(result))));
-            }
-            KeyCheck::ReplayWithoutResult => {
-                return Ok(Some(Executed::Replayed(None)));
-            }
-            KeyCheck::Mismatch => return Err(key_conflict()),
-            KeyCheck::New => {}
-        }
-
+        let mut initial = Some(
+            checked
+                .await
+                .map_err(|_| refuse("attachment preflight lost its result"))?,
+        );
+        // Recheck a durable New under the reservation before consuming a
+        // staged ticket. The first lookup already ran in preflight.
+        let reservation = staging
+            .attachment_keys
+            .admit(key.as_ref().map(|(scope, _, _)| scope), async |scope| {
+                if let Some(check) = initial.take() {
+                    return Ok(check);
+                }
+                let (_, op, hash) = key.as_ref().expect("lookup requires a key");
+                let (send, checked) = tokio::sync::oneshot::channel();
+                let (scope, op, hash) = (scope.clone(), op.clone(), hash.clone());
+                let attempt = preflight_write(
+                    self.caller.clone(),
+                    Vec::new(),
+                    Box::new(move |unit| {
+                        let outcome = unit.check_request_key(&scope, &op, &hash, now)?;
+                        let _ = send.send(outcome);
+                        Ok(None)
+                    }),
+                )
+                .await
+                .map_err(before_write_error)?;
+                settle_change_attempt(attempt)?;
+                checked
+                    .await
+                    .map_err(|_| refuse("attachment preflight lost its result"))
+            })
+            .await?;
+        let reservation = match reservation {
+            ordinary::KeyAdmission::New(key) => key,
+            ordinary::KeyAdmission::Replay(result) => return Ok(Some(result)),
+        };
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
@@ -187,14 +211,17 @@ impl AdmittedChange {
         let result = self
             .run(
                 move |caller, work| {
-                    attached(
-                        caller,
-                        files,
-                        Box::new(move |unit| {
-                            work(unit)?;
-                            Ok(task_id.try_recv().ok())
-                        }),
-                    )
+                    NativeRuntime::with_attachment_key(reservation, async move {
+                        attached(
+                            caller,
+                            files,
+                            Box::new(move |unit| {
+                                work(unit)?;
+                                Ok(task_id.try_recv().ok())
+                            }),
+                        )
+                        .await
+                    })
                 },
                 move |unit| {
                     let result = task.apply(unit, ids.as_ref(), names).map(|(id, reply)| {
