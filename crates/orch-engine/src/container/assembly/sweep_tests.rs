@@ -409,6 +409,8 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     rig.register(0..130, None);
     let sweeper = rig.sweeper();
     assert_eq!(due(&rig.jobs(&sweeper), &sweeper).await, T0);
+    let first_marks = rig.marks();
+    assert_eq!(first_marks, [vec![Some(T0); 128], vec![None; 2]].concat());
     drop(sweeper);
 
     // Stopped between two marking pages.
@@ -416,18 +418,21 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     rig.at(T0 + DAY);
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
-    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
-    assert_eq!(rig.marks(), [vec![Some(T0); 128], vec![None; 2]].concat());
+    // The first 128 are still in their grace period. This page marks the last two.
     assert_eq!(due(&jobs, &sweeper).await, T0 + 2 * DAY);
+    let marks = rig.marks();
     assert_eq!(
-        rig.marks(),
+        marks,
         [vec![Some(T0); 128], vec![Some(T0 + DAY); 2]].concat()
     );
-    // Stopped between a page that retired and the next.
+    assert_eq!(marks[..128], first_marks[..128]);
+
+    // Only the first 128 are old enough to retire, so one page ends the round.
     rig.at(T0 + WEEK);
-    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK + DAY);
     let first = rig.pending().await;
     assert_eq!(first.len(), 128);
+    assert_eq!(rig.marks(), vec![Some(T0 + DAY); 2]);
     drop(sweeper);
 
     let rig = rig.restart().await;
@@ -439,9 +444,11 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     assert_eq!(rig.marks(), vec![Some(T0 + DAY); 2]);
     assert_eq!(rig.pending().await, first);
     rig.at(T0 + DAY + WEEK);
-    due(&jobs, &sweeper).await;
+    assert_eq!(due(&jobs, &sweeper).await, T0 + 2 * DAY + WEEK);
+    assert!(rig.marks().is_empty());
     let mut all = rig.pending().await;
     assert_eq!(all.len(), 130);
+    all.sort();
     all.dedup();
     assert_eq!(all.len(), 130);
 }
