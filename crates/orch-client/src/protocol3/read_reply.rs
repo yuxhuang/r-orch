@@ -9,10 +9,206 @@ use orch_proto::frame::{MAX_DEPTH, Part, PartKind, StreamEncoding, StreamedResul
 use orch_proto::ndjson;
 use orch_proto::v3::response::OkFrame3;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 
 /// A frame that does not fit the stream it arrived in.
 #[derive(Debug)]
 pub(super) struct Invalid;
+
+/// Refuse an orphaned or malformed [`StreamedResult`] summary when zero
+/// `result_chunk` parts arrived.
+///
+/// The protocol reserves the top-level `"streamed"` object key for
+/// [`StreamedResult`] summaries; no operation returns an inline JSON object
+/// carrying that top-level key. Positional array summaries (valid or
+/// malformed) are also refused, while ordinary inline arrays and nested
+/// objects are preserved.
+pub(super) fn reject_orphaned_summary(ok: &RawValue) -> Result<(), Invalid> {
+    let raw = ok.get();
+    let trimmed = raw.trim_ascii_start();
+    if trimmed.starts_with('{') {
+        ndjson::check_depth(raw.as_bytes(), MAX_DEPTH).map_err(|_| Invalid)?;
+        if has_top_level_streamed_key(raw)? {
+            return Err(Invalid);
+        }
+        return Ok(());
+    }
+    if trimmed.starts_with('[') {
+        ndjson::check_depth(raw.as_bytes(), MAX_DEPTH).map_err(|_| Invalid)?;
+        if is_positional_summary(raw)? {
+            return Err(Invalid);
+        }
+    }
+    Ok(())
+}
+
+fn has_top_level_streamed_key(raw: &str) -> Result<bool, Invalid> {
+    struct HasStreamedKey(bool);
+
+    impl<'de> serde::Deserialize<'de> for HasStreamedKey {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = HasStreamedKey;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut found = false;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        if key == "streamed" {
+                            found = true;
+                        }
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                    Ok(HasStreamedKey(found))
+                }
+            }
+
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    serde_json::from_str::<HasStreamedKey>(raw)
+        .map(|found| found.0)
+        .map_err(|_| Invalid)
+}
+
+fn is_positional_summary(raw: &str) -> Result<bool, Invalid> {
+    if ndjson::decode::<StreamedResult>(raw.as_bytes()).is_ok() {
+        return Ok(true);
+    }
+
+    enum Elem {
+        Bool,
+        Str(String),
+        Int,
+        Other,
+    }
+
+    impl<'de> serde::Deserialize<'de> for Elem {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Elem;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON value")
+                }
+
+                fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(Elem::Bool)
+                }
+
+                fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(Elem::Int)
+                }
+
+                fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(Elem::Int)
+                }
+
+                fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(Elem::Other)
+                }
+
+                fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                    Ok(Elem::Str(value.to_owned()))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(Elem::Other)
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    Ok(Elem::Other)
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(Elem::Other)
+                }
+            }
+
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+
+    struct PositionalSummary(bool);
+
+    impl<'de> serde::Deserialize<'de> for PositionalSummary {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = PositionalSummary;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON array")
+                }
+
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let Some(first) = seq.next_element::<Elem>()? else {
+                        return Ok(PositionalSummary(false));
+                    };
+                    if !matches!(first, Elem::Bool) {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        return Ok(PositionalSummary(false));
+                    }
+                    let Some(second) = seq.next_element::<Elem>()? else {
+                        return Ok(PositionalSummary(false));
+                    };
+                    if matches!(&second, Elem::Str(s) if s == "json_utf8") {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        return Ok(PositionalSummary(true));
+                    }
+                    let third = seq.next_element::<Elem>()?;
+                    let fourth = seq.next_element::<Elem>()?;
+                    let mut extra = false;
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        extra = true;
+                    }
+                    let looks_like_bad_encoding_summary = !extra
+                        && matches!(second, Elem::Str(_))
+                        && matches!(third, Some(Elem::Int))
+                        && matches!(
+                            fourth,
+                            Some(Elem::Str(ref digest))
+                                if digest.len() == 64
+                                    && digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        );
+                    Ok(PositionalSummary(looks_like_bad_encoding_summary))
+                }
+            }
+
+            deserializer.deserialize_seq(Visitor)
+        }
+    }
+
+    serde_json::from_str::<PositionalSummary>(raw)
+        .map(|found| found.0)
+        .map_err(|_| Invalid)
+}
 
 /// The chunks of one read's reply so far, at most
 /// [`MAX_STREAMED_RESULT_BYTES`].
@@ -42,26 +238,22 @@ impl Parts {
         Ok(())
     }
 
-    /// The read's terminal `ok`: as it came when no part preceded it, and
-    /// otherwise with the reassembled bytes in place of their summary.
+    /// The read's terminal `ok`: as it came when no part preceded it (provided
+    /// it is not an orphaned or malformed streamed summary), and otherwise
+    /// with the reassembled bytes in place of their summary.
     pub(super) fn finish(self, mut terminal: OkFrame3) -> Result<OkFrame3, Invalid> {
         if terminal.replayed {
             return Err(Invalid);
         }
-        let is_object = terminal.ok.get().trim_ascii_start().starts_with('{');
-        let summary = if is_object {
-            ndjson::decode::<StreamedResult>(terminal.ok.get().as_bytes())
-        } else {
-            Err(ndjson::CodecError::Empty)
-        };
         if self.next == 0 {
-            // A summary without its parts is an incomplete stream, not a result.
-            return match summary {
-                Ok(summary) if summary.streamed => Err(Invalid),
-                _ => Ok(terminal),
-            };
+            reject_orphaned_summary(&terminal.ok)?;
+            return Ok(terminal);
         }
-        let summary = summary.map_err(|_| Invalid)?;
+        if !terminal.ok.get().trim_ascii_start().starts_with('{') {
+            return Err(Invalid);
+        }
+        let summary: StreamedResult =
+            ndjson::decode(terminal.ok.get().as_bytes()).map_err(|_| Invalid)?;
         if !summary.streamed
             || summary.encoding != StreamEncoding::JsonUtf8
             || summary.bytes != self.bytes.len() as u64

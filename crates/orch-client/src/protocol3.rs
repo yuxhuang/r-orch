@@ -103,6 +103,7 @@ pub mod assign;
 pub mod call;
 pub mod db_export;
 pub mod db_status;
+pub mod ordinary;
 mod read_reply;
 pub mod task_change;
 pub mod team_change;
