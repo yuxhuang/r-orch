@@ -2,9 +2,11 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use orch_core::ids::IdGenerator;
 use orch_core::store::{Caller, StoreError, attention::DiskSubject};
 use orch_engine::{NativeReadError, disk_floor::FilesystemSpace};
 use orch_infra::data_dir::staging::Staging;
+use orch_infra::ids::NanoIdGenerator;
 use orch_proto::error::ErrorBody;
 use orch_proto::ops::{
     Request,
@@ -83,7 +85,7 @@ impl StagingChanges {
                     session,
                     &args.input_transfer,
                     TransferRoot::Native(&root),
-                    || format!("img-{}", args.input_transfer.0.as_str()),
+                    || NanoIdGenerator.generate("img"),
                 )
                 .map(StagingReply::Image),
             _ => unreachable!("request was admitted for staging"),
