@@ -80,6 +80,7 @@ use tokio::{
 mod attachment_read;
 mod database;
 mod health;
+mod launches;
 mod request_handle;
 mod settings;
 mod task_cancel;
@@ -89,6 +90,7 @@ use health::{
     FailureCause, FailureConnection, FailureSide, FatalKind, LatchedFailure, StorageHealth,
     ToolFailure, ToolFailures,
 };
+pub use launches::{LaunchError, LaunchKind, LaunchTicket, Launched, Round, RoundResult};
 pub use request_handle::JoinedRequestHandle;
 pub use stop_report::{StopPart, StopReporter};
 pub use task_cancel::{CancelTask, TaskCancelled};
@@ -203,7 +205,7 @@ pub(crate) struct Inactive {
     pub(crate) facade: Arc<native_facade::NativeFacade>,
     events: Arc<EventBus>,
     /// The last scheduler tick this owner recorded. Empty until its first.
-    last_tick: Mutex<Option<TickSample>>,
+    last_tick: Arc<Mutex<Option<TickSample>>>,
     adapters: Arc<AdapterRegistry>,
     caller: Caller,
     config: orch_domain::OrchestratorConfig,
@@ -216,6 +218,9 @@ pub(crate) struct Inactive {
     reads: Mutex<JoinSet<()>>,
     writes: Arc<write::Writes>,
     transitions: write::Writes,
+    launch_routes: std::sync::OnceLock<Arc<launches::Routes>>,
+    launch_port: std::sync::OnceLock<Arc<saved_dispatch::SavedRow>>,
+    automatic: std::sync::OnceLock<Arc<launches::Automatic>>,
     requests: Arc<RequestGate>,
     #[cfg(test)]
     cancel_between_units: Mutex<Option<stop_tests::CancelPhase>>,
@@ -233,6 +238,7 @@ pub(crate) struct Inactive {
     switch_book: std::sync::OnceLock<Arc<crate::joined_controls::Controls>>,
     deletion_exclusion: DeletionExclusion,
     clock: Arc<dyn Clock>,
+    ids: Arc<dyn orch_core::ids::IdGenerator>,
     backup_failure: Arc<Mutex<Option<BackupToolFailure>>>,
     export_failure: Arc<Mutex<Option<ExportToolFailure>>>,
     /// The served project's `.orchestry/`.
@@ -594,9 +600,10 @@ impl Inactive {
         report
     }
 
-    /// Unresolved saved-switch work makes the stop incomplete.
-    fn count_switch(&self, mut shutdown: NativeShutdown) -> NativeShutdown {
+    /// Account for retained controls that could not settle.
+    fn count_controls(&self, mut shutdown: NativeShutdown) -> NativeShutdown {
         shutdown.failed += self.switch_lines().map_or(0, switch_writer::unresolved);
+        shutdown.failed += usize::from(self.automatic.get().is_some_and(|loop_| loop_.failed()));
         shutdown
     }
 
@@ -624,7 +631,7 @@ impl Inactive {
         choice: switch_writer::StartChoice,
         activation: switch_writer::Activation,
         receipt: Option<StartupReceipt>,
-    ) -> orch_core::store::Result<switch_writer::Installed> {
+    ) -> orch_core::store::Result<(switch_writer::Installed, Arc<saved_dispatch::SavedRow>)> {
         let port =
             saved_dispatch::SavedRow::bind(self.storage.clone(), self.caller.clone(), policy)?
                 .with_startup_receipt(receipt);
@@ -634,17 +641,21 @@ impl Inactive {
             Box::pin(async move { lifecycle.switch_gate().await })
         });
         self.lifecycle.ask_controls(controls.clone());
+        // A fresh outbound start now waits for the paired launch installation.
+        self.outbound.require_pairing();
         // `ask_controls` takes one book for a runtime.
         let _ = self.switch_book.set(controls.clone());
-        Ok(switch_writer::SwitchWriter::install(
+        let port = Arc::new(port);
+        let installed = switch_writer::SwitchWriter::install(
             controls,
-            Arc::new(port),
+            port.clone(),
             gate,
             initial,
             choice,
             activation,
         )
-        .await)
+        .await;
+        Ok((installed, port))
     }
 
     /// The stop lines of the book, or `None` where no switch writer was
@@ -973,6 +984,16 @@ pub struct NativeRuntime {
 }
 
 impl NativeRuntime {
+    /// Install one paired disk check before publishing either launch route.
+    /// Until it succeeds on a runtime that serves the saved switch, a fresh
+    /// [`Self::dispatch_remote`] start answers blocked, `not_installed`.
+    pub fn install_launches(
+        &self,
+        disk: Arc<dyn DiskProbe>,
+    ) -> std::result::Result<(), LaunchError> {
+        self.joined_request_handle().install_launches(disk)
+    }
+
     /// Normal compiled construction. The caller already holds the exact
     /// exclusive data directory, and `image` is an installed absolute
     /// bootstrap image; there is no PATH discovery.
@@ -1050,7 +1071,7 @@ impl NativeRuntime {
         initial: Setting,
         choice: switch_writer::StartChoice,
     ) -> std::result::Result<Self, ServeFailure> {
-        let installed = inner
+        let (installed, _) = inner
             .install_switch(
                 controls,
                 policy,
@@ -1781,7 +1802,9 @@ impl NativeRuntime {
     /// A served runtime claims and sends nothing for this request while
     /// dispatch is off (R44): it answers blocked, `switched_off` or
     /// `switch_unreadable`, though finishes parked by earlier runs may settle
-    /// on its way. A stored receipt replays whatever the state, also one
+    /// on its way. A served switch whose paired launch installation is
+    /// incomplete answers blocked, `not_installed`, for a fresh start, before
+    /// any place, claim or Submit. A stored receipt replays whatever the state, also one
     /// committed while this request waited for the claim gate. Work another
     /// controller sends here is not this entry: it is stored as before,
     /// whatever the state.
@@ -1849,7 +1872,7 @@ impl NativeRuntime {
         };
         let mut shutdown = NativeShutdown::from(report);
         if shutdown.workspace_outstanding.is_empty() {
-            shutdown = self.inner.count_switch(shutdown);
+            shutdown = self.inner.count_controls(shutdown);
         }
         let prune = self
             .inner
@@ -2135,7 +2158,7 @@ impl NativeRuntime {
                         stop_report::disposals(to, &report);
                     }
                     let clean = stop_report::clean(&report);
-                    let settled = inner.count_switch(NativeShutdown::from(report));
+                    let settled = inner.count_controls(NativeShutdown::from(report));
                     if let Some(to) = &to {
                         stop_report::seats(to, clean, inner.book_lines());
                     }
@@ -2575,7 +2598,7 @@ async fn build_gated(
             Arc::new(orch_infra::skills::FileSkillLoader::new()),
             config.clone(),
             clock.clone(),
-            seams.ids,
+            seams.ids.clone(),
             events.clone(),
         )
         .sealed_by(sealed)
@@ -2615,6 +2638,9 @@ async fn build_gated(
         reads: Default::default(),
         writes: Default::default(),
         transitions: Default::default(),
+        launch_routes: Default::default(),
+        launch_port: Default::default(),
+        automatic: Default::default(),
         requests: Default::default(),
         #[cfg(test)]
         cancel_between_units: Default::default(),
@@ -2628,6 +2654,7 @@ async fn build_gated(
         switch_book: Default::default(),
         deletion_exclusion: DeletionExclusion::default(),
         clock,
+        ids: seams.ids,
         backup_failure: Default::default(),
         export_failure: Default::default(),
         state_root,
@@ -3446,6 +3473,99 @@ mod tests {
             binary_version: "test".into(),
             executable: "/synthetic".into(),
         }
+    }
+    /// Let the existing outbound fixture exercise the public composition seam.
+    pub(super) fn runtime_over(engine: Inactive) -> NativeRuntime {
+        NativeRuntime::over(engine)
+    }
+
+    async fn automatic_fixture(enabled: bool) -> (tempfile::TempDir, NativeRuntime) {
+        struct NeverSample;
+        #[async_trait::async_trait]
+        impl DiskProbe for NeverSample {
+            async fn space(&self, _: &Path) -> io::Result<FilesystemSpace> {
+                panic!("the proof must stop before the disk sample");
+            }
+        }
+
+        let root = fixture_root();
+        orch_core::test_support::assert_hermetic(root.path());
+        std::fs::create_dir(root.path().join(".orchestry")).expect("invented project");
+        let data_path = root.path().join("data");
+        let data = Arc::new(DataDir::acquire(&data_path, &holder()).expect("invented data lock"));
+        let runtime = NativeRuntime::build(
+            root.path().to_path_buf(),
+            data,
+            caller(),
+            image(root.path()),
+            environment(root.path()),
+            seams(root.path()),
+        )
+        .await
+        .expect("build inactive runtime");
+        let controls = Arc::new(crate::joined_controls::Controls::new(
+            std::time::Instant::now,
+        ));
+        runtime
+            .serve_dispatch(controls.clone(), false, Some(enabled), None)
+            .await
+            .expect("install saved switch writer");
+        runtime
+            .install_launches(Arc::new(NeverSample))
+            .expect("install launch routes");
+        controls.step(|book, seen| book.activate(seen));
+        (root, runtime)
+    }
+
+    #[tokio::test]
+    async fn a_lost_automatic_transition_is_counted_after_stop_joins_it() {
+        let (root, runtime) = automatic_fixture(false).await;
+        let handle = runtime.joined_request_handle();
+        handle.start_automatic().expect("start retained loop");
+        runtime.inner.transitions.abort_all();
+        assert!(
+            handle.start_automatic().is_err(),
+            "loss does not reopen installation"
+        );
+        let mut stop = runtime.stop();
+        let report = tokio::time::timeout(std::time::Duration::from_secs(30), stop.wait())
+            .await
+            .expect("stop joins the lost loop")
+            .as_ref()
+            .expect("storage closed and the directory was released");
+        assert_eq!(report.failed, 1);
+        let _data = DataDir::acquire(&root.path().join("data"), &holder())
+            .expect("stop released the data lock");
+    }
+
+    #[tokio::test]
+    async fn stop_cuts_the_automatic_planning_wait_and_closes_storage() {
+        let (root, runtime) = automatic_fixture(true).await;
+        let (enter, entered) = oneshot::channel();
+        *runtime
+            .inner
+            .launch_routes
+            .get()
+            .expect("installed routes")
+            .planning
+            .lock()
+            .expect("held planning probe") = Some(enter);
+        let handle = runtime.joined_request_handle();
+        handle.start_automatic().expect("start retained loop");
+        handle.wake_automatic();
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+            .await
+            .expect("loop entered planning")
+            .expect("planning signal");
+        let mut stop = runtime.stop();
+        let report = tokio::time::timeout(std::time::Duration::from_secs(30), stop.wait())
+            .await
+            .expect("Stop cuts planning")
+            .as_ref()
+            .expect("storage closed");
+        assert_eq!((report.completed, report.failed), (0, 0));
+        let _data = DataDir::acquire(&root.path().join("data"), &holder())
+            .expect("stop released the data lock");
     }
     pub(super) async fn reacquire(path: &std::path::Path) -> Arc<DataDir> {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

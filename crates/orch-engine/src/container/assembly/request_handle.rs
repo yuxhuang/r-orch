@@ -13,6 +13,7 @@
 use std::future::Future;
 use std::ops::ControlFlow;
 
+use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::{
     ActiveClaim, Arc, AttachmentRead, Caller, CancelTask, NativeReadError, OwnedSemaphorePermit,
     Page, PageRequest, ReadSnapshot, Record, RequestOwner, SnapshotWork, TaskCancelled,
@@ -39,6 +40,51 @@ where
 impl JoinedRequestHandle {
     pub(super) fn new(owner: RequestOwner) -> Self {
         Self { owner }
+    }
+
+    pub(super) fn install_launches(
+        &self,
+        disk: Arc<dyn super::DiskProbe>,
+    ) -> Result<(), LaunchError> {
+        self.owner.admit(|owner| owner.install_launches(disk))?
+    }
+
+    /// Start the installed automatic loop once, under the request gate.
+    pub fn start_automatic(&self) -> Result<(), LaunchError> {
+        self.owner.admit(|owner| owner.start_automatic())?
+    }
+
+    /// Ask the loop for a pass. Multiple pending wakes coalesce.
+    pub fn wake_automatic(&self) {
+        let _ = self.owner.admit(|owner| owner.wake_automatic());
+    }
+
+    /// Open the served owner's launch log, and register a batch if requested.
+    pub fn open_launch(
+        &self,
+        caller: Caller,
+        kind: LaunchKind,
+    ) -> impl Future<Output = Result<LaunchTicket, LaunchError>> + Send + 'static {
+        let started = self.owner.admit(|owner| owner.open_launch(caller, kind));
+        async move { launches::answer(started??).await }
+    }
+
+    /// Plan and wait for start receipts. The returned future owns the reply
+    /// only. A lost reply is unknown, and the lifecycle keeps its starts.
+    pub fn launch_round(
+        &self,
+        ticket: &LaunchTicket,
+        round: Round,
+    ) -> impl Future<Output = Result<RoundResult, LaunchError>> + Send + 'static {
+        let started = self.owner.admit(|owner| owner.launch_round(ticket, round));
+        async move {
+            let (receipt, watching) = started??;
+            let answer = launches::answer(receipt).await;
+            if answer.is_ok() {
+                watching.answered();
+            }
+            answer
+        }
     }
 
     pub fn read<T, W>(

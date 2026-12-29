@@ -248,6 +248,213 @@ async fn a_display_name_resolves_once_and_the_claim_submits_to_the_worker_agent(
 }
 
 #[tokio::test]
+async fn composed_launch_installation_puts_the_disk_check_on_outbound_starts() {
+    struct Probe(bool);
+    #[async_trait::async_trait]
+    impl DiskProbe for Probe {
+        async fn space(&self, _: &Path) -> io::Result<FilesystemSpace> {
+            if self.0 {
+                Ok(FilesystemSpace {
+                    available_bytes: 0,
+                    total_bytes: 16 * 1024 * 1024 * 1024,
+                })
+            } else {
+                Err(io::Error::other("invented disk unavailable"))
+            }
+        }
+    }
+
+    for (low, reason) in [(true, "disk_floor"), (false, "disk_unavailable")] {
+        let e = entry().await;
+        e.advertise(true, vec![advertised("w-agent", "WAgent")])
+            .await;
+        e.seed("tsk_disk", |_| {}).await;
+        let request = e.request("tsk_disk", "WAgent@worker", "disk");
+        let Entry {
+            root,
+            engine,
+            link,
+            publisher,
+        } = e;
+        let storage = engine.storage.clone();
+        let runtime = super::tests::runtime_over(engine);
+        let controls = Arc::new(crate::joined_controls::Controls::new(
+            std::time::Instant::now,
+        ));
+        runtime
+            .serve_dispatch(controls.clone(), false, Some(true), None)
+            .await
+            .expect("serve the switch");
+        runtime
+            .install_launches(Arc::new(Probe(low)))
+            .expect("install both disk routes");
+        controls.step(|book, seen| book.activate(seen));
+        let before = storage
+            .read(caller())
+            .await
+            .expect("seeded snapshot")
+            .get(EntityKind::Task, "tsk_disk")
+            .await
+            .expect("seeded task");
+        let refused = runtime
+            .dispatch_remote(request)
+            .await
+            .expect("outbound disk refusal");
+        assert_eq!(refused, Dispatched::Blocked(reason));
+        let view = storage
+            .read(caller())
+            .await
+            .expect("snapshot after refusal");
+        assert_eq!(
+            view.get(EntityKind::Task, "tsk_disk")
+                .await
+                .expect("task after refusal"),
+            before
+        );
+        assert!(view.read_leases().await.expect("lease rows").is_empty());
+        assert!(
+            view.read_pending_intents(0, 16)
+                .await
+                .expect("intent rows")
+                .is_empty()
+        );
+        let runs = Filter::Runs {
+            task: None,
+            agent: None,
+            finished_since: None,
+        };
+        assert!(
+            view.list(&runs, &PageRequest::default())
+                .await
+                .expect("run rows")
+                .items
+                .is_empty()
+        );
+        assert!(link.calls().is_empty(), "no pin or Submit");
+        drop((view, storage, link, publisher));
+        assert_eq!(runtime.shutdown().await.failed, 0);
+        drop((runtime, root));
+    }
+}
+
+#[tokio::test]
+async fn a_served_switch_refuses_fresh_outbound_starts_until_launch_installation_completes() {
+    struct Ample;
+    #[async_trait::async_trait]
+    impl DiskProbe for Ample {
+        async fn space(&self, _: &Path) -> io::Result<FilesystemSpace> {
+            Ok(FilesystemSpace {
+                available_bytes: 8 * 1024 * 1024 * 1024,
+                total_bytes: 16 * 1024 * 1024 * 1024,
+            })
+        }
+    }
+
+    let e = entry().await;
+    e.advertise(true, vec![advertised("w-agent", "WAgent")])
+        .await;
+    e.seed("tsk_stored", |_| {}).await;
+    e.seed("tsk_fresh", |_| {}).await;
+    let stored = e.request("tsk_stored", "WAgent@worker", "stored");
+    let fresh = e.request("tsk_fresh", "WAgent@worker", "fresh");
+    let Entry {
+        root,
+        engine,
+        link,
+        publisher,
+    } = e;
+    let storage = engine.storage.clone();
+    let runtime = super::tests::runtime_over(engine);
+    // A runtime that serves no switch keeps its standalone contract: this
+    // start stores the receipt that the refused runtime must still replay.
+    let Dispatched::Submitted { run, .. } = runtime
+        .dispatch_remote(stored.clone())
+        .await
+        .expect("a start before any switch is served")
+    else {
+        panic!("the standalone start was not submitted")
+    };
+    let controls = Arc::new(crate::joined_controls::Controls::new(
+        std::time::Instant::now,
+    ));
+    runtime
+        .serve_dispatch(controls.clone(), false, Some(true), None)
+        .await
+        .expect("serve the switch");
+    controls.step(|book, seen| book.activate(seen));
+
+    // Installation is absent: the entry gives out nothing.
+    let calls = link.calls();
+    let read = |storage: Arc<SqliteStorage>| async move {
+        let view = storage.read(caller()).await.expect("a snapshot");
+        let task = view
+            .get(EntityKind::Task, "tsk_fresh")
+            .await
+            .expect("the fresh task");
+        let lease = view.read_lease("tsk_fresh").await.expect("lease rows");
+        let leases = view.read_leases().await.expect("lease rows").len();
+        let intents = view
+            .read_pending_intents(0, 16)
+            .await
+            .expect("intent rows")
+            .len();
+        (task, lease, leases, intents)
+    };
+    let before = read(storage.clone()).await;
+    assert_eq!(
+        runtime
+            .dispatch_remote(fresh.clone())
+            .await
+            .expect("a refused fresh start"),
+        Dispatched::Blocked("not_installed")
+    );
+    assert_eq!(link.calls(), calls, "no pin or Submit");
+    assert_eq!(read(storage.clone()).await, before);
+    assert!(before.1.is_none());
+
+    // Falsify the witness with a storage-only change of the same row.
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let record = unit
+                .get(EntityKind::Task, "tsk_fresh")?
+                .expect("the fresh task");
+            let Entity::Task(mut task) = record.entity else {
+                panic!("a task row")
+            };
+            task.title.push_str(" revised");
+            unit.update(Entity::Task(task), record.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("the storage-only control");
+    assert_ne!(read(storage.clone()).await, before);
+
+    // The stored receipt keeps its precedence over the refusal.
+    assert!(matches!(
+        runtime
+            .dispatch_remote(stored)
+            .await
+            .expect("a replayed request"),
+        Dispatched::Replay(Some(replayed)) if replayed == run
+    ));
+
+    // Completing the paired installation lets a fresh start through.
+    runtime
+        .install_launches(Arc::new(Ample))
+        .expect("install both routes");
+    assert!(matches!(
+        runtime
+            .dispatch_remote(fresh)
+            .await
+            .expect("a fresh start after installation"),
+        Dispatched::Submitted { task, .. } if task == "tsk_fresh"
+    ));
+    drop((storage, link, publisher));
+    assert_eq!(runtime.shutdown().await.failed, 0);
+    drop((runtime, root));
+}
+
+#[tokio::test]
 async fn unresolvable_offline_ineligible_and_ambiguous_agents_claim_nothing() {
     let e = entry().await;
     e.advertise(
