@@ -1,99 +1,11 @@
 //! The 1.0 order of a completed walk (spec R49, AP4; plan T17), **inactive**:
 //! nothing calls this until the commands speak protocol 3 (plan T24).
 //!
-//! A walk reads a list by the sort `id`. 1.0 ordered it by a key of each entity
-//! and, among equal keys, by the order of saves, for which a row carries the
-//! store's `position`. A row without one cannot be placed, so then the whole
-//! walk keeps the order it was received in, and [`Restored::Received`] says so.
-//! There is no partial sort, no second walk, no tie break by id and no error.
-//!
-//! Pages may come from different states. The result is the rows as each was
-//! observed, sorted by the keys observed with them; it is not a claim that the
-//! list was ever in that order at one instant.
+//! It is [`orch_client::protocol3::paging::order`], which the client shares.
 
-use orch_domain::{Agent, Goal, Message, Task, TaskStatus, goal_status_order};
-use orch_proto::v3::page::Positioned;
-use orch_proto::v3::revision::Versioned;
-use std::cmp::Ordering;
-
-/// One row of a positioned list, as [`walk_all`](super::walk_all) collects it.
-pub type Row<T> = Versioned<Positioned<T>>;
-
-/// The entities of a completed walk, without `position` or `revision`, and which
-/// order they are in.
-#[derive(Debug, Clone, PartialEq)]
-#[must_use]
-pub enum Restored<T> {
-    /// Every row had a position: sorted by 1.0's keys, then by position.
-    Legacy(Vec<T>),
-    /// At least one row had none: the walk's own order, unchanged.
-    Received(Vec<T>),
-}
-
-/// `task.list` and `goal.tasks`.
-pub fn tasks(rows: Vec<Row<Task>>) -> Restored<Task> {
-    restore(rows, |a, b| {
-        task_rank(a.status)
-            .cmp(&task_rank(b.status))
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-    })
-}
-
-/// `goal.list`.
-pub fn goals(rows: Vec<Row<Goal>>) -> Restored<Goal> {
-    restore(rows, |a, b| {
-        goal_status_order(a.status)
-            .cmp(&goal_status_order(b.status))
-            .then_with(|| {
-                // 1.0 sorts an absent `updated_at` as an empty one.
-                let a_time = a.updated_at.as_deref().unwrap_or("");
-                let b_time = b.updated_at.as_deref().unwrap_or("");
-                b_time.cmp(a_time)
-            })
-    })
-}
-
-/// `agent.list`, whose order is that of saves alone. The rows are the stored
-/// agents only: the caller appends the remote ones once, afterwards.
-pub fn agents(rows: Vec<Row<Agent>>) -> Restored<Agent> {
-    restore(rows, |_, _| Ordering::Equal)
-}
-
-/// `message.list` and `message.inbox`.
-pub fn messages(rows: Vec<Row<Message>>) -> Restored<Message> {
-    restore(rows, |a, b| a.created_at.cmp(&b.created_at))
-}
-
-/// 1.0's display rank of a task status. The file store's own is private, and this
-/// crate has no dependency on it outside tests.
-fn task_rank(status: TaskStatus) -> u8 {
-    match status {
-        TaskStatus::InProgress => 0,
-        TaskStatus::Retrying => 1,
-        TaskStatus::Review => 2,
-        TaskStatus::Todo => 3,
-        TaskStatus::Done => 4,
-        TaskStatus::Failed => 5,
-        TaskStatus::Cancelled => 6,
-    }
-}
-
-/// Sort by `key`, then by position, when every row has one.
-fn restore<T>(mut rows: Vec<Row<T>>, key: impl Fn(&T, &T) -> Ordering) -> Restored<T> {
-    let positioned = rows.iter().all(|row| row.entity.position.is_some());
-    if positioned {
-        rows.sort_by(|a, b| {
-            key(&a.entity.entity, &b.entity.entity)
-                .then_with(|| a.entity.position.cmp(&b.entity.position))
-        });
-    }
-    let entities = rows.into_iter().map(|row| row.entity.entity).collect();
-    if positioned {
-        Restored::Legacy(entities)
-    } else {
-        Restored::Received(entities)
-    }
-}
+pub use orch_client::protocol3::paging::order::{
+    Restored, Row, agents, goals, messages, runs, tasks, teams,
+};
 
 #[cfg(test)]
 mod tests {
@@ -104,6 +16,7 @@ mod tests {
     };
     use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, Storage, StorageExt};
     use orch_daemon::ops::protocol3::list_page_at;
+    use orch_domain::{Agent, Goal, Message, Task, TaskStatus};
     use orch_infra::clock::SystemClock;
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -112,9 +25,11 @@ mod tests {
         FileAgentStore, FileGoalStore, FileMessageStore, FileTaskStore, Paths,
     };
     use orch_proto::error::ErrorBody;
+    use orch_proto::v3::page::Positioned;
     use orch_proto::v3::page::{Cursor, Page, Position, invalid_cursor_error};
     use orch_proto::v3::request::RequestFrame3;
     use orch_proto::v3::revision::Revision;
+    use orch_proto::v3::revision::Versioned;
     use serde::Serialize;
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
@@ -545,5 +460,19 @@ mod tests {
         assert_plain(goals(vec![row(goal("a", "active", None), None)]));
         assert_plain(agents(vec![row(agent("a"), Some(1))]));
         assert_plain(messages(vec![row(message("a", AT), None)]));
+    }
+
+    /// 1.0's display rank of a task status, stated apart from the code under
+    /// test so that the fixture's order is checked and not repeated.
+    fn task_rank(status: TaskStatus) -> u8 {
+        match status {
+            TaskStatus::InProgress => 0,
+            TaskStatus::Retrying => 1,
+            TaskStatus::Review => 2,
+            TaskStatus::Todo => 3,
+            TaskStatus::Done => 4,
+            TaskStatus::Failed => 5,
+            TaskStatus::Cancelled => 6,
+        }
     }
 }

@@ -75,13 +75,7 @@ pub async fn list_runs(
             )
             .await
             .map_err(RunListError::List)?;
-            let mut runs: Vec<_> = rows.into_iter().map(|row| row.entity).collect();
-            runs.sort_by(|a, b| {
-                b.started_at
-                    .cmp(&a.started_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            Ok(RunList::All(runs))
+            Ok(RunList::All(super::order::runs(rows)))
         }
         Listing::Page { limit, cursor } => fetch(
             args,

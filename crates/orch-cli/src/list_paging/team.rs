@@ -52,13 +52,7 @@ pub async fn list_teams(
             )
             .await
             .map_err(TeamListError::List)?;
-            let mut teams: Vec<_> = rows.into_iter().map(|row| row.entity).collect();
-            teams.sort_by(|a, b| {
-                a.created_at
-                    .cmp(&b.created_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            Ok(TeamList::All(teams))
+            Ok(TeamList::All(super::order::teams(rows)))
         }
         Listing::Page { limit, cursor } => fetch(PageArgs {
             limit,

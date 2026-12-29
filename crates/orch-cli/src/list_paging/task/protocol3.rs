@@ -26,24 +26,21 @@
 //!   chunk corruption or invalid frame arguments) and malformed `ok` payloads
 //!   never trigger a cursor restart and never return a partial result.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU64;
 
-use orch_client::protocol3;
+use orch_client::protocol3::{self, paging::decode_page};
 use orch_client::{ClientConfig, ClientError, Project, Transport};
 use orch_domain::Task;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::frame::{MAX_DEPTH, RequestId};
+use orch_proto::frame::RequestId;
 use orch_proto::handshake::{Caller, SessionMode};
-use orch_proto::ndjson;
 use orch_proto::ops::Request;
 use orch_proto::ops::args::{GoalTasksArgs, TaskListArgs};
 use orch_proto::v3::config_definition::AgentLimitArgs;
 use orch_proto::v3::page::{Page, PageArgs};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use super::order::Row;
 use super::{
@@ -122,28 +119,10 @@ pub fn request_frame(id: RequestId, req: Request, page: PageArgs) -> RequestFram
     }
 }
 
-/// Strictly decode one protocol-3 `task.list` or `goal.tasks` reply frame.
-///
-/// Rejects replayed/truncated flags (not valid on reads), non-object outer JSON,
-/// nesting past [`MAX_DEPTH`], duplicate object keys anywhere in the payload,
-/// unknown page fields, missing/invalid `revision`, malformed `position`, and
-/// pages with more rows than `max_items`.
+/// Strictly decode one protocol-3 `task.list` or `goal.tasks` reply frame, as
+/// [`orch_client::protocol3::paging::decode_page`] does every list page.
 pub fn decode_task_page(ok: &OkFrame3, max_items: u32) -> Result<Page<Row<Task>>, &'static str> {
-    if ok.replayed || ok.result_truncated {
-        return Err("a paged task read cannot be replayed or truncated");
-    }
-    let raw = ok.ok.get();
-    if !raw.trim_ascii_start().starts_with('{') {
-        return Err("reply body is not a JSON object");
-    }
-    ndjson::check_depth(raw.as_bytes(), MAX_DEPTH).map_err(|_| "reply body nests too deeply")?;
-    reject_duplicate_keys(raw)?;
-    let page: Page<Row<Task>> =
-        serde_json::from_str(raw).map_err(|_| "reply body is not a valid task page")?;
-    if page.items.len() > max_items as usize {
-        return Err("page returned more items than requested");
-    }
-    Ok(page)
+    decode_page(ok, max_items)
 }
 
 /// Connect `task.list` paging to any protocol-3 caller returning
@@ -310,83 +289,11 @@ fn finish_listed(
     })
 }
 
-/// Verify that no JSON object anywhere in `raw` repeats a key. `Versioned` and
-/// `Positioned` deserialize via `serde_json::Map`, which otherwise lets a later
-/// duplicate key overwrite an earlier one. Depth was already bounded by
-/// `ndjson::check_depth`.
-fn reject_duplicate_keys(raw: &str) -> Result<(), &'static str> {
-    struct NoDuplicates;
-
-    impl<'de> serde::Deserialize<'de> for NoDuplicates {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct V;
-
-            impl<'de> Visitor<'de> for V {
-                type Value = NoDuplicates;
-
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a JSON value without duplicate object keys")
-                }
-
-                fn visit_bool<E>(self, _: bool) -> Result<NoDuplicates, E> {
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_i64<E>(self, _: i64) -> Result<NoDuplicates, E> {
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_u64<E>(self, _: u64) -> Result<NoDuplicates, E> {
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_f64<E>(self, _: f64) -> Result<NoDuplicates, E> {
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_str<E>(self, _: &str) -> Result<NoDuplicates, E> {
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_unit<E>(self) -> Result<NoDuplicates, E> {
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_seq<A: SeqAccess<'de>>(
-                    self,
-                    mut seq: A,
-                ) -> Result<NoDuplicates, A::Error> {
-                    while seq.next_element::<NoDuplicates>()?.is_some() {}
-                    Ok(NoDuplicates)
-                }
-
-                fn visit_map<A: MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<NoDuplicates, A::Error> {
-                    let mut seen = HashSet::new();
-                    while let Some(key) = map.next_key::<String>()? {
-                        if !seen.insert(key) {
-                            return Err(de::Error::custom("duplicate object key"));
-                        }
-                        let _ = map.next_value::<NoDuplicates>()?;
-                    }
-                    Ok(NoDuplicates)
-                }
-            }
-
-            deserializer.deserialize_any(V)
-        }
-    }
-
-    serde_json::from_str::<NoDuplicates>(raw)
-        .map(|_| ())
-        .map_err(|_| "reply body is malformed or contains duplicate keys")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orch_proto::frame::MAX_DEPTH;
+    use orch_proto::ndjson;
 
     /// Pure in-memory unit and call-seam tests: no wire transport, no sockets,
     /// no daemon, no filesystem, no joined execution.
