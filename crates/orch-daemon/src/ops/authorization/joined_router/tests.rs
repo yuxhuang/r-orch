@@ -478,6 +478,7 @@ impl Host for Refusing {
     }
 
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {
+        self.note("disk_sampler");
         |_| never("disk_sampler")
     }
 
@@ -486,11 +487,21 @@ impl Host for Refusing {
     }
 
     async fn set_dispatch(&self, _setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
-        never("set_dispatch")
+        self.note("set_dispatch");
+        Err(ErrorBody::new(
+            ErrorCode::General,
+            "no invented switch",
+            Execution::NotExecuted,
+        ))
     }
 
     async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
-        never("stop")
+        self.note("stop");
+        Err(ErrorBody::new(
+            ErrorCode::General,
+            "no invented stop",
+            Execution::NotExecuted,
+        ))
     }
 }
 
@@ -1019,8 +1030,14 @@ async fn a_joined_connection_of_a_stopping_daemon_takes_no_request() {
     let project = root.path().to_str().expect("the fixture path is UTF-8");
     let refusing = Arc::new(Refusing::default());
     let daemon = daemon_over(project, owner_of(project), &refusing);
+    // Admission has closed (R139): each request is refused under its own id.
     let replies = served(&daemon, &[LIST, SET], true).await;
-    assert!(replies.is_empty(), "{replies:?}");
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    for (reply, id) in replies.iter().zip([1, 2]) {
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["err"]["code"], "shutting_down", "{reply}");
+        assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    }
     assert!(refusing.calls().is_empty());
 }
 
@@ -1104,4 +1121,68 @@ async fn a_lost_joined_connection_cancels_what_it_had_not_started() {
     )
     .await;
     assert_eq!(terminal(answer)["err"]["code"], "not_permitted");
+}
+
+#[tokio::test]
+async fn a_cancelled_or_retired_read_or_switch_hands_nothing_out() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let composed = READS
+        .iter()
+        .filter_map(|&(operation, args, routed)| Some((operation, args, routed?)))
+        .chain([("dispatch.set", r#"{"dispatch":"off"}"#, Route::DispatchSet)]);
+    for (operation, args, routed) in composed {
+        // The control, then the two ways a request is called off before its
+        // first poll.
+        for called_off in [None, Some("cancel"), Some("retire")] {
+            let refusing = Arc::new(Refusing::failing(lost_receipt));
+            let daemon = daemon_over(project, owner_of(project), &refusing);
+            let (base, _channel) = joined_session();
+            let mut requests =
+                requests::bind(&base, &daemon).expect("the owner is bound to the session");
+            let work = joined::Requests::accept(&mut requests, frame(operation, args));
+            match called_off {
+                Some("cancel") => {
+                    let answer = joined::Requests::accept(
+                        &mut requests,
+                        decoded(r#"{"id":3,"req":{"op":"request.cancel","args":{"id":1}}}"#),
+                    )
+                    .await;
+                    assert_eq!(terminal(answer)["id"], 3);
+                }
+                Some(_) => joined::Requests::retire(&mut requests),
+                None => {}
+            }
+            let reply = terminal(work.await);
+            if called_off.is_some() {
+                assert_eq!(reply["err"]["code"], "conflict", "{operation} {reply}");
+                assert_eq!(
+                    reply["err"]["execution"], "not_executed",
+                    "{operation} {reply}"
+                );
+                assert!(refusing.calls().is_empty(), "{operation} {called_off:?}");
+            } else {
+                let expected = match routed {
+                    Route::DispatchSet => &["set_dispatch"][..],
+                    _ => seams(routed),
+                };
+                assert_eq!(refusing.calls(), expected, "{operation}");
+                assert_ne!(reply["err"]["code"], "conflict", "{operation} {reply}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retired_connection_does_not_call_off_a_stop() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let refusing = Arc::new(Refusing::default());
+    let daemon = daemon_over(project, owner_of(project), &refusing);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("the owner is bound to the session");
+    let stop = joined::Requests::accept(&mut requests, frame("daemon.stop", "{}"));
+    joined::Requests::retire(&mut requests);
+    assert_eq!(terminal(stop.await)["err"]["code"], "general");
+    assert_eq!(refusing.calls(), ["stop"]);
 }

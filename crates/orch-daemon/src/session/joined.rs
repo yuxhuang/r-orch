@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{RequestId, limits};
@@ -20,6 +21,7 @@ use orch_proto::v3::response::ErrFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 use super::{
     DRAIN_TIMEOUT, Outbox, Peer, Queued, codec_category, lock, read_loop, until_set, write_loop,
@@ -27,6 +29,10 @@ use super::{
 use crate::hub::EventOutput;
 use crate::ops::OpContext;
 use crate::ops::protocol3::ReadReply;
+
+/// How long a stopping connection with nothing left to answer waits for one
+/// more request to refuse.
+const REFUSAL_LINGER: Duration = Duration::from_secs(1);
 
 /// What one request is answered with.
 pub(crate) enum Answer {
@@ -78,9 +84,13 @@ pub(crate) fn open(session: Session, peer: Peer) -> (OpContext, Channel) {
 }
 
 impl Channel {
-    /// Serve requests until the peer is gone, breaks the protocol, or `drain`
-    /// is set. Requests still unanswered after the drain bound are detached:
-    /// accepted work belongs to the runtime.
+    /// Serve requests until the peer is gone or breaks the protocol. Once
+    /// `drain` is set, admission is closed: further requests are refused as
+    /// `shutting_down`, and the connection ends when nothing is left to answer
+    /// or refuse, within the drain bound. Requests still unanswered then are
+    /// detached: accepted work belongs to the runtime.
+    ///
+    /// Dropping this future closes the connection.
     pub(crate) async fn serve<R, W>(
         self,
         reader: FrameReader<BufReader<R>>,
@@ -97,19 +107,35 @@ impl Channel {
             events,
         } = self;
         let mut event_closed = events.closed();
-        let writer = tokio::spawn(write_loop(write, queued, Arc::clone(&events)));
+        // Each I/O task is held by a set, which aborts it when this future is
+        // dropped: a cancelled connection must not keep its socket.
+        let mut writer = JoinSet::new();
+        writer.spawn(write_loop(write, queued, Arc::clone(&events)));
         let (lines, mut incoming) = mpsc::channel(1);
-        let reading = tokio::spawn(read_loop(reader, lines));
+        let mut reading = JoinSet::new();
+        reading.spawn(read_loop(reader, lines));
 
         let outstanding: Arc<Mutex<HashSet<RequestId>>> = Arc::default();
         let mut inflight = JoinSet::new();
+        // Set once admission has closed: the drain bound of this connection.
+        let mut closing: Option<Instant> = None;
         loop {
             let next = tokio::select! {
                 biased;
-                () = until_set(&mut drain) => break,
+                () = until_set(&mut drain), if closing.is_none() => {
+                    closing = Some(Instant::now() + DRAIN_TIMEOUT);
+                    events.begin_drain();
+                    requests.retire();
+                    continue;
+                }
                 () = outbox.queue.closed() => break,
                 () = until_set(&mut event_closed) => break,
+                () = tokio::time::sleep_until(closing.unwrap_or_else(Instant::now)),
+                    if closing.is_some() => break,
                 next = incoming.recv() => next,
+                Some(_) = inflight.join_next(), if closing.is_some() => continue,
+                () = tokio::time::sleep(REFUSAL_LINGER),
+                    if closing.is_some() && inflight.is_empty() => break,
             };
             while inflight.try_join_next().is_some() {}
             let line = match next {
@@ -137,12 +163,15 @@ impl Channel {
                         &format!("invalid request: {error}"),
                         Execution::NotExecuted,
                     );
+                    tracing::debug!(id = id.0.get(), code = ?err.code, "request rejected before decode");
                     if !outbox.frame(&ErrFrame3 { id, err }).await {
                         break;
                     }
                     continue;
                 }
             };
+            let started = Instant::now();
+            let op = frame.req.name();
             let id = frame.id;
             if !lock(&outstanding).insert(id) {
                 tracing::debug!(id = id.0.get(), "duplicate request id; closing session");
@@ -153,13 +182,20 @@ impl Channel {
             } else {
                 limits::MAX_INFLIGHT_PER_SESSION
             };
-            if inflight.len() >= cap {
-                lock(&outstanding).remove(&id);
-                let err = ErrorBody::new(
+            let refusal = if closing.is_some() {
+                Some((ErrorCode::ShuttingDown, "daemon is stopping"))
+            } else if inflight.len() >= cap {
+                Some((
                     ErrorCode::Overloaded,
                     "too many requests in flight on this connection",
-                    Execution::NotExecuted,
-                );
+                ))
+            } else {
+                None
+            };
+            if let Some((code, message)) = refusal {
+                lock(&outstanding).remove(&id);
+                let err = ErrorBody::new(code, message, Execution::NotExecuted);
+                log_end(op, id, Some((code, err.execution)), started);
                 if !outbox.frame(&ErrFrame3 { id, err }).await {
                     break;
                 }
@@ -169,20 +205,25 @@ impl Channel {
             let reads = frame.req.class() == OpClass::Read;
             // Its own task, so that a request that is lost is still answered.
             let work = tokio::spawn(requests.accept(frame));
+            let asked = Asked {
+                id,
+                op,
+                started,
+                reads,
+                subscribes,
+            };
             inflight.spawn(answer(
                 outbox.clone(),
                 Arc::clone(&outstanding),
-                id,
+                asked,
                 work,
-                reads,
-                subscribes,
             ));
         }
-        reading.abort();
-        let _ = reading.await;
+        reading.shutdown().await;
         events.begin_drain();
         requests.retire();
-        finish(events, inflight, outbox, writer).await;
+        let until = closing.unwrap_or_else(|| Instant::now() + DRAIN_TIMEOUT);
+        finish(events, inflight, outbox, writer, until).await;
     }
 }
 
@@ -190,22 +231,58 @@ async fn finish(
     events: Arc<EventOutput>,
     mut inflight: JoinSet<()>,
     outbox: Outbox,
-    mut writer: JoinHandle<()>,
+    mut writer: JoinSet<()>,
+    until: Instant,
 ) {
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+    let _ = tokio::time::timeout_at(until, async {
         while inflight.join_next().await.is_some() {}
     })
     .await;
     inflight.detach_all();
     drop(outbox);
-    if tokio::time::timeout(DRAIN_TIMEOUT, &mut writer)
+    if tokio::time::timeout(DRAIN_TIMEOUT, writer.join_next())
         .await
         .is_err()
     {
-        writer.abort();
-        let _ = writer.await;
+        writer.shutdown().await;
     }
     events.close();
+}
+
+/// What the loop keeps of a request to answer and log it.
+struct Asked {
+    id: RequestId,
+    op: &'static str,
+    started: Instant,
+    reads: bool,
+    subscribes: bool,
+}
+
+/// The one line for a request's end (R20): names and classes, never a frame,
+/// an error text or a result.
+fn log_end(op: &str, id: RequestId, refused: Option<(ErrorCode, Execution)>, started: Instant) {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match refused {
+        None => tracing::debug!(op, id = id.0.get(), elapsed_ms, "ok"),
+        Some((code, execution)) => {
+            tracing::debug!(op, id = id.0.get(), code = ?code, execution = ?execution, elapsed_ms, "err");
+        }
+    }
+}
+
+/// The classes of a change's refusal, from its terminal line.
+fn refused_change(line: &[u8]) -> Option<(ErrorCode, Execution)> {
+    #[derive(serde::Deserialize)]
+    struct Terminal {
+        err: Option<Classes>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Classes {
+        code: ErrorCode,
+        execution: Execution,
+    }
+    let err = serde_json::from_slice::<Terminal>(line).ok()?.err?;
+    Some((err.code, err.execution))
 }
 
 /// Wait for one request and send what it is answered with. A request whose task
@@ -214,12 +291,31 @@ async fn finish(
 async fn answer(
     outbox: Outbox,
     outstanding: Arc<Mutex<HashSet<RequestId>>>,
-    id: RequestId,
+    asked: Asked,
     work: JoinHandle<Answer>,
-    reads: bool,
-    subscribes: bool,
 ) {
-    let sent = match work.await {
+    let Asked {
+        id,
+        op,
+        started,
+        reads,
+        subscribes,
+    } = asked;
+    let outcome = work.await;
+    let refused = match &outcome {
+        Ok(Answer::Change(line)) => refused_change(line),
+        Ok(Answer::Read(reply)) => reply.as_ref().err().map(|e| (e.code, e.execution)),
+        Err(_) => Some((
+            ErrorCode::General,
+            if reads {
+                Execution::NotExecuted
+            } else {
+                Execution::Unknown
+            },
+        )),
+    };
+    log_end(op, id, refused, started);
+    let sent = match outcome {
         Ok(Answer::Change(line)) => outbox.send(line).await,
         Ok(Answer::Read(Ok(reply))) if subscribes => acknowledge(&outbox, &reply).await,
         Ok(Answer::Read(reply)) => outbox.read_reply(id, reply).await,

@@ -345,6 +345,8 @@ pub(super) trait Host: Sync {
     fn global_config(
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
+    /// The router puts no deadline on the probes and does not interrupt them
+    /// once they started: the composed host bounds and cancels them.
     fn doctor(&self) -> impl Future<Output = DoctorReport> + Send;
     /// The daemon's disk measurement. It borrows nothing of the host: a change
     /// that held a borrow of it across a measurement would not be `Send`.
@@ -478,6 +480,17 @@ impl<'a> Call<'a> {
         let request = &self.request;
         let ctx = self.context();
         let route = admit_route(&self.served, ctx, Some(self.authenticated), request)?;
+        // One check, before anything is handed out: a read or a dispatch
+        // switch that was cancelled, or whose connection was retired, starts
+        // nothing. A change settles this for itself, and a stop is not called
+        // off.
+        if (route.is_read() || route == Route::DispatchSet) && ctx.is_cancelled() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "request cancelled before execution",
+                Execution::NotExecuted,
+            ));
+        }
         let commit = self.boundary.current_commit_seq();
         let read =
             || AdmittedRead::admit(&self.served, ctx, Some(self.authenticated), request, commit);
@@ -613,8 +626,11 @@ impl<'a> Call<'a> {
         let (served, auth) = (&self.served, Some(self.authenticated));
         let admit = || AdmittedChange::admit(served, ctx, auth, request);
         let write = |caller, work| runtime.write(caller, work);
-        let mut sampler = host.disk_sampler();
-        let sample = move |subject| sampler(subject);
+        // Built only by the changes that measure the disk.
+        let sample = || {
+            let mut sampler = host.disk_sampler();
+            move |subject| sampler(subject)
+        };
         let result = match change {
             Change::Context => {
                 return context::change_context(served, ctx, auth, request, write).await;
@@ -628,7 +644,7 @@ impl<'a> Call<'a> {
             Change::Onboarding => return admit()?.run_complete_onboarding(write).await,
             Change::TaskCreate => {
                 admit()?
-                    .run_local_task_create(host.task_ids(), sample, write)
+                    .run_local_task_create(host.task_ids(), sample(), write)
                     .await
             }
             Change::TaskEdit => admit()?.run_local_task_edit(write).await,
@@ -643,7 +659,7 @@ impl<'a> Call<'a> {
                     .run_agent_stop(|caller, agent, work| runtime.stop_agent(caller, agent, work))
                     .await;
             }
-            Change::Goal => admit()?.run_goal_change(sample, write).await,
+            Change::Goal => admit()?.run_goal_change(sample(), write).await,
             Change::Message => admit()?.run_message_change(write).await,
             Change::Team => admit()?.run_team_change(write).await,
             Change::ExpireContext => {
