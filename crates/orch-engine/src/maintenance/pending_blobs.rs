@@ -74,6 +74,13 @@ impl PendingWalk {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartupWalk {
+    pub report: PendingWalk,
+    pub retry_at: Option<i64>,
+}
+
 /// Pending deletions share the sweep's ordinary slot and timer. A retry
 /// never starts a second sweep or consumes the saved daily deadline.
 pub(crate) struct WithPendingBlobs<'a> {
@@ -83,6 +90,8 @@ pub(crate) struct WithPendingBlobs<'a> {
     caller: Caller,
     stop: &'a CancellationToken,
     stage: Mutex<Stage>,
+    #[cfg(test)]
+    startup: Option<&'a Mutex<Option<StartupWalk>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,7 +118,15 @@ impl<'a> WithPendingBlobs<'a> {
             caller,
             stop,
             stage: Mutex::new(Stage::Startup { sweep_due }),
+            #[cfg(test)]
+            startup: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observing_startup(mut self, startup: &'a Mutex<Option<StartupWalk>>) -> Self {
+        self.startup = Some(startup);
+        self
     }
 
     fn set_stage(&self, stage: Stage) {
@@ -122,13 +139,26 @@ impl<'a> WithPendingBlobs<'a> {
             Stage::Startup { sweep_due } => {
                 let report =
                     at_startup(self.pages, self.clock, self.caller.clone(), self.stop).await;
-                if report.needs_retry() {
-                    return self.retry();
+                let ran = if report.needs_retry() {
+                    self.retry()
+                } else {
+                    self.set_stage(Stage::Sweep);
+                    Ok(Ran::Retry {
+                        next_due_at: sweep_due,
+                    })
+                };
+                #[cfg(test)]
+                if let Some(startup) = self.startup {
+                    let retry_at = match ran.as_ref() {
+                        Ok(Ran::Retry { next_due_at }) if report.needs_retry() => {
+                            Some(*next_due_at)
+                        }
+                        _ => None,
+                    };
+                    *startup.lock().expect("record the startup blob walk") =
+                        Some(StartupWalk { report, retry_at });
                 }
-                self.set_stage(Stage::Sweep);
-                return Ok(Ran::Retry {
-                    next_due_at: sweep_due,
-                });
+                return ran;
             }
             // A failed due save retries the save alone. If the deadline was
             // already in storage, the driver may have skipped writing it.
