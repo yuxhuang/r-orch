@@ -43,8 +43,8 @@ use orch_infra::{
     sqlite::{
         ActiveClaim, AttachmentRead, BackupRefusal, BackupRefused, DatabaseRecords,
         DeletionExclusion, EventPruneAdmission, EventPrunePass, ExportRefusal, ExportRefused,
-        ExportReport, Failure, FailureSource, FatalCause, Role, SqliteStorage, StorageOptions,
-        Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
+        ExportReport, Failure, FailureSource, FatalCause, QueryError, QuerySink, Role,
+        SqliteStorage, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -2922,6 +2922,81 @@ mod tests {
             .await
             .expect("the state is saved");
         runtime
+    }
+
+    #[tokio::test]
+    async fn joined_query_reports_a_lost_worker_and_releases_its_walk_slot() {
+        use orch_infra::sqlite::{QUERY_MAX_RUN, QueryCell, QueryError, QuerySink};
+        use std::convert::Infallible;
+        use std::time::Instant;
+
+        struct Sink {
+            lose_worker: bool,
+            value: Option<i64>,
+        }
+
+        impl QuerySink for Sink {
+            type Error = Infallible;
+
+            fn columns(&mut self, _: &[&str]) -> std::result::Result<(), Self::Error> {
+                assert!(!self.lose_worker, "invented loss of the query worker");
+                Ok(())
+            }
+
+            fn row(&mut self, values: &[QueryCell<'_>]) -> std::result::Result<(), Self::Error> {
+                let [QueryCell::Integer(value)] = values else {
+                    panic!("the invented query supplies one integer");
+                };
+                self.value = Some(*value);
+                Ok(())
+            }
+        }
+
+        let root = fixture_root();
+        let path = root.path();
+        std::fs::create_dir(path.join(".orchestry")).expect("create the synthetic state directory");
+        let data = Arc::new(
+            DataDir::acquire(&path.join("data"), &holder()).expect("acquire the synthetic data"),
+        );
+        let runtime = NativeRuntime::build(
+            path.to_path_buf(),
+            data,
+            caller(),
+            image(path),
+            environment(path),
+            seams(path),
+        )
+        .await
+        .expect("build the inactive synthetic owner");
+        let handle = runtime.joined_request_handle();
+        let query = |lose_worker| {
+            handle.query_database(
+                caller(),
+                "SELECT 1".into(),
+                Some(1),
+                Instant::now() + QUERY_MAX_RUN,
+                Sink {
+                    lose_worker,
+                    value: None,
+                },
+            )
+        };
+        assert!(matches!(
+            query(true).await.expect("the admitted read job settled"),
+            Err(QueryError::Storage(_))
+        ));
+        let rows = query(false)
+            .await
+            .expect("the query slot was released")
+            .expect("the next worker still answers");
+        assert_eq!(rows.value, Some(1));
+        runtime
+            .stop()
+            .wait()
+            .await
+            .as_ref()
+            .expect("stop the synthetic owner");
+        assert!(matches!(query(false).await, Err(NativeReadError::Stopping)));
     }
 
     fn file_caller() -> Caller {

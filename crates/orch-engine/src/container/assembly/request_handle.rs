@@ -12,13 +12,17 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::time::Instant;
+
+use orch_core::store::wal::WalBacklog;
 
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::{
-    ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DeletionExclusion,
-    NativeReadError, OwnedSemaphorePermit, Page, PageRequest, PublishedAttachments, ReadSnapshot,
-    Record, RequestOwner, SnapshotWork, SqliteStorage, Staging, TaskCancelled, WriteAttempt,
-    WriteWork, write,
+    ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DatabaseRecords,
+    DeletionExclusion, EventPrunePass, NativeReadError, OwnedSemaphorePermit, Page, PageRequest,
+    PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner, SnapshotWork,
+    SqliteStorage, Staging, TaskCancelled, VerifiedStatus, VerifyOptions, WriteAttempt, WriteWork,
+    write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -322,5 +326,45 @@ impl JoinedRequestHandle {
             })
             .and_then(|r| r);
         write::settle_expiry(receipt)
+    }
+
+    pub fn database_records(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
+    {
+        detached(self.owner.lend(|runtime| runtime.database_records(caller)))
+    }
+
+    pub fn verify_database(
+        &self,
+        caller: Caller,
+        options: VerifyOptions,
+    ) -> impl Future<Output = Result<VerifiedStatus, NativeReadError>> + Send + 'static {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.verify_database(caller, options)),
+        )
+    }
+
+    pub fn query_database<S: QuerySink>(
+        &self,
+        caller: Caller,
+        statement: String,
+        limit: Option<u32>,
+        deadline: Instant,
+        sink: S,
+    ) -> impl Future<Output = Result<Result<S, QueryError<S::Error>>, NativeReadError>> + Send + 'static
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.query_database(caller, statement, limit, deadline, sink)),
+        )
+    }
+
+    /// The prune gate owns the pass and any submitted batch through Stop.
+    pub fn begin_event_prune(&self, caller: Caller) -> Result<EventPrunePass, NativeReadError> {
+        self.owner
+            .lend(|runtime| runtime.begin_event_prune(caller))?
     }
 }

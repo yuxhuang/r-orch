@@ -30,6 +30,10 @@ use crate::hub::EventOutput;
 use crate::ops::OpContext;
 use crate::ops::protocol3::ReadReply;
 
+#[path = "../ops/authorization/joined_db.rs"]
+pub(crate) mod joined_db;
+use joined_db::DbFrame;
+
 /// How long a stopping connection with nothing left to answer waits for one
 /// more request to refuse.
 const REFUSAL_LINGER: Duration = Duration::from_secs(1);
@@ -52,6 +56,15 @@ pub(crate) trait Requests {
     /// Called in frame order. A session control has taken effect, and any other
     /// request's cancellation flag is registered, before this returns.
     fn accept(&mut self, frame: RequestFrame3) -> Work;
+
+    /// A front without the database capabilities refuses before admission.
+    fn accept_db(&mut self, _frame: DbFrame) -> Work {
+        Box::pin(std::future::ready(Answer::Read(Err(ErrorBody::new(
+            ErrorCode::General,
+            "database operations are unavailable",
+            Execution::NotExecuted,
+        )))))
+    }
 
     /// The connection is lost or the daemon is stopping: cancel what only
     /// observes and take no more. Accepted writes go on.
@@ -162,7 +175,7 @@ impl Channel {
                 }
                 Some(Ok(Some(line))) => line,
             };
-            let frame = match RequestFrame3::decode(&line) {
+            let frame = match decode(&line) {
                 Ok(frame) => frame,
                 Err(error) => {
                     let Some(id) = refused_id(&line, &error) else {
@@ -185,17 +198,30 @@ impl Channel {
                 }
             };
             let started = Instant::now();
-            let op = frame.req.name();
-            let id = frame.id;
+            let (id, op, reads, subscribes, cap) = match &frame {
+                Frame::Catalogue(frame) => (
+                    frame.id,
+                    frame.req.name(),
+                    frame.req.class() == OpClass::Read,
+                    matches!(frame.req, Request::Subscribe(_)),
+                    if matches!(frame.req, Request::RequestCancel(_)) {
+                        2 * limits::MAX_INFLIGHT_PER_SESSION
+                    } else {
+                        limits::MAX_INFLIGHT_PER_SESSION
+                    },
+                ),
+                Frame::Database(frame) => (
+                    frame.id(),
+                    frame.name(),
+                    frame.is_read(),
+                    false,
+                    limits::MAX_INFLIGHT_PER_SESSION,
+                ),
+            };
             if !lock(&outstanding).insert(id) {
                 tracing::debug!(id = id.0.get(), "duplicate request id; closing session");
                 break;
             }
-            let cap = if matches!(frame.req, Request::RequestCancel(_)) {
-                2 * limits::MAX_INFLIGHT_PER_SESSION
-            } else {
-                limits::MAX_INFLIGHT_PER_SESSION
-            };
             let refused = if closing.is_some() {
                 Some((ErrorCode::ShuttingDown, "daemon is stopping"))
             } else if inflight.len() >= cap {
@@ -213,10 +239,11 @@ impl Channel {
                 refusal = Some(refuse(&outbox, id, err));
                 continue;
             }
-            let subscribes = matches!(frame.req, Request::Subscribe(_));
-            let reads = frame.req.class() == OpClass::Read;
             // Its own task, so that a request that is lost is still answered.
-            let work = tokio::spawn(requests.accept(frame));
+            let work = tokio::spawn(match frame {
+                Frame::Catalogue(frame) => requests.accept(frame),
+                Frame::Database(frame) => requests.accept_db(frame),
+            });
             let asked = Asked {
                 id,
                 op,
@@ -237,6 +264,28 @@ impl Channel {
         events.begin_drain();
         requests.retire();
         finish(events, inflight, outbox, writer, closing, drain).await;
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep catalogue requests inline as before; only one decoded frame is held"
+)]
+enum Frame {
+    Catalogue(RequestFrame3),
+    Database(DbFrame),
+}
+
+fn decode(line: &[u8]) -> Result<Frame, RequestError> {
+    match RequestFrame3::decode(line) {
+        Ok(frame) => Ok(Frame::Catalogue(frame)),
+        // The DB operations are outside the catalogue and otherwise use the
+        // same envelope. Every valid DB frame reaches this generic error.
+        Err(RequestError::Arguments) => match DbFrame::decode(line) {
+            Some(result) => result.map(Frame::Database),
+            None => Err(RequestError::Arguments),
+        },
+        Err(error) => Err(error),
     }
 }
 

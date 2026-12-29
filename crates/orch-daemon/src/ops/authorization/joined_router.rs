@@ -7,17 +7,21 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
+use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
-use orch_engine::container::OperationBoundary;
+use orch_engine::container::{
+    LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round, RoundResult,
+};
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, PublishedAttachments,
-    SqliteStorage, WriteAttempt,
+    ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
+    PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::Part;
@@ -29,6 +33,7 @@ use orch_proto::v3::response::OkFrame3;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
+use super::db_query::reply::Encoding;
 use super::joined_changes::staging::{StagingChanges, StagingReply};
 use super::joined_changes::{self, AdmittedChange, agent_changes, context, controls, maintenance};
 use super::joined_reads::AdmittedRead;
@@ -62,6 +67,7 @@ enum Route {
     Staging,
     SessionControl,
     DispatchSet,
+    Dispatch,
     Stop,
 }
 
@@ -90,6 +96,7 @@ impl Route {
                 | Route::Staging
                 | Route::SessionControl
                 | Route::DispatchSet
+                | Route::Dispatch
                 | Route::Stop
         )
     }
@@ -189,7 +196,7 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         R::DispatchTick(_)
         | R::DispatchRunTask(_)
         | R::DispatchRunAll(_)
-        | R::DispatchUntilTerminal(_) => Err("joined launch operations are deferred to 7.7"),
+        | R::DispatchUntilTerminal(_) => Ok(Route::Dispatch),
 
         R::LogsFollow(_) => Err("joined log observation and disconnect are not composed"),
         R::TransferBegin(args) if args.purpose != TransferPurpose::ClipboardImage => {
@@ -256,6 +263,39 @@ fn unavailable(operation: &str, reason: &str) -> ErrorBody {
 /// has no borrow of the handle. Each operation must check admission and hand
 /// accepted work to the engine's stop/drain owner.
 pub(super) trait Runtime: Sync {
+    fn database_records(
+        &self,
+        _caller: Caller,
+    ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
+    {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+
+    fn verify_database(
+        &self,
+        _caller: Caller,
+        _options: VerifyOptions,
+    ) -> impl Future<Output = Result<VerifiedStatus, NativeReadError>> + Send + 'static {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+
+    fn query_database(
+        &self,
+        _caller: Caller,
+        _statement: String,
+        _limit: Option<u32>,
+        _deadline: Instant,
+        _sink: Encoding,
+    ) -> impl Future<Output = Result<Encoding, ErrorBody>> + Send + 'static {
+        std::future::ready(Err(super::joined_reads::native_error(
+            NativeReadError::Stopping,
+        )))
+    }
+
+    fn begin_event_prune(&self, _caller: Caller) -> Result<EventPrunePass, NativeReadError> {
+        Err(NativeReadError::Stopping)
+    }
+
     fn read<T, W>(
         &self,
         caller: Caller,
@@ -375,6 +415,24 @@ pub(super) trait Runtime: Sync {
         caller: Caller,
         now: String,
     ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static;
+
+    fn open_launch(
+        &self,
+        caller: Caller,
+        kind: LaunchKind,
+    ) -> impl Future<Output = Result<LaunchTicket, LaunchError>> + Send + 'static {
+        let _ = (caller, kind);
+        std::future::ready(Err(LaunchError::NotInstalled))
+    }
+
+    fn launch_round(
+        &self,
+        ticket: &LaunchTicket,
+        round: Round,
+    ) -> impl Future<Output = Result<RoundResult, LaunchError>> + Send + 'static {
+        let _ = (ticket, round);
+        std::future::ready(Err(LaunchError::NotInstalled))
+    }
 }
 
 /// One disk measurement in progress.
@@ -685,6 +743,16 @@ impl<'a> Call<'a> {
                         || request.req.name().to_owned(),
                     )
                 }
+                Route::Dispatch => {
+                    let result = Box::pin(joined_dispatch::run(
+                        ctx,
+                        &self.authenticated.caller,
+                        &request.req,
+                        runtime,
+                    ))
+                    .await?;
+                    result.reply(request.id, self.boundary.current_commit_seq())
+                }
                 Route::Stop => {
                     let body = crate::ops::encode(host.stop().await?)?;
                     ReadReply::new(
@@ -839,6 +907,8 @@ impl<'a> Call<'a> {
 }
 
 mod host;
+#[path = "joined_dispatch.rs"]
+mod joined_dispatch;
 mod requests;
 mod runtime;
 
