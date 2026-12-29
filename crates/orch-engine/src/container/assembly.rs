@@ -72,6 +72,7 @@ use tokio::{
 mod attachment_read;
 mod database;
 mod health;
+mod request_handle;
 mod settings;
 mod task_cancel;
 mod write;
@@ -80,6 +81,7 @@ use health::{
     FailureCause, FailureConnection, FailureSide, FatalKind, LatchedFailure, StorageHealth,
     ToolFailure, ToolFailures,
 };
+pub use request_handle::JoinedRequestHandle;
 pub use stop_report::{StopPart, StopReporter};
 pub use task_cancel::{CancelTask, TaskCancelled};
 
@@ -261,6 +263,15 @@ impl RequestOwner {
         &self,
         begin: impl FnOnce(&Inactive) -> T,
     ) -> std::result::Result<T, NativeReadError> {
+        self.admit_owner(|owner| begin(owner))
+    }
+
+    /// [`Self::admit`], lending the strong owner itself. The share lives only
+    /// as long as `begin` and is dropped before the handoff permit.
+    fn admit_owner<T>(
+        &self,
+        begin: impl FnOnce(&Arc<Inactive>) -> T,
+    ) -> std::result::Result<T, NativeReadError> {
         if self.gate.is_closed() {
             return Err(NativeReadError::Stopping);
         }
@@ -280,6 +291,22 @@ impl RequestOwner {
             return Err(NativeReadError::Stopping);
         }
         Ok(begin(&owner))
+    }
+
+    /// Run `begin` on a runtime view that shares the upgraded owner, under the
+    /// gate's handoff permit. The view and the owner are dropped before this
+    /// returns, so `begin` may only start work and return what it owns.
+    fn lend<T>(
+        &self,
+        begin: impl FnOnce(&NativeRuntime) -> T,
+    ) -> std::result::Result<T, NativeReadError> {
+        self.admit_owner(|owner| {
+            let view = NativeRuntime {
+                inner: Arc::clone(owner),
+                retained_drain: Default::default(),
+            };
+            begin(&view)
+        })
     }
 }
 
@@ -1298,6 +1325,35 @@ impl NativeRuntime {
             drop(snapshot);
             Ok(value)
         })
+    }
+
+    /// [`Self::read`] for the bootstrap snapshot: the value is withheld until
+    /// that snapshot's own reader has ended its transaction and returned its
+    /// connection to the pool, so what the caller reads next cannot overlap it.
+    /// A retirement that fails after the work succeeded is a failed read. The
+    /// shared pool stays open, and the runtime owns the wait even if the reply
+    /// future is dropped.
+    pub fn read_retired<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = std::result::Result<T, NativeReadError>> + Send + use<T, W>
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
+    {
+        self.admit_read(caller, |storage, caller| async move {
+            let bootstrap = storage.read_bootstrap(caller).await?;
+            let value = work(bootstrap.snapshot()).await;
+            bootstrap.retire().await?;
+            Ok(value)
+        })
+    }
+
+    /// A non-owning request handle onto this runtime for one operation: see
+    /// [`JoinedRequestHandle`]. Nothing in production calls it.
+    pub fn joined_request_handle(&self) -> JoinedRequestHandle {
+        JoinedRequestHandle::new(self.request_owner())
     }
 
     /// Read the daemon-wide saved switch for an already admitted caller of the
