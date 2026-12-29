@@ -5,7 +5,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use super::*;
+use super::{
+    pending_blobs::{hand_in, replay_stopping},
+    *,
+};
 use crate::blob::{BlobAdoption, BlobAdoptionOutcome, BlobAdoptionPass, BlobError, TemporarySweep};
 use crate::sqlite::DeletionExclusion;
 use crate::sqlite::blob_delete::names::{
@@ -28,6 +31,7 @@ impl NamingTask {
         caller: Caller,
         candidates: Candidates,
         retirement: Option<(Arc<Note>, i64)>,
+        fence: impl BlobReplayFence,
     ) -> Self {
         let storage = SqliteStorage {
             owner: Arc::clone(&storage.owner),
@@ -51,7 +55,8 @@ impl NamingTask {
             };
             let cutoff = retirement.as_ref().map(|(_, cutoff)| *cutoff);
             let note = retirement.map(|(note, _)| note);
-            let receipt = port(storage.owner.writer.begin_blob_names(note))?;
+            let receipt = hand_in(&fence, || port(storage.owner.writer.begin_blob_names(note)))
+                .ok_or_else(replay_stopping)??;
             let ends = tokio::task::spawn_blocking(move || receipt.wait())
                 .await
                 .map_err(|_| backend("the naming start waiter failed"))?;
@@ -66,7 +71,7 @@ impl NamingTask {
                 let retained = Arc::clone(&check);
                 let project = caller.project.clone();
                 let result = storage
-                    .read_settled(caller.clone(), move |view| {
+                    .read_blob_page(&fence, caller.clone(), move |view| {
                         let mut check = retained
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -253,6 +258,7 @@ impl SqliteStorage {
                     caller,
                     Candidates::Rows(Arc::clone(&candidates)),
                     Some((Arc::clone(&note), now_ms - GRACE_MS)),
+                    (),
                 )),
                 candidates,
                 note,
@@ -492,6 +498,7 @@ impl SqliteStorage {
                     start: *acted,
                 },
                 None,
+                (),
             );
             *state = Some(AdoptWindow {
                 pass: Arc::clone(&pass.identity),

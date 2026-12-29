@@ -13,16 +13,15 @@
 //! The attention evaluation measures the machine through a probe that the
 //! starter supplies. Nothing outside tests implements one.
 //!
-//! Not built here: the performance of pending intents (only finished ones are
-//! deleted), scheduling the blob sweep and the daemon-wide
-//! attention queue.
+//! The timer owns the blob deletion walks for startup and completed sweeps.
+//! Other pending intent kinds and the daemon-wide attention queue are separate.
 
 use std::{
     collections::BTreeMap,
     io,
     num::NonZeroU64,
     path::Path,
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
 
@@ -42,6 +41,7 @@ use tokio::{sync::RwLock, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 mod attention_reads;
+mod blob_maintenance;
 mod event_prune;
 
 use self::attention_reads::{AttentionReads, SettledAttention};
@@ -58,10 +58,11 @@ use crate::{
         driver::{Driver, Stopped},
         handlers::{
             AttentionEvaluation, AttentionSubjects, DueTimes, WithAttentionEvaluation,
-            WithOptimize, WithRowExpiry,
+            WithOptimize, WithRowExpiry, WithSweep,
         },
         jobs::wal::WalCheckpoint,
         optimize::Optimizer,
+        pending_blobs::{PendingBlobPages, PendingPage, WithPendingBlobs},
         timer::Job,
     },
     orchestrator::lifecycle_v2::assembly::TimerExpiry,
@@ -69,7 +70,7 @@ use crate::{
 };
 
 /// The jobs that have a stored due time, and the key that stores each.
-const STORED: [(Job, DueJob); 9] = [
+const STORED: [(Job, DueJob); 10] = [
     (Job::PerformIntents, DueJob::PerformIntents),
     (Job::ExpireRequestKeys, DueJob::ExpireRequestKeys),
     (Job::ExpireContext, DueJob::ExpireContext),
@@ -77,6 +78,7 @@ const STORED: [(Job, DueJob); 9] = [
     (Job::EvaluateAttention, DueJob::EvaluateAttention),
     (Job::CheckpointWal, DueJob::CheckpointWal),
     (Job::PruneEvents, DueJob::PruneEvents),
+    (Job::SweepBlobs, DueJob::SweepBlobs),
     (Job::ExpireAttention, DueJob::ExpireAttention),
     (Job::OptimizeDb, DueJob::OptimizeDb),
 ];
@@ -116,6 +118,12 @@ impl Handover {
         }
     }
 
+    /// Keep Stop from closing admission until one submission is handed in.
+    fn permit(&self) -> Option<MutexGuard<'_, ()>> {
+        let fence = self.fence.lock().unwrap_or_else(PoisonError::into_inner);
+        (!self.stop.is_cancelled()).then_some(fence)
+    }
+
     /// Hand `submission` to storage unless the fence is up. Its first poll is
     /// where storage takes the operation over: a write, a page of row expiry
     /// or the opening of a snapshot is queued, a daemon-owned write and a due
@@ -128,10 +136,7 @@ impl Handover {
         mut submission: BoxFuture<'static, store::Result<T>>,
     ) -> store::Result<T> {
         let operation = {
-            let _fence = self.fence.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.stop.is_cancelled() {
-                return Err(stopping());
-            }
+            let _permit = self.permit().ok_or_else(stopping)?;
             // Refused only while a settlement waits, which follows the fence.
             let held = self
                 .admitted
@@ -147,6 +152,32 @@ impl Handover {
                 answer
             })
         };
+        Self::answer(operation).await
+    }
+
+    /// Admit an owned operation that makes its own fenced submissions. Its
+    /// first poll belongs to the owned task because it can reach that same
+    /// fence even if storage answers a read immediately.
+    async fn retain<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = store::Result<T>> + Send + 'static,
+    ) -> store::Result<T> {
+        let operation = {
+            let _permit = self.permit().ok_or_else(stopping)?;
+            let held = self
+                .admitted
+                .clone()
+                .try_read_owned()
+                .map_err(|_| stopping())?;
+            tokio::spawn(async move {
+                let _held = held;
+                work.await
+            })
+        };
+        Self::answer(operation).await
+    }
+
+    async fn answer<T>(operation: JoinHandle<store::Result<T>>) -> store::Result<T> {
         operation.await.unwrap_or_else(|_| {
             Err(StoreError::Backend(Error::other(
                 "a maintenance operation was lost",
@@ -286,6 +317,52 @@ impl SavedDispatch for Fenced<dyn SavedDispatch> {
         self.handover
             .admit(async move { port.save(enabled).await }.boxed())
             .await
+    }
+}
+
+impl orch_infra::sqlite::BlobReplayFence for Handover {
+    fn permit(&self) -> Option<impl Sized + '_> {
+        Handover::permit(self)
+    }
+}
+
+#[async_trait]
+impl PendingBlobPages for Fenced<SqliteStorage> {
+    async fn highest_pending(&self, caller: Caller) -> store::Result<Option<u64>> {
+        let port = self.port.clone();
+        self.handover
+            .admit(async move { port.highest_pending_intent(caller).await }.boxed())
+            .await
+    }
+
+    async fn replay_page(
+        &self,
+        caller: Caller,
+        after: u64,
+        through: u64,
+        now_ms: i64,
+    ) -> store::Result<PendingPage> {
+        let port = self.port.clone();
+        // Keep custody of the page until it returns. Each transfer within
+        // the page must also cross the Stop fence.
+        let handover = self.handover.clone();
+        let page = self
+            .handover
+            .retain(async move {
+                port.replay_pending_blob_page_fenced(caller, after, through, now_ms, handover)
+                    .await
+            })
+            .await?;
+        Ok(PendingPage {
+            checking: page.checking,
+            incomplete: page.incomplete,
+            scanned: page.scanned,
+            settled: page.settled,
+            deferred: page.deferred,
+            refused: page.refused,
+            unconfirmed: page.unconfirmed,
+            next: page.next,
+        })
     }
 }
 
@@ -523,7 +600,6 @@ impl Inactive {
             wal,
             Arc::new(Fenced::new(ports.due, &handover)),
         );
-        // Blob sweeping stays out until #135 supplies the shared exclusion.
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
         let attention_handover = handover.attention();
@@ -557,6 +633,8 @@ impl Inactive {
             waiting: tokio::sync::Mutex::new(waiting),
         });
         let optimizer: Fenced<dyn Optimizer> = Fenced::new(ports.optimizer, &handover);
+        let sweeper = Fenced::new(Arc::new(self.blob_sweeper()), &handover);
+        let deletions = Fenced::new(self.storage.clone(), &handover);
         let caller = self.caller.clone();
         let stop = handover.stop.clone();
         #[cfg(test)]
@@ -585,17 +663,24 @@ impl Inactive {
                 jobs: &settled,
                 optimizer: &optimizer,
                 clock: clock.as_ref(),
-                caller,
+                caller: caller.clone(),
             };
+            let sweep = WithSweep::new(&jobs, &sweeper, clock.as_ref(), caller.clone());
             // Every admitted operation is kept by the handover, so the driver
             // need not wait for a checkpoint of its own.
-            let stopped = Driver::with_defaults(loaded, first)
+            let mut driver = Driver::with_defaults(loaded, first)
                 // The driver knows no period for these two. Told one, it pulls a
                 // stored time that is further ahead than that back in, and keeps
                 // the stored time beside the pulled one.
                 .with_period(Job::ExpireContext, CONTEXT_PERIOD_MS)
-                .with_period(Job::ExpireMessages, MESSAGE_PERIOD_MS)
-                .run(&jobs, clock.as_ref(), stop, Duration::ZERO)
+                .with_period(Job::ExpireMessages, MESSAGE_PERIOD_MS);
+            let sweep_due = driver
+                .start_job_now(Job::SweepBlobs, clock.now_ms())
+                .expect("the timer always schedules a blob sweep");
+            let jobs =
+                WithPendingBlobs::new(&sweep, &deletions, clock.as_ref(), caller, &stop, sweep_due);
+            let stopped = driver
+                .run(&jobs, clock.as_ref(), stop.clone(), Duration::ZERO)
                 .await;
             // The settlement waits for this task, and so for the probes.
             evaluation.retire().await;
@@ -1050,15 +1135,8 @@ mod tests {
             let time = Arc::new(Manual::default());
             let runtime = open_at(root.path(), time.clone()).await;
             let engine = runtime.inner.clone();
-            let event = store::events::SequencedEvent {
-                seq: 1,
-                event: orch_domain::RunEvent {
-                    timestamp: "2026-01-01T00:00:00Z".into(),
-                    event_type: orch_domain::RunEventType::AgentOutput,
-                    data: serde_json::json!({"text": "synthetic output"}),
-                },
-            };
-            seed_run_with_event(&engine.storage, Some(event.clone())).await;
+            let event = prune_event();
+            seed_run_with_event(&engine.storage, "seeded", Some(event.clone())).await;
             create(
                 &engine.storage,
                 vec![Entity::Config(ConfigEntry {
@@ -1126,6 +1204,108 @@ mod tests {
                     .await
                     .expect("read the preserved run")
                     .is_some()
+            );
+            drop((view, due, engine));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn native_stop_waits_for_a_held_daily_prune_and_retries_after_reopen() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let event = prune_event();
+            // The prune snapshot takes at most 64 runs. The last of these
+            // needs another selection even if the first batch is fast.
+            for n in 0..=64 {
+                seed_run_with_event(&engine.storage, &format!("{n:02}"), Some(event.clone())).await;
+            }
+            create(
+                &engine.storage,
+                vec![Entity::Config(ConfigEntry {
+                    key: orch_infra::sqlite::SUCCESS_RETENTION_KEY.into(),
+                    value: "0".into(),
+                })],
+            )
+            .await;
+            let due = engine.storage.due_times(caller()).expect("owner due times");
+            only_due(&due, DueJob::PruneEvents).await;
+
+            let probe = engine
+                .storage
+                .begin_event_prune(caller())
+                .expect("admit an unused pass to observe the native drain");
+            let draining = probe.observe_drain();
+            drop(probe);
+            let (entered, release) = engine
+                .storage
+                .hold_next_event_prune_receipt(&caller().project);
+            start(&engine, &Disk::low(), &time).await;
+            entered
+                .await
+                .expect("the timer submitted a real prune batch");
+
+            let mut stopping = runtime.stop();
+            draining.await.expect("native Stop reached the prune drain");
+            assert!(matches!(
+                engine.storage.begin_event_prune(caller()),
+                Err(orch_infra::sqlite::EventPruneAdmission::Stopping)
+            ));
+            drop((due, engine));
+            assert!(futures::poll!(std::pin::pin!(stopping.wait())).is_pending());
+            assert!(matches!(
+                DataDir::acquire(&root.path().join("data"), &holder()),
+                Err(orch_infra::data_dir::DataDirError::Held(_))
+            ));
+            release
+                .send(())
+                .expect("release the admitted prune receipt");
+            stopping.wait().await.as_ref().expect("native Stop settles");
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("reopened due times");
+            assert_eq!(due_of(&due, DueJob::PruneEvents).await, T0);
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("reopened snapshot");
+            assert!(
+                view.read_events("run_00", 0, 2)
+                    .await
+                    .expect("read the settled batch")
+                    .is_empty()
+            );
+            assert_eq!(
+                view.read_events("run_64", 0, 2)
+                    .await
+                    .expect("read the event outside the admitted batch"),
+                [event]
+            );
+            drop(view);
+
+            start(&engine, &Disk::low(), &time).await;
+            until("the previously due prune completes", async || {
+                due_of(&due, DueJob::PruneEvents).await == T0 + 86_400_000
+            })
+            .await;
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("snapshot after retry");
+            assert!(
+                view.read_events("run_64", 0, 2)
+                    .await
+                    .expect("read the retried prune")
+                    .is_empty()
             );
             drop((view, due, engine));
             stop(runtime).await;
@@ -2365,16 +2545,28 @@ mod tests {
 
     /// One finished run of an invented task, written through storage.
     async fn seed_run(storage: &SqliteStorage) {
-        seed_run_with_event(storage, None).await;
+        seed_run_with_event(storage, "seeded", None).await;
+    }
+
+    fn prune_event() -> store::events::SequencedEvent {
+        store::events::SequencedEvent {
+            seq: 1,
+            event: orch_domain::RunEvent {
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                event_type: orch_domain::RunEventType::AgentOutput,
+                data: serde_json::json!({"text": "synthetic output"}),
+            },
+        }
     }
 
     async fn seed_run_with_event(
         storage: &SqliteStorage,
+        name: &str,
         event: Option<store::events::SequencedEvent>,
     ) {
         let mut run = orch_core::test_support::make_run();
-        run.id = "run_seeded".into();
-        run.task_id = "tsk_seeded".into();
+        run.id = format!("run_{name}");
+        run.task_id = format!("tsk_{name}");
         run.agent_id = "agt_seeded".into();
         run.status = orch_domain::RunStatus::Succeeded;
         run.finished_at = Some("2026-01-01T00:00:00Z".into());
@@ -2993,6 +3185,330 @@ mod tests {
             assert!(engine.start_timers(disk).await.is_err());
             assert_eq!(runs(&engine.storage).await, before);
             Box::pin(runtime.shutdown()).await;
+        });
+    }
+
+    #[test]
+    fn blob_timer_replays_on_restart_and_after_the_saved_daily_sweep() {
+        use orch_core::store::intents::IntentPayload;
+        use orch_infra::{
+            blob::{BlobError, DiskBlobStore},
+            data_dir::confined::ConfinedDir,
+            sqlite::{ConnectionRole, Synchronous, open_connection},
+        };
+
+        with_stop_test_runtime(|| async {
+            const DAY: i64 = 86_400_000;
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let data = ConfinedDir::open(&root.path().join("data")).expect("open invented data");
+            let disk = DiskBlobStore::open(&data).expect("open invented blobs");
+            let pending = disk.put(b"pending before restart").expect("publish a blob");
+            let retired = disk
+                .put(b"aged registration")
+                .expect("publish an aged blob");
+            let due = engine.storage.due_times(caller()).expect("open due times");
+            let saved = T0 + DAY / 2;
+            due.save(DueJob::SweepBlobs, saved)
+                .await
+                .expect("save an ordinary deadline");
+            let pending_hash = pending.to_string();
+            engine
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    unit.add_intent(&IntentPayload::BlobDelete { hash: pending_hash }, T0)?;
+                    unit.add_intent(
+                        &IntentPayload::WorkspaceRemove {
+                            task: "synthetic-task".into(),
+                        },
+                        T0,
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("seed pending intents");
+            {
+                let data = engine
+                    .directory
+                    .upgrade()
+                    .expect("the invented data directory");
+                let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("open a fixture connection");
+                conn.execute(
+                    "INSERT INTO blobs VALUES (?1, ?2, ?3, 'disk', 0, ?4)",
+                    (
+                        caller().project,
+                        retired.to_string(),
+                        b"aged registration".len() as i64,
+                        T0 - 8 * DAY,
+                    ),
+                )
+                .expect("seed the old registration");
+            }
+            drop((engine, due));
+            stop(runtime).await;
+            assert_eq!(
+                disk.get(&pending).expect("pending bytes at stop"),
+                b"pending before restart"
+            );
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("reopen due times");
+            let before = runs(&engine.storage).await;
+            engine
+                .start_timers(Arc::new(Disk::default()))
+                .await
+                .expect("start the single timer");
+            until(
+                "the startup replay settles the pending object",
+                async || matches!(disk.get(&pending), Err(BlobError::NotFound(_))),
+            )
+            .await;
+            assert_eq!(
+                due.load().await.expect("load the deadline")[&DueJob::SweepBlobs],
+                saved
+            );
+            assert_eq!(
+                disk.get(&retired).expect("registration before its sweep"),
+                b"aged registration"
+            );
+
+            time.advance_to((DAY / 2) as u64);
+            until(
+                "the completed sweep and replay save the next deadline",
+                async || {
+                    due.load()
+                        .await
+                        .expect("load the deadline")
+                        .get(&DueJob::SweepBlobs)
+                        == Some(&(saved + DAY))
+                },
+            )
+            .await;
+            assert!(matches!(disk.get(&retired), Err(BlobError::NotFound(_))));
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("open a snapshot");
+            let left = view
+                .read_pending_intents(0, 16)
+                .await
+                .expect("read pending intents");
+            assert_eq!(left.len(), 1);
+            assert!(matches!(
+                left[0].payload,
+                IntentPayload::WorkspaceRemove { .. }
+            ));
+            drop(view);
+            assert_eq!(runs(&engine.storage).await, before);
+            drop((engine, due));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn stop_before_first_blob_page_read_submits_nothing() {
+        assert_blob_replay_stops_at(BlobReplayPause::BeforeFirstRead);
+    }
+
+    #[test]
+    fn stop_during_blob_page_read_submits_no_deletions() {
+        assert_blob_replay_stops_at(BlobReplayPause::Reading);
+    }
+
+    #[test]
+    fn stop_during_first_blob_receipt_submits_no_later_deletions() {
+        assert_blob_replay_stops_at(BlobReplayPause::Settling);
+    }
+
+    enum BlobReplayPause {
+        BeforeFirstRead,
+        Reading,
+        Settling,
+    }
+
+    fn assert_blob_replay_stops_at(at: BlobReplayPause) {
+        use orch_core::store::intents::IntentPayload;
+        use orch_infra::{
+            blob::{BlobError, DiskBlobStore},
+            data_dir::confined::ConfinedDir,
+            sqlite::test_support::BlobReplayPoint,
+        };
+
+        with_stop_test_runtime(move || async move {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let data = ConfinedDir::open(&root.path().join("data")).expect("open invented data");
+            let disk = DiskBlobStore::open(&data).expect("open invented blobs");
+            let first = disk
+                .put(b"first pending object")
+                .expect("publish first blob");
+            let second = disk
+                .put(b"second pending object")
+                .expect("publish second blob");
+            let due = engine.storage.due_times(caller()).expect("open due times");
+            let saved = T0 + 43_200_000;
+            due.save(DueJob::SweepBlobs, saved)
+                .await
+                .expect("seed the stored daily deadline");
+            let hashes = [first.to_string(), second.to_string()];
+            let [first_id, second_id] = engine
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let [first, second] = hashes;
+                    Ok([
+                        unit.add_intent(&IntentPayload::BlobDelete { hash: first }, T0)?
+                            .id,
+                        unit.add_intent(&IntentPayload::BlobDelete { hash: second }, T0)?
+                            .id,
+                    ])
+                })
+                .await
+                .expect("seed two deletion intents on the same page");
+
+            let held_at = match at {
+                BlobReplayPause::BeforeFirstRead => BlobReplayPoint::BeforeFirstRead,
+                BlobReplayPause::Reading => BlobReplayPoint::Reading,
+                BlobReplayPause::Settling => BlobReplayPoint::Settling(first_id),
+            };
+            let hold_receipt = matches!(at, BlobReplayPause::Settling);
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (release, held) = mpsc::channel();
+            let pause = Mutex::new(Some((entered, held)));
+            let submissions = Arc::new(Mutex::new(Vec::new()));
+            let counted = submissions.clone();
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted_reads = reads.clone();
+            engine.storage.observe_blob_replay(move |point| {
+                if point == BlobReplayPoint::ReadSubmitted {
+                    counted_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let BlobReplayPoint::Submitted(id) = point {
+                    counted.lock().expect("record accepted submission").push(id);
+                }
+                if point == held_at {
+                    let pause = pause.lock().expect("take the replay pause").take();
+                    if let Some((entered, held)) = pause {
+                        entered.send(()).expect("the Stop test is waiting");
+                        held.recv_timeout(Duration::from_secs(8))
+                            .expect("release the storage worker after Stop seals");
+                    }
+                }
+            });
+
+            engine
+                .start_timers(Arc::new(Disk::default()))
+                .await
+                .expect("start the single timer");
+            tokio::time::timeout(Duration::from_secs(8), waiting)
+                .await
+                .expect("reach the native storage observation")
+                .expect("worker signals the held point");
+            assert_eq!(
+                disk.get(&first).expect("first object before settlement"),
+                b"first pending object"
+            );
+
+            drop((engine, due));
+            let mut stopping = runtime.stop();
+            assert!(futures::poll!(pin!(stopping.wait())).is_pending());
+            release.send(()).expect("the storage worker is still held");
+            tokio::time::timeout(Duration::from_secs(10), stopping.wait())
+                .await
+                .expect("Stop waits for admitted work")
+                .as_ref()
+                .expect("Stop joined the storage workers");
+            let submitted_reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+            if matches!(at, BlobReplayPause::BeforeFirstRead) {
+                assert_eq!(
+                    submitted_reads, 0,
+                    "Stop sealed before the page could submit a read"
+                );
+            } else {
+                assert!(submitted_reads > 0, "the observer counts accepted reads");
+            }
+            let expected = if hold_receipt { &[first_id][..] } else { &[] };
+            assert_eq!(
+                *submissions.lock().expect("read submission count"),
+                expected
+            );
+            if hold_receipt {
+                assert!(matches!(disk.get(&first), Err(BlobError::NotFound(_))));
+            } else {
+                assert_eq!(
+                    disk.get(&first).expect("first object retained"),
+                    b"first pending object"
+                );
+            }
+            assert_eq!(
+                disk.get(&second).expect("second object retained"),
+                b"second pending object"
+            );
+
+            let runtime = open_at(root.path(), time).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("reopen due times");
+            assert_eq!(
+                due.load().await.expect("read the stored deadline")[&DueJob::SweepBlobs],
+                saved
+            );
+            let snapshot = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("read reopened project");
+            let ids: Vec<_> = snapshot
+                .read_pending_intents(0, 16)
+                .await
+                .expect("read retained deletion intents")
+                .into_iter()
+                .map(|intent| intent.id)
+                .collect();
+            assert_eq!(
+                ids,
+                if hold_receipt {
+                    vec![second_id]
+                } else {
+                    vec![first_id, second_id]
+                }
+            );
+            drop(snapshot);
+
+            engine
+                .start_timers(Arc::new(Disk::default()))
+                .await
+                .expect("restart the timer");
+            until("startup settles the retained intents", async || {
+                engine
+                    .storage
+                    .highest_pending_intent(caller())
+                    .await
+                    .expect("sample the reopened project")
+                    .is_none()
+            })
+            .await;
+            assert!(matches!(disk.get(&first), Err(BlobError::NotFound(_))));
+            assert!(matches!(disk.get(&second), Err(BlobError::NotFound(_))));
+            assert_eq!(
+                due.load()
+                    .await
+                    .expect("read the stored deadline after replay")[&DueJob::SweepBlobs],
+                saved
+            );
+            drop((engine, due));
+            stop(runtime).await;
         });
     }
 

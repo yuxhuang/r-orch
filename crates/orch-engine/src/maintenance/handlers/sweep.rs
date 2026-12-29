@@ -1,6 +1,5 @@
 //! The `blobs.sweep` job (R60) over its two storage steps: the removal of
-//! temporaries and the retirement of registrations, a page at a time. Inactive:
-//! nothing in the daemon builds one, and no backend implements [`BlobSweeper`].
+//! temporaries and the retirement of registrations, a page at a time.
 
 use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -16,7 +15,7 @@ use crate::maintenance::timer::{Job, next_due_at};
 const PERIOD_MS: NonZeroU64 = NonZeroU64::new(24 * 60 * 60 * 1_000).unwrap();
 /// How soon a deferred step is asked for again when nothing else is left to do.
 /// The spec names no number.
-const DEFERRED_MS: NonZeroU64 = NonZeroU64::new(5 * 60 * 1_000).unwrap();
+pub(crate) const DEFERRED_MS: NonZeroU64 = NonZeroU64::new(5 * 60 * 1_000).unwrap();
 
 /// What one retirement page did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +157,11 @@ impl<'a> WithSweep<'a> {
         } else {
             next_due_at(now, wait).ok_or("the next blob sweep is past the largest timestamp")?
         };
-        Ok(Ran::Completed { next_due_at })
+        Ok(if done {
+            Ran::Completed { next_due_at }
+        } else {
+            Ran::Retry { next_due_at }
+        })
     }
 }
 
@@ -276,7 +279,7 @@ mod naming_tests {
         for _ in 0..2 {
             assert_eq!(
                 sweep.run(Job::SweepBlobs).await.expect("ask for one step"),
-                Ran::Completed { next_due_at: NOW }
+                Ran::Retry { next_due_at: NOW }
             );
         }
         assert_eq!(

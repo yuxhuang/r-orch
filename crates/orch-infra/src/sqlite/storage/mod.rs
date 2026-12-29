@@ -29,7 +29,7 @@ mod page;
 #[cfg(test)]
 mod page_tests;
 mod pending_blobs;
-pub use pending_blobs::PendingBlobPage;
+pub use pending_blobs::{BlobReplayFence, PendingBlobPage};
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
@@ -603,6 +603,8 @@ struct Owner {
     #[cfg(any(test, feature = "test-support"))]
     expiry_observer: Mutex<Option<ExpiryObserver>>,
     #[cfg(any(test, feature = "test-support"))]
+    blob_replay_observer: Mutex<Option<super::test_support::BlobReplayObserver>>,
+    #[cfg(any(test, feature = "test-support"))]
     close_hook: Option<Arc<super::test_support::StorageCloseHook>>,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
@@ -1041,6 +1043,8 @@ impl SqliteStorage {
                     before_facts: Mutex::new(None),
                     #[cfg(any(test, feature = "test-support"))]
                     expiry_observer: Mutex::new(None),
+                    #[cfg(any(test, feature = "test-support"))]
+                    blob_replay_observer: Mutex::new(None),
                     #[cfg(any(test, feature = "test-support"))]
                     close_hook,
                     #[cfg(test)]
@@ -1783,6 +1787,16 @@ impl SqliteStorage {
         caller: Caller,
         f: impl FnOnce(&ReadView<'_, '_>) -> Result<T> + Send + 'static,
     ) -> store::Result<T> {
+        self.read_settled_with(caller, f, |request| self.queue_read(request))
+            .await
+    }
+
+    async fn read_settled_with<T: Send + 'static>(
+        &self,
+        caller: Caller,
+        f: impl FnOnce(&ReadView<'_, '_>) -> Result<T> + Send + 'static,
+        submit: impl FnOnce(OpenRead) -> store::Result<()>,
+    ) -> store::Result<T> {
         let (commands, receiver) = mpsc::sync_channel(1);
         let (request, ready, retirement, observed) = self.open_request(caller, receiver)?;
         // `read_settled` answers at the end of the transaction by itself.
@@ -1802,7 +1816,7 @@ impl SqliteStorage {
             .try_send(job)
             .map_err(|_| backend("snapshot_expired"))?;
         drop(commands);
-        self.queue_read(request)?;
+        submit(request)?;
         match ready.await {
             // The transaction began, and only its end answers.
             Ok(Ok(())) => answer
