@@ -290,3 +290,81 @@ pub(super) mod probe {
         }
     }
 }
+
+/// A job that goes away owing an answer is a lost job, not a store response.
+/// Every write caller and agent stop ends in `settle`; only expiry has its own.
+#[cfg(test)]
+mod lost_tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use tokio::{sync::oneshot, time::timeout};
+
+    use super::{Receipt, settle, settle_expiry};
+    use crate::container::assembly::NativeReadError;
+
+    /// The receipt of a job whose sender was dropped before it answered.
+    fn lost<T>() -> Receipt<T> {
+        let (reply, receipt) = oneshot::channel();
+        drop(reply);
+        receipt
+    }
+
+    fn lost_store(error: &NativeReadError, text: &str) -> bool {
+        matches!(error, NativeReadError::Store(_)) && error.to_string().contains(text)
+    }
+
+    const BOUND: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_settle_whose_job_is_lost_reports_the_given_text() {
+        let lost = timeout(BOUND, settle::<u8>(Ok(lost()), "agent stop receipt lost"))
+            .await
+            .expect("settle answers once its sender is dropped");
+        assert!(
+            lost_store(
+                lost.as_ref().expect_err("no answer survives the job"),
+                "agent stop receipt lost"
+            ),
+            "{lost:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_expiry_that_submitted_reports_its_lost_receipt() {
+        let submitted = Arc::new(AtomicBool::new(true));
+        let settled = timeout(BOUND, settle_expiry(Ok((lost(), Arc::clone(&submitted)))))
+            .await
+            .expect("settle_expiry answers once its sender is dropped");
+        let (count, error) = settled.expect("a submitted sweep is not a refusal");
+        assert_eq!(count, 0);
+        assert!(
+            lost_store(
+                error.as_ref().expect("the lost receipt is reported"),
+                "context expiry receipt lost"
+            ),
+            "{error:?}"
+        );
+        assert!(submitted.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_lost_expiry_that_submitted_nothing_is_refused() {
+        let settled = timeout(
+            BOUND,
+            settle_expiry(Ok((lost(), Arc::new(AtomicBool::new(false))))),
+        )
+        .await
+        .expect("settle_expiry answers once its sender is dropped");
+        let error = settled.expect_err("nothing was submitted");
+        assert!(
+            lost_store(&error, "context expiry receipt lost"),
+            "{error:?}"
+        );
+    }
+}
