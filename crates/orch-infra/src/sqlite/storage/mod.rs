@@ -488,9 +488,19 @@ struct Shared {
     /// made: the oracle for "no further read was attempted".
     #[cfg(test)]
     read_attempts: std::sync::atomic::AtomicUsize,
+    /// Every read request admitted into the reader request queue.
+    #[cfg(test)]
+    queued_reads: std::sync::atomic::AtomicUsize,
+    /// Every read snapshot whose open acknowledgement succeeded.
+    #[cfg(test)]
+    opened_reads: std::sync::atomic::AtomicUsize,
     /// The readers' one armed pause at the end of a transaction.
     #[cfg(test)]
     transaction_end_pause: Option<super::read_pool::TransactionEndPause>,
+    /// Per-read ordering record of actual slot returns and retirement receipt
+    /// sends.
+    #[cfg(test)]
+    retirement_trace: super::read_pool::RetirementTrace,
 }
 impl Shared {
     fn require_import_physical(&self) -> store::Result<()> {
@@ -863,7 +873,13 @@ impl SqliteStorage {
                     #[cfg(test)]
                     read_attempts: std::sync::atomic::AtomicUsize::new(0),
                     #[cfg(test)]
+                    queued_reads: std::sync::atomic::AtomicUsize::new(0),
+                    #[cfg(test)]
+                    opened_reads: std::sync::atomic::AtomicUsize::new(0),
+                    #[cfg(test)]
                     transaction_end_pause: Some(Default::default()),
+                    #[cfg(test)]
+                    retirement_trace: Default::default(),
                 });
                 let mut pool = ReadPool::open_with_state_and_memory(
                     &data,
@@ -880,6 +896,8 @@ impl SqliteStorage {
                         .clone()
                         .expect("the readers' pause is installed"),
                 );
+                #[cfg(test)]
+                pool.record_retirement_trace(shared.retirement_trace.clone());
                 #[cfg(test)]
                 if let Some(setup) = options.reader_setup {
                     pool.configure_test_readers(setup);
@@ -1555,6 +1573,8 @@ fn read_worker(
         // snapshot, or retire a healthy connection at an overloaded boundary.
         // Neither is a retirement: the receipt answers with an error.
         if ready.is_closed() {
+            #[cfg(test)]
+            shared.record_retirement_send(&snapshot_expired, false);
             let _ = retired.send(Err(backend("SQLite reader closed")));
             continue;
         }
@@ -1563,6 +1583,8 @@ fn read_worker(
         let expired = expired && !shared.unbounded_read_admission;
         if expired {
             let _ = ready.send(Err(SqliteError::Overloaded));
+            #[cfg(test)]
+            shared.record_retirement_send(&snapshot_expired, false);
             let _ = retired.send(Err(backend("overloaded")));
             continue;
         }
@@ -1589,6 +1611,10 @@ fn read_worker(
             tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
                 r.get::<_, i64>(0)
             })?;
+            #[cfg(test)]
+            if ready.as_ref().is_some_and(|tx| !tx.is_closed()) {
+                shared.opened_reads.fetch_add(1, Ordering::SeqCst);
+            }
             if ready
                 .take()
                 .expect("open acknowledgement once")
@@ -1643,10 +1669,14 @@ fn read_worker(
         // same refusal.
         match ready {
             Some(ready) => {
+                #[cfg(test)]
+                shared.record_retirement_send(&snapshot_expired, result.is_ok());
                 let _ = retired.send(result.as_ref().map(|_| ()).map_err(port_error));
                 let _ = ready.send(result);
             }
             None => {
+                #[cfg(test)]
+                shared.record_retirement_send(&snapshot_expired, result.is_ok());
                 let _ = retired.send(port(result));
             }
         }
@@ -1764,6 +1794,11 @@ impl SqliteStorage {
             self.open_request(caller.clone(), receiver)?;
         let (deadline, expired) = (request.deadline, request.expired.clone());
         self.queue_read(request)?;
+        #[cfg(test)]
+        self.owner
+            .shared
+            .queued_reads
+            .fetch_add(1, Ordering::SeqCst);
         #[cfg(not(test))]
         let answer =
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), answer).await;
@@ -1792,11 +1827,40 @@ impl SqliteStorage {
     }
 }
 #[cfg(test)]
+impl Snapshot {
+    /// Per-read identity token matching the `expired` flag passed into
+    /// `ReadPool::read_tracked` and retained by `read_worker`.
+    pub(in crate::sqlite) fn read_id(&self) -> Arc<AtomicBool> {
+        self.expired.clone()
+    }
+}
+#[cfg(test)]
 impl SqliteStorage {
     /// How many reads this storage was asked for, counted where each request
     /// is made.
     pub(crate) fn read_attempts(&self) -> usize {
         self.owner.shared.read_attempts.load(Ordering::SeqCst)
+    }
+    /// How many read requests were accepted into the reader request queue.
+    pub(in crate::sqlite) fn queued_reads(&self) -> usize {
+        self.owner.shared.queued_reads.load(Ordering::SeqCst)
+    }
+    /// How many snapshots received an open acknowledgement from a reader.
+    pub(in crate::sqlite) fn opened_reads(&self) -> usize {
+        self.owner.shared.opened_reads.load(Ordering::SeqCst)
+    }
+    /// Begin recording per-read slot-return and receipt-send milestones on
+    /// this storage.
+    pub(in crate::sqlite) fn trace_retirements(&self) {
+        self.owner.shared.retirement_trace.arm();
+    }
+    /// Recorded slot-return and receipt-send milestones for one read, in
+    /// actual execution order.
+    pub(in crate::sqlite) fn retirement_events(
+        &self,
+        read_id: &Arc<AtomicBool>,
+    ) -> Vec<super::read_pool::RetirementEvent> {
+        self.owner.shared.retirement_trace.events_for(read_id)
     }
     /// The next transaction that ends on this pool pauses after its last job
     /// and before the commit, and once more after the commit and before its
@@ -1818,6 +1882,14 @@ impl SqliteStorage {
 }
 #[cfg(test)]
 impl Shared {
+    fn record_retirement_send(&self, read_id: &Arc<AtomicBool>, ok: bool) {
+        let event = if ok {
+            super::read_pool::RetirementEvent::SuccessReceiptSent
+        } else {
+            super::read_pool::RetirementEvent::ErrorReceiptSent
+        };
+        self.retirement_trace.record(read_id.clone(), event);
+    }
     fn bind_armed_idle_control(&self, expired: &Arc<AtomicBool>) {
         let mut controls = self
             .idle_controls

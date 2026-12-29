@@ -35,6 +35,11 @@ pub struct ReadPool<'a> {
     /// ended and the lease returned.
     #[cfg(test)]
     transaction_end_pause: Option<TransactionEndPause>,
+    /// Per-read ordering record of actual slot returns and retirement receipt
+    /// sends, for the proof that the lease is back in the pool before success
+    /// is sent on the receipt.
+    #[cfg(test)]
+    retirement_trace: Option<RetirementTrace>,
     _slots: crate::import::memory::Reservation,
 }
 
@@ -55,6 +60,55 @@ pub(in crate::sqlite) type TransactionEndPause = Arc<
         )>,
     >,
 >;
+
+/// Per-read retirement milestones recorded under one mutex so tests can assert
+/// the actual ordering between `ReadLease::drop` returning the pool slot and
+/// the worker sending the retirement receipt.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::sqlite) enum RetirementEvent {
+    /// `ReadLease::drop` pushed this read's slot back into `free` and notified
+    /// waiters.
+    SlotReturned,
+    /// The reader worker sent `Ok(())` on this read's retirement receipt.
+    SuccessReceiptSent,
+    /// The reader worker sent `Err(_)` on this read's retirement receipt.
+    ErrorReceiptSent,
+}
+
+#[cfg(test)]
+type RetirementLog = Vec<(Arc<AtomicBool>, RetirementEvent)>;
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(in crate::sqlite) struct RetirementTrace {
+    events: Arc<Mutex<Option<RetirementLog>>>,
+}
+
+#[cfg(test)]
+impl RetirementTrace {
+    pub(in crate::sqlite) fn arm(&self) {
+        *self.events.lock().expect("retirement trace lock") = Some(Vec::new());
+    }
+
+    pub(in crate::sqlite) fn record(&self, read_id: Arc<AtomicBool>, event: RetirementEvent) {
+        let mut guard = self.events.lock().expect("retirement trace lock");
+        if let Some(events) = guard.as_mut() {
+            events.push((read_id, event));
+        }
+    }
+
+    pub(in crate::sqlite) fn events_for(&self, read_id: &Arc<AtomicBool>) -> Vec<RetirementEvent> {
+        let guard = self.events.lock().expect("retirement trace lock");
+        guard
+            .as_ref()
+            .expect("retirement trace armed")
+            .iter()
+            .filter(|(id, _)| Arc::ptr_eq(id, read_id))
+            .map(|(_, event)| *event)
+            .collect()
+    }
+}
 
 impl<'a> ReadPool<'a> {
     pub const DEFAULT_CONNECTIONS: usize = 4;
@@ -118,6 +172,8 @@ impl<'a> ReadPool<'a> {
             progress_probe: None,
             #[cfg(test)]
             transaction_end_pause: None,
+            #[cfg(test)]
+            retirement_trace: None,
         })
     }
 
@@ -143,6 +199,19 @@ impl<'a> ReadPool<'a> {
     #[cfg(test)]
     pub(in crate::sqlite) fn pause_transaction_ends(&mut self, pause: TransactionEndPause) {
         self.transaction_end_pause = Some(pause);
+    }
+
+    /// Install the per-read retirement trace shared with the storage workers.
+    #[cfg(test)]
+    pub(in crate::sqlite) fn record_retirement_trace(&mut self, trace: RetirementTrace) {
+        self.retirement_trace = Some(trace);
+    }
+
+    #[cfg(test)]
+    fn record_slot_returned(&self, read_id: Option<Arc<AtomicBool>>) {
+        if let (Some(trace), Some(read_id)) = (self.retirement_trace.as_ref(), read_id) {
+            trace.record(read_id, RetirementEvent::SlotReturned);
+        }
     }
 
     /// The reader at the end of its transaction stays at an armed pause. Does
@@ -195,6 +264,10 @@ impl<'a> ReadPool<'a> {
         read: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut lease = self.acquire(deadline)?;
+        #[cfg(test)]
+        {
+            lease.read_id = Some(expired.clone());
+        }
         // A pinned snapshot retains no file bytes (issue 135): hold from before the pin, on
         // this thread, until the transaction has ended.
         let _reading = super::blob_delete::ObjectLock::hold_of(self.data)?;
@@ -292,6 +365,8 @@ impl<'a> ReadPool<'a> {
                 return Ok(ReadLease {
                     pool: self,
                     connection,
+                    #[cfg(test)]
+                    read_id: None,
                 });
             }
             if Instant::now() >= deadline {
@@ -309,6 +384,8 @@ impl<'a> ReadPool<'a> {
 struct ReadLease<'p, 'a> {
     pool: &'p ReadPool<'a>,
     connection: Option<ConnectionHandle<'a>>,
+    #[cfg(test)]
+    read_id: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for ReadLease<'_, '_> {
@@ -328,6 +405,8 @@ impl Drop for ReadLease<'_, '_> {
             .expect("read pool lock poisoned")
             .push(self.connection.take());
         self.pool.available.notify_one();
+        #[cfg(test)]
+        self.pool.record_slot_returned(self.read_id.take());
     }
 }
 

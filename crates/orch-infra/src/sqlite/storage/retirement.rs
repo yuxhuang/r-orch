@@ -70,10 +70,17 @@ impl SqliteStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite::read_pool::RetirementEvent;
     use crate::sqlite::{ConnectionRole, FatalCause, Synchronous, open_connection};
     use orch_core::store::Principal;
     use std::future::Future;
     use std::task::Poll;
+
+    impl BootstrapSnapshot {
+        fn read_id(&self) -> Arc<AtomicBool> {
+            self.snapshot.read_id()
+        }
+    }
 
     /// A bound for what must happen at once. No test waits it out when it passes.
     const PATIENCE: Duration = Duration::from_secs(30);
@@ -91,6 +98,13 @@ mod tests {
     /// pinned snapshot visibly holds the next read back.
     fn storage() -> (tempfile::TempDir, Arc<DataDir>, SqliteStorage) {
         opened(false)
+    }
+
+    /// The same one-connection storage with the fixture admission bound off,
+    /// so an independent ordinary read waiting behind a paused bootstrap
+    /// reader is not refused `overloaded` before release.
+    fn paused_storage() -> (tempfile::TempDir, Arc<DataDir>, SqliteStorage) {
+        opened(true)
     }
 
     fn opened(unbounded_read_admission: bool) -> (tempfile::TempDir, Arc<DataDir>, SqliteStorage) {
@@ -182,29 +196,37 @@ mod tests {
         }
     }
 
-    /// The engine's call site of a bootstrap read: one public read, then the
-    /// receipt, then the next read. The value is given out only after the
-    /// receipt answered, and the next read is attempted only after it. The
-    /// sender is used once the public read has answered.
+    /// A synthetic caller modeling a bootstrap read: one public absent lookup
+    /// (`Ok(None)`), then the receipt, then the next read. The lookup result
+    /// is returned only after the receipt answers `Ok(())`, along with the
+    /// per-read retirement events observed immediately on receipt completion;
+    /// the next read is attempted only after the receipt answers. The sender
+    /// is used once the public read has answered.
     async fn call_site(
         storage: &SqliteStorage,
         bootstrap: BootstrapSnapshot,
         after_read: mpsc::Sender<()>,
-    ) -> store::Result<Option<Record>> {
+    ) -> store::Result<(Option<Record>, Vec<RetirementEvent>)> {
+        let read_id = bootstrap.read_id();
         let value = bootstrap.snapshot().get(EntityKind::Team, "absent").await?;
         let _ = after_read.send(());
         bootstrap.retire().await?;
+        let events_at_retire = storage.retirement_events(&read_id);
         storage.read(owner()).await?;
-        Ok(value)
+        Ok((value, events_at_retire))
     }
 
     /// The reader is paused at the end of the bootstrap snapshot's
-    /// transaction: the receipt is still pending and the call site has
-    /// attempted no next read. What every pause shows, before the commit and
+    /// transaction: the receipt is still pending, the synthetic caller has
+    /// attempted no next read, and neither slot return nor receipt send has
+    /// occurred for this read. What every pause shows, before the commit and
     /// before the lease is returned alike.
-    async fn held_at_the_pause<F: Future<Output = store::Result<Option<Record>>>>(
+    async fn held_at_the_pause<
+        F: Future<Output = store::Result<(Option<Record>, Vec<RetirementEvent>)>>,
+    >(
         mut site: std::pin::Pin<&mut F>,
         storage: &SqliteStorage,
+        read_id: &Arc<AtomicBool>,
         attempts: usize,
         pause: &str,
     ) {
@@ -217,23 +239,28 @@ mod tests {
             attempts,
             "{pause}: a next read was attempted before the retirement"
         );
+        assert!(
+            storage.retirement_events(read_id).is_empty(),
+            "{pause}: slot return or receipt send occurred while the transaction was still held"
+        );
     }
 
     /// The reader is paused after its last job and before the commit, and
     /// once more after the commit and before its lease is returned. At both
-    /// pauses the receipt is pending and the call site has attempted no next
-    /// read; after the release the next read is attempted exactly once. The
-    /// next read is counted where its request is made, not where the pool
-    /// would queue it, so a reader that answered before the commit or before
-    /// the lease returned lets the call site past the receipt while a pause is
-    /// held, and this fails whichever connection is free.
+    /// pauses the receipt is pending, the synthetic caller has attempted no
+    /// next read, and no slot return or receipt send has been recorded. After
+    /// the release, the per-read trace positively records `SlotReturned`
+    /// before `SuccessReceiptSent` (covering the post-pause gap before
+    /// `ReadLease::drop`), and the next read is attempted exactly once.
     #[tokio::test]
     async fn a_paused_retirement_holds_the_next_read_until_the_reader_ends() {
         let (_temp, _data, storage) = storage();
+        storage.trace_retirements();
         let bootstrap = storage
             .read_bootstrap(owner())
             .await
             .expect("bootstrap snapshot");
+        let read_id = bootstrap.read_id();
         assert!(
             bootstrap
                 .snapshot()
@@ -255,13 +282,21 @@ mod tests {
 
         // The reader is past its last job: the transaction is still pinned.
         reached(&at_pause).await;
-        held_at_the_pause(site.as_mut(), &storage, attempts, "before the commit").await;
+        held_at_the_pause(
+            site.as_mut(),
+            &storage,
+            &read_id,
+            attempts,
+            "before the commit",
+        )
+        .await;
         release.send(()).expect("resume the reader to its commit");
         // The transaction is committed; the lease is not returned yet.
         reached(&at_pause).await;
         held_at_the_pause(
             site.as_mut(),
             &storage,
+            &read_id,
             attempts,
             "before the lease is returned",
         )
@@ -270,9 +305,23 @@ mod tests {
             .send(())
             .expect("resume the reader to return its lease");
 
+        let (value, events_at_retire) = answered(site.as_mut()).await.expect("the reader retired");
+        assert_eq!(value, None);
         assert_eq!(
-            answered(site.as_mut()).await.expect("the reader retired"),
-            None
+            events_at_retire,
+            vec![
+                RetirementEvent::SlotReturned,
+                RetirementEvent::SuccessReceiptSent,
+            ],
+            "the pool slot must be returned before the success receipt is sent"
+        );
+        assert_eq!(
+            storage.retirement_events(&read_id),
+            vec![
+                RetirementEvent::SlotReturned,
+                RetirementEvent::SuccessReceiptSent,
+            ],
+            "the read must record exactly one slot return followed by one success receipt send"
         );
         assert_eq!(
             storage.read_attempts(),
@@ -282,16 +331,174 @@ mod tests {
         storage.close().await.expect("close");
     }
 
-    /// The public read answered with a value. A fatal observation latched
-    /// after it, before the end of the transaction, makes the receipt an
-    /// error: the call site gives no value out and attempts no next read.
+    /// Separate from the zero-attempt fixture: an independent ordinary read is
+    /// submitted while the sole connection lease is pinned by a bootstrap
+    /// snapshot. Admission into the request path (`read_attempts` and
+    /// `queued_reads`) is proven synchronously while the lease is held; the
+    /// ordinary read receives no open acknowledgement across the pinned job
+    /// and both transaction-end pauses, then opens and reads once the lease is
+    /// released.
     #[tokio::test]
-    async fn a_successful_read_then_a_late_retirement_failure_withholds_the_value() {
-        let (_temp, _data, storage) = storage();
+    async fn an_independent_ordinary_read_cannot_open_while_the_bootstrap_lease_is_held() {
+        let (_temp, _data, storage) = paused_storage();
+        storage.trace_retirements();
         let bootstrap = storage
             .read_bootstrap(owner())
             .await
             .expect("bootstrap snapshot");
+        let read_id = bootstrap.read_id();
+        assert!(
+            bootstrap
+                .snapshot()
+                .get(EntityKind::Team, "absent")
+                .await
+                .expect("the snapshot reads")
+                .is_none()
+        );
+        let attempts = storage.read_attempts();
+        let queued = storage.queued_reads();
+        let opened = storage.opened_reads();
+
+        let BootstrapSnapshot {
+            snapshot,
+            retirement,
+        } = bootstrap;
+        let snapshot = Arc::new(snapshot);
+        // Pin the sole connection inside the bootstrap snapshot's last job.
+        let (job, at_job, release_job) = paused_job(&snapshot);
+        reached(&at_job).await;
+
+        // Independently submit an ordinary read while the sole lease is held.
+        // Its first poll synchronously runs `open_request` and `queue_read`
+        // before awaiting the reader's open acknowledgement.
+        let mut ordinary = std::pin::pin!(storage.read(owner()));
+        assert!(
+            poll_once(ordinary.as_mut()).await.is_pending(),
+            "while job is pinned: independent ordinary read opened while sole lease was held"
+        );
+        assert_eq!(
+            storage.read_attempts(),
+            attempts + 1,
+            "independent ordinary read was not submitted to open_request while lease was held"
+        );
+        assert_eq!(
+            storage.queued_reads(),
+            queued + 1,
+            "independent ordinary read was not admitted to the reader queue while lease was held"
+        );
+        assert_eq!(
+            storage.opened_reads(),
+            opened,
+            "while job is pinned: independent ordinary read received an open acknowledgement"
+        );
+        assert!(
+            storage.retirement_events(&read_id).is_empty(),
+            "while job is pinned: bootstrap lease returned early"
+        );
+
+        let mut retiring = std::pin::pin!(retirement.retire());
+        assert!(
+            poll_once(retiring.as_mut()).await.is_pending(),
+            "while job is pinned: retirement receipt answered before the job ended"
+        );
+
+        // Arm both transaction-end pauses before releasing the job and
+        // dropping the snapshot handle.
+        let (at_pause, release_pause) = storage.pause_next_transaction_end();
+        release_job.send(()).expect("resume the pinned job");
+        job.await.expect("job task").expect("the job's value");
+        drop(snapshot);
+
+        // Pause 1: past the last job, before transaction commit.
+        reached(&at_pause).await;
+        assert!(
+            poll_once(ordinary.as_mut()).await.is_pending(),
+            "before commit: independent ordinary read opened while sole lease was held"
+        );
+        assert!(
+            poll_once(retiring.as_mut()).await.is_pending(),
+            "before commit: retirement receipt answered before commit"
+        );
+        assert_eq!(
+            storage.opened_reads(),
+            opened,
+            "before commit: independent ordinary read received an open acknowledgement"
+        );
+        assert!(
+            storage.retirement_events(&read_id).is_empty(),
+            "before commit: bootstrap lease returned early"
+        );
+
+        // Pause 2: transaction committed, before `ReadLease::drop`.
+        release_pause
+            .send(())
+            .expect("resume the reader to its commit");
+        reached(&at_pause).await;
+        assert!(
+            poll_once(ordinary.as_mut()).await.is_pending(),
+            "before lease return: independent ordinary read opened while sole lease was held"
+        );
+        assert!(
+            poll_once(retiring.as_mut()).await.is_pending(),
+            "before lease return: retirement receipt answered before lease return"
+        );
+        assert_eq!(
+            storage.opened_reads(),
+            opened,
+            "before lease return: independent ordinary read received an open acknowledgement"
+        );
+        assert!(
+            storage.retirement_events(&read_id).is_empty(),
+            "before lease return: bootstrap lease returned early"
+        );
+
+        // Release the final pause: the sole lease returns, the retirement
+        // receipt answers, and the queued ordinary read now opens and succeeds.
+        release_pause
+            .send(())
+            .expect("resume the reader to return its lease");
+        answered(retiring.as_mut())
+            .await
+            .expect("the bootstrap reader retired");
+        assert_eq!(
+            storage.retirement_events(&read_id),
+            vec![
+                RetirementEvent::SlotReturned,
+                RetirementEvent::SuccessReceiptSent,
+            ],
+            "the sole lease must return before the bootstrap retirement receipt answers"
+        );
+        let next = answered(ordinary.as_mut())
+            .await
+            .expect("independent ordinary read opens after lease release");
+        assert_eq!(
+            storage.opened_reads(),
+            opened + 1,
+            "independent ordinary read must receive one open acknowledgement after release"
+        );
+        assert!(
+            next.get(EntityKind::Team, "absent")
+                .await
+                .expect("the independent ordinary snapshot reads")
+                .is_none()
+        );
+        drop(next);
+        storage.close().await.expect("close");
+    }
+
+    /// A successful public absent-row lookup (`Ok(None)`), followed by a fatal
+    /// observation latched before the end of the transaction, makes the
+    /// receipt an error: the synthetic caller withholds its result, returns
+    /// the retirement error, and attempts zero next reads.
+    #[tokio::test]
+    async fn a_successful_read_then_a_late_retirement_failure_withholds_the_value() {
+        let (_temp, _data, storage) = storage();
+        storage.trace_retirements();
+        let bootstrap = storage
+            .read_bootstrap(owner())
+            .await
+            .expect("bootstrap snapshot");
+        let read_id = bootstrap.read_id();
         let attempts = storage.read_attempts();
         let (at_pause, release) = storage.pause_next_transaction_end();
         let (read, at_read) = mpsc::channel();
@@ -303,8 +510,8 @@ mod tests {
         )
         .await;
         reached(&at_pause).await;
-        // The reader is past its last job and before the commit: the value
-        // was read, and the transaction is still open.
+        // The reader is past its last job and before the commit: the absent
+        // lookup succeeded (`Ok(None)`), and the transaction is still open.
         storage
             .failure_state()
             .latch(FailureSource::Checkpoint, FatalCause::SqliteCorrupt);
@@ -313,6 +520,7 @@ mod tests {
         held_at_the_pause(
             site.as_mut(),
             &storage,
+            &read_id,
             attempts,
             "before the lease is returned",
         )
@@ -324,6 +532,14 @@ mod tests {
         let withheld = answered(site.as_mut()).await;
         let error = withheld.expect_err("a failed retirement withholds the value");
         assert!(error.to_string().contains("storage_unavailable"), "{error}");
+        assert_eq!(
+            storage.retirement_events(&read_id),
+            vec![
+                RetirementEvent::SlotReturned,
+                RetirementEvent::ErrorReceiptSent,
+            ],
+            "a late retirement failure returns the slot before sending the error receipt"
+        );
         assert_eq!(
             storage.read_attempts(),
             attempts,
