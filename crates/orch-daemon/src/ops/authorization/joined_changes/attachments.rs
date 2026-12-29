@@ -8,7 +8,7 @@ use std::sync::{Arc, atomic::Ordering};
 use orch_core::ids::IdGenerator;
 use orch_core::store::request_keys::KeyCheck;
 use orch_core::store::{self, Caller, Entity, StoreError, UnitOfWork};
-use orch_engine::{NativeReadError, NativeRuntime, disk_floor::FilesystemSpace};
+use orch_engine::{NativeReadError, disk_floor::FilesystemSpace, with_attachment_key};
 use orch_infra::sqlite::{AttachedWork, PublishedAttachments, WriteAttempt};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::{Request, args::TaskUpdateFieldsArgs};
@@ -211,7 +211,7 @@ impl AdmittedChange {
         let result = self
             .run(
                 move |caller, work| {
-                    NativeRuntime::with_attachment_key(reservation, async move {
+                    with_attachment_key(reservation, async move {
                         attached(
                             caller,
                             files,

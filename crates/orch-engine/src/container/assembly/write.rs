@@ -14,8 +14,8 @@ use orch_core::store::Lane;
 use tokio::{sync::oneshot, task::JoinSet};
 
 use super::{
-    AttachedWork, Caller, Error, Inactive, NativeReadError, NativeRuntime, PublishedAttachments,
-    RetainedWrite, SqliteStorage, StoreError, WriteAttempt, WriteOutcome, WriteWork,
+    AttachedWork, Caller, Error, Inactive, NativeReadError, PublishedAttachments, RetainedWrite,
+    SqliteStorage, StoreError, WriteAttempt, WriteOutcome, WriteWork,
 };
 
 pub(super) type Receipt<T> = oneshot::Receiver<Result<T, NativeReadError>>;
@@ -27,16 +27,14 @@ tokio::task_local! {
     static ATTACHMENT_KEY: RefCell<Option<AttachmentKey>>;
 }
 
-impl NativeRuntime {
-    /// Lend a producer's reserved key to one attached write. Admission takes
-    /// it before the caller can drop its receipt. Refusal leaves it here.
-    #[doc(hidden)]
-    pub async fn with_attachment_key<T>(
-        key: Option<Box<dyn Send>>,
-        write: impl Future<Output = T>,
-    ) -> T {
-        ATTACHMENT_KEY.scope(RefCell::new(key), write).await
-    }
+/// Lend a producer's reserved key to one attached write. Admission takes
+/// it before the caller can drop its receipt. Refusal leaves it here.
+#[doc(hidden)]
+pub async fn with_attachment_key<T>(
+    key: Option<Box<dyn Send>>,
+    write: impl Future<Output = T>,
+) -> T {
+    ATTACHMENT_KEY.scope(RefCell::new(key), write).await
 }
 
 struct ParkedAttachment {
@@ -467,9 +465,9 @@ mod lost_tests {
 #[cfg(test)]
 mod attached_tests {
     use super::super::{
-        AttachmentRead, BlobHash, BlobRetirement, CommitControl, CommitFault, DataDir,
-        DeletionExclusion, DiskBlobStore, Holder, LockKind, StorageOptions,
-        open_attachment_storage,
+        AttachmentRead, BlobHash, BlobRetirement, CommitControl, CommitFault, ConnectionRole,
+        DataDir, DeletionExclusion, DiskBlobStore, Holder, LockKind, StorageOptions, Synchronous,
+        open_attachment_storage, open_connection,
     };
     use super::*;
     use orch_core::{
@@ -481,6 +479,8 @@ mod attached_tests {
     const NAME: &str = "picture.png";
 
     const BOUND: Duration = Duration::from_secs(10);
+    const SWEEP_PAGES: usize = 512;
+    const GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
     fn fixture(project: &tempfile::TempDir) -> (Holder, Arc<DataDir>, Caller) {
         assert_hermetic(project.path());
@@ -509,17 +509,70 @@ mod attached_tests {
     fn publish(
         data: &Arc<DataDir>,
         caller: &Caller,
-    ) -> (Arc<SqliteStorage>, CommitControl, PublishedAttachments) {
+    ) -> (
+        Arc<SqliteStorage>,
+        CommitControl,
+        PublishedAttachments,
+        DeletionExclusion,
+    ) {
+        let exclusion = DeletionExclusion::default();
         let (storage, faults) =
             open_attachment_storage(data.clone(), StorageOptions::default()).expect("open storage");
         let files = storage
             .publish_attachments(
                 caller.clone(),
                 vec![(NAME.into(), CONTENT.to_vec())],
-                &DeletionExclusion::default(),
+                &exclusion,
             )
             .expect("publish copied bytes");
-        (Arc::new(storage), faults, files)
+        (Arc::new(storage), faults, files, exclusion)
+    }
+
+    async fn assert_sweep_defers(exclusion: &DeletionExclusion) {
+        // Unknown COMMIT fences the attachment writer until reconciliation.
+        // Use a separate invented writer to exercise the shared deletion hold
+        // without changing that fence or releasing attachment custody.
+        let project = tempfile::tempdir().expect("new invented sweep project");
+        let (_, data, caller) = fixture(&project);
+        // An aged, unnamed registration makes the sweep actionable even if
+        // the attached write rolls back or commits a now-named object.
+        let candidate = b"invented unnamed object";
+        let disk = DiskBlobStore::open(data.root()).expect("open invented blob directory");
+        let hash = disk.put(candidate).expect("publish the sweep candidate");
+        open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open invented database to seed the sweep")
+            .execute(
+                "INSERT INTO blobs VALUES(?1,?2,?3,'disk',0,0)",
+                (&caller.project, hash.to_string(), candidate.len() as i64),
+            )
+            .expect("register an aged sweep candidate");
+        let storage = SqliteStorage::open(data, StorageOptions::default())
+            .expect("open invented sweep storage");
+        tokio::time::timeout(BOUND, async {
+            for _ in 0..SWEEP_PAGES {
+                let page = storage
+                    .retire_blob_page(caller.clone(), exclusion.clone(), None, GRACE_MS)
+                    .await
+                    .expect("read sweep page while publication is held");
+                if page != BlobRetirement::Checking {
+                    assert_eq!(page, BlobRetirement::Deferred, "held sweep must defer");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            panic!("sweep did not settle within {SWEEP_PAGES} pages");
+        })
+        .await
+        .expect("held sweep must settle before the deadline");
+        storage.close().await.expect("close invented sweep storage");
+    }
+
+    fn assert_object_lock_held(dir: &std::path::Path) {
+        let directory = std::fs::File::open(dir).expect("open the invented data directory");
+        assert!(
+            matches!(directory.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "parked publication must retain the attachment directory lock"
+        );
     }
 
     fn attached_task() -> orch_domain::Task {
@@ -538,13 +591,13 @@ mod attached_tests {
             let project = tempfile::tempdir().expect("new invented project");
             let (holder, data, caller) = fixture(&project);
             let dir = project.path().join("data");
-            let (storage, faults, files) = publish(&data, &caller);
+            let (storage, faults, files, exclusion) = publish(&data, &caller);
             let writes = Writes::default();
             let key_token = Arc::new(());
             let task = attached_task();
             let id = task.id.clone();
             faults.arm(fault).expect("arm only the attached commit");
-            NativeRuntime::with_attachment_key(Some(Box::new(key_token.clone())), async {
+            with_attachment_key(Some(Box::new(key_token.clone())), async {
                 let receipt = writes.attached_job(
                     storage.clone(),
                     caller.clone(),
@@ -571,13 +624,8 @@ mod attached_tests {
                 1
             );
             assert_eq!(Arc::strong_count(&key_token), 2, "parking owns the key");
-            assert_eq!(
-                storage
-                    .retire_blob_page(caller.clone(), DeletionExclusion::default(), None, 0)
-                    .await
-                    .expect("query sweep while the directory's object lock is held"),
-                BlobRetirement::Deferred,
-            );
+            assert_sweep_defers(&exclusion).await;
+            assert_object_lock_held(&dir);
             storage.close().await.expect("close with parking present");
             drop(writes);
             assert_eq!(Arc::strong_count(&key_token), 1, "runtime end releases key");
@@ -613,28 +661,28 @@ mod attached_tests {
         for rollback in [false, true] {
             let project = tempfile::tempdir().expect("new invented project");
             let (_, data, caller) = fixture(&project);
-            let (storage, _faults, files) = publish(&data, &caller);
+            let (storage, _faults, files, exclusion) = publish(&data, &caller);
+            assert_sweep_defers(&exclusion).await;
             let writes = Writes::default();
             let key_token = Arc::new(());
             let task = attached_task();
             let id = task.id.clone();
-            let attempt =
-                NativeRuntime::with_attachment_key(Some(Box::new(key_token.clone())), async {
-                    let receipt = writes.attached_job(
-                        storage.clone(),
-                        caller.clone(),
-                        files,
-                        Box::new(move |unit| {
-                            let id = task.id.clone();
-                            unit.create(Entity::Task(Box::new(task)))?;
-                            if rollback {
-                                return Err(StoreError::Unrepresentable);
-                            }
-                            Ok(Some(id))
-                        }),
-                    );
-                    settle(Ok(receipt), "native write receipt lost").await
-                });
+            let attempt = with_attachment_key(Some(Box::new(key_token.clone())), async {
+                let receipt = writes.attached_job(
+                    storage.clone(),
+                    caller.clone(),
+                    files,
+                    Box::new(move |unit| {
+                        let id = task.id.clone();
+                        unit.create(Entity::Task(Box::new(task)))?;
+                        if rollback {
+                            return Err(StoreError::Unrepresentable);
+                        }
+                        Ok(Some(id))
+                    }),
+                );
+                settle(Ok(receipt), "native write receipt lost").await
+            });
             let attempt = tokio::time::timeout(BOUND, attempt)
                 .await
                 .expect("attached write answers")
@@ -682,7 +730,7 @@ mod attached_tests {
     async fn aborted_attached_writer_keeps_committed_unknown_publication_and_key() {
         let project = tempfile::tempdir().expect("new invented project");
         let (_, data, caller) = fixture(&project);
-        let (storage, faults, files) = publish(&data, &caller);
+        let (storage, faults, files, exclusion) = publish(&data, &caller);
         let writes = Writes::default();
         let key_token = Arc::new(());
         let task = attached_task();
@@ -691,26 +739,25 @@ mod attached_tests {
         faults
             .arm(CommitFault::CommittedUnknown)
             .expect("arm attached commit");
-        let (id, receipt) =
-            NativeRuntime::with_attachment_key(Some(Box::new(key_token.clone())), async {
-                let id = task.id.clone();
-                let receipt = writes.attached_job(
-                    storage.clone(),
-                    caller.clone(),
-                    files,
-                    Box::new(move |unit| {
-                        let id = task.id.clone();
-                        unit.create(Entity::Task(Box::new(task)))?;
-                        entered.send(()).expect("observe submitted callback");
-                        wait_for_release
-                            .recv_timeout(BOUND)
-                            .expect("release callback after abort");
-                        Ok(Some(id))
-                    }),
-                );
-                (id, receipt)
-            })
-            .await;
+        let (id, receipt) = with_attachment_key(Some(Box::new(key_token.clone())), async {
+            let id = task.id.clone();
+            let receipt = writes.attached_job(
+                storage.clone(),
+                caller.clone(),
+                files,
+                Box::new(move |unit| {
+                    let id = task.id.clone();
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    entered.send(()).expect("observe submitted callback");
+                    wait_for_release
+                        .recv_timeout(BOUND)
+                        .expect("release callback after abort");
+                    Ok(Some(id))
+                }),
+            );
+            (id, receipt)
+        })
+        .await;
         tokio::time::timeout(BOUND, wait_for_entry)
             .await
             .expect("SQLite callback enters")
@@ -750,13 +797,8 @@ mod attached_tests {
             .lock()
             .expect("parked writes")
             .push(parked);
-        assert_eq!(
-            storage
-                .retire_blob_page(caller.clone(), DeletionExclusion::default(), None, 0)
-                .await
-                .expect("query sweep after the aborted write settles"),
-            BlobRetirement::Deferred,
-        );
+        assert_sweep_defers(&exclusion).await;
+        assert_object_lock_held(&project.path().join("data"));
         let disk = DiskBlobStore::open(data.root()).expect("open invented blob directory");
         assert_eq!(
             disk.get(&BlobHash::of(CONTENT)).expect("read full object"),

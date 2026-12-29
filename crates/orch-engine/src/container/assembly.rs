@@ -92,6 +92,7 @@ use health::{
 pub use request_handle::JoinedRequestHandle;
 pub use stop_report::{StopPart, StopReporter};
 pub use task_cancel::{CancelTask, TaskCancelled};
+pub use write::with_attachment_key;
 
 type DatabaseOwner = NativeRuntime;
 
