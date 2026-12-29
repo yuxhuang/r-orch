@@ -138,6 +138,23 @@ across a crash, lists that do not load everything, and a retried request that ru
     unreferenced file, which the sweep removes. Text up to 64 KiB may live in a column; larger or non-text
     bytes go behind the blob-store port, whose only adapter in 1.1 is files on disk.
 
+    **Ordinary task attachments at the SQLite switch (E718).** Keep the local owner's CLI and MCP
+    path arguments and their cwd and project-root resolution. Enforce authenticated owner authority
+    for ordinary sources at the served boundary, with AP3 and existing session restrictions. Keep
+    the protected data root and the regular file that supplies bytes bound by identity across
+    replacement. Refuse uncertain provenance. Reserve the clipboard ticket namespace independently
+    of lookup success, keep issuing-session custody and use exclusive random pasted-image names.
+    Refuse mixed and ambiguous lists as a unit. Serialize in-flight attempts for the same key and
+    repeat preflight on handoff so replay or body mismatch completes before source access. Keep the
+    final transaction checks. Read ordinary files through EOF with a 64 MiB bound and accept empty files.
+    Publish individually under deletion exclusion. Commit the task, revision, ordered names,
+    registrations, references and successful key result together. A proved refusal preserves prior
+    state and custody. Sweep newly unnamed objects and reconcile unknown outcomes under existing
+    rules. Count every file before deduplication against a 256 MiB request limit.
+    Check both limits at opening and on actual bytes read. Report both limits on either overrun. Retrieve new and
+    imported bytes through the existing `task.attachment.read` operation. This decision requires no
+    new wire operation or shape, schema, migration, upload path or permission.
+
 12. **Run events go into SQLite, in batches, unless the measurement says otherwise.** *Amended by the
     owner's decision of 2026-11-21 (the spec's record I): in release 1.1 run events go into SQLite, in batches,
     and no measurement says otherwise. No claim-latency budget is met or measured in 1.1, no path is selected
@@ -1042,8 +1059,12 @@ defines the row and its limits.
 
 - A multi-entity operation is atomic across a crash, which 1.0 never was. The crash-point tests become possible
   and are required.
-- 1.1 is a breaking release: every project is imported once. The upgrade notes, the dry run and the resume
-  carry that cost.
+- Every project is imported once. The upgrade notes, dry run and resume cover the import. The upgrade
+  notes also disclose the 64 MiB per-file and 256 MiB per-request limits before deduplication for new
+  ordinary attachments and the exclusion of daemon
+  private paths and aliases. The manual gives one CLI procedure for retrieving bytes from both new and
+  imported attachments. Independent reviews and hosted parity for ordinary files and clipboard tickets
+  are prerequisites for the switch, with file-reference cases retained until their named replacements pass.
 - State is no longer greppable files. `orch db query` (read-only SQL) and `orch db export` replace reading
   the directory, and the RUNBOOK's file procedures are rewritten.
 - A load-bearing dependency arrives: the SQLite library, chosen by deliverable C with the §4.8 check. It must
