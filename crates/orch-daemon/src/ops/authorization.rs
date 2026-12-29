@@ -53,6 +53,9 @@ mod joined_reads;
     reason = "joined session composition has no entry point until T24"
 )]
 mod joined_router;
+#[cfg(target_os = "linux")]
+#[allow(unused_imports, reason = "composition is inactive until T24")]
+pub(crate) use joined_router::{Composed, HostFacts, ProbeRun, joined_front};
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
 #[cfg(target_os = "linux")]
@@ -170,6 +173,16 @@ fn row(subject: Subject<'_>) -> Row {
     use Request as R;
     use Subject::{Daemon, Request as Wire};
     match subject {
+        // A task with attachments has the daemon read the named sources, so it
+        // is the owner's alone (E718).
+        Wire(R::TaskCreate(args))
+            if args
+                .attachments
+                .as_ref()
+                .is_some_and(|sources| !sources.is_empty()) =>
+        {
+            Row::CatalogueOwner
+        }
         // The reads of the 1.0 catalogue.
         Wire(
             R::StatusGet(_)

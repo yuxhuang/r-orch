@@ -337,7 +337,7 @@ impl Invented {
                         |_| Ok(()),
                         || {
                             self.probes.set(self.probes.get() + 1);
-                            ready(probed())
+                            ready(Ok(probed()))
                         },
                         health,
                     )

@@ -68,11 +68,11 @@ impl AdmittedDoctor {
         health: impl FnOnce(Caller) -> H,
     ) -> Result<ReadReply, ErrorBody>
     where
-        P: Future<Output = DoctorReport>,
+        P: Future<Output = Result<DoctorReport, ErrorBody>>,
         H: Future<Output = Result<Value, NativeReadError>>,
     {
         admit_runtime(&self.caller).map_err(native_error)?;
-        let report = probes().await;
+        let report = probes().await?;
         let health = disclosed_health(self.owner_cli, self.caller, health).await?;
         let body =
             serde_json::value::to_raw_value(&DoctorReport3 { report, health }).map_err(|_| {

@@ -1850,6 +1850,15 @@ async fn stage_fixture_image(
     image.path
 }
 
+/// The opener handed to a request whose sources are all tickets.
+async fn no_ordinary_source(
+    _: Caller,
+    _: Vec<(String, PathBuf)>,
+    _: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Result<orch_infra::sqlite::PublishedAttachments, ErrorBody>, NativeReadError> {
+    unreachable!("a ticket request opens no ordinary source")
+}
+
 #[test]
 fn attached_task_replays_after_ticket_retirement_and_rechecks_concurrent_changes() {
     within(exercise_attached_task_replay);
@@ -1860,17 +1869,27 @@ async fn exercise_attached_task_replay() {
     use orch_infra::sqlite::AttachmentRead;
 
     let fixture = Box::pin(Fixture::new(vec![task_row("tsk_shared", "todo")])).await;
-    let staging = StagingChanges::default();
+    let staging = Arc::new(StagingChanges::default());
+    let scratch = fixture
+        .runtime
+        .open_staging(&fixture.authenticated.caller)
+        .expect("the owner's scratch handle");
     let image = b"\x89PNG\r\n\x1a\ninvented-family-15";
     let path = stage_fixture_image(&fixture, &staging, image).await;
     let run = async |request: &RequestFrame3| {
         Box::pin(fixture.admit(request).run_attached_task(
             &staging,
+            &scratch,
             Scripted::new(["tsk_attached"]),
             async |_| Ok(ROOMY),
             |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
             |caller, images| fixture.runtime.publish_attachments(caller, images),
-            |caller, images, work| fixture.runtime.write_attached(caller, images, work),
+            no_ordinary_source,
+            |caller, images, work, custody| {
+                fixture
+                    .runtime
+                    .write_attached(caller, images, work, custody)
+            },
         ))
         .await
     };
@@ -1915,6 +1934,7 @@ async fn exercise_attached_task_replay() {
     }).to_string()).expect("wire-path update request");
     let stale = Box::pin(fixture.admit(&update).run_attached_task(
         &staging,
+        &scratch,
         Scripted::new([]),
         async |_| Ok(ROOMY),
         |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
@@ -1931,7 +1951,12 @@ async fn exercise_attached_task_replay() {
                 .await;
             Ok(published)
         },
-        |caller, images, work| fixture.runtime.write_attached(caller, images, work),
+        no_ordinary_source,
+        |caller, images, work, custody| {
+            fixture
+                .runtime
+                .write_attached(caller, images, work, custody)
+        },
     ))
     .await
     .expect_err("the transactional revision recheck refuses a race");
@@ -1954,6 +1979,7 @@ async fn exercise_attached_task_replay() {
     let hash = request_hash(&update).expect("same body hash");
     let replay = Box::pin(fixture.admit(&update).run_attached_task(
         &staging,
+        &scratch,
         Scripted::new([]),
         async |_| Ok(ROOMY),
         |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
@@ -1967,7 +1993,12 @@ async fn exercise_attached_task_replay() {
                 .await;
             Ok(published)
         },
-        |caller, images, work| fixture.runtime.write_attached(caller, images, work),
+        no_ordinary_source,
+        |caller, images, work, custody| {
+            fixture
+                .runtime
+                .write_attached(caller, images, work, custody)
+        },
     ))
     .await
     .expect("first result wins a concurrent key race");
@@ -2000,6 +2031,7 @@ async fn exercise_attached_task_replay() {
         .0
         .attachments
         .expect("update records its name");
+    drop(scratch);
     let (_root, data, project) = Box::pin(fixture.finish()).await;
     assert_work(&data, &project, 0, 0, 0);
     assert_work(&data, OTHER, 0, 0, 0);
@@ -2026,6 +2058,308 @@ async fn exercise_attached_task_replay() {
         .close()
         .await
         .expect("close reopened attachment reader");
+}
+
+#[cfg(target_os = "linux")]
+fn wire(path: PathBuf) -> orch_proto::path::WirePath {
+    orch_proto::path::WirePath::new(path).expect("an invented path")
+}
+
+/// One ordinary-source change over the real runtime, as the served route makes it.
+#[cfg(target_os = "linux")]
+async fn attach_ordinary(
+    fixture: &Fixture,
+    request: &RequestFrame3,
+    ids: Arc<dyn IdGenerator>,
+) -> Result<Option<Executed>, ErrorBody> {
+    use crate::ops::authorization::joined_changes::{publish_paths, staging::StagingChanges};
+
+    let staging = Arc::new(StagingChanges::default());
+    let scratch = fixture
+        .runtime
+        .open_staging(&fixture.authenticated.caller)
+        .expect("the owner's scratch handle");
+    let protected = scratch.clone();
+    Box::pin(fixture.admit(request).run_attached_task(
+        &staging,
+        &scratch,
+        ids,
+        async |_| Ok(ROOMY),
+        |caller, names, work| fixture.runtime.check_attachment_names(caller, names, work),
+        |caller, images| fixture.runtime.publish_attachments(caller, images),
+        |caller, sources, cancelled| {
+            fixture
+                .runtime
+                .publish_sources(caller, move |storage, caller, exclusion| {
+                    publish_paths(storage, caller, exclusion, &cancelled, &protected, sources)
+                })
+        },
+        |caller, files, work, custody| fixture.runtime.write_attached(caller, files, work, custody),
+    ))
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ordinary_source_attaches_and_replays_after_restart_without_its_source() {
+    within(exercise_ordinary_source_restart);
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_ordinary_source_restart() {
+    let fixture = Box::pin(Fixture::new(Vec::new())).await;
+    let sources = tempfile::tempdir().expect("an invented source folder");
+    let source = sources.path().join("invented.txt");
+    std::fs::write(&source, b"invented bytes").expect("write the invented source");
+    let create = request(
+        "task.create",
+        "ordinary-create",
+        json!({"title": "Invented attached task", "attachments": [wire(source.clone())]}),
+    );
+    let Some(Executed::Applied(result)) =
+        attach_ordinary(&fixture, &create, Scripted::new(["tsk_ordinary"]))
+            .await
+            .expect("attached create settles")
+    else {
+        panic!("attached create must apply");
+    };
+    std::fs::remove_file(&source).expect("remove the invented source");
+
+    let Fixture {
+        root,
+        data,
+        served,
+        runtime,
+        connection,
+        authenticated,
+    } = fixture;
+    stop_and_reopen(runtime, &data).await;
+    let served = served.reopening(authenticated.caller.clone());
+    let runtime = Box::pin(start(root.path(), &data, &served)).await;
+    let fixture = Fixture {
+        root,
+        data,
+        served,
+        runtime,
+        connection,
+        authenticated,
+    };
+    assert_eq!(
+        attach_ordinary(&fixture, &create, Scripted::new([]))
+            .await
+            .expect("the key answers before any source is read"),
+        Some(Executed::Replayed(Some(result)))
+    );
+    let (_root, data, project) = Box::pin(fixture.finish()).await;
+    let storage = open_storage(&data);
+    let (attachment, _) = storage
+        .read_attachment(owner(&project), "tsk_ordinary", "invented.txt")
+        .await
+        .expect("read after reopen");
+    assert_eq!(
+        attachment,
+        orch_infra::sqlite::AttachmentRead::Found(b"invented bytes".to_vec())
+    );
+    storage.close().await.expect("close the attachment reader");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_source_inside_the_data_directory_is_refused_by_any_spelling() {
+    within(exercise_protected_sources);
+}
+
+#[cfg(target_os = "linux")]
+async fn exercise_protected_sources() {
+    let fixture = Box::pin(Fixture::new(Vec::new())).await;
+    let protected = fixture.data.join("invented-private");
+    std::fs::write(&protected, b"invented secret").expect("write inside the data directory");
+    let sources = tempfile::tempdir().expect("an invented source folder");
+    let linked = sources.path().join("linked");
+    std::os::unix::fs::symlink(&fixture.data, &linked).expect("link the data directory");
+
+    for (key, source) in [
+        ("protected-direct", protected),
+        ("protected-linked", linked.join("invented-private")),
+    ] {
+        let create = request(
+            "task.create",
+            key,
+            json!({"title": "Invented refused task", "attachments": [wire(source)]}),
+        );
+        let error = attach_ordinary(&fixture, &create, Scripted::new(["tsk_refused"]))
+            .await
+            .expect_err("a protected source is not opened");
+        assert_eq!(error.execution, Execution::NotExecuted, "{key}");
+        assert!(
+            error
+                .message
+                .starts_with("Cannot prove attachment source identity"),
+            "{key}: {error:?}"
+        );
+    }
+    let (_root, data, project) = Box::pin(fixture.finish()).await;
+    assert_eq!(
+        count(
+            &data,
+            "SELECT COUNT(*) FROM blobs WHERE project_id=?1",
+            &project
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_lost_handler_leaves_the_owning_job_to_settle_the_ticket() {
+    within(exercise_lost_handler_settlement);
+}
+
+async fn exercise_lost_handler_settlement() {
+    use crate::ops::authorization::joined_changes::staging::StagingChanges;
+
+    let fixture = Box::pin(Fixture::new(vec![task_row("tsk_shared", "todo")])).await;
+    let staging = Arc::new(StagingChanges::default());
+    let scratch = fixture
+        .runtime
+        .open_staging(&fixture.authenticated.caller)
+        .expect("the owner's scratch handle");
+    let image = b"\x89PNG\r\n\x1a\ninvented-lost-handler";
+
+    // A known commit retires the ticket; a known rollback returns it.
+    for (key, commits) in [("lost-rollback", false), ("lost-commit", true)] {
+        let path = stage_fixture_image(&fixture, &staging, image).await;
+        let before = fixture.task("tsk_shared").await.expect("seeded task");
+        let mut args = json!({"id": "tsk_shared", "attachments": [path]});
+        if !commits {
+            args["expected_revision"] = json!(before.1);
+        }
+        let update = request("task.update_fields", key, args);
+        assert_eq!(
+            update.expected_revision.map(|revision| revision.get()),
+            (!commits).then_some(before.1)
+        );
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (finished, outcome) = tokio::sync::oneshot::channel();
+        let fixture_ref = &fixture;
+        let mut handler = Box::pin(fixture.admit(&update).run_attached_task(
+            &staging,
+            &scratch,
+            Scripted::new([]),
+            async |_| Ok(ROOMY),
+            |caller, names, work| {
+                fixture_ref
+                    .runtime
+                    .check_attachment_names(caller, names, work)
+            },
+            |caller, images| async move {
+                let published = fixture_ref
+                    .runtime
+                    .publish_attachments(caller, images)
+                    .await?;
+                if !commits {
+                    fixture_ref
+                        .write(|unit| {
+                            let row = unit
+                                .get(EntityKind::Task, "tsk_shared")?
+                                .expect("seeded task exists");
+                            unit.update(row.entity, row.revision)?;
+                            Ok(())
+                        })
+                        .await;
+                }
+                Ok(published)
+            },
+            no_ordinary_source,
+            |caller, images, work, custody| {
+                fixture_ref.runtime.write_attached(
+                    caller,
+                    images,
+                    Box::new(move |unit| {
+                        entered
+                            .send(())
+                            .expect("observe the admitted SQLite callback");
+                        released
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("release the callback after handler drop");
+                        let result = work(unit);
+                        finished
+                            .send(match &result {
+                                Ok(_) => "applied",
+                                Err(StoreError::StaleRevision {
+                                    kind: EntityKind::Task,
+                                    id,
+                                    expected,
+                                    actual: Some(actual),
+                                }) if id == "tsk_shared" && actual.get() == expected.get() + 1 => {
+                                    "stale"
+                                }
+                                Err(_) => "unexpected error",
+                            })
+                            .expect("observe the callback outcome");
+                        result
+                    }),
+                    custody,
+                )
+            },
+        ));
+        tokio::select! {
+            answer = &mut handler => panic!("handler answered before callback entry: {answer:?}"),
+            entry = entry => entry.expect("the admitted SQLite callback entered"),
+        }
+        assert_eq!(
+            staging.probe_ticket(fixture.connection.session_id, path.as_path()),
+            Err("staged attachment has an unsettled write".to_owned()),
+        );
+        drop(handler);
+        release
+            .send(())
+            .expect("release the callback after handler drop");
+        assert_eq!(
+            outcome.await.expect("the admitted callback completed"),
+            if commits { "applied" } else { "stale" },
+            "only the rollback callback sees the stale revision",
+        );
+        loop {
+            let held = staging.probe_ticket(fixture.connection.session_id, path.as_path());
+            match held {
+                Err(message) if message == "staged attachment has an unsettled write" => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok(()) => {
+                    assert!(!commits, "a committed ticket is retired");
+                    break;
+                }
+                Err(message) => {
+                    assert!(commits, "a rolled back ticket is returned: {message}");
+                    assert_eq!(message, "staged attachment does not exist in this session");
+                    break;
+                }
+            }
+        }
+        let after = fixture.task("tsk_shared").await.expect("updated task");
+        assert_eq!(after.1, before.1 + 1, "one change to the task: {key}");
+        if commits {
+            assert_eq!(
+                after.0.attachments.as_deref(),
+                Some(
+                    &[path
+                        .as_path()
+                        .file_name()
+                        .expect("ticket name")
+                        .to_string_lossy()
+                        .into_owned()][..]
+                )
+            );
+        } else {
+            assert_eq!(
+                after.0.attachments, before.0.attachments,
+                "only the revision bump commits"
+            );
+        }
+    }
+    drop(scratch);
+    Box::pin(fixture.finish()).await;
 }
 
 #[test]

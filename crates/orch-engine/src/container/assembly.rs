@@ -27,6 +27,7 @@ use orch_core::{
 };
 #[cfg(test)]
 use orch_infra::data_dir::DataDirError;
+use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{AttachedWork, PublishedAttachments, RetainedWrite, WriteOutcome};
 #[cfg(test)]
 use orch_infra::sqlite::{ConnectionRole, SavedDispatchStore, open_connection};
@@ -94,7 +95,7 @@ pub use launches::{LaunchError, LaunchKind, LaunchTicket, Launched, Round, Round
 pub use request_handle::JoinedRequestHandle;
 pub use stop_report::{StopPart, StopReporter};
 pub use task_cancel::{CancelTask, TaskCancelled};
-pub use write::with_attachment_key;
+pub use write::AttachmentCustody;
 
 type DatabaseOwner = NativeRuntime;
 
@@ -1629,6 +1630,15 @@ impl NativeRuntime {
         caller: Caller,
         files: Vec<(String, Vec<u8>)>,
     ) -> std::result::Result<PublishedAttachments, NativeReadError> {
+        self.begin_publish_attachments(caller, files).await
+    }
+
+    fn begin_publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = std::result::Result<PublishedAttachments, NativeReadError>> + Send + use<>
+    {
         let exclusion = self.inner.deletion_exclusion.clone();
         self.admit_read(caller, move |storage, caller| async move {
             tokio::task::spawn_blocking(move || {
@@ -1637,7 +1647,38 @@ impl NativeRuntime {
             .await
             .map_err(|_| StoreError::Backend(Error::other("attachment publication lost")))?
         })
-        .await
+    }
+
+    /// [`Self::publish_attachments`] for a producer that opens its own sources
+    /// one at a time: `publish` runs as one read the runtime owns through
+    /// settlement, with the runtime's storage and deletion exclusion.
+    pub async fn publish_sources<T, P>(
+        &self,
+        caller: Caller,
+        publish: P,
+    ) -> std::result::Result<T, NativeReadError>
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
+    {
+        self.begin_publish_sources(caller, publish).await
+    }
+
+    fn begin_publish_sources<T, P>(
+        &self,
+        caller: Caller,
+        publish: P,
+    ) -> impl Future<Output = std::result::Result<T, NativeReadError>> + Send + use<T, P>
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
+    {
+        let exclusion = self.inner.deletion_exclusion.clone();
+        self.admit_read(caller, move |storage, caller| async move {
+            tokio::task::spawn_blocking(move || publish(&storage, caller, &exclusion))
+                .await
+                .map_err(|_| StoreError::Backend(Error::other("attachment publication lost")))
+        })
     }
 
     /// Use the retained unit to verify attachment-name availability before publication.
@@ -1647,25 +1688,50 @@ impl NativeRuntime {
         names: Vec<String>,
         work: AttachedWork,
     ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        let receipt = self.begin_write_job(caller, |mut write| async move {
-            write.check_attachment_names(names, work).await
-        });
+        let receipt = self.begin_check_names(caller, names, work);
         write::settle(receipt, "native write receipt lost").await
     }
 
-    /// Settle attachment registration in the same retained unit as the task.
-    pub async fn write_attached(
+    fn begin_check_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> std::result::Result<write::Receipt<WriteAttempt>, NativeReadError> {
+        self.begin_write_job(caller, |mut write| async move {
+            write.check_attachment_names(names, work).await
+        })
+    }
+
+    /// Settle attachment registration and its task together. The owning job
+    /// takes custody before a caller can drop its receipt.
+    pub fn write_attached(
         &self,
         caller: Caller,
         files: PublishedAttachments,
         work: AttachedWork,
-    ) -> std::result::Result<WriteAttempt, NativeReadError> {
-        let receipt = self.admit_request(caller, |owner, caller| {
+        custody: Box<dyn AttachmentCustody>,
+    ) -> impl Future<Output = std::result::Result<WriteAttempt, NativeReadError>> + Send + use<'_>
+    {
+        // Keep the callback before custody even if never polled or refused.
+        let submission = (work, custody);
+        async move {
+            let receipt = self.begin_write_attached(caller, files, submission);
+            write::settle(receipt, "native write receipt lost").await
+        }
+    }
+
+    fn begin_write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        submission: (AttachedWork, Box<dyn AttachmentCustody>),
+    ) -> std::result::Result<write::Receipt<WriteAttempt>, NativeReadError> {
+        self.admit_request(caller, |owner, caller| {
             owner
                 .writes
-                .attached_job(owner.storage.clone(), caller, files, work)
-        });
-        write::settle(receipt, "native write receipt lost").await
+                .attached_job(owner.storage.clone(), caller, files, submission)
+        })
     }
 
     /// Inactive agent.stop. Keep the exact execution and its receipt in the

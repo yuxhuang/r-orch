@@ -110,11 +110,11 @@ async fn exercise_health_routes() {
                         |caller| runtime.admit_health_read(caller),
                         || {
                             probes.set(probes.get() + 1);
-                            ready(DoctorReport {
+                            ready(Ok(DoctorReport {
                                 checks: Vec::new(),
                                 adapters_ready: 0,
                                 adapters_total: 0,
-                            })
+                            }))
                         },
                         health,
                     )

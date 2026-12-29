@@ -15,6 +15,7 @@ use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::sqlite::WriteAttempt;
 use orch_infra::storage::Paths;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::handshake::CallerKind;
 use orch_proto::ops::OpClass;
 use orch_proto::v3::request::RequestFrame3;
 
@@ -27,6 +28,9 @@ use crate::ops::task_changes::{EditError, LocalTaskChange, LocalTaskCreate};
 use crate::ops::write_evidence;
 
 mod attachments;
+pub(super) use attachments::attaches;
+#[cfg(target_os = "linux")]
+pub(super) use attachments::ordinary::publish_paths;
 mod cancel;
 mod registry;
 pub(super) mod staging;
@@ -54,6 +58,8 @@ pub(super) struct AdmittedChange {
     now_ms: i64,
     cancelled: Arc<AtomicBool>,
     session: u64,
+    /// What the session declared itself to be. It narrows and never admits.
+    client: CallerKind,
 }
 
 impl AdmittedChange {
@@ -77,6 +83,7 @@ impl AdmittedChange {
                 now_ms: served.now_ms,
                 cancelled: Arc::clone(&connection.cancelled),
                 session: connection.session_id,
+                client: connection.session.caller.kind,
             },
         )
     }

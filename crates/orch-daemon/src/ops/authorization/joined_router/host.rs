@@ -1,0 +1,237 @@
+//! The daemon's side of the joined session front, **inactive** until activation
+//! (plan T24): what every connection shares, the owner record made for each one
+//! from the uid the kernel reported, and the [`Host`] that composition feeds.
+//! Nothing here opens a runtime, binds a socket or gives out work.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use orch_core::clock::Clock;
+use orch_core::ids::IdGenerator;
+use orch_core::storage::GlobalConfigStore;
+use orch_core::store::attention::DiskSubject;
+use orch_core::store::{Caller, Principal, StoreError};
+use orch_domain::doctor::{CheckStatus as ProbeStatus, DoctorReport as ProbeReport};
+use orch_engine::container::OperationBoundary;
+use orch_engine::disk_floor::FilesystemSpace;
+use orch_proto::error::ErrorBody;
+use orch_proto::ops::args::DispatchSetArgs;
+use orch_proto::ops::results::{
+    CheckStatus, DaemonStatus, DispatchState, DoctorCheck, DoctorReport, StopOutcome,
+};
+
+use super::super::joined_changes::staging::StagingChanges;
+use super::requests;
+use super::runtime::HandleRuntime;
+use super::{DiskSample, Host, Runtime, unavailable};
+use crate::hub::Hub;
+use crate::ops::Observations;
+use crate::ops::state_projection::DaemonProcess;
+use crate::session::{JoinedConnection, JoinedSessions};
+
+/// The longest one `doctor.run` waits for the composed probes. Each probe has
+/// its own timeout and they run one after another; this bounds their sum.
+const DOCTOR_DEADLINE: Duration = Duration::from_secs(60);
+
+/// One run of the composed doctor probes. Dropping it must end the run.
+pub(crate) type ProbeRun = Pin<Box<dyn Future<Output = ProbeReport> + Send>>;
+
+/// One measurement of a filesystem, on its way.
+type Measurement = Pin<Box<dyn Future<Output = Result<FilesystemSpace, StoreError>> + Send>>;
+
+/// What composition owns and the host only asks for.
+pub(crate) struct HostFacts {
+    /// The daemon as it was composed. The session counts are overlaid.
+    pub(crate) status: DaemonStatus,
+    pub(crate) global_config: Arc<dyn GlobalConfigStore>,
+    pub(crate) probes: Box<dyn Fn() -> ProbeRun + Send + Sync>,
+    pub(crate) disk: Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync>,
+    pub(crate) task_ids: Arc<dyn IdGenerator>,
+}
+
+/// The production [`Host`].
+pub(super) struct JoinedHost {
+    facts: HostFacts,
+    staging: Arc<StagingChanges>,
+    sessions: AtomicU32,
+    busy_rejections: AtomicU64,
+}
+
+impl JoinedHost {
+    pub(super) fn new(facts: HostFacts) -> Self {
+        Self {
+            facts,
+            staging: Arc::default(),
+            sessions: AtomicU32::new(0),
+            busy_rejections: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn update_session_counts(&self, sessions: u32, busy_rejections: u64) {
+        self.sessions.store(sessions, Ordering::SeqCst);
+        self.busy_rejections
+            .store(busy_rejections, Ordering::SeqCst);
+    }
+}
+
+impl Host for JoinedHost {
+    fn process(&self) -> DaemonProcess {
+        DaemonProcess {
+            pid: self.facts.status.pid,
+            started_at: self.facts.status.started_at.clone(),
+        }
+    }
+
+    fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            sessions: self.sessions.load(Ordering::SeqCst),
+            busy_rejections: self.busy_rejections.load(Ordering::SeqCst),
+            ..self.facts.status.clone()
+        }
+    }
+
+    /// There is no tick loop behind this front.
+    fn dispatch_live(&self) -> bool {
+        false
+    }
+
+    async fn global_config(&self) -> orch_core::Result<orch_domain::GlobalConfig> {
+        self.facts.global_config.read().await
+    }
+
+    async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {
+        tokio::time::timeout(DOCTOR_DEADLINE, (self.facts.probes)())
+            .await
+            .map(wire_report)
+            .map_err(|_| {
+                let limit = DOCTOR_DEADLINE.as_secs();
+                unavailable(
+                    "doctor.run",
+                    &format!("the probes did not finish within {limit} s"),
+                )
+            })
+    }
+
+    fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {
+        let disk = Arc::clone(&self.facts.disk);
+        move |subject| disk(subject)
+    }
+
+    fn task_ids(&self) -> Arc<dyn IdGenerator> {
+        Arc::clone(&self.facts.task_ids)
+    }
+
+    fn staging(&self) -> Arc<StagingChanges> {
+        Arc::clone(&self.staging)
+    }
+
+    async fn set_dispatch(&self, _: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
+        Err(unavailable(
+            "dispatch.set",
+            "this daemon cannot switch dispatch",
+        ))
+    }
+
+    async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
+        Err(unavailable(
+            "daemon.stop",
+            "a session cannot stop this daemon; use `orch daemon stop`",
+        ))
+    }
+}
+
+fn wire_report(report: ProbeReport) -> DoctorReport {
+    DoctorReport {
+        checks: report
+            .checks
+            .into_iter()
+            .map(|check| DoctorCheck {
+                name: check.name,
+                status: match check.status {
+                    ProbeStatus::Ok => CheckStatus::Ok,
+                    ProbeStatus::Fail => CheckStatus::Fail,
+                    ProbeStatus::Skip => CheckStatus::Skip,
+                },
+                detail: check.detail,
+            })
+            .collect(),
+        adapters_ready: report.adapters_ready as u64,
+        adapters_total: report.adapters_total as u64,
+    }
+}
+
+/// What the connections of one daemon share.
+pub(super) struct Front<R, H> {
+    /// The project the runtime serves.
+    pub(super) project: String,
+    pub(super) runtime: Arc<R>,
+    pub(super) host: Arc<H>,
+    pub(super) hub: Arc<Hub>,
+    pub(super) observations: Arc<Mutex<Observations>>,
+    pub(super) next_subscription: Arc<AtomicU64>,
+    pub(super) instance: String,
+    pub(super) boundary: Arc<OperationBoundary>,
+    pub(super) clock: Arc<dyn Clock>,
+}
+
+/// The record of a connection whose peer the kernel reports as `uid`: the
+/// project's owner. No request has a part in it.
+fn owner_record<R, H>(front: &Front<R, H>, uid: u32) -> requests::Daemon<R, H> {
+    requests::Daemon {
+        project: front.project.clone(),
+        caller: Caller {
+            project: front.project.clone(),
+            principal: Principal::Owner {
+                identity: format!("uid:{uid}"),
+            },
+        },
+        runtime: Arc::clone(&front.runtime),
+        host: Arc::clone(&front.host),
+        hub: Arc::clone(&front.hub),
+        observations: Arc::clone(&front.observations),
+        next_subscription: Arc::clone(&front.next_subscription),
+        instance: front.instance.clone(),
+        boundary: Arc::clone(&front.boundary),
+        clock: Arc::clone(&front.clock),
+    }
+}
+
+/// Serve one admitted connection to its end.
+pub(super) async fn serve_owner<R, H>(
+    front: &Front<R, H>,
+    connection: JoinedConnection,
+) -> Result<(), ErrorBody>
+where
+    R: Runtime + Send + 'static,
+    H: Host + Send + 'static,
+{
+    let JoinedConnection {
+        reader,
+        write,
+        session,
+        peer,
+        uid,
+        drain,
+    } = connection;
+    let daemon = owner_record(front, uid);
+    requests::serve(reader, write, session, peer, drain, &daemon).await
+}
+
+impl JoinedSessions for Front<HandleRuntime, JoinedHost> {
+    fn serve(
+        &self,
+        connection: JoinedConnection,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorBody>> + Send + '_>> {
+        Box::pin(serve_owner(self, connection))
+    }
+
+    fn session_counts(&self, sessions: u32, busy_rejections: u64) {
+        self.host.update_session_counts(sessions, busy_rejections);
+    }
+}
+
+#[cfg(test)]
+mod tests;

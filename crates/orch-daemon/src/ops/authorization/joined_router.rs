@@ -14,17 +14,22 @@ use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreErr
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
-use orch_infra::sqlite::{ActiveClaim, AttachmentRead, WriteAttempt};
+use orch_infra::data_dir::staging::Staging;
+use orch_infra::sqlite::{
+    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, PublishedAttachments,
+    SqliteStorage, WriteAttempt,
+};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::Part;
 use orch_proto::ops::Request;
-use orch_proto::ops::args::DispatchSetArgs;
+use orch_proto::ops::args::{DispatchSetArgs, TransferPurpose};
 use orch_proto::ops::results::{DaemonStatus, DispatchState, DoctorReport, StopOutcome};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
+use super::joined_changes::staging::{StagingChanges, StagingReply};
 use super::joined_changes::{self, AdmittedChange, agent_changes, context, controls, maintenance};
 use super::joined_reads::AdmittedRead;
 use super::joined_reads::bootstrap::AdmittedBootstrap;
@@ -53,6 +58,8 @@ enum Route {
     Doctor,
     EmbeddedCatalogue,
     Change(Change),
+    /// Session scratch for attachments. It adds input, so it is not a read.
+    Staging,
     SessionControl,
     DispatchSet,
     Stop,
@@ -79,7 +86,11 @@ impl Route {
     fn is_read(self) -> bool {
         !matches!(
             self,
-            Route::Change(_) | Route::SessionControl | Route::DispatchSet | Route::Stop
+            Route::Change(_)
+                | Route::Staging
+                | Route::SessionControl
+                | Route::DispatchSet
+                | Route::Stop
         )
     }
 }
@@ -181,10 +192,13 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         | R::DispatchUntilTerminal(_) => Err("joined launch operations are deferred to 7.7"),
 
         R::LogsFollow(_) => Err("joined log observation and disconnect are not composed"),
+        R::TransferBegin(args) if args.purpose != TransferPurpose::ClipboardImage => {
+            Err("joined document transfers are not composed")
+        }
         R::AttachmentStageImage(_)
         | R::TransferBegin(_)
         | R::TransferChunk(_)
-        | R::TransferFinish(_) => Err("joined staging and transfer custody are not composed"),
+        | R::TransferFinish(_) => Ok(Route::Staging),
         R::RemoteAdd(_)
         | R::RemoteRemove(_)
         | R::RemoteList(_)
@@ -326,6 +340,36 @@ pub(super) trait Runtime: Sync {
         agent: String,
         work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static;
+    fn open_staging(&self, caller: &Caller) -> Result<Staging, NativeReadError>;
+    fn check_attachment_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static;
+    fn publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = Result<PublishedAttachments, NativeReadError>> + Send + 'static;
+    /// Run `publish` as one read the runtime owns, with its storage and
+    /// deletion exclusion.
+    fn publish_sources<T, P>(
+        &self,
+        caller: Caller,
+        publish: P,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static;
+    /// The write that takes custody when it starts.
+    fn write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+        custody: Box<dyn orch_engine::container::AttachmentCustody>,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static;
     fn expire_context(
         &self,
         caller: Caller,
@@ -346,12 +390,15 @@ pub(super) trait Host: Sync {
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
     /// The router puts no deadline on the probes and does not interrupt them
-    /// once they started: the composed host bounds and cancels them.
-    fn doctor(&self) -> impl Future<Output = DoctorReport> + Send;
+    /// once they started: the composed host bounds and cancels them. A run that
+    /// did not finish is an error, never a report.
+    fn doctor(&self) -> impl Future<Output = Result<DoctorReport, ErrorBody>> + Send;
     /// The daemon's disk measurement. It borrows nothing of the host: a change
     /// that held a borrow of it across a measurement would not be `Send`.
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static;
     fn task_ids(&self) -> Arc<dyn IdGenerator>;
+    /// The staged input of every connection, one for the daemon.
+    fn staging(&self) -> Arc<StagingChanges>;
     /// The composer owns saved-state settlement and live dispatch admission.
     fn set_dispatch(
         &self,
@@ -614,6 +661,13 @@ impl<'a> Call<'a> {
                         settled.commit_seq,
                     )));
                 }
+                Route::Staging => {
+                    let body = Box::pin(self.stage(runtime, host)).await?;
+                    ReadReply::new(
+                        OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                        || request.req.name().to_owned(),
+                    )
+                }
                 Route::SessionControl => match self.connection {
                     Some(connection) => connection.control(&self.served, request, commit),
                     None => Err(unavailable(
@@ -642,6 +696,73 @@ impl<'a> Call<'a> {
         read_not_executed(route, reply).map(Reply::Read)
     }
 
+    #[expect(
+        clippy::redundant_closure,
+        reason = "an FnMut is not an AsyncFnMut; only the closure adapts it"
+    )]
+    async fn stage(
+        &self,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<Box<serde_json::value::RawValue>, ErrorBody> {
+        let mut sampler = host.disk_sampler();
+        let reply = host
+            .staging()
+            .apply(
+                &self.served,
+                &self.context,
+                Some(self.authenticated),
+                &self.request.req,
+                move |subject| sampler(subject),
+                |caller| runtime.open_staging(caller),
+            )
+            .await?;
+        match reply {
+            StagingReply::Transfer(handle) => crate::ops::encode(handle),
+            StagingReply::Image(image) => crate::ops::encode(image),
+            StagingReply::Chunk => crate::ops::encode(()),
+        }
+    }
+
+    /// A task change that names attachment sources. Authorization comes before
+    /// the scratch handle, and the handle before any source.
+    #[expect(
+        clippy::redundant_closure,
+        reason = "an FnMut is not an AsyncFnMut; only the closure adapts it"
+    )]
+    async fn attach(
+        &self,
+        ctx: &OpContext,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<Option<Executed>, ErrorBody> {
+        let change =
+            AdmittedChange::admit(&self.served, ctx, Some(self.authenticated), &self.request)?;
+        let scratch = runtime
+            .open_staging(&self.authenticated.caller)
+            .map_err(super::joined_reads::native_error)?;
+        let protected = scratch.clone();
+        let mut sampler = host.disk_sampler();
+        change
+            .run_attached_task(
+                &host.staging(),
+                &scratch,
+                host.task_ids(),
+                move |subject| sampler(subject),
+                |caller, names, work| runtime.check_attachment_names(caller, names, work),
+                |caller, files| runtime.publish_attachments(caller, files),
+                |caller, sources, cancelled| {
+                    runtime.publish_sources(caller, move |storage, caller, exclusion| {
+                        joined_changes::publish_paths(
+                            storage, caller, exclusion, &cancelled, &protected, sources,
+                        )
+                    })
+                },
+                |caller, files, work, custody| runtime.write_attached(caller, files, work, custody),
+            )
+            .await
+    }
+
     async fn change(
         &self,
         ctx: &OpContext,
@@ -660,6 +781,9 @@ impl<'a> Call<'a> {
         };
         // Boxed per family, as the reads are in `run`.
         let result = match change {
+            Change::TaskCreate | Change::TaskEdit if joined_changes::attaches(&request.req) => {
+                Box::pin(self.attach(ctx, runtime, host)).await
+            }
             Change::Context => {
                 return Box::pin(context::change_context(served, ctx, auth, request, write)).await;
             }
@@ -714,8 +838,14 @@ impl<'a> Call<'a> {
     }
 }
 
+mod host;
 mod requests;
 mod runtime;
+
+#[allow(unused_imports, reason = "composition is inactive until T24")]
+pub(crate) use host::{HostFacts, ProbeRun};
+#[allow(unused_imports, reason = "composition is inactive until T24")]
+pub(crate) use runtime::{Composed, joined_front};
 
 #[cfg(test)]
 mod tests;

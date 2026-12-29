@@ -125,6 +125,21 @@ const LEDGER: &[(&str, Verdict)] = &[
         ),
     ),
     (
+        "crates/orch-daemon/src/ops/authorization/joined_changes/attachments/ordinary.rs",
+        Verdict::Production(
+            "publish_paths opens this process's own /proc/self/fd to read back the objects it \
+             holds; needs no host-wide scheduling",
+        ),
+    ),
+    (
+        "crates/orch-infra/src/data_dir/provenance.rs",
+        Verdict::Scoped(
+            "reads only this process's own /proc/self mountinfo, fdinfo and fd links to place a \
+             descriptor it holds; the tests use their own temporary directory and a synthetic \
+             mount table",
+        ),
+    ),
+    (
         "crates/orch-daemon/src/restore_listener.rs",
         Verdict::Scoped(
             "checks procfs and the identity of one directory descriptor held by this process; \

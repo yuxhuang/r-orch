@@ -237,10 +237,14 @@ pub(super) struct Refusing {
     /// An invented database. With one, the bootstrap snapshot and the saved
     /// switch are answered, so that the router reaches the host preferences.
     storage: Option<Arc<SqliteStorage>>,
+    staging: Arc<StagingChanges>,
+    /// Scratch in an invented data directory. With one, the runtime hands the
+    /// handle out and the host samples room and mints ids.
+    scratch: Option<(Staging, Arc<DataDir>)>,
 }
 
 impl Refusing {
-    fn failing(failure: fn() -> NativeReadError) -> Self {
+    pub(super) fn failing(failure: fn() -> NativeReadError) -> Self {
         Self {
             failure: Some(failure),
             ..Self::default()
@@ -415,6 +419,65 @@ impl Runtime for Refusing {
         self.refuse("stop_agent")
     }
 
+    fn open_staging(&self, _caller: &Caller) -> Result<Staging, NativeReadError> {
+        self.note("open_staging");
+        if let Some((scratch, _data)) = &self.scratch {
+            return Ok(scratch.clone());
+        }
+        Err(self
+            .failure
+            .map_or(NativeReadError::Stopping, |failure| failure()))
+    }
+
+    fn check_attachment_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        let storage = self.storage.clone();
+        let refusal = self.refuse("check_attachment_names");
+        async move {
+            match storage {
+                Some(storage) => Ok(storage
+                    .retained_write(caller, Lane::Entities, None)
+                    .check_attachment_names(names, work)
+                    .await?),
+                None => refusal.await,
+            }
+        }
+    }
+
+    fn publish_attachments(
+        &self,
+        _caller: Caller,
+        _files: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = Result<PublishedAttachments, NativeReadError>> + Send + 'static {
+        self.refuse("publish_attachments")
+    }
+
+    fn publish_sources<T, P>(
+        &self,
+        _caller: Caller,
+        _publish: P,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
+    {
+        self.refuse("publish_sources")
+    }
+
+    fn write_attached(
+        &self,
+        _caller: Caller,
+        _files: PublishedAttachments,
+        _work: AttachedWork,
+        _custody: Box<dyn orch_engine::container::AttachmentCustody>,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.refuse("write_attached")
+    }
+
     fn expire_context(
         &self,
         _caller: Caller,
@@ -468,22 +531,38 @@ impl Host for Refusing {
         std::future::ready(Err(orch_core::Error::other("no host preferences")))
     }
 
-    async fn doctor(&self) -> DoctorReport {
+    async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {
         self.note("doctor");
-        DoctorReport {
+        Ok(DoctorReport {
             checks: Vec::new(),
             adapters_ready: 1,
             adapters_total: 1,
-        }
+        })
     }
 
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {
         self.note("disk_sampler");
-        |_| never("disk_sampler")
+        let roomy = self.scratch.is_some();
+        move |_| -> DiskSample {
+            if !roomy {
+                never::<()>("disk_sampler");
+            }
+            Box::pin(std::future::ready(Ok(FilesystemSpace {
+                available_bytes: 1 << 40,
+                total_bytes: 1 << 41,
+            })))
+        }
     }
 
     fn task_ids(&self) -> Arc<dyn IdGenerator> {
-        never("task_ids")
+        if self.scratch.is_none() {
+            never::<()>("task_ids");
+        }
+        Arc::new(orch_infra::ids::NanoIdGenerator)
+    }
+
+    fn staging(&self) -> Arc<StagingChanges> {
+        Arc::clone(&self.staging)
     }
 
     async fn set_dispatch(&self, _setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
@@ -752,7 +831,11 @@ fn seams(route: Route) -> &'static [&'static str] {
         Route::Doctor => &["admit_health_read", "doctor", "health"],
         // The build's own catalogues ask nothing of either.
         Route::EmbeddedCatalogue => &[],
-        Route::Change(_) | Route::SessionControl | Route::DispatchSet | Route::Stop => {
+        Route::Change(_)
+        | Route::Staging
+        | Route::SessionControl
+        | Route::DispatchSet
+        | Route::Stop => {
             unreachable!("{route:?} is not a read route")
         }
     }
@@ -1185,4 +1268,199 @@ async fn a_retired_connection_does_not_call_off_a_stop() {
     joined::Requests::retire(&mut requests);
     assert_eq!(terminal(stop.await)["err"]["code"], "general");
     assert_eq!(refusing.calls(), ["stop"]);
+}
+
+/// A refusing runtime with real scratch under the invented project `root`.
+fn with_scratch(root: &std::path::Path) -> Refusing {
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic/orch".into(),
+    };
+    let data = Arc::new(
+        DataDir::acquire(&root.join("data"), &holder).expect("hold invented data directory"),
+    );
+    let scratch = Staging::recover(&data).expect("prepare invented scratch");
+    Refusing {
+        scratch: Some((scratch, data)),
+        ..Refusing::default()
+    }
+}
+
+#[test]
+fn only_ticket_staging_is_routed() {
+    for (operation, args) in [
+        (
+            "transfer.begin",
+            r#"{"purpose":"clipboard_image","total_bytes":8}"#,
+        ),
+        (
+            "attachment.stage_image",
+            r#"{"input_transfer":"tok_invented","format":"png"}"#,
+        ),
+    ] {
+        assert_eq!(
+            route(&frame(operation, args).req).expect("composed"),
+            Route::Staging,
+            "{operation}"
+        );
+    }
+    for purpose in ["document", "text"] {
+        let args = format!(r#"{{"purpose":"{purpose}","total_bytes":8}}"#);
+        route(&frame("transfer.begin", &args).req).expect_err("not composed");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_sources_require_an_authenticated_owner_using_cli_or_mcp() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let source = WirePath::new(root.path().join("invented.txt")).expect("an invented path");
+    let args = serde_json::json!({"title": "invented", "attachments": [source]}).to_string();
+    for (kind, reached) in [
+        (CallerKind::Cli, true),
+        (CallerKind::Mcp, true),
+        (CallerKind::Web, false),
+        (CallerKind::Tui, false),
+        (CallerKind::Agent, true),
+    ] {
+        let data = tempfile::tempdir().expect("a new invented data directory");
+        let mut refusing = with_scratch(data.path());
+        let (_, directory) = refusing.scratch.as_ref().expect("the invented scratch");
+        let storage = Arc::new(
+            SqliteStorage::open(directory.clone(), StorageOptions::default())
+                .expect("open invented storage for attachment preflight"),
+        );
+        refusing.storage = Some(storage.clone());
+        let facts = Served {
+            project,
+            lease: None,
+            now_ms: 0,
+        };
+        let mut base = session(kind, SessionMode::Normal);
+        base.event_output = Some(crate::hub::EventOutput::new(Arc::new(
+            tokio::sync::Semaphore::new(1),
+        )));
+        let hub = Hub::default();
+        let observations = Mutex::new(Observations::new());
+        let next = AtomicU64::new(1);
+        let connection = Connection::bind(
+            &base,
+            owner(&base, project),
+            &hub,
+            &observations,
+            &next,
+            "invented",
+        )
+        .expect("bind the authenticated owner");
+        let boundary = Arc::new(OperationBoundary::new());
+        let call = connection.call(facts, &boundary, frame("task.create", &args), None);
+        let reply = call.run(&refusing, &refusing).await;
+        let calls = refusing.calls();
+        assert_eq!(
+            calls.contains(&"check_attachment_names"),
+            reached,
+            "{kind:?}: {calls:?}"
+        );
+        assert_eq!(
+            calls.contains(&"publish_sources"),
+            reached,
+            "{kind:?}: {calls:?}"
+        );
+        assert!(
+            !calls.contains(&"publish_attachments"),
+            "{kind:?}: {calls:?}"
+        );
+        assert!(!calls.contains(&"write_attached"), "{kind:?}: {calls:?}");
+        match reply {
+            Ok(Reply::Change(line)) => {
+                let reply: Value = serde_json::from_slice(&line).expect("a reply line is JSON");
+                assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+            }
+            Ok(Reply::Read(_)) => panic!("a task change is not a read"),
+            Err(error) => assert_eq!(error.execution, Execution::NotExecuted, "{kind:?}"),
+        }
+        storage.close().await.expect("close invented storage");
+    }
+}
+
+#[test]
+fn a_task_with_agent_attribution_cannot_name_ordinary_sources() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let connection = session(CallerKind::Agent, SessionMode::Normal);
+    let lease = orch_core::store::leases::Lease {
+        task: "tsk_one".into(),
+        agent: "agt_one".into(),
+        run: "run_one".into(),
+        lineage: "invented".into(),
+        epoch: 1,
+        expires_at: 100,
+    };
+    let record = Authenticated {
+        caller: Caller {
+            project: project.into(),
+            principal: Principal::Task {
+                identity: "task".into(),
+                task: lease.task.clone(),
+                run: lease.run.clone(),
+                lineage: lease.lineage.clone(),
+                epoch: lease.epoch,
+            },
+        },
+        session_id: connection.session_id,
+        lease: Some(lease.clone()),
+    };
+    let facts = Served {
+        project,
+        lease: Some(&lease),
+        now_ms: 0,
+    };
+    let request = frame(
+        "task.create",
+        r#"{"title":"invented","attachments":[{"utf8":"/invented/source"}]}"#,
+    );
+    let error = admit_route(&facts, &connection, Some(&record), &request)
+        .expect_err("only the owner names sources");
+    assert_eq!(error.code, ErrorCode::NotPermitted);
+    assert_eq!(error.execution, Execution::NotExecuted);
+}
+
+#[tokio::test]
+async fn a_retired_or_dropped_connection_leaves_no_staged_input() {
+    for retire in [true, false] {
+        let root = tempfile::tempdir().expect("a new invented project");
+        let project = root.path().to_str().expect("the fixture path is UTF-8");
+        let refusing = Arc::new(with_scratch(root.path()));
+        let daemon = daemon_over(project, owner_of(project), &refusing);
+        let (base, _channel) = joined_session();
+        let mut requests = requests::bind(&base, &daemon).expect("the owner is bound");
+        let begun = terminal(
+            joined::Requests::accept(
+                &mut requests,
+                decoded(
+                    r#"{"id":1,"req":{"op":"transfer.begin","args":{"purpose":"clipboard_image","total_bytes":8}}}"#,
+                ),
+            )
+            .await,
+        );
+        let token = serde_json::from_value(begun["ok"]["token"].clone())
+            .unwrap_or_else(|error| panic!("a transfer handle: {error}: {begun}"));
+        let held = |staging: &StagingChanges| {
+            staging
+                .take_document(base.session_id, &token)
+                .expect_err("an image is no document")
+                .message
+                .to_string()
+        };
+        let before = held(&refusing.staging);
+        if retire {
+            joined::Requests::retire(&mut requests);
+        } else {
+            drop(requests);
+        }
+        assert_ne!(held(&refusing.staging), before, "retire: {retire}");
+    }
 }

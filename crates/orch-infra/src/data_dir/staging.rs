@@ -74,6 +74,23 @@ impl Staging {
         run(&data)
     }
 
+    /// The directories of staged images and of transfers, spelled as their
+    /// tickets are.
+    pub fn namespaces(&self) -> Result<(PathBuf, PathBuf), DataDirError> {
+        self.access(|data| {
+            let run = data.path.join("run");
+            let [(transfers, _), (staged, _)] = DIRS;
+            Ok((run.join(staged), run.join(transfers)))
+        })
+    }
+
+    /// Prove that `held` is outside the data directory this runtime holds,
+    /// whatever spelling or mount led to it.
+    #[cfg(target_os = "linux")]
+    pub fn prove_outside(&self, held: &File) -> Result<(), DataDirError> {
+        self.access(|data| Ok(super::provenance::outside(held, data.root())?))
+    }
+
     pub fn transfer(&self, name: &str) -> Result<ScratchFile, DataDirError> {
         self.create(DIRS[0], name)
     }

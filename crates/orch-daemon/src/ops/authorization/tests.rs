@@ -394,6 +394,59 @@ fn an_expired_or_wrong_lease_opens_no_store() {
 }
 
 #[test]
+fn a_task_with_attachments_is_the_owners_alone() {
+    let current = held_lease();
+    let served = served(Some(&current));
+    let attached = request(
+        "task.create",
+        r#"{"title":"t","attachments":[{"utf8":"/invented/source"}]}"#,
+    );
+    let plain = request("task.create", r#"{"title":"t","attachments":[]}"#);
+    // A task's lease and an owner's declared client kind confer nothing.
+    for caller in [task(), worker()] {
+        let connection = cli();
+        let record = authenticated(&connection, caller, Some(current.clone()));
+        assert_never_opens(
+            &served,
+            &connection,
+            Some(&record),
+            Subject::Request(&attached),
+            "a task with attachments",
+        );
+    }
+    let connection = cli();
+    let record = authenticated(&connection, task(), Some(current.clone()));
+    enter(
+        &served,
+        &connection,
+        Some(&record),
+        Subject::Request(&plain),
+        |_| (),
+    )
+    .expect("a task still creates a task without attachments");
+    let read_only = session(CallerKind::Mcp, SessionMode::ReadOnly);
+    let record = authenticated(&read_only, owner(PROJECT), Some(current.clone()));
+    assert_never_opens(
+        &served,
+        &read_only,
+        Some(&record),
+        Subject::Request(&attached),
+        "a read-only session",
+    );
+    for connection in [cli(), session(CallerKind::Mcp, SessionMode::Normal)] {
+        let record = authenticated(&connection, owner(PROJECT), Some(current.clone()));
+        enter(
+            &served,
+            &connection,
+            Some(&record),
+            Subject::Request(&attached),
+            |_| (),
+        )
+        .expect("the local owner names sources");
+    }
+}
+
+#[test]
 fn forbidden_worker_and_task_requests_open_no_store() {
     let current = held_lease();
     let served = served(Some(&current));

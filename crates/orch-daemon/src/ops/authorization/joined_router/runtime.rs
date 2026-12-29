@@ -6,15 +6,25 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
+use orch_core::clock::Clock;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
-use orch_engine::container::JoinedRequestHandle;
+use orch_engine::container::{JoinedRequestHandle, OperationBoundary};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
-use orch_infra::sqlite::{ActiveClaim, AttachmentRead, WriteAttempt};
+use orch_infra::data_dir::staging::Staging;
+use orch_infra::sqlite::{
+    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, PublishedAttachments,
+    SqliteStorage, WriteAttempt,
+};
 use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::Runtime;
+use super::host::{Front, HostFacts, JoinedHost};
+use crate::hub::Hub;
+use crate::session::JoinedSessions;
 
 /// One operation's view of the engine, supplied by composition.
 pub(in crate::ops::authorization) struct HandleRuntime {
@@ -25,6 +35,37 @@ impl HandleRuntime {
     pub(in crate::ops::authorization) fn new(handle: JoinedRequestHandle) -> Self {
         Self { handle }
     }
+}
+
+/// What composition supplies for the joined session front of one daemon.
+pub(crate) struct Composed {
+    /// The project the handle's runtime serves, never one a request names.
+    pub(crate) project: String,
+    pub(crate) instance: String,
+    /// The hub and the publication boundary that the daemon's writes use.
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) boundary: Arc<OperationBoundary>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) host: HostFacts,
+}
+
+/// The joined session front over a runtime's non-owning handle. A session, and
+/// so this front, never keeps the runtime or its storage alive.
+pub(crate) fn joined_front(
+    handle: JoinedRequestHandle,
+    composed: Composed,
+) -> Arc<dyn JoinedSessions> {
+    Arc::new(Front {
+        project: composed.project,
+        runtime: Arc::new(HandleRuntime::new(handle)),
+        host: Arc::new(JoinedHost::new(composed.host)),
+        hub: composed.hub,
+        observations: Arc::default(),
+        next_subscription: Arc::new(AtomicU64::new(1)),
+        instance: composed.instance,
+        boundary: composed.boundary,
+        clock: composed.clock,
+    })
 }
 
 impl Runtime for HandleRuntime {
@@ -142,6 +183,49 @@ impl Runtime for HandleRuntime {
         work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
         self.handle.stop_agent(caller, agent, work)
+    }
+
+    fn open_staging(&self, caller: &Caller) -> Result<Staging, NativeReadError> {
+        self.handle.open_staging(caller)
+    }
+
+    fn check_attachment_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.handle.check_attachment_names(caller, names, work)
+    }
+
+    fn publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = Result<PublishedAttachments, NativeReadError>> + Send + 'static {
+        self.handle.publish_attachments(caller, files)
+    }
+
+    fn publish_sources<T, P>(
+        &self,
+        caller: Caller,
+        publish: P,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
+    {
+        self.handle.publish_sources(caller, publish)
+    }
+
+    fn write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+        custody: Box<dyn orch_engine::container::AttachmentCustody>,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.handle.write_attached(caller, files, work, custody)
     }
 
     fn expire_context(

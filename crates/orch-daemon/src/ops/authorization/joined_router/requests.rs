@@ -4,26 +4,32 @@
 //! handle ([`super::runtime`]), its own [`Host`], and the hub, registry and
 //! boundary that the daemon's connections share.
 
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use orch_core::clock::Clock;
 use orch_core::store::Caller;
 use orch_engine::container::OperationBoundary;
-use orch_proto::error::ErrorBody;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::Session;
 use orch_proto::ndjson::FrameReader;
+use orch_proto::ops::Request;
 use orch_proto::v3::request::RequestFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 
+use super::super::joined_changes::staging::StagingChanges;
 use super::super::session::{Authenticated, Served};
 use super::{Call, Connection, Host, Reply, Route, Runtime, route};
 use crate::hub::Hub;
 use crate::ops::{Observations, OpContext};
 use crate::session::joined::{self, Answer, Work};
 use crate::session::{Peer, request_context};
+
+/// How often a running doctor looks whether it was called off.
+const CALLED_OFF_POLL: Duration = Duration::from_millis(20);
 
 /// The daemon's own side of one connection.
 pub(in crate::ops::authorization) struct Daemon<R, H> {
@@ -72,6 +78,7 @@ pub(super) struct Requests<'a> {
     boundary: &'a Arc<OperationBoundary>,
     clock: &'a Arc<dyn Clock>,
     observations: &'a Arc<Mutex<Observations>>,
+    staging: Arc<StagingChanges>,
     run: Run<'a>,
 }
 
@@ -125,6 +132,7 @@ where
         boundary: &daemon.boundary,
         clock: &daemon.clock,
         observations: &daemon.observations,
+        staging: daemon.host.staging(),
         run: Box::new(run),
     })
 }
@@ -145,6 +153,11 @@ impl joined::Requests for Requests<'_> {
             return Box::pin(std::future::ready(Answer::Read(reply)));
         }
         let context = request_context(self.base, frame.id, &frame.req, None);
+        // `doctor.run` observes for as long as its probes take. It changes
+        // nothing, so calling it off drops the observation. Accepted writes are
+        // never cut short this way.
+        let abandon =
+            matches!(frame.req, Request::DoctorRun(_)).then(|| Arc::clone(&context.cancelled));
         let observed = Observed::register(
             Arc::clone(self.observations),
             (context.session_id, frame.id),
@@ -153,12 +166,47 @@ impl joined::Requests for Requests<'_> {
         let work = (self.run)(self.connection.authenticated.clone(), frame, context);
         Box::pin(async move {
             let _observed = observed;
-            work.await
+            match abandon {
+                Some(cancelled) => {
+                    let answer = tokio::select! {
+                        biased;
+                        answer = work => Some(answer),
+                        () = called_off(Arc::clone(&cancelled)) => None,
+                    };
+                    // A flag already set wins over probes that finished before
+                    // the next look at it.
+                    match answer {
+                        Some(answer) if !cancelled.load(Ordering::SeqCst) => answer,
+                        _ => Answer::Read(Err(ErrorBody::new(
+                            ErrorCode::Conflict,
+                            "request cancelled during observation",
+                            Execution::NotExecuted,
+                        ))),
+                    }
+                }
+                None => work.await,
+            }
         })
     }
 
     fn retire(&mut self) {
+        // The controls mark every request of the session first, so that none
+        // of them stages input after its entries are removed.
         self.connection.controls.retire();
+        self.staging.remove_session(self.base.session_id);
+    }
+}
+
+/// A connection that is dropped without being retired leaves no staged input.
+impl Drop for Requests<'_> {
+    fn drop(&mut self) {
+        joined::Requests::retire(self);
+    }
+}
+
+async fn called_off(cancelled: Arc<AtomicBool>) {
+    while !cancelled.load(Ordering::SeqCst) {
+        tokio::time::sleep(CALLED_OFF_POLL).await;
     }
 }
 
