@@ -702,10 +702,16 @@ mod database_only_blob_tests {
             (RESTORED_MS + 7 * DAY_MS - 1, 0),
             (RESTORED_MS + 7 * DAY_MS, 1),
         ] {
-            let page = storage
-                .retire_blob_page(owner(), DeletionExclusion::default(), None, now)
-                .await
-                .expect("retirement");
+            let page = loop {
+                let page = storage
+                    .retire_blob_page(owner(), DeletionExclusion::default(), None, now)
+                    .await
+                    .expect("retirement");
+                if page != BlobRetirement::Checking {
+                    break page;
+                }
+                tokio::task::yield_now().await;
+            };
             assert_eq!(
                 page,
                 BlobRetirement::Page {
@@ -733,20 +739,59 @@ mod database_only_blob_tests {
 
         // It is now an object that nothing registers, and is adopted like any other.
         let mut pass = BlobAdoptionPass::default();
-        let mut outcomes = Vec::new();
-        for _ in 0..16 {
-            match storage
-                .adopt_blob_step(owner(), &mut pass, RESTORED_MS)
-                .await
-                .expect("adoption step")
-            {
-                BlobAdoption::Page { .. } => {}
-                BlobAdoption::Object(outcome) => outcomes.push(outcome),
-                BlobAdoption::Complete { .. } => break,
+        let outcomes = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut outcomes = Vec::new();
+            loop {
+                match storage
+                    .adopt_blob_step(owner(), &mut pass, RESTORED_MS)
+                    .await
+                    .expect("adoption step")
+                {
+                    BlobAdoption::Page { .. } => {}
+                    BlobAdoption::Checking => tokio::task::yield_now().await,
+                    BlobAdoption::Object(outcome) => outcomes.push(outcome),
+                    BlobAdoption::Complete { .. } => return outcomes,
+                }
             }
-        }
+        })
+        .await
+        .expect("adoption completes on the restored copy");
         assert_eq!(outcomes, [BlobAdoptionOutcome::Adopted]);
         storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn a_check_never_survives_restore() {
+        let copy = Copied::new();
+        let before = copy.open();
+        let checked = before
+            .replay_pending_blob_page(owner(), 0, copy.intent, RESTORED_MS)
+            .await
+            .expect("start the pre-restore observation");
+        assert!(checked.checking);
+        assert!(copy.state().1);
+        assert!(copy.disk.get(&copy.retired).is_ok());
+        before.close().await.expect("close the original storage");
+        stamp(&copy.data.database_path(), RESTORED_MS, None, None)
+            .expect("stamp the restored database");
+
+        let after = copy.open();
+        let page = loop {
+            let page = after
+                .replay_pending_blob_page(owner(), 0, copy.intent, RESTORED_MS)
+                .await
+                .expect("replay from the restored snapshot");
+            if !page.checking {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!((page.scanned, page.settled, page.next), (0, 0, None));
+        assert!(!page.incomplete);
+        assert!(!copy.state().1);
+        assert_eq!(copy.state().0, None);
+        assert!(copy.disk.get(&copy.retired).is_ok());
+        after.close().await.expect("close restored storage");
     }
 
     #[test]

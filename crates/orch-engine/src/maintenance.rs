@@ -9,6 +9,7 @@ pub mod handlers;
 pub mod jobs;
 pub(crate) mod message_expiry;
 pub mod optimize;
+pub mod pending_blobs;
 pub mod prune;
 pub mod request_keys;
 pub mod roster;

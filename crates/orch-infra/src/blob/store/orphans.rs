@@ -59,9 +59,15 @@ pub struct BlobAdoptionPass {
     pub(crate) scan: Option<OrphanScan>,
     /// A listed page whose registrations are still to be read.
     pub(crate) listed: Option<OrphanPage>,
-    /// Unregistered objects of the last page, one per step.
+    /// Unregistered objects awaiting the current naming window.
     pub(crate) candidates: VecDeque<BlobHash>,
+    /// Candidate order survives an interrupted observation or another pass.
+    pub(crate) window: Option<(std::sync::Arc<Vec<BlobHash>>, usize)>,
     pub(crate) partial: bool,
+    pub(crate) ended: bool,
+    pub(crate) registration_after: Option<String>,
+    pub(crate) registration_remaining: Option<Vec<BlobHash>>,
+    pub(crate) identity: std::sync::Arc<()>,
 }
 
 impl std::fmt::Debug for BlobAdoptionPass {
@@ -73,6 +79,8 @@ impl std::fmt::Debug for BlobAdoptionPass {
 /// What one step of an adoption pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobAdoption {
+    /// Registration comparison or the naming walk is still in progress.
+    Checking,
     /// One listing page. The `candidates` are old enough and have no registration; the other
     /// counts are those of the page.
     Page {
