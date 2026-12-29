@@ -260,21 +260,24 @@ enum Position {
 /// The observation and its consumer share a single copy of the candidates.
 pub(in crate::sqlite) enum Candidates {
     Rows(Arc<Vec<Candidate>>),
-    Adoption(Arc<Vec<BlobHash>>),
+    Adoption {
+        hashes: Arc<Vec<BlobHash>>,
+        start: usize,
+    },
 }
 
 impl Candidates {
     fn len(&self) -> usize {
         match self {
             Self::Rows(rows) => rows.len(),
-            Self::Adoption(hashes) => hashes.len(),
+            Self::Adoption { hashes, start } => hashes.len() - start,
         }
     }
 
     fn hash(&self, index: usize) -> &BlobHash {
         match self {
             Self::Rows(rows) => &rows[index].hash,
-            Self::Adoption(hashes) => &hashes[index],
+            Self::Adoption { hashes, start } => &hashes[start + index],
         }
     }
 }

@@ -490,21 +490,28 @@ impl Rig {
     }
 
     async fn ready_to_adopt(&self, now: i64) -> BlobAdoptionPass {
-        let mut pass = self.listed(now).await;
+        self.ready_adoption_window(now, 1).await
+    }
+
+    async fn ready_adoption_window(&self, now: i64, count: usize) -> BlobAdoptionPass {
+        let mut pass = BlobAdoptionPass::default();
+        self.observe_adoption_window(&mut pass, now, count).await;
+        pass
+    }
+
+    async fn observe_adoption_window(&self, pass: &mut BlobAdoptionPass, now: i64, count: usize) {
         while !pass.ended {
             assert!(matches!(
-                self.step(&mut pass, now).await.expect("finish the listing"),
+                self.step(pass, now).await.expect("finish the listing"),
                 BlobAdoption::Page { .. } | BlobAdoption::Checking
             ));
         }
+        assert_eq!(pass.candidates.len(), count);
         assert_eq!(
-            self.step(&mut pass, now)
-                .await
-                .expect("start the naming walk"),
+            self.step(pass, now).await.expect("start the naming walk"),
             BlobAdoption::Checking
         );
         self.storage.finish_adoption_observation_for_test().await;
-        pass
     }
 
     /// Follow the opaque cursor while keeping the time fixed for the whole round.
@@ -708,7 +715,7 @@ async fn orphan_final_recheck_rejects_stale_candidate() {
             Arc::new(check)
         )
         .expect("the writer checks coverage"),
-        BlobAdoptionOutcome::Deferred
+        AdoptionTurn::Object(BlobAdoptionOutcome::Deferred)
     );
     assert!(f.rows(hash).is_empty());
     assert!(f.whole(hash));
@@ -787,6 +794,124 @@ async fn adoption_checks_its_candidates_once() {
     assert_eq!((adopted, reported_named), (count - 1, 1));
     assert!(f.rows(named).is_empty());
     assert!(hashes.iter().all(|&hash| f.whole(hash)));
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn adoption_reobserves_the_unfinished_window_after_a_foreign_commit() {
+    let f = Rig::new();
+    let now = day(10);
+    let hashes = [b"first".as_slice(), b"second", b"third"].map(|bytes| f.files.put(bytes));
+    let mut pass = f.ready_adoption_window(now, hashes.len()).await;
+    let (window, _) = pass.window.as_ref().expect("the hashes are in one window");
+    let [first, second, third] = window.as_slice() else {
+        panic!("expected three candidates in listing order");
+    };
+    let [first, second, third] = [*first, *second, *third];
+    assert_eq!(
+        f.step(&mut pass, now).await.expect("adopt the first hash"),
+        BlobAdoption::Object(BlobAdoptionOutcome::Adopted)
+    );
+
+    let foreign = open_connection(&f.files.data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open a foreign connection to the invented database");
+    foreign
+        .execute(
+            "INSERT INTO task_attachments(project_id,task_id,name,sha256)
+             VALUES('other','t','named',?1)",
+            [second.to_string()],
+        )
+        .expect("commit a name after the observation");
+    assert_eq!(
+        f.step(&mut pass, now)
+            .await
+            .expect("refuse stale observation"),
+        BlobAdoption::Checking
+    );
+    assert_eq!(f.rows(first), [("p".to_owned(), None)]);
+    assert!(f.rows(second).is_empty());
+    assert!(f.rows(third).is_empty());
+    assert!(hashes.iter().all(|&hash| f.whole(hash)));
+    assert!(f.pending_deletes().is_empty());
+
+    assert_eq!(
+        f.step(&mut pass, now)
+            .await
+            .expect("start a fresh observation"),
+        BlobAdoption::Checking
+    );
+    f.storage.finish_adoption_observation_for_test().await;
+    assert_eq!(
+        f.step(&mut pass, now)
+            .await
+            .expect("recheck the newly named hash"),
+        BlobAdoption::Object(BlobAdoptionOutcome::Named)
+    );
+    assert_eq!(
+        f.step(&mut pass, now).await.expect("adopt the later hash"),
+        BlobAdoption::Object(BlobAdoptionOutcome::Adopted)
+    );
+    assert_eq!(
+        f.step(&mut pass, now).await.expect("end the same pass"),
+        BlobAdoption::Complete { partial: false }
+    );
+    assert_eq!(f.rows(first), [("p".to_owned(), None)]);
+    assert!(f.rows(second).is_empty());
+    assert_eq!(f.rows(third), [("p".to_owned(), None)]);
+    assert!(hashes.iter().all(|&hash| f.whole(hash)));
+    assert!(f.pending_deletes().is_empty());
+    f.storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn adoption_restarts_after_a_foreign_commit_at_the_blob_ceiling() {
+    let f = Rig::new();
+    let now = day(10);
+    let hashes = [
+        f.files.put(b"one candidate"),
+        f.files.put(b"another candidate"),
+    ];
+    let mut pass = f.ready_adoption_window(now, hashes.len()).await;
+    let foreign = open_connection(&f.files.data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open a foreign connection to the invented database");
+    foreign
+        .execute(
+            "INSERT INTO blobs(rowid, project_id, sha256, size, storage_location, created_at)
+             VALUES(9223372036854775807, 'other', ?1, 1, 'disk', 0)",
+            ["f".repeat(64)],
+        )
+        .expect("saturate the table-wide row ID");
+    assert_eq!(
+        f.step(&mut pass, now)
+            .await
+            .expect("refuse acting at the ceiling"),
+        BlobAdoption::Object(BlobAdoptionOutcome::Deferred)
+    );
+    assert_eq!(
+        f.step(&mut pass, now).await.expect("end the round"),
+        BlobAdoption::Complete { partial: false }
+    );
+    assert!(
+        hashes
+            .iter()
+            .all(|&hash| f.rows(hash).is_empty() && f.whole(hash))
+    );
+    assert!(f.pending_deletes().is_empty());
+
+    foreign
+        .execute("DELETE FROM blobs WHERE rowid=9223372036854775807", [])
+        .expect("clear the table-wide ceiling");
+    f.observe_adoption_window(&mut pass, now, hashes.len())
+        .await;
+    assert_eq!(
+        f.finish(&mut pass, now).await.outcomes,
+        [BlobAdoptionOutcome::Adopted; 2]
+    );
+    assert!(
+        hashes
+            .iter()
+            .all(|&hash| f.rows(hash) == [("p".to_owned(), None)] && f.whole(hash))
+    );
     f.storage.close().await.expect("close invented storage");
 }
 
@@ -1053,7 +1178,7 @@ async fn orphan_unsynced_name_is_not_registered() {
         Arc::new(check),
     )
     .expect("adoption step");
-    assert_eq!(outcome, BlobAdoptionOutcome::Unsynced);
+    assert_eq!(outcome, AdoptionTurn::Object(BlobAdoptionOutcome::Unsynced));
     assert!(f.rows(hash).is_empty());
     assert!(f.whole(hash));
 

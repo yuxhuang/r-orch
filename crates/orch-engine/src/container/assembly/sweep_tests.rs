@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -165,10 +165,13 @@ impl Rig {
         self.clock.0.store(now, Ordering::SeqCst);
     }
 
-    fn sweeper(&self) -> SqliteBlobSweeper {
-        SqliteBlobSweeper {
-            storage: self.storage.clone(),
-            exclusion: self.exclusion.clone(),
+    fn sweeper(&self) -> ObservedSweep {
+        ObservedSweep {
+            inner: SqliteBlobSweeper {
+                storage: self.storage.clone(),
+                exclusion: self.exclusion.clone(),
+            },
+            checking: AtomicBool::new(false),
         }
     }
 
@@ -270,9 +273,52 @@ impl Rig {
     }
 }
 
-/// The due time of a pass that completed.
-async fn due(jobs: &WithSweep<'_>) -> i64 {
-    match jobs.run(Job::SweepBlobs).await.unwrap() {
+/// Observe the real adapter's answer so a due-now committed page is distinct
+/// from a due-now naming check.
+struct ObservedSweep {
+    inner: SqliteBlobSweeper,
+    checking: AtomicBool,
+}
+
+#[async_trait]
+impl BlobSweeper for ObservedSweep {
+    async fn retire_page(
+        &self,
+        caller: Caller,
+        after: Option<String>,
+        now_ms: i64,
+    ) -> store::Result<Retirement> {
+        let result = self.inner.retire_page(caller, after, now_ms).await;
+        self.checking.store(
+            matches!(result, Ok(Retirement::Checking)),
+            Ordering::Relaxed,
+        );
+        result
+    }
+
+    async fn clear_temporaries(&self, now_ms: i64) -> store::Result<Temporaries> {
+        self.inner.clear_temporaries(now_ms).await
+    }
+}
+
+async fn run_page(jobs: &WithSweep<'_>, sweeper: &ObservedSweep) -> Result<Ran, JobError> {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            sweeper.checking.store(false, Ordering::Relaxed);
+            let ran = jobs.run(Job::SweepBlobs).await?;
+            if !sweeper.checking.load(Ordering::Relaxed) {
+                return Ok(ran);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the naming observation must settle")
+}
+
+/// The due time of a pass after any necessary naming observation.
+async fn due(jobs: &WithSweep<'_>, sweeper: &ObservedSweep) -> i64 {
+    match run_page(jobs, sweeper).await.expect("the sweep completed") {
         Ran::Completed { next_due_at } => next_due_at,
         other => panic!("the sweep did not complete: {other:?}"),
     }
@@ -285,22 +331,22 @@ async fn an_object_is_retired_seven_days_after_its_last_name_and_its_file_stays(
     rig.create_task("tsk_kept", "k").await;
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
     assert_eq!(rig.marks(), [None, None]);
 
     rig.delete_task("tsk_dropped").await;
     let unnamed = T0 + DAY;
     rig.at(unnamed);
-    assert_eq!(due(&jobs).await, unnamed + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, unnamed + DAY);
     let hash = rig.hash_where("SELECT sha256 FROM blobs WHERE unreferenced_since IS NOT NULL");
 
     rig.at(unnamed + WEEK - 1);
-    due(&jobs).await;
+    due(&jobs, &sweeper).await;
     assert_eq!(rig.marks().len(), 2);
     assert!(rig.pending().await.is_empty());
 
     rig.at(unnamed + WEEK);
-    assert_eq!(due(&jobs).await, unnamed + WEEK + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, unnamed + WEEK + DAY);
     assert_eq!(rig.marks(), [None]);
     assert_eq!(rig.pending().await, std::slice::from_ref(&hash));
     // The intent is pending: nothing performed it and the object is whole.
@@ -310,7 +356,7 @@ async fn an_object_is_retired_seven_days_after_its_last_name_and_its_file_stays(
 
     // A later sweep adds no second intent and still performs none.
     rig.at(unnamed + 2 * WEEK);
-    due(&jobs).await;
+    due(&jobs, &sweeper).await;
     assert_eq!(rig.pending().await, [hash]);
     assert!(disk.get(&object).is_ok());
 }
@@ -322,10 +368,10 @@ async fn a_temporary_goes_only_when_it_is_more_than_a_day_old() {
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
     rig.at(T0 + DAY);
-    due(&jobs).await;
+    due(&jobs, &sweeper).await;
     assert!(left.exists());
     rig.at(T0 + DAY + 1);
-    due(&jobs).await;
+    due(&jobs, &sweeper).await;
     assert!(!left.exists());
 }
 
@@ -335,16 +381,24 @@ async fn a_listing_advances_one_page_a_pass() {
     rig.register(0..130, None);
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
-    assert_eq!(due(&jobs).await, T0);
+    assert!(matches!(
+        jobs.run(Job::SweepBlobs)
+            .await
+            .expect("start the naming check"),
+        Ran::Completed { next_due_at: T0 }
+    ));
+    assert!(sweeper.checking.load(Ordering::Relaxed));
+    assert_eq!(rig.marks(), vec![None; 130]);
+    assert_eq!(due(&jobs, &sweeper).await, T0);
     assert_eq!(rig.marks(), [vec![Some(T0); 128], vec![None; 2]].concat());
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
     assert_eq!(rig.marks(), vec![Some(T0); 130]);
 
     rig.at(T0 + WEEK);
-    assert_eq!(due(&jobs).await, T0 + WEEK);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK);
     assert_eq!(rig.marks().len(), 2);
     assert_eq!(rig.pending().await.len(), 128);
-    assert_eq!(due(&jobs).await, T0 + WEEK + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK + DAY);
     assert!(rig.marks().is_empty());
     assert_eq!(rig.pending().await.len(), 130);
 }
@@ -354,7 +408,7 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     let rig = Rig::new();
     rig.register(0..130, None);
     let sweeper = rig.sweeper();
-    assert_eq!(due(&rig.jobs(&sweeper)).await, T0);
+    assert_eq!(due(&rig.jobs(&sweeper), &sweeper).await, T0);
     drop(sweeper);
 
     // Stopped between two marking pages.
@@ -362,16 +416,16 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     rig.at(T0 + DAY);
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
     assert_eq!(rig.marks(), [vec![Some(T0); 128], vec![None; 2]].concat());
-    assert_eq!(due(&jobs).await, T0 + 2 * DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + 2 * DAY);
     assert_eq!(
         rig.marks(),
         [vec![Some(T0); 128], vec![Some(T0 + DAY); 2]].concat()
     );
     // Stopped between a page that retired and the next.
     rig.at(T0 + WEEK);
-    assert_eq!(due(&jobs).await, T0 + WEEK);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK);
     let first = rig.pending().await;
     assert_eq!(first.len(), 128);
     drop(sweeper);
@@ -381,11 +435,11 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
     // The head is now the two that are not seven days unnamed yet.
-    assert_eq!(due(&jobs).await, T0 + WEEK + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK + DAY);
     assert_eq!(rig.marks(), vec![Some(T0 + DAY); 2]);
     assert_eq!(rig.pending().await, first);
     rig.at(T0 + DAY + WEEK);
-    due(&jobs).await;
+    due(&jobs, &sweeper).await;
     let mut all = rig.pending().await;
     assert_eq!(all.len(), 130);
     all.dedup();
@@ -401,20 +455,20 @@ async fn a_held_deletion_changes_nothing_keeps_the_cursor_and_is_retried() {
     let jobs = rig.jobs(&sweeper);
 
     let backup = rig.exclusion.hold();
-    assert_eq!(due(&jobs).await, T0 + RETRY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + RETRY);
     assert_eq!(rig.marks(), vec![None; 130]);
     assert!(left.exists());
     drop(backup);
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(due(&jobs, &sweeper).await, T0);
     assert!(!left.exists());
 
     let backup = rig.exclusion.hold();
     rig.at(T0 + 1);
-    assert_eq!(due(&jobs).await, T0 + 1 + RETRY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + 1 + RETRY);
     assert_eq!(rig.marks(), [vec![Some(T0); 128], vec![None; 2]].concat());
     drop(backup);
     // From the head there would be a page left, and the sweep due at once.
-    assert_eq!(due(&jobs).await, T0 + 1 + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + 1 + DAY);
     assert_eq!(
         rig.marks(),
         [vec![Some(T0); 128], vec![Some(T0 + 1); 2]].concat()
@@ -432,8 +486,17 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
         let left = rig.temporary('a', T0 - 2 * DAY);
         let sweeper = rig.sweeper();
         let jobs = rig.jobs(&sweeper);
-        rig.control.arm(fault).unwrap();
-        assert!(jobs.run(Job::SweepBlobs).await.is_err(), "{fault:?}");
+        assert!(matches!(
+            jobs.run(Job::SweepBlobs)
+                .await
+                .expect("start the fault case's naming check"),
+            Ran::Completed { next_due_at: T0 }
+        ));
+        assert!(sweeper.checking.load(Ordering::Relaxed));
+        assert_eq!(rig.marks(), vec![Some(T0 - WEEK); 2]);
+        assert!(rig.pending().await.is_empty());
+        rig.control.arm(fault).expect("arm the acting commit");
+        assert!(run_page(&jobs, &sweeper).await.is_err(), "{fault:?}");
         assert!(!left.exists(), "{fault:?}");
         let committed = fault == CommitFault::CommittedUnknown;
         let hashes = vec![format!("{:064x}", 0), format!("{:064x}", 1)];
@@ -446,7 +509,7 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
         assert_eq!(rig.pending().await, pending, "{fault:?}");
 
         // An unknown commit defers retirement until the storage is reopened.
-        assert_eq!(due(&jobs).await, T0 + RETRY, "{fault:?}");
+        assert_eq!(due(&jobs, &sweeper).await, T0 + RETRY, "{fault:?}");
         assert_eq!(rig.marks(), marks, "{fault:?}");
         assert_eq!(rig.pending().await, pending, "{fault:?}");
         drop(sweeper);
@@ -455,14 +518,22 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
         // gets no second intent.
         let rig = rig.restart().await;
         let sweeper = rig.sweeper();
-        assert_eq!(due(&rig.jobs(&sweeper)).await, T0 + DAY, "{fault:?}");
+        assert_eq!(
+            due(&rig.jobs(&sweeper), &sweeper).await,
+            T0 + DAY,
+            "{fault:?}"
+        );
         assert!(rig.marks().is_empty(), "{fault:?}");
         assert_eq!(rig.pending().await, hashes, "{fault:?}");
         drop(sweeper);
 
         let rig = rig.restart().await;
         let sweeper = rig.sweeper();
-        assert_eq!(due(&rig.jobs(&sweeper)).await, T0 + DAY, "{fault:?}");
+        assert_eq!(
+            due(&rig.jobs(&sweeper), &sweeper).await,
+            T0 + DAY,
+            "{fault:?}"
+        );
         assert!(rig.marks().is_empty(), "{fault:?}");
         assert_eq!(rig.pending().await, hashes, "{fault:?}");
     }
@@ -470,7 +541,7 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
 
 /// Forwards to the real sweeper, and never answers for a page that committed.
 struct Unanswered<'a> {
-    inner: &'a SqliteBlobSweeper,
+    inner: &'a ObservedSweep,
     committed: Mutex<Option<oneshot::Sender<Retirement>>>,
 }
 
@@ -483,9 +554,18 @@ impl BlobSweeper for Unanswered<'_> {
         now_ms: i64,
     ) -> store::Result<Retirement> {
         let done = self.inner.retire_page(caller, after, now_ms).await?;
-        let committed = self.committed.lock().unwrap().take().unwrap();
-        committed.send(done).unwrap();
-        pending().await
+        if matches!(done, Retirement::Page { .. }) {
+            let committed = self
+                .committed
+                .lock()
+                .expect("lock the receipt sender")
+                .take()
+                .expect("the committed page has a sender");
+            committed.send(done).expect("send the committed page");
+            pending().await
+        } else {
+            Ok(done)
+        }
     }
 
     async fn clear_temporaries(&self, now_ms: i64) -> store::Result<Temporaries> {
@@ -506,9 +586,9 @@ async fn a_pass_stopped_after_its_page_committed_repeats_both_steps_harmlessly()
     };
     let jobs = rig.jobs(&unanswered);
     tokio::select! {
-        result = jobs.run(Job::SweepBlobs) => panic!("the pass ended: {result:?}"),
+        result = run_page(&jobs, &sweeper) => panic!("the pass ended: {result:?}"),
         page = committed => assert_eq!(
-            page.unwrap(),
+            page.expect("receive the committed page"),
             Retirement::Page { retired: 2, next: None }
         ),
     }
@@ -521,7 +601,7 @@ async fn a_pass_stopped_after_its_page_committed_repeats_both_steps_harmlessly()
 
     let rig = rig.restart().await;
     let sweeper = rig.sweeper();
-    assert_eq!(due(&rig.jobs(&sweeper)).await, T0 + DAY);
+    assert_eq!(due(&rig.jobs(&sweeper), &sweeper).await, T0 + DAY);
     assert_eq!(rig.pending().await, settled);
 }
 
@@ -532,9 +612,7 @@ async fn a_refused_intent_rolls_its_page_back_and_the_sweep_keeps_its_place() {
     rig.register(128..130, Some(T0 - WEEK));
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
-    assert_eq!(due(&jobs).await, T0);
-    assert_eq!(rig.marks().len(), 130);
-
+    // Install the trigger before the observation so it can reach the acting turn.
     // The first registration and its intent are written before the refusal.
     rig.raw()
         .execute(
@@ -542,14 +620,22 @@ async fn a_refused_intent_rolls_its_page_back_and_the_sweep_keeps_its_place() {
              BEGIN SELECT RAISE(ABORT,'refused'); END",
             [],
         )
-        .unwrap();
-    assert!(jobs.run(Job::SweepBlobs).await.is_err());
+        .expect("install the second-intent refusal");
+    assert_eq!(due(&jobs, &sweeper).await, T0);
+    assert_eq!(rig.marks().len(), 130);
+    assert!(run_page(&jobs, &sweeper).await.is_err());
     assert_eq!(rig.marks().len(), 130);
     assert!(rig.pending().await.is_empty());
 
-    rig.raw().execute("DROP TRIGGER refuse_second", []).unwrap();
+    rig.raw()
+        .execute("DROP TRIGGER refuse_second", [])
+        .expect("remove the second-intent refusal");
+    // The foreign schema commit invalidates the check, while the cursor survives.
+    assert_eq!(due(&jobs, &sweeper).await, T0 + RETRY);
+    assert_eq!(rig.marks().len(), 130);
+    assert!(rig.pending().await.is_empty());
     // From the head there would be a page left, and the sweep due at once.
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
     assert_eq!(rig.marks().len(), 128);
     assert_eq!(rig.pending().await.len(), 2);
 }
@@ -576,7 +662,7 @@ async fn damaged_retry_naming_marks_and_retires_nothing() {
     assert_eq!(before, [Some(T0 - WEEK), None]);
     let sweeper = rig.sweeper();
     let jobs = rig.jobs(&sweeper);
-    assert!(jobs.run(Job::SweepBlobs).await.is_err());
+    assert!(run_page(&jobs, &sweeper).await.is_err());
     assert_eq!(rig.marks(), before);
     assert!(rig.pending().await.is_empty());
 
@@ -588,7 +674,7 @@ async fn damaged_retry_naming_marks_and_retires_nothing() {
         })
         .await
         .unwrap();
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
     assert_eq!(rig.pending().await, [format!("{:064x}", 0)]);
     assert_eq!(rig.marks(), [Some(T0)]);
 }

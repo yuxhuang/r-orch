@@ -11,7 +11,7 @@ use crate::sqlite::DeletionExclusion;
 use crate::sqlite::blob_delete::names::{
     self, Candidate, Candidates, Check, Note, Pick, Prepared, Round, WINDOW,
 };
-use crate::sqlite::blob_delete::orphans::{RegistrationCheck, adopt};
+use crate::sqlite::blob_delete::orphans::{AdoptionTurn, RegistrationCheck, adopt};
 use crate::sqlite::blob_delete::sweep::{CheckedPage, GRACE_MS, retire_checked};
 
 pub(super) enum NamingOutcome {
@@ -130,6 +130,18 @@ pub(super) struct AdoptWindow {
     project: String,
     walk: Option<NamingTask>,
     check: Option<Arc<Check>>,
+}
+
+impl BlobAdoptionPass {
+    fn end_at_ceiling(&mut self) -> BlobAdoption {
+        // The next step reports the end. A new pass starts at the root.
+        *self = Self {
+            partial: self.partial,
+            ended: true,
+            ..Self::default()
+        };
+        BlobAdoption::Object(BlobAdoptionOutcome::Deferred)
+    }
 }
 
 pub(super) struct RetireWindow {
@@ -415,10 +427,7 @@ impl SqliteStorage {
                     }
                     Ok(Some(NamingOutcome::Ceiling)) => {
                         *state = None;
-                        pass.candidates.clear();
-                        pass.window = None;
-                        pass.ended = true;
-                        return Ok(BlobAdoption::Object(BlobAdoptionOutcome::Deferred));
+                        return Ok(pass.end_at_ceiling());
                     }
                     Err(error) => {
                         *state = None;
@@ -443,13 +452,23 @@ impl SqliteStorage {
             })
             .await
             .map_err(|_| backend("the blob adoption worker failed"))?;
-            let adopted = port(adopted)?;
+            let outcome = match port(adopted)? {
+                AdoptionTurn::Object(outcome) => outcome,
+                AdoptionTurn::Invalidated => {
+                    *state = None;
+                    return Ok(BlobAdoption::Checking);
+                }
+                AdoptionTurn::Ceiling => {
+                    *state = None;
+                    return Ok(pass.end_at_ceiling());
+                }
+            };
             *acted += 1;
             if *acted == candidates.len() {
                 pass.window = None;
                 *state = None;
             }
-            return Ok(BlobAdoption::Object(adopted));
+            return Ok(BlobAdoption::Object(outcome));
         }
         if pass.window.is_none()
             && (pass.candidates.len() >= WINDOW || (pass.ended && !pass.candidates.is_empty()))
@@ -464,11 +483,14 @@ impl SqliteStorage {
             pass.candidates.extend(pending);
             pass.window = Some((Arc::new(candidates), 0));
         }
-        if let Some((candidates, _)) = &pass.window {
+        if let Some((candidates, acted)) = &pass.window {
             let walk = NamingTask::start(
                 self,
                 caller.clone(),
-                Candidates::Adoption(Arc::clone(candidates)),
+                Candidates::Adoption {
+                    hashes: Arc::clone(candidates),
+                    start: *acted,
+                },
                 None,
             );
             *state = Some(AdoptWindow {

@@ -17,6 +17,13 @@ const PENDING_ROWS: i64 = 1024;
 /// How long one adoption unit waits for the writer.
 const ADMISSION: Duration = Duration::from_secs(5);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::sqlite) enum AdoptionTurn {
+    Object(BlobAdoptionOutcome),
+    Invalidated,
+    Ceiling,
+}
+
 /// Keep the same read transaction for the entire comparison. Enumerate project
 /// keys from the registrations themselves, including any project without a
 /// separate live record. Each seek and hash probe uses the existing primary key.
@@ -104,31 +111,33 @@ pub(in crate::sqlite) fn adopt(
     hash: BlobHash,
     now_ms: i64,
     check: Arc<names::Check>,
-) -> Result<BlobAdoptionOutcome> {
+) -> Result<AdoptionTurn> {
+    use AdoptionTurn::Object;
+
     let objects = writer.object_lock();
     let hold = objects.hold()?;
     // An object that is not what its name says would make every backup refuse.
     let size = match disk.matches(&hash, &[]) {
         Ok((_, size)) => size as i64,
-        Err(BlobError::NotFound(_)) => return Ok(BlobAdoptionOutcome::Missing),
-        Err(BlobError::Corrupt(_)) => return Ok(BlobAdoptionOutcome::Corrupt),
-        Err(BlobError::TooLarge { .. }) => return Ok(BlobAdoptionOutcome::Oversized),
+        Err(BlobError::NotFound(_)) => return Ok(Object(BlobAdoptionOutcome::Missing)),
+        Err(BlobError::Corrupt(_)) => return Ok(Object(BlobAdoptionOutcome::Corrupt)),
+        Err(BlobError::TooLarge { .. }) => return Ok(Object(BlobAdoptionOutcome::Oversized)),
         Err(error) => {
             tracing::warn!(%hash, %error, "an unregistered object could not be read");
-            return Ok(BlobAdoptionOutcome::Unreadable);
+            return Ok(Object(BlobAdoptionOutcome::Unreadable));
         }
     };
     // Whoever published it may have stopped before the directory sync, and a row may only
     // name an object that is durable (R58).
     if let Err(error) = disk.sync_published(&hash) {
         tracing::warn!(%hash, %error, "an unregistered object could not be made durable");
-        return Ok(BlobAdoptionOutcome::Unsynced);
+        return Ok(Object(BlobAdoptionOutcome::Unsynced));
     }
     writer
         .submit_blob_adoption(
             Instant::now() + ADMISSION,
             hold,
-            BlobAdoptionOutcome::Deferred,
+            Object(BlobAdoptionOutcome::Deferred),
             move |tx| register_orphan(tx, &disk, &objects, &caller, &hash, (size, now_ms), &check),
         )?
         .wait()
@@ -143,23 +152,31 @@ fn register_orphan(
     hash: &BlobHash,
     (size, now_ms): (i64, i64),
     check: &names::Check,
-) -> Result<BlobAdoptionOutcome> {
-    if !objects.matches(disk) || !check.still_valid(tx)? || names::blobs_ceiling(tx)? {
-        return Ok(BlobAdoptionOutcome::Deferred);
+) -> Result<AdoptionTurn> {
+    use AdoptionTurn::Object;
+
+    if names::blobs_ceiling(tx)? {
+        return Ok(AdoptionTurn::Ceiling);
+    }
+    if !check.still_valid(tx)? {
+        return Ok(AdoptionTurn::Invalidated);
+    }
+    if !objects.matches(disk) {
+        return Ok(Object(BlobAdoptionOutcome::Deferred));
     }
     let text = hash.to_string();
     let Some(named) = check.named(hash) else {
-        return Ok(BlobAdoptionOutcome::Deferred);
+        return Ok(Object(BlobAdoptionOutcome::Deferred));
     };
     let indexed = names::indexed(tx, std::slice::from_ref(&text), i64::MIN)?;
     if indexed[0].registered {
-        return Ok(BlobAdoptionOutcome::Registered);
+        return Ok(Object(BlobAdoptionOutcome::Registered));
     }
     // No project registers it, so a hit is a name. A registration here would hide it from
     // verify and backup.
     if named || indexed[0].named {
         tracing::warn!(%hash, "rows name an object that no project registers");
-        return Ok(BlobAdoptionOutcome::Named);
+        return Ok(Object(BlobAdoptionOutcome::Named));
     }
     // Registering under a pending deletion would only finish it as retained and start the
     // seven days again.
@@ -172,10 +189,10 @@ fn register_orphan(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if deleting {
-        return Ok(BlobAdoptionOutcome::Pending);
+        return Ok(Object(BlobAdoptionOutcome::Pending));
     }
     if pending > PENDING_ROWS {
-        return Ok(BlobAdoptionOutcome::Deferred);
+        return Ok(Object(BlobAdoptionOutcome::Deferred));
     }
     BlobReferences::register_published(tx, &caller.project, hash, size, now_ms).map_err(
         |error| match error {
@@ -185,7 +202,7 @@ fn register_orphan(
             ))),
         },
     )?;
-    Ok(BlobAdoptionOutcome::Adopted)
+    Ok(Object(BlobAdoptionOutcome::Adopted))
 }
 
 #[cfg(test)]

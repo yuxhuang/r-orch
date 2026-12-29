@@ -1687,8 +1687,8 @@ async fn a_rolled_back_turn_is_asked_again_with_the_same_check() {
 
 #[tokio::test]
 async fn a_foreign_commit_voids_retirement_unlink_and_adoption() {
-    use crate::blob::{BlobAdoptionOutcome, DiskBlobStore};
-    use crate::sqlite::blob_delete::orphans::adopt;
+    use crate::blob::DiskBlobStore;
+    use crate::sqlite::blob_delete::orphans::{AdoptionTurn, adopt};
     use crate::sqlite::blob_delete::submit_covered_blob_delete;
     use crate::sqlite::blob_delete::sweep::{CheckedPage, GRACE_MS, retire_checked};
     use crate::sqlite::{
@@ -1760,8 +1760,14 @@ async fn a_foreign_commit_voids_retirement_unlink_and_adoption() {
     )
     .expect("allocate deletion observation");
     delete.read(&read).expect("read deletion names");
-    let mut take = Check::allocate(ends, Candidates::Adoption(Arc::new(vec![adoption])))
-        .expect("allocate adoption observation");
+    let mut take = Check::allocate(
+        ends,
+        Candidates::Adoption {
+            hashes: Arc::new(vec![adoption]),
+            start: 0,
+        },
+    )
+    .expect("allocate adoption observation");
     take.read(&read).expect("read adoption names");
     drop(read);
     assert_eq!(delete.named(&pending), Some(false));
@@ -1821,7 +1827,7 @@ async fn a_foreign_commit_voids_retirement_unlink_and_adoption() {
             Arc::new(take)
         )
         .expect("observe the adoption refusal"),
-        BlobAdoptionOutcome::Deferred
+        AdoptionTurn::Invalidated
     );
     let (age, pending_intents, registrations) = reader
         .query_row(
@@ -2611,7 +2617,7 @@ async fn cuts_in_pick_and_in_the_naming_read_keep_every_row() {
 #[tokio::test]
 async fn a_late_run_row_keeps_all_four_old_event_names() {
     use crate::blob::{BlobAdoptionOutcome, DiskBlobStore};
-    use crate::sqlite::blob_delete::orphans::adopt;
+    use crate::sqlite::blob_delete::orphans::{AdoptionTurn, adopt};
     use crate::sqlite::blob_delete::submit_covered_blob_delete;
     use crate::sqlite::blob_delete::sweep::{CheckedPage, GRACE_MS, retire_checked};
     use crate::sqlite::{
@@ -2695,8 +2701,14 @@ async fn a_late_run_row_keeps_all_four_old_event_names() {
     delete
         .read(&tx)
         .expect("observe the pending hash's old name");
-    let mut adopt_check = Check::allocate(ends, Candidates::Adoption(Arc::new(vec![hashes[3]])))
-        .expect("allocate adoption check");
+    let mut adopt_check = Check::allocate(
+        ends,
+        Candidates::Adoption {
+            hashes: Arc::new(vec![hashes[3]]),
+            start: 0,
+        },
+    )
+    .expect("allocate adoption check");
     adopt_check
         .read(&tx)
         .expect("observe the adoption hash's old name");
@@ -2737,7 +2749,7 @@ async fn a_late_run_row_keeps_all_four_old_event_names() {
             Arc::new(adopt_check)
         )
         .expect("settle the name check on adoption"),
-        BlobAdoptionOutcome::Named,
+        AdoptionTurn::Object(BlobAdoptionOutcome::Named),
     );
     let end_state = reader.query_row(
         "SELECT count(*),count(unreferenced_since),(SELECT count(*) FROM intents WHERE done_at IS NULL)
@@ -3018,13 +3030,19 @@ fn window_capacity_is_constant_for_generated_store_sizes() {
             .try_reserve_exact(WINDOW)
             .expect("reserve the adoption hashes");
         hashes.extend(rows.iter().map(|row| row.hash));
-        let adoption = Check::allocate(ends, Candidates::Adoption(Arc::new(hashes)))
-            .expect("allocate the adoption index");
+        let adoption = Check::allocate(
+            ends,
+            Candidates::Adoption {
+                hashes: Arc::new(hashes),
+                start: 0,
+            },
+        )
+        .expect("allocate the adoption index");
 
         let check_bytes = |check: &Check| {
             let candidates = match &check.candidates {
                 Candidates::Rows(rows) => rows.capacity() * size_of::<Candidate>(),
-                Candidates::Adoption(hashes) => hashes.capacity() * size_of::<BlobHash>(),
+                Candidates::Adoption { hashes, .. } => hashes.capacity() * size_of::<BlobHash>(),
             };
             size_of::<Check>() + candidates + check.by_hash.capacity() * size_of::<u16>()
         };
