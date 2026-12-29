@@ -104,6 +104,7 @@ pub mod call;
 pub mod db_export;
 pub mod db_status;
 pub mod ordinary;
+pub mod paging;
 mod read_reply;
 pub mod task_change;
 pub mod team_change;
@@ -555,7 +556,7 @@ async fn invoke_inner(
     Err(unknown())
 }
 
-fn new_key() -> Result<RequestKey, ClientError> {
+pub(crate) fn new_key() -> Result<RequestKey, ClientError> {
     // Use the OS random source and the crate's existing base64 codec.
     let mut bytes = [0; 24];
     std::fs::File::open("/dev/urandom")

@@ -28,6 +28,7 @@ pub struct Project {
     pub root: PathBuf,
     pub id: ProjectId,
     state_dir: File,
+    pointer_id: Option<String>,
 }
 
 impl Project {
@@ -62,7 +63,23 @@ impl Project {
                 ino: meta.ino(),
             },
             state_dir,
+            pointer_id: None,
         })
+    }
+
+    /// Whether the project was selected by its `.orch-project` pointer.
+    pub(crate) fn is_pointed(&self) -> bool {
+        self.pointer_id.is_some()
+    }
+
+    /// Test seam. No live discovery selects by the pointer; the switch does
+    /// (plan T24). Tests reach protocol 3 through the inactive reader.
+    #[cfg(test)]
+    pub(crate) fn pointed_by(config: &crate::ClientConfig) -> Self {
+        let selected = pointer::resolve(config).expect("an invented pointed project");
+        let mut project = selected.project;
+        project.pointer_id = Some(selected.id);
+        project
     }
 
     pub(crate) fn failure(&self, detail: NoDaemonDetail) -> NoDaemon {

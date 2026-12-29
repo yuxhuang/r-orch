@@ -43,6 +43,7 @@ mod api;
 mod call;
 pub mod collaboration_change;
 mod discovery;
+pub mod lane;
 pub mod protocol3;
 mod subscription;
 #[cfg(any(test, debug_assertions))]
