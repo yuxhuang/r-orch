@@ -412,10 +412,21 @@ impl Runtime for Refusing {
 
     fn write(
         &self,
-        _caller: Caller,
-        _work: WriteWork,
+        caller: Caller,
+        work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
-        self.refuse("write")
+        let storage = self.storage.clone();
+        let refused = self.refuse("write");
+        async move {
+            match storage {
+                Some(storage) => storage
+                    .retained_write(caller, Lane::Entities, None)
+                    .attempt(work)
+                    .await
+                    .map_err(NativeReadError::Store),
+                None => refused.await,
+            }
+        }
     }
 
     fn cancel_task(
@@ -1308,11 +1319,15 @@ fn with_scratch(root: &std::path::Path) -> Refusing {
 }
 
 #[test]
-fn only_ticket_staging_is_routed() {
+fn document_and_clipboard_staging_are_routed() {
     for (operation, args) in [
         (
             "transfer.begin",
             r#"{"purpose":"clipboard_image","total_bytes":8}"#,
+        ),
+        (
+            "transfer.begin",
+            r#"{"purpose":"document","total_bytes":8}"#,
         ),
         (
             "attachment.stage_image",
@@ -1325,10 +1340,8 @@ fn only_ticket_staging_is_routed() {
             "{operation}"
         );
     }
-    for purpose in ["document", "text"] {
-        let args = format!(r#"{{"purpose":"{purpose}","total_bytes":8}}"#);
-        route(&frame("transfer.begin", &args).req).expect_err("not composed");
-    }
+    let text = frame("transfer.begin", r#"{"purpose":"text","total_bytes":8}"#);
+    route(&text.req).expect_err("text has no joined consumer");
 }
 
 #[tokio::test]
@@ -1481,4 +1494,241 @@ async fn a_retired_or_dropped_connection_leaves_no_staged_input() {
         }
         assert_ne!(held(&refusing.staging), before, "retire: {retire}");
     }
+}
+
+async fn upload_call(requests: &mut impl joined::Requests, operation: &str, args: Value) -> Value {
+    terminal(joined::Requests::accept(requests, frame(operation, &args.to_string())).await)
+}
+
+async fn begin_document(requests: &mut impl joined::Requests, total: usize) -> Value {
+    upload_call(
+        requests,
+        "transfer.begin",
+        serde_json::json!({"purpose": "document", "total_bytes": total}),
+    )
+    .await
+}
+
+async fn upload_bytes(requests: &mut impl joined::Requests, bytes: &[u8]) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use orch_proto::frame::limits::MAX_CHUNK_BYTES;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let begun = begin_document(requests, bytes.len()).await;
+    assert_eq!(begun["ok"]["sealed"], false, "{begun}");
+    let token = &begun["ok"]["token"];
+    assert!(token.is_string(), "{begun}");
+    for (n, chunk) in bytes.chunks(MAX_CHUNK_BYTES).enumerate() {
+        let reply = upload_call(
+            requests,
+            "transfer.chunk",
+            json!({"token": token, "n": n, "data_base64": STANDARD.encode(chunk)}),
+        )
+        .await;
+        assert!(reply.get("ok").is_some(), "{reply}");
+    }
+    let finished = upload_call(
+        requests,
+        "transfer.finish",
+        json!({"token": token, "sha256": format!("{:x}", Sha256::digest(bytes))}),
+    )
+    .await;
+    assert_eq!(finished["ok"]["sealed"], true, "{finished}");
+    assert_eq!(&finished["ok"]["token"], token);
+    token.clone()
+}
+
+fn config_transfer(token: &Value) -> Value {
+    serde_json::json!({"definition": {"kind": "patch",
+        "input": {"format": "json", "input_transfer": token}}})
+}
+
+fn assert_upload_refusal(reply: &Value, message: &str) {
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert_eq!(reply["err"]["message"], message, "{reply}");
+}
+
+fn scratch_count(host: &Refusing) -> usize {
+    let (scratch, _) = host.scratch.as_ref().expect("invented scratch");
+    let (_, transfers) = scratch.namespaces().expect("open scratch paths");
+    transfers.read_dir().expect("list transfers").count()
+}
+
+#[tokio::test]
+async fn document_upload_is_bounded_and_retirement_removes_its_scratch() {
+    use orch_proto::frame::limits::MAX_TRANSFER_BYTES;
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let host = Arc::new(with_scratch(root.path()));
+    let daemon = daemon_over(project, owner_of(project), &host);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("bind an invented owner");
+
+    for total in [0, MAX_TRANSFER_BYTES + 1] {
+        assert_upload_refusal(
+            &begin_document(&mut requests, total).await,
+            "transfer exceeds byte limit",
+        );
+    }
+    let begun = begin_document(&mut requests, MAX_TRANSFER_BYTES).await;
+    let token = &begun["ok"]["token"];
+    assert!(token.is_string(), "{begun}");
+    assert_eq!(scratch_count(&host), 1);
+    assert_upload_refusal(
+        &begin_document(&mut requests, 1).await,
+        "transfer count limit reached",
+    );
+    let premature = upload_call(
+        &mut requests,
+        "config.definition.apply",
+        config_transfer(token),
+    )
+    .await;
+    assert_upload_refusal(&premature, "transfer is not sealed");
+    let failed = upload_call(
+        &mut requests,
+        "transfer.chunk",
+        json!({"token": token, "n": 1, "data_base64": "eA=="}),
+    )
+    .await;
+    assert_upload_refusal(&failed, "invalid transfer chunk sequence or length");
+    assert_eq!(scratch_count(&host), 0);
+
+    let token = upload_bytes(&mut requests, b"{}").await;
+    assert_eq!(scratch_count(&host), 1);
+    let args = config_transfer(&token);
+    let work = joined::Requests::accept(
+        &mut requests,
+        frame("config.definition.apply", &args.to_string()),
+    );
+    joined::Requests::retire(&mut requests);
+    assert_eq!(scratch_count(&host), 0);
+    assert_upload_refusal(&terminal(work.await), "request cancelled before execution");
+    assert!(!host.calls().contains(&"write"));
+}
+
+#[tokio::test]
+async fn config_upload_is_session_local_one_use_and_unkeyed() {
+    use orch_core::store::EntityKind;
+    use orch_proto::ops::args::MAX_DOCUMENT_BYTES;
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let mut host = with_scratch(root.path());
+    let (_, directory) = host.scratch.as_ref().expect("invented scratch");
+    let storage = Arc::new(
+        SqliteStorage::open(directory.clone(), StorageOptions::default())
+            .expect("invented database"),
+    );
+    host.storage = Some(storage.clone());
+    let host = Arc::new(host);
+    let daemon = daemon_over(project, owner_of(project), &host);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("bind an invented owner");
+    let (other, _channel) = joined_session();
+    let mut second = requests::bind(&other, &daemon).expect("bind a second session");
+    let readonly = session(CallerKind::Cli, SessionMode::ReadOnly);
+    let facts = Served {
+        project,
+        lease: None,
+        now_ms: 0,
+    };
+
+    let token = upload_bytes(&mut requests, br#"{"project":{"name":"fern"}}"#).await;
+    let apply = config_transfer(&token);
+    let denied = admit_route(
+        &facts,
+        &readonly,
+        Some(&owner(&readonly, project)),
+        &frame("config.definition.apply", &apply.to_string()),
+    )
+    .expect_err("read-only cannot apply configuration");
+    assert_eq!(denied.code, ErrorCode::NotPermitted);
+    assert_eq!(denied.execution, Execution::NotExecuted);
+    let foreign = upload_call(&mut second, "config.definition.apply", apply.clone()).await;
+    assert_upload_refusal(&foreign, "transfer does not exist or expired");
+    let mut both = apply.clone();
+    both["definition"]["input"]["document"] = json!("{}");
+    let invalid = upload_call(&mut requests, "config.definition.apply", both).await;
+    assert_upload_refusal(&invalid, "supply exactly one document or input_transfer");
+    assert_eq!(scratch_count(&host), 1);
+    assert!(!host.calls().contains(&"write"));
+
+    let keyed = |op: &str, args: Value| {
+        decoded(
+            &json!({"id": 1, "key": "invented-change-key",
+        "req": {"op": op, "args": args}})
+            .to_string(),
+        )
+    };
+    let context = json!({"key": "invented_setting", "value": "invented value"});
+    let first = terminal(
+        joined::Requests::accept(&mut requests, keyed("context.set", context.clone())).await,
+    );
+    assert!(first.get("ok").is_some(), "{first}");
+    let replay =
+        terminal(joined::Requests::accept(&mut requests, keyed("context.set", context)).await);
+    assert_eq!(replay["replayed"], true, "{replay}");
+
+    let request = keyed("config.definition.apply", apply.clone());
+    assert!(request.effective_key().is_none());
+    let reply = terminal(joined::Requests::accept(&mut requests, request).await);
+    assert!(reply.get("ok").is_some(), "{reply}");
+    assert_ne!(reply["replayed"], true, "{reply}");
+    let snapshot = storage
+        .read(owner_of(project))
+        .await
+        .expect("read persisted config");
+    let row = snapshot
+        .get(EntityKind::Config, "project.name")
+        .await
+        .expect("read the transferred row")
+        .expect("the transferred row was stored");
+    drop(snapshot);
+    let Entity::Config(config) = row.entity else {
+        panic!("expected a config row")
+    };
+    assert_eq!(config.value, r#""fern""#);
+    assert_eq!(scratch_count(&host), 0);
+    let repeat = upload_call(&mut requests, "config.definition.apply", apply).await;
+    assert_upload_refusal(&repeat, "transfer does not exist or expired");
+
+    let oversized = upload_bytes(&mut requests, &vec![b' '; MAX_DOCUMENT_BYTES + 1]).await;
+    let reply = upload_call(
+        &mut requests,
+        "config.definition.apply",
+        config_transfer(&oversized),
+    )
+    .await;
+    assert_upload_refusal(&reply, "document exceeds 1 MiB");
+    assert_eq!(scratch_count(&host), 0);
+
+    // Lose the receipt after the real callback has entered and committed.
+    let token = upload_bytes(&mut requests, br#"{"project":{"name":"willow"}}"#).await;
+    let args = config_transfer(&token);
+    let request = frame("config.definition.apply", &args.to_string());
+    let change = AdmittedChange::admit(&facts, &base, Some(&owner(&base, project)), &request)
+        .expect("the original session admits the change");
+    let error = change
+        .run_config_definition_transfer(&host.staging, |caller, work| async {
+            storage
+                .retained_write(caller, Lane::Entities, None)
+                .attempt(work)
+                .await
+                .expect("the fixture has a receipt")
+                .result
+                .expect("the fixture committed the write");
+            Err(lost_receipt())
+        })
+        .await
+        .expect_err("the caller lost the receipt");
+    assert_eq!(error.execution, Execution::Unknown);
+    assert_eq!(scratch_count(&host), 0);
+    let reply = upload_call(&mut requests, "config.definition.apply", args).await;
+    assert_upload_refusal(&reply, "transfer does not exist or expired");
+    storage.close().await.expect("close invented storage");
 }

@@ -154,6 +154,24 @@ impl StagingChanges {
             .take_transfer_for(session, token, TransferPurpose::Document)
     }
 
+    /// Check cancellation under the same lock that protects session retirement.
+    pub(super) fn take_live_document(
+        &self,
+        session: u64,
+        token: &TransferToken,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<u8>, ErrorBody> {
+        let mut table = self.transfers.lock().expect("native session transfers");
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "request cancelled before execution",
+                Execution::NotExecuted,
+            ));
+        }
+        table.take_transfer_for(session, token, TransferPurpose::Document)
+    }
+
     /// Called by the connection owner at retirement.
     pub(in crate::ops::authorization) fn remove_session(&self, session: u64) {
         self.transfers
