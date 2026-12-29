@@ -3,7 +3,7 @@
 //! proofs dispatch and are not run locally.
 
 use super::*;
-use crate::attention::inputs::DiskProbe;
+use crate::attention::inputs::{DiskProbe, SAMPLE_LIMIT};
 use crate::disk_floor::FilesystemSpace;
 use crate::joined_controls;
 use crate::orchestrator::lifecycle_v2::{assembly::admission::DiskAdmission, coordinator};
@@ -33,13 +33,16 @@ struct Probe {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     dropped: AtomicUsize,
+    /// When the hung call was last dropped, on the clock the sample limit uses.
+    dropped_at: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
-struct Dropped<'a>(&'a AtomicUsize);
+struct Dropped<'a>(&'a Probe);
 
 impl Drop for Dropped<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        *self.0.dropped_at.lock().expect("drop time") = Some(tokio::time::Instant::now());
+        self.0.dropped.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -62,7 +65,7 @@ impl DiskProbe for Probe {
             }),
             Reading::Denied => Err(std::io::ErrorKind::PermissionDenied.into()),
             Reading::Hung => {
-                let _dropped = Dropped(&self.dropped);
+                let _dropped = Dropped(self);
                 self.entered.notify_one();
                 self.release.notified().await;
                 match self.readings.lock().expect("readings")[index] {
@@ -159,6 +162,7 @@ async fn held_with(stops: Stops) -> Held {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
         dropped: AtomicUsize::new(0),
+        dropped_at: std::sync::Mutex::new(None),
     });
     outbound.ask_disk(Arc::new(DiskAdmission::new(
         probe.clone(),
@@ -326,6 +330,9 @@ async fn r85_a_seal_or_loss_during_a_sample_refuses_without_a_write() {
         let controls = dispatch_on(&held);
         let before = held.state().await;
         held.probe.read(Reading::Hung, Reading::Free(AT_FLOOR));
+        // The sample's deadline is taken after this instant, so a probe dropped
+        // by that expiry is dropped at or after `started + SAMPLE_LIMIT`.
+        let started = tokio::time::Instant::now();
         let result = {
             let outbound = held.outbound.dispatch(request("stopped"));
             tokio::pin!(outbound);
@@ -353,6 +360,16 @@ async fn r85_a_seal_or_loss_during_a_sample_refuses_without_a_write() {
             "{seal} {result:?}"
         );
         assert_eq!(held.probe.dropped.load(Ordering::SeqCst), 1);
+        let dropped_at = held
+            .probe
+            .dropped_at
+            .lock()
+            .expect("drop time")
+            .expect("the hung probe was dropped");
+        assert!(
+            dropped_at < started + SAMPLE_LIMIT,
+            "{seal}: the stop did not wake the sample; only its expiry dropped the probe"
+        );
         assert_eq!(held.state().await, before, "a stopped sample wrote");
         held.close().await;
     }
