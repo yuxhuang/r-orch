@@ -8,7 +8,7 @@ use orch_core::store::{
     UnitOfWork,
     leases::{Lease, LeaseWrite},
 };
-use std::{future::Future, io::Read};
+use std::{collections::HashMap, future::Future, io::Read};
 
 tokio::task_local! {
     static NOT_STARTED_REFUSAL: std::cell::Cell<bool>;
@@ -185,6 +185,58 @@ impl SqliteStorage {
         }
     }
 }
+fn attachment_name_conflict(unit: &Unit<'_, '_>, message: String) -> StoreError {
+    // Clear any retry classification from an earlier caught SQL error; a name
+    // conflict is a logical refusal, never a retryable storage failure.
+    unit.shared.state.observe(
+        FailureSource::Writer,
+        &SqliteError::Store(StoreError::Unrepresentable),
+    );
+    StoreError::Backend(orch_core::Error::invalid_arguments(message))
+}
+
+/// Reject case-folded collisions within `incoming` or against durable rows for
+/// `(unit.caller.project, task)` using Rust `to_lowercase`, keeping only lowered
+/// incoming names in memory while streaming stored names.
+fn check_attachment_name_collisions<'a>(
+    unit: &Unit<'_, '_>,
+    task: &str,
+    incoming: impl IntoIterator<Item = &'a str>,
+) -> store::Result<()> {
+    let mut lowered = HashMap::new();
+    for name in incoming {
+        if lowered.insert(name.to_lowercase(), name).is_some() {
+            return Err(attachment_name_conflict(
+                unit,
+                format!("Duplicate attachment name: {name}"),
+            ));
+        }
+    }
+    if lowered.is_empty() {
+        return Ok(());
+    }
+    let conflict = unit.observed((|| -> Result<Option<&'a str>> {
+        let mut statement = unit.tx.prepare(
+            "SELECT name FROM task_attachments WHERE project_id=?1 AND task_id=?2 ORDER BY name",
+        )?;
+        let mut rows = statement.query(rusqlite::params![unit.caller.project, task])?;
+        while let Some(row) = rows.next()? {
+            let existing: String = row.get(0)?;
+            if let Some(&name) = lowered.get(&existing.to_lowercase()) {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    })())?;
+    if let Some(name) = conflict {
+        return Err(attachment_name_conflict(
+            unit,
+            format!("Attachment already exists: {name}"),
+        ));
+    }
+    Ok(())
+}
+
 impl RetainedWrite {
     pub(super) fn receipt_pending(&self) -> bool {
         self.pending.is_some()
@@ -205,16 +257,7 @@ impl RetainedWrite {
     ) -> store::Result<WriteAttempt> {
         self.attempt_unit(Box::new(move |unit| {
             if let Some(task) = work(unit)? {
-                let names = serde_json::to_string(&names)
-                    .map_err(|_| StoreError::Unrepresentable)?;
-                let exists = unit.observed(unit.tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM json_each(?3) AS names JOIN task_attachments AS a                      ON a.project_id=?1 AND a.task_id=?2 AND a.name=names.value)",
-                    rusqlite::params![unit.caller.project, task, names],
-                    |row| row.get::<_, bool>(0),
-                ).map_err(SqliteError::from))?;
-                if exists {
-                    return Err(StoreError::Unrepresentable);
-                }
+                check_attachment_name_collisions(unit, &task, names.iter().map(String::as_str))?;
             }
             Ok(())
         }))
@@ -234,6 +277,11 @@ impl RetainedWrite {
         let PublishedAttachments { files, hold, .. } = files;
         let work = Box::new(move |unit: &mut Unit<'_, '_>| {
             if let Some(task) = work(unit)? {
+                check_attachment_name_collisions(
+                    unit,
+                    &task,
+                    files.iter().map(|(name, _, _)| name.as_str()),
+                )?;
                 for (name, hash, size) in files {
                     let result = (|| {
                         BlobReferences::register_published(
@@ -1052,6 +1100,1016 @@ mod tests {
             new
         );
         drop(write);
+        storage.close().await.expect("close invented storage");
+    }
+
+    fn owner_for(project: &str) -> Caller {
+        Caller {
+            project: project.into(),
+            principal: Principal::Owner {
+                identity: "test".into(),
+            },
+        }
+    }
+
+    fn assert_attachment_conflict(attempt: &WriteAttempt, expected: &str) {
+        assert_eq!(attempt.outcome, WriteOutcome::RolledBack);
+        assert!(!attempt.retryable());
+        assert_eq!(attempt.retry_code, None);
+        let error = attempt
+            .result
+            .as_ref()
+            .expect_err("attachment name collision must be refused");
+        match error {
+            StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::InvalidArguments(message),
+            )) => assert_eq!(message, expected),
+            other => panic!("expected InvalidArguments({expected:?}), got {other:?}"),
+        }
+    }
+
+    fn attachment_rows(data: &DataDir) -> Vec<(String, String, String, String)> {
+        let conn =
+            crate::sqlite::open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("open reader for attachment rows");
+        let mut statement = conn
+            .prepare(
+                "SELECT project_id, task_id, name, sha256 FROM task_attachments \
+                 ORDER BY project_id, task_id, name",
+            )
+            .expect("prepare attachment row inventory");
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .expect("query attachment rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect attachment rows")
+    }
+
+    fn blob_rows(data: &DataDir) -> Vec<(String, String, i64)> {
+        let conn =
+            crate::sqlite::open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("open reader for blob rows");
+        let mut statement = conn
+            .prepare("SELECT project_id, sha256, size FROM blobs ORDER BY project_id, sha256")
+            .expect("prepare blob row inventory");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query blob rows")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect blob rows")
+    }
+
+    fn request_key_count(data: &DataDir) -> i64 {
+        let conn =
+            crate::sqlite::open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("open reader for request_keys count");
+        conn.query_row("SELECT COUNT(*) FROM request_keys", [], |row| row.get(0))
+            .expect("count request_keys rows")
+    }
+
+    async fn seed_durable_only_attachment(
+        storage: &SqliteStorage,
+        caller: Caller,
+        exclusion: &DeletionExclusion,
+        task_id: &str,
+        name: &str,
+        bytes: &[u8],
+    ) {
+        let files = storage
+            .publish_ordinary_attachments(caller.clone(), [Ok((name.to_owned(), bytes))], exclusion)
+            .expect("publish durable-only attachment");
+        let task_name = task_id.to_owned();
+        let projected_name = name.to_owned();
+        let mut write = storage.retained_write(caller.clone(), store::Lane::Entities, None);
+        let created = write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    if let Some(existing) = unit.get(EntityKind::Task, &task_name)? {
+                        unit.update(
+                            attached_task(&task_name, &[projected_name.as_str()]),
+                            existing.revision,
+                        )?;
+                    } else {
+                        unit.create(attached_task(&task_name, &[projected_name.as_str()]))?;
+                    }
+                    Ok(Some(task_name))
+                }),
+            )
+            .await
+            .expect("settle durable-only seed write");
+        assert_eq!(created.outcome, WriteOutcome::Committed);
+        created.result.expect("seed attachment commits");
+        drop(write);
+
+        // Update the task projection to drop the name while preserving the
+        // durable `task_attachments` row (format v1 leaves `task_attachments` intact).
+        let task_name = task_id.to_owned();
+        storage
+            .transaction(caller, store::Lane::Entities, move |unit| {
+                let row = unit
+                    .get(EntityKind::Task, &task_name)?
+                    .expect("seeded task exists");
+                unit.update(attached_task(&task_name, &[]), row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("strip projected attachment name");
+    }
+
+    #[tokio::test]
+    async fn durable_only_case_collision_refuses_preflight_and_rolls_back_final_write() {
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+
+        let original = b"durable-only original photo";
+        seed_durable_only_attachment(
+            &storage,
+            owner(),
+            &exclusion,
+            "tsk_first",
+            "Photo.png",
+            original,
+        )
+        .await;
+
+        let before_task = storage
+            .read(owner())
+            .await
+            .expect("read snapshot before collision")
+            .get(EntityKind::Task, "tsk_first")
+            .await
+            .expect("load tsk_first")
+            .expect("tsk_first exists");
+        assert_eq!(before_task.entity, attached_task("tsk_first", &[]));
+        let before_attachments = attachment_rows(&data);
+        let before_blobs = blob_rows(&data);
+        assert_eq!(before_attachments.len(), 1);
+        assert_eq!(before_blobs.len(), 1);
+
+        // Preflight rejects durable-only case collision with preflight text.
+        let mut preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let preflight_result = preflight
+            .check_attachment_names(
+                vec!["photo.PNG".into()],
+                Box::new(|_| Ok(Some("tsk_first".into()))),
+            )
+            .await
+            .expect("settle preflight case collision");
+        assert_attachment_conflict(&preflight_result, "Attachment already exists: photo.PNG");
+        drop(preflight);
+
+        // Final transaction rejects durable-only case collision before the first
+        // registration and rolls back task update, request key, references, and blobs.
+        let scope =
+            RequestScope::of(&owner(), "synthetic-durable-case-conflict").expect("valid key scope");
+        let key = scope.clone();
+        let body = "c".repeat(64);
+        let hash = body.clone();
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("fresh.bin".into(), b"before colliding item".as_slice())),
+                    Ok(("photo.PNG".into(), b"colliding bytes".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish colliding batch");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let final_result = write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_first")?
+                        .expect("tsk_first exists");
+                    unit.update(
+                        attached_task("tsk_first", &["fresh.bin", "photo.PNG"]),
+                        row.revision,
+                    )?;
+                    unit.store_request_key(&key, "task.update_fields", &hash, "null", 0)?;
+                    Ok(Some("tsk_first".into()))
+                }),
+            )
+            .await
+            .expect("settle final case collision");
+        assert_attachment_conflict(&final_result, "Attachment already exists: photo.PNG");
+        drop(write);
+
+        let after_task = storage
+            .read(owner())
+            .await
+            .expect("read snapshot after collision")
+            .get(EntityKind::Task, "tsk_first")
+            .await
+            .expect("load tsk_first after rollback")
+            .expect("tsk_first survived");
+        assert_eq!(after_task.entity, before_task.entity);
+        assert_eq!(after_task.revision, before_task.revision);
+        assert_eq!(attachment_rows(&data), before_attachments);
+        assert_eq!(blob_rows(&data), before_blobs);
+        assert_eq!(request_key_count(&data), 0);
+        storage
+            .transaction(owner(), store::Lane::Entities, move |unit| {
+                assert_eq!(
+                    unit.check_request_key(&scope, "task.update_fields", &body, 0)?,
+                    KeyCheck::New
+                );
+                Ok(())
+            })
+            .await
+            .expect("verify rolled-back request key is absent");
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_first", "Photo.png")
+                .await
+                .expect("read original durable-only attachment")
+                .0,
+            AttachmentRead::Found(original.to_vec())
+        );
+
+        // Final conflict after a successful preflight (concurrent durable insert
+        // between preflight and final registration).
+        storage
+            .transaction(owner(), store::Lane::Entities, |unit| {
+                unit.create(attached_task("tsk_race", &[]))?;
+                Ok(())
+            })
+            .await
+            .expect("seed tsk_race");
+        let mut race_preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let ok_preflight = race_preflight
+            .check_attachment_names(
+                vec!["before.bin".into(), "photo.PNG".into()],
+                Box::new(|_| Ok(Some("tsk_race".into()))),
+            )
+            .await
+            .expect("settle passing preflight");
+        assert_eq!(ok_preflight.outcome, WriteOutcome::Committed);
+        ok_preflight.result.expect("preflight succeeds before race");
+        drop(race_preflight);
+
+        let winner_bytes = b"concurrent durable winner";
+        seed_durable_only_attachment(
+            &storage,
+            owner(),
+            &exclusion,
+            "tsk_race",
+            "Photo.png",
+            winner_bytes,
+        )
+        .await;
+        let race_task_before = storage
+            .read(owner())
+            .await
+            .expect("snapshot before raced final write")
+            .get(EntityKind::Task, "tsk_race")
+            .await
+            .expect("load tsk_race")
+            .expect("tsk_race exists");
+        let race_attachments_before = attachment_rows(&data);
+        let race_blobs_before = blob_rows(&data);
+
+        let race_scope =
+            RequestScope::of(&owner(), "synthetic-raced-final-conflict").expect("valid race scope");
+        let race_key = race_scope.clone();
+        let race_body = "d".repeat(64);
+        let race_hash = race_body.clone();
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("before.bin".into(), b"raced first file".as_slice())),
+                    Ok(("photo.PNG".into(), b"raced second file".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish raced batch");
+        let mut race_write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let raced_result = race_write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_race")?
+                        .expect("tsk_race exists");
+                    unit.update(
+                        attached_task("tsk_race", &["before.bin", "photo.PNG"]),
+                        row.revision,
+                    )?;
+                    unit.store_request_key(&race_key, "task.update_fields", &race_hash, "null", 0)?;
+                    Ok(Some("tsk_race".into()))
+                }),
+            )
+            .await
+            .expect("settle raced final write");
+        assert_attachment_conflict(&raced_result, "Attachment already exists: photo.PNG");
+        drop(race_write);
+
+        let race_task_after = storage
+            .read(owner())
+            .await
+            .expect("snapshot after raced final rollback")
+            .get(EntityKind::Task, "tsk_race")
+            .await
+            .expect("load tsk_race after rollback")
+            .expect("tsk_race survived");
+        assert_eq!(race_task_after.entity, race_task_before.entity);
+        assert_eq!(race_task_after.revision, race_task_before.revision);
+        assert_eq!(attachment_rows(&data), race_attachments_before);
+        assert_eq!(blob_rows(&data), race_blobs_before);
+        assert_eq!(request_key_count(&data), 0);
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_race", "Photo.png")
+                .await
+                .expect("read concurrent durable winner")
+                .0,
+            AttachmentRead::Found(winner_bytes.to_vec())
+        );
+        assert_eq!(exclusion.unless_held(|| ()), Some(()));
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn incoming_case_duplicates_are_refused_by_preflight_and_final_write() {
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+
+        let existing_bytes = b"existing unaffected attachment";
+        seed_durable_only_attachment(
+            &storage,
+            owner(),
+            &exclusion,
+            "tsk_existing",
+            "keep.png",
+            existing_bytes,
+        )
+        .await;
+        let before_task = storage
+            .read(owner())
+            .await
+            .expect("snapshot before incoming duplicate")
+            .get(EntityKind::Task, "tsk_existing")
+            .await
+            .expect("load tsk_existing")
+            .expect("tsk_existing exists");
+        let before_attachments = attachment_rows(&data);
+        let before_blobs = blob_rows(&data);
+
+        // Preflight rejects incoming case duplicates.
+        let mut preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let preflight_result = preflight
+            .check_attachment_names(
+                vec!["Photo.png".into(), "photo.PNG".into()],
+                Box::new(|_| Ok(Some("tsk_existing".into()))),
+            )
+            .await
+            .expect("settle preflight incoming duplicate");
+        assert_attachment_conflict(&preflight_result, "Duplicate attachment name: photo.PNG");
+        drop(preflight);
+
+        // Final write rejects incoming case duplicates on a task update.
+        let update_scope =
+            RequestScope::of(&owner(), "synthetic-dup-update").expect("valid update scope");
+        let update_key = update_scope.clone();
+        let update_body = "e".repeat(64);
+        let update_hash = update_body.clone();
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("before.bin".into(), b"distinct first".as_slice())),
+                    Ok(("Photo.png".into(), b"first case".as_slice())),
+                    Ok(("photo.PNG".into(), b"second case".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish duplicate update batch");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let update_result = write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_existing")?
+                        .expect("tsk_existing exists");
+                    unit.update(
+                        attached_task("tsk_existing", &["before.bin", "Photo.png", "photo.PNG"]),
+                        row.revision,
+                    )?;
+                    unit.store_request_key(
+                        &update_key,
+                        "task.update_fields",
+                        &update_hash,
+                        "null",
+                        0,
+                    )?;
+                    Ok(Some("tsk_existing".into()))
+                }),
+            )
+            .await
+            .expect("settle duplicate update write");
+        assert_attachment_conflict(&update_result, "Duplicate attachment name: photo.PNG");
+        drop(write);
+
+        // Final write also rejects incoming case duplicates on a brand-new task create.
+        let create_scope =
+            RequestScope::of(&owner(), "synthetic-dup-create").expect("valid create scope");
+        let create_key = create_scope.clone();
+        let create_body = "f".repeat(64);
+        let create_hash = create_body.clone();
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("Photo.png".into(), b"create first".as_slice())),
+                    Ok(("photo.PNG".into(), b"create second".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish duplicate create batch");
+        let mut create_write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let create_result = create_write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    unit.create(attached_task("tsk_new_dup", &["Photo.png", "photo.PNG"]))?;
+                    unit.store_request_key(&create_key, "task.create", &create_hash, "null", 0)?;
+                    Ok(Some("tsk_new_dup".into()))
+                }),
+            )
+            .await
+            .expect("settle duplicate create write");
+        assert_attachment_conflict(&create_result, "Duplicate attachment name: photo.PNG");
+        drop(create_write);
+
+        let snapshot = storage
+            .read(owner())
+            .await
+            .expect("snapshot after duplicate rollbacks");
+        let after_task = snapshot
+            .get(EntityKind::Task, "tsk_existing")
+            .await
+            .expect("load tsk_existing after rollback")
+            .expect("tsk_existing survived");
+        assert_eq!(after_task.entity, before_task.entity);
+        assert_eq!(after_task.revision, before_task.revision);
+        assert!(
+            snapshot
+                .get(EntityKind::Task, "tsk_new_dup")
+                .await
+                .expect("check rolled-back new task")
+                .is_none()
+        );
+        drop(snapshot);
+        assert_eq!(attachment_rows(&data), before_attachments);
+        assert_eq!(blob_rows(&data), before_blobs);
+        assert_eq!(request_key_count(&data), 0);
+        storage
+            .transaction(owner(), store::Lane::Entities, move |unit| {
+                assert_eq!(
+                    unit.check_request_key(&update_scope, "task.update_fields", &update_body, 0)?,
+                    KeyCheck::New
+                );
+                assert_eq!(
+                    unit.check_request_key(&create_scope, "task.create", &create_body, 0)?,
+                    KeyCheck::New
+                );
+                Ok(())
+            })
+            .await
+            .expect("verify duplicate request keys rolled back");
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_existing", "keep.png")
+                .await
+                .expect("read untouched prior attachment")
+                .0,
+            AttachmentRead::Found(existing_bytes.to_vec())
+        );
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn attachment_name_collisions_are_scoped_to_project_and_task() {
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+
+        let first_bytes = b"first task photo";
+        seed_durable_only_attachment(
+            &storage,
+            owner(),
+            &exclusion,
+            "tsk_first",
+            "Photo.png",
+            first_bytes,
+        )
+        .await;
+
+        // Same case-folded name on another task in the same project is accepted.
+        let other_task_bytes = b"other task photo";
+        storage
+            .transaction(owner(), store::Lane::Entities, |unit| {
+                unit.create(attached_task("tsk_other", &[]))?;
+                Ok(())
+            })
+            .await
+            .expect("seed tsk_other");
+        let mut preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let check = preflight
+            .check_attachment_names(
+                vec!["photo.PNG".into()],
+                Box::new(|_| Ok(Some("tsk_other".into()))),
+            )
+            .await
+            .expect("settle cross-task preflight");
+        assert_eq!(check.outcome, WriteOutcome::Committed);
+        check.result.expect("other task preflight succeeds");
+        drop(preflight);
+
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [Ok(("photo.PNG".into(), other_task_bytes.as_slice()))],
+                &exclusion,
+            )
+            .expect("publish other task attachment");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let applied = write
+            .attempt_attached(
+                files,
+                Box::new(|unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_other")?
+                        .expect("tsk_other exists");
+                    unit.update(attached_task("tsk_other", &["photo.PNG"]), row.revision)?;
+                    Ok(Some("tsk_other".into()))
+                }),
+            )
+            .await
+            .expect("settle other task write");
+        assert_eq!(applied.outcome, WriteOutcome::Committed);
+        applied.result.expect("other task write commits");
+        drop(write);
+
+        // Same task id in another project is also isolated and accepted.
+        let other_project = owner_for("other-synthetic");
+        let other_project_bytes = b"other project photo";
+        storage
+            .transaction(other_project.clone(), store::Lane::Entities, |unit| {
+                unit.create(attached_task("tsk_first", &[]))?;
+                Ok(())
+            })
+            .await
+            .expect("seed other project task");
+        let mut preflight =
+            storage.retained_write(other_project.clone(), store::Lane::Entities, None);
+        let check = preflight
+            .check_attachment_names(
+                vec!["photo.PNG".into()],
+                Box::new(|_| Ok(Some("tsk_first".into()))),
+            )
+            .await
+            .expect("settle cross-project preflight");
+        assert_eq!(check.outcome, WriteOutcome::Committed);
+        check.result.expect("other project preflight succeeds");
+        drop(preflight);
+
+        let files = storage
+            .publish_ordinary_attachments(
+                other_project.clone(),
+                [Ok(("photo.PNG".into(), other_project_bytes.as_slice()))],
+                &exclusion,
+            )
+            .expect("publish other project attachment");
+        let mut write = storage.retained_write(other_project.clone(), store::Lane::Entities, None);
+        let applied = write
+            .attempt_attached(
+                files,
+                Box::new(|unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_first")?
+                        .expect("other project tsk_first exists");
+                    unit.update(attached_task("tsk_first", &["photo.PNG"]), row.revision)?;
+                    Ok(Some("tsk_first".into()))
+                }),
+            )
+            .await
+            .expect("settle other project write");
+        assert_eq!(applied.outcome, WriteOutcome::Committed);
+        applied.result.expect("other project write commits");
+        drop(write);
+
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_first", "Photo.png")
+                .await
+                .expect("read original task attachment")
+                .0,
+            AttachmentRead::Found(first_bytes.to_vec())
+        );
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_other", "photo.PNG")
+                .await
+                .expect("read other task attachment")
+                .0,
+            AttachmentRead::Found(other_task_bytes.to_vec())
+        );
+        assert_eq!(
+            storage
+                .read_attachment(other_project, "tsk_first", "photo.PNG")
+                .await
+                .expect("read other project attachment")
+                .0,
+            AttachmentRead::Found(other_project_bytes.to_vec())
+        );
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn stored_request_key_replay_precedes_attachment_name_conflicts() {
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+
+        let original = b"durable photo before replay";
+        seed_durable_only_attachment(
+            &storage,
+            owner(),
+            &exclusion,
+            "tsk_first",
+            "Photo.png",
+            original,
+        )
+        .await;
+
+        let scope =
+            RequestScope::of(&owner(), "synthetic-attachment-replay").expect("valid replay scope");
+        let body = "a".repeat(64);
+        let stored_reply = "{\"replayed\":true}";
+        {
+            let scope = scope.clone();
+            let body = body.clone();
+            storage
+                .transaction(owner(), store::Lane::Entities, move |unit| {
+                    unit.store_request_key(
+                        &scope,
+                        "task.update_fields",
+                        &body,
+                        stored_reply,
+                        1_000,
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("seed stored request key");
+        }
+        let before_task = storage
+            .read(owner())
+            .await
+            .expect("snapshot before replay")
+            .get(EntityKind::Task, "tsk_first")
+            .await
+            .expect("load tsk_first")
+            .expect("tsk_first exists");
+        let before_attachments = attachment_rows(&data);
+        let before_blobs = blob_rows(&data);
+
+        // Preflight sees stored key replay and returns Ok(None) before collision check.
+        let (tx, rx) = oneshot::channel();
+        let replay_scope = scope.clone();
+        let replay_body = body.clone();
+        let mut preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let preflight_result = preflight
+            .check_attachment_names(
+                vec!["photo.PNG".into(), "PHOTO.png".into()],
+                Box::new(move |unit| {
+                    let check = unit.check_request_key(
+                        &replay_scope,
+                        "task.update_fields",
+                        &replay_body,
+                        1_000,
+                    )?;
+                    tx.send(check).expect("send preflight key check");
+                    Ok(None)
+                }),
+            )
+            .await
+            .expect("settle replayed preflight");
+        assert_eq!(preflight_result.outcome, WriteOutcome::Committed);
+        preflight_result
+            .result
+            .expect("replayed preflight succeeds without conflict");
+        assert_eq!(
+            rx.await.expect("receive preflight key check"),
+            KeyCheck::Replay(stored_reply.into())
+        );
+        drop(preflight);
+
+        // Final write sees stored key replay and returns Ok(None) before collision
+        // check or blob registration.
+        let (tx, rx) = oneshot::channel();
+        let replay_scope = scope.clone();
+        let replay_body = body.clone();
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("photo.PNG".into(), b"replayed bytes 1".as_slice())),
+                    Ok(("PHOTO.png".into(), b"replayed bytes 2".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish replay batch");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let final_result = write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    let check = unit.check_request_key(
+                        &replay_scope,
+                        "task.update_fields",
+                        &replay_body,
+                        1_000,
+                    )?;
+                    tx.send(check).expect("send final key check");
+                    Ok(None)
+                }),
+            )
+            .await
+            .expect("settle replayed final write");
+        assert_eq!(final_result.outcome, WriteOutcome::Committed);
+        final_result
+            .result
+            .expect("replayed final write succeeds without conflict");
+        assert_eq!(
+            rx.await.expect("receive final key check"),
+            KeyCheck::Replay(stored_reply.into())
+        );
+        drop(write);
+
+        let after_task = storage
+            .read(owner())
+            .await
+            .expect("snapshot after replay")
+            .get(EntityKind::Task, "tsk_first")
+            .await
+            .expect("load tsk_first after replay")
+            .expect("tsk_first exists");
+        assert_eq!(after_task.entity, before_task.entity);
+        assert_eq!(after_task.revision, before_task.revision);
+        assert_eq!(attachment_rows(&data), before_attachments);
+        assert_eq!(blob_rows(&data), before_blobs);
+        assert_eq!(request_key_count(&data), 1);
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_first", "Photo.png")
+                .await
+                .expect("read preserved original attachment")
+                .0,
+            AttachmentRead::Found(original.to_vec())
+        );
+        storage.close().await.expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn non_ascii_case_pairs_collide_in_preflight_and_final_write_and_accept_on_other_task() {
+        use orch_core::store::request_keys::{KeyCheck, RequestScope};
+
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage =
+            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("invented storage");
+        let exclusion = DeletionExclusion::default();
+
+        let original = b"capital umlaut durable attachment";
+        seed_durable_only_attachment(
+            &storage,
+            owner(),
+            &exclusion,
+            "tsk_umlaut",
+            "Äpfel.png",
+            original,
+        )
+        .await;
+
+        let before_task = storage
+            .read(owner())
+            .await
+            .expect("snapshot before non-ASCII conflict")
+            .get(EntityKind::Task, "tsk_umlaut")
+            .await
+            .expect("load tsk_umlaut")
+            .expect("tsk_umlaut exists");
+        let before_attachments = attachment_rows(&data);
+        let before_blobs = blob_rows(&data);
+
+        // Preflight rejects non-ASCII Unicode case collision (not ASCII NOCASE).
+        let mut preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let preflight_result = preflight
+            .check_attachment_names(
+                vec!["äpfel.png".into()],
+                Box::new(|_| Ok(Some("tsk_umlaut".into()))),
+            )
+            .await
+            .expect("settle non-ASCII preflight conflict");
+        assert_attachment_conflict(&preflight_result, "Attachment already exists: äpfel.png");
+        drop(preflight);
+
+        // Final write rejects non-ASCII Unicode case collision and rolls back.
+        let scope =
+            RequestScope::of(&owner(), "synthetic-non-ascii-conflict").expect("valid key scope");
+        let key = scope.clone();
+        let body = "9".repeat(64);
+        let hash = body.clone();
+        let files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("before.bin".into(), b"before umlaut collision".as_slice())),
+                    Ok(("äpfel.png".into(), b"lowercase umlaut collision".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish non-ASCII colliding batch");
+        let mut write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let final_result = write
+            .attempt_attached(
+                files,
+                Box::new(move |unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_umlaut")?
+                        .expect("tsk_umlaut exists");
+                    unit.update(
+                        attached_task("tsk_umlaut", &["before.bin", "äpfel.png"]),
+                        row.revision,
+                    )?;
+                    unit.store_request_key(&key, "task.update_fields", &hash, "null", 0)?;
+                    Ok(Some("tsk_umlaut".into()))
+                }),
+            )
+            .await
+            .expect("settle non-ASCII final conflict");
+        assert_attachment_conflict(&final_result, "Attachment already exists: äpfel.png");
+        drop(write);
+
+        // Incoming non-ASCII case duplicate is rejected on both callers.
+        let mut dup_preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let dup_pre = dup_preflight
+            .check_attachment_names(
+                vec!["Übung.png".into(), "übung.png".into()],
+                Box::new(|_| Ok(Some("tsk_umlaut".into()))),
+            )
+            .await
+            .expect("settle incoming non-ASCII preflight duplicate");
+        assert_attachment_conflict(&dup_pre, "Duplicate attachment name: übung.png");
+        drop(dup_preflight);
+
+        let dup_files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [
+                    Ok(("Übung.png".into(), b"upper u".as_slice())),
+                    Ok(("übung.png".into(), b"lower u".as_slice())),
+                ],
+                &exclusion,
+            )
+            .expect("publish incoming non-ASCII duplicate batch");
+        let mut dup_write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let dup_final = dup_write
+            .attempt_attached(
+                dup_files,
+                Box::new(|unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_umlaut")?
+                        .expect("tsk_umlaut exists");
+                    unit.update(
+                        attached_task("tsk_umlaut", &["Übung.png", "übung.png"]),
+                        row.revision,
+                    )?;
+                    Ok(Some("tsk_umlaut".into()))
+                }),
+            )
+            .await
+            .expect("settle incoming non-ASCII final duplicate");
+        assert_attachment_conflict(&dup_final, "Duplicate attachment name: übung.png");
+        drop(dup_write);
+
+        let after_task = storage
+            .read(owner())
+            .await
+            .expect("snapshot after non-ASCII rollbacks")
+            .get(EntityKind::Task, "tsk_umlaut")
+            .await
+            .expect("load tsk_umlaut after rollback")
+            .expect("tsk_umlaut survived");
+        assert_eq!(after_task.entity, before_task.entity);
+        assert_eq!(after_task.revision, before_task.revision);
+        assert_eq!(attachment_rows(&data), before_attachments);
+        assert_eq!(blob_rows(&data), before_blobs);
+        assert_eq!(request_key_count(&data), 0);
+        storage
+            .transaction(owner(), store::Lane::Entities, move |unit| {
+                assert_eq!(
+                    unit.check_request_key(&scope, "task.update_fields", &body, 0)?,
+                    KeyCheck::New
+                );
+                Ok(())
+            })
+            .await
+            .expect("verify non-ASCII rolled-back key is absent");
+
+        // Same lowercase umlaut name on another task is accepted.
+        let other_bytes = b"other task umlaut attachment";
+        storage
+            .transaction(owner(), store::Lane::Entities, |unit| {
+                unit.create(attached_task("tsk_other_umlaut", &[]))?;
+                Ok(())
+            })
+            .await
+            .expect("seed tsk_other_umlaut");
+        let mut other_preflight = storage.retained_write(owner(), store::Lane::Entities, None);
+        let other_pre = other_preflight
+            .check_attachment_names(
+                vec!["äpfel.png".into()],
+                Box::new(|_| Ok(Some("tsk_other_umlaut".into()))),
+            )
+            .await
+            .expect("settle other task non-ASCII preflight");
+        assert_eq!(other_pre.outcome, WriteOutcome::Committed);
+        other_pre
+            .result
+            .expect("other task non-ASCII preflight succeeds");
+        drop(other_preflight);
+
+        let other_files = storage
+            .publish_ordinary_attachments(
+                owner(),
+                [Ok(("äpfel.png".into(), other_bytes.as_slice()))],
+                &exclusion,
+            )
+            .expect("publish other task non-ASCII attachment");
+        let mut other_write = storage.retained_write(owner(), store::Lane::Entities, None);
+        let other_final = other_write
+            .attempt_attached(
+                other_files,
+                Box::new(|unit| {
+                    let row = unit
+                        .get(EntityKind::Task, "tsk_other_umlaut")?
+                        .expect("tsk_other_umlaut exists");
+                    unit.update(
+                        attached_task("tsk_other_umlaut", &["äpfel.png"]),
+                        row.revision,
+                    )?;
+                    Ok(Some("tsk_other_umlaut".into()))
+                }),
+            )
+            .await
+            .expect("settle other task non-ASCII write");
+        assert_eq!(other_final.outcome, WriteOutcome::Committed);
+        other_final
+            .result
+            .expect("other task non-ASCII write commits");
+        drop(other_write);
+
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_umlaut", "Äpfel.png")
+                .await
+                .expect("read preserved capital umlaut attachment")
+                .0,
+            AttachmentRead::Found(original.to_vec())
+        );
+        assert_eq!(
+            storage
+                .read_attachment(owner(), "tsk_other_umlaut", "äpfel.png")
+                .await
+                .expect("read other task lowercase umlaut attachment")
+                .0,
+            AttachmentRead::Found(other_bytes.to_vec())
+        );
         storage.close().await.expect("close invented storage");
     }
 
