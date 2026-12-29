@@ -214,10 +214,16 @@ pub(in crate::sqlite) fn submit_covered_blob_delete(
     let objects = writer.object_lock();
     let disk = storage.blob_maintenance_disk();
     let settle_caller = caller.clone();
+    #[cfg(any(test, feature = "test-support"))]
+    let observe = storage.blob_replay_observer();
     writer.submit_blob_replay(
         BlobDeleteOutcome::Deferred,
         move |tx| settle_pending(tx, &settle_caller, intent),
         move |tx, settled| {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observe) = observe {
+                observe(super::test_support::BlobReplayPoint::Settling(intent));
+            }
             perform(
                 tx,
                 &disk,

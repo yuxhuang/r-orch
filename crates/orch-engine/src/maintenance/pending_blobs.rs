@@ -68,6 +68,12 @@ pub struct PendingWalk {
     pub incomplete: bool,
 }
 
+impl PendingWalk {
+    fn needs_retry(&self) -> bool {
+        self.incomplete || self.deferred != 0 || self.unconfirmed != 0
+    }
+}
+
 /// Pending deletions share the sweep's ordinary slot and timer. A retry
 /// never starts a second sweep or consumes the saved daily deadline.
 pub(crate) struct WithPendingBlobs<'a> {
@@ -116,7 +122,7 @@ impl<'a> WithPendingBlobs<'a> {
             Stage::Startup { sweep_due } => {
                 let report =
                     at_startup(self.pages, self.clock, self.caller.clone(), self.stop).await;
-                if report.incomplete || report.deferred != 0 {
+                if report.needs_retry() {
                     return self.retry();
                 }
                 self.set_stage(Stage::Sweep);
@@ -140,7 +146,7 @@ impl<'a> WithPendingBlobs<'a> {
             Stage::AfterSweep { next_due_at } => next_due_at,
         };
         let report = after_sweep(self.pages, self.clock, self.caller.clone(), self.stop).await;
-        if report.incomplete || report.deferred != 0 {
+        if report.needs_retry() {
             return self.retry();
         }
         self.set_stage(Stage::Save { next_due_at });
@@ -250,7 +256,7 @@ async fn walk(
 }
 
 /// Adds every page to `done`. A stop is asked before the sample and before each
-/// page; a page that has begun finishes.
+/// page; the storage binding can stop a page before its next submission.
 async fn through_the_sample(
     done: &mut PendingWalk,
     pages: &dyn PendingBlobPages,

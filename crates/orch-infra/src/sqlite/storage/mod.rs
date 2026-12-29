@@ -603,6 +603,8 @@ struct Owner {
     #[cfg(any(test, feature = "test-support"))]
     expiry_observer: Mutex<Option<ExpiryObserver>>,
     #[cfg(any(test, feature = "test-support"))]
+    blob_replay_observer: Mutex<Option<super::test_support::BlobReplayObserver>>,
+    #[cfg(any(test, feature = "test-support"))]
     close_hook: Option<Arc<super::test_support::StorageCloseHook>>,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
@@ -1041,6 +1043,8 @@ impl SqliteStorage {
                     before_facts: Mutex::new(None),
                     #[cfg(any(test, feature = "test-support"))]
                     expiry_observer: Mutex::new(None),
+                    #[cfg(any(test, feature = "test-support"))]
+                    blob_replay_observer: Mutex::new(None),
                     #[cfg(any(test, feature = "test-support"))]
                     close_hook,
                     #[cfg(test)]

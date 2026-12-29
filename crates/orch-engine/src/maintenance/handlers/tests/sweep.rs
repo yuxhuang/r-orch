@@ -419,6 +419,15 @@ async fn the_sweep_owner_retries_replay_without_restarting_the_round() {
             ..PendingPage::default()
         },
         PendingPage {
+            unconfirmed: 1,
+            next: Some(16),
+            ..PendingPage::default()
+        },
+        PendingPage {
+            settled: 1,
+            ..PendingPage::default()
+        },
+        PendingPage {
             settled: 1,
             ..PendingPage::default()
         },
@@ -452,16 +461,36 @@ async fn the_sweep_owner_retries_replay_without_restarting_the_round() {
     assert_eq!(
         jobs.run(JOB)
             .await
+            .expect("retry with one unconfirmed deletion"),
+        retry(saved + 2 * RETRY)
+    );
+    assert_eq!(f.sweeper.took(), []);
+    assert!(
+        lock(&f.inner.0).is_empty(),
+        "the daily deadline was not saved"
+    );
+    assert_eq!(
+        *lock(&deletions.calls),
+        [(0, 0), (0, 17), (0, 0), (0, 17), (16, 17)]
+    );
+
+    f.clock.0.store(saved + 2 * RETRY, Ordering::SeqCst);
+    assert_eq!(
+        jobs.run(JOB)
+            .await
             .expect("retry after the completed sweep"),
         completed(saved + DAY)
     );
     assert_eq!(f.sweeper.took(), []);
-    assert_eq!(*lock(&deletions.calls), [(0, 0), (0, 17), (0, 0), (0, 17)]);
+    assert_eq!(
+        *lock(&deletions.calls),
+        [(0, 0), (0, 17), (0, 0), (0, 17), (16, 17), (0, 0), (0, 17)]
+    );
 
     assert_eq!(
         jobs.run(JOB).await.expect("retry an unconfirmed due save"),
         completed(saved + DAY)
     );
     assert_eq!(f.sweeper.took(), []);
-    assert_eq!(lock(&deletions.calls).len(), 4);
+    assert_eq!(lock(&deletions.calls).len(), 7);
 }
