@@ -12,7 +12,7 @@ use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
 use serde_json::Value;
 
-use super::{AdmittedChange, controls, settings};
+use super::{AdmittedChange, controls, documents, settings};
 use crate::ops::authorization::refusal;
 use crate::ops::peripheral::normalize_addr;
 use crate::ops::peripheral_reply::encode;
@@ -30,21 +30,21 @@ impl AdmittedChange {
         let Request::RemoteListen(args) = &self.request.req else {
             return Err(refuse("this operation does not set the listen preference"));
         };
-        let args = args.clone();
+        documents::check_live(&self.cancelled)?;
+        let value = if args.enabled {
+            let address = args
+                .addr
+                .as_ref()
+                .map_or("127.0.0.1:7690", |value| value.as_str())
+                .parse::<std::net::SocketAddr>()
+                .map_err(|_| refuse("Listen address must be an IP address and port"))?;
+            Value::String(address.to_string())
+        } else if args.addr.is_some() {
+            return Err(refuse("remote listen off does not accept an address"));
+        } else {
+            Value::Null
+        };
         settings::run_setting_edit(self, write, move |unit| {
-            let value = if args.enabled {
-                let address = args
-                    .addr
-                    .as_ref()
-                    .map_or("127.0.0.1:7690", |value| value.as_str())
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|_| refuse("Listen address must be an IP address and port"))?;
-                Value::String(address.to_string())
-            } else if args.addr.is_some() {
-                return Err(refuse("remote listen off does not accept an address").into());
-            } else {
-                Value::Null
-            };
             settings::write_typed_leaf(unit, "peer.listen", &value)?;
             Ok("null".to_owned())
         })
