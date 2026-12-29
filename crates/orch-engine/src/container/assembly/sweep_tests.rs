@@ -316,11 +316,18 @@ async fn run_page(jobs: &WithSweep<'_>, sweeper: &ObservedSweep) -> Result<Ran, 
     .expect("the naming observation must settle")
 }
 
-/// The due time of a pass after any necessary naming observation.
+/// The next daily deadline of a completed round.
 async fn due(jobs: &WithSweep<'_>, sweeper: &ObservedSweep) -> i64 {
     match run_page(jobs, sweeper).await.expect("the sweep completed") {
         Ran::Completed { next_due_at } => next_due_at,
         other => panic!("the sweep did not complete: {other:?}"),
+    }
+}
+
+async fn retry_at(jobs: &WithSweep<'_>, sweeper: &ObservedSweep) -> i64 {
+    match run_page(jobs, sweeper).await.expect("the sweep will retry") {
+        Ran::Retry { next_due_at } => next_due_at,
+        other => panic!("the sweep did not request a retry: {other:?}"),
     }
 }
 
@@ -385,17 +392,17 @@ async fn a_listing_advances_one_page_a_pass() {
         jobs.run(Job::SweepBlobs)
             .await
             .expect("start the naming check"),
-        Ran::Completed { next_due_at: T0 }
+        Ran::Retry { next_due_at: T0 }
     ));
     assert!(sweeper.checking.load(Ordering::Relaxed));
     assert_eq!(rig.marks(), vec![None; 130]);
-    assert_eq!(due(&jobs, &sweeper).await, T0);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0);
     assert_eq!(rig.marks(), [vec![Some(T0); 128], vec![None; 2]].concat());
     assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
     assert_eq!(rig.marks(), vec![Some(T0); 130]);
 
     rig.at(T0 + WEEK);
-    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0 + WEEK);
     assert_eq!(rig.marks().len(), 2);
     assert_eq!(rig.pending().await.len(), 128);
     assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK + DAY);
@@ -408,7 +415,7 @@ async fn a_restart_starts_at_the_head_over_what_the_pages_committed() {
     let rig = Rig::new();
     rig.register(0..130, None);
     let sweeper = rig.sweeper();
-    assert_eq!(due(&rig.jobs(&sweeper), &sweeper).await, T0);
+    assert_eq!(retry_at(&rig.jobs(&sweeper), &sweeper).await, T0);
     let first_marks = rig.marks();
     assert_eq!(first_marks, [vec![Some(T0); 128], vec![None; 2]].concat());
     drop(sweeper);
@@ -462,16 +469,16 @@ async fn a_held_deletion_changes_nothing_keeps_the_cursor_and_is_retried() {
     let jobs = rig.jobs(&sweeper);
 
     let backup = rig.exclusion.hold();
-    assert_eq!(due(&jobs, &sweeper).await, T0 + RETRY);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0 + RETRY);
     assert_eq!(rig.marks(), vec![None; 130]);
     assert!(left.exists());
     drop(backup);
-    assert_eq!(due(&jobs, &sweeper).await, T0);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0);
     assert!(!left.exists());
 
     let backup = rig.exclusion.hold();
     rig.at(T0 + 1);
-    assert_eq!(due(&jobs, &sweeper).await, T0 + 1 + RETRY);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0 + 1 + RETRY);
     assert_eq!(rig.marks(), [vec![Some(T0); 128], vec![None; 2]].concat());
     drop(backup);
     // From the head there would be a page left, and the sweep due at once.
@@ -497,7 +504,7 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
             jobs.run(Job::SweepBlobs)
                 .await
                 .expect("start the fault case's naming check"),
-            Ran::Completed { next_due_at: T0 }
+            Ran::Retry { next_due_at: T0 }
         ));
         assert!(sweeper.checking.load(Ordering::Relaxed));
         assert_eq!(rig.marks(), vec![Some(T0 - WEEK); 2]);
@@ -516,7 +523,7 @@ async fn a_page_whose_commit_is_not_acknowledged_is_safe_to_ask_for_again() {
         assert_eq!(rig.pending().await, pending, "{fault:?}");
 
         // An unknown commit defers retirement until the storage is reopened.
-        assert_eq!(due(&jobs, &sweeper).await, T0 + RETRY, "{fault:?}");
+        assert_eq!(retry_at(&jobs, &sweeper).await, T0 + RETRY, "{fault:?}");
         assert_eq!(rig.marks(), marks, "{fault:?}");
         assert_eq!(rig.pending().await, pending, "{fault:?}");
         drop(sweeper);
@@ -628,7 +635,7 @@ async fn a_refused_intent_rolls_its_page_back_and_the_sweep_keeps_its_place() {
             [],
         )
         .expect("install the second-intent refusal");
-    assert_eq!(due(&jobs, &sweeper).await, T0);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0);
     assert_eq!(rig.marks().len(), 130);
     assert!(run_page(&jobs, &sweeper).await.is_err());
     assert_eq!(rig.marks().len(), 130);
@@ -638,7 +645,7 @@ async fn a_refused_intent_rolls_its_page_back_and_the_sweep_keeps_its_place() {
         .execute("DROP TRIGGER refuse_second", [])
         .expect("remove the second-intent refusal");
     // The foreign schema commit invalidates the check, while the cursor survives.
-    assert_eq!(due(&jobs, &sweeper).await, T0 + RETRY);
+    assert_eq!(retry_at(&jobs, &sweeper).await, T0 + RETRY);
     assert_eq!(rig.marks().len(), 130);
     assert!(rig.pending().await.is_empty());
     // From the head there would be a page left, and the sweep due at once.
