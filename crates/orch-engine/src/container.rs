@@ -28,6 +28,7 @@ pub use assembly::{
     NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown,
     NativeStop, NativeStopError, PrunePreview, PrunePreviewError, PruneSession, SnapshotWork,
     StartupReceipt, StartupSaveError, StopPart, StopReporter, TaskCancelled, preview_event_prune,
+    with_attachment_key,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 

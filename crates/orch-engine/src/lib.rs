@@ -134,7 +134,7 @@ pub use container::{
     CancelTask, NativeCompletion, NativeDispatch, NativeDispatchError, NativeJob, NativePeerOwner,
     NativeReadError, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
     NativeShutdown, NativeStop, NativeStopError, SnapshotWork, StopPart, StopReporter,
-    TaskCancelled,
+    TaskCancelled, with_attachment_key,
 };
 pub use container::{
     ContextService, Engine, EngineSeams, FullEngine, build_full, build_full_with,
