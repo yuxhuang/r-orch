@@ -175,7 +175,7 @@ pub(super) fn has_project_directory(tx: &Transaction<'_>) -> Result<bool> {
 /// This project's completion record and source file manifests. Unlike the
 /// importer's check of its own destination, another project's record is no
 /// fault here.
-pub(super) fn import(
+pub(in crate::sqlite::storage) fn import(
     tx: &Transaction<'_>,
     project: &str,
 ) -> Result<Option<(ImportComplete, Vec<LegacyFile>)>> {

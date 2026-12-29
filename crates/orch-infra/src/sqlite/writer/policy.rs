@@ -112,6 +112,9 @@ pub(in crate::sqlite) struct Episode {
     /// The writer commits this operation at `synchronous=FULL`, whatever level
     /// is configured.
     pub(in crate::sqlite) sync_commit: bool,
+    /// Refuse a retryable `SQLITE_BUSY` on `COMMIT` instead of waiting and
+    /// retrying with the same transaction and pre-commit observation.
+    pub(in crate::sqlite) no_commit_retry: bool,
 }
 impl Episode {
     pub(in crate::sqlite) fn new(state: FailureState, deadline: Option<Instant>) -> Self {
@@ -134,6 +137,7 @@ impl Episode {
             }),
             deadline,
             sync_commit: false,
+            no_commit_retry: false,
         }
     }
     /// Fail closed when settlement evidence is lost, or an admitted operation

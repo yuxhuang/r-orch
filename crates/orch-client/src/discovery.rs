@@ -4,7 +4,7 @@
     allow(dead_code, reason = "inactive until the switch to the pointer (T24)")
 )]
 mod pointer;
-pub use pointer::scan_legacy_state;
+pub use pointer::{resolve_data_dir, scan_legacy_state};
 
 use crate::{ClientError, NoDaemon};
 use nix::fcntl::{OFlag, openat};

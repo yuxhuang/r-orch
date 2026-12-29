@@ -638,7 +638,8 @@ fn execute_episode<T>(
             Err(error) => {
                 let code = RetryCode::sql(&error);
                 let error = observed(state, error.into());
-                let safe = code == Some(RetryCode::Busy)
+                let safe = !episode.no_commit_retry
+                    && code == Some(RetryCode::Busy)
                     && !transaction.is_autocommit()
                     && !gate.rolled_back.load(Ordering::SeqCst);
                 if safe {

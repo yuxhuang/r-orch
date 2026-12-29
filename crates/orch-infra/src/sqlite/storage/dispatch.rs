@@ -11,6 +11,8 @@ use crate::sqlite::{RetryCode, WriteOutcome};
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::sync::OnceLock;
 
+mod accept_legacy;
+
 const KEY: &str = "dispatch";
 const REASON_KEY: &str = "dispatch-reason";
 

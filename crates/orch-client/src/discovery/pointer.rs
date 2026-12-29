@@ -325,6 +325,18 @@ fn parse_pointer(bytes: &[u8]) -> Option<String> {
 
 mod record;
 
+/// Resolve the data directory of an already selected project (R33, R107).
+/// Takes explicit inputs so callers and tests need no process-global settings.
+pub fn resolve_data_dir(
+    data_dir: Option<&Path>,
+    data_home: &Path,
+    id: &str,
+) -> Result<PathBuf, ClientError> {
+    record::locate(data_dir, data_home, id)
+        .map(|location| location.data)
+        .map_err(|error| ClientError::InvalidArguments(error.to_string()))
+}
+
 #[cfg(test)]
 mod tests;
 
