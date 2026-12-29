@@ -17,6 +17,7 @@ use orch_core::store::{Caller, Principal, StoreError};
 use orch_domain::doctor::{CheckStatus as ProbeStatus, DoctorReport as ProbeReport};
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::error::ErrorBody;
 use orch_proto::ops::args::DispatchSetArgs;
 use orch_proto::ops::results::{
@@ -44,6 +45,8 @@ type Measurement = Pin<Box<dyn Future<Output = Result<FilesystemSpace, StoreErro
 
 /// What composition owns and the host only asks for.
 pub(crate) struct HostFacts {
+    /// Registry snapshots rooted at the project the joined front serves.
+    pub(crate) remote_files: FileRemoteStore,
     /// The daemon as it was composed. The session counts are overlaid.
     pub(crate) status: DaemonStatus,
     pub(crate) global_config: Arc<dyn GlobalConfigStore>,
@@ -78,6 +81,10 @@ impl JoinedHost {
 }
 
 impl Host for JoinedHost {
+    fn remote_files(&self) -> FileRemoteStore {
+        self.facts.remote_files.clone()
+    }
+
     fn process(&self) -> DaemonProcess {
         DaemonProcess {
             pid: self.facts.status.pid,
@@ -231,4 +238,4 @@ mod stop;
 mod switch;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

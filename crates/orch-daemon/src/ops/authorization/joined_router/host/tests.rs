@@ -37,7 +37,7 @@ impl JoinedSessions for Front<Refusing, JoinedHost> {
 
 /// What a probe run that never ends has seen.
 #[derive(Default)]
-pub(super) struct Stall {
+pub(in crate::ops::authorization::joined_router) struct Stall {
     started: AtomicBool,
     dropped: AtomicBool,
 }
@@ -64,6 +64,7 @@ fn stalled_probes(stall: Arc<Stall>) -> Box<dyn Fn() -> ProbeRun + Send + Sync> 
 fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>) -> HostFacts {
     let path = |text: &str| WirePath::new(text).expect("an invented path");
     HostFacts {
+        remote_files: FileRemoteStore::new(orch_infra::storage::Paths::new(root)),
         status: DaemonStatus {
             pid: 4242,
             project_root: path("/invented"),
@@ -105,7 +106,7 @@ pub(super) struct Daemon {
     stall: Arc<Stall>,
 }
 
-pub(super) fn front(
+pub(in crate::ops::authorization::joined_router) fn front(
     root: &std::path::Path,
     runtime: Refusing,
 ) -> (Front<Refusing, JoinedHost>, Arc<Stall>) {

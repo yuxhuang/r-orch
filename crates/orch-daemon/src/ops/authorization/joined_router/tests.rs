@@ -28,7 +28,7 @@ pub(super) fn decoded(line: &str) -> RequestFrame3 {
     RequestFrame3::decode(line.as_bytes()).expect("literal fixture request decodes")
 }
 
-fn owner(connection: &OpContext, project: &str) -> Authenticated {
+pub(super) fn owner(connection: &OpContext, project: &str) -> Authenticated {
     Authenticated {
         session_id: connection.session_id,
         caller: Caller {
@@ -250,9 +250,8 @@ pub(super) struct Refusing {
     /// The failure a read answers with, when it is not a refusal to start: an
     /// answer lost after the runtime admitted the work.
     failure: Option<fn() -> NativeReadError>,
-    /// An invented database. With one, the bootstrap snapshot and the saved
-    /// switch are answered, so that the router reaches the host preferences.
-    storage: Option<Arc<SqliteStorage>>,
+    /// An invented database for successful snapshot reads and the saved switch.
+    pub(super) storage: Option<Arc<SqliteStorage>>,
     staging: Arc<StagingChanges>,
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
@@ -291,6 +290,27 @@ impl Refusing {
             .map_or(NativeReadError::Stopping, |failure| failure());
         std::future::ready(Err(error))
     }
+    fn snapshot<T, W>(
+        &self,
+        seam: &'static str,
+        caller: Caller,
+        work: W,
+    ) -> Pin<Box<dyn Future<Output = Result<T, NativeReadError>> + Send>>
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
+    {
+        match self.storage.clone() {
+            Some(storage) => {
+                self.note(seam);
+                Box::pin(async move {
+                    let snapshot = storage.read(caller).await?;
+                    Ok(work(snapshot.as_ref()).await)
+                })
+            }
+            None => Box::pin(self.refuse(seam)),
+        }
+    }
 }
 
 fn never<T>(what: &str) -> T {
@@ -300,14 +320,14 @@ fn never<T>(what: &str) -> T {
 impl Runtime for Refusing {
     fn read<T, W>(
         &self,
-        _caller: Caller,
-        _work: W,
+        caller: Caller,
+        work: W,
     ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
     where
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
     {
-        self.refuse("read")
+        self.snapshot("read", caller, work)
     }
 
     fn read_retired<T, W>(
@@ -319,18 +339,7 @@ impl Runtime for Refusing {
         T: Send + 'static,
         W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
     {
-        let answer: Pin<Box<dyn Future<Output = Result<T, NativeReadError>> + Send>> =
-            match self.storage.clone() {
-                Some(storage) => {
-                    self.note("read_retired");
-                    Box::pin(async move {
-                        let snapshot = storage.read(caller).await?;
-                        Ok(work(snapshot.as_ref()).await)
-                    })
-                }
-                None => Box::pin(self.refuse("read_retired")),
-            };
-        answer
+        self.snapshot("read_retired", caller, work)
     }
 
     fn read_active<T, W>(
@@ -516,6 +525,10 @@ impl Runtime for Refusing {
 }
 
 impl Host for Refusing {
+    fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore {
+        never("remote_files")
+    }
+
     fn process(&self) -> DaemonProcess {
         DaemonProcess {
             pid: 4242,
@@ -689,6 +702,7 @@ async fn joined_router_reads_bootstrap_through_the_retirement_answer_and_stops_a
 async fn joined_router_answers_not_executed_for_each_read_a_stopping_runtime_refuses() {
     for (operation, seam) in [
         ("task.list", "read"),
+        ("remote.status", "read"),
         ("team.list", "team_page"),
         ("ui.bootstrap", "read_retired"),
     ] {
@@ -732,6 +746,7 @@ async fn joined_router_answers_not_executed_for_a_read_that_failed_after_admissi
     for (failure, code, hint) in cases {
         for (operation, seam) in [
             ("task.list", "read"),
+            ("remote.status", "read"),
             ("team.list", "team_page"),
             ("ui.bootstrap", "read_retired"),
         ] {
@@ -869,7 +884,7 @@ const READS: &[(&str, &str, Route)] = &[
 /// Exhaustive, so that a new route must say how it fails.
 fn seams(route: Route) -> &'static [&'static str] {
     match route {
-        Route::Read | Route::PeerAgentRead => &["read"],
+        Route::Read | Route::PeerAgentRead | Route::RemoteStatus => &["read"],
         Route::TeamPage => &["team_page"],
         Route::Events => &["events"],
         Route::Attachment => &["attachment"],
@@ -884,8 +899,7 @@ fn seams(route: Route) -> &'static [&'static str] {
         | Route::GlobalRead
         | Route::CatalogueRead
         | Route::LogsFollow
-        | Route::RegistryRead
-        | Route::RemoteStatus => &[],
+        | Route::RegistryRead => &[],
         Route::Change(_)
         | Route::Staging
         | Route::SessionControl
