@@ -77,7 +77,7 @@ fn joined_router_requires_the_authenticated_connection_and_project() {
 }
 
 #[test]
-fn joined_router_returns_not_executed_for_each_unavailable_7_7_control() {
+fn joined_router_routes_each_7_7_launch_control_for_owner_and_refuses_read_only() {
     let root = tempfile::tempdir().expect("a new invented project");
     let project = root.path().to_str().expect("the fixture path is UTF-8");
     let facts = Served {
@@ -97,17 +97,15 @@ fn joined_router_returns_not_executed_for_each_unavailable_7_7_control() {
         ("dispatch.until_terminal", "{}"),
     ] {
         let request = frame(name, args);
-        let error = admit_route(&facts, &connection, Some(&record), &request)
-            .expect_err("this launch is deferred");
-        assert_eq!(error.code, ErrorCode::General);
-        assert_eq!(error.execution, Execution::NotExecuted);
         assert_eq!(
-            error.message.as_str(),
-            format!("{name} is not available: joined launch operations are deferred to 7.7"),
+            admit_route(&facts, &connection, Some(&record), &request)
+                .expect("authenticated owner reaches the joined launch route"),
+            Route::Dispatch,
+            "{name}"
         );
 
         let error = admit_route(&facts, &read_only, Some(&readonly_owner), &request)
-            .expect_err("authorization still applies to an unavailable operation");
+            .expect_err("authorization still refuses read-only sessions");
         assert_eq!(error.code, ErrorCode::NotPermitted);
         assert_eq!(error.execution, Execution::NotExecuted);
     }
@@ -121,6 +119,24 @@ fn joined_router_returns_not_executed_for_each_unavailable_7_7_control() {
         .expect("the switch has a composed host route"),
         Route::DispatchSet,
     );
+}
+
+#[tokio::test]
+async fn joined_router_default_runtime_fails_closed_for_launch_operations() {
+    for (name, args) in [
+        ("dispatch.tick", "{}"),
+        ("dispatch.run_task", r#"{"task_id":"tsk_fake"}"#),
+        ("dispatch.run_all", "{}"),
+        ("dispatch.until_terminal", "{}"),
+    ] {
+        let refusing = Refusing::default();
+        let error = run_refused(&refusing, name, args)
+            .await
+            .expect_err("fixture default fails closed");
+        assert_eq!(error.code, ErrorCode::General, "{name}");
+        assert_eq!(error.execution, Execution::NotExecuted, "{name}");
+        assert!(refusing.calls().is_empty(), "{name}");
+    }
 }
 
 #[test]
@@ -726,6 +742,7 @@ fn a_failed_host_read_of_a_read_route_keeps_its_text_and_is_not_executed() {
     // A control or a change keeps the certainty it was given.
     for route in [
         Route::DispatchSet,
+        Route::Dispatch,
         Route::Stop,
         Route::Change(Change::Context),
     ] {
@@ -835,6 +852,7 @@ fn seams(route: Route) -> &'static [&'static str] {
         | Route::Staging
         | Route::SessionControl
         | Route::DispatchSet
+        | Route::Dispatch
         | Route::Stop => {
             unreachable!("{route:?} is not a read route")
         }

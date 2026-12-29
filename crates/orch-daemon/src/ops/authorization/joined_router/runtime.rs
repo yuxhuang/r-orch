@@ -11,7 +11,10 @@ use std::sync::atomic::AtomicU64;
 
 use orch_core::clock::Clock;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
-use orch_engine::container::{JoinedRequestHandle, OperationBoundary};
+use orch_engine::container::{
+    JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round,
+    RoundResult,
+};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
@@ -235,5 +238,21 @@ impl Runtime for HandleRuntime {
     ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static
     {
         self.handle.expire_context(caller, now)
+    }
+
+    fn open_launch(
+        &self,
+        caller: Caller,
+        kind: LaunchKind,
+    ) -> impl Future<Output = Result<LaunchTicket, LaunchError>> + Send + 'static {
+        self.handle.open_launch(caller, kind)
+    }
+
+    fn launch_round(
+        &self,
+        ticket: &LaunchTicket,
+        round: Round,
+    ) -> impl Future<Output = Result<RoundResult, LaunchError>> + Send + 'static {
+        self.handle.launch_round(ticket, round)
     }
 }

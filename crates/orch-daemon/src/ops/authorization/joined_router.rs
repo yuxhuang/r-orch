@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
-use orch_engine::container::OperationBoundary;
+use orch_engine::container::{
+    LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round, RoundResult,
+};
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
@@ -62,6 +64,7 @@ enum Route {
     Staging,
     SessionControl,
     DispatchSet,
+    Dispatch,
     Stop,
 }
 
@@ -90,6 +93,7 @@ impl Route {
                 | Route::Staging
                 | Route::SessionControl
                 | Route::DispatchSet
+                | Route::Dispatch
                 | Route::Stop
         )
     }
@@ -189,7 +193,7 @@ fn route(request: &Request) -> Result<Route, &'static str> {
         R::DispatchTick(_)
         | R::DispatchRunTask(_)
         | R::DispatchRunAll(_)
-        | R::DispatchUntilTerminal(_) => Err("joined launch operations are deferred to 7.7"),
+        | R::DispatchUntilTerminal(_) => Ok(Route::Dispatch),
 
         R::LogsFollow(_) => Err("joined log observation and disconnect are not composed"),
         R::TransferBegin(args) if args.purpose != TransferPurpose::ClipboardImage => {
@@ -375,6 +379,24 @@ pub(super) trait Runtime: Sync {
         caller: Caller,
         now: String,
     ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static;
+
+    fn open_launch(
+        &self,
+        caller: Caller,
+        kind: LaunchKind,
+    ) -> impl Future<Output = Result<LaunchTicket, LaunchError>> + Send + 'static {
+        let _ = (caller, kind);
+        std::future::ready(Err(LaunchError::NotInstalled))
+    }
+
+    fn launch_round(
+        &self,
+        ticket: &LaunchTicket,
+        round: Round,
+    ) -> impl Future<Output = Result<RoundResult, LaunchError>> + Send + 'static {
+        let _ = (ticket, round);
+        std::future::ready(Err(LaunchError::NotInstalled))
+    }
 }
 
 /// One disk measurement in progress.
@@ -685,6 +707,16 @@ impl<'a> Call<'a> {
                         || request.req.name().to_owned(),
                     )
                 }
+                Route::Dispatch => {
+                    let result = Box::pin(joined_dispatch::run(
+                        ctx,
+                        &self.authenticated.caller,
+                        &request.req,
+                        runtime,
+                    ))
+                    .await?;
+                    result.reply(request.id, self.boundary.current_commit_seq())
+                }
                 Route::Stop => {
                     let body = crate::ops::encode(host.stop().await?)?;
                     ReadReply::new(
@@ -839,6 +871,8 @@ impl<'a> Call<'a> {
 }
 
 mod host;
+#[path = "joined_dispatch.rs"]
+mod joined_dispatch;
 mod requests;
 mod runtime;
 
