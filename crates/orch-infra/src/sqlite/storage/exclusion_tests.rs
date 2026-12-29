@@ -7,7 +7,7 @@ use crate::sqlite::{
     BlobDeleteOutcome, ConnectionRole, DeletionExclusion, Lane, SqliteError, Synchronous,
     WriteOutcome,
     backup::{PROBE, Phase},
-    blob_delete::{NAMING_ROWS, submit_blob_delete_for_test},
+    blob_delete::submit_blob_delete_for_test,
     connection::verify::IntegrityMode,
     intents::Intents,
     open_connection, submit_blob_delete, test_support, verify,
@@ -171,8 +171,7 @@ impl Fixture {
     }
 
     fn perform(&self, intent: u64) -> BlobDeleteOutcome {
-        submit_blob_delete(&self.storage, caller(), intent, NOW)
-            .expect("the storage admits its performer")
+        self.submit_delete(Arc::new(self.disk()), intent)
             .wait()
             .expect("the performer settles")
     }
@@ -719,12 +718,13 @@ async fn f15_intent_replay_checks_live_state() {
     });
     assert_eq!(f.perform(intent), BlobDeleteOutcome::Deleted);
 
-    // More rows or bytes than one check may read: nothing is judged, and the file and the intent
-    // stay. Both are collected once the check fits again.
-    let unjudged = b"invented object behind a check over its budget";
-    let hash = f.disk().put(unjudged).expect("put");
-    let intent = f.intent(hash);
-    for (rows, payload_bytes) in [(NAMING_ROWS + 1, 0), (65, 1024 * 1024)] {
+    // Both stores exceed the previous check's budgets.
+    for (rows, payload_bytes) in [(100_001, 0), (65, 1024 * 1024)] {
+        let hash = f
+            .disk()
+            .put(format!("invented object {rows}").as_bytes())
+            .expect("put");
+        let intent = f.intent(hash);
         f.write(move |tx| {
             tx.execute(
                 "INSERT INTO run_events
@@ -734,15 +734,14 @@ async fn f15_intent_replay_checks_live_state() {
             )?;
             Ok(())
         });
-        assert_eq!(f.perform(intent), BlobDeleteOutcome::Deferred);
-        assert!(!f.done(intent));
-        assert!(f.object(&hash).exists());
+        assert_eq!(f.perform(intent), BlobDeleteOutcome::Deleted);
+        assert!(f.done(intent));
+        assert!(!f.object(&hash).exists());
         f.write(|tx| {
             tx.execute("DELETE FROM run_events", [])?;
             Ok(())
         });
     }
-    assert_eq!(f.perform(intent), BlobDeleteOutcome::Deleted);
 
     // Something else under the object's name is not the object: it stays, and so does the intent.
     let replaced = b"invented replaced object";
@@ -789,9 +788,16 @@ async fn f15_retirement_and_replay_require_durability_before_unlink() {
     const BYTES: &[u8] = b"invented retirement";
 
     async fn retire(f: &Fixture) -> store::Result<BlobRetirement> {
-        f.storage
-            .retire_blob_page(caller(), DeletionExclusion::default(), None, NOW + GRACE)
-            .await
+        loop {
+            let result = f
+                .storage
+                .retire_blob_page(caller(), DeletionExclusion::default(), None, NOW + GRACE)
+                .await?;
+            if result != BlobRetirement::Checking {
+                return Ok(result);
+            }
+            tokio::task::yield_now().await;
+        }
     }
 
     fn seed(f: &Fixture) -> BlobHash {
@@ -933,7 +939,8 @@ async fn f15_removal_requires_the_current_locked_object_tree() {
     let f = Fixture::new(StorageOptions::default());
     let foreign = Fixture::new(StorageOptions::default());
     let bytes = b"same invented bytes in both directories";
-    let hash = f.disk().put(bytes).expect("publish locally");
+    let local = Arc::new(f.disk());
+    let hash = local.put(bytes).expect("publish locally");
     foreign.disk().put(bytes).expect("publish in other store");
     let intent = f.intent(hash);
 
@@ -949,7 +956,12 @@ async fn f15_removal_requires_the_current_locked_object_tree() {
     let original = blobs.with_file_name("original-blobs");
     fs::rename(&blobs, &original).expect("move the original tree aside");
     let check = || {
-        assert_eq!(f.perform(intent), BlobDeleteOutcome::Deferred);
+        assert_eq!(
+            f.submit_delete(Arc::clone(&local), intent)
+                .wait()
+                .expect("check the captured tree"),
+            BlobDeleteOutcome::Deferred
+        );
         assert!(!f.done(intent));
     };
     check();
@@ -975,7 +987,12 @@ async fn f15_removal_requires_the_current_locked_object_tree() {
     fs::rename(&tree, blobs.join("replacement-sha256")).expect("park replacement leaf");
     fs::rename(&moved_tree, &tree).expect("restore the original leaf");
 
-    assert_eq!(f.perform(intent), BlobDeleteOutcome::Deleted);
+    assert_eq!(
+        f.submit_delete(local, intent)
+            .wait()
+            .expect("check the restored tree"),
+        BlobDeleteOutcome::Deleted
+    );
     assert!(f.done(intent));
     assert!(!f.object(&hash).exists());
     assert_eq!(
@@ -1061,11 +1078,19 @@ async fn f15_intent_endpoints_bound_retirement_and_replay() {
         Ok(())
     });
     steps.store(0, Ordering::Relaxed);
-    assert_eq!(
-        f.storage
+    let page = loop {
+        let page = f
+            .storage
             .retire_blob_page(caller(), DeletionExclusion::default(), None, NOW + GRACE)
             .await
-            .expect("retire amid a large mixed history"),
+            .expect("retire amid a large mixed history");
+        if page != BlobRetirement::Checking {
+            break page;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(
+        page,
         BlobRetirement::Page {
             retired: 1,
             next: None
@@ -1099,6 +1124,28 @@ async fn f15_queued_replay_releases_client_lifetime_and_drains_with_root_locked(
     } = f;
     drop(data);
     let writer = storage.owner.writer.clone();
+    let ends = writer
+        .begin_blob_names(None)
+        .expect("admit the naming start")
+        .wait()
+        .expect("settle the naming start")
+        .expect("ends below the ceiling");
+    let check = storage
+        .read_settled(caller(), move |view| {
+            use super::super::blob_delete::names::{Candidate, Check};
+            let mut check = Check::new(
+                ends,
+                Arc::new(vec![Candidate {
+                    id: intent as i64,
+                    hash,
+                }]),
+            )
+            .expect("allocate the deletion observation");
+            check.read(view.tx)?;
+            Ok(Arc::new(check))
+        })
+        .await
+        .expect("observe the pending hash before queueing");
     let pause = Pause::default();
     let (entered, release) = pause.arm();
     let held = writer
@@ -1108,7 +1155,14 @@ async fn f15_queued_replay_releases_client_lifetime_and_drains_with_root_locked(
         })
         .expect("admit the writer hold");
     reached(&entered).await;
-    let replay = submit_blob_delete(&storage, caller(), intent, NOW).expect("queue replay");
+    let replay = super::super::blob_delete::submit_covered_blob_delete(
+        &storage,
+        caller(),
+        intent,
+        NOW,
+        Some(check),
+    )
+    .expect("queue covered replay");
     drop(replay);
     drop(storage);
     assert!(matches!(

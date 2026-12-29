@@ -2,9 +2,9 @@
 //! against a consistent, cross-project registration snapshot; that answer is advisory. Each
 //! candidate is then verified under shared custody and checked again in the writer unit that
 //! registers it. Nothing here unlinks a file or counts its seven unnamed days.
-use super::{BlobHash, ObjectLock, Result, SqliteError, live, naming_is_bounded};
+use super::{BlobHash, ObjectLock, Result, SqliteError, names};
 use crate::blob::{BlobAdoptionOutcome, BlobError, BlobReferences, DiskBlobStore, ReferenceError};
-use crate::sqlite::{Lane, WriterHandle};
+use crate::sqlite::WriterHandle;
 use orch_core::store::{Caller, StoreError};
 use rusqlite::{Transaction, params};
 use std::collections::BTreeMap;
@@ -28,15 +28,23 @@ pub(in crate::sqlite) struct RegistrationCheck<'tx, 'db> {
 }
 
 impl<'tx, 'db> RegistrationCheck<'tx, 'db> {
-    pub(in crate::sqlite) fn new(snapshot: &'tx Transaction<'db>, aged: Vec<BlobHash>) -> Self {
+    pub(in crate::sqlite) fn new(
+        snapshot: &'tx Transaction<'db>,
+        aged: Vec<BlobHash>,
+        last_project: Option<String>,
+    ) -> Self {
         Self {
             snapshot,
             remaining: aged
                 .into_iter()
                 .map(|hash| (hash.to_string(), hash))
                 .collect(),
-            last_project: None,
+            last_project,
         }
+    }
+
+    pub(in crate::sqlite) fn resume(self) -> (Option<String>, Vec<BlobHash>) {
+        (self.last_project, self.remaining.into_values().collect())
     }
 
     /// Compare up to eight projects per call, with one exact-key lookup per
@@ -95,6 +103,7 @@ pub(in crate::sqlite) fn adopt(
     caller: Caller,
     hash: BlobHash,
     now_ms: i64,
+    check: Arc<names::Check>,
 ) -> Result<BlobAdoptionOutcome> {
     let objects = writer.object_lock();
     let hold = objects.hold()?;
@@ -116,13 +125,11 @@ pub(in crate::sqlite) fn adopt(
         return Ok(BlobAdoptionOutcome::Unsynced);
     }
     writer
-        .submit(
-            Lane::Maintenance,
-            Some(Instant::now() + ADMISSION),
-            move |tx| {
-                let _hold = hold;
-                register_orphan(tx, &disk, &objects, &caller, &hash, size, now_ms)
-            },
+        .submit_blob_adoption(
+            Instant::now() + ADMISSION,
+            hold,
+            BlobAdoptionOutcome::Deferred,
+            move |tx| register_orphan(tx, &disk, &objects, &caller, &hash, (size, now_ms), &check),
         )?
         .wait()
 }
@@ -134,24 +141,23 @@ fn register_orphan(
     objects: &ObjectLock,
     caller: &Caller,
     hash: &BlobHash,
-    size: i64,
-    now_ms: i64,
+    (size, now_ms): (i64, i64),
+    check: &names::Check,
 ) -> Result<BlobAdoptionOutcome> {
-    if !objects.matches(disk) || !naming_is_bounded(tx)? {
+    if !objects.matches(disk) || !check.still_valid(tx)? || names::blobs_ceiling(tx)? {
         return Ok(BlobAdoptionOutcome::Deferred);
     }
     let text = hash.to_string();
-    let registered: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256=?1)",
-        [&text],
-        |row| row.get(0),
-    )?;
-    if registered {
+    let Some(named) = check.named(hash) else {
+        return Ok(BlobAdoptionOutcome::Deferred);
+    };
+    let indexed = names::indexed(tx, std::slice::from_ref(&text), i64::MIN)?;
+    if indexed[0].registered {
         return Ok(BlobAdoptionOutcome::Registered);
     }
     // No project registers it, so a hit is a name. A registration here would hide it from
     // verify and backup.
-    if live(tx, &text)? {
+    if named || indexed[0].named {
         tracing::warn!(%hash, "rows name an object that no project registers");
         return Ok(BlobAdoptionOutcome::Named);
     }

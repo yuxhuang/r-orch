@@ -243,6 +243,48 @@ impl<'a, 'conn> Intents<'a, 'conn> {
         }
         Ok(result)
     }
+
+    /// The pending intents with IDs above `after` and not above `through`, at
+    /// most `limit` of them. Both bounds are in the query, so a row outside
+    /// them is neither read nor decoded.
+    pub(super) fn list_pending_intents_through(
+        &self,
+        after: u64,
+        through: u64,
+        limit: usize,
+        unreadable: impl FnOnce(Option<u64>),
+    ) -> Result<Vec<Intent>> {
+        self.active()?;
+        check_bound(limit)?;
+        let Ok(after) = i64::try_from(after) else {
+            return Ok(Vec::new());
+        };
+        // No stored ID is above the signed maximum.
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
+        let mut query = self.tx.prepare(
+            "SELECT id,kind,run_id,length(CAST(payload AS BLOB)),payload,created_at,done_at
+             FROM intents
+             WHERE project_id=?1 AND done_at IS NULL AND id>?2 AND id<=?3
+             ORDER BY id LIMIT ?4",
+        )?;
+        let mut rows = query.query(params![self.caller.project, after, through, limit as i64])?;
+        let mut result = Vec::new();
+        while let Some(value) = rows.next()? {
+            match row(value) {
+                Ok(intent) => result.push(intent),
+                Err(error) => {
+                    let id = value
+                        .get::<_, i64>(0)
+                        .ok()
+                        .filter(|&id| id > 0)
+                        .map(i64::unsigned_abs);
+                    unreadable(id);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 #[cfg(test)]

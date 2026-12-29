@@ -28,6 +28,8 @@ mod outbound_tests;
 mod page;
 #[cfg(test)]
 mod page_tests;
+mod pending_blobs;
+pub use pending_blobs::PendingBlobPage;
 mod ports;
 #[cfg(test)]
 mod prior_latch_tests;
@@ -583,6 +585,11 @@ struct Owner {
     publication: Arc<tokio::sync::Mutex<()>>,
     /// The one export at a time and its stop (see `export::Exports`).
     exports: export::Exports,
+    retirement: tokio::sync::Mutex<Option<sweep::RetireWindow>>,
+    #[cfg(test)]
+    refuse_blob_naming_index: AtomicBool,
+    blob_adoption: tokio::sync::Mutex<Option<sweep::AdoptWindow>>,
+    blob_deletion: tokio::sync::Mutex<Option<pending_blobs::DeletionWindow>>,
     /// Set by the first retained event producer and never cleared.
     producer: AtomicBool,
     /// Set by `fail_next_read`; the next snapshot takes it and is refused.
@@ -1008,6 +1015,11 @@ impl SqliteStorage {
                     thread: Mutex::new(Some(thread)),
                     publication: Arc::default(),
                     exports: Default::default(),
+                    retirement: Default::default(),
+                    #[cfg(test)]
+                    refuse_blob_naming_index: Default::default(),
+                    blob_adoption: Default::default(),
+                    blob_deletion: Default::default(),
                     producer: AtomicBool::new(false),
                     #[cfg(any(test, feature = "test-support"))]
                     read_fault: AtomicBool::new(false),

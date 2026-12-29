@@ -401,6 +401,25 @@ impl<'a> RetryReader<'a> {
         }
     }
 
+    /// Validate the retry at this position in the naming walk's own snapshot.
+    pub(in crate::sqlite) fn check_copy_row(conn: &Connection, id: i64) -> Result<()> {
+        let ceiling = text::MAX_STORED_BYTES as i64;
+        #[cfg(test)]
+        copy_read_fault(false)?;
+        let (row, project) = conn
+            .prepare_cached(
+                "SELECT CASE WHEN octet_length(task_id)<=?2 THEN task_id END,
+                    attempt,due_at,octet_length(error),
+                    CASE WHEN octet_length(error)<=?2 THEN error END,project_id
+             FROM retry_queue WHERE rowid=?1",
+            )?
+            .query_row(params![id, ceiling], |row| {
+                Ok((raw(row)?, row.get::<_, String>(5)?))
+            })?;
+        Self::check_row_on(conn, &project, crate::blob::MAX_BLOB_BYTES, &row, || Ok(()))?;
+        Ok(())
+    }
+
     /// Fail at the first damaged row in the already-bound project's snapshot.
     /// Cursor failures escape before a row can supply a task diagnostic.
     pub(in crate::sqlite) fn check_copy_complete(conn: &Connection, project: &str) -> Result<()> {

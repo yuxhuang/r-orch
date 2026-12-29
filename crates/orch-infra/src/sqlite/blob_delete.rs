@@ -41,6 +41,7 @@
 )]
 pub(super) mod sweep;
 
+pub(super) mod names;
 pub(super) mod orphans;
 
 use std::io;
@@ -50,12 +51,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use nix::fcntl::{Flock, FlockArg};
 use orch_core::store::intents::{FinishOutcome, Intent, IntentPayload};
 use orch_core::store::{Caller, StoreError};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 
 #[cfg(test)]
 use super::WriterHandle;
 use super::intents::Intents;
-use super::retry_message::RetryReader;
 use super::{Result, SqliteError, SqliteStorage, WriteReceipt};
 use crate::blob::{BlobError, BlobHash, DiskBlobStore};
 use crate::data_dir::DataDir;
@@ -63,24 +63,20 @@ use crate::data_dir::confined::{ConfinedDir, ConfinedError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobDeleteOutcome {
+    /// Foreign writes or a saturated rowid invalidated its naming window.
+    NamingInvalid,
     /// The file was unlinked and the intent finished.
     Deleted,
     /// No file, registration or name; the intent is finished.
     Absent,
     /// A project registers or names the hash: the file is kept and the obsolete intent finished.
     Retained,
-    /// Custody or durability could not be established, or the naming check is over budget.
+    /// Custody or durability could not be established, or the naming check is incomplete.
     /// Nothing changed and the intent stays pending.
     Deferred,
     /// Finished before, or since deleted by retention: nothing is looked at or changed.
     AlreadyDone,
 }
-
-/// The rows that one final naming check reads at most, over every table that registers or names
-/// an object.
-pub(in crate::sqlite) const NAMING_ROWS: i64 = 100_000;
-/// The bytes of event payloads and retry documents that one final naming check parses at most.
-const NAMING_BYTES: i64 = 64 * 1024 * 1024;
 
 /// Counts what forbids unlinking, a running backup above all (R60). Its clones share the count;
 /// the daemon hands one to the performer and to every holder.
@@ -204,6 +200,16 @@ pub fn submit_blob_delete(
     intent: u64,
     now_ms: i64,
 ) -> Result<WriteReceipt<BlobDeleteOutcome>> {
+    submit_covered_blob_delete(storage, caller, intent, now_ms, None)
+}
+
+pub(in crate::sqlite) fn submit_covered_blob_delete(
+    storage: &SqliteStorage,
+    caller: Caller,
+    intent: u64,
+    now_ms: i64,
+    check: Option<Arc<names::Check>>,
+) -> Result<WriteReceipt<BlobDeleteOutcome>> {
     let writer = storage.blob_maintenance_writer();
     let objects = writer.object_lock();
     let disk = storage.blob_maintenance_disk();
@@ -218,7 +224,7 @@ pub fn submit_blob_delete(
                 &objects,
                 &caller,
                 (intent, now_ms),
-                settled,
+                (settled, check.as_deref()),
                 #[cfg(test)]
                 None,
             )
@@ -247,7 +253,7 @@ pub(super) fn submit_blob_delete_for_test(
                 &objects,
                 &caller,
                 (intent, now_ms),
-                settled,
+                (settled, None),
                 Some(&exclusion),
             )
         },
@@ -286,7 +292,7 @@ fn perform(
     objects: &ObjectLock,
     caller: &Caller,
     (intent, now_ms): (u64, i64),
-    settled: Option<Intent>,
+    (settled, check): (Option<Intent>, Option<&names::Check>),
     #[cfg(test)] exclusion: Option<&DeletionExclusion>,
 ) -> Result<BlobDeleteOutcome> {
     let mut intents = Intents::new(tx, caller);
@@ -306,20 +312,55 @@ fn perform(
     }
     let attempt = objects.unless_held(|| {
         let mut remove = || -> Result<BlobDeleteOutcome> {
-            if !objects.matches(disk) || !naming_is_bounded(tx)? {
+            if !objects.matches(disk) {
                 return Ok(BlobDeleteOutcome::Deferred);
             }
+            let digest: BlobHash = hash
+                .parse()
+                .map_err(|e| SqliteError::EntityPublication(BlobError::InvalidHash(e)))?;
+            #[cfg(test)]
+            let synthetic;
+            #[cfg(test)]
+            let check = if exclusion.is_some() && check.is_none() {
+                let Some(ends) = names::Ends::sample(tx)? else {
+                    return Ok(BlobDeleteOutcome::Deferred);
+                };
+                let Some(mut test_check) = names::Check::new(
+                    ends,
+                    Arc::new(vec![names::Candidate {
+                        id: intent as i64,
+                        hash: digest,
+                    }]),
+                ) else {
+                    return Ok(BlobDeleteOutcome::Deferred);
+                };
+                test_check.read(tx)?;
+                synthetic = test_check;
+                Some(&synthetic)
+            } else {
+                check
+            };
+            let Some(check) = check else {
+                return Ok(BlobDeleteOutcome::Deferred);
+            };
+            if !check.still_valid(tx)? || names::blobs_ceiling(tx)? {
+                return Ok(BlobDeleteOutcome::NamingInvalid);
+            }
+            let Some(named) = check.named(&digest) else {
+                return Ok(BlobDeleteOutcome::Deferred);
+            };
             // The writer reservation and both exclusion guards span naming and unlink.
-            let outcome = if live(tx, hash)? {
+            let indexed = names::indexed(tx, std::slice::from_ref(hash), i64::MIN)?;
+            let outcome = if named || indexed[0].registered || indexed[0].named {
                 BlobDeleteOutcome::Retained
             } else {
-                let hash = hash
-                    .parse()
-                    .map_err(|e| SqliteError::EntityPublication(BlobError::InvalidHash(e)))?;
                 if !objects.matches(disk) {
                     return Ok(BlobDeleteOutcome::Deferred);
                 }
-                if disk.remove(&hash).map_err(SqliteError::EntityPublication)? {
+                if disk
+                    .remove(&digest)
+                    .map_err(SqliteError::EntityPublication)?
+                {
                     BlobDeleteOutcome::Deleted
                 } else {
                     BlobDeleteOutcome::Absent
@@ -337,92 +378,6 @@ fn perform(
         remove()
     })?;
     attempt.unwrap_or(Ok(BlobDeleteOutcome::Deferred))
-}
-
-/// Whether what [`live`] reads fits the budget of one writer unit. It steps at most one row past
-/// [`NAMING_ROWS`] in each table.
-fn naming_is_bounded(tx: &Transaction<'_>) -> Result<bool> {
-    let rows: i64 = tx.query_row(
-        "SELECT (SELECT count(*) FROM (SELECT 1 FROM blobs LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM task_blob_refs LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM entity_blob_refs LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM retry_blob_refs LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM task_attachments LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM runs LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM retry_queue LIMIT ?1))
-              + (SELECT count(*) FROM (SELECT 1 FROM run_events LIMIT ?1))",
-        [NAMING_ROWS + 1],
-        |r| r.get(0),
-    )?;
-    if rows > NAMING_ROWS {
-        return Ok(false);
-    }
-    // The row bound holds, so these sums step over no more rows than it admits.
-    let bytes: i64 = tx.query_row(
-        "SELECT (SELECT coalesce(sum(octet_length(payload)),0) FROM run_events)
-              + (SELECT coalesce(sum(octet_length(error)),0) FROM retry_queue)",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(bytes <= NAMING_BYTES)
-}
-
-/// Whether any project registers or names the hash now. Either keeps the file. An event
-/// reference that cannot be read, or a retry row whose names are incomplete, is an error, which
-/// keeps the file and the intent.
-///
-/// The event payloads have no index by hash, so that part reads every one, and the retry check
-/// reads every retry row. [`naming_is_bounded`] limits both before this runs.
-fn live(tx: &Transaction<'_>, hash: &str) -> Result<bool> {
-    let row: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM blobs WHERE sha256=?1)
-             OR EXISTS(SELECT 1 FROM task_blob_refs WHERE sha256=?1)
-             OR EXISTS(SELECT 1 FROM entity_blob_refs WHERE sha256=?1)
-             OR EXISTS(SELECT 1 FROM retry_blob_refs WHERE sha256=?1)
-             OR EXISTS(SELECT 1 FROM task_attachments WHERE sha256=?1)
-             OR EXISTS(SELECT 1 FROM runs WHERE prompt_sha256=?1)",
-        [hash],
-        |r| r.get(0),
-    )?;
-    if row {
-        return Ok(true);
-    }
-    // A retry row that has lost its chunk rows names objects that nothing else shows. The
-    // sweep's completeness rule therefore holds here too, for every project.
-    let mut projects = tx.prepare("SELECT DISTINCT project_id FROM retry_queue")?;
-    let mut projects = projects.query([])?;
-    while let Some(project) = projects.next()? {
-        let project: String = project.get(0)?;
-        RetryReader::check_copy_complete(tx, &project).map_err(|error| match error {
-            // The check is the backup's; this refusal is not one.
-            SqliteError::BackupRetryNaming { check, .. } => SqliteError::RetryMessageCorrupt(check),
-            other => other,
-        })?;
-    }
-    // Events are read as the sweep reads them: NULL is a payload that is no valid reference.
-    let event: Option<Option<String>> = tx
-        .query_row(
-            "SELECT CASE WHEN json_array_length(payload)=2
-                          AND json_extract(payload,'$[0]') IS 'orch.event.blob.v1'
-                          AND json_type(payload,'$[1]') IS 'text'
-                          AND length(json_extract(payload,'$[1]'))=64
-                          AND json_extract(payload,'$[1]') NOT GLOB '*[^0-9a-f]*'
-                         THEN json_extract(payload,'$[1]') END AS name
-             FROM run_events
-             WHERE substr(ltrim(payload,char(9,10,13,32)),1,1)='['
-               AND (name IS NULL OR name=?1)
-             LIMIT 1",
-            [hash],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match event {
-        None => Ok(false),
-        Some(Some(_)) => Ok(true),
-        Some(None) => Err(SqliteError::EventCorrupt(
-            "invalid event blob reference".into(),
-        )),
-    }
 }
 
 #[cfg(test)]
