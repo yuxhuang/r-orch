@@ -626,12 +626,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn ordinary_work_spawn_observation_is_one_shot_and_keyed_by_command() {
-        let armed = crate::process::held::observe_ordinary_work_spawns("/synthetic/fake-agent");
+        let armed = crate::process::held::observe_ordinary_work_spawns("/synthetic/fake-agent")
+            .expect("register fixture-unique ordinary command");
         assert!(armed.is_armed());
         assert_eq!(armed.children(), 0);
         assert!(crate::process::held::take_ordinary_work_spawn_hook("/synthetic/other").is_none());
-        let taken =
-            crate::process::held::take_ordinary_work_spawn_hook("/synthetic/fake-agent").unwrap();
+        let taken = crate::process::held::take_ordinary_work_spawn_hook("/synthetic/fake-agent")
+            .expect("one-shot ordinary take");
         taken.record_child();
         assert_eq!(armed.children(), 1);
         assert!(
@@ -640,6 +641,69 @@ mod tests {
         armed.disarm();
         taken.record_child();
         assert_eq!(armed.children(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_duplicate_live_command_is_rejected() {
+        let command = "/synthetic/fake-agent-dup";
+        let armed = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("first live ordinary registration");
+        assert!(
+            crate::process::held::observe_ordinary_work_spawns(command).is_err(),
+            "a second live registration for the same command must fail"
+        );
+        armed.disarm();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_zero_event_disarm_rearms_same_command_and_old_handle_cannot_steal() {
+        let command = "/synthetic/fake-agent-rearm";
+        let first = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("first ordinary registration");
+        first.disarm();
+        assert_eq!(first.children(), 0);
+        let live = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("same command rearms after zero-event disarm");
+        first.disarm();
+        drop(first);
+        let taken = crate::process::held::take_ordinary_work_spawn_hook(command)
+            .expect("live ordinary handle keeps the rearmed entry");
+        taken.record_child();
+        assert_eq!(live.children(), 1);
+        live.disarm();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_disarm_waits_for_in_flight_record() {
+        let observation =
+            crate::process::held::observe_ordinary_work_spawns("/synthetic/fake-agent-disarm")
+                .expect("register ordinary disarm fixture");
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer = observation.clone();
+        let writer_entered = entered.clone();
+        let writer_release = release.clone();
+        let writer_thread = std::thread::spawn(move || {
+            writer.record_child_paused_for_test(&writer_entered, &writer_release);
+        });
+        entered.wait();
+        let disarmer = observation.clone();
+        let disarm_thread = std::thread::spawn(move || {
+            disarmer.disarm();
+        });
+        release.wait();
+        writer_thread
+            .join()
+            .expect("in-flight ordinary record thread joins");
+        disarm_thread.join().expect("ordinary disarm thread joins");
+        assert_eq!(observation.children(), 1);
+        observation.record_child();
+        assert_eq!(observation.children(), 1);
+        assert!(!observation.is_armed());
+        observation.disarm();
     }
 
     fn spawn_options_in(cwd: impl AsRef<Path>) -> SpawnOptions {

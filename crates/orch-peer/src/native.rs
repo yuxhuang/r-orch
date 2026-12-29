@@ -16,18 +16,23 @@ use crate::{AbortOnDrop, Shutdown, link::LinkHub, transport::LinkContext};
 ///
 /// Counters never reset: one handle spans registration, preparation, start and
 /// the stop window the fixture observes. See [`NativePeerRuntime::observe_test_boundaries`].
+/// One-shot child and start observations establish presence only.
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PeerBoundaryObservation {
     inner: Arc<PeerBoundaryCounters>,
 }
 
 #[cfg(feature = "test-support")]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PeerBoundaryCounters {
     peer_starts: std::sync::atomic::AtomicU64,
     accepted_submits: std::sync::atomic::AtomicU64,
     armed: std::sync::atomic::AtomicBool,
+    consumed: std::sync::atomic::AtomicBool,
+    runtime_bound: std::sync::atomic::AtomicBool,
+    hub_bound: std::sync::atomic::AtomicBool,
+    record_lock: std::sync::Mutex<()>,
 }
 
 #[cfg(feature = "test-support")]
@@ -35,54 +40,136 @@ impl PeerBoundaryObservation {
     fn new() -> Self {
         Self {
             inner: Arc::new(PeerBoundaryCounters {
+                peer_starts: std::sync::atomic::AtomicU64::new(0),
+                accepted_submits: std::sync::atomic::AtomicU64::new(0),
                 armed: std::sync::atomic::AtomicBool::new(true),
-                ..Default::default()
+                consumed: std::sync::atomic::AtomicBool::new(false),
+                runtime_bound: std::sync::atomic::AtomicBool::new(false),
+                hub_bound: std::sync::atomic::AtomicBool::new(false),
+                record_lock: std::sync::Mutex::new(()),
             }),
         }
     }
 
+    fn with_record_lock<T>(&self, body: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .inner
+            .record_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        body()
+    }
+
     /// Actual `NativePeerRuntime::start` transitions observed, once each.
     pub fn peer_starts(&self) -> u64 {
-        self.inner
-            .peer_starts
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| {
+            self.inner
+                .peer_starts
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// Successful insertions of the actual `Frame::Submit` into a link queue,
     /// after the transport permit and the insertion, whether or not a receiver
     /// ever consumed it.
     pub fn accepted_submits(&self) -> u64 {
-        self.inner
-            .accepted_submits
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| {
+            self.inner
+                .accepted_submits
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// Whether the observation is still armed for its one runtime.
     pub fn is_armed(&self) -> bool {
-        self.inner.armed.load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| self.inner.armed.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Whether `prepare_with_worker` consumed this registration.
+    pub fn is_consumed(&self) -> bool {
+        self.inner
+            .consumed
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the exact prepared runtime received this handle.
+    pub fn is_runtime_bound(&self) -> bool {
+        self.inner
+            .runtime_bound
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the exact prepared hub received this handle.
+    pub fn is_hub_bound(&self) -> bool {
+        self.inner
+            .hub_bound
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Stop counting; the values remain readable for the fixture's records.
+    /// Unused registry entries are removed by this handle's identity.
     pub fn disarm(&self) {
+        self.with_record_lock(|| {
+            self.inner
+                .armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        unregister_peer_boundary(self);
+    }
+
+    fn mark_consumed(&self) {
         self.inner
-            .armed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+            .consumed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn mark_runtime_bound(&self) {
+        self.inner
+            .runtime_bound
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn mark_hub_bound(&self) {
+        self.inner
+            .hub_bound
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn record_start(&self) {
-        if self.is_armed() {
-            self.inner
-                .peer_starts
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.with_record_lock(|| {
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .peer_starts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
     }
 
     pub(crate) fn record_accepted_submit(&self) {
-        if self.is_armed() {
-            self.inner
-                .accepted_submits
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.with_record_lock(|| {
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .accepted_submits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn record_start_paused_for_test(
+        &self,
+        entered: &std::sync::Barrier,
+        release: &std::sync::Barrier,
+    ) {
+        self.with_record_lock(|| {
+            entered.wait();
+            release.wait();
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .peer_starts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
     }
 }
 
@@ -122,7 +209,31 @@ fn take_boundary_hook(listener_status: &std::path::Path) -> Option<PeerBoundaryO
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let index = hooks.iter().position(|(hooked, _)| *hooked == key)?;
-    Some(hooks.swap_remove(index).1)
+    let observation = hooks.swap_remove(index).1;
+    observation.mark_consumed();
+    Some(observation)
+}
+
+#[cfg(feature = "test-support")]
+fn unregister_peer_boundary(observation: &PeerBoundaryObservation) {
+    let mut hooks = PEER_BOUNDARY_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    hooks.retain(|(_, hooked)| !Arc::ptr_eq(&hooked.inner, &observation.inner));
+}
+
+/// Bind a consumed registration to the exact prepared runtime and hub.
+#[cfg(feature = "test-support")]
+fn bind_prepared_boundary(
+    hub: &LinkHub,
+    listener_status: &std::path::Path,
+) -> Option<PeerBoundaryObservation> {
+    let boundary = take_boundary_hook(listener_status);
+    if let Some(boundary) = &boundary {
+        boundary.mark_runtime_bound();
+        hub.bind_test_boundary(boundary.clone());
+    }
+    boundary
 }
 
 /// Transport held by the native runtime through shutdown. Native inbound
@@ -154,15 +265,24 @@ impl NativePeerRuntime {
     /// Arm the E723 P2 boundary counters for the next runtime prepared with
     /// this exact `listener_status` path. One-shot; the handle is readable
     /// through teardown. Test-support only: a normal or release build has no
-    /// registry and no counters.
+    /// registry and no counters. A second live registration for the same
+    /// listener status is refused.
     #[cfg(feature = "test-support")]
-    pub fn observe_test_boundaries(listener_status: &std::path::Path) -> PeerBoundaryObservation {
+    pub fn observe_test_boundaries(
+        listener_status: &std::path::Path,
+    ) -> Result<PeerBoundaryObservation> {
+        let key = boundary_key(listener_status);
         let observation = PeerBoundaryObservation::new();
-        PEER_BOUNDARY_HOOKS
+        let mut hooks = PEER_BOUNDARY_HOOKS
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push((boundary_key(listener_status), observation.clone()));
-        observation
+            .unwrap_or_else(|error| error.into_inner());
+        if hooks.iter().any(|(hooked, _)| *hooked == key) {
+            return Err(Error::invalid_arguments(
+                "duplicate live peer boundary observation for this listener status",
+            ));
+        }
+        hooks.push((key, observation.clone()));
+        Ok(observation)
     }
 
     /// Install the issuer and the complete discovery set before any network
@@ -252,11 +372,7 @@ impl NativePeerRuntime {
         {
             // Bind before any fallible step can start the runtime: the armed
             // registration is consumed for this exact invented project.
-            let boundary = take_boundary_hook(&listener_status);
-            if let Some(boundary) = &boundary {
-                runtime.hub.bind_test_boundary(boundary.clone());
-            }
-            runtime.boundary = boundary;
+            runtime.boundary = bind_prepared_boundary(&runtime.hub, &listener_status);
         }
         worker.prepare().await?;
         // Retain cleanup as soon as worker preparation succeeds, including
@@ -583,13 +699,115 @@ mod tests {
     #[cfg(feature = "test-support")]
     #[test]
     fn boundary_registration_is_one_shot_and_isolated_by_listener_status() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().expect("invented listener tempdir");
         let one = temp.path().join("one").join("_listener.json");
         let two = temp.path().join("two").join("_listener.json");
-        let armed = NativePeerRuntime::observe_test_boundaries(&one);
+        let armed = NativePeerRuntime::observe_test_boundaries(&one)
+            .expect("register exact listener status");
         assert_eq!(armed.peer_starts(), 0);
         assert!(take_boundary_hook(&one).is_some());
         assert!(take_boundary_hook(&one).is_none());
         assert!(take_boundary_hook(&two).is_none());
+        armed.disarm();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_duplicate_live_listener_status_is_rejected() {
+        let temp = tempfile::tempdir().expect("invented listener tempdir");
+        let status = temp.path().join("dup").join("_listener.json");
+        let armed = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("first live listener registration");
+        let duplicate = NativePeerRuntime::observe_test_boundaries(&status);
+        assert!(
+            duplicate.is_err(),
+            "a second live registration for the same listener status must fail"
+        );
+        armed.disarm();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_zero_event_disarm_rearms_same_listener_and_old_handle_cannot_steal() {
+        let temp = tempfile::tempdir().expect("invented listener tempdir");
+        let status = temp.path().join("rearm").join("_listener.json");
+        let first = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("first listener registration");
+        first.disarm();
+        assert_eq!(first.peer_starts(), 0);
+        let live = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("same listener status rearms after zero-event disarm");
+        first.disarm();
+        drop(first);
+        let taken = take_boundary_hook(&status).expect("live handle keeps the rearmed entry");
+        taken.record_start();
+        assert_eq!(live.peer_starts(), 1);
+        live.disarm();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_consumption_is_independent_of_armed_state() {
+        let temp = tempfile::tempdir().expect("invented listener tempdir");
+        let status = temp.path().join("bind").join("_listener.json");
+        let wrong = temp.path().join("other").join("_listener.json");
+        let hub = crate::link::LinkHub::new(std::sync::Arc::new(
+            orch_core::test_support::FakeMessageStore::new(),
+        ));
+        let armed = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("register listener before preparation");
+        assert!(armed.is_armed());
+        assert!(!armed.is_consumed());
+        assert!(!armed.is_runtime_bound());
+        assert!(!armed.is_hub_bound());
+        // Parked eligibility: preparation has not consumed the registration.
+        assert!(armed.is_armed());
+        assert!(!armed.is_consumed());
+        assert!(
+            bind_prepared_boundary(&hub, &wrong).is_none(),
+            "a wrong listener key must not consume the live registration"
+        );
+        assert!(!armed.is_consumed());
+        let bound = bind_prepared_boundary(&hub, &status)
+            .expect("prepared runtime consumes the exact listener registration");
+        assert!(armed.is_consumed());
+        assert!(armed.is_runtime_bound());
+        assert!(armed.is_hub_bound());
+        assert!(armed.is_armed());
+        bound.record_start();
+        assert_eq!(armed.peer_starts(), 1);
+        armed.disarm();
+        assert!(!armed.is_armed());
+        assert!(armed.is_consumed());
+        assert!(armed.is_runtime_bound());
+        assert!(armed.is_hub_bound());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_disarm_waits_for_in_flight_record() {
+        let observation = PeerBoundaryObservation::new();
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer = observation.clone();
+        let writer_entered = entered.clone();
+        let writer_release = release.clone();
+        let writer_thread = std::thread::spawn(move || {
+            writer.record_start_paused_for_test(&writer_entered, &writer_release);
+        });
+        entered.wait();
+        let disarmer = observation.clone();
+        let disarm_thread = std::thread::spawn(move || {
+            disarmer.disarm();
+        });
+        release.wait();
+        writer_thread
+            .join()
+            .expect("in-flight peer record thread joins");
+        disarm_thread.join().expect("peer disarm thread joins");
+        assert_eq!(observation.peer_starts(), 1);
+        observation.record_start();
+        assert_eq!(observation.peer_starts(), 1);
+        assert!(!observation.is_armed());
     }
 }

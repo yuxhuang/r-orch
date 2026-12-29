@@ -50,17 +50,19 @@ type Registry = Arc<Mutex<BTreeMap<u32, Weak<Control>>>>;
 
 /// Synthetic E723 P3 boundary counters for one invented fixture. Present only
 /// with `test-support`; never part of a normal or release build.
+/// One-shot child observations establish presence only.
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkChildObservation {
     inner: Arc<WorkChildCounters>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WorkChildCounters {
     children: std::sync::atomic::AtomicU64,
     armed: std::sync::atomic::AtomicBool,
+    record_lock: Mutex<()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -70,36 +72,71 @@ impl WorkChildObservation {
             inner: Arc::new(WorkChildCounters {
                 children: std::sync::atomic::AtomicU64::new(0),
                 armed: std::sync::atomic::AtomicBool::new(true),
+                record_lock: Mutex::new(()),
             }),
         }
+    }
+
+    fn with_record_lock<T>(&self, body: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .inner
+            .record_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        body()
     }
 
     /// Successful work-child creations at the actual child result, before the
     /// bootstrap exchange and before any launch marker can run.
     pub fn children(&self) -> u64 {
-        self.inner
-            .children
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| {
+            self.inner
+                .children
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// Whether the observation is still armed for its one fixture.
     pub fn is_armed(&self) -> bool {
-        self.inner.armed.load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| self.inner.armed.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Stop counting; the values remain readable for the fixture's records.
+    /// Unused registry entries are removed by this handle's identity.
     pub fn disarm(&self) {
-        self.inner
-            .armed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.with_record_lock(|| {
+            self.inner
+                .armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        unregister_held_work_child(self);
     }
 
     fn record_child(&self) {
-        if self.is_armed() {
-            self.inner
-                .children
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.with_record_lock(|| {
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .children
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn record_child_paused_for_test(
+        &self,
+        entered: &std::sync::Barrier,
+        release: &std::sync::Barrier,
+    ) {
+        self.with_record_lock(|| {
+            entered.wait();
+            release.wait();
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .children
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
     }
 }
 
@@ -109,27 +146,46 @@ impl WorkChildObservation {
 static HELD_WORK_CHILD_HOOKS: Mutex<Vec<((u64, u64), WorkChildObservation)>> =
     Mutex::new(Vec::new());
 
-/// Key a directory path by its `(dev, ino)`, exactly what the held launch
-/// checks for the child's cwd. Absent path yields `None`.
+/// Open `path` and key it by the opened directory's `(dev, ino)`, exactly what
+/// the held launch checks for the child's cwd. Missing, inaccessible or
+/// non-directory paths fail closed.
 #[cfg(any(test, feature = "test-support"))]
-fn directory_identity(path: &Path) -> Option<(u64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.dev(), metadata.ino()))
+fn opened_directory_identity(path: &Path) -> Result<(u64, u64)> {
+    let directory = File::open(path)
+        .map_err(|source| Error::io("Open held work-child observation directory", path, source))?;
+    let metadata = directory.metadata().map_err(|source| {
+        Error::io(
+            "Read held work-child observation directory identity",
+            path,
+            source,
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(Error::invalid_arguments(
+            "held work-child observation requires an opened directory identity",
+        ));
+    }
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 /// Arm the E723 P3 held-route work-child counter for the next held spawn into
 /// `entry_dir`. One-shot; the handle stays readable through teardown.
-/// Test-support only.
+/// Test-support only. Registration fails closed when the directory cannot be
+/// opened, and a second live registration for the same identity is refused.
 #[cfg(any(test, feature = "test-support"))]
-pub fn observe_held_work_children(entry_dir: &Path) -> WorkChildObservation {
+pub fn observe_held_work_children(entry_dir: &Path) -> Result<WorkChildObservation> {
+    let identity = opened_directory_identity(entry_dir)?;
     let observation = WorkChildObservation::new();
-    if let Some(identity) = directory_identity(entry_dir) {
-        HELD_WORK_CHILD_HOOKS
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push((identity, observation.clone()));
+    let mut hooks = HELD_WORK_CHILD_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if hooks.iter().any(|(key, _)| *key == identity) {
+        return Err(Error::invalid_arguments(
+            "duplicate live held work-child observation for this directory identity",
+        ));
     }
-    observation
+    hooks.push((identity, observation.clone()));
+    Ok(observation)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -141,21 +197,31 @@ fn take_held_work_child_hook(identity: (u64, u64)) -> Option<WorkChildObservatio
     Some(hooks.swap_remove(index).1)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn unregister_held_work_child(observation: &WorkChildObservation) {
+    let mut hooks = HELD_WORK_CHILD_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    hooks.retain(|(_, hooked)| !Arc::ptr_eq(&hooked.inner, &observation.inner));
+}
+
 /// Synthetic E723 P3 boundary counter for the ordinary (immediate) spawn
 /// route. Present only with `test-support`; never part of a normal or release
 /// build. One registry here counts successful `Command::spawn` results for an
 /// armed command, so an unintended fallback cannot evade the count.
+/// One-shot child observations establish presence only.
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OrdinaryWorkSpawnObservation {
     inner: Arc<OrdinaryWorkSpawnCounters>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OrdinaryWorkSpawnCounters {
     children: std::sync::atomic::AtomicU64,
     armed: std::sync::atomic::AtomicBool,
+    record_lock: Mutex<()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -165,35 +231,70 @@ impl OrdinaryWorkSpawnObservation {
             inner: Arc::new(OrdinaryWorkSpawnCounters {
                 children: std::sync::atomic::AtomicU64::new(0),
                 armed: std::sync::atomic::AtomicBool::new(true),
+                record_lock: Mutex::new(()),
             }),
         }
     }
 
+    fn with_record_lock<T>(&self, body: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .inner
+            .record_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        body()
+    }
+
     /// Successful ordinary-route child creations for the armed command.
     pub fn children(&self) -> u64 {
-        self.inner
-            .children
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| {
+            self.inner
+                .children
+                .load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// Whether the observation is still armed for its one fixture.
     pub fn is_armed(&self) -> bool {
-        self.inner.armed.load(std::sync::atomic::Ordering::SeqCst)
+        self.with_record_lock(|| self.inner.armed.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Stop counting; the values remain readable for the fixture's records.
+    /// Unused registry entries are removed by this handle's identity.
     pub fn disarm(&self) {
-        self.inner
-            .armed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.with_record_lock(|| {
+            self.inner
+                .armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        unregister_ordinary_work_spawn(self);
     }
 
     pub(crate) fn record_child(&self) {
-        if self.is_armed() {
-            self.inner
-                .children
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.with_record_lock(|| {
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .children
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_child_paused_for_test(
+        &self,
+        entered: &std::sync::Barrier,
+        release: &std::sync::Barrier,
+    ) {
+        self.with_record_lock(|| {
+            entered.wait();
+            release.wait();
+            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.inner
+                    .children
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
     }
 }
 
@@ -206,15 +307,21 @@ static ORDINARY_WORK_SPAWN_HOOKS: Mutex<Vec<(String, OrdinaryWorkSpawnObservatio
 
 /// Arm the E723 P3 ordinary-route work-child counter for the next `spawn_with`
 /// of the exact command `command`. One-shot; the handle stays readable through
-/// teardown. Test-support only.
+/// teardown. Test-support only. A second live registration for the same
+/// command is refused.
 #[cfg(any(test, feature = "test-support"))]
-pub fn observe_ordinary_work_spawns(command: &str) -> OrdinaryWorkSpawnObservation {
+pub fn observe_ordinary_work_spawns(command: &str) -> Result<OrdinaryWorkSpawnObservation> {
     let observation = OrdinaryWorkSpawnObservation::new();
-    ORDINARY_WORK_SPAWN_HOOKS
+    let mut hooks = ORDINARY_WORK_SPAWN_HOOKS
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push((command.to_string(), observation.clone()));
-    observation
+        .unwrap_or_else(|error| error.into_inner());
+    if hooks.iter().any(|(hooked, _)| hooked == command) {
+        return Err(Error::invalid_arguments(
+            "duplicate live ordinary work-spawn observation for this command",
+        ));
+    }
+    hooks.push((command.to_string(), observation.clone()));
+    Ok(observation)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -224,6 +331,14 @@ pub(crate) fn take_ordinary_work_spawn_hook(command: &str) -> Option<OrdinaryWor
         .unwrap_or_else(|error| error.into_inner());
     let index = hooks.iter().position(|(hooked, _)| hooked == command)?;
     Some(hooks.swap_remove(index).1)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn unregister_ordinary_work_spawn(observation: &OrdinaryWorkSpawnObservation) {
+    let mut hooks = ORDINARY_WORK_SPAWN_HOOKS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    hooks.retain(|(_, hooked)| !Arc::ptr_eq(&hooked.inner, &observation.inner));
 }
 
 /// Explicitly supplied installed image and launch budget. No PATH discovery or
@@ -2758,14 +2873,19 @@ mod tests {
 
     #[test]
     fn held_work_child_observation_is_one_shot_keyed_by_entry_identity() {
-        let temp = tempfile::tempdir().unwrap();
-        let other = tempfile::tempdir().unwrap();
-        let armed = observe_held_work_children(temp.path());
+        let temp = tempfile::tempdir().expect("invented held tempdir");
+        let other = tempfile::tempdir().expect("second invented held tempdir");
+        let armed = observe_held_work_children(temp.path())
+            .expect("register opened held directory identity");
         assert!(armed.is_armed());
         assert_eq!(armed.children(), 0);
-        let identity = directory_identity(temp.path()).unwrap();
-        assert_ne!(identity, directory_identity(other.path()).unwrap());
-        let taken = take_held_work_child_hook(identity).unwrap();
+        let identity =
+            opened_directory_identity(temp.path()).expect("opened held directory identity");
+        assert_ne!(
+            identity,
+            opened_directory_identity(other.path()).expect("other opened directory identity")
+        );
+        let taken = take_held_work_child_hook(identity).expect("one-shot held take");
         taken.record_child();
         taken.record_child();
         assert_eq!(armed.children(), 2);
@@ -2773,6 +2893,87 @@ mod tests {
         armed.disarm();
         taken.record_child();
         assert_eq!(armed.children(), 2);
+    }
+
+    #[test]
+    fn held_absent_directory_cannot_return_an_armed_handle() {
+        let temp = tempfile::tempdir().expect("invented held tempdir");
+        let absent = temp.path().join("absent-entry");
+        let failed = observe_held_work_children(&absent);
+        assert!(
+            failed.is_err(),
+            "missing held directory metadata must fail registration"
+        );
+        std::fs::create_dir(&absent).expect("create directory after failed registration");
+        let identity =
+            opened_directory_identity(&absent).expect("opened identity after later create");
+        assert!(
+            take_held_work_child_hook(identity).is_none(),
+            "an absent directory must not leave an armed held handle"
+        );
+        let file_path = temp.path().join("not-a-directory");
+        std::fs::write(&file_path, b"x").expect("write non-directory fixture");
+        assert!(
+            observe_held_work_children(&file_path).is_err(),
+            "a non-directory path must fail held registration"
+        );
+    }
+
+    #[test]
+    fn held_duplicate_live_directory_identity_is_rejected() {
+        let temp = tempfile::tempdir().expect("invented held tempdir");
+        let armed = observe_held_work_children(temp.path()).expect("first live held registration");
+        assert!(
+            observe_held_work_children(temp.path()).is_err(),
+            "a second live registration for the same directory identity must fail"
+        );
+        armed.disarm();
+    }
+
+    #[test]
+    fn held_zero_event_disarm_rearms_same_identity_and_old_handle_cannot_steal() {
+        let temp = tempfile::tempdir().expect("invented held tempdir");
+        let first = observe_held_work_children(temp.path()).expect("first held registration");
+        first.disarm();
+        assert_eq!(first.children(), 0);
+        let live = observe_held_work_children(temp.path())
+            .expect("same directory identity rearms after zero-event disarm");
+        first.disarm();
+        drop(first);
+        let identity =
+            opened_directory_identity(temp.path()).expect("opened held directory identity");
+        let taken =
+            take_held_work_child_hook(identity).expect("live held handle keeps rearmed entry");
+        taken.record_child();
+        assert_eq!(live.children(), 1);
+        live.disarm();
+    }
+
+    #[test]
+    fn held_disarm_waits_for_in_flight_record() {
+        let observation = WorkChildObservation::new();
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer = observation.clone();
+        let writer_entered = entered.clone();
+        let writer_release = release.clone();
+        let writer_thread = std::thread::spawn(move || {
+            writer.record_child_paused_for_test(&writer_entered, &writer_release);
+        });
+        entered.wait();
+        let disarmer = observation.clone();
+        let disarm_thread = std::thread::spawn(move || {
+            disarmer.disarm();
+        });
+        release.wait();
+        writer_thread
+            .join()
+            .expect("in-flight held record thread joins");
+        disarm_thread.join().expect("held disarm thread joins");
+        assert_eq!(observation.children(), 1);
+        observation.record_child();
+        assert_eq!(observation.children(), 1);
+        assert!(!observation.is_armed());
     }
 
     #[test]

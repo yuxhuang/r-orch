@@ -138,6 +138,7 @@ impl LinkHub {
     /// Bind the E723 P2 observation to this hub before any Submit can reach it.
     #[cfg(feature = "test-support")]
     pub(crate) fn bind_test_boundary(&self, observation: crate::native::PeerBoundaryObservation) {
+        observation.mark_hub_bound();
         *self
             .boundary
             .lock()
