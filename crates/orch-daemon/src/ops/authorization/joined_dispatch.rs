@@ -6,13 +6,14 @@
 //! Observation runs over point and paged snapshots; cancelling or disconnecting
 //! stops watching while any admitted start keeps its retained custody.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::future::Future;
 use std::io::{self, Write};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Entity, EntityKind, Filter, PageRequest, ReadSnapshot, StoreError};
 use orch_domain::{
     Agent, AgentStatus, Run, RunStatus, Task, TaskStatus, is_dispatchable, is_terminal,
@@ -53,8 +54,48 @@ const SPENT_RETRY_UNSETTLEABLE: &str =
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 type OpenFuture<T> = BoxFuture<Result<T, LaunchError>>;
 type RoundFuture = BoxFuture<Result<RoundResult, LaunchError>>;
-type TargetsResult = Result<Result<(Vec<Task>, Vec<Run>), StoreError>, NativeReadError>;
-type ProjectResult = Result<Result<ProjectSnapshot, StoreError>, NativeReadError>;
+type TargetsResult = Result<Result<Option<(Vec<Task>, Vec<Run>)>, StoreError>, NativeReadError>;
+type Observation<T> = Result<Result<T, StoreError>, NativeReadError>;
+type RunHistory = BTreeMap<String, BTreeSet<String>>;
+type HistoryReader<'a> =
+    dyn Fn(Caller, Vec<String>) -> BoxFuture<Observation<Option<RunHistory>>> + Sync + 'a;
+type ProjectReader<'a> =
+    dyn Fn(Caller, ProjectQuery) -> BoxFuture<Observation<Option<ProjectSnapshot>>> + Sync + 'a;
+type RunAllObserver<'a> =
+    dyn Fn(Caller, RunAllPassState) -> BoxFuture<Observation<RunAllPass>> + Sync + 'a;
+#[cfg(test)]
+type BoundaryHook = Box<dyn FnOnce() -> BoxFuture<()> + Send>;
+
+#[derive(Default)]
+struct ProjectQuery {
+    run_ids: Vec<String>,
+    before: RunHistory,
+    batch: bool,
+}
+
+struct RunAllPassState {
+    pending: Vec<String>,
+    targets: BTreeMap<String, String>,
+    before: RunHistory,
+    progressed: bool,
+    settled: ProjectFingerprint,
+    idle_revisits: usize,
+}
+
+struct RunAllNext {
+    pending: Vec<String>,
+    targets: BTreeMap<String, String>,
+    settled: ProjectFingerprint,
+    idle_revisits: usize,
+}
+
+enum RunAllPass {
+    Continue(RunAllNext),
+    Settled(BoundedResult),
+    TooLarge,
+    MissingRun,
+    Cancelled,
+}
 
 trait Ticket: Send + Sync {
     fn sample(&self) -> LaunchSample;
@@ -70,7 +111,9 @@ struct Ops<'a, T> {
     open_launch: &'a (dyn Fn(Caller, LaunchKind) -> OpenFuture<T> + Sync),
     launch_round: &'a (dyn Fn(&T, Round) -> RoundFuture + Sync),
     read_targets: &'a (dyn Fn(Caller, Vec<(String, String)>) -> BoxFuture<TargetsResult> + Sync),
-    read_project: &'a (dyn Fn(Caller, Vec<String>) -> BoxFuture<ProjectResult> + Sync),
+    read_history: &'a HistoryReader<'a>,
+    read_project: &'a ProjectReader<'a>,
+    observe_run_all: &'a RunAllObserver<'a>,
 }
 
 #[derive(Debug)]
@@ -131,6 +174,14 @@ fn encode_result(
     let unavailable = |_| result_unavailable(effect_possible);
     let mut writer = BoundedResult::default();
     serde_json::to_writer(&mut writer, value).map_err(unavailable)?;
+    finish_result(writer, effect_possible)
+}
+
+fn finish_result(
+    writer: BoundedResult,
+    effect_possible: bool,
+) -> Result<DispatchResult, ErrorBody> {
+    let unavailable = |_| result_unavailable(effect_possible);
     let json = String::from_utf8(writer.0).map_err(|_| result_unavailable(effect_possible))?;
     let body = RawValue::from_string(json).map_err(unavailable)?;
     Ok(DispatchResult {
@@ -152,21 +203,56 @@ pub(super) async fn run(
         |ticket: &LaunchTicket, round| -> BoxFuture<Result<RoundResult, LaunchError>> {
             Box::pin(runtime.launch_round(ticket, round))
         };
-    let read_targets_fn = |caller, targets| -> BoxFuture<TargetsResult> {
-        Box::pin(runtime.read(caller, move |snapshot| {
-            Box::pin(read_targets(snapshot, targets))
-        }))
+    let cancelled = Arc::clone(&ctx.cancelled);
+    let read_targets_fn = {
+        let cancelled = Arc::clone(&cancelled);
+        move |caller, targets| -> BoxFuture<TargetsResult> {
+            let cancelled = Arc::clone(&cancelled);
+            Box::pin(runtime.read(caller, move |snapshot| {
+                Box::pin(read_targets(snapshot, targets, cancelled))
+            }))
+        }
     };
-    let read_project_fn = |caller, run_ids| -> BoxFuture<ProjectResult> {
-        Box::pin(runtime.read(caller, move |snapshot| {
-            Box::pin(load_project_snapshot(snapshot, run_ids))
-        }))
+    let read_history_fn = {
+        let cancelled = Arc::clone(&cancelled);
+        move |caller, pending| -> BoxFuture<Observation<Option<RunHistory>>> {
+            let cancelled = Arc::clone(&cancelled);
+            Box::pin(runtime.read(caller, move |snapshot| {
+                Box::pin(read_history(snapshot, pending, cancelled))
+            }))
+        }
+    };
+    let read_project_fn = {
+        let cancelled = Arc::clone(&cancelled);
+        move |caller, query| -> BoxFuture<Observation<Option<ProjectSnapshot>>> {
+            let cancelled = Arc::clone(&cancelled);
+            Box::pin(runtime.read(caller, move |snapshot| {
+                Box::pin(load_project_snapshot(snapshot, query, cancelled))
+            }))
+        }
+    };
+    let observe_run_all_fn = {
+        let cancelled = Arc::clone(&cancelled);
+        move |caller, state| -> BoxFuture<Observation<RunAllPass>> {
+            let cancelled = Arc::clone(&cancelled);
+            Box::pin(runtime.read(caller, move |snapshot| {
+                Box::pin(observe_run_all_pass(
+                    snapshot,
+                    state,
+                    cancelled,
+                    #[cfg(test)]
+                    None,
+                ))
+            }))
+        }
     };
     let ops = Ops {
         open_launch: &open_launch,
         launch_round: &launch_round,
         read_targets: &read_targets_fn,
+        read_history: &read_history_fn,
         read_project: &read_project_fn,
+        observe_run_all: &observe_run_all_fn,
     };
     run_with(ctx, caller, request, &ops).await
 }
@@ -254,11 +340,19 @@ async fn run_all<T: Ticket>(
     ops: &Ops<'_, T>,
 ) -> Result<DispatchResult, ErrorBody> {
     let ticket = open_ticket(ctx, caller, LaunchKind::Owner, "dispatch.run_all", ops).await?;
-    let initial = read_project_snapshot(ctx, caller, &ticket, &[], ops).await?;
+    let Some(initial) = observe(
+        ctx,
+        &ticket,
+        (ops.read_project)(caller.clone(), ProjectQuery::default()),
+    )
+    .await?
+    else {
+        return Err(interrupted(&ticket.sample()));
+    };
     let mut pending: Vec<String> = initial
         .tasks
         .iter()
-        .filter(|task| is_dispatchable(task.status) && !task.awaits_approval())
+        .filter(|task| task.dispatchable)
         .map(|task| task.id.clone())
         .collect();
     if pending.is_empty() {
@@ -270,8 +364,8 @@ async fn run_all<T: Ticket>(
             &ticket.sample(),
         );
     }
-    let mut settled = initial.fingerprint();
-    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut settled = initial.into_fingerprint();
+    let mut targets = BTreeMap::new();
     let mut idle_revisits: usize = 0;
 
     loop {
@@ -279,7 +373,18 @@ async fn run_all<T: Ticket>(
             return Err(interrupted(&ticket.sample()));
         }
         let mut progressed = false;
+        let mut before = RunHistory::new();
         if !pending.is_empty() {
+            let Some(history) = observe(
+                ctx,
+                &ticket,
+                (ops.read_history)(caller.clone(), pending.clone()),
+            )
+            .await?
+            else {
+                return Err(interrupted(&ticket.sample()));
+            };
+            before = history;
             let round = run_round(
                 ctx,
                 &ticket,
@@ -295,62 +400,45 @@ async fn run_all<T: Ticket>(
                 return Err(error);
             }
             for entry in round.launched {
-                if pending.iter().any(|id| id == &entry.task) {
-                    pending.retain(|id| id != &entry.task);
-                    targets.push((entry.task, entry.run));
+                if before.contains_key(&entry.task)
+                    && let Entry::Vacant(target) = targets.entry(entry.task)
+                {
+                    target.insert(entry.run);
                     progressed = true;
                 }
             }
+            pending.retain(|id| !targets.contains_key(id));
         }
 
-        let snapshot = read_project_snapshot(ctx, caller, &ticket, &targets, ops).await?;
-        let mut finished = runs_finished(&targets, &snapshot.target_runs, &ticket.sample())?;
-        let leased: BTreeMap<_, _> = snapshot
-            .leases
-            .iter()
-            .map(|lease| (&lease.task, &lease.run))
-            .collect();
-        let dispatchable: BTreeSet<_> = snapshot
-            .tasks
-            .iter()
-            .filter(|task| is_dispatchable(task.status) && !task.awaits_approval())
-            .map(|task| &task.id)
-            .collect();
-        pending.retain(|id| {
-            if let Some(run) = leased.get(id) {
-                // This lease belongs to an initial member, but this request
-                // did not start it. Read its run in the next snapshot.
-                targets.push((id.clone(), (*run).clone()));
-                progressed = true;
-                finished = false;
-                false
-            } else {
-                dispatchable.contains(id)
-            }
-        });
-
-        let idle = snapshot.leases.is_empty();
-        let current = snapshot.fingerprint();
-        if progressed {
-            idle_revisits = 0;
-        }
-        let exhausted = if !progressed && idle {
-            if current == settled {
-                true
-            } else {
-                idle_revisits += 1;
-                idle_revisits >= MAX_IDLE_REVISITS
-            }
-        } else {
-            false
+        let state = RunAllPassState {
+            pending,
+            targets,
+            before,
+            progressed,
+            settled,
+            idle_revisits,
         };
-        if finished && (pending.is_empty() || exhausted) {
-            return encode_result(
-                &run_outcome(&targets, snapshot.tasks, &snapshot.target_runs),
-                &ticket.sample(),
-            );
+        match observe(ctx, &ticket, (ops.observe_run_all)(caller.clone(), state)).await? {
+            RunAllPass::Continue(next) => {
+                pending = next.pending;
+                targets = next.targets;
+                settled = next.settled;
+                idle_revisits = next.idle_revisits;
+            }
+            RunAllPass::Settled(body) => {
+                let effect_possible = ticket.sample().effect_possible;
+                return finish_result(body, effect_possible);
+            }
+            RunAllPass::TooLarge => {
+                return Err(result_unavailable(ticket.sample().effect_possible));
+            }
+            RunAllPass::MissingRun => {
+                return Err(missing_run(&ticket.sample()));
+            }
+            RunAllPass::Cancelled => {
+                return Err(interrupted(&ticket.sample()));
+            }
         }
-        settled = current;
         if !sleep_or_cancel(ctx, POLL_INTERVAL).await {
             return Err(interrupted(&ticket.sample()));
         }
@@ -481,7 +569,8 @@ async fn observe_runs<T: Ticket>(
             return Err(interrupted(&ticket.sample()));
         };
         let (tasks, runs) = match read_result {
-            Ok(Ok(pair)) => pair,
+            Ok(Ok(Some(pair))) => pair,
+            Ok(Ok(None)) => return Err(interrupted(&ticket.sample())),
             Ok(Err(error)) => {
                 return Err(read_launch_error(
                     NativeReadError::Store(error),
@@ -500,57 +589,128 @@ async fn observe_runs<T: Ticket>(
 }
 
 struct ProjectSnapshot {
-    tasks: Vec<Task>,
-    agents: Vec<Agent>,
-    leases: Vec<Lease>,
-    target_runs: Vec<Run>,
-    task_revisions: Vec<(String, u64, TaskStatus)>,
-    agent_revisions: Vec<(String, u64, AgentStatus)>,
-    run_revisions: Vec<(String, u64, RunStatus)>,
+    tasks: Vec<TaskObservation>,
+    agents: BTreeMap<String, AgentObservation>,
+    leases: BTreeMap<String, String>,
+    target_runs: BTreeMap<String, (u64, RunStatus)>,
+    new_runs: BTreeMap<String, NewRun>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ProjectFingerprint {
-    task_revisions: Vec<(String, u64, TaskStatus)>,
-    agent_revisions: Vec<(String, u64, AgentStatus)>,
-    run_revisions: Vec<(String, u64, RunStatus)>,
-    leases: Vec<(String, String, String, u64)>,
+struct NewRun {
+    started_at: String,
+    id: String,
+    revision: u64,
+    status: RunStatus,
 }
 
-impl ProjectSnapshot {
-    fn fingerprint(&self) -> ProjectFingerprint {
-        let mut leases: Vec<_> = self
-            .leases
-            .iter()
-            .map(|lease| {
-                (
-                    lease.task.clone(),
-                    lease.agent.clone(),
-                    lease.run.clone(),
-                    lease.epoch,
-                )
-            })
-            .collect();
-        leases.sort();
-        ProjectFingerprint {
-            task_revisions: self.task_revisions.clone(),
-            agent_revisions: self.agent_revisions.clone(),
-            run_revisions: self.run_revisions.clone(),
-            leases,
+struct TaskObservation {
+    id: String,
+    revision: u64,
+    status: TaskStatus,
+    dispatchable: bool,
+    spent_retry: Option<SpentRetry>,
+}
+
+struct SpentRetry {
+    assignee: Option<String>,
+    depends_on: Vec<String>,
+}
+
+impl TaskObservation {
+    fn new(task: Task, revision: u64, batch: bool) -> Self {
+        let approved = !task.awaits_approval();
+        let spent_retry = (batch
+            && approved
+            && task.status == TaskStatus::Retrying
+            && task.attempts >= task.max_attempts)
+            .then_some(SpentRetry {
+                assignee: task.assignee,
+                depends_on: task.depends_on,
+            });
+        Self {
+            id: task.id,
+            revision,
+            status: task.status,
+            dispatchable: approved && is_dispatchable(task.status),
+            spent_retry,
         }
     }
 }
 
-async fn read_project_snapshot<T: Ticket>(
+#[derive(PartialEq, Eq)]
+struct AgentObservation {
+    revision: u64,
+    status: AgentStatus,
+    idle_local: bool,
+}
+
+impl AgentObservation {
+    fn new(agent: &Agent, revision: u64) -> Self {
+        Self {
+            revision,
+            status: agent.status,
+            idle_local: agent.status == AgentStatus::Idle
+                && agent.current_task.is_none()
+                && agent.remote.is_none(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ProjectFingerprint {
+    tasks: BTreeMap<String, (u64, TaskStatus)>,
+    agents: BTreeMap<String, AgentObservation>,
+    runs: BTreeMap<String, (u64, RunStatus)>,
+    busy: bool,
+}
+
+impl ProjectSnapshot {
+    fn into_fingerprint(self) -> ProjectFingerprint {
+        ProjectFingerprint {
+            tasks: self
+                .tasks
+                .into_iter()
+                .map(|task| (task.id, (task.revision, task.status)))
+                .collect(),
+            agents: self.agents,
+            runs: self.target_runs,
+            busy: !self.leases.is_empty(),
+        }
+    }
+}
+
+async fn observe<T: Ticket, R>(
+    ctx: &OpContext,
+    ticket: &T,
+    read: BoxFuture<Observation<R>>,
+) -> Result<R, ErrorBody> {
+    let Some(result) = race_cancel(ctx, read).await else {
+        return Err(interrupted(&ticket.sample()));
+    };
+    result
+        .and_then(|result| result.map_err(NativeReadError::Store))
+        .map_err(|error| read_launch_error(error, &ticket.sample()))
+}
+
+async fn read_project_snapshot_batch<T: Ticket>(
     ctx: &OpContext,
     caller: &Caller,
     ticket: &T,
-    targets: &[(String, String)],
     ops: &Ops<'_, T>,
-) -> Result<ProjectSnapshot, ErrorBody> {
-    let run_ids: Vec<String> = targets.iter().map(|(_, run)| run.clone()).collect();
-    let Some(result) = race_cancel(ctx, (ops.read_project)(caller.clone(), run_ids)).await else {
-        return Err(interrupted(&ticket.sample()));
+) -> Result<Option<ProjectSnapshot>, ErrorBody> {
+    let Some(result) = race_cancel(
+        ctx,
+        (ops.read_project)(
+            caller.clone(),
+            ProjectQuery {
+                batch: true,
+                ..ProjectQuery::default()
+            },
+        ),
+    )
+    .await
+    else {
+        return Ok(None);
     };
     match result {
         Ok(Ok(snapshot)) => Ok(snapshot),
@@ -562,38 +722,25 @@ async fn read_project_snapshot<T: Ticket>(
     }
 }
 
-async fn read_project_snapshot_batch<T: Ticket>(
-    ctx: &OpContext,
-    caller: &Caller,
-    ticket: &T,
-    ops: &Ops<'_, T>,
-) -> Result<Option<ProjectSnapshot>, ErrorBody> {
-    let Some(result) = race_cancel(ctx, (ops.read_project)(caller.clone(), Vec::new())).await
-    else {
-        return Ok(None);
-    };
-    match result {
-        Ok(Ok(snapshot)) => Ok(Some(snapshot)),
-        Ok(Err(error)) => Err(read_launch_error(
-            NativeReadError::Store(error),
-            &ticket.sample(),
-        )),
-        Err(error) => Err(read_launch_error(error, &ticket.sample())),
-    }
-}
-
 async fn read_targets(
     snapshot: &dyn ReadSnapshot,
     targets: Vec<(String, String)>,
-) -> Result<(Vec<Task>, Vec<Run>), StoreError> {
+    cancelled: Arc<AtomicBool>,
+) -> Result<Option<(Vec<Task>, Vec<Run>)>, StoreError> {
     let mut tasks = Vec::with_capacity(targets.len());
     let mut runs = Vec::with_capacity(targets.len());
     let mut seen_tasks = BTreeSet::new();
     for (task_id, run_id) in targets {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         if let Some(record) = snapshot.get(EntityKind::Run, &run_id).await?
             && let Entity::Run(run) = record.entity
         {
             runs.push(*run);
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
         }
         if seen_tasks.insert(task_id.clone())
             && let Some(record) = snapshot.get(EntityKind::Task, &task_id).await?
@@ -602,20 +749,77 @@ async fn read_targets(
             tasks.push(*task);
         }
     }
-    Ok((tasks, runs))
+    Ok(Some((tasks, runs)))
 }
 
-async fn load_project_snapshot(
+async fn visit_task_runs(
     snapshot: &dyn ReadSnapshot,
-    run_ids: Vec<String>,
-) -> Result<ProjectSnapshot, StoreError> {
-    let mut tasks = Vec::new();
-    let mut task_revisions = Vec::new();
+    task: String,
+    cancelled: &AtomicBool,
+    mut visit: impl FnMut(u64, Run),
+) -> Result<bool, StoreError> {
+    let filter = Filter::Runs {
+        task: Some(task),
+        agent: None,
+        finished_since: None,
+    };
     let mut page = PageRequest {
         limit: PAGE_LIMIT,
         ..PageRequest::default()
     };
     loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let found = snapshot.list(&filter, &page).await?;
+        for record in found.items {
+            if let Entity::Run(run) = record.entity {
+                visit(record.revision.get(), *run);
+            }
+        }
+        let Some(cursor) = found.next_cursor else {
+            return Ok(true);
+        };
+        page.cursor = Some(cursor);
+    }
+}
+
+async fn read_history(
+    snapshot: &dyn ReadSnapshot,
+    pending: Vec<String>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Option<RunHistory>, StoreError> {
+    let mut history = RunHistory::new();
+    for task in pending {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let ids = history.entry(task.clone()).or_default();
+        if !visit_task_runs(snapshot, task, &cancelled, |_, run| {
+            ids.insert(run.id);
+        })
+        .await?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(history))
+}
+
+async fn load_project_snapshot(
+    snapshot: &dyn ReadSnapshot,
+    query: ProjectQuery,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Option<ProjectSnapshot>, StoreError> {
+    let mut tasks = Vec::new();
+    let mut page = PageRequest {
+        limit: PAGE_LIMIT,
+        ..PageRequest::default()
+    };
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let found = snapshot
             .list(
                 &Filter::Tasks {
@@ -627,8 +831,11 @@ async fn load_project_snapshot(
             .await?;
         for record in found.items {
             if let Entity::Task(task) = record.entity {
-                task_revisions.push((task.id.clone(), record.revision.get(), task.status));
-                tasks.push(*task);
+                tasks.push(TaskObservation::new(
+                    *task,
+                    record.revision.get(),
+                    query.batch,
+                ));
             }
         }
         let Some(cursor) = found.next_cursor else {
@@ -637,18 +844,20 @@ async fn load_project_snapshot(
         page.cursor = Some(cursor);
     }
 
-    let mut agents = Vec::new();
-    let mut agent_revisions = Vec::new();
+    let mut agents = BTreeMap::new();
     let mut page = PageRequest {
         limit: PAGE_LIMIT,
         ..PageRequest::default()
     };
     loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let found = snapshot.list(&Filter::Agents, &page).await?;
         for record in found.items {
             if let Entity::Agent(agent) = record.entity {
-                agent_revisions.push((agent.id.clone(), record.revision.get(), agent.status));
-                agents.push(*agent);
+                let observed = AgentObservation::new(&agent, record.revision.get());
+                agents.insert(agent.id, observed);
             }
         }
         let Some(cursor) = found.next_cursor else {
@@ -657,30 +866,259 @@ async fn load_project_snapshot(
         page.cursor = Some(cursor);
     }
 
-    let leases = snapshot.read_leases().await?;
-    let mut target_runs = Vec::with_capacity(run_ids.len());
-    let mut run_revisions = Vec::with_capacity(run_ids.len());
-    for run_id in run_ids {
-        if let Some(record) = snapshot.get(EntityKind::Run, &run_id).await?
-            && let Entity::Run(run) = record.entity
-        {
-            run_revisions.push((run.id.clone(), record.revision.get(), run.status));
-            target_runs.push(*run);
+    let mut leases = BTreeMap::new();
+    let mut after = None;
+    loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let page = snapshot
+            .read_lease_page(after.as_deref(), PAGE_LIMIT)
+            .await?;
+        let last = page.len() < PAGE_LIMIT;
+        after = page.last().map(|lease| lease.task.clone());
+        for lease in page {
+            leases.insert(lease.task, lease.run);
+        }
+        if last {
+            break;
         }
     }
 
-    task_revisions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    agent_revisions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    run_revisions.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    Ok(ProjectSnapshot {
+    let mut target_runs = BTreeMap::new();
+    for run_id in query.run_ids {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if let Some(record) = snapshot.get(EntityKind::Run, &run_id).await?
+            && let Entity::Run(run) = record.entity
+        {
+            target_runs.insert(run.id, (record.revision.get(), run.status));
+        }
+    }
+
+    let mut new_runs = BTreeMap::new();
+    for (task, before) in query.before {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut newest: Option<NewRun> = None;
+        if !visit_task_runs(snapshot, task.clone(), &cancelled, |revision, run| {
+            if !before.contains(&run.id)
+                && newest.as_ref().is_none_or(|best| {
+                    run.started_at > best.started_at
+                        || (run.started_at == best.started_at && run.id < best.id)
+                })
+            {
+                newest = Some(NewRun {
+                    started_at: run.started_at,
+                    id: run.id,
+                    revision,
+                    status: run.status,
+                });
+            }
+        })
+        .await?
+        {
+            return Ok(None);
+        }
+        if let Some(run) = newest {
+            new_runs.insert(task, run);
+        }
+    }
+    Ok(Some(ProjectSnapshot {
         tasks,
         agents,
         leases,
         target_runs,
-        task_revisions,
-        agent_revisions,
-        run_revisions,
-    })
+        new_runs,
+    }))
+}
+
+enum Hydration {
+    Ready(BoundedResult),
+    TooLarge,
+    Cancelled,
+}
+
+// Observe, settle exit status, and hydrate selected tasks within one storage
+// snapshot so concurrent retries or deletions cannot split exit_code from the
+// serialized terminal task payloads.
+async fn observe_run_all_pass(
+    snapshot: &dyn ReadSnapshot,
+    mut state: RunAllPassState,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)] before_hydrate: Option<BoundaryHook>,
+) -> Result<RunAllPass, StoreError> {
+    let query = ProjectQuery {
+        run_ids: state.targets.values().cloned().collect(),
+        before: std::mem::take(&mut state.before),
+        batch: false,
+    };
+    let Some(mut snap) = load_project_snapshot(snapshot, query, Arc::clone(&cancelled)).await?
+    else {
+        return Ok(RunAllPass::Cancelled);
+    };
+
+    for (task, run_id) in &mut state.targets {
+        // A later competing run can also complete after this request's
+        // own start in the same round. The ticket still owns its receipt.
+        if let Some(new_run) = snap.new_runs.get(task)
+            && *run_id != new_run.id
+        {
+            run_id.clone_from(&new_run.id);
+            snap.target_runs
+                .insert(new_run.id.clone(), (new_run.revision, new_run.status));
+        }
+    }
+
+    let dispatchable: BTreeSet<&str> = snap
+        .tasks
+        .iter()
+        .filter(|task| task.dispatchable)
+        .map(|task| task.id.as_str())
+        .collect();
+    let mut newly_leased_runs = Vec::new();
+    state.pending.retain(|id| {
+        // A run can finish and release its lease during the round. Prefer
+        // the new history entry, then follow an already visible lease.
+        if let Some(new_run) = snap.new_runs.get(id) {
+            state.targets.insert(id.clone(), new_run.id.clone());
+            snap.target_runs
+                .insert(new_run.id.clone(), (new_run.revision, new_run.status));
+            state.progressed = true;
+            false
+        } else if let Some(run_id) = snap.leases.get(id) {
+            state.targets.insert(id.clone(), run_id.clone());
+            newly_leased_runs.push(run_id.clone());
+            state.progressed = true;
+            false
+        } else {
+            dispatchable.contains(id.as_str())
+        }
+    });
+
+    for run_id in newly_leased_runs {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(RunAllPass::Cancelled);
+        }
+        if snap.target_runs.contains_key(&run_id) {
+            continue;
+        }
+        if let Some(record) = snapshot.get(EntityKind::Run, &run_id).await?
+            && let Entity::Run(run) = record.entity
+        {
+            snap.target_runs
+                .insert(run.id, (record.revision.get(), run.status));
+        }
+    }
+
+    let active_runs: BTreeSet<&str> = state.targets.values().map(String::as_str).collect();
+    snap.target_runs
+        .retain(|id, _| active_runs.contains(id.as_str()));
+
+    let mut finished = true;
+    let mut failed = false;
+    for run_id in state.targets.values() {
+        let Some((_, status)) = snap.target_runs.get(run_id) else {
+            return Ok(RunAllPass::MissingRun);
+        };
+        finished &= !matches!(status, RunStatus::Preparing | RunStatus::Running);
+        failed |= *status != RunStatus::Succeeded;
+    }
+
+    let idle = snap.leases.is_empty();
+    let task_ids: Vec<String> = if finished {
+        snap.tasks
+            .iter()
+            .filter(|task| state.targets.contains_key(&task.id))
+            .map(|task| task.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let current = snap.into_fingerprint();
+    if state.progressed {
+        state.idle_revisits = 0;
+    }
+    let exhausted = if !state.progressed && idle {
+        if current == state.settled {
+            true
+        } else {
+            state.idle_revisits += 1;
+            state.idle_revisits >= MAX_IDLE_REVISITS
+        }
+    } else {
+        false
+    };
+    if finished && (state.pending.is_empty() || exhausted) {
+        drop(current);
+        drop(state);
+        #[cfg(test)]
+        if let Some(hook) = before_hydrate {
+            hook().await;
+        }
+        return match hydrate_outcome(snapshot, task_ids, i32::from(failed), &cancelled).await? {
+            Hydration::Ready(body) => Ok(RunAllPass::Settled(body)),
+            Hydration::TooLarge => Ok(RunAllPass::TooLarge),
+            Hydration::Cancelled => Ok(RunAllPass::Cancelled),
+        };
+    }
+
+    Ok(RunAllPass::Continue(RunAllNext {
+        pending: state.pending,
+        targets: state.targets,
+        settled: current,
+        idle_revisits: state.idle_revisits,
+    }))
+}
+
+// Hydrate one task at a time within the settling snapshot. The existing frame
+// bound applies to the reply and never limits admission to the round.
+async fn hydrate_outcome(
+    snapshot: &dyn ReadSnapshot,
+    ids: Vec<String>,
+    exit_code: i32,
+    cancelled: &AtomicBool,
+) -> Result<Hydration, StoreError> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(Hydration::Cancelled);
+    }
+    let mut writer = BoundedResult::default();
+    if writer.write_all(br#"{"tasks":["#).is_err() {
+        return Ok(Hydration::TooLarge);
+    }
+    let mut separator: &[u8] = b"";
+    for id in ids {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(Hydration::Cancelled);
+        }
+        if let Some(record) = snapshot.get(EntityKind::Task, &id).await?
+            && let Entity::Task(task) = record.entity
+        {
+            if writer.write_all(separator).is_err()
+                || serde_json::to_writer(&mut writer, &task).is_err()
+            {
+                return Ok(Hydration::TooLarge);
+            }
+            separator = b",";
+        }
+    }
+    if write!(writer, "],\"exit_code\":{exit_code}}}").is_err() {
+        return Ok(Hydration::TooLarge);
+    }
+    Ok(Hydration::Ready(writer))
+}
+
+fn missing_run(sample: &LaunchSample) -> ErrorBody {
+    by_log(
+        ErrorBody::new(
+            ErrorCode::Conflict,
+            "observed run record disappeared",
+            Execution::NotExecuted,
+        ),
+        sample,
+    )
 }
 
 fn runs_finished(
@@ -690,14 +1128,7 @@ fn runs_finished(
 ) -> Result<bool, ErrorBody> {
     for (_, run_id) in targets {
         let Some(run) = runs.iter().find(|run| &run.id == run_id) else {
-            return Err(by_log(
-                ErrorBody::new(
-                    ErrorCode::Conflict,
-                    "observed run record disappeared",
-                    Execution::NotExecuted,
-                ),
-                sample,
-            ));
+            return Err(missing_run(sample));
         };
         if matches!(run.status, RunStatus::Preparing | RunStatus::Running) {
             return Ok(false);
@@ -720,36 +1151,26 @@ fn run_outcome(targets: &[(String, String)], tasks: Vec<Task>, runs: &[Run]) -> 
     }
 }
 
-fn is_idle_local_agent(agent: &Agent) -> bool {
-    agent.status == AgentStatus::Idle && agent.current_task.is_none() && agent.remote.is_none()
-}
-
-fn dependencies_done(task: &Task, tasks: &[Task]) -> bool {
-    task.depends_on.iter().all(|dep| {
-        tasks
-            .iter()
-            .find(|other| other.id == *dep)
-            .is_some_and(|other| other.status == TaskStatus::Done)
-    })
-}
-
-fn has_unsettleable_spent_retry(tasks: &[Task], agents: &[Agent]) -> bool {
-    let any_idle_local = agents.iter().any(is_idle_local_agent);
-    tasks.iter().any(|task| {
-        if task.status != TaskStatus::Retrying
-            || task.attempts < task.max_attempts
-            || task.awaits_approval()
-            || !dependencies_done(task, tasks)
-        {
-            return false;
-        }
-        match task.assignee.as_deref() {
-            Some(assignee) => !agents
-                .iter()
-                .any(|agent| agent.id == assignee && is_idle_local_agent(agent)),
-            None => !any_idle_local,
-        }
-    })
+fn has_unsettleable_spent_retry(
+    tasks: &[TaskObservation],
+    agents: &BTreeMap<String, AgentObservation>,
+) -> bool {
+    let done: BTreeSet<_> = tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Done)
+        .map(|task| &task.id)
+        .collect();
+    let any_idle_local = agents.values().any(|agent| agent.idle_local);
+    tasks
+        .iter()
+        .filter_map(|task| task.spent_retry.as_ref())
+        .any(|retry| {
+            retry.depends_on.iter().all(|id| done.contains(id))
+                && match &retry.assignee {
+                    Some(id) => !agents.get(id).is_some_and(|agent| agent.idle_local),
+                    None => !any_idle_local,
+                }
+        })
 }
 
 fn by_log(mut body: ErrorBody, sample: &LaunchSample) -> ErrorBody {
@@ -901,9 +1322,9 @@ async fn race_cancel<T>(ctx: &OpContext, work: impl Future<Output = T>) -> Optio
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
+    use orch_core::store::leases::{ClaimOutcome, NewLease};
     use orch_core::store::{Lane, Principal, Storage, StorageExt};
     use orch_domain::{
         Agent, AgentConfig, AgentStats, AgentStatus, Run, RunStatus, Task, TaskStatus,
@@ -962,6 +1383,8 @@ mod tests {
         rounds: Mutex<VecDeque<RoundAction>>,
         round_calls: Mutex<Vec<String>>,
         read_error: Mutex<Option<fn() -> NativeReadError>>,
+        before_observe: Mutex<VecDeque<BoundaryHook>>,
+        before_hydrate: Mutex<VecDeque<BoundaryHook>>,
         sample: Arc<Mutex<LaunchSample>>,
     }
 
@@ -974,8 +1397,24 @@ mod tests {
                 rounds: Mutex::default(),
                 round_calls: Mutex::default(),
                 read_error: Mutex::default(),
+                before_observe: Mutex::default(),
+                before_hydrate: Mutex::default(),
                 sample: Arc::new(Mutex::new(LaunchSample::default())),
             }
+        }
+
+        fn push_before_observe(&self, hook: BoundaryHook) {
+            self.before_observe
+                .lock()
+                .expect("before observe queue")
+                .push_back(hook);
+        }
+
+        fn push_before_hydrate(&self, hook: BoundaryHook) {
+            self.before_hydrate
+                .lock()
+                .expect("before hydrate queue")
+                .push_back(hook);
         }
 
         fn push_open_ok(&self) -> Arc<AtomicBool> {
@@ -1073,6 +1512,7 @@ mod tests {
             &self,
             caller: Caller,
             targets: Vec<(String, String)>,
+            cancelled: Arc<AtomicBool>,
         ) -> BoxFuture<TargetsResult> {
             let storage = Arc::clone(&self.storage);
             let forced = *self.read_error.lock().expect("read error");
@@ -1081,11 +1521,16 @@ mod tests {
                     return Err(failure());
                 }
                 let snapshot = storage.read(caller).await?;
-                Ok(read_targets(snapshot.as_ref(), targets).await)
+                Ok(read_targets(snapshot.as_ref(), targets, cancelled).await)
             })
         }
 
-        fn read_project(&self, caller: Caller, run_ids: Vec<String>) -> BoxFuture<ProjectResult> {
+        fn read_project(
+            &self,
+            caller: Caller,
+            query: ProjectQuery,
+            cancelled: Arc<AtomicBool>,
+        ) -> BoxFuture<Observation<Option<ProjectSnapshot>>> {
             let storage = Arc::clone(&self.storage);
             let forced = *self.read_error.lock().expect("read error");
             Box::pin(async move {
@@ -1093,7 +1538,54 @@ mod tests {
                     return Err(failure());
                 }
                 let snapshot = storage.read(caller).await?;
-                Ok(load_project_snapshot(snapshot.as_ref(), run_ids).await)
+                Ok(load_project_snapshot(snapshot.as_ref(), query, cancelled).await)
+            })
+        }
+
+        fn read_history(
+            &self,
+            caller: Caller,
+            pending: Vec<String>,
+            cancelled: Arc<AtomicBool>,
+        ) -> BoxFuture<Observation<Option<RunHistory>>> {
+            let storage = Arc::clone(&self.storage);
+            let forced = *self.read_error.lock().expect("read error");
+            Box::pin(async move {
+                if let Some(failure) = forced {
+                    return Err(failure());
+                }
+                let snapshot = storage.read(caller).await?;
+                Ok(read_history(snapshot.as_ref(), pending, cancelled).await)
+            })
+        }
+
+        fn observe_run_all(
+            &self,
+            caller: Caller,
+            state: RunAllPassState,
+            cancelled: Arc<AtomicBool>,
+        ) -> BoxFuture<Observation<RunAllPass>> {
+            let storage = Arc::clone(&self.storage);
+            let forced = *self.read_error.lock().expect("read error");
+            let before_observe = self
+                .before_observe
+                .lock()
+                .expect("before observe queue")
+                .pop_front();
+            let before_hydrate = self
+                .before_hydrate
+                .lock()
+                .expect("before hydrate queue")
+                .pop_front();
+            Box::pin(async move {
+                if let Some(hook) = before_observe {
+                    hook().await;
+                }
+                if let Some(failure) = forced {
+                    return Err(failure());
+                }
+                let snapshot = storage.read(caller).await?;
+                Ok(observe_run_all_pass(snapshot.as_ref(), state, cancelled, before_hydrate).await)
             })
         }
     }
@@ -1104,19 +1596,45 @@ mod tests {
         request: &Request,
         port: &ScriptedPort,
     ) -> Result<Box<RawValue>, ErrorBody> {
+        run_scripted_result(ctx, caller, request, port)
+            .await
+            .map(|result| result.body)
+    }
+
+    async fn run_scripted_result(
+        ctx: &OpContext,
+        caller: &Caller,
+        request: &Request,
+        port: &ScriptedPort,
+    ) -> Result<DispatchResult, ErrorBody> {
         let open_launch = |caller, kind| port.open_launch(caller, kind);
         let launch_round = |ticket: &FakeTicket, round| port.launch_round(ticket, round);
-        let read_targets_fn = |caller, targets| port.read_targets(caller, targets);
-        let read_project_fn = |caller, run_ids| port.read_project(caller, run_ids);
+        let cancelled = Arc::clone(&ctx.cancelled);
+        let read_targets_fn = {
+            let cancelled = Arc::clone(&cancelled);
+            move |caller, targets| port.read_targets(caller, targets, Arc::clone(&cancelled))
+        };
+        let read_project_fn = {
+            let cancelled = Arc::clone(&cancelled);
+            move |caller, query| port.read_project(caller, query, Arc::clone(&cancelled))
+        };
+        let read_history_fn = {
+            let cancelled = Arc::clone(&cancelled);
+            move |caller, pending| port.read_history(caller, pending, Arc::clone(&cancelled))
+        };
+        let observe_run_all_fn = {
+            let cancelled = Arc::clone(&cancelled);
+            move |caller, state| port.observe_run_all(caller, state, Arc::clone(&cancelled))
+        };
         let ops = Ops {
             open_launch: &open_launch,
             launch_round: &launch_round,
             read_targets: &read_targets_fn,
+            read_history: &read_history_fn,
             read_project: &read_project_fn,
+            observe_run_all: &observe_run_all_fn,
         };
-        run_with(ctx, caller, request, &ops)
-            .await
-            .map(|result| result.body)
+        run_with(ctx, caller, request, &ops).await
     }
 
     struct Fixture {
@@ -2031,115 +2549,826 @@ mod tests {
 
     #[tokio::test]
     async fn run_all_follows_a_lease_acquired_by_another_caller() {
+        let fixture = Fixture::new();
         let task = make_task();
-        let running = Task {
-            status: TaskStatus::InProgress,
-            ..task.clone()
-        };
-        let lease = Lease {
-            task: task.id.clone(),
-            agent: "agt_other".into(),
-            run: "run_other".into(),
-            lineage: "synthetic".into(),
-            epoch: 1,
-            expires_at: 100,
-        };
-        let run = make_run(&lease.run, &task.id, &lease.agent, RunStatus::Running);
-        let unrelated = Task {
-            id: "tsk_late".into(),
-            ..make_task()
-        };
-        let done = Task {
-            status: TaskStatus::Done,
-            ..task.clone()
-        };
-        let succeeded = Run {
-            status: RunStatus::Succeeded,
-            ..run.clone()
-        };
-        let snapshot = |tasks, leases, target_runs| ProjectSnapshot {
-            tasks,
-            leases,
-            target_runs,
-            agents: Vec::new(),
-            task_revisions: Vec::new(),
-            agent_revisions: Vec::new(),
-            run_revisions: Vec::new(),
-        };
-        let snapshots = Mutex::new(VecDeque::from([
-            (vec![], snapshot(vec![task.clone()], vec![], vec![])),
-            (
-                vec![],
-                snapshot(
-                    vec![running.clone(), unrelated.clone()],
-                    vec![lease.clone()],
-                    vec![],
-                ),
-            ),
-            (
-                vec![lease.run.clone()],
-                snapshot(
-                    vec![running, unrelated.clone()],
-                    vec![lease.clone()],
-                    vec![run],
-                ),
-            ),
-            (
-                vec![lease.run],
-                snapshot(vec![done, unrelated], vec![], vec![succeeded]),
-            ),
-        ]));
-        let calls = Mutex::new(Vec::new());
-        let witness = Arc::new(Mutex::new(LaunchSample::default()));
-        let ops = Ops {
-            open_launch: &|_, _| {
-                Box::pin(std::future::ready(Ok(FakeTicket {
-                    sample: Arc::clone(&witness),
-                    dropped: Arc::new(AtomicBool::new(false)),
-                })))
-            },
-            launch_round: &|_, round| {
-                let Round::Tasks {
-                    ids,
-                    explicit: false,
-                } = round
-                else {
-                    panic!("only an ordinary round over frozen members is allowed");
-                };
-                calls.lock().expect("round calls").push(ids);
-                Box::pin(std::future::ready(Ok(RoundResult {
-                    launched: vec![],
+        fixture.seed_task(task.clone()).await;
+        fixture
+            .seed_agent(Agent {
+                id: "agt_other".into(),
+                ..make_agent()
+            })
+            .await;
+        // Seed run_other before run_all starts so it is already in the pre-round
+        // history set and run_all must follow it through the active lease fallback.
+        fixture
+            .seed_run(make_run(
+                "run_other",
+                &task.id,
+                "agt_other",
+                RunStatus::Running,
+            ))
+            .await;
+
+        let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+        port.push_open_ok();
+        let granted_lease = Arc::new(Mutex::new(None::<(String, u64)>));
+        let storage1 = Arc::clone(&fixture.storage);
+        let caller1 = fixture.caller();
+        let expected_task = task.id.clone();
+        let granted_slot = Arc::clone(&granted_lease);
+        port.push_round(Box::new(move |_, round| {
+            Box::pin(async move {
+                assert!(
+                    matches!(round, Round::Tasks { ids, explicit: false } if ids == [expected_task])
+                );
+                let id = task.id.clone();
+                let granted = storage1
+                    .transaction(caller1, Lane::Entities, move |unit| {
+                        let row = unit.get(EntityKind::Task, &id)?.expect("pending task");
+                        let Entity::Task(mut task) = row.entity else {
+                            panic!("expected task");
+                        };
+                        task.status = TaskStatus::InProgress;
+                        unit.update(Entity::Task(task), row.revision)?;
+                        let claim = NewLease {
+                            task: id,
+                            agent: "agt_other".into(),
+                            run: "run_other".into(),
+                        };
+                        let ClaimOutcome::Granted(lease) = unit.claim_lease(&claim, 100)? else {
+                            panic!("expected lease grant");
+                        };
+                        unit.create(Entity::Task(Box::new(Task {
+                            id: "tsk_late".into(),
+                            ..make_task()
+                        })))?;
+                        Ok((lease.lineage, lease.epoch))
+                    })
+                    .await
+                    .expect("competing caller acquires lease and inserts late task");
+                *granted_slot.lock().expect("lease slot") = Some(granted);
+                Ok(RoundResult {
+                    launched: Vec::new(),
                     ended_by: None,
                     sample: LaunchSample::default(),
-                })))
-            },
-            read_targets: &|_, _| panic!("only project snapshots are expected"),
-            read_project: &|_, run_ids| {
-                let (expected, snapshot) = snapshots
-                    .lock()
-                    .expect("snapshot queue")
-                    .pop_front()
-                    .expect("an observation was scripted");
-                assert_eq!(run_ids, expected);
-                Box::pin(std::future::ready(Ok(Ok(snapshot))))
-            },
-        };
+                })
+            })
+        }));
 
-        let reply = run_all(
+        // Pass 1 observes the active lease and Running run; pass 2 observes the
+        // completed run, terminal task and released lease in one settling snapshot.
+        port.push_before_observe(Box::new(|| Box::pin(std::future::ready(()))));
+        let storage2 = Arc::clone(&fixture.storage);
+        let caller2 = fixture.caller();
+        let finish_id = make_task().id;
+        port.push_before_observe(Box::new(move || {
+            Box::pin(async move {
+                let (lineage, epoch) = granted_lease
+                    .lock()
+                    .expect("lease slot")
+                    .clone()
+                    .expect("lease was granted in round 1");
+                storage2
+                    .transaction(caller2, Lane::Entities, move |unit| {
+                        let run_row = unit.get(EntityKind::Run, "run_other")?.expect("leased run");
+                        let Entity::Run(mut run) = run_row.entity else {
+                            panic!("expected run");
+                        };
+                        run.status = RunStatus::Succeeded;
+                        unit.update(Entity::Run(run), run_row.revision)?;
+                        let task_row = unit
+                            .get(EntityKind::Task, &finish_id)?
+                            .expect("leased task");
+                        let Entity::Task(mut task) = task_row.entity else {
+                            panic!("expected task");
+                        };
+                        task.status = TaskStatus::Done;
+                        unit.update(Entity::Task(task), task_row.revision)?;
+                        unit.release_lease(&finish_id, &lineage, epoch)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("finish competing run and release lease");
+            })
+        }));
+
+        let reply = run_scripted_result(
             &session(CallerKind::Cli, SessionMode::Normal),
-            &owner("invented"),
-            &ops,
+            &fixture.caller(),
+            &Request::DispatchRunAll(DispatchRunAllArgs {}),
+            &port,
         )
         .await
         .expect("observe the concurrently acquired lease through completion");
         let result: RunOutcome = serde_json::from_str(reply.body.get()).expect("decode result");
         assert_eq!(result.tasks.len(), 1);
-        assert_eq!(result.tasks[0].id, task.id);
+        assert_eq!(result.tasks[0].id, make_task().id);
         assert_eq!(result.tasks[0].status, TaskStatus::Done);
         assert_eq!(result.exit_code, 0);
         assert!(!reply.effect_possible);
-        assert_eq!(*calls.lock().expect("round calls"), [vec![task.id]]);
-        assert!(snapshots.lock().expect("snapshot queue").is_empty());
+        assert_eq!(
+            port.round_calls(),
+            [format!("tasks:explicit=false:{}", make_task().id)]
+        );
+        fixture.close().await;
+    }
+
+    async fn observe_intervening_run(status: Option<RunStatus>, own_start: bool) -> RunOutcome {
+        let fixture = Fixture::new();
+        let task = make_task();
+        fixture.seed_task(task.clone()).await;
+        fixture
+            .seed_agent(Agent {
+                id: "agt_1".into(),
+                ..make_agent()
+            })
+            .await;
+        // The same attempt number can already be present. An old run must
+        // never become the result merely because the task changed status.
+        fixture
+            .seed_run(make_run("run_old", &task.id, "agt_1", RunStatus::Failed))
+            .await;
+        let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+        port.push_open_ok();
+        let storage = Arc::clone(&fixture.storage);
+        let caller = fixture.caller();
+        let expected_task = task.id.clone();
+        port.push_round(Box::new(move |sample_lock, round| {
+            Box::pin(async move {
+                assert!(
+                    matches!(round, Round::Tasks { ids, explicit: false } if ids == [expected_task])
+                );
+                let id = task.id.clone();
+                storage
+                    .transaction(caller, Lane::Entities, move |unit| {
+                        let record = unit.get(EntityKind::Task, &id)?.expect("pending task");
+                        let Entity::Task(mut task) = record.entity else {
+                            panic!("expected task")
+                        };
+                        task.status = if status == Some(RunStatus::Failed) {
+                            TaskStatus::Failed
+                        } else {
+                            TaskStatus::Done
+                        };
+                        if own_start {
+                            unit.create(Entity::Run(Box::new(make_run(
+                                "run_caller",
+                                &id,
+                                "agt_1",
+                                RunStatus::Failed,
+                            ))))?;
+                        }
+                        if let Some(status) = status {
+                            let mut run = make_run("run_foreign", &id, "agt_1", status);
+                            run.started_at = "2026-01-01T00:00:01.000Z".into();
+                            unit.create(Entity::Run(Box::new(run)))?;
+                        }
+                        unit.update(Entity::Task(task), record.revision)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("write the scripted terminal snapshot with no active lease");
+                let (launched, next) = if own_start {
+                    (
+                        vec![Launched {
+                            task: task.id,
+                            run: "run_caller".into(),
+                            observed: false,
+                        }],
+                        sample(true, &["run_caller"]),
+                    )
+                } else {
+                    (Vec::new(), LaunchSample::default())
+                };
+                *sample_lock.lock().expect("sample") = next.clone();
+                Ok(RoundResult {
+                    launched,
+                    ended_by: None,
+                    sample: next,
+                })
+            })
+        }));
+        let reply = run_scripted_result(
+            &session(CallerKind::Cli, SessionMode::Normal),
+            &fixture.caller(),
+            &Request::DispatchRunAll(DispatchRunAllArgs {}),
+            &port,
+        )
+        .await
+        .expect("scripted result");
+        assert_eq!(port.round_calls().len(), 1);
+        assert_eq!(reply.effect_possible, own_start);
+        fixture.close().await;
+        serde_json::from_str(reply.body.get()).expect("decode result")
+    }
+
+    #[tokio::test]
+    async fn run_all_includes_intervening_foreign_failure() {
+        let result = observe_intervening_run(Some(RunStatus::Failed), false).await;
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.tasks.len(), 1);
+        assert_eq!(result.tasks[0].id, make_task().id);
+    }
+
+    #[tokio::test]
+    async fn run_all_includes_intervening_foreign_success() {
+        let result = observe_intervening_run(Some(RunStatus::Succeeded), false).await;
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.tasks.len(), 1);
+        assert_eq!(result.tasks[0].id, make_task().id);
+    }
+
+    #[tokio::test]
+    async fn run_all_ignores_history_without_an_intervening_run() {
+        let result = observe_intervening_run(None, false).await;
+        assert_eq!(result.exit_code, 0);
+        assert!(result.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_all_selects_a_newer_foreign_run_after_its_own_receipt() {
+        let result = observe_intervening_run(Some(RunStatus::Succeeded), true).await;
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.tasks.len(), 1);
+        assert_eq!(result.tasks[0].id, make_task().id);
+    }
+
+    #[tokio::test]
+    async fn run_all_observation_pages_and_retains_compact_state() {
+        let fixture = Fixture::new();
+        fixture
+            .storage
+            .transaction(fixture.caller(), Lane::Entities, |unit| {
+                let payload = "x".repeat(32 * 1024);
+                for n in 0..=PAGE_LIMIT {
+                    let task = Task {
+                        id: format!("tsk_{n:03}"),
+                        description: payload.clone(),
+                        ..make_task()
+                    };
+                    let agent = Agent {
+                        id: format!("agt_{n:03}"),
+                        role: Some(payload.clone()),
+                        ..make_agent()
+                    };
+                    let run = make_run(
+                        &format!("run_{n:03}"),
+                        &task.id,
+                        &agent.id,
+                        RunStatus::Running,
+                    );
+                    let claim = NewLease {
+                        task: task.id.clone(),
+                        agent: agent.id.clone(),
+                        run: run.id.clone(),
+                    };
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                    unit.create(Entity::Run(Box::new(run)))?;
+                    assert!(matches!(
+                        unit.claim_lease(&claim, 0)?,
+                        ClaimOutcome::Granted(_)
+                    ));
+
+                    let old_run = make_run(
+                        &format!("run_history_{n:03}"),
+                        "tsk_000",
+                        "agt_000",
+                        RunStatus::Failed,
+                    );
+                    unit.create(Entity::Run(Box::new(old_run)))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed multiple pages of invented rows");
+
+        let reader = fixture
+            .storage
+            .read(fixture.caller())
+            .await
+            .expect("open before snapshot");
+        let before = read_history(
+            reader.as_ref(),
+            vec!["tsk_000".into()],
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("paged history")
+        .expect("history read not cancelled");
+        assert_eq!(before["tsk_000"].len(), PAGE_LIMIT + 2);
+        drop(reader);
+
+        let mut new_run = make_run("run_new", "tsk_000", "agt_000", RunStatus::Succeeded);
+        new_run.attempt = 0; // Appears beyond the first attempt-ordered page.
+        fixture.seed_run(new_run).await;
+        let reader = fixture
+            .storage
+            .read(fixture.caller())
+            .await
+            .expect("open after snapshot");
+        let snapshot = load_project_snapshot(
+            reader.as_ref(),
+            ProjectQuery {
+                run_ids: vec![format!("run_{PAGE_LIMIT:03}")],
+                before,
+                batch: false,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("read all compact pages")
+        .expect("project read not cancelled");
+        assert_eq!(snapshot.tasks.len(), PAGE_LIMIT + 1);
+        assert_eq!(snapshot.agents.len(), PAGE_LIMIT + 1);
+        assert_eq!(snapshot.leases.len(), PAGE_LIMIT + 1);
+        assert_eq!(
+            snapshot.leases[&format!("tsk_{PAGE_LIMIT:03}")],
+            format!("run_{PAGE_LIMIT:03}")
+        );
+        assert_eq!(snapshot.new_runs["tsk_000"].id, "run_new");
+        assert_eq!(snapshot.new_runs["tsk_000"].status, RunStatus::Succeeded);
+        assert_eq!(
+            snapshot.target_runs[&format!("run_{PAGE_LIMIT:03}")].1,
+            RunStatus::Running
+        );
+        let TaskObservation {
+            id,
+            revision,
+            status,
+            dispatchable,
+            spent_retry,
+        } = snapshot
+            .tasks
+            .into_iter()
+            .find(|task| task.id == "tsk_000")
+            .expect("first task");
+        assert_eq!(
+            (id.as_str(), revision, status, dispatchable),
+            ("tsk_000", 1, TaskStatus::Todo, true)
+        );
+        assert!(spent_retry.is_none());
+        let AgentObservation {
+            revision,
+            status,
+            idle_local,
+        } = &snapshot.agents["agt_000"];
+        assert_eq!(
+            (*revision, *status, *idle_local),
+            (1, AgentStatus::Idle, true)
+        );
+        drop(reader);
+        fixture.close().await;
+    }
+
+    async fn run_all_with_boundary_mutation(
+        mutate_after_settle: impl FnOnce(Arc<SqliteStorage>, Caller, String) -> BoxFuture<()>
+        + Send
+        + 'static,
+    ) -> (RunOutcome, Task, Option<Task>) {
+        let fixture = Fixture::new();
+        let task = make_task();
+        let expected_terminal = Task {
+            status: TaskStatus::Failed,
+            attempts: 1,
+            updated_at: "2026-01-01T00:00:02.000Z".into(),
+            ..task.clone()
+        };
+        fixture.seed_task(task.clone()).await;
+        fixture
+            .seed_agent(Agent {
+                id: "agt_1".into(),
+                ..make_agent()
+            })
+            .await;
+        fixture
+            .seed_run(make_run("run_old", &task.id, "agt_1", RunStatus::Succeeded))
+            .await;
+
+        let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+        port.push_open_ok();
+        let storage_round = Arc::clone(&fixture.storage);
+        let caller_round = fixture.caller();
+        let expected_id = expected_terminal.id.clone();
+        let terminal_for_round = expected_terminal.clone();
+        port.push_round(Box::new(move |_, round| {
+            Box::pin(async move {
+                assert!(
+                    matches!(round, Round::Tasks { ids, explicit: false } if ids == [expected_id])
+                );
+                let id = terminal_for_round.id.clone();
+                storage_round
+                    .transaction(caller_round, Lane::Entities, move |unit| {
+                        let record = unit.get(EntityKind::Task, &id)?.expect("pending task");
+                        let mut run = make_run("run_foreign", &id, "agt_1", RunStatus::Failed);
+                        run.started_at = "2026-01-01T00:00:01.000Z".into();
+                        unit.create(Entity::Run(Box::new(run)))?;
+                        unit.update(Entity::Task(Box::new(terminal_for_round)), record.revision)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("write terminal foreign failure with no active lease");
+                Ok(RoundResult {
+                    launched: Vec::new(),
+                    ended_by: None,
+                    sample: LaunchSample::default(),
+                })
+            })
+        }));
+
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let hook_fired_clone = Arc::clone(&hook_fired);
+        let storage_hook = Arc::clone(&fixture.storage);
+        let caller_hook = fixture.caller();
+        let task_id_hook = task.id.clone();
+        port.push_before_hydrate(Box::new(move || {
+            Box::pin(async move {
+                mutate_after_settle(storage_hook, caller_hook, task_id_hook).await;
+                hook_fired_clone.store(true, Ordering::SeqCst);
+            })
+        }));
+
+        let reply = run_scripted_result(
+            &session(CallerKind::Cli, SessionMode::Normal),
+            &fixture.caller(),
+            &Request::DispatchRunAll(DispatchRunAllArgs {}),
+            &port,
+        )
+        .await
+        .expect("single-snapshot run_all settles and hydrates coherently");
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "concurrent boundary mutation must have committed before hydration"
+        );
+        assert!(!reply.effect_possible);
+        let outcome: RunOutcome = serde_json::from_str(reply.body.get()).expect("decode outcome");
+
+        let fresh = fixture
+            .storage
+            .read(fixture.caller())
+            .await
+            .expect("open fresh post-reply snapshot");
+        let after = fresh
+            .get(EntityKind::Task, &task.id)
+            .await
+            .expect("read post-reply task")
+            .map(|record| match record.entity {
+                Entity::Task(task) => *task,
+                _ => panic!("expected task"),
+            });
+        drop(fresh);
+        fixture.close().await;
+        (outcome, expected_terminal, after)
+    }
+
+    #[tokio::test]
+    async fn run_all_preserves_terminal_task_across_concurrent_retry_at_hydration_boundary() {
+        let (outcome, expected_terminal, after) =
+            run_all_with_boundary_mutation(|storage, caller, task_id| {
+                Box::pin(async move {
+                    let id = task_id.clone();
+                    storage
+                        .transaction(caller.clone(), Lane::Entities, move |unit| {
+                            let row = unit.get(EntityKind::Task, &id)?.expect("failed task");
+                            let Entity::Task(mut retried) = row.entity else {
+                                panic!("expected task");
+                            };
+                            assert_eq!(retried.status, TaskStatus::Failed);
+                            retried.status = TaskStatus::Todo;
+                            retried.updated_at = "2026-01-01T00:00:03.000Z".into();
+                            unit.update(Entity::Task(retried), row.revision)?;
+                            Ok(())
+                        })
+                        .await
+                        .expect("commit concurrent retry before hydration");
+                    // Prove sensitivity: a second snapshot opened at this boundary
+                    // would observe the retried non-terminal Todo row.
+                    let second = storage
+                        .read(caller)
+                        .await
+                        .expect("open fresh comparison snapshot");
+                    let Entity::Task(fresh_task) = second
+                        .get(EntityKind::Task, &task_id)
+                        .await
+                        .expect("read retried row in fresh snapshot")
+                        .expect("retried row exists")
+                        .entity
+                    else {
+                        panic!("expected task");
+                    };
+                    assert_eq!(fresh_task.status, TaskStatus::Todo);
+                    drop(second);
+                })
+            })
+            .await;
+
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.tasks, vec![expected_terminal]);
+        assert_eq!(
+            after.expect("retried task remains stored").status,
+            TaskStatus::Todo
+        );
+    }
+
+    #[tokio::test]
+    async fn run_all_preserves_terminal_task_across_concurrent_deletion_at_hydration_boundary() {
+        let (outcome, expected_terminal, after) =
+            run_all_with_boundary_mutation(|storage, caller, task_id| {
+                Box::pin(async move {
+                    let id = task_id.clone();
+                    storage
+                        .transaction(caller.clone(), Lane::Entities, move |unit| {
+                            let row = unit.get(EntityKind::Task, &id)?.expect("failed task");
+                            unit.delete(EntityKind::Task, &id, row.revision)?;
+                            Ok(())
+                        })
+                        .await
+                        .expect("commit concurrent deletion before hydration");
+                    // Prove sensitivity: a second snapshot opened at this boundary
+                    // would omit the deleted task while keeping exit_code = 1.
+                    let second = storage
+                        .read(caller)
+                        .await
+                        .expect("open fresh comparison snapshot");
+                    assert!(
+                        second
+                            .get(EntityKind::Task, &task_id)
+                            .await
+                            .expect("read deleted row in fresh snapshot")
+                            .is_none()
+                    );
+                    drop(second);
+                })
+            })
+            .await;
+
+        assert_eq!(outcome.exit_code, 1);
+        assert_eq!(outcome.tasks, vec![expected_terminal]);
+        assert!(after.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_all_breaks_equal_start_time_ties_by_ascending_run_id() {
+        // Sort::Attempt orders descending by attempt, so run_z (attempt 2) is
+        // encountered before run_a (attempt 1). Ascending run ID must still
+        // choose run_a in both failure and success orientations.
+        for (run_a_status, run_z_status, task_status, expected_exit) in [
+            (
+                RunStatus::Failed,
+                RunStatus::Succeeded,
+                TaskStatus::Failed,
+                1,
+            ),
+            (RunStatus::Succeeded, RunStatus::Failed, TaskStatus::Done, 0),
+        ] {
+            let fixture = Fixture::new();
+            let task = make_task();
+            fixture.seed_task(task.clone()).await;
+            fixture
+                .seed_agent(Agent {
+                    id: "agt_1".into(),
+                    ..make_agent()
+                })
+                .await;
+            let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+            port.push_open_ok();
+            let storage = Arc::clone(&fixture.storage);
+            let caller = fixture.caller();
+            let id = task.id.clone();
+            port.push_round(Box::new(move |_, _| {
+                Box::pin(async move {
+                    storage
+                        .transaction(caller, Lane::Entities, move |unit| {
+                            let row = unit.get(EntityKind::Task, &id)?.expect("pending task");
+                            let Entity::Task(mut updated) = row.entity else {
+                                panic!("expected task");
+                            };
+                            updated.status = task_status;
+                            unit.update(Entity::Task(updated), row.revision)?;
+
+                            let mut run_z = make_run("run_z", &id, "agt_1", run_z_status);
+                            run_z.attempt = 2;
+                            run_z.started_at = "2026-01-01T00:00:01.000Z".into();
+                            unit.create(Entity::Run(Box::new(run_z)))?;
+
+                            let mut run_a = make_run("run_a", &id, "agt_1", run_a_status);
+                            run_a.attempt = 1;
+                            run_a.started_at = "2026-01-01T00:00:01.000Z".into();
+                            unit.create(Entity::Run(Box::new(run_a)))?;
+                            Ok(())
+                        })
+                        .await
+                        .expect("seed equal-time competing runs");
+                    Ok(RoundResult {
+                        launched: Vec::new(),
+                        ended_by: None,
+                        sample: LaunchSample::default(),
+                    })
+                })
+            }));
+
+            let reply = run_scripted_result(
+                &session(CallerKind::Cli, SessionMode::Normal),
+                &fixture.caller(),
+                &Request::DispatchRunAll(DispatchRunAllArgs {}),
+                &port,
+            )
+            .await
+            .expect("equal-time tie settles deterministically");
+            let outcome: RunOutcome = serde_json::from_str(reply.body.get()).expect("decode");
+            assert_eq!(outcome.exit_code, expected_exit);
+            assert_eq!(outcome.tasks.len(), 1);
+            assert_eq!(outcome.tasks[0].id, task.id);
+            assert_eq!(outcome.tasks[0].status, task_status);
+            fixture.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_all_hydration_overflow_preserves_certainty_in_single_snapshot() {
+        for (own_start, expected_execution) in
+            [(false, Execution::NotExecuted), (true, Execution::Unknown)]
+        {
+            let fixture = Fixture::new();
+            let large_body = "x".repeat(400 * 1024);
+            for i in 0..3 {
+                fixture
+                    .seed_task(Task {
+                        id: format!("tsk_big_{i}"),
+                        description: large_body.clone(),
+                        ..make_task()
+                    })
+                    .await;
+            }
+            fixture
+                .seed_agent(Agent {
+                    id: "agt_1".into(),
+                    ..make_agent()
+                })
+                .await;
+            let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+            port.push_open_ok();
+            let storage = Arc::clone(&fixture.storage);
+            let caller = fixture.caller();
+            port.push_round(Box::new(move |sample_lock, _| {
+                Box::pin(async move {
+                    storage
+                        .transaction(caller, Lane::Entities, |unit| {
+                            for i in 0..3 {
+                                let id = format!("tsk_big_{i}");
+                                let row = unit.get(EntityKind::Task, &id)?.expect("large task");
+                                let Entity::Task(mut task) = row.entity else {
+                                    panic!("expected task");
+                                };
+                                task.status = TaskStatus::Done;
+                                unit.update(Entity::Task(task), row.revision)?;
+                                let run = make_run(
+                                    &format!("run_big_{i}"),
+                                    &id,
+                                    "agt_1",
+                                    RunStatus::Succeeded,
+                                );
+                                unit.create(Entity::Run(Box::new(run)))?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        .expect("finish oversized tasks");
+                    let (launched, next) = if own_start {
+                        (
+                            (0..3)
+                                .map(|i| Launched {
+                                    task: format!("tsk_big_{i}"),
+                                    run: format!("run_big_{i}"),
+                                    observed: false,
+                                })
+                                .collect(),
+                            sample(true, &["run_big_0", "run_big_1", "run_big_2"]),
+                        )
+                    } else {
+                        (Vec::new(), LaunchSample::default())
+                    };
+                    *sample_lock.lock().expect("sample") = next.clone();
+                    Ok(RoundResult {
+                        launched,
+                        ended_by: None,
+                        sample: next,
+                    })
+                })
+            }));
+
+            let error = run_scripted_result(
+                &session(CallerKind::Cli, SessionMode::Normal),
+                &fixture.caller(),
+                &Request::DispatchRunAll(DispatchRunAllArgs {}),
+                &port,
+            )
+            .await
+            .expect_err("hydrated reply over MAX_FRAME_BYTES must fail bounded");
+            assert_eq!(error.code, ErrorCode::General);
+            assert_eq!(error.execution, expected_execution);
+            fixture.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_all_cooperative_cancellation_stops_paged_observation() {
+        let fixture = Fixture::new();
+        fixture
+            .storage
+            .transaction(fixture.caller(), Lane::Entities, |unit| {
+                for n in 0..=PAGE_LIMIT {
+                    let task = Task {
+                        id: format!("tsk_c_{n:03}"),
+                        status: if n == 0 {
+                            TaskStatus::Todo
+                        } else {
+                            TaskStatus::Done
+                        },
+                        ..make_task()
+                    };
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    let run = make_run(
+                        &format!("run_c_{n:03}"),
+                        "tsk_c_000",
+                        "agt_1",
+                        RunStatus::Succeeded,
+                    );
+                    unit.create(Entity::Run(Box::new(run)))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed multi-page cancellation fixture");
+
+        // Direct cooperative checks stop before walking pages or hydrating rows.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let reader = fixture
+            .storage
+            .read(fixture.caller())
+            .await
+            .expect("open snapshot for cooperative cancellation");
+        assert!(
+            read_history(
+                reader.as_ref(),
+                vec!["tsk_c_000".into()],
+                Arc::clone(&cancelled),
+            )
+            .await
+            .expect("cancelled history read succeeds cleanly")
+            .is_none()
+        );
+        assert!(
+            load_project_snapshot(
+                reader.as_ref(),
+                ProjectQuery::default(),
+                Arc::clone(&cancelled),
+            )
+            .await
+            .expect("cancelled project read succeeds cleanly")
+            .is_none()
+        );
+        assert!(matches!(
+            hydrate_outcome(reader.as_ref(), vec!["tsk_c_000".into()], 0, &cancelled)
+                .await
+                .expect("cancelled hydration succeeds cleanly"),
+            Hydration::Cancelled
+        ));
+        drop(reader);
+
+        // End-to-end run_all preserves ticket certainty when cancelled at the
+        // observation boundary.
+        for (own_start, expected_execution) in
+            [(false, Execution::NotExecuted), (true, Execution::Unknown)]
+        {
+            let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+            let dropped = port.push_open_ok();
+            let ctx = session(CallerKind::Cli, SessionMode::Normal);
+            port.push_round_ok(RoundResult {
+                launched: Vec::new(),
+                ended_by: None,
+                sample: sample(own_start, if own_start { &["run_c_000"] } else { &[] }),
+            });
+            let cancel_ctx = ctx.clone();
+            port.push_before_observe(Box::new(move || {
+                Box::pin(async move {
+                    cancel_ctx.cancel_observation();
+                })
+            }));
+            let error = run_scripted_result(
+                &ctx,
+                &fixture.caller(),
+                &Request::DispatchRunAll(DispatchRunAllArgs {}),
+                &port,
+            )
+            .await
+            .expect_err("cooperatively cancelled observation returns interrupted");
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert_eq!(error.message.as_str(), INTERRUPTED);
+            assert_eq!(error.execution, expected_execution);
+            assert!(dropped.load(Ordering::SeqCst));
+        }
+        fixture.close().await;
     }
 
     #[tokio::test]
@@ -2544,6 +3773,18 @@ mod tests {
 
     #[test]
     fn spent_retry_predicate_respects_assignee_locality_and_dependencies() {
+        let observe_retry = |tasks: &[Task], agents: &[Agent]| {
+            let tasks: Vec<_> = tasks
+                .iter()
+                .cloned()
+                .map(|task| TaskObservation::new(task, 1, true))
+                .collect();
+            let agents = agents
+                .iter()
+                .map(|agent| (agent.id.clone(), AgentObservation::new(agent, 1)))
+                .collect();
+            has_unsettleable_spent_retry(&tasks, &agents)
+        };
         let local_idle = make_agent();
         let mut disabled = make_agent();
         disabled.id = "agt_disabled".into();
@@ -2563,11 +3804,11 @@ mod tests {
             assignee: None,
             ..make_task()
         };
-        assert!(has_unsettleable_spent_retry(
+        assert!(observe_retry(
             std::slice::from_ref(&spent_unassigned),
             &[disabled.clone(), remote.clone()]
         ));
-        assert!(!has_unsettleable_spent_retry(
+        assert!(!observe_retry(
             std::slice::from_ref(&spent_unassigned),
             std::slice::from_ref(&local_idle)
         ));
@@ -2576,7 +3817,7 @@ mod tests {
             assignee: Some(remote.id.clone()),
             ..spent_unassigned.clone()
         };
-        assert!(has_unsettleable_spent_retry(
+        assert!(observe_retry(
             &[spent_remote_assignee],
             &[local_idle.clone(), remote]
         ));
@@ -2590,9 +3831,6 @@ mod tests {
             depends_on: vec![dep.id.clone()],
             ..spent_unassigned
         };
-        assert!(!has_unsettleable_spent_retry(
-            &[dep, spent_blocked_on_dep],
-            &[]
-        ));
+        assert!(!observe_retry(&[dep, spent_blocked_on_dep], &[]));
     }
 }
