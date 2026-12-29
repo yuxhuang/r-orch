@@ -25,7 +25,6 @@ use std::sync::Arc;
 /// configuration. The ordinal is supplied by the caller and does not version
 /// the host files. The encoded result is bounded; the legacy producers still
 /// need their own admission and allocation review before serving this reply.
-#[cfg_attr(not(test), expect(dead_code, reason = "inactive until T24 routing"))]
 pub(in crate::ops) async fn reply<F>(
     authority: &Authority<'_>,
     request: &RequestFrame3,

@@ -1,16 +1,214 @@
-use super::super::tests::assert_dormant;
+use std::sync::Arc;
+
+use orch_core::store::{Entity, EntityKind, Storage};
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_infra::storage::paths::Paths;
+use orch_proto::error::{ErrorCode, Execution};
+use orch_proto::handshake::{CallerKind, SessionMode};
+use orch_proto::v3::response::OkFrame3;
+use serde_json::{Value, json};
+
+use super::super::tests::{
+    Refusing, change_error, frame, owner_of, run_frame, run_frame_with_cancellation,
+};
+use super::super::{Authenticated, Reply, Served, admit_route};
+use crate::ops::authorization::tests::session;
+
+const ADD: &str = r#"{"alias":"peer","addr":"example.invalid"}"#;
+const REMOVE: &str = r#"{"alias":"peer"}"#;
+
+fn invented() -> (tempfile::TempDir, String) {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root
+        .path()
+        .to_str()
+        .expect("the fixture path is UTF-8")
+        .into();
+    (root, project)
+}
+
+fn over(root: &tempfile::TempDir, associated: Option<bool>) -> Refusing {
+    Refusing::serving(root.path(), associated, None)
+}
+
+async fn call(project: &str, refusing: &Refusing, operation: &str, args: &str) -> Reply {
+    run_frame(project, refusing, frame(operation, args))
+        .await
+        .expect("the route gives a reply")
+}
+
+fn applied(reply: Reply) -> Value {
+    let line = match reply {
+        Reply::Change(line) => line,
+        Reply::Read(reply) => reply.lines().next().expect("a terminal line"),
+    };
+    let ok: OkFrame3 = serde_json::from_slice(&line).expect("the operation succeeded");
+    serde_json::from_str(ok.ok.get()).expect("the result is JSON")
+}
+
+async fn aliases(project: &str, refusing: &Refusing) -> Vec<String> {
+    applied(call(project, refusing, "remote.list", "{}").await)
+        .as_array()
+        .expect("a list of remotes")
+        .iter()
+        .map(|entry| entry["alias"].as_str().expect("an alias").to_owned())
+        .collect()
+}
+
+fn registry_is_absent(root: &tempfile::TempDir) -> bool {
+    !Paths::new(root.path()).remotes_path().exists()
+}
 
 #[tokio::test]
-async fn registry_refuse_without_effects() {
+async fn registry_adds_lists_and_removes_over_the_host_registry() {
+    let (root, project) = invented();
+    let refusing = over(&root, Some(false));
+    assert!(aliases(&project, &refusing).await.is_empty());
+
+    let added = applied(call(&project, &refusing, "remote.add", ADD).await);
+    assert_eq!(added["alias"], "peer");
+    assert_eq!(added["addr"], "example.invalid:7690");
+    assert_eq!(aliases(&project, &refusing).await, ["peer"]);
+    let duplicate = change_error(call(&project, &refusing, "remote.add", ADD).await);
+    assert_eq!(duplicate.execution, Execution::NotExecuted);
+
+    assert_eq!(
+        applied(call(&project, &refusing, "remote.remove", REMOVE).await),
+        Value::Null
+    );
+    assert!(aliases(&project, &refusing).await.is_empty());
+    assert_eq!(refusing.calls(), ["peer_alias_in_use"]);
+}
+
+#[tokio::test]
+async fn registry_remove_keeps_an_alias_with_an_unfinished_association() {
+    let (root, project) = invented();
+    call(&project, &over(&root, None), "remote.add", ADD).await;
+
+    for (associated, code) in [
+        (Some(true), ErrorCode::Conflict),
+        (None, ErrorCode::ShuttingDown),
+    ] {
+        let refusing = over(&root, associated);
+        let error = change_error(call(&project, &refusing, "remote.remove", REMOVE).await);
+        assert_eq!(error.code, code, "{associated:?}");
+        assert_eq!(error.execution, Execution::NotExecuted, "{associated:?}");
+        assert_eq!(refusing.calls(), ["peer_alias_in_use"], "{associated:?}");
+        assert_eq!(aliases(&project, &refusing).await, ["peer"]);
+    }
+}
+
+#[tokio::test]
+async fn registry_listen_writes_only_the_preference_row() {
+    let (root, project) = invented();
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic/orch".into(),
+    };
+    let data = DataDir::acquire(&root.path().join("data"), &holder).expect("a new data directory");
+    let storage = Arc::new(
+        SqliteStorage::open(Arc::new(data), StorageOptions::default()).expect("a new database"),
+    );
+    let refusing = Refusing::serving(root.path(), None, Some(Arc::clone(&storage)));
+
+    let args = r#"{"enabled":true,"addr":"127.0.0.1:7691"}"#;
+    assert_eq!(
+        applied(call(&project, &refusing, "remote.listen", args).await),
+        Value::Null
+    );
+    assert_eq!(refusing.calls(), ["write"]);
+    let off = r#"{"enabled":false,"addr":"127.0.0.1:7690"}"#;
+    let refused = change_error(call(&project, &refusing, "remote.listen", off).await);
+    assert_eq!(refused.code, ErrorCode::InvalidArguments);
+    assert_eq!(refused.execution, Execution::NotExecuted);
+    let view = storage
+        .read(owner_of(&project))
+        .await
+        .expect("read the invented project");
+    let row = view
+        .get(EntityKind::Config, "peer.listen")
+        .await
+        .expect("read the setting")
+        .expect("the setting is stored");
+    let Entity::Config(entry) = row.entity else {
+        panic!("expected a configuration row");
+    };
+    assert_eq!(entry.value, json!("127.0.0.1:7691").to_string());
+    drop(view);
+    assert!(registry_is_absent(&root));
+    storage.close().await.expect("the fixture database closes");
+}
+
+#[tokio::test]
+async fn registry_listen_reports_a_stopping_writer() {
+    let (root, project) = invented();
+    let refusing = over(&root, None);
+    let args = r#"{"enabled":true}"#;
+    let error = change_error(call(&project, &refusing, "remote.listen", args).await);
+    assert_eq!(error.code, ErrorCode::ShuttingDown);
+    assert_eq!(error.execution, Execution::NotExecuted);
+    assert_eq!(refusing.calls(), ["write"]);
+    assert!(registry_is_absent(&root));
+}
+
+#[test]
+fn registry_writes_refuse_a_read_only_session_before_any_handler() {
+    let (root, project) = invented();
+    let facts = Served {
+        project: &project,
+        lease: None,
+        now_ms: 0,
+    };
+    let connection = session(CallerKind::Cli, SessionMode::ReadOnly);
+    let record = Authenticated {
+        session_id: connection.session_id,
+        caller: owner_of(&project),
+        lease: None,
+    };
     for (operation, args) in [
-        ("remote.list", r#"{}"#),
-        (
-            "remote.add",
-            r#"{"alias":"invented","addr":"example.invalid"}"#,
-        ),
-        ("remote.remove", r#"{"alias":"invented"}"#),
+        ("remote.add", ADD),
+        ("remote.remove", REMOVE),
         ("remote.listen", r#"{"enabled":false}"#),
     ] {
-        assert_dormant(operation, args, "joined peer transport is not composed").await;
+        let error = admit_route(&facts, &connection, Some(&record), &frame(operation, args))
+            .expect_err("a read-only session changes nothing");
+        assert_eq!(error.code, ErrorCode::NotPermitted, "{operation}");
+        assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
     }
+    assert!(registry_is_absent(&root));
+}
+
+#[tokio::test]
+async fn registry_list_of_a_damaged_file_is_not_executed() {
+    let (root, project) = invented();
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the invented project");
+    std::fs::write(paths.remotes_path(), b"[not a registry").expect("damage the registry");
+    let error = run_frame(&project, &over(&root, None), frame("remote.list", "{}"))
+        .await
+        .expect_err("a damaged registry gives no list");
+    assert!(error.message.as_str().contains("remotes.yml"), "{error:?}");
+    assert_eq!(error.execution, Execution::NotExecuted);
+}
+
+#[tokio::test]
+async fn registry_cancelled_calls_start_nothing() {
+    let (root, project) = invented();
+    let refusing = over(&root, Some(false));
+    let listed = run_frame_with_cancellation(&project, &refusing, frame("remote.list", "{}"), true)
+        .await
+        .expect_err("a cancelled read starts nothing");
+    assert_eq!(listed.code, ErrorCode::Conflict);
+    assert_eq!(listed.execution, Execution::NotExecuted);
+
+    let added = run_frame_with_cancellation(&project, &refusing, frame("remote.add", ADD), true)
+        .await
+        .expect("a change answers its envelope");
+    assert_eq!(change_error(added).execution, Execution::NotExecuted);
+    assert!(refusing.calls().is_empty());
+    assert!(registry_is_absent(&root));
 }

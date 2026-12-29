@@ -309,10 +309,6 @@ pub(super) fn entity_reply(
 
 /// `config.global.get` and `config.global.show` in the shape protocol 2 gives
 /// them, from a `config` the caller supplies. The host file is not read here.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "inactive until the host read is wired")
-)]
 pub(super) fn global_config_reply(
     authority: &Authority<'_>,
     request: &RequestFrame3,

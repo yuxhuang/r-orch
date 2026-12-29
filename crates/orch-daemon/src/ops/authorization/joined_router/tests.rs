@@ -7,6 +7,8 @@ use crate::ops::authorization::tests::session;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_infra::storage::paths::Paths;
+use orch_infra::storage::remote::FileRemoteStore;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::session::Peer;
@@ -256,6 +258,11 @@ pub(super) struct Refusing {
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
     scratch: Option<(Staging, Arc<DataDir>)>,
+    /// The invented project whose registry files the host opens. Without one
+    /// the registry is under a root that does not exist.
+    remotes: Option<std::path::PathBuf>,
+    /// What the host answers about unfinished peer work. Without one it fails.
+    associated: Option<bool>,
 }
 
 impl Refusing {
@@ -271,6 +278,21 @@ impl Refusing {
             .lock()
             .expect("the fixture log is uncontended")
             .push(call);
+    }
+
+    /// Serving the registry under `root`, answering `associated` about
+    /// unfinished peer work, over `storage` when given.
+    pub(super) fn serving(
+        root: &std::path::Path,
+        associated: Option<bool>,
+        storage: Option<Arc<SqliteStorage>>,
+    ) -> Self {
+        Self {
+            remotes: Some(root.into()),
+            associated,
+            storage,
+            ..Self::default()
+        }
     }
 
     pub(super) fn calls(&self) -> Vec<&'static str> {
@@ -571,6 +593,15 @@ impl Host for Refusing {
         std::future::ready(Err(orch_core::Error::other("no host preferences")))
     }
 
+    fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {
+        self.note("discovery");
+        Err(ErrorBody::new(
+            ErrorCode::General,
+            "no host discovery runtime",
+            Execution::NotExecuted,
+        ))
+    }
+
     async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {
         self.note("doctor");
         Ok(DoctorReport {
@@ -614,6 +645,25 @@ impl Host for Refusing {
         ))
     }
 
+    fn remote_registry(&self) -> FileRemoteStore {
+        let root = self.remotes.as_deref();
+        FileRemoteStore::new(Paths::new(root.unwrap_or("/invented".as_ref())))
+    }
+
+    async fn peer_alias_in_use(
+        &self,
+        _caller: Caller,
+        _alias: String,
+    ) -> Result<bool, NativeReadError> {
+        match self.associated {
+            Some(associated) => {
+                self.note("peer_alias_in_use");
+                Ok(associated)
+            }
+            None => self.refuse("peer_alias_in_use").await,
+        }
+    }
+
     async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
         self.note("stop");
         Err(ErrorBody::new(
@@ -649,7 +699,7 @@ pub(super) async fn run_frame(
     run_frame_with_cancellation(project, refusing, request, false).await
 }
 
-async fn run_frame_with_cancellation(
+pub(super) async fn run_frame_with_cancellation(
     project: &str,
     refusing: &Refusing,
     request: RequestFrame3,
@@ -894,12 +944,10 @@ fn seams(route: Route) -> &'static [&'static str] {
         // not read and the health sample is what fails.
         Route::DaemonStatus => &["read_active", "health"],
         Route::Doctor => &["admit_health_read", "doctor", "health"],
+        Route::GlobalRead => &["global_config"],
+        Route::CatalogueRead => &["discovery"],
         // The build's own catalogues ask nothing of either.
-        Route::EmbeddedCatalogue
-        | Route::GlobalRead
-        | Route::CatalogueRead
-        | Route::LogsFollow
-        | Route::RegistryRead => &[],
+        Route::EmbeddedCatalogue | Route::LogsFollow | Route::RegistryRead => &[],
         Route::Change(_)
         | Route::Staging
         | Route::SessionControl
@@ -952,13 +1000,36 @@ async fn joined_router_answers_not_executed_for_every_read_that_fails() {
                 assert!(refusing.calls().is_empty(), "{operation}");
                 continue;
             }
-            if routed == Route::EmbeddedCatalogue {
+            if matches!(routed, Route::EmbeddedCatalogue | Route::RegistryRead) {
                 // No seam can fail this route, so its failure is put to the
                 // boundary which the route's reply passes.
-                reply.expect("an embedded catalogue needs no runtime");
+                reply.expect("neither a catalogue nor the registry needs the runtime");
                 let error = read_not_executed(routed, Err(native_error(failure())))
                     .expect_err("a failed read stays failed");
                 assert_eq!(error, expected, "{operation}");
+            } else if routed == Route::GlobalRead {
+                let error = reply.expect_err("a failed global config read gives no reply");
+                let host_failed =
+                    crate::ops::service_error(orch_core::Error::other("no host preferences"));
+                assert_eq!(
+                    error,
+                    ErrorBody {
+                        execution: Execution::NotExecuted,
+                        ..host_failed
+                    },
+                    "{operation}"
+                );
+            } else if routed == Route::CatalogueRead {
+                let error = reply.expect_err("a failed catalogue read gives no reply");
+                assert_eq!(
+                    error,
+                    ErrorBody::new(
+                        ErrorCode::General,
+                        "no host discovery runtime",
+                        Execution::NotExecuted,
+                    ),
+                    "{operation}"
+                );
             } else {
                 let error = reply.expect_err("a failed read gives no reply");
                 assert_eq!(error, expected, "{operation}");

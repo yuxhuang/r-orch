@@ -15,10 +15,14 @@ use orch_core::storage::GlobalConfigStore;
 use orch_core::store::attention::DiskSubject;
 use orch_core::store::{Caller, Principal, StoreError};
 use orch_domain::doctor::{CheckStatus as ProbeStatus, DoctorReport as ProbeReport};
+use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_infra::models::DiscoveryRuntime;
+use orch_infra::process::gate::SpawnWork;
+use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::FileRemoteStore;
-use orch_proto::error::ErrorBody;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::args::DispatchSetArgs;
 use orch_proto::ops::results::{
     CheckStatus, DaemonStatus, DispatchState, DoctorCheck, DoctorReport, StopOutcome,
@@ -43,6 +47,14 @@ pub(crate) type ProbeRun = Pin<Box<dyn Future<Output = ProbeReport> + Send>>;
 /// One measurement of a filesystem, on its way.
 type Measurement = Pin<Box<dyn Future<Output = Result<FilesystemSpace, StoreError>> + Send>>;
 
+/// The answer to whether unfinished peer work names one registry alias. It
+/// must not keep the runtime alive, so it holds no more than a way to reach it.
+pub(crate) type Associations = Arc<
+    dyn Fn(Caller, String) -> Pin<Box<dyn Future<Output = Result<bool, NativeReadError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// What composition owns and the host only asks for.
 pub(crate) struct HostFacts {
     /// Registry snapshots rooted at the project the joined front serves.
@@ -50,9 +62,15 @@ pub(crate) struct HostFacts {
     /// The daemon as it was composed. The session counts are overlaid.
     pub(crate) status: DaemonStatus,
     pub(crate) global_config: Arc<dyn GlobalConfigStore>,
+    /// Trusted startup discovery runtime built from the sanitized start-time
+    /// environment snapshot, never derived from the live process environment.
+    pub(crate) discovery: Arc<dyn DiscoveryRuntime>,
+    /// Spawn custody sealed synchronously when Stop is admitted.
+    pub(crate) discovery_work: Arc<SpawnWork>,
     pub(crate) probes: Box<dyn Fn() -> ProbeRun + Send + Sync>,
     pub(crate) disk: Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync>,
     pub(crate) task_ids: Arc<dyn IdGenerator>,
+    pub(crate) associations: Associations,
 }
 
 /// The production [`Host`].
@@ -108,6 +126,21 @@ impl Host for JoinedHost {
         self.facts.global_config.read().await
     }
 
+    fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {
+        if self.facts.discovery_work.is_sealed() {
+            return Err(ErrorBody::new(
+                ErrorCode::ShuttingDown,
+                "daemon is shutting down",
+                Execution::NotExecuted,
+            ));
+        }
+        Ok(Arc::clone(&self.facts.discovery))
+    }
+
+    fn discovery_work(&self) -> Option<Arc<SpawnWork>> {
+        Some(Arc::clone(&self.facts.discovery_work))
+    }
+
     async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {
         tokio::time::timeout(DOCTOR_DEADLINE, (self.facts.probes)())
             .await
@@ -124,6 +157,18 @@ impl Host for JoinedHost {
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {
         let disk = Arc::clone(&self.facts.disk);
         move |subject| disk(subject)
+    }
+
+    fn remote_registry(&self) -> FileRemoteStore {
+        FileRemoteStore::new(Paths::new(self.facts.status.project_root.as_path()))
+    }
+
+    fn peer_alias_in_use(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send {
+        (self.facts.associations)(caller, alias)
     }
 
     fn task_ids(&self) -> Arc<dyn IdGenerator> {
