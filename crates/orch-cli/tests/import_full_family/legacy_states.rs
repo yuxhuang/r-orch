@@ -160,7 +160,10 @@ fn seed_legacy_project(source: &Path) {
 
 #[tokio::test]
 async fn legacy_task_states_and_incompatible_agent_settings_survive_import() {
-    let fixture = tempfile::tempdir().expect("fresh private project");
+    let fixture = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("fresh private project");
     let private_root = fixture
         .path()
         .canonicalize()
