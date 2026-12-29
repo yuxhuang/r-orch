@@ -136,7 +136,6 @@ impl Route {
                         | Route::CatalogueRead
                         | Route::LogsFollow
                         | Route::RegistryRead
-                        | Route::RemoteStatus
                 ))
     }
 }
@@ -496,6 +495,7 @@ pub(super) type DiskSample =
 
 /// Process and session facts owned by the daemon, separately from storage.
 pub(super) trait Host: Sync {
+    fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore;
     fn process(&self) -> DaemonProcess;
     fn status(&self) -> DaemonStatus;
     fn dispatch_live(&self) -> bool;
@@ -778,7 +778,7 @@ impl<'a> Call<'a> {
                 Route::RegistryWrite => {
                     return Box::pin(registry::write(self, runtime, host)).await;
                 }
-                Route::RemoteStatus => Box::pin(remote_status::run(self, runtime, host)).await,
+                Route::RemoteStatus => Box::pin(remote_status::run(read()?, runtime, host)).await,
                 Route::PeerAgentRead => Box::pin(peers::read_agent(read()?, runtime)).await,
                 Route::Change(change) => {
                     let settled = controls::with_write_hints(

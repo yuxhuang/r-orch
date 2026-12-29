@@ -1,14 +1,18 @@
-use super::{Call, ErrorBody, Host, ReadReply, Runtime, unavailable};
+use super::{AdmittedRead, ErrorBody, Host, ReadReply, Runtime};
 
 pub(super) async fn run(
-    call: &Call<'_>,
-    _runtime: &impl Runtime,
-    _host: &impl Host,
+    admitted: AdmittedRead,
+    runtime: &impl Runtime,
+    host: &impl Host,
 ) -> Result<ReadReply, ErrorBody> {
-    Err(unavailable(
-        call.request.req.name(),
-        "joined peer transport is not composed",
-    ))
+    admitted
+        .run_remote_status(
+            |caller, work| runtime.read(caller, work),
+            || host.remote_files(),
+            // The inactive front owns no peer transport or live links.
+            |_| false,
+        )
+        .await
 }
 
 #[cfg(test)]
