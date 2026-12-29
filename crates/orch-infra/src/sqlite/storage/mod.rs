@@ -42,6 +42,8 @@ mod queue_expiry_tests;
 mod receipts;
 mod reservation;
 mod restart;
+mod retirement;
+pub use retirement::{BootstrapSnapshot, SnapshotRetirement};
 #[cfg(test)]
 pub(in crate::sqlite) mod restart_tests;
 mod retained;
@@ -482,6 +484,13 @@ struct Shared {
     daemon_operation_probe: Option<Arc<dyn Fn(tokio::task::AbortHandle) + Send + Sync>>,
     #[cfg(test)]
     daemon_ask_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Every read this storage was asked for, counted where its request is
+    /// made: the oracle for "no further read was attempted".
+    #[cfg(test)]
+    read_attempts: std::sync::atomic::AtomicUsize,
+    /// The readers' one armed pause at the end of a transaction.
+    #[cfg(test)]
+    transaction_end_pause: Option<super::read_pool::TransactionEndPause>,
 }
 impl Shared {
     fn require_import_physical(&self) -> store::Result<()> {
@@ -851,6 +860,10 @@ impl SqliteStorage {
                     daemon_operation_probe: options.daemon_operation_probe,
                     #[cfg(test)]
                     daemon_ask_probe: options.daemon_ask_probe,
+                    #[cfg(test)]
+                    read_attempts: std::sync::atomic::AtomicUsize::new(0),
+                    #[cfg(test)]
+                    transaction_end_pause: Some(Default::default()),
                 });
                 let mut pool = ReadPool::open_with_state_and_memory(
                     &data,
@@ -860,6 +873,13 @@ impl SqliteStorage {
                     &memory,
                 )?;
                 pool.active = shared.active_reads.clone();
+                #[cfg(test)]
+                pool.pause_transaction_ends(
+                    shared
+                        .transaction_end_pause
+                        .clone()
+                        .expect("the readers' pause is installed"),
+                );
                 #[cfg(test)]
                 if let Some(setup) = options.reader_setup {
                     pool.configure_test_readers(setup);
@@ -1297,6 +1317,19 @@ fn port<T>(result: Result<T>) -> store::Result<T> {
         _ => backend("SQLite storage operation failed"),
     })
 }
+/// The same classification as `port`, from a borrowed error: the retirement
+/// receipt answers a refusal without consuming the opener's own answer.
+fn port_error(error: &SqliteError) -> StoreError {
+    match error {
+        SqliteError::Unrepresentable(_) => StoreError::Unrepresentable,
+        SqliteError::StorageUnavailable(_) => backend("storage_unavailable"),
+        SqliteError::Overloaded => backend("overloaded"),
+        SqliteError::SnapshotExpired => backend("snapshot_expired"),
+        SqliteError::WriterClosed => backend("SQLite writer is closed"),
+        SqliteError::Store(error) => backend(&error.to_string()),
+        _ => backend("SQLite storage operation failed"),
+    }
+}
 // A fatal observation must be visible in the first public reply too. Keep the
 // original SQLite error on the worker/pool path for classification and retirement.
 fn public_result<T>(state: &FailureState, result: store::Result<T>) -> store::Result<T> {
@@ -1422,7 +1455,17 @@ struct OpenRead {
     deadline: Instant,
     commands: mpsc::Receiver<ReadJob>,
     ready: oneshot::Sender<Result<()>>,
+    /// Answers the snapshot's retirement receipt once `read_tracked` returned.
+    retired: oneshot::Sender<store::Result<()>>,
 }
+/// A queued read request, the opener's answer, the snapshot's retirement
+/// receipt, and the fatal-observation baseline it was opened at.
+type OpenedRead = (
+    OpenRead,
+    oneshot::Receiver<Result<()>>,
+    oneshot::Receiver<store::Result<()>>,
+    u64,
+);
 struct Snapshot {
     expired: Arc<AtomicBool>,
     owner: Arc<Owner>,
@@ -1504,12 +1547,15 @@ fn read_worker(
             deadline,
             commands,
             ready,
+            retired,
         } = request;
         #[cfg(test)]
         let idle_control = shared.take_idle_control(&snapshot_expired);
         // Cancellation and stale admission must not enter the pool, pin a
         // snapshot, or retire a healthy connection at an overloaded boundary.
+        // Neither is a retirement: the receipt answers with an error.
         if ready.is_closed() {
+            let _ = retired.send(Err(backend("SQLite reader closed")));
             continue;
         }
         let expired = Instant::now() >= deadline;
@@ -1517,6 +1563,7 @@ fn read_worker(
         let expired = expired && !shared.unbounded_read_admission;
         if expired {
             let _ = ready.send(Err(SqliteError::Overloaded));
+            let _ = retired.send(Err(backend("overloaded")));
             continue;
         }
         let mut ready = Some(ready);
@@ -1589,8 +1636,19 @@ fn read_worker(
         if let Some(reply) = retired_reply {
             reply(&result);
         }
-        if let Some(ready) = ready {
-            let _ = ready.send(result);
+        // The snapshot's retirement receipt answers only here, after
+        // `read_tracked` returned: the transaction has ended (committed,
+        // rolled back or never pinned) and its connection lease is back in
+        // the pool. An opener that never got the transaction answers with the
+        // same refusal.
+        match ready {
+            Some(ready) => {
+                let _ = retired.send(result.as_ref().map(|_| ()).map_err(port_error));
+                let _ = ready.send(result);
+            }
+            None => {
+                let _ = retired.send(port(result));
+            }
         }
     }
 }
@@ -1603,7 +1661,12 @@ impl SqliteStorage {
         &self,
         caller: Caller,
         commands: mpsc::Receiver<ReadJob>,
-    ) -> store::Result<(OpenRead, oneshot::Receiver<Result<()>>, u64)> {
+    ) -> store::Result<OpenedRead> {
+        #[cfg(test)]
+        self.owner
+            .shared
+            .read_attempts
+            .fetch_add(1, Ordering::SeqCst);
         #[cfg(any(test, feature = "test-support"))]
         if self.owner.read_fault.swap(false, Ordering::SeqCst) {
             return Err(backend("synthetic read fault"));
@@ -1611,6 +1674,7 @@ impl SqliteStorage {
         port(self.owner.shared.readable())?;
         let observed = self.owner.shared.state.fatal_observations();
         let (ready, answer) = oneshot::channel();
+        let (retired, retirement) = oneshot::channel();
         let deadline = Instant::now() + Duration::from_millis(200);
         #[cfg(all(fixture_admission, debug_assertions, not(test)))]
         let deadline = self.owner.shared.fixture_deadline(deadline);
@@ -1623,8 +1687,9 @@ impl SqliteStorage {
             deadline,
             commands,
             ready,
+            retired,
         };
-        Ok((request, answer, observed))
+        Ok((request, answer, retirement, observed))
     }
     /// Hand a request to the readers: its one queue transfer.
     fn queue_read(&self, request: OpenRead) -> store::Result<()> {
@@ -1645,7 +1710,9 @@ impl SqliteStorage {
         f: impl FnOnce(&ReadView<'_, '_>) -> Result<T> + Send + 'static,
     ) -> store::Result<T> {
         let (commands, receiver) = mpsc::sync_channel(1);
-        let (request, ready, observed) = self.open_request(caller, receiver)?;
+        let (request, ready, retirement, observed) = self.open_request(caller, receiver)?;
+        // `read_settled` answers at the end of the transaction by itself.
+        drop(retirement);
         let (reply, answer) = oneshot::channel();
         let job = read_job(
             Answer::AfterTheEnd,
@@ -1679,8 +1746,22 @@ impl SqliteStorage {
         }
     }
     async fn snapshot(&self, caller: Caller) -> store::Result<Snapshot> {
+        let (snapshot, retirement) = self.snapshot_with_retirement(caller).await?;
+        // The ordinary read never asks for a retirement receipt.
+        drop(retirement);
+        Ok(snapshot)
+    }
+    /// The snapshot and the receiver of the one answer that its reader has
+    /// returned from `ReadPool::read_tracked`: the transaction has ended and
+    /// its connection lease is back in the pool. The worker answers on every
+    /// exit path; a receiver whose sender is dropped is an error.
+    async fn snapshot_with_retirement(
+        &self,
+        caller: Caller,
+    ) -> store::Result<(Snapshot, oneshot::Receiver<store::Result<()>>)> {
         let (commands, receiver) = mpsc::sync_channel(SNAPSHOT_CALL_CAPACITY);
-        let (request, answer, observed) = self.open_request(caller.clone(), receiver)?;
+        let (request, answer, retirement, observed) =
+            self.open_request(caller.clone(), receiver)?;
         let (deadline, expired) = (request.deadline, request.expired.clone());
         self.queue_read(request)?;
         #[cfg(not(test))]
@@ -1697,14 +1778,42 @@ impl SqliteStorage {
         port(self.owner.shared.refuse_fresh_fatal(observed))?;
         let answer = answer.map_err(|_| backend("overloaded"))?;
         port(answer.map_err(|_| backend("SQLite reader closed"))?)?;
-        Ok(Snapshot {
-            expired,
-            owner: self.owner.clone(),
-            caller,
-            commands,
-            capacity: Arc::new(Semaphore::new(SNAPSHOT_CALL_CAPACITY)),
-            observed,
-        })
+        Ok((
+            Snapshot {
+                expired,
+                owner: self.owner.clone(),
+                caller,
+                commands,
+                capacity: Arc::new(Semaphore::new(SNAPSHOT_CALL_CAPACITY)),
+                observed,
+            },
+            retirement,
+        ))
+    }
+}
+#[cfg(test)]
+impl SqliteStorage {
+    /// How many reads this storage was asked for, counted where each request
+    /// is made.
+    pub(crate) fn read_attempts(&self) -> usize {
+        self.owner.shared.read_attempts.load(Ordering::SeqCst)
+    }
+    /// The next transaction that ends on this pool pauses after its last job
+    /// and before the commit, and once more after the commit and before its
+    /// lease is returned. The receiver is told at each pause; the sender
+    /// resumes it. One pause, for the next ending only.
+    pub(crate) fn pause_next_transaction_end(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, at_pause) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *self
+            .owner
+            .shared
+            .transaction_end_pause
+            .as_ref()
+            .expect("the readers' pause is installed")
+            .lock()
+            .expect("pause lock") = Some((entered, released, 2));
+        (at_pause, release)
     }
 }
 #[cfg(test)]

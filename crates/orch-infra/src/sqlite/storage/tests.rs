@@ -329,6 +329,7 @@ async fn worker_snapshot(storage: &SqliteStorage) -> Snapshot {
         deadline: Instant::now() + Duration::from_secs(2),
         commands: receiver,
         ready,
+        retired: oneshot::channel().0,
     };
     loop {
         match storage.owner.reads.try_send(request) {
@@ -656,6 +657,7 @@ async fn cancelled_and_expired_opens_do_not_retire_a_healthy_connection() {
                 deadline,
                 commands: receiver,
                 ready,
+                retired: oneshot::channel().0,
             })
             .unwrap_or_else(|_| panic!("stale admission"));
         if cancelled {
@@ -1010,6 +1012,7 @@ async fn cancelled_open_never_enters_pool_or_resets_its_failure_streak() {
             deadline: Instant::now() + Duration::from_secs(2),
             commands,
             ready,
+            retired: oneshot::channel().0,
         })
         .unwrap_or_else(|_| panic!("cancelled test admission"));
     let next = worker_snapshot(&storage).await;
@@ -1667,6 +1670,7 @@ async fn expiry_inside_pool_refuses_before_the_schema_pin() {
             deadline: Instant::now() + Duration::from_secs(3600),
             commands: receiver,
             ready,
+            retired: oneshot::channel().0,
         })
         .unwrap_or_else(|_| panic!("live admission"));
     assert!(matches!(
@@ -1797,6 +1801,7 @@ async fn unbounded_fixture_read_pins_despite_an_expired_queue_deadline_and_pin_c
             deadline: Instant::now() - Duration::from_secs(1),
             commands: receiver,
             ready,
+            retired: oneshot::channel().0,
         })
         .unwrap_or_else(|_| panic!("admit fixture read"));
     answer.await.unwrap().unwrap();

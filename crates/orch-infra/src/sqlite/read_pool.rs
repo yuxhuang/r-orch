@@ -30,11 +30,31 @@ pub struct ReadPool<'a> {
     pub(in crate::sqlite) active: Arc<ActiveReads>,
     #[cfg(test)]
     progress_probe: Option<ProgressProbe>,
+    /// The one armed pause at the end of a transaction, for the proof that a
+    /// snapshot's retirement receipt is answered only after the transaction
+    /// ended and the lease returned.
+    #[cfg(test)]
+    transaction_end_pause: Option<TransactionEndPause>,
     _slots: crate::import::memory::Reservation,
 }
 
 #[cfg(test)]
 type ProgressProbe = Arc<Mutex<Box<dyn FnMut() -> bool + Send>>>;
+
+/// A test's armed pause of the next transaction that ends on this pool. The
+/// reader reports on the sender and stays until the receiver is used, once
+/// after its last job and before the commit, and once more after the commit
+/// and before the lease is returned.
+#[cfg(test)]
+pub(in crate::sqlite) type TransactionEndPause = Arc<
+    Mutex<
+        Option<(
+            std::sync::mpsc::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+            u8,
+        )>,
+    >,
+>;
 
 impl<'a> ReadPool<'a> {
     pub const DEFAULT_CONNECTIONS: usize = 4;
@@ -96,6 +116,8 @@ impl<'a> ReadPool<'a> {
             active: Arc::new(ActiveReads::default()),
             #[cfg(test)]
             progress_probe: None,
+            #[cfg(test)]
+            transaction_end_pause: None,
         })
     }
 
@@ -114,6 +136,31 @@ impl<'a> ReadPool<'a> {
         probe: Box<dyn FnMut() -> bool + Send>,
     ) {
         self.progress_probe = Some(Arc::new(Mutex::new(probe)));
+    }
+
+    /// Install the pause the storage arms for a test, before the owned
+    /// workers borrow the pool.
+    #[cfg(test)]
+    pub(in crate::sqlite) fn pause_transaction_ends(&mut self, pause: TransactionEndPause) {
+        self.transaction_end_pause = Some(pause);
+    }
+
+    /// The reader at the end of its transaction stays at an armed pause. Does
+    /// nothing to a transaction for which no pause is armed.
+    #[cfg(test)]
+    fn pause_at_transaction_end(&self) {
+        let Some(armed) = self.transaction_end_pause.as_ref() else {
+            return;
+        };
+        let mut armed = armed.lock().expect("pause lock");
+        if let Some((entered, released, stops)) = armed.as_mut() {
+            let _ = entered.send(());
+            let _ = released.recv_timeout(std::time::Duration::from_secs(60));
+            *stops -= 1;
+            if *stops == 0 {
+                *armed = None;
+            }
+        }
     }
 
     /// The state this pool reports to. A callback captures it to report what it catches.
@@ -206,7 +253,11 @@ impl<'a> ReadPool<'a> {
                 return Err(SqliteError::SnapshotExpired);
             }
             let value = result?;
+            #[cfg(test)]
+            self.pause_at_transaction_end();
             transaction.commit()?;
+            #[cfg(test)]
+            self.pause_at_transaction_end();
             Ok(value)
         })();
         if let Err(error) = &result {
