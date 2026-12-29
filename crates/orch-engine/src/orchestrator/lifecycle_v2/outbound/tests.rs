@@ -7,6 +7,8 @@ use orch_infra::{
     data_dir::DataDirError, process::EnvSnapshot, skills::FileSkillLoader, sqlite::SqliteStorage,
     storage::Paths, template::LiquidTemplateEngine,
 };
+#[cfg(target_os = "linux")]
+mod admission;
 mod park_write;
 #[cfg(target_os = "linux")]
 mod passage;
