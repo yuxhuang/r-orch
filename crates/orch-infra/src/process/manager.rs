@@ -677,21 +677,88 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn ordinary_consumed_handle_reserves_its_key_until_disarm() {
+        let command = "/synthetic/fake-agent-reserved";
+        let first = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("first ordinary registration");
+        let taken = crate::process::held::take_ordinary_work_spawn_hook(command)
+            .expect("first ordinary take");
+        taken.record_child();
+        assert_eq!(first.children(), 1);
+        assert!(first.is_armed(), "a consumed handle stays armed");
+        assert!(
+            crate::process::held::observe_ordinary_work_spawns(command).is_err(),
+            "a consumed handle that is still armed must keep its key reserved"
+        );
+        assert!(
+            crate::process::held::take_ordinary_work_spawn_hook(command).is_none(),
+            "a consumed registration is not taken twice"
+        );
+        first.disarm();
+        assert!(!first.is_armed());
+        let live = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("same command rearms after disarm");
+        // The stale handles cannot take or release the replacement's entry.
+        drop(first);
+        drop(taken);
+        let next = crate::process::held::take_ordinary_work_spawn_hook(command)
+            .expect("replacement keeps the rearmed entry");
+        next.record_child();
+        assert_eq!(
+            live.children(),
+            1,
+            "the next event belongs to the replacement"
+        );
+        live.disarm();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_dropped_handle_releases_its_key() {
+        let command = "/synthetic/fake-agent-dropped";
+        let dropped = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("first ordinary registration");
+        drop(dropped);
+        let live = crate::process::held::observe_ordinary_work_spawns(command)
+            .expect("a dropped handle reserves nothing");
+        let taken = crate::process::held::take_ordinary_work_spawn_hook(command)
+            .expect("live ordinary handle owns the entry");
+        taken.record_child();
+        assert_eq!(live.children(), 1);
+        live.disarm();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn ordinary_disarm_waits_for_in_flight_record() {
         let observation =
             crate::process::held::observe_ordinary_work_spawns("/synthetic/fake-agent-disarm")
                 .expect("register ordinary disarm fixture");
         let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let attempting = std::sync::Arc::new(std::sync::Barrier::new(2));
         let release = std::sync::Arc::new(std::sync::Barrier::new(2));
         let writer = observation.clone();
         let writer_entered = entered.clone();
+        let writer_attempting = attempting.clone();
         let writer_release = release.clone();
+        // The real record call is paused inside its own critical section until
+        // the disarmer has begun calling disarm, so disarm contends for the
+        // lock the record already holds.
         let writer_thread = std::thread::spawn(move || {
-            writer.record_child_paused_for_test(&writer_entered, &writer_release);
+            let recording = writer.clone();
+            crate::process::held::with_record_gate_for_test(
+                move || {
+                    writer_entered.wait();
+                    writer_attempting.wait();
+                    writer_release.wait();
+                },
+                move || recording.record_child(),
+            );
         });
         entered.wait();
         let disarmer = observation.clone();
         let disarm_thread = std::thread::spawn(move || {
+            attempting.wait();
             disarmer.disarm();
         });
         release.wait();

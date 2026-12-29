@@ -35,6 +35,39 @@ struct PeerBoundaryCounters {
     record_lock: std::sync::Mutex<()>,
 }
 
+// Test-only pause point inside every real recording critical section on this
+// thread. Nothing is installed outside a test body.
+#[cfg(all(test, feature = "test-support"))]
+thread_local! {
+    static RECORD_GATE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Call from inside a record lock, before the armed check.
+#[cfg(all(test, feature = "test-support"))]
+fn pause_record_for_test() {
+    RECORD_GATE.with(|gate| {
+        if let Some(pause) = &*gate.borrow() {
+            pause();
+        }
+    });
+}
+
+/// Run `body` with each real recording critical section entered on this thread
+/// paused at `pause`, which runs under the record lock.
+#[cfg(all(test, feature = "test-support"))]
+fn with_record_gate_for_test<T>(pause: impl Fn() + 'static, body: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            RECORD_GATE.with(|gate| *gate.borrow_mut() = None);
+        }
+    }
+    RECORD_GATE.with(|gate| *gate.borrow_mut() = Some(Box::new(pause)));
+    let _clear = Clear;
+    body()
+}
+
 #[cfg(feature = "test-support")]
 impl PeerBoundaryObservation {
     fn new() -> Self {
@@ -107,7 +140,9 @@ impl PeerBoundaryObservation {
     }
 
     /// Stop counting; the values remain readable for the fixture's records.
-    /// Unused registry entries are removed by this handle's identity.
+    /// Releases this handle's reserved key. An entry of this handle's identity
+    /// only is removed; a handle dropped without disarming releases its key
+    /// as well.
     pub fn disarm(&self) {
         self.with_record_lock(|| {
             self.inner
@@ -137,6 +172,8 @@ impl PeerBoundaryObservation {
 
     fn record_start(&self) {
         self.with_record_lock(|| {
+            #[cfg(all(test, feature = "test-support"))]
+            pause_record_for_test();
             if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
                 self.inner
                     .peer_starts
@@ -147,6 +184,8 @@ impl PeerBoundaryObservation {
 
     pub(crate) fn record_accepted_submit(&self) {
         self.with_record_lock(|| {
+            #[cfg(all(test, feature = "test-support"))]
+            pause_record_for_test();
             if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
                 self.inner
                     .accepted_submits
@@ -154,29 +193,19 @@ impl PeerBoundaryObservation {
             }
         });
     }
-
-    #[cfg(test)]
-    fn record_start_paused_for_test(
-        &self,
-        entered: &std::sync::Barrier,
-        release: &std::sync::Barrier,
-    ) {
-        self.with_record_lock(|| {
-            entered.wait();
-            release.wait();
-            if self.inner.armed.load(std::sync::atomic::Ordering::SeqCst) {
-                self.inner
-                    .peer_starts
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        });
-    }
 }
 
 /// Registered observations by the exact listener status path of an invented
-/// project. One-shot: consumed by the next `prepare_with_worker` for that path.
+/// project. A key stays reserved from registration until its handle disarms or
+/// every handle clone drops, so no second observer can overlap a live one. The
+/// take is one-shot per registration: the next `prepare_with_worker` for that
+/// path consumes it.
+/// An observation entry: its listener key and the counters it reserves them for.
 #[cfg(feature = "test-support")]
-static PEER_BOUNDARY_HOOKS: std::sync::Mutex<Vec<(std::path::PathBuf, PeerBoundaryObservation)>> =
+type PeerBoundaryHook = (std::path::PathBuf, std::sync::Weak<PeerBoundaryCounters>);
+
+#[cfg(feature = "test-support")]
+static PEER_BOUNDARY_HOOKS: std::sync::Mutex<Vec<PeerBoundaryHook>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Key the listener status path exactly as both sides construct it.
@@ -202,14 +231,33 @@ fn boundary_key(listener_status: &std::path::Path) -> std::path::PathBuf {
     key
 }
 
+/// Drop entries whose handles are all gone, then return the live one for `key`.
+#[cfg(feature = "test-support")]
+fn live_boundary_hook(
+    hooks: &mut Vec<PeerBoundaryHook>,
+    key: &std::path::Path,
+) -> Option<Arc<PeerBoundaryCounters>> {
+    hooks.retain(|(_, hooked)| hooked.strong_count() > 0);
+    hooks
+        .iter()
+        .find(|(hooked, _)| hooked == key)
+        .and_then(|(_, hooked)| hooked.upgrade())
+}
+
+/// Take the live registration for `listener_status` if no preparation has
+/// consumed it. The key stays reserved; the entry goes when its handle disarms
+/// or drops.
 #[cfg(feature = "test-support")]
 fn take_boundary_hook(listener_status: &std::path::Path) -> Option<PeerBoundaryObservation> {
     let key = boundary_key(listener_status);
     let mut hooks = PEER_BOUNDARY_HOOKS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let index = hooks.iter().position(|(hooked, _)| *hooked == key)?;
-    let observation = hooks.swap_remove(index).1;
+    let inner = live_boundary_hook(&mut hooks, &key)?;
+    let observation = PeerBoundaryObservation { inner };
+    if observation.is_consumed() {
+        return None;
+    }
     observation.mark_consumed();
     Some(observation)
 }
@@ -219,7 +267,11 @@ fn unregister_peer_boundary(observation: &PeerBoundaryObservation) {
     let mut hooks = PEER_BOUNDARY_HOOKS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    hooks.retain(|(_, hooked)| !Arc::ptr_eq(&hooked.inner, &observation.inner));
+    hooks.retain(|(_, hooked)| {
+        hooked
+            .upgrade()
+            .is_none_or(|hooked| !Arc::ptr_eq(&hooked, &observation.inner))
+    });
 }
 
 /// Bind a consumed registration to the exact prepared runtime and hub.
@@ -265,8 +317,9 @@ impl NativePeerRuntime {
     /// Arm the E723 P2 boundary counters for the next runtime prepared with
     /// this exact `listener_status` path. One-shot; the handle is readable
     /// through teardown. Test-support only: a normal or release build has no
-    /// registry and no counters. A second live registration for the same
-    /// listener status is refused.
+    /// registry and no counters. The key stays reserved until the handle
+    /// disarms or drops; a second live registration for the same listener
+    /// status is refused.
     #[cfg(feature = "test-support")]
     pub fn observe_test_boundaries(
         listener_status: &std::path::Path,
@@ -276,12 +329,12 @@ impl NativePeerRuntime {
         let mut hooks = PEER_BOUNDARY_HOOKS
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if hooks.iter().any(|(hooked, _)| *hooked == key) {
+        if live_boundary_hook(&mut hooks, &key).is_some() {
             return Err(Error::invalid_arguments(
                 "duplicate live peer boundary observation for this listener status",
             ));
         }
-        hooks.push((key, observation.clone()));
+        hooks.push((key, Arc::downgrade(&observation.inner)));
         Ok(observation)
     }
 
@@ -785,19 +838,87 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[test]
+    fn boundary_consumed_handle_reserves_its_key_until_disarm() {
+        let temp = tempfile::tempdir().expect("invented listener tempdir");
+        let status = temp.path().join("reserved").join("_listener.json");
+        let first = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("first listener registration");
+        let taken = take_boundary_hook(&status).expect("first listener take");
+        taken.record_start();
+        assert_eq!(first.peer_starts(), 1);
+        assert!(first.is_armed(), "a consumed handle stays armed");
+        assert!(first.is_consumed());
+        assert!(
+            NativePeerRuntime::observe_test_boundaries(&status).is_err(),
+            "a consumed handle that is still armed must keep its key reserved"
+        );
+        assert!(
+            take_boundary_hook(&status).is_none(),
+            "a consumed registration is not taken twice"
+        );
+        first.disarm();
+        assert!(!first.is_armed());
+        let live = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("same listener status rearms after disarm");
+        // The stale handles cannot take or release the replacement's entry.
+        drop(first);
+        drop(taken);
+        let next = take_boundary_hook(&status).expect("replacement keeps the rearmed entry");
+        assert!(
+            std::sync::Arc::ptr_eq(&next.inner, &live.inner),
+            "the next runtime binds the replacement"
+        );
+        next.record_start();
+        assert_eq!(live.peer_starts(), 1);
+        live.disarm();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn boundary_dropped_handle_releases_its_key() {
+        let temp = tempfile::tempdir().expect("invented listener tempdir");
+        let status = temp.path().join("dropped").join("_listener.json");
+        let dropped = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("first listener registration");
+        drop(dropped);
+        let live = NativePeerRuntime::observe_test_boundaries(&status)
+            .expect("a dropped handle reserves nothing");
+        let taken = take_boundary_hook(&status).expect("live handle owns the entry");
+        assert!(std::sync::Arc::ptr_eq(&taken.inner, &live.inner));
+        taken.record_start();
+        assert_eq!(live.peer_starts(), 1);
+        live.disarm();
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
     fn boundary_disarm_waits_for_in_flight_record() {
         let observation = PeerBoundaryObservation::new();
         let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let attempting = std::sync::Arc::new(std::sync::Barrier::new(2));
         let release = std::sync::Arc::new(std::sync::Barrier::new(2));
         let writer = observation.clone();
         let writer_entered = entered.clone();
+        let writer_attempting = attempting.clone();
         let writer_release = release.clone();
+        // The real record call is paused inside its own critical section until
+        // the disarmer has begun calling disarm, so disarm contends for the
+        // lock the record already holds.
         let writer_thread = std::thread::spawn(move || {
-            writer.record_start_paused_for_test(&writer_entered, &writer_release);
+            let recording = writer.clone();
+            with_record_gate_for_test(
+                move || {
+                    writer_entered.wait();
+                    writer_attempting.wait();
+                    writer_release.wait();
+                },
+                move || recording.record_start(),
+            );
         });
         entered.wait();
         let disarmer = observation.clone();
         let disarm_thread = std::thread::spawn(move || {
+            attempting.wait();
             disarmer.disarm();
         });
         release.wait();
