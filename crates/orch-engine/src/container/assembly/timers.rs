@@ -1050,15 +1050,8 @@ mod tests {
             let time = Arc::new(Manual::default());
             let runtime = open_at(root.path(), time.clone()).await;
             let engine = runtime.inner.clone();
-            let event = store::events::SequencedEvent {
-                seq: 1,
-                event: orch_domain::RunEvent {
-                    timestamp: "2026-01-01T00:00:00Z".into(),
-                    event_type: orch_domain::RunEventType::AgentOutput,
-                    data: serde_json::json!({"text": "synthetic output"}),
-                },
-            };
-            seed_run_with_event(&engine.storage, Some(event.clone())).await;
+            let event = prune_event();
+            seed_run_with_event(&engine.storage, "seeded", Some(event.clone())).await;
             create(
                 &engine.storage,
                 vec![Entity::Config(ConfigEntry {
@@ -1126,6 +1119,108 @@ mod tests {
                     .await
                     .expect("read the preserved run")
                     .is_some()
+            );
+            drop((view, due, engine));
+            stop(runtime).await;
+        });
+    }
+
+    #[test]
+    fn native_stop_waits_for_a_held_daily_prune_and_retries_after_reopen() {
+        with_stop_test_runtime(|| async {
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let event = prune_event();
+            // The prune snapshot takes at most 64 runs. The last of these
+            // needs another selection even if the first batch is fast.
+            for n in 0..=64 {
+                seed_run_with_event(&engine.storage, &format!("{n:02}"), Some(event.clone())).await;
+            }
+            create(
+                &engine.storage,
+                vec![Entity::Config(ConfigEntry {
+                    key: orch_infra::sqlite::SUCCESS_RETENTION_KEY.into(),
+                    value: "0".into(),
+                })],
+            )
+            .await;
+            let due = engine.storage.due_times(caller()).expect("owner due times");
+            only_due(&due, DueJob::PruneEvents).await;
+
+            let probe = engine
+                .storage
+                .begin_event_prune(caller())
+                .expect("admit an unused pass to observe the native drain");
+            let draining = probe.observe_drain();
+            drop(probe);
+            let (entered, release) = engine
+                .storage
+                .hold_next_event_prune_receipt(&caller().project);
+            start(&engine, &Disk::low(), &time).await;
+            entered
+                .await
+                .expect("the timer submitted a real prune batch");
+
+            let mut stopping = runtime.stop();
+            draining.await.expect("native Stop reached the prune drain");
+            assert!(matches!(
+                engine.storage.begin_event_prune(caller()),
+                Err(orch_infra::sqlite::EventPruneAdmission::Stopping)
+            ));
+            drop((due, engine));
+            assert!(futures::poll!(std::pin::pin!(stopping.wait())).is_pending());
+            assert!(matches!(
+                DataDir::acquire(&root.path().join("data"), &holder()),
+                Err(orch_infra::data_dir::DataDirError::Held(_))
+            ));
+            release
+                .send(())
+                .expect("release the admitted prune receipt");
+            stopping.wait().await.as_ref().expect("native Stop settles");
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("reopened due times");
+            assert_eq!(due_of(&due, DueJob::PruneEvents).await, T0);
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("reopened snapshot");
+            assert!(
+                view.read_events("run_00", 0, 2)
+                    .await
+                    .expect("read the settled batch")
+                    .is_empty()
+            );
+            assert_eq!(
+                view.read_events("run_64", 0, 2)
+                    .await
+                    .expect("read the event outside the admitted batch"),
+                [event]
+            );
+            drop(view);
+
+            start(&engine, &Disk::low(), &time).await;
+            until("the previously due prune completes", async || {
+                due_of(&due, DueJob::PruneEvents).await == T0 + 86_400_000
+            })
+            .await;
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("snapshot after retry");
+            assert!(
+                view.read_events("run_64", 0, 2)
+                    .await
+                    .expect("read the retried prune")
+                    .is_empty()
             );
             drop((view, due, engine));
             stop(runtime).await;
@@ -2365,16 +2460,28 @@ mod tests {
 
     /// One finished run of an invented task, written through storage.
     async fn seed_run(storage: &SqliteStorage) {
-        seed_run_with_event(storage, None).await;
+        seed_run_with_event(storage, "seeded", None).await;
+    }
+
+    fn prune_event() -> store::events::SequencedEvent {
+        store::events::SequencedEvent {
+            seq: 1,
+            event: orch_domain::RunEvent {
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                event_type: orch_domain::RunEventType::AgentOutput,
+                data: serde_json::json!({"text": "synthetic output"}),
+            },
+        }
     }
 
     async fn seed_run_with_event(
         storage: &SqliteStorage,
+        name: &str,
         event: Option<store::events::SequencedEvent>,
     ) {
         let mut run = orch_core::test_support::make_run();
-        run.id = "run_seeded".into();
-        run.task_id = "tsk_seeded".into();
+        run.id = format!("run_{name}");
+        run.task_id = format!("tsk_{name}");
         run.agent_id = "agt_seeded".into();
         run.status = orch_domain::RunStatus::Succeeded;
         run.finished_at = Some("2026-01-01T00:00:00Z".into());
