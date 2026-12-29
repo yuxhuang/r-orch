@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
@@ -332,6 +333,10 @@ pub(super) trait Runtime: Sync {
     ) -> impl Future<Output = Result<(usize, Option<NativeReadError>), NativeReadError>> + Send + 'static;
 }
 
+/// One disk measurement in progress.
+pub(super) type DiskSample =
+    Pin<Box<dyn Future<Output = Result<FilesystemSpace, StoreError>> + Send>>;
+
 /// Process and session facts owned by the daemon, separately from storage.
 pub(super) trait Host: Sync {
     fn process(&self) -> DaemonProcess;
@@ -341,10 +346,9 @@ pub(super) trait Host: Sync {
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
     fn doctor(&self) -> impl Future<Output = DoctorReport> + Send;
-    fn sample_disk(
-        &self,
-        subject: DiskSubject,
-    ) -> impl Future<Output = Result<FilesystemSpace, StoreError>> + Send;
+    /// The daemon's disk measurement. It borrows nothing of the host: a change
+    /// that held a borrow of it across a measurement would not be `Send`.
+    fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static;
     fn task_ids(&self) -> Arc<dyn IdGenerator>;
     /// The composer owns saved-state settlement and live dispatch admission.
     fn set_dispatch(
@@ -394,6 +398,21 @@ impl<'a> Connection<'a> {
         })
     }
 
+    /// Run one of this connection's own controls.
+    fn control(
+        &self,
+        served: &Served<'_>,
+        request: &RequestFrame3,
+        commit_seq: u64,
+    ) -> Result<ReadReply, ErrorBody> {
+        let body = self
+            .controls
+            .call(served, request.req.clone(), self.instance, commit_seq)?;
+        ReadReply::new(OkFrame3::applied(request.id, body, commit_seq), || {
+            request.req.name().to_owned()
+        })
+    }
+
     /// Prepare the observation context before the transport schedules the
     /// request. The cancellation registry must register this exact flag.
     pub(super) fn call<'b>(
@@ -405,7 +424,8 @@ impl<'a> Connection<'a> {
     ) -> Call<'b> {
         let context = request_context(self.base, request.id, &request.req, parts);
         Call {
-            connection: self,
+            authenticated: &self.authenticated,
+            connection: Some(self),
             served,
             boundary,
             request,
@@ -415,14 +435,37 @@ impl<'a> Connection<'a> {
 }
 
 pub(super) struct Call<'a> {
-    connection: &'a Connection<'a>,
+    authenticated: &'a Authenticated,
+    /// `None` for a call that runs apart from its connection, which therefore
+    /// cannot run the connection's controls.
+    connection: Option<&'a Connection<'a>>,
     served: Served<'a>,
     boundary: &'a Arc<OperationBoundary>,
     request: RequestFrame3,
     context: OpContext,
 }
 
-impl Call<'_> {
+impl<'a> Call<'a> {
+    /// A call that owns no part of its connection, so that the connection can
+    /// close while it runs. `context` is what [`request_context`] gave for
+    /// `request`.
+    fn detached(
+        authenticated: &'a Authenticated,
+        served: Served<'a>,
+        boundary: &'a Arc<OperationBoundary>,
+        request: RequestFrame3,
+        context: OpContext,
+    ) -> Self {
+        Self {
+            authenticated,
+            connection: None,
+            served,
+            boundary,
+            request,
+            context,
+        }
+    }
+
     pub(super) fn context(&self) -> &OpContext {
         &self.context
     }
@@ -434,22 +477,10 @@ impl Call<'_> {
     ) -> Result<Reply, ErrorBody> {
         let request = &self.request;
         let ctx = self.context();
-        let route = admit_route(
-            &self.served,
-            ctx,
-            Some(&self.connection.authenticated),
-            request,
-        )?;
+        let route = admit_route(&self.served, ctx, Some(self.authenticated), request)?;
         let commit = self.boundary.current_commit_seq();
-        let read = || {
-            AdmittedRead::admit(
-                &self.served,
-                ctx,
-                Some(&self.connection.authenticated),
-                request,
-                commit,
-            )
-        };
+        let read =
+            || AdmittedRead::admit(&self.served, ctx, Some(self.authenticated), request, commit);
         let snapshot = |caller, work| runtime.read(caller, work);
         let health = |caller| runtime.health(caller);
         let reply = match route {
@@ -470,25 +501,19 @@ impl Call<'_> {
                     .await
             }
             Route::Status => {
-                AdmittedStatus::admit(
-                    &self.served,
-                    ctx,
-                    Some(&self.connection.authenticated),
-                    request,
-                    commit,
-                )?
-                .run_with_health(
-                    host.process(),
-                    |caller, work| runtime.read_active(caller, work),
-                    health,
-                )
-                .await
+                AdmittedStatus::admit(&self.served, ctx, Some(self.authenticated), request, commit)?
+                    .run_with_health(
+                        host.process(),
+                        |caller, work| runtime.read_active(caller, work),
+                        health,
+                    )
+                    .await
             }
             Route::Bootstrap => {
                 AdmittedBootstrap::admit(
                     &self.served,
                     ctx,
-                    Some(&self.connection.authenticated),
+                    Some(self.authenticated),
                     request,
                     commit,
                 )?
@@ -504,7 +529,7 @@ impl Call<'_> {
                 AdmittedDaemonStatus::admit(
                     &self.served,
                     ctx,
-                    Some(&self.connection.authenticated),
+                    Some(self.authenticated),
                     request,
                     commit,
                 )?
@@ -522,26 +547,20 @@ impl Call<'_> {
                 read_catalog_reply::read(
                     &self.served,
                     ctx,
-                    Some(&self.connection.authenticated),
+                    Some(self.authenticated),
                     request,
                     commit,
                 )
                 .await
             }
             Route::Doctor => {
-                AdmittedDoctor::admit(
-                    &self.served,
-                    ctx,
-                    Some(&self.connection.authenticated),
-                    request,
-                    commit,
-                )?
-                .run(
-                    |caller| runtime.admit_health_read(caller),
-                    || host.doctor(),
-                    health,
-                )
-                .await
+                AdmittedDoctor::admit(&self.served, ctx, Some(self.authenticated), request, commit)?
+                    .run(
+                        |caller| runtime.admit_health_read(caller),
+                        || host.doctor(),
+                        health,
+                    )
+                    .await
             }
             Route::Change(change) => {
                 let settled = controls::with_write_hints(
@@ -555,17 +574,13 @@ impl Call<'_> {
                     settled.commit_seq,
                 )));
             }
-            Route::SessionControl => {
-                let body = self.connection.controls.call(
-                    &self.served,
-                    request.req.clone(),
-                    self.connection.instance,
-                    commit,
-                )?;
-                ReadReply::new(OkFrame3::applied(request.id, body, commit), || {
-                    request.req.name().to_owned()
-                })
-            }
+            Route::SessionControl => match self.connection {
+                Some(connection) => connection.control(&self.served, request, commit),
+                None => Err(unavailable(
+                    request.req.name(),
+                    "a session control runs on its connection",
+                )),
+            },
             Route::DispatchSet => {
                 let Request::DispatchSet(args) = &request.req else {
                     unreachable!("only dispatch.set selects the switch route");
@@ -595,10 +610,11 @@ impl Call<'_> {
         host: &impl Host,
         change: Change,
     ) -> Result<Executed, ErrorBody> {
-        let (served, auth) = (&self.served, Some(&self.connection.authenticated));
+        let (served, auth) = (&self.served, Some(self.authenticated));
         let admit = || AdmittedChange::admit(served, ctx, auth, request);
         let write = |caller, work| runtime.write(caller, work);
-        let sample = async |subject| host.sample_disk(subject).await;
+        let mut sampler = host.disk_sampler();
+        let sample = move |subject| sampler(subject);
         let result = match change {
             Change::Context => {
                 return context::change_context(served, ctx, auth, request, write).await;
@@ -646,6 +662,7 @@ impl Call<'_> {
     }
 }
 
+mod requests;
 mod runtime;
 
 #[cfg(test)]

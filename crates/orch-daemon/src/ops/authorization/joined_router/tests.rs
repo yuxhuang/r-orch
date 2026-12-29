@@ -1,4 +1,5 @@
 use std::pin::Pin;
+use std::time::Duration;
 
 use super::*;
 use crate::ops::authorization::joined_reads::native_error;
@@ -6,7 +7,12 @@ use crate::ops::authorization::tests::session;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::session::Peer;
+use crate::session::joined::{self, Answer};
 use orch_proto::handshake::{CallerKind, SessionMode};
+use orch_proto::ndjson::FrameReader;
 use orch_proto::ops::results::OwnershipStatus;
 use orch_proto::ops::{CATALOGUE, OpClass};
 use orch_proto::path::WirePath;
@@ -16,6 +22,10 @@ fn frame(operation: &str, args: &str) -> RequestFrame3 {
         format!(r#"{{"id":1,"req":{{"op":"{operation}","args":{args}}}}}"#).as_bytes(),
     )
     .expect("literal fixture request decodes")
+}
+
+fn decoded(line: &str) -> RequestFrame3 {
+    RequestFrame3::decode(line.as_bytes()).expect("literal fixture request decodes")
 }
 
 fn owner(connection: &OpContext, project: &str) -> Authenticated {
@@ -467,8 +477,8 @@ impl Host for Refusing {
         }
     }
 
-    async fn sample_disk(&self, _subject: DiskSubject) -> Result<FilesystemSpace, StoreError> {
-        never("sample_disk")
+    fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {
+        |_| never("disk_sampler")
     }
 
     fn task_ids(&self) -> Arc<dyn IdGenerator> {
@@ -848,4 +858,250 @@ async fn joined_router_answers_not_executed_for_a_bootstrap_whose_host_read_fail
         ["read_retired", "saved_dispatch", "global_config"]
     );
     storage.close().await.expect("the fixture database closes");
+}
+
+/// The daemon's side of a connection over `refusing`, serving `project` for a
+/// caller the daemon authenticated as `caller`.
+fn daemon_over(
+    project: &str,
+    caller: Caller,
+    refusing: &Arc<Refusing>,
+) -> requests::Daemon<Refusing, Refusing> {
+    requests::Daemon {
+        project: project.into(),
+        caller,
+        runtime: Arc::clone(refusing),
+        host: Arc::clone(refusing),
+        hub: Arc::default(),
+        observations: Arc::default(),
+        next_subscription: Arc::new(AtomicU64::new(1)),
+        instance: "invented".into(),
+        boundary: Arc::new(OperationBoundary::new()),
+        clock: Arc::new(orch_infra::clock::SystemClock),
+    }
+}
+
+fn owner_of(project: &str) -> Caller {
+    Caller {
+        project: project.into(),
+        principal: Principal::Owner {
+            identity: "owner".into(),
+        },
+    }
+}
+
+fn joined_session() -> (OpContext, joined::Channel) {
+    let connection = session(CallerKind::Cli, SessionMode::Normal);
+    joined::open(
+        connection.session,
+        Peer {
+            uid: None,
+            pid: None,
+        },
+    )
+}
+
+/// The terminal line of an answer.
+fn terminal(answer: Answer) -> Value {
+    let line = match answer {
+        Answer::Change(line) => line,
+        Answer::Read(Ok(reply)) => reply.lines().last().expect("a reply has a line"),
+        Answer::Read(Err(error)) => {
+            return serde_json::json!({ "err": error });
+        }
+    };
+    serde_json::from_slice(&line).expect("a reply line is JSON")
+}
+
+fn sendable<T: Send>(_: &T) {}
+
+/// Compile check only: composition's runtime, the adapter over the weak request
+/// handle, fits a connection.
+#[expect(dead_code, reason = "composition has no entry until T24")]
+fn the_weak_handle_runtime_binds(
+    base: &OpContext,
+    daemon: &requests::Daemon<super::runtime::HandleRuntime, Refusing>,
+) {
+    let _ = requests::bind(base, daemon);
+}
+
+/// Everything a served connection writes for `frames`, sent before it starts.
+async fn served(
+    daemon: &requests::Daemon<Refusing, Refusing>,
+    frames: &[&str],
+    stopping: bool,
+) -> Vec<Value> {
+    let (client, stream) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(stream);
+    let (mut from_daemon, mut to_daemon) = tokio::io::split(client);
+    for frame in frames {
+        to_daemon
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .expect("the frame fits the pipe");
+    }
+    let (drain, draining) = tokio::sync::watch::channel(stopping);
+    let session = session(CallerKind::Cli, SessionMode::Normal).session;
+    let serving = requests::serve(
+        FrameReader::new(BufReader::new(read)),
+        write,
+        session,
+        Peer {
+            uid: None,
+            pid: None,
+        },
+        draining,
+        daemon,
+    );
+    // Composition spawns each connection.
+    sendable(&serving);
+    let receiving = async {
+        let mut lines = BufReader::new(&mut from_daemon).lines();
+        let mut received = Vec::new();
+        // One answer for each frame, then the peer is gone.
+        while !stopping && received.len() < frames.len() {
+            let line = lines
+                .next_line()
+                .await
+                .expect("the reply is readable")
+                .expect("each frame is answered");
+            received.push(serde_json::from_str(&line).expect("a reply line is JSON"));
+        }
+        if !stopping {
+            to_daemon.shutdown().await.expect("the peer closes");
+        }
+        while let Some(line) = lines.next_line().await.expect("the stream is readable") {
+            received.push(serde_json::from_str(&line).expect("a reply line is JSON"));
+        }
+        received
+    };
+    let (served, received) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(serving, receiving)
+    })
+    .await
+    .expect("the connection ends");
+    served.expect("the connection is bound");
+    drop(drain);
+    received
+}
+
+const LIST: &str = r#"{"id":1,"req":{"op":"task.list","args":{}}}"#;
+const SET: &str =
+    r#"{"id":2,"req":{"op":"context.set","args":{"key":"invented","value":"example"}}}"#;
+
+#[tokio::test]
+async fn a_joined_connection_is_the_caller_the_daemon_authenticated() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+
+    let refusing = Arc::new(Refusing::default());
+    let daemon = daemon_over(project, owner_of(project), &refusing);
+    let replies = served(&daemon, &[LIST], false).await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies[0]["err"]["execution"], "not_executed");
+    assert_eq!(refusing.calls(), ["read"]);
+
+    // The same request and the same declared CLI session, for a record of
+    // another project.
+    let refusing = Arc::new(Refusing::default());
+    let daemon = daemon_over(project, owner_of("another"), &refusing);
+    let replies = served(&daemon, &[LIST], false).await;
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["err"]["code"], "not_permitted");
+    assert_eq!(replies[0]["err"]["execution"], "not_executed");
+    assert!(refusing.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_joined_connection_of_a_stopping_daemon_takes_no_request() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let refusing = Arc::new(Refusing::default());
+    let daemon = daemon_over(project, owner_of(project), &refusing);
+    let replies = served(&daemon, &[LIST, SET], true).await;
+    assert!(replies.is_empty(), "{replies:?}");
+    assert!(refusing.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_joined_cancel_reaches_a_change_that_has_not_started() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    for cancel in [false, true] {
+        let refusing = Arc::new(Refusing::default());
+        let daemon = daemon_over(project, owner_of(project), &refusing);
+        let (base, _channel) = joined_session();
+        let mut requests =
+            requests::bind(&base, &daemon).expect("the owner is bound to the session");
+
+        // Nothing has polled the change when the cancel is accepted.
+        let change = joined::Requests::accept(&mut requests, decoded(SET));
+        assert_eq!(
+            daemon
+                .observations
+                .lock()
+                .expect("the fixture registry is uncontended")
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [(base.session_id, decoded(SET).id)],
+        );
+        if cancel {
+            let answer = joined::Requests::accept(
+                &mut requests,
+                decoded(r#"{"id":3,"req":{"op":"request.cancel","args":{"id":2}}}"#),
+            )
+            .await;
+            assert_eq!(terminal(answer)["id"], 3);
+        }
+        let reply = terminal(change.await);
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+        if cancel {
+            assert_eq!(reply["err"]["code"], "conflict", "{reply}");
+            assert!(refusing.calls().is_empty());
+        } else {
+            assert_eq!(refusing.calls(), ["write"]);
+        }
+        assert!(
+            daemon
+                .observations
+                .lock()
+                .expect("the fixture registry is uncontended")
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_lost_joined_connection_cancels_what_it_had_not_started() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let refusing = Arc::new(Refusing::default());
+    let daemon = daemon_over(project, owner_of(project), &refusing);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("the owner is bound to the session");
+
+    let change = joined::Requests::accept(&mut requests, decoded(SET));
+    joined::Requests::retire(&mut requests);
+    assert!(
+        daemon
+            .observations
+            .lock()
+            .expect("the fixture registry is uncontended")
+            .is_empty()
+    );
+    let reply = terminal(change.await);
+    assert_eq!(reply["err"]["code"], "conflict", "{reply}");
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert!(refusing.calls().is_empty());
+
+    // Its controls went with it.
+    let answer = joined::Requests::accept(
+        &mut requests,
+        decoded(r#"{"id":3,"req":{"op":"request.cancel","args":{"id":2}}}"#),
+    )
+    .await;
+    assert_eq!(terminal(answer)["err"]["code"], "not_permitted");
 }
