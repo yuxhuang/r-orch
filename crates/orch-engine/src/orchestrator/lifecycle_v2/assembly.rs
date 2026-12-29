@@ -19,6 +19,7 @@ use orch_infra::sqlite::{CustodyClaim, RefusedRows, SqliteStorage};
 use orch_infra::template::{
     BuildPromptOptions, build_eco_prompt_context, build_prompt_context, render_prompt,
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod admission;
@@ -34,6 +35,7 @@ use crate::container::{
     held_launch::Factory,
     restart_authority::{Authority, RenewError},
 };
+use crate::joined_controls::Launch;
 use crate::maintenance::dispatch::SavedDispatch;
 use crate::orchestrator::collect::custody::{
     ClaimCustody, CustodyBudget, CustodyInventory, Handover, Refused,
@@ -186,7 +188,9 @@ impl Supervision {
 }
 #[derive(Debug)]
 /// Retained native dispatch outcome; dropping its waiter does not stop work.
-pub struct Completion(Arc<std::result::Result<coordinator::Outcome, coordinator::Error>>);
+pub struct Completion(
+    pub(super) Arc<std::result::Result<coordinator::Outcome, coordinator::Error>>,
+);
 impl Completion {
     pub fn failed(&self) -> bool {
         self.0.is_err()
@@ -623,6 +627,11 @@ mod report_tests {
 #[error(transparent)]
 pub struct Error(#[from] coordinator::Error);
 impl Error {
+    /// The coordinator refused to retain a new worker.
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(self.0, coordinator::Error::Stopped)
+    }
+
     /// The typed failure of an admission, whole, for a test controller.
     #[cfg(test)]
     pub(crate) fn typed(&self) -> typed::Failure {
@@ -646,6 +655,24 @@ impl Job {
         Ok(Completion(self.0.wait().await?))
     }
 }
+/// The start decision, independently of a released child's completion.
+#[derive(Debug)]
+pub(crate) enum Began {
+    Released { run: String },
+    Replayed { run: Option<String> },
+    Ended(Completion),
+}
+
+/// Observes the decision only. Dropping this receiver leaves the job retained.
+pub(crate) struct StartReceipt(pub(super) oneshot::Receiver<Began>);
+impl StartReceipt {
+    pub(crate) async fn wait(self) -> Result<Began, Error> {
+        self.0
+            .await
+            .map_err(|_| coordinator::Error::WorkerLost.into())
+    }
+}
+
 impl Lifecycle {
     #[allow(
         clippy::too_many_arguments,
@@ -705,6 +732,20 @@ impl Lifecycle {
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Job, Error> {
         Ok(Job(self.inner.dispatch(request.into()).await?))
     }
+    /// Start under a launch's controls with separate start and completion replies.
+    pub(crate) async fn start_controlled(
+        &self,
+        request: Request,
+        launch: Arc<Launch>,
+    ) -> Result<(StartReceipt, Job), Error> {
+        let (send, response) = oneshot::channel();
+        let job = self
+            .inner
+            .start_controlled(request.into(), launch, send)
+            .await?;
+        Ok((StartReceipt(response), Job(job)))
+    }
+
     /// [`Self::dispatch`] asked for by an owner of the served project.
     pub(crate) async fn dispatch_for_owner(
         &self,
