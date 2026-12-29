@@ -171,7 +171,13 @@ async fn every_read_reassembles_a_streamed_result_byte_for_byte() {
 
 #[tokio::test]
 async fn an_inline_read_is_returned_as_before() {
-    for body in [json!(null), json!({"streamed": true}), json!([1, 2])] {
+    // A top-level `streamed` key is reserved for the summary of a stream; only a
+    // nested one is data.
+    for body in [
+        json!(null),
+        json!({"value": {"streamed": true}}),
+        json!([1, 2]),
+    ] {
         let reply = json!({"id": 7, "commit_seq": 1, "ok": body});
         let ok = invoke(READ, vec![line(&reply)]).await.unwrap();
         assert_eq!(serde_json::from_str::<Value>(ok.ok.get()).unwrap(), body);
