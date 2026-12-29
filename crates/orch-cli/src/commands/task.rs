@@ -21,6 +21,8 @@ use crate::context::CliContext;
 use crate::editor;
 use crate::output::{Styles, print_key_value, print_success, print_table};
 
+pub mod attachment;
+
 /// Comma-separated list option: split and trim, keeping empty elements:
 /// `"a,,b"` yields `["a", "", "b"]`.
 fn split_list(value: &str) -> Vec<String> {

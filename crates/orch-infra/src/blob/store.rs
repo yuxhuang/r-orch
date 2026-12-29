@@ -224,6 +224,59 @@ impl DiskBlobStore {
         result.map(|()| hash)
     }
 
+    /// Publish from an already admitted reader, framing actual bytes through EOF.
+    /// The probe at the limit detects growth without storing an oversized object.
+    pub(crate) fn put_reader(&self, mut reader: impl Read) -> Result<(BlobHash, u64)> {
+        let tmp = self.writable_tmp()?;
+        let mut scratch = Scratch::create(tmp)?;
+        let result = self.publish_reader(&mut reader, &mut scratch);
+        if !matches!(result, Ok((_, _, true))) {
+            // On deduplication or error this invocation may still own a scratch name.
+            // A failed removal remains eligible for the existing temporary sweep.
+            let _ = tmp.remove_file(&scratch.name);
+        }
+        result.map(|(hash, size, _)| (hash, size))
+    }
+
+    fn publish_reader(
+        &self,
+        reader: &mut impl Read,
+        scratch: &mut Scratch,
+    ) -> Result<(BlobHash, u64, bool)> {
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; REGISTERED_WINDOW];
+        let mut size = 0;
+        self.hooks.run(Step::WriteTmp, &mut || {
+            loop {
+                let window = buffer.len().min((MAX_BLOB_BYTES + 1 - size) as usize);
+                let count = match reader.read(&mut buffer[..window]) {
+                    Ok(0) => break,
+                    Ok(count) => count,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                size += count as u64;
+                if size > MAX_BLOB_BYTES {
+                    return Err(BlobError::TooLarge {
+                        limit: MAX_BLOB_BYTES,
+                    });
+                }
+                let bytes = &buffer[..count];
+                digest.update(bytes);
+                scratch.file.write_all(bytes)?;
+            }
+            Ok(())
+        })?;
+        let hash = BlobHash::from_digest(digest.finalize().into());
+        let (ab, cd, name) = names(&hash);
+        if self.is_intact(&hash, size, &ab, &cd, &name) {
+            self.sync_name(&ab, &cd, &name)?;
+            return Ok((hash, size, false));
+        }
+        self.install_scratch(scratch, &ab, &cd, &name)?;
+        Ok((hash, size, true))
+    }
+
     fn publish(
         &self,
         bytes: &[u8],
@@ -235,8 +288,12 @@ impl DiskBlobStore {
         let file = &mut scratch.file;
         self.hooks
             .run(Step::WriteTmp, &mut || Ok(file.write_all(bytes)?))?;
+        self.install_scratch(scratch, ab, cd, name)
+    }
+
+    fn install_scratch(&self, scratch: &Scratch, ab: &str, cd: &str, name: &str) -> Result<()> {
         self.hooks
-            .run(Step::SyncTmp, &mut || Ok(file.sync_all()?))?;
+            .run(Step::SyncTmp, &mut || Ok(scratch.file.sync_all()?))?;
         let (ab_dir, _) = open_or_create(&self.sha256, ab)?;
         let (cd_dir, _) = open_or_create(&ab_dir, cd)?;
         self.hooks.run(Step::Publish, &mut || {
