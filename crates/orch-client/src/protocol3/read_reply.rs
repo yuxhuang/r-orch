@@ -48,7 +48,12 @@ impl Parts {
         if terminal.replayed {
             return Err(Invalid);
         }
-        let summary = ndjson::decode::<StreamedResult>(terminal.ok.get().as_bytes());
+        let is_object = terminal.ok.get().trim_ascii_start().starts_with('{');
+        let summary = if is_object {
+            ndjson::decode::<StreamedResult>(terminal.ok.get().as_bytes())
+        } else {
+            Err(ndjson::CodecError::Empty)
+        };
         if self.next == 0 {
             // A summary without its parts is an incomplete stream, not a result.
             return match summary {
