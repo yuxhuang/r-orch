@@ -60,6 +60,8 @@ pub struct ExpiryScan {
 /// Observation points for one pending deletion page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobReplayPoint {
+    BeforeFirstRead,
+    ReadSubmitted,
     Reading,
     Submitted(u64),
     Settling(u64),

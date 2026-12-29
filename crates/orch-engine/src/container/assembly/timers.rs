@@ -320,6 +320,12 @@ impl SavedDispatch for Fenced<dyn SavedDispatch> {
     }
 }
 
+impl orch_infra::sqlite::BlobReplayFence for Handover {
+    fn permit(&self) -> Option<impl Sized + '_> {
+        Handover::permit(self)
+    }
+}
+
 #[async_trait]
 impl PendingBlobPages for Fenced<SqliteStorage> {
     async fn highest_pending(&self, caller: Caller) -> store::Result<Option<u64>> {
@@ -337,16 +343,14 @@ impl PendingBlobPages for Fenced<SqliteStorage> {
         now_ms: i64,
     ) -> store::Result<PendingPage> {
         let port = self.port.clone();
-        // Keep custody of the page until it returns. Within it, each
-        // deletion hand-in also crosses the same Stop fence.
+        // Keep custody of the page until it returns. Each transfer within
+        // the page must also cross the Stop fence.
         let handover = self.handover.clone();
         let page = self
             .handover
             .retain(async move {
-                port.replay_pending_blob_page_fenced(caller, after, through, now_ms, || {
-                    handover.permit()
-                })
-                .await
+                port.replay_pending_blob_page_fenced(caller, after, through, now_ms, handover)
+                    .await
             })
             .await?;
         Ok(PendingPage {
@@ -3310,16 +3314,27 @@ mod tests {
     }
 
     #[test]
+    fn stop_before_first_blob_page_read_submits_nothing() {
+        assert_blob_replay_stops_at(BlobReplayPause::BeforeFirstRead);
+    }
+
+    #[test]
     fn stop_during_blob_page_read_submits_no_deletions() {
-        assert_blob_replay_stops_at(false);
+        assert_blob_replay_stops_at(BlobReplayPause::Reading);
     }
 
     #[test]
     fn stop_during_first_blob_receipt_submits_no_later_deletions() {
-        assert_blob_replay_stops_at(true);
+        assert_blob_replay_stops_at(BlobReplayPause::Settling);
     }
 
-    fn assert_blob_replay_stops_at(hold_receipt: bool) {
+    enum BlobReplayPause {
+        BeforeFirstRead,
+        Reading,
+        Settling,
+    }
+
+    fn assert_blob_replay_stops_at(at: BlobReplayPause) {
         use orch_core::store::intents::IntentPayload;
         use orch_infra::{
             blob::{BlobError, DiskBlobStore},
@@ -3360,17 +3375,23 @@ mod tests {
                 .await
                 .expect("seed two deletion intents on the same page");
 
-            let held_at = if hold_receipt {
-                BlobReplayPoint::Settling(first_id)
-            } else {
-                BlobReplayPoint::Reading
+            let held_at = match at {
+                BlobReplayPause::BeforeFirstRead => BlobReplayPoint::BeforeFirstRead,
+                BlobReplayPause::Reading => BlobReplayPoint::Reading,
+                BlobReplayPause::Settling => BlobReplayPoint::Settling(first_id),
             };
+            let hold_receipt = matches!(at, BlobReplayPause::Settling);
             let (entered, waiting) = tokio::sync::oneshot::channel();
             let (release, held) = mpsc::channel();
             let pause = Mutex::new(Some((entered, held)));
             let submissions = Arc::new(Mutex::new(Vec::new()));
             let counted = submissions.clone();
+            let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted_reads = reads.clone();
             engine.storage.observe_blob_replay(move |point| {
+                if point == BlobReplayPoint::ReadSubmitted {
+                    counted_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let BlobReplayPoint::Submitted(id) = point {
                     counted.lock().expect("record accepted submission").push(id);
                 }
@@ -3406,6 +3427,15 @@ mod tests {
                 .expect("Stop waits for admitted work")
                 .as_ref()
                 .expect("Stop joined the storage workers");
+            let submitted_reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+            if matches!(at, BlobReplayPause::BeforeFirstRead) {
+                assert_eq!(
+                    submitted_reads, 0,
+                    "Stop sealed before the page could submit a read"
+                );
+            } else {
+                assert!(submitted_reads > 0, "the observer counts accepted reads");
+            }
             let expected = if hold_receipt { &[first_id][..] } else { &[] };
             assert_eq!(
                 *submissions.lock().expect("read submission count"),
