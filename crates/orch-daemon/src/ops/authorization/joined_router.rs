@@ -73,6 +73,31 @@ enum Change {
     ExpireContext,
 }
 
+impl Route {
+    /// Whether the route only reads: it changes no state and starts no work.
+    fn is_read(self) -> bool {
+        !matches!(
+            self,
+            Route::Change(_) | Route::SessionControl | Route::DispatchSet | Route::Stop
+        )
+    }
+}
+
+/// A failed joined read ran nothing. Whatever the 1.0 read handlers answer in
+/// that case, or whatever a lost receipt or a failed host read maps to, the
+/// reply keeps its code, text and hint and is `NotExecuted`.
+fn read_not_executed(
+    route: Route,
+    reply: Result<ReadReply, ErrorBody>,
+) -> Result<ReadReply, ErrorBody> {
+    reply.map_err(|mut error| {
+        if route.is_read() {
+            error.execution = Execution::NotExecuted;
+        }
+        error
+    })
+}
+
 // This match is deliberately exhaustive over the wire catalogue. Unsupported
 // operations must be named here, including ones that currently use file state.
 fn route(request: &Request) -> Result<Route, &'static str> {
@@ -217,6 +242,19 @@ fn unavailable(operation: &str, reason: &str) -> ErrorBody {
 /// accepted work to the engine's stop/drain owner.
 pub(super) trait Runtime: Sync {
     fn read<T, W>(
+        &self,
+        caller: Caller,
+        work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static;
+
+    /// [`Self::read`] for the bootstrap snapshot. The answer comes only after
+    /// that snapshot's own reader has retired it and returned its connection,
+    /// so the read that follows cannot overlap it. A retirement that fails
+    /// after the work succeeded fails the read.
+    fn read_retired<T, W>(
         &self,
         caller: Caller,
         work: W,
@@ -455,7 +493,7 @@ impl Call<'_> {
                     commit,
                 )?
                 .run(
-                    |caller, work| runtime.read(caller, work),
+                    |caller, work| runtime.read_retired(caller, work),
                     |caller| runtime.saved_dispatch(caller),
                     || host.global_config(),
                     || host.dispatch_live(),
@@ -546,7 +584,7 @@ impl Call<'_> {
                 )
             }
         };
-        reply.map(Reply::Read)
+        read_not_executed(route, reply).map(Reply::Read)
     }
 
     async fn change(
@@ -607,6 +645,8 @@ impl Call<'_> {
         })
     }
 }
+
+mod runtime;
 
 #[cfg(test)]
 mod tests;
