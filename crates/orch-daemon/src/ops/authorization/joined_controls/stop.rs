@@ -30,9 +30,7 @@ enum Build {
         at: Instant,
     },
     /// Came back at or after `cut`. It is parked and nothing runs for it.
-    Late {
-        at: Instant,
-    },
+    Late,
 }
 
 /// What a returned build is good for.
@@ -95,22 +93,25 @@ impl Control {
         if self.build != Build::Outstanding {
             return None;
         }
-        let late = seen.t0().is_some_and(|t0| at >= t0 + DRAIN_BOUND);
+        let late = seen.t0().is_some_and(|t0| {
+            if at >= t0 + DRAIN_BOUND {
+                ledger.sweep(t0, seen.now());
+                return true;
+            }
+            ledger.record(Line::Build, end, t0, at);
+            self.phase == Phase::Stopping && !ledger.build_published()
+        });
         self.build = if late {
-            Build::Late { at }
+            Build::Late
         } else {
             Build::Returned { end, at }
         };
         // No effect before the ledger is open; the opener reports it then.
-        if let Some(t0) = seen.t0() {
-            ledger.report(Line::Build, end, t0, at);
-            if self.phase == Phase::Stopping {
-                if late {
-                    ledger.report(Line::SaveInFlight, LineEnd::Done, t0, at);
-                } else {
-                    report_startup_switch(book, ledger, seen, t0);
-                }
-            }
+        if let Some(t0) = seen.t0()
+            && self.phase == Phase::Stopping
+            && !late
+        {
+            report_startup_switch(book, ledger, seen, t0);
         }
         Some(if late {
             Install::Late
@@ -161,24 +162,17 @@ impl Control {
         book.seal(seen);
         self.phase = Phase::Stopping;
         self.ready_permit = false;
-        ledger.open();
+        ledger.open(self.build == Build::NotAdmitted);
         // Parts that do not exist, and those already at rest.
         match self.build {
-            Build::NotAdmitted => {
-                for line in Line::ALL.into_iter().filter(|l| *l != Line::Composition) {
-                    ledger.report(line, LineEnd::Done, t0, seen.now());
-                }
-            }
+            Build::NotAdmitted => ledger.reconcile(),
             Build::Returned { end, at } => {
-                ledger.report(Line::Build, end, t0, at);
+                ledger.record(Line::Build, end, t0, at);
                 if end == LineEnd::Failed {
                     report_startup_switch(book, ledger, seen, t0);
                 }
             }
-            Build::Late { at } => {
-                ledger.report(Line::Build, LineEnd::Done, t0, at);
-                ledger.report(Line::SaveInFlight, LineEnd::Done, t0, at);
-            }
+            Build::Late => ledger.sweep(t0, seen.now()),
             Build::Outstanding => {}
         }
         true
@@ -208,7 +202,7 @@ impl Control {
 
     /// Storage is not told to stop beside a begun build, nor for a late one.
     pub(crate) fn storage_may_stop(&self) -> bool {
-        !matches!(self.build, Build::Outstanding | Build::Late { .. })
+        !matches!(self.build, Build::Outstanding | Build::Late)
     }
 }
 
@@ -221,7 +215,7 @@ fn report_startup_switch(book: &mut Book, ledger: &Ledger, seen: Seen, t0: Insta
         (Line::OwedOff, lines.owed_off),
     ] {
         if let Some(end) = end {
-            ledger.report(line, end, t0, seen.now());
+            ledger.record(line, end, t0, seen.now());
         }
     }
 }
@@ -299,7 +293,7 @@ mod tests {
         let seen = process.at(MS);
         assert!(!process.control.admit_build(seen));
         assert!(process.ledger.accept());
-        assert!(process.ledger.report(
+        assert!(process.ledger.record(
             Line::Composition,
             LineEnd::Done,
             process.base,
