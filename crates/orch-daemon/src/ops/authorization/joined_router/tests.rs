@@ -5,6 +5,7 @@ use super::*;
 use crate::ops::authorization::joined_reads::native_error;
 use crate::ops::authorization::tests::session;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
+use orch_engine::container::commit::{CommitRecord, Publication};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::paths::Paths;
@@ -263,12 +264,23 @@ pub(super) struct Refusing {
     remotes: Option<std::path::PathBuf>,
     /// What the host answers about unfinished peer work. Without one it fails.
     associated: Option<bool>,
+    /// The answer of the next goal pause, when one is scripted; without one the
+    /// pause is refused as every other seam is.
+    pause: Mutex<Option<super::goal_transitions::PauseReply>>,
 }
 
 impl Refusing {
     pub(super) fn failing(failure: fn() -> NativeReadError) -> Self {
         Self {
             failure: Some(failure),
+            ..Self::default()
+        }
+    }
+
+    /// A runtime whose next goal pause answers `reply`.
+    pub(super) fn pausing(reply: super::goal_transitions::PauseReply) -> Self {
+        Self {
+            pause: Mutex::new(Some(reply)),
             ..Self::default()
         }
     }
@@ -473,7 +485,16 @@ impl Runtime for Refusing {
         _expected: Option<orch_core::store::Revision>,
         _key: Option<(String, String)>,
     ) -> impl Future<Output = super::goal_transitions::PauseReply> + Send + 'static {
-        self.refuse("pause_goal")
+        self.note("pause_goal");
+        let scripted = self
+            .pause
+            .lock()
+            .expect("the fixture log is uncontended")
+            .take();
+        let refusal = self
+            .failure
+            .map_or(NativeReadError::Stopping, |failure| failure());
+        std::future::ready(scripted.unwrap_or(Err(refusal)))
     }
 
     fn cancel_task(
@@ -727,6 +748,49 @@ pub(super) async fn run_frame_with_cancellation(
     request: RequestFrame3,
     cancelled: bool,
 ) -> Result<Reply, ErrorBody> {
+    run_frame_on(
+        project,
+        refusing,
+        request,
+        cancelled,
+        Arc::new(OperationBoundary::new()),
+    )
+    .await
+}
+
+/// [`run_frame`] over a boundary that keeps every commit publication, returned
+/// with the reply: what the change told the subscribers, and whether it did.
+pub(super) async fn run_frame_observed(
+    project: &str,
+    refusing: &Refusing,
+    request: RequestFrame3,
+) -> (Result<Reply, ErrorBody>, Vec<CommitRecord>) {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&records);
+    let boundary = Arc::new(OperationBoundary::new());
+    boundary.set_publisher(Some(Arc::new(move |publication| {
+        if let Publication::Commit(record) = publication {
+            captured
+                .lock()
+                .expect("the fixture record is uncontended")
+                .push(record.clone());
+        }
+    })));
+    let reply = run_frame_on(project, refusing, request, false, boundary).await;
+    let records = records
+        .lock()
+        .expect("the fixture record is uncontended")
+        .clone();
+    (reply, records)
+}
+
+async fn run_frame_on(
+    project: &str,
+    refusing: &Refusing,
+    request: RequestFrame3,
+    cancelled: bool,
+    boundary: Arc<OperationBoundary>,
+) -> Result<Reply, ErrorBody> {
     let facts = Served {
         project,
         lease: None,
@@ -748,7 +812,6 @@ pub(super) async fn run_frame_with_cancellation(
         "invented",
     )
     .expect("the owner is bound to the fixture session");
-    let boundary = Arc::new(OperationBoundary::new());
     let call = connection.call(facts, &boundary, request, None);
     if cancelled {
         call.context()

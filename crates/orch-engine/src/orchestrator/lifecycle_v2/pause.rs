@@ -3,7 +3,7 @@
 //! for as R37 does. It signals nothing: a recorded process is stopped by the
 //! `process.stop` intent that the same transaction writes, which R28 replays
 //! after the commit. A historical run of a cancelled task is left as it is.
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
@@ -117,12 +117,64 @@ impl Attempt {
     }
 }
 
+/// How a unit knows an order: whose it is and which key it answers.
+struct Bound {
+    caller: Caller,
+    keyed: Option<(RequestScope, String)>,
+}
+
 impl Transaction {
     pub(super) fn new(authority: Arc<Authority>, caller: Caller, clock: Arc<dyn Clock>) -> Self {
         Self {
             authority,
             caller,
             clock,
+        }
+    }
+
+    fn bound(&self, order: &Order) -> Result<Bound, StoreError> {
+        let caller = order.caller.clone().unwrap_or_else(|| self.caller.clone());
+        let keyed = order
+            .key
+            .as_ref()
+            .map(|(key, hash)| RequestScope::of(&caller, key).map(|scope| (scope, hash.clone())))
+            .transpose()?;
+        Ok(Bound { caller, keyed })
+    }
+
+    /// What `order`'s key already answers, read in a unit of its own before
+    /// the barrier, so that a stored reply outlives the barrier's refusals: a
+    /// caller that lost a committed pause's answer is answered from its key
+    /// while recovery still holds, and nothing is recovered for it (R45). The
+    /// release unit asks again, which covers a pause that commits between the
+    /// two reads.
+    pub(super) fn answered<'a>(
+        &'a self,
+        order: &Order,
+    ) -> impl Future<Output = Result<Option<Outcome>, StoreError>> + Send + 'a {
+        let bound = self.bound(order);
+        async move {
+            let Bound { caller, keyed } = bound?;
+            let Some((scope, hash)) = keyed else {
+                return Ok(None);
+            };
+            self.authority.sample()?;
+            let storage = self.authority.storage(&self.caller)?;
+            let now = self.clock.now_ms();
+            let session = self.authority.session.clone();
+            storage
+                .transaction(caller, Lane::Entities, move |unit| {
+                    if unit.get_restart_session()?.as_ref() != Some(&session) {
+                        return Err(StoreError::StaleEpoch);
+                    }
+                    Ok(match unit.check_request_key(&scope, OP, &hash, now)? {
+                        KeyCheck::Replay(text) => Some(Outcome::Replayed(Some(text))),
+                        KeyCheck::ReplayWithoutResult => Some(Outcome::Replayed(None)),
+                        KeyCheck::Mismatch => Some(Outcome::KeyConflict),
+                        KeyCheck::New => None,
+                    })
+                })
+                .await
         }
     }
 
@@ -309,12 +361,7 @@ impl Transaction {
         phase: Phase,
     ) -> Result<Attempt, StoreError> {
         let request = request.clone();
-        let caller = request.caller.as_ref().unwrap_or(&self.caller).clone();
-        let keyed = request
-            .key
-            .as_ref()
-            .map(|(key, hash)| RequestScope::of(&caller, key).map(|scope| (scope, hash.clone())))
-            .transpose()?;
+        let Bound { caller, keyed } = self.bound(&request)?;
         let now = self.clock.now_ms();
         let session = self.authority.session.clone();
         #[cfg(test)]
@@ -646,5 +693,469 @@ mod joined_tests {
         assert_eq!(reply["entity"]["status"], "paused");
         assert_eq!(reply["revision"], 2);
         storage.close().await.expect("the fixture storage closes");
+    }
+
+    /// The lookup before the barrier answers only the authenticated caller's
+    /// own key and body, and only under the restart session that may write.
+    #[tokio::test]
+    async fn the_lookup_before_the_barrier_is_scoped_to_the_caller_and_restart_fenced() {
+        let root = tempfile::tempdir().expect("an invented project");
+        let data = recovery_fixture::data(&root.path().join("data"));
+        let owner = |identity: &str| Caller {
+            project: "joined-pause-lookup".into(),
+            principal: Principal::Owner {
+                identity: identity.into(),
+            },
+        };
+        let base = owner("runtime");
+        let caller = owner("session");
+        let (storage, _) = recovery_fixture::sqlite(&data);
+        let authority = Authority::begin(Arc::clone(&storage), base.clone())
+            .await
+            .expect("a fresh restart session");
+        let transaction = Transaction::new(
+            Arc::new(authority),
+            base.clone(),
+            Arc::new(FixedClock::at(0)),
+        );
+        let key = "joined-pause-lookup-key";
+        let order = |caller: &Caller, key: Option<(&str, &str)>| {
+            Order::joined(
+                caller.clone(),
+                "goal_any".into(),
+                None,
+                key.map(|(key, hash)| (key.to_owned(), hash.to_owned())),
+            )
+        };
+        let keyed = |caller: &Caller, hash: &str| order(caller, Some((key, hash)));
+        let body = "3".repeat(64);
+        // An unkeyed order has nothing to look up, and a fresh key answers nothing.
+        assert_eq!(
+            transaction
+                .answered(&order(&caller, None))
+                .await
+                .expect("an unkeyed lookup"),
+            None
+        );
+        assert_eq!(
+            transaction
+                .answered(&keyed(&caller, &body))
+                .await
+                .expect("a fresh lookup"),
+            None
+        );
+        storage
+            .transaction(base.clone(), Lane::Entities, |unit| {
+                let goal = serde_json::from_value(json!({
+                    "id": "goal_any", "title": "invented", "description": "", "status": "active",
+                    "created_at": iso_from_epoch_ms(0)
+                }))
+                .expect("the seeded goal");
+                unit.create(Entity::Goal(Box::new(goal)))?;
+                Ok(())
+            })
+            .await
+            .expect("store the fixture goal");
+        let Outcome::Applied(text) = transaction
+            .apply_order_owned((), keyed(&caller, &body), Vec::new(), |_| {})
+            .await
+            .expect("the pause applied")
+        else {
+            panic!("the pause applied");
+        };
+        // The same caller, key and body are answered the receipt.
+        assert_eq!(
+            transaction
+                .answered(&keyed(&caller, &body))
+                .await
+                .expect("the replay lookup"),
+            Some(Outcome::Replayed(Some(text)))
+        );
+        // The same key with another body is a conflict.
+        assert_eq!(
+            transaction
+                .answered(&keyed(&caller, &"4".repeat(64)))
+                .await
+                .expect("the conflict lookup"),
+            Some(Outcome::KeyConflict)
+        );
+        // Another caller's scope holds nothing, even with the same key and body.
+        assert_eq!(
+            transaction
+                .answered(&keyed(&owner("other"), &body))
+                .await
+                .expect("the other caller's lookup"),
+            None
+        );
+        // A superseded authority is fenced: as a later generation would leave
+        // it, its session no longer names the stored one, and its lookup
+        // refuses before it reads the receipt.
+        let mut transaction = transaction;
+        Arc::get_mut(&mut transaction.authority)
+            .expect("this proof holds the only authority")
+            .session
+            .sequence += 1;
+        assert!(matches!(
+            transaction.answered(&keyed(&caller, &body)).await,
+            Err(StoreError::StaleEpoch)
+        ));
+        storage.close().await.expect("the fixture storage closes");
+    }
+
+    /// The joined pause cancels a leased task as the proof entry does: its run
+    /// ends in the same unit, so the Runs store changes with the goal and task.
+    #[tokio::test]
+    async fn joined_pause_ends_the_run_of_the_leased_task_it_cancels() {
+        use orch_core::store::leases::ClaimedRunOutcome;
+        use orch_domain::{AgentStatus, RunStatus};
+
+        let root = tempfile::tempdir().expect("an invented project");
+        let data = recovery_fixture::data(&root.path().join("data"));
+        let owner = |identity: &str| Caller {
+            project: "joined-pause-leased".into(),
+            principal: Principal::Owner {
+                identity: identity.into(),
+            },
+        };
+        let base = owner("runtime");
+        let caller = owner("session");
+        let (storage, _) = recovery_fixture::sqlite(&data);
+        let authority = Authority::begin(Arc::clone(&storage), base.clone())
+            .await
+            .expect("a fresh restart session");
+        let transaction = Transaction::new(
+            Arc::new(authority),
+            base.clone(),
+            Arc::new(FixedClock::at(0)),
+        );
+        let at = iso_from_epoch_ms(0);
+        storage
+            .transaction(base.clone(), Lane::Entities, |unit| {
+                let at = iso_from_epoch_ms(0);
+                let goal = serde_json::from_value(json!({
+                    "id": "goal_leased", "title": "invented", "description": "", "status": "active",
+                    "assignee": "agt_local", "created_at": at
+                }))
+                .expect("the seeded goal");
+                unit.create(Entity::Goal(Box::new(goal)))?;
+                let task = serde_json::from_value(json!({
+                    "id": "tsk_leased", "title": "invented child", "description": "", "status": "todo",
+                    "priority": 2, "assignee": "agt_local", "goalId": "goal_leased", "labels": ["autonomous"],
+                    "created_at": at, "updated_at": at, "attempts": 0, "max_attempts": 3
+                }))
+                .expect("the seeded child");
+                unit.create(Entity::Task(Box::new(task)))?;
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = "agt_local".into();
+                agent.name = "agt_local".into();
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                // The agent runs the task: its run is claimed and preparing.
+                let row = unit.get(EntityKind::Agent, "agt_local")?.expect("the agent");
+                let Entity::Agent(mut bound) = row.entity else {
+                    panic!("an agent row");
+                };
+                bound.status = AgentStatus::Running;
+                bound.current_task = Some("tsk_leased".into());
+                unit.update(Entity::Agent(bound), row.revision)?;
+                let mut run = orch_core::test_support::make_run();
+                run.id = "run_leased".into();
+                run.task_id = "tsk_leased".into();
+                run.agent_id = "agt_local".into();
+                run.status = RunStatus::Preparing;
+                run.pid = None;
+                assert!(matches!(
+                    unit.allocate_claimed_run(run, 0)?,
+                    ClaimedRunOutcome::Granted { .. }
+                ));
+                Ok(())
+            })
+            .await
+            .expect("store a leased execution");
+        let view = storage
+            .read(caller.clone())
+            .await
+            .expect("a readable project");
+        assert!(
+            view.read_lease("tsk_leased")
+                .await
+                .expect("read the lease")
+                .is_some()
+        );
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, "run_leased")
+            .await
+            .expect("read the run")
+            .expect("the run exists")
+            .entity
+        else {
+            panic!("a run row");
+        };
+        assert_eq!(run.status, RunStatus::Preparing);
+        assert!(run.finished_at.is_none());
+        drop(view);
+
+        let Outcome::Applied(text) = transaction
+            .apply_order_owned(
+                (),
+                Order::joined(
+                    caller.clone(),
+                    "goal_leased".into(),
+                    Some(Revision::ONE),
+                    Some(("joined-pause-leased-key".into(), "5".repeat(64))),
+                ),
+                Vec::new(),
+                |_| {},
+            )
+            .await
+            .expect("the pause settled")
+        else {
+            panic!("the pause applied");
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).expect("a JSON receipt")["entity"]["status"],
+            "paused"
+        );
+
+        // The run ended with the task, in the same unit: Runs changed too.
+        let view = storage
+            .read(caller.clone())
+            .await
+            .expect("a readable project");
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, "run_leased")
+            .await
+            .expect("read the run")
+            .expect("the run exists")
+            .entity
+        else {
+            panic!("a run row");
+        };
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.finished_at, Some(at));
+        let Entity::Task(task) = view
+            .get(EntityKind::Task, "tsk_leased")
+            .await
+            .expect("read the child")
+            .expect("the child exists")
+            .entity
+        else {
+            panic!("a task row");
+        };
+        assert_eq!(task.status, TaskStatus::Cancelled);
+        let Entity::Agent(agent) = view
+            .get(EntityKind::Agent, "agt_local")
+            .await
+            .expect("read the agent")
+            .expect("the agent exists")
+            .entity
+        else {
+            panic!("an agent row");
+        };
+        assert_eq!(agent.status, AgentStatus::Idle);
+        assert!(
+            view.read_lease("tsk_leased")
+                .await
+                .expect("read the lease")
+                .is_none()
+        );
+        drop(view);
+        storage.close().await.expect("the fixture storage closes");
+    }
+
+    const BARRIER_GOAL: &str = "gol_joined_barrier";
+
+    /// One assembled lifetime over an invented project with a single goal,
+    /// seeded on the first lifetime and found stored by a later one. It
+    /// launches no child. `again` takes back the data lock a shut-down
+    /// lifetime released; otherwise the lock is taken afresh.
+    async fn assembled_with_goal(
+        root: &std::path::Path,
+        directory: &std::path::Path,
+        again: bool,
+        caller: &Caller,
+    ) -> crate::container::assembly::Inactive {
+        let data = if again {
+            recovery_fixture::reacquired(directory).await
+        } else {
+            recovery_fixture::data(directory)
+        };
+        let engine = recovery_fixture::assembled(root, data, caller.clone()).await;
+        engine
+            .storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                if unit.get(EntityKind::Goal, BARRIER_GOAL)?.is_none() {
+                    let goal = serde_json::from_value(json!({
+                        "id": BARRIER_GOAL, "title": "invented", "description": "",
+                        "status": "active", "created_at": iso_from_epoch_ms(0)
+                    }))
+                    .expect("the seeded goal");
+                    unit.create(Entity::Goal(Box::new(goal)))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("store the fixture goal");
+        engine
+    }
+
+    async fn barrier_goal_row(
+        engine: &crate::container::assembly::Inactive,
+        caller: &Caller,
+    ) -> orch_core::store::Record {
+        let view = engine
+            .storage
+            .read(caller.clone())
+            .await
+            .expect("a readable project");
+        let row = view
+            .get(EntityKind::Goal, BARRIER_GOAL)
+            .await
+            .expect("read the goal")
+            .expect("the goal exists");
+        drop(view);
+        row
+    }
+
+    /// A caller that lost a committed joined pause's answer reconnects after a
+    /// restart into recovery. Its repeat is answered from the receipt, through
+    /// the real barrier and without recovering anything for it; a fresh pause,
+    /// another caller's and another body's are refused as before the receipt.
+    #[tokio::test]
+    async fn joined_pause_answers_its_receipt_while_the_barrier_holds_and_refuses_a_fresh_one() {
+        use orch_core::store::leases::{ClaimOutcome, NewLease};
+        use orch_domain::DomainError;
+
+        let owner = |identity: &str| Caller {
+            project: "joined-pause-barrier".into(),
+            principal: Principal::Owner {
+                identity: identity.into(),
+            },
+        };
+        let caller = owner("runtime");
+        let root = tempfile::tempdir().expect("an invented project");
+        std::fs::create_dir(root.path().join(".orchestry")).expect("the invented project root");
+        let directory = root.path().join("data");
+        let engine = assembled_with_goal(root.path(), &directory, false, &caller).await;
+        let key = "joined-pause-barrier-key";
+        let body = || Some((key.to_owned(), "1".repeat(64)));
+        let Ok(Ok((false, Some(text)))) = engine
+            .lifecycle
+            .pause_joined_goal(
+                caller.clone(),
+                BARRIER_GOAL.into(),
+                Some(Revision::ONE),
+                body(),
+            )
+            .await
+        else {
+            panic!("the first joined pause applied");
+        };
+        // A prior lease awaits recovery after the restart: the barrier holds.
+        engine
+            .storage
+            .transaction(caller.clone(), Lane::Entities, |unit| {
+                let claim = NewLease {
+                    task: "prior-task".into(),
+                    agent: "prior-agent".into(),
+                    run: "prior-run".into(),
+                };
+                assert!(matches!(
+                    unit.claim_lease(&claim, 0)?,
+                    ClaimOutcome::Granted(_)
+                ));
+                Ok(())
+            })
+            .await
+            .expect("store a prior lease");
+        assert_eq!(engine.lifecycle.shutdown().await.failed(), 0);
+        drop(engine);
+        let engine = assembled_with_goal(root.path(), &directory, true, &caller).await;
+        assert_eq!(engine.lifecycle.drain().await.restart_remaining(), 1);
+        let before = barrier_goal_row(&engine, &caller).await;
+        assert_eq!(before.revision, Revision::ONE.next().expect("revision two"));
+
+        // The same body is answered from its receipt, through the barrier.
+        assert_eq!(
+            engine
+                .lifecycle
+                .pause_joined_goal(
+                    caller.clone(),
+                    BARRIER_GOAL.into(),
+                    Some(Revision::ONE),
+                    body()
+                )
+                .await
+                .expect("the joined pause answered"),
+            Ok((true, Some(text)))
+        );
+        // The same key with another body is a conflict, answered before the barrier.
+        assert_eq!(
+            engine
+                .lifecycle
+                .pause_joined_goal(
+                    caller.clone(),
+                    BARRIER_GOAL.into(),
+                    Some(Revision::ONE),
+                    Some((key.to_owned(), "2".repeat(64))),
+                )
+                .await
+                .expect("the joined pause answered"),
+            Err(DomainError::Other(
+                "this request key was used with a different request".into()
+            ))
+        );
+        // A fresh key still waits for recovery and stores nothing.
+        let fresh = "joined-pause-barrier-fresh";
+        let waiting = Err(DomainError::Other(
+            "goal pause is waiting for recovery".into(),
+        ));
+        assert_eq!(
+            engine
+                .lifecycle
+                .pause_joined_goal(
+                    caller.clone(),
+                    BARRIER_GOAL.into(),
+                    Some(Revision::ONE),
+                    Some((fresh.to_owned(), "1".repeat(64))),
+                )
+                .await
+                .expect("the joined pause answered"),
+            waiting
+        );
+        let scope = RequestScope::of(&caller, fresh).expect("a valid key scope");
+        let receipt = engine
+            .storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                unit.check_request_key(&scope, OP, &"1".repeat(64), 0)
+            })
+            .await
+            .expect("look the fresh key up");
+        assert_eq!(receipt, KeyCheck::New);
+        // Another caller's scope holds no receipt: its pause waits as a fresh one.
+        assert_eq!(
+            engine
+                .lifecycle
+                .pause_joined_goal(
+                    owner("other"),
+                    BARRIER_GOAL.into(),
+                    Some(Revision::ONE),
+                    body()
+                )
+                .await
+                .expect("the joined pause answered"),
+            waiting
+        );
+        // Nothing was recovered or changed for any of them.
+        assert_eq!(barrier_goal_row(&engine, &caller).await, before);
+        let view = engine
+            .storage
+            .read(caller.clone())
+            .await
+            .expect("a readable project");
+        let leases = view.read_leases().await.expect("read the leases");
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].run, "prior-run");
+        drop(view);
+        assert_eq!(engine.lifecycle.shutdown().await.failed(), 0);
     }
 }

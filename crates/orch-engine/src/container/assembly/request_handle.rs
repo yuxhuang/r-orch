@@ -354,7 +354,8 @@ impl JoinedRequestHandle {
     }
 
     /// Start one R38 pause under the request gate. A lost answer leaves the
-    /// transition in the owner's drain ledger and has unknown execution.
+    /// transition in the owner's drain ledger and has unknown execution. A
+    /// stored reply is answered before the lifecycle's barrier can refuse it.
     pub fn pause_goal(
         &self,
         caller: Caller,

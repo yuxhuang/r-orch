@@ -673,6 +673,26 @@ impl StartReceipt {
     }
 }
 
+/// The joined reply of one pause outcome; the flag tells a replay.
+fn joined_answer(outcome: pause::Outcome) -> Result<pause::JoinedAnswer, crate::NativeReadError> {
+    use orch_domain::DomainError;
+
+    Ok(match outcome {
+        pause::Outcome::Applied(text) => Ok((false, Some(text))),
+        pause::Outcome::Replayed(text) => Ok((true, text)),
+        pause::Outcome::KeyConflict => Err(DomainError::Other(
+            "this request key was used with a different request".into(),
+        )),
+        pause::Outcome::CannotPause(old) => Err(DomainError::InvalidArguments(format!(
+            "Cannot transition goal from '{old}' to 'paused'"
+        ))),
+        pause::Outcome::ActiveExecution => Err(DomainError::Other(
+            "goal pause cannot verify a child task's execution".into(),
+        )),
+        _ => return Err(StoreError::Unrepresentable.into()),
+    })
+}
+
 impl Lifecycle {
     #[allow(
         clippy::too_many_arguments,
@@ -966,6 +986,9 @@ impl Lifecycle {
 
     /// The same R38 pause with the joined owner's authenticated request and
     /// optional revision and canonical key. A false replay flag is applied.
+    /// A stored reply is answered before the barrier, as a cancel's is: the
+    /// barrier recovers nothing for a caller that lost a committed pause's
+    /// answer, and a fresh pause waits for recovery as before.
     pub(crate) async fn pause_joined_goal(
         &self,
         caller: Caller,
@@ -973,15 +996,16 @@ impl Lifecycle {
         expected: Option<orch_core::store::Revision>,
         key: Option<(String, String)>,
     ) -> Result<super::pause::JoinedAnswer, crate::NativeReadError> {
-        use crate::NativeReadError;
-        use orch_domain::DomainError;
-
+        let order = pause::Order::joined(caller, goal, expected, key);
+        if let Some(outcome) = self.pause.answered(&order).await? {
+            return joined_answer(outcome);
+        }
         let Some(hold) = self
             .hold_pause()
             .await
-            .map_err(|_| NativeReadError::Stopping)?
+            .map_err(|_| crate::NativeReadError::Stopping)?
         else {
-            return Ok(Err(DomainError::Other(
+            return Ok(Err(orch_domain::DomainError::Other(
                 "goal pause is waiting for recovery".into(),
             )));
         };
@@ -989,28 +1013,17 @@ impl Lifecycle {
             .pause
             .apply_order_owned(
                 hold,
-                pause::Order::joined(caller, goal, expected, key),
+                order,
                 self.inner.retained_runs(),
                 self.inner.pause_retirement(),
             )
             .await;
         Ok(match result {
-            Ok(pause::Outcome::Applied(text)) => Ok((false, Some(text))),
-            Ok(pause::Outcome::Replayed(text)) => Ok((true, text)),
-            Ok(pause::Outcome::KeyConflict) => Err(DomainError::Other(
-                "this request key was used with a different request".into(),
-            )),
-            Ok(pause::Outcome::CannotPause(old)) => Err(DomainError::InvalidArguments(format!(
-                "Cannot transition goal from '{old}' to 'paused'"
-            ))),
-            Ok(pause::Outcome::ActiveExecution) => Err(DomainError::Other(
-                "goal pause cannot verify a child task's execution".into(),
-            )),
-            Err(StoreError::Backend(orch_core::Error::Domain(DomainError::GoalNotFound(id)))) => {
-                Err(DomainError::GoalNotFound(id))
-            }
+            Ok(outcome) => joined_answer(outcome)?,
+            Err(StoreError::Backend(orch_core::Error::Domain(
+                orch_domain::DomainError::GoalNotFound(id),
+            ))) => Err(orch_domain::DomainError::GoalNotFound(id)),
             Err(error) => return Err(error.into()),
-            Ok(_) => return Err(StoreError::Unrepresentable.into()),
         })
     }
 

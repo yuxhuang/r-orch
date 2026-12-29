@@ -27,6 +27,9 @@ pub(super) async fn run(
             };
             // The ordinary goal hint is part of this same publication. A replay
             // only reads its receipt, so it must never emit these extra hints.
+            // A pause ends the execution of each task it cancels, so a client
+            // watching runs hears of it here too, as it does when the pause's
+            // settlement is unknown. Forced achievement ends no execution.
             if matches!(
                 answer,
                 Ok(Executed::Applied(_))
@@ -36,6 +39,9 @@ pub(super) async fn run(
                     })
             ) {
                 boundary.note_store(CommitStore::Tasks);
+                if pause {
+                    boundary.note_store(CommitStore::Runs);
+                }
                 if !matches!(&answer, Ok(Executed::Applied(text)) if !pause && is_conflict(text)) {
                     boundary.note_store(CommitStore::Agents);
                 }

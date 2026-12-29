@@ -1,14 +1,17 @@
-use orch_core::store::{Entity, EntityKind, Lane, Storage, StorageExt};
-use orch_domain::{GoalStatus, TaskStatus};
+use orch_core::store::{Entity, EntityKind, Lane, Storage, StorageExt, StoreError};
+use orch_domain::{DomainError, GoalStatus, TaskStatus};
+use orch_engine::NativeReadError;
+use orch_engine::container::commit::{CommitRecord, CommitStore};
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use serde_json::json;
 
 use super::super::tests::{
-    Refusing, change_error, decoded, frame, owner_of, run_frame, with_database,
+    Refusing, change_error, decoded, frame, owner_of, run_frame, run_frame_observed, with_database,
 };
 use super::super::{ErrorBody, ErrorCode, Execution, Reply};
+use super::PauseReply;
 
 const GOAL: &str = "goal_invented";
 
@@ -41,6 +44,108 @@ async fn pause_refusal_comes_from_the_owned_transition() {
         .expect("the change envelope");
     assert_eq!(change_error(reply).execution, Execution::Unknown);
     assert_eq!(runtime.calls(), ["pause_goal"]);
+}
+
+/// The versioned goal a pause answers, as text.
+const RECEIPT: &str = r#"{"entity":{"id":"goal_invented","title":"Invented goal","description":"","status":"paused","created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z"},"revision":2}"#;
+
+fn pause() -> RequestFrame3 {
+    decoded(
+        &json!({
+            "id": 1, "key": "invented-pause-key",
+            "req": {"op": "goal.status", "args": {"id": GOAL, "status": "paused"}}
+        })
+        .to_string(),
+    )
+}
+
+/// Run one keyed pause through the route over a runtime that answers `answer`.
+/// The reply's replay flag, or its error, comes back with every publication.
+async fn published(answer: PauseReply) -> (Result<bool, ErrorBody>, Vec<CommitRecord>) {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let runtime = Refusing::pausing(answer);
+    let (reply, records) = Box::pin(run_frame_observed(project, &runtime, pause())).await;
+    assert_eq!(runtime.calls(), ["pause_goal"]);
+    let replayed = match reply {
+        Ok(Reply::Change(line)) => match serde_json::from_slice::<OkFrame3>(&line) {
+            Ok(frame) => {
+                assert_eq!(frame.ok.get(), RECEIPT);
+                Ok(frame.replayed)
+            }
+            // A change answers its refusal inside the same envelope.
+            Err(_) => Err(
+                serde_json::from_slice::<orch_proto::v3::response::ErrFrame3>(&line)
+                    .expect("the change refusal decodes")
+                    .err,
+            ),
+        },
+        Ok(Reply::Read(_)) => panic!("expected the change reply envelope"),
+        Err(error) => Err(error),
+    };
+    (replayed, records)
+}
+
+/// The one publication of a pause that ran or may have run: the goal, its
+/// tasks, the ended runs and the assignee, in the order the route notes them.
+fn applied_stores(records: &[CommitRecord]) {
+    assert_eq!(records.len(), 1, "one publication: {records:?}");
+    assert!(!records[0].store_set_uncertain);
+    let stores: Vec<_> = records[0]
+        .changes
+        .iter()
+        .map(|change| change.store)
+        .collect();
+    assert_eq!(
+        stores,
+        [
+            CommitStore::Goals,
+            CommitStore::Tasks,
+            CommitStore::Runs,
+            CommitStore::Agents,
+        ]
+    );
+}
+
+/// A pause that ran, or whose settlement is unknown, ends the run of each
+/// leased task it cancelled. The route names Runs in the same publication as
+/// the goal and its tasks, so a client watching runs hears of it. A replay
+/// reads its receipt and a refusal changes nothing: neither publishes.
+#[tokio::test]
+async fn pause_publishes_runs_with_its_stores_once_and_a_replay_publishes_nothing() {
+    let (replayed, records) = published(Ok(Ok((false, Some(RECEIPT.into()))))).await;
+    assert_eq!(replayed, Ok(false));
+    applied_stores(&records);
+
+    let (replayed, records) = published(Err(NativeReadError::Store(StoreError::Backend(
+        orch_core::Error::other("goal pause receipt lost"),
+    ))))
+    .await;
+    assert_eq!(
+        replayed.expect_err("an unknown settlement").execution,
+        Execution::Unknown
+    );
+    applied_stores(&records);
+
+    let (replayed, records) = published(Ok(Ok((true, Some(RECEIPT.into()))))).await;
+    assert_eq!(replayed, Ok(true));
+    assert!(
+        records.is_empty(),
+        "a replay publishes nothing: {records:?}"
+    );
+
+    let (replayed, records) = published(Ok(Err(DomainError::Other(
+        "goal pause is waiting for recovery".into(),
+    ))))
+    .await;
+    assert_eq!(
+        replayed.expect_err("a refused pause").execution,
+        Execution::NotExecuted
+    );
+    assert!(
+        records.is_empty(),
+        "a refusal publishes nothing: {records:?}"
+    );
 }
 
 struct Fixture {
