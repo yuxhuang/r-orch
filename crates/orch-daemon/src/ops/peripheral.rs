@@ -430,17 +430,12 @@ impl ServiceHandler {
         args: OrgTemplateAgentAddArgs,
     ) -> OpResult<AgentDefinition> {
         let input: Value = read_document(self, ctx, args.input).await?;
-        let agent: AgentDefinition =
-            serde_json::from_value(input.clone()).map_err(|error| invalid(error.to_string()))?;
-        let (root, expected) = writable(&args.selector)?;
-        templates::mutate(
-            &root,
-            expected.as_deref(),
-            Target::Agent(agent.name.clone()),
-            Mutation::Add(serde_json::to_vec(&input).map_err(json_error)?),
-        )
-        .await
-        .map_err(service_error)?;
+        let (agent, bytes) = agent_addition(&input)?;
+        open_writable(&args.selector)
+            .await?
+            .publish(Target::Agent(agent.name.clone()), Mutation::Add(bytes))
+            .await
+            .map_err(service_error)?;
         Ok(agent)
     }
 
@@ -467,11 +462,7 @@ impl ServiceHandler {
                 args.definition,
             )
             .await?;
-        bundle
-            .agents
-            .into_iter()
-            .find(|agent| agent.name == name)
-            .ok_or_else(|| invalid("Template agent name is immutable"))
+        selected_agent(bundle, &name)
     }
 
     pub(super) async fn org_template_agent_delete(
@@ -508,36 +499,76 @@ impl ServiceHandler {
         target: Target,
         definition: DefinitionInput,
     ) -> OpResult<Bundle> {
-        let (root, expected) = writable(&selector)?;
-        let locked = LockedTemplate::open(&root, expected.as_deref())
-            .await
-            .map_err(service_error)?;
-        let current = if definition.kind == MutationKind::Patch || definition.base_digest.is_some()
-        {
-            let value = locked.document(&target).await.map_err(service_error)?;
-            if definition.base_digest.is_some() {
-                canonical_definition(value, &target)?
-            } else {
-                value
-            }
-        } else {
-            Value::Null
-        };
+        let (locked, current) = open_apply(&selector, &target, &definition).await?;
         let input = read_document(self, ctx, definition.input.clone()).await?;
-        validate_fields(&input, &target)?;
-        if definition.kind == MutationKind::Update {
-            reject_nulls(&input, "definition")?;
-        }
-        let candidate = definition_candidate(&current, &input, &definition)?;
-        reject_nulls(&candidate, "definition")?;
+        let candidate = apply_candidate(&current, &input, &target, &definition)?;
         locked
-            .publish(
-                target,
-                Mutation::Replace(serde_json::to_vec(&candidate).map_err(json_error)?),
-            )
+            .publish(target, Mutation::Replace(candidate))
             .await
             .map_err(service_error)
     }
+}
+
+/// The selected writable template, locked until it is published or dropped.
+pub(super) async fn open_writable(selector: &TemplateSelector) -> OpResult<LockedTemplate> {
+    let (root, expected) = writable(selector)?;
+    LockedTemplate::open(&root, expected.as_deref())
+        .await
+        .map_err(service_error)
+}
+
+/// Lock the template of an apply and read what a patch or a digest compares
+/// with, before the new document is read. `current` is null for neither.
+pub(super) async fn open_apply(
+    selector: &TemplateSelector,
+    target: &Target,
+    definition: &DefinitionInput,
+) -> OpResult<(LockedTemplate, Value)> {
+    let locked = open_writable(selector).await?;
+    let current = if definition.kind == MutationKind::Patch || definition.base_digest.is_some() {
+        let value = locked.document(target).await.map_err(service_error)?;
+        if definition.base_digest.is_some() {
+            canonical_definition(value, target)?
+        } else {
+            value
+        }
+    } else {
+        Value::Null
+    };
+    Ok((locked, current))
+}
+
+/// The bytes an apply publishes for `input`. It checks the digest and writes
+/// nothing.
+pub(super) fn apply_candidate(
+    current: &Value,
+    input: &Value,
+    target: &Target,
+    definition: &DefinitionInput,
+) -> OpResult<Vec<u8>> {
+    validate_fields(input, target)?;
+    if definition.kind == MutationKind::Update {
+        reject_nulls(input, "definition")?;
+    }
+    let candidate = definition_candidate(current, input, definition)?;
+    reject_nulls(&candidate, "definition")?;
+    serde_json::to_vec(&candidate).map_err(json_error)
+}
+
+/// The agent an add names, and the bytes of its new member.
+pub(super) fn agent_addition(input: &Value) -> OpResult<(AgentDefinition, Vec<u8>)> {
+    let agent: AgentDefinition =
+        serde_json::from_value(input.clone()).map_err(|error| invalid(error.to_string()))?;
+    let bytes = serde_json::to_vec(input).map_err(json_error)?;
+    Ok((agent, bytes))
+}
+
+pub(super) fn selected_agent(bundle: Bundle, name: &str) -> OpResult<AgentDefinition> {
+    bundle
+        .agents
+        .into_iter()
+        .find(|agent| agent.name == name)
+        .ok_or_else(|| invalid("Template agent name is immutable"))
 }
 
 pub(super) async fn model_catalog(
