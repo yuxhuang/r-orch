@@ -24,6 +24,7 @@ use orch_infra::sqlite::{
     ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
     PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
 };
+use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::Part;
 use orch_proto::ops::Request;
@@ -127,6 +128,7 @@ impl Route {
 
     /// The dormant reads used to fail at route selection, before cancellation.
     /// Their handlers retain that refusal precedence until they are composed.
+    /// The composed registry list is checked here, before it opens a file.
     fn checks_cancellation(self) -> bool {
         self == Route::DispatchSet
             || (self.is_read()
@@ -135,7 +137,6 @@ impl Route {
                     Route::GlobalRead
                         | Route::CatalogueRead
                         | Route::LogsFollow
-                        | Route::RegistryRead
                 ))
     }
 }
@@ -519,6 +520,15 @@ pub(super) trait Host: Sync {
     ) -> impl Future<Output = Result<DispatchState, ErrorBody>> + Send;
     /// The composer owns Stop through the actual shutdown outcome.
     fn stop(&self) -> impl Future<Output = Result<StopOutcome, ErrorBody>> + Send;
+    /// The peer registry files of the served project.
+    fn remote_registry(&self) -> FileRemoteStore;
+    /// Whether unfinished peer work still names `alias`. The composed host
+    /// answers from the served runtime's admitted read.
+    fn peer_alias_in_use(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send;
 }
 
 #[derive(Debug)]

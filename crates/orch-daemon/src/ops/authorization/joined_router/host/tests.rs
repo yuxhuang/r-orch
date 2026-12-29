@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use orch_engine::NativeReadError;
 use orch_infra::storage::global_config::FileGlobalConfigStore;
+use orch_infra::storage::paths::Paths;
 use orch_proto::handshake::{
     CallerKind, HandshakeReply, Hello, HelloFrame, ProjectId, Reply as Handshake, SessionMode,
 };
@@ -67,7 +68,7 @@ fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>
         remote_files: FileRemoteStore::new(orch_infra::storage::Paths::new(root)),
         status: DaemonStatus {
             pid: 4242,
-            project_root: path("/invented"),
+            project_root: WirePath::new(root).expect("the fixture root is absolute"),
             socket: path("/invented/orch.sock"),
             protocol: 3,
             binary: orch_proto::BINARY_VERSION.into(),
@@ -94,6 +95,7 @@ fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>
             })))
         }),
         task_ids: Arc::new(orch_infra::ids::NanoIdGenerator),
+        associations: Arc::new(|_, alias| Box::pin(std::future::ready(Ok(alias == "held")))),
     }
 }
 
@@ -551,4 +553,26 @@ async fn the_probe_report_reaches_the_wire_row_for_row() {
         ]
     );
     assert_eq!((report.adapters_ready, report.adapters_total), (1, 2));
+}
+
+#[tokio::test]
+async fn joined_host_opens_the_served_registry_and_asks_composition_about_an_alias() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let (front, _) = front(root.path(), Refusing::default());
+    front
+        .host
+        .remote_registry()
+        .add_bounded(orch_domain::RemoteConfig {
+            alias: "peer".into(),
+            addr: "example.invalid:7690".into(),
+            added_at: "synthetic".into(),
+        })
+        .await
+        .expect("add an invented remote");
+    assert!(Paths::new(root.path()).remotes_path().is_file());
+    let owner = super::super::tests::owner_of("invented");
+    for (alias, held) in [("held", true), ("free", false)] {
+        let answer = front.host.peer_alias_in_use(owner.clone(), alias.into());
+        assert_eq!(answer.await.expect("the fixture answers"), held, "{alias}");
+    }
 }
