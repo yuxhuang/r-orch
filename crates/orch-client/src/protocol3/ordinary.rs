@@ -16,7 +16,9 @@
 //!
 //! - **Paging (9):** `task.list`, `goal.list`, `goal.tasks`, `agent.list`,
 //!   `team.list`, `run.list`, `message.list`, `message.inbox`, `context.list`
-//!   (owned by paged list adapters under R49).
+//!   (owned by paged list adapters under R49; [`crate::lane`] reads their pages
+//!   through one crate-private method of this session, so that they share its
+//!   connection and poisoning).
 //! - **Subscriptions (2):** `subscribe`, `unsubscribe` (requires protocol-3
 //!   observation handle).
 //! - **Uploads and dependent applies (10):** `transfer.begin`,
@@ -68,6 +70,8 @@ pub use decode::{
 };
 
 use super::call::{CallRequest, Session};
+use crate::lane::{LaneOp, excluded};
+use crate::protocol3::paging::decode_page;
 use crate::{BUSY_WAIT, ClientConfig, ClientError, NoDaemon, Project, Transport};
 use orch_proto::error::NoDaemonDetail;
 use orch_proto::handshake::{self, Caller, SessionMode, Welcome};
@@ -75,8 +79,10 @@ use orch_proto::ops::{Op, Request, args};
 use orch_proto::v3::config_definition::AgentLimitArgs;
 use orch_proto::v3::daemon_status::DaemonStatus3;
 use orch_proto::v3::key::{CREDENTIAL_OPERATIONS, KeyRule, RequestKey};
+use orch_proto::v3::page::{Page, PageArgs};
 use orch_proto::v3::response::OkFrame3;
 use orch_proto::v3::revision::{Revision, accepts_expected_revision};
+use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 const BUSY_BACKOFF_FIRST: Duration = Duration::from_millis(25);
@@ -535,6 +541,34 @@ impl OrdinarySession {
         .await
     }
 
+    /// One page of one of the nine paged lists (R49), for [`crate::lane`].
+    /// Nothing else is sent this way, and a page that cannot be used poisons
+    /// the session as any other unusable reply does.
+    pub(crate) async fn read_page<T: DeserializeOwned>(
+        &mut self,
+        req: Request,
+        page: PageArgs,
+    ) -> Result<Page<T>, ClientError> {
+        if self.poisoned {
+            return Err(self.unknown());
+        }
+        if exclusion_reason(req.name()) != Some(ExclusionReason::Paging) {
+            return Err(ClientError::InvalidArguments(format!(
+                "{} is not a paged list",
+                req.name()
+            )));
+        }
+        let max_items = page.limit;
+        let call_req = CallRequest {
+            page: Some(page),
+            ..CallRequest::new(req)
+        };
+        self.exchange(call_req, None, |ok| {
+            decode_page(ok, max_items).map_err(|_| InvalidReply)
+        })
+        .await
+    }
+
     async fn send_and_decode<T, F>(
         &mut self,
         req: Request,
@@ -556,6 +590,20 @@ impl OrdinarySession {
             page: None,
             agent_limit: AgentLimitArgs::default(),
         };
+        self.exchange(call_req, bounded_timeout, decode).await
+    }
+
+    /// Send one already validated request and decode its reply, poisoning the
+    /// session when the outcome or the reply cannot be used.
+    async fn exchange<T, F>(
+        &mut self,
+        call_req: CallRequest,
+        bounded_timeout: Option<Duration>,
+        decode: F,
+    ) -> Result<T, ClientError>
+    where
+        F: FnOnce(&OkFrame3) -> Result<T, InvalidReply>,
+    {
         let unknown = self.unknown();
         let guard = PoisonOnDrop::arm(&mut self.poisoned);
         let outcome = match bounded_timeout {
@@ -600,41 +648,54 @@ impl OrdinarySession {
 // compile until it is explicitly classified as excluded or given its protocol-3
 // response contract.
 
+macro_rules! excluded_op {
+    ($method:ident, $name:literal, $args:ty, $($rest:tt)*) => {
+        impl LaneOp for $args {
+            async fn on_v3(
+                self,
+                _: &mut OrdinarySession,
+            ) -> Result<Box<dyn std::any::Any + Send>, ClientError> {
+                excluded($name)
+            }
+        }
+    };
+}
+
 macro_rules! ordinary_op_entry {
     // ── Excluded: Paging (9) ───────────────────────────────────────────────
-    (TaskList, $($rest:tt)*) => {};
-    (GoalList, $($rest:tt)*) => {};
-    (GoalTasks, $($rest:tt)*) => {};
-    (AgentList, $($rest:tt)*) => {};
-    (TeamList, $($rest:tt)*) => {};
-    (RunList, $($rest:tt)*) => {};
-    (MessageList, $($rest:tt)*) => {};
-    (MessageInbox, $($rest:tt)*) => {};
-    (ContextList, $($rest:tt)*) => {};
+    (TaskList, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (GoalList, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (GoalTasks, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (AgentList, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (TeamList, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (RunList, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (MessageList, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (MessageInbox, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (ContextList, $($rest:tt)*) => { excluded_op!($($rest)*); };
     // ── Excluded: Subscriptions (2) ────────────────────────────────────────
-    (Subscribe, $($rest:tt)*) => {};
-    (Unsubscribe, $($rest:tt)*) => {};
+    (Subscribe, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (Unsubscribe, $($rest:tt)*) => { excluded_op!($($rest)*); };
     // ── Excluded: Uploads and dependent applies (10) ───────────────────────
-    (TransferBegin, $($rest:tt)*) => {};
-    (TransferChunk, $($rest:tt)*) => {};
-    (TransferFinish, $($rest:tt)*) => {};
-    (AttachmentStageImage, $($rest:tt)*) => {};
-    (TaskDefinitionApply, $($rest:tt)*) => {};
-    (AgentDefinitionApply, $($rest:tt)*) => {};
-    (ConfigDefinitionApply, $($rest:tt)*) => {};
-    (OrgTemplateDefinitionApply, $($rest:tt)*) => {};
-    (OrgTemplateAgentAdd, $($rest:tt)*) => {};
-    (OrgTemplateAgentDefinitionApply, $($rest:tt)*) => {};
+    (TransferBegin, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (TransferChunk, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (TransferFinish, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (AttachmentStageImage, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (TaskDefinitionApply, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (AgentDefinitionApply, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (ConfigDefinitionApply, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (OrgTemplateDefinitionApply, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (OrgTemplateAgentAdd, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (OrgTemplateAgentDefinitionApply, $($rest:tt)*) => { excluded_op!($($rest)*); };
     // ── Excluded: Dispatch, event streams (#1649), and cancel control (7) ──
-    (LogsFollow, $($rest:tt)*) => {};
-    (DispatchSet, $($rest:tt)*) => {};
-    (DispatchTick, $($rest:tt)*) => {};
-    (DispatchRunTask, $($rest:tt)*) => {};
-    (DispatchRunAll, $($rest:tt)*) => {};
-    (DispatchUntilTerminal, $($rest:tt)*) => {};
-    (RequestCancel, $($rest:tt)*) => {};
+    (LogsFollow, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (DispatchSet, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (DispatchTick, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (DispatchRunTask, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (DispatchRunAll, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (DispatchUntilTerminal, $($rest:tt)*) => { excluded_op!($($rest)*); };
+    (RequestCancel, $($rest:tt)*) => { excluded_op!($($rest)*); };
     // ── Excluded: Stop (1) ─────────────────────────────────────────────────
-    (DaemonStop, $($rest:tt)*) => {};
+    (DaemonStop, $($rest:tt)*) => { excluded_op!($($rest)*); };
 
     // ── Bounded daemon status (1) ──────────────────────────────────────────
     (DaemonStatus, $method:ident, $name:literal, $args:ty, $out:ty, Read) => {
