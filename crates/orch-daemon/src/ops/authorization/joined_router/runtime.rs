@@ -6,9 +6,12 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
+use orch_core::clock::Clock;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
-use orch_engine::container::JoinedRequestHandle;
+use orch_engine::container::{JoinedRequestHandle, OperationBoundary};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
@@ -19,6 +22,9 @@ use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::Runtime;
+use super::host::{Front, HostFacts, JoinedHost};
+use crate::hub::Hub;
+use crate::session::JoinedSessions;
 
 /// One operation's view of the engine, supplied by composition.
 pub(in crate::ops::authorization) struct HandleRuntime {
@@ -29,6 +35,37 @@ impl HandleRuntime {
     pub(in crate::ops::authorization) fn new(handle: JoinedRequestHandle) -> Self {
         Self { handle }
     }
+}
+
+/// What composition supplies for the joined session front of one daemon.
+pub(crate) struct Composed {
+    /// The project the handle's runtime serves, never one a request names.
+    pub(crate) project: String,
+    pub(crate) instance: String,
+    /// The hub and the publication boundary that the daemon's writes use.
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) boundary: Arc<OperationBoundary>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) host: HostFacts,
+}
+
+/// The joined session front over a runtime's non-owning handle. A session, and
+/// so this front, never keeps the runtime or its storage alive.
+pub(crate) fn joined_front(
+    handle: JoinedRequestHandle,
+    composed: Composed,
+) -> Arc<dyn JoinedSessions> {
+    Arc::new(Front {
+        project: composed.project,
+        runtime: Arc::new(HandleRuntime::new(handle)),
+        host: Arc::new(JoinedHost::new(composed.host)),
+        hub: composed.hub,
+        observations: Arc::default(),
+        next_subscription: Arc::new(AtomicU64::new(1)),
+        instance: composed.instance,
+        boundary: composed.boundary,
+        clock: composed.clock,
+    })
 }
 
 impl Runtime for HandleRuntime {

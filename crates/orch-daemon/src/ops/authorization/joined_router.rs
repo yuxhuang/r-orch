@@ -390,8 +390,9 @@ pub(super) trait Host: Sync {
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
     /// The router puts no deadline on the probes and does not interrupt them
-    /// once they started: the composed host bounds and cancels them.
-    fn doctor(&self) -> impl Future<Output = DoctorReport> + Send;
+    /// once they started: the composed host bounds and cancels them. A run that
+    /// did not finish is an error, never a report.
+    fn doctor(&self) -> impl Future<Output = Result<DoctorReport, ErrorBody>> + Send;
     /// The daemon's disk measurement. It borrows nothing of the host: a change
     /// that held a borrow of it across a measurement would not be `Send`.
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static;
@@ -837,8 +838,14 @@ impl<'a> Call<'a> {
     }
 }
 
+mod host;
 mod requests;
 mod runtime;
+
+#[allow(unused_imports, reason = "composition is inactive until T24")]
+pub(crate) use host::{HostFacts, ProbeRun};
+#[allow(unused_imports, reason = "composition is inactive until T24")]
+pub(crate) use runtime::{Composed, joined_front};
 
 #[cfg(test)]
 mod tests;

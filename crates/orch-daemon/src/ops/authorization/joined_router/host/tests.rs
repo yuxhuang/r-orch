@@ -1,0 +1,569 @@
+//! The session front on an in-memory stream, over the refusing runtime: no
+//! engine, no storage, no socket and no daemon. The runtime's own side of each
+//! operation is proved by the router's tests.
+
+use std::sync::atomic::AtomicBool;
+
+use orch_engine::NativeReadError;
+use orch_infra::storage::global_config::FileGlobalConfigStore;
+use orch_proto::handshake::{
+    CallerKind, HandshakeReply, Hello, HelloFrame, ProjectId, Reply as Handshake, SessionMode,
+};
+use orch_proto::ops::results::OwnershipStatus;
+use orch_proto::path::WirePath;
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+use super::super::tests::Refusing;
+use super::*;
+use crate::session::{Peer, Server, ServerConfig};
+
+/// Bounds every wait, so that a lost reply fails the test instead of hanging.
+const BOUND: Duration = Duration::from_secs(10);
+const PROJECT_ID: ProjectId = ProjectId { dev: 1, ino: 2 };
+
+impl JoinedSessions for Front<Refusing, JoinedHost> {
+    fn serve(
+        &self,
+        connection: JoinedConnection,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorBody>> + Send + '_>> {
+        Box::pin(serve_owner(self, connection))
+    }
+
+    fn session_counts(&self, sessions: u32, busy_rejections: u64) {
+        self.host.update_session_counts(sessions, busy_rejections);
+    }
+}
+
+/// What a probe run that never ends has seen.
+#[derive(Default)]
+struct Stall {
+    started: AtomicBool,
+    dropped: AtomicBool,
+}
+
+struct Dropped(Arc<Stall>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+fn stalled_probes(stall: Arc<Stall>) -> Box<dyn Fn() -> ProbeRun + Send + Sync> {
+    Box::new(move || {
+        let stall = Arc::clone(&stall);
+        Box::pin(async move {
+            let _dropped = Dropped(Arc::clone(&stall));
+            stall.started.store(true, Ordering::SeqCst);
+            std::future::pending().await
+        })
+    })
+}
+
+fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>) -> HostFacts {
+    let path = |text: &str| WirePath::new(text).expect("an invented path");
+    HostFacts {
+        status: DaemonStatus {
+            pid: 4242,
+            project_root: path("/invented"),
+            socket: path("/invented/orch.sock"),
+            protocol: 3,
+            binary: orch_proto::BINARY_VERSION.into(),
+            instance: "daemon_1".into(),
+            executable: path("/invented/orch"),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            dispatch: DispatchState {
+                dispatch_on: false,
+                batch_active: false,
+            },
+            running_tasks: Vec::new(),
+            sessions: 0,
+            session_cap: 64,
+            busy_rejections: 0,
+            ownership: OwnershipStatus::Held,
+            removed_env: Vec::new(),
+        },
+        global_config: Arc::new(FileGlobalConfigStore::at(root.join("global.yml"))),
+        probes,
+        disk: Arc::new(|_| {
+            Box::pin(std::future::ready(Ok(FilesystemSpace {
+                available_bytes: 1 << 40,
+                total_bytes: 1 << 41,
+            })))
+        }),
+        task_ids: Arc::new(orch_infra::ids::NanoIdGenerator),
+    }
+}
+
+/// A joined server over `runtime`, on an invented project.
+struct Daemon {
+    root: tempfile::TempDir,
+    server: Arc<Server>,
+    runtime: Arc<Refusing>,
+    host: Arc<JoinedHost>,
+    stall: Arc<Stall>,
+}
+
+fn front(root: &std::path::Path, runtime: Refusing) -> (Front<Refusing, JoinedHost>, Arc<Stall>) {
+    let stall = Arc::new(Stall::default());
+    let front = Front {
+        project: root.to_str().expect("the fixture path is UTF-8").into(),
+        runtime: Arc::new(runtime),
+        host: Arc::new(JoinedHost::new(facts(
+            root,
+            stalled_probes(Arc::clone(&stall)),
+        ))),
+        hub: Arc::default(),
+        observations: Arc::default(),
+        next_subscription: Arc::new(AtomicU64::new(1)),
+        instance: "invented".into(),
+        boundary: Arc::new(OperationBoundary::new()),
+        clock: Arc::new(orch_infra::clock::SystemClock),
+    };
+    (front, stall)
+}
+
+fn euid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+fn daemon(runtime: Refusing) -> Daemon {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let (front, stall) = front(root.path(), runtime);
+    serve_front(root, front, stall)
+}
+
+/// A joined server whose host runs the probes `probes` makes, over a runtime
+/// that admits the doctor.
+fn daemon_probing(
+    probes: impl FnOnce(&Arc<Mutex<Observations>>) -> Box<dyn Fn() -> ProbeRun + Send + Sync>,
+) -> Daemon {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let (mut front, stall) = front(root.path(), Refusing::failing(|| NativeReadError::Stopping));
+    let probes = probes(&front.observations);
+    front.host = Arc::new(JoinedHost::new(facts(root.path(), probes)));
+    serve_front(root, front, stall)
+}
+
+fn serve_front(
+    root: tempfile::TempDir,
+    front: Front<Refusing, JoinedHost>,
+    stall: Arc<Stall>,
+) -> Daemon {
+    let (runtime, host) = (Arc::clone(&front.runtime), Arc::clone(&front.host));
+    let server = Server::joined(
+        ServerConfig {
+            project_root: root.path().into(),
+            project_id: PROJECT_ID,
+            instance: "daemon_1".into(),
+            pid: 4242,
+            // The joined front reads protocol 3 alone, whatever is asked here.
+            protocol: orch_proto::LOCAL_PROTOCOL,
+            binary: orch_proto::BINARY_VERSION.into(),
+            euid: euid(),
+        },
+        Arc::new(front),
+    );
+    Daemon {
+        root,
+        server,
+        runtime,
+        host,
+        stall,
+    }
+}
+
+type Client = BufReader<DuplexStream>;
+
+fn connect(daemon: &Daemon, uid: u32) -> Client {
+    let (client, stream) = tokio::io::duplex(64 * 1024);
+    daemon.server.admit(
+        stream,
+        Peer {
+            uid: Some(uid),
+            pid: None,
+        },
+    );
+    BufReader::new(client)
+}
+
+async fn send(client: &mut Client, line: &str) {
+    client
+        .get_mut()
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .expect("the daemon is reading");
+}
+
+async fn line(client: &mut Client) -> String {
+    let mut line = String::new();
+    let read = tokio::time::timeout(BOUND, client.read_line(&mut line))
+        .await
+        .expect("the daemon answered in time")
+        .expect("the pipe is readable");
+    assert!(read > 0, "the daemon closed the connection");
+    line
+}
+
+/// Everything sent until the daemon closed the connection.
+async fn rest(client: &mut Client) -> Vec<u8> {
+    let mut rest = Vec::new();
+    tokio::time::timeout(BOUND, client.read_to_end(&mut rest))
+        .await
+        .expect("the daemon closed in time")
+        .expect("the pipe is readable");
+    rest
+}
+
+async fn hello(daemon: &Daemon, client: &mut Client, protocol: u32) -> Handshake {
+    hello_as(daemon, client, protocol, CallerKind::Cli).await
+}
+
+async fn hello_as(
+    daemon: &Daemon,
+    client: &mut Client,
+    protocol: u32,
+    kind: CallerKind,
+) -> Handshake {
+    let caller = orch_proto::handshake::Caller {
+        kind,
+        agent_id: None,
+        pid: None,
+    };
+    let mut hello = Hello::session(
+        WirePath::new(daemon.root.path()).expect("the fixture path"),
+        PROJECT_ID,
+        &caller,
+        SessionMode::Normal,
+    );
+    hello.protocol = protocol;
+    let frame = serde_json::to_string(&HelloFrame { hello }).expect("a hello encodes");
+    send(client, &frame).await;
+    serde_json::from_str::<HandshakeReply>(&line(client).await)
+        .expect("a handshake reply")
+        .into_reply()
+        .expect("exactly one of welcome and reject")
+}
+
+async fn session(daemon: &Daemon) -> Client {
+    session_as(daemon, CallerKind::Cli).await
+}
+
+async fn session_as(daemon: &Daemon, kind: CallerKind) -> Client {
+    let mut client = connect(daemon, euid());
+    match hello_as(daemon, &mut client, 3, kind).await {
+        Handshake::Welcome(welcome) => {
+            assert!(welcome.compatible);
+            assert_eq!(welcome.protocol, 3);
+        }
+        other => panic!("expected a welcome, got {other:?}"),
+    }
+    client
+}
+
+async fn ask(client: &mut Client, id: u64, op: &str, args: &str) -> Value {
+    send(
+        client,
+        &format!(r#"{{"id":{id},"req":{{"op":"{op}","args":{args}}}}}"#),
+    )
+    .await;
+    serde_json::from_str(&line(client).await).expect("a reply is JSON")
+}
+
+async fn until(flag: &AtomicBool) {
+    tokio::time::timeout(BOUND, async {
+        while !flag.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the flag was set in time");
+}
+
+#[test]
+fn the_record_is_the_project_owner_named_by_the_kernel_uid() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let (front, _stall) = front(root.path(), Refusing::default());
+    let record = owner_record(&front, 1234);
+    assert_eq!(record.project, front.project);
+    assert_eq!(
+        record.caller,
+        Caller {
+            project: front.project.clone(),
+            principal: Principal::Owner {
+                identity: "uid:1234".into()
+            },
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_protocol_3_session_reads_and_controls_as_the_owner() {
+    let daemon = daemon(Refusing::default());
+    let mut client = session(&daemon).await;
+
+    let reply = ask(&mut client, 1, "task.list", "{}").await;
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert_eq!(daemon.runtime.calls(), ["read"]);
+
+    // A control answers only for the record bound to this very session.
+    let reply = ask(&mut client, 2, "request.cancel", r#"{"id":1}"#).await;
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert!(reply.get("err").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn a_protocol_2_session_is_refused_before_any_request() {
+    let daemon = daemon(Refusing::default());
+    let mut client = connect(&daemon, euid());
+    match hello(&daemon, &mut client, 2).await {
+        Handshake::Welcome(welcome) => assert!(!welcome.compatible),
+        other => panic!("expected an incompatible welcome, got {other:?}"),
+    }
+    assert_eq!(rest(&mut client).await, b"");
+    assert!(daemon.runtime.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_foreign_peer_is_closed_before_any_byte() {
+    let daemon = daemon(Refusing::default());
+    let mut client = connect(&daemon, euid().wrapping_add(1));
+    assert_eq!(rest(&mut client).await, b"");
+    assert!(daemon.runtime.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_drain_ends_the_session_and_releases_its_slot() {
+    let daemon = daemon(Refusing::default());
+    let mut client = session(&daemon).await;
+    assert_eq!(daemon.host.status().sessions, 1);
+
+    daemon.server.begin_drain();
+    assert_eq!(rest(&mut client).await, b"");
+    assert!(daemon.server.wait_idle(BOUND).await);
+    assert_eq!(daemon.host.status().sessions, 0);
+}
+
+#[tokio::test]
+async fn switching_dispatch_and_stopping_are_not_available_to_a_session() {
+    let daemon = daemon(Refusing::default());
+    let mut client = session(&daemon).await;
+    for (id, op, args) in [
+        (1, "dispatch.set", r#"{"dispatch":"off"}"#),
+        (2, "daemon.stop", "{}"),
+    ] {
+        let reply = ask(&mut client, id, op, args).await;
+        assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+        let message = reply["err"]["message"].as_str().expect("a message");
+        assert!(
+            message.starts_with(&format!("{op} is not available: ")),
+            "{message}"
+        );
+    }
+    assert!(daemon.runtime.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_request_task_is_answered_by_its_class() {
+    let daemon = daemon(Refusing::failing(|| -> NativeReadError {
+        panic!("an invented lost task")
+    }));
+    let mut client = session(&daemon).await;
+
+    let reply = ask(&mut client, 1, "task.list", "{}").await;
+    assert_eq!(
+        reply["err"]["message"], "the request ended without an answer",
+        "{reply}"
+    );
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+
+    let reply = ask(
+        &mut client,
+        2,
+        "context.set",
+        r#"{"key":"invented","value":"example"}"#,
+    )
+    .await;
+    assert_eq!(
+        reply["err"]["message"], "the request ended without an answer",
+        "{reply}"
+    );
+    assert_eq!(reply["err"]["execution"], "unknown", "{reply}");
+    assert_eq!(daemon.runtime.calls(), ["read", "write"]);
+}
+
+#[tokio::test]
+async fn cancelling_a_doctor_drops_the_probes_it_is_observing() {
+    let daemon = daemon(Refusing::failing(|| NativeReadError::Stopping));
+    let mut client = session(&daemon).await;
+    send(
+        &mut client,
+        r#"{"id":1,"req":{"op":"doctor.run","args":{}}}"#,
+    )
+    .await;
+    until(&daemon.stall.started).await;
+
+    send(
+        &mut client,
+        r#"{"id":2,"req":{"op":"request.cancel","args":{"id":1}}}"#,
+    )
+    .await;
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let reply: Value = serde_json::from_str(&line(&mut client).await).expect("JSON");
+        replies.push(reply);
+    }
+    let doctor = replies
+        .iter()
+        .find(|reply| reply["id"] == 1)
+        .expect("the cancelled request is answered");
+    assert_eq!(doctor["err"]["code"], "conflict", "{doctor}");
+    assert_eq!(doctor["err"]["execution"], "not_executed", "{doctor}");
+    until(&daemon.stall.dropped).await;
+}
+
+#[tokio::test]
+async fn a_drain_is_not_held_by_stalled_probes() {
+    let daemon = daemon(Refusing::failing(|| NativeReadError::Stopping));
+    let mut client = session(&daemon).await;
+    send(
+        &mut client,
+        r#"{"id":1,"req":{"op":"doctor.run","args":{}}}"#,
+    )
+    .await;
+    until(&daemon.stall.started).await;
+
+    daemon.server.begin_drain();
+    let reply: Value = serde_json::from_str(&line(&mut client).await).expect("JSON");
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    until(&daemon.stall.dropped).await;
+}
+
+fn ready_report() -> ProbeReport {
+    ProbeReport {
+        checks: vec![orch_domain::doctor::DoctorCheck {
+            name: "invented".into(),
+            status: ProbeStatus::Fail,
+            detail: None,
+        }],
+        adapters_ready: 0,
+        adapters_total: 1,
+    }
+}
+
+/// A Web session is told no storage health, so nothing but the probes can fail
+/// its doctor over the refusing runtime.
+#[tokio::test]
+async fn a_finished_doctor_answers_with_its_negative_findings() {
+    let daemon = daemon_probing(|_| Box::new(|| Box::pin(std::future::ready(ready_report()))));
+    let mut client = session_as(&daemon, CallerKind::Web).await;
+
+    let reply = ask(&mut client, 1, "doctor.run", "{}").await;
+
+    assert!(reply.get("err").is_none(), "{reply}");
+    assert_eq!(reply["ok"]["checks"][0]["status"], "fail", "{reply}");
+    assert_eq!(reply["ok"]["adapters_total"], 1, "{reply}");
+}
+
+/// The probe run marks its own request and finishes in the same poll, so the
+/// flag is set and the report is ready before anything looks at either.
+#[tokio::test]
+async fn a_set_cancellation_wins_over_a_finished_probe() {
+    let daemon = daemon_probing(|observations| {
+        let observations = Arc::clone(observations);
+        Box::new(move || {
+            let observations = Arc::clone(&observations);
+            Box::pin(async move {
+                let registered = observations.lock().expect("the registry is sound");
+                assert_eq!(registered.len(), 1, "the doctor alone is observing");
+                for cancelled in registered.values() {
+                    cancelled.store(true, Ordering::SeqCst);
+                }
+                ready_report()
+            })
+        })
+    });
+    let mut client = session_as(&daemon, CallerKind::Web).await;
+
+    let reply = ask(&mut client, 1, "doctor.run", "{}").await;
+
+    assert_eq!(reply["err"]["code"], "conflict", "{reply}");
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert!(reply.get("ok").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn an_expired_doctor_is_not_executed_on_the_wire() {
+    let stall = Arc::new(Stall::default());
+    let daemon = daemon_probing(|_| stalled_probes(Arc::clone(&stall)));
+    let mut client = session_as(&daemon, CallerKind::Web).await;
+    send(
+        &mut client,
+        r#"{"id":1,"req":{"op":"doctor.run","args":{}}}"#,
+    )
+    .await;
+    until(&stall.started).await;
+
+    tokio::time::pause();
+    tokio::time::advance(DOCTOR_DEADLINE).await;
+    tokio::time::resume();
+
+    let reply: Value = serde_json::from_str(&line(&mut client).await).expect("JSON");
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert!(reply.get("ok").is_none(), "{reply}");
+    until(&stall.dropped).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_probes_end_at_the_doctor_deadline() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let stall = Arc::new(Stall::default());
+    let host = JoinedHost::new(facts(root.path(), stalled_probes(Arc::clone(&stall))));
+    let from = tokio::time::Instant::now();
+
+    let error = host.doctor().await.expect_err("no report without probes");
+
+    assert_eq!(from.elapsed(), DOCTOR_DEADLINE);
+    assert!(stall.dropped.load(Ordering::SeqCst));
+    assert_eq!(error.execution, orch_proto::error::Execution::NotExecuted);
+}
+
+#[tokio::test]
+async fn the_probe_report_reaches_the_wire_row_for_row() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let host = JoinedHost::new(facts(
+        root.path(),
+        Box::new(|| {
+            Box::pin(std::future::ready(ProbeReport {
+                checks: [ProbeStatus::Ok, ProbeStatus::Fail, ProbeStatus::Skip]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, status)| orch_domain::doctor::DoctorCheck {
+                        name: format!("probe-{n}"),
+                        status,
+                        detail: Some(format!("detail-{n}")),
+                    })
+                    .collect(),
+                adapters_ready: 1,
+                adapters_total: 2,
+            }))
+        }),
+    ));
+
+    let report = host.doctor().await.expect("the probes finished");
+
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .map(|check| (check.name.as_str(), check.status, check.detail.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("probe-0", CheckStatus::Ok, Some("detail-0")),
+            ("probe-1", CheckStatus::Fail, Some("detail-1")),
+            ("probe-2", CheckStatus::Skip, Some("detail-2")),
+        ]
+    );
+    assert_eq!((report.adapters_ready, report.adapters_total), (1, 2));
+}

@@ -40,6 +40,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::{future::Future, pin::Pin};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
@@ -47,6 +49,42 @@ pub(crate) mod intake;
 #[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "the joined request loop is inactive until T24")]
 pub(crate) mod joined;
+
+/// The input of a joined connection, its partial line included.
+#[cfg(target_os = "linux")]
+pub(crate) type JoinedReader = FrameReader<BufReader<Box<dyn AsyncRead + Send + Unpin>>>;
+
+/// A connection that has passed the peer check and the session handshake.
+#[cfg(target_os = "linux")]
+pub(crate) struct JoinedConnection {
+    pub(crate) reader: JoinedReader,
+    pub(crate) write: Box<dyn AsyncWrite + Send + Unpin>,
+    pub(crate) session: Session,
+    pub(crate) peer: Peer,
+    /// The kernel peer uid, which the server has matched against its own.
+    pub(crate) uid: u32,
+    pub(crate) drain: watch::Receiver<bool>,
+}
+
+/// The session front of the joined runtime.
+#[cfg(target_os = "linux")]
+pub(crate) trait JoinedSessions: Send + Sync {
+    /// Answer the connection's requests until it ends or the server drains.
+    fn serve(
+        &self,
+        connection: JoinedConnection,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ErrorBody>> + Send + '_>>;
+
+    fn session_counts(&self, sessions: u32, busy_rejections: u64);
+}
+
+/// What answers the requests of an accepted session.
+enum Handler {
+    File(ServiceHandler),
+    /// Has no product caller until activation (plan T24).
+    #[cfg(target_os = "linux")]
+    Joined(Arc<dyn JoinedSessions>),
+}
 
 /// Largest raw result streamed as `result_chunk` parts. Above the 1 MiB frame
 /// bound a result is chunked; above this it is an explicit error, never a
@@ -133,7 +171,7 @@ impl Drop for TrackerToken {
 /// Everything a connection needs. One per daemon.
 pub(crate) struct Server {
     pub(crate) config: ServerConfig,
-    pub(crate) handler: ServiceHandler,
+    handler: Handler,
     pub(crate) stop: StopControl,
     pre_handshake: Arc<Semaphore>,
     overflow: Arc<Semaphore>,
@@ -161,6 +199,29 @@ impl Server {
         pre_handshake: usize,
         sessions: usize,
     ) -> Arc<Self> {
+        Self::over(config, Handler::File(handler), pre_handshake, sessions)
+    }
+
+    /// A server whose sessions are answered by the joined runtime's front. It
+    /// announces protocol 3, the only one that front reads.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "composition is inactive until T24")]
+    pub(crate) fn joined(mut config: ServerConfig, front: Arc<dyn JoinedSessions>) -> Arc<Self> {
+        config.protocol = orch_proto::v3::PROTOCOL;
+        Self::over(
+            config,
+            Handler::Joined(front),
+            limits::PRE_HANDSHAKE_SLOTS,
+            limits::MAX_SESSIONS,
+        )
+    }
+
+    fn over(
+        config: ServerConfig,
+        handler: Handler,
+        pre_handshake: usize,
+        sessions: usize,
+    ) -> Arc<Self> {
         Arc::new(Server {
             config,
             handler,
@@ -181,10 +242,13 @@ impl Server {
     }
 
     fn publish_counts(&self) {
-        self.handler.update_session_counts(
-            u32::try_from(self.live()).unwrap_or(u32::MAX),
-            self.busy_rejections.load(Ordering::SeqCst),
-        );
+        let sessions = u32::try_from(self.live()).unwrap_or(u32::MAX);
+        let busy_rejections = self.busy_rejections.load(Ordering::SeqCst);
+        match &self.handler {
+            Handler::File(handler) => handler.update_session_counts(sessions, busy_rejections),
+            #[cfg(target_os = "linux")]
+            Handler::Joined(front) => front.session_counts(sessions, busy_rejections),
+        }
     }
 
     /// Stop accepting and tell every session to finish.
@@ -285,6 +349,9 @@ impl Server {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let (read, mut write) = tokio::io::split(stream);
+        // Boxed so that either handler can take the reader, with what it has
+        // already buffered.
+        let read: Box<dyn AsyncRead + Send + Unpin> = Box::new(read);
         let mut reader = FrameReader::new(BufReader::new(read));
         let reject = |code, message: &str| {
             HandshakeReply::reject(Reject {
@@ -402,7 +469,27 @@ impl Server {
             .is_ok()
         {
             drop(slot);
-            self.serve_requests(reader, write, session, peer).await;
+            match &self.handler {
+                Handler::File(handler) => {
+                    self.serve_requests(handler, reader, write, session, peer)
+                        .await;
+                }
+                // `admit` closed every other uid before reading a byte.
+                #[cfg(target_os = "linux")]
+                Handler::Joined(front) => {
+                    let connection = JoinedConnection {
+                        reader,
+                        write: Box::new(write),
+                        session,
+                        peer,
+                        uid: self.config.euid,
+                        drain: self.drain.subscribe(),
+                    };
+                    if let Err(error) = front.serve(connection).await {
+                        tracing::warn!(code = ?error.code, "joined session could not be served");
+                    }
+                }
+            }
         }
         self.live_sessions.fetch_sub(1, Ordering::SeqCst);
         self.publish_counts();
@@ -411,6 +498,7 @@ impl Server {
 
     async fn serve_requests<R, W>(
         self: &Arc<Self>,
+        handler: &ServiceHandler,
         reader: FrameReader<BufReader<R>>,
         write: W,
         session: Session,
@@ -506,7 +594,7 @@ impl Server {
                 continue;
             }
             inflight.spawn(run_request(
-                self.handler.clone(),
+                handler.clone(),
                 base.clone(),
                 frame,
                 outbox.clone(),
@@ -530,7 +618,9 @@ impl Server {
         events.begin_drain();
         // Cancel observations first so streams end; started writes finish and
         // their cleanup is ordered behind them by the handler.
-        if let Err(error) = self.handler.disconnect(session_id).await {
+        if let Handler::File(handler) = &self.handler
+            && let Err(error) = handler.disconnect(session_id).await
+        {
             tracing::debug!(session_id, code = ?error.code, "disconnect cleanup failed");
         }
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {

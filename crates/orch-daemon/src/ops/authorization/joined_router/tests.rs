@@ -244,7 +244,7 @@ pub(super) struct Refusing {
 }
 
 impl Refusing {
-    fn failing(failure: fn() -> NativeReadError) -> Self {
+    pub(super) fn failing(failure: fn() -> NativeReadError) -> Self {
         Self {
             failure: Some(failure),
             ..Self::default()
@@ -531,13 +531,13 @@ impl Host for Refusing {
         std::future::ready(Err(orch_core::Error::other("no host preferences")))
     }
 
-    async fn doctor(&self) -> DoctorReport {
+    async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {
         self.note("doctor");
-        DoctorReport {
+        Ok(DoctorReport {
             checks: Vec::new(),
             adapters_ready: 1,
             adapters_total: 1,
-        }
+        })
     }
 
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {

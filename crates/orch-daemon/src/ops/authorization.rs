@@ -53,6 +53,9 @@ mod joined_reads;
     reason = "joined session composition has no entry point until T24"
 )]
 mod joined_router;
+#[cfg(target_os = "linux")]
+#[allow(unused_imports, reason = "composition is inactive until T24")]
+pub(crate) use joined_router::{Composed, HostFacts, ProbeRun, joined_front};
 #[allow(dead_code, reason = "lease changes are inactive until T24")]
 mod leases;
 #[cfg(target_os = "linux")]
