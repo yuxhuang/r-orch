@@ -18,7 +18,7 @@ const RETRY: i64 = 5 * 60_000;
 const JOB: Job = Job::SweepBlobs;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap()
+    mutex.lock().expect("read the scripted sweep state")
 }
 
 fn owner() -> Caller {
@@ -168,12 +168,16 @@ impl Fixture {
     }
 }
 
-/// The due time of a pass that completed.
-async fn due(jobs: &WithSweep<'_>) -> i64 {
-    match jobs.run(JOB).await.unwrap() {
-        Ran::Completed { next_due_at } => next_due_at,
-        other => panic!("the sweep did not complete: {other:?}"),
-    }
+async fn ran(jobs: &WithSweep<'_>) -> Ran {
+    jobs.run(JOB).await.expect("run one sweep pass")
+}
+
+fn completed(next_due_at: i64) -> Ran {
+    Ran::Completed { next_due_at }
+}
+
+fn retry(next_due_at: i64) -> Ran {
+    Ran::Retry { next_due_at }
 }
 
 #[tokio::test]
@@ -181,7 +185,7 @@ async fn a_sweep_runs_both_steps_and_the_next_one_is_due_a_day_later() {
     let f = Fixture::new();
     let jobs = f.jobs();
     for _ in 0..2 {
-        assert_eq!(due(&jobs).await, T0 + DAY);
+        assert_eq!(ran(&jobs).await, completed(T0 + DAY));
         assert_eq!(f.sweeper.took(), [Tmp(T0), Page(None, T0)]);
     }
     assert!(lock(&f.inner.0).is_empty());
@@ -214,11 +218,11 @@ async fn a_listing_takes_one_page_a_pass_and_is_due_at_once_until_it_ends() {
     f.sweeper.page(more("a"));
     f.sweeper.page(more("b"));
     let jobs = f.jobs();
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(ran(&jobs).await, retry(T0));
     assert_eq!(f.sweeper.took(), [Tmp(T0), Page(None, T0)]);
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(ran(&jobs).await, retry(T0));
     assert_eq!(f.sweeper.took(), [after("a")]);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(ran(&jobs).await, completed(T0 + DAY));
     assert_eq!(f.sweeper.took(), [after("b")]);
 }
 
@@ -228,11 +232,11 @@ async fn a_held_deletion_moves_no_cursor_and_is_asked_again_later() {
     f.sweeper.page(more("a"));
     f.sweeper.page(Ok(Retirement::Deferred));
     let jobs = f.jobs();
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(ran(&jobs).await, retry(T0));
     f.sweeper.took();
-    assert_eq!(due(&jobs).await, T0 + RETRY);
+    assert_eq!(ran(&jobs).await, retry(T0 + RETRY));
     assert_eq!(f.sweeper.took(), [after("a")]);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(ran(&jobs).await, completed(T0 + DAY));
     assert_eq!(f.sweeper.took(), [after("a")]);
 }
 
@@ -244,12 +248,12 @@ async fn deferred_temporaries_are_owed_without_holding_back_or_repeating_the_lis
     f.sweeper.page(more("a"));
     let jobs = f.jobs();
     // More pages: due at once, whatever the temporaries answered.
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(ran(&jobs).await, retry(T0));
     f.sweeper.took();
     // The listing ends and only the temporaries are left.
-    assert_eq!(due(&jobs).await, T0 + RETRY);
+    assert_eq!(ran(&jobs).await, retry(T0 + RETRY));
     assert_eq!(f.sweeper.took(), [Tmp(T0), after("a")]);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(ran(&jobs).await, completed(T0 + DAY));
     assert_eq!(f.sweeper.took(), [Tmp(T0)]);
 }
 
@@ -265,7 +269,7 @@ async fn a_failed_step_gives_no_due_time_and_does_not_undo_or_stop_the_other() {
     // The temporaries are still owed; the page fails and keeps its cursor.
     assert!(jobs.run(JOB).await.is_err());
     assert_eq!(f.sweeper.took(), [Tmp(T0), after("a")]);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(ran(&jobs).await, completed(T0 + DAY));
     assert_eq!(f.sweeper.took(), [after("a")]);
 }
 
@@ -276,18 +280,18 @@ async fn a_dropped_pass_keeps_its_place_and_a_new_binding_starts_at_the_head() {
     let f = Fixture::new();
     f.sweeper.page(more("a"));
     let jobs = f.jobs();
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(ran(&jobs).await, retry(T0));
     f.sweeper.took();
     *lock(&f.sweeper.hold_pages) = 1;
     assert!(jobs.run(JOB).now_or_never().is_none());
     assert_eq!(f.sweeper.took(), [after("a")]);
-    assert_eq!(due(&jobs).await, T0 + DAY);
+    assert_eq!(ran(&jobs).await, completed(T0 + DAY));
     assert_eq!(f.sweeper.took(), [after("a")]);
 
     f.sweeper.page(more("a"));
-    assert_eq!(due(&jobs).await, T0);
+    assert_eq!(ran(&jobs).await, retry(T0));
     f.sweeper.took();
-    assert_eq!(due(&f.jobs()).await, T0 + DAY);
+    assert_eq!(ran(&f.jobs()).await, completed(T0 + DAY));
     assert_eq!(f.sweeper.took(), [Tmp(T0), Page(None, T0)]);
 }
 
@@ -311,4 +315,153 @@ async fn the_driver_runs_the_sweep_at_its_due_time_and_saves_the_next_one() {
     assert_eq!(reached, [format!("save SweepBlobs {}", T0 + DAY)]);
     assert_eq!(stopped.due[&JOB], T0 + DAY);
     assert!(!stopped.unwired.contains(&JOB));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_sweep_stopped_during_its_retry_keeps_the_loaded_deadline() {
+    let _project = tempfile::tempdir().expect("create an invented project folder");
+    let f = Fixture::new();
+    f.sweeper.page(more("a"));
+    f.sweeper.page(Ok(Retirement::Deferred));
+    let jobs = f.jobs();
+    let stop = CancellationToken::new();
+    let loaded = T0 - DAY;
+    let driver = Driver::new([(JOB, loaded)].into());
+    let (stopped, ()) = tokio::join!(
+        driver.run(&jobs, &f.clock, stop.clone(), Duration::from_secs(5)),
+        async {
+            sleep(Duration::from_millis(2_500)).await;
+            stop.cancel();
+        }
+    );
+    assert_eq!(f.sweeper.took(), [Tmp(T0), Page(None, T0), after("a")]);
+    assert_eq!(stopped.due[&JOB], T0 + RETRY);
+    assert!(
+        !lock(&f.inner.0)
+            .iter()
+            .any(|call| call.starts_with("save "))
+    );
+
+    // Rebuilding with the same loaded value starts at the head immediately.
+    let stop = CancellationToken::new();
+    let restarted = f.jobs();
+    let (stopped, ()) = tokio::join!(
+        Driver::new([(JOB, loaded)].into()).run(
+            &restarted,
+            &f.clock,
+            stop.clone(),
+            Duration::from_secs(5)
+        ),
+        async {
+            sleep(Duration::from_millis(500)).await;
+            stop.cancel();
+        }
+    );
+    assert_eq!(f.sweeper.took(), [Tmp(T0), Page(None, T0)]);
+    assert!(lock(&f.inner.0).contains(&format!("save SweepBlobs {}", T0 + DAY)));
+    assert_eq!(stopped.due[&JOB], T0 + DAY);
+}
+
+#[derive(Default)]
+struct Deletions {
+    pages: Mutex<VecDeque<crate::maintenance::pending_blobs::PendingPage>>,
+    calls: Mutex<Vec<(u64, u64)>>,
+}
+
+#[async_trait]
+impl crate::maintenance::pending_blobs::PendingBlobPages for Deletions {
+    async fn highest_pending(&self, caller: Caller) -> store::Result<Option<u64>> {
+        assert_eq!(caller, owner());
+        lock(&self.calls).push((0, 0));
+        Ok(Some(17))
+    }
+
+    async fn replay_page(
+        &self,
+        caller: Caller,
+        after: u64,
+        through: u64,
+        _: i64,
+    ) -> store::Result<crate::maintenance::pending_blobs::PendingPage> {
+        assert_eq!(caller, owner());
+        lock(&self.calls).push((after, through));
+        Ok(lock(&self.pages).pop_front().expect("scripted replay page"))
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_owner_retries_replay_without_restarting_the_round() {
+    use crate::maintenance::pending_blobs::{PendingPage, WithPendingBlobs};
+
+    let _project = tempfile::tempdir().expect("create an invented project folder");
+    let f = Fixture::new();
+    let sweep = f.jobs();
+    let deletions = Deletions::default();
+    let stop = CancellationToken::new();
+    let saved = T0 + DAY / 2;
+    let jobs = WithPendingBlobs::new(&sweep, &deletions, &f.clock, owner(), &stop, saved);
+    *lock(&deletions.pages) = [
+        PendingPage {
+            deferred: 1,
+            next: Some(16),
+            ..PendingPage::default()
+        },
+        PendingPage {
+            settled: 1,
+            ..PendingPage::default()
+        },
+        PendingPage {
+            settled: 1,
+            ..PendingPage::default()
+        },
+        PendingPage {
+            incomplete: true,
+            ..PendingPage::default()
+        },
+        PendingPage {
+            settled: 1,
+            ..PendingPage::default()
+        },
+    ]
+    .into();
+
+    assert_eq!(
+        jobs.run(JOB).await.expect("try startup replay"),
+        retry(T0 + RETRY)
+    );
+    assert_eq!(f.sweeper.took(), []);
+    f.clock.0.store(T0 + RETRY, Ordering::SeqCst);
+    assert_eq!(
+        jobs.run(JOB).await.expect("retry startup replay"),
+        retry(saved)
+    );
+    assert_eq!(f.sweeper.took(), []);
+    assert_eq!(
+        *lock(&deletions.calls),
+        [(0, 0), (0, 17), (16, 17), (0, 0), (0, 17)]
+    );
+    lock(&deletions.calls).clear();
+
+    f.clock.0.store(saved, Ordering::SeqCst);
+    assert_eq!(
+        jobs.run(JOB).await.expect("sweep then try replay"),
+        retry(saved + RETRY)
+    );
+    assert_eq!(f.sweeper.took(), [Tmp(saved), Page(None, saved)]);
+    f.clock.0.store(saved + RETRY, Ordering::SeqCst);
+    assert_eq!(
+        jobs.run(JOB)
+            .await
+            .expect("retry after the completed sweep"),
+        completed(saved + DAY)
+    );
+    assert_eq!(f.sweeper.took(), []);
+    assert_eq!(*lock(&deletions.calls), [(0, 0), (0, 17), (0, 0), (0, 17)]);
+
+    assert_eq!(
+        jobs.run(JOB).await.expect("retry an unconfirmed due save"),
+        completed(saved + DAY)
+    );
+    assert_eq!(f.sweeper.took(), []);
+    assert_eq!(lock(&deletions.calls).len(), 4);
 }

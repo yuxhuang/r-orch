@@ -13,9 +13,8 @@
 //! The attention evaluation measures the machine through a probe that the
 //! starter supplies. Nothing outside tests implements one.
 //!
-//! Not built here: the performance of pending intents (only finished ones are
-//! deleted), scheduling the blob sweep and the daemon-wide
-//! attention queue.
+//! The timer owns the blob deletion walks for startup and completed sweeps.
+//! Other pending intent kinds and the daemon-wide attention queue are separate.
 
 use std::{
     collections::BTreeMap,
@@ -42,6 +41,7 @@ use tokio::{sync::RwLock, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 mod attention_reads;
+mod blob_maintenance;
 mod event_prune;
 
 use self::attention_reads::{AttentionReads, SettledAttention};
@@ -58,10 +58,11 @@ use crate::{
         driver::{Driver, Stopped},
         handlers::{
             AttentionEvaluation, AttentionSubjects, DueTimes, WithAttentionEvaluation,
-            WithOptimize, WithRowExpiry,
+            WithOptimize, WithRowExpiry, WithSweep,
         },
         jobs::wal::WalCheckpoint,
         optimize::Optimizer,
+        pending_blobs::WithPendingBlobs,
         timer::Job,
     },
     orchestrator::lifecycle_v2::assembly::TimerExpiry,
@@ -69,7 +70,7 @@ use crate::{
 };
 
 /// The jobs that have a stored due time, and the key that stores each.
-const STORED: [(Job, DueJob); 9] = [
+const STORED: [(Job, DueJob); 10] = [
     (Job::PerformIntents, DueJob::PerformIntents),
     (Job::ExpireRequestKeys, DueJob::ExpireRequestKeys),
     (Job::ExpireContext, DueJob::ExpireContext),
@@ -77,6 +78,7 @@ const STORED: [(Job, DueJob); 9] = [
     (Job::EvaluateAttention, DueJob::EvaluateAttention),
     (Job::CheckpointWal, DueJob::CheckpointWal),
     (Job::PruneEvents, DueJob::PruneEvents),
+    (Job::SweepBlobs, DueJob::SweepBlobs),
     (Job::ExpireAttention, DueJob::ExpireAttention),
     (Job::OptimizeDb, DueJob::OptimizeDb),
 ];
@@ -523,7 +525,6 @@ impl Inactive {
             wal,
             Arc::new(Fenced::new(ports.due, &handover)),
         );
-        // Blob sweeping stays out until #135 supplies the shared exclusion.
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
         let attention_handover = handover.attention();
@@ -557,6 +558,8 @@ impl Inactive {
             waiting: tokio::sync::Mutex::new(waiting),
         });
         let optimizer: Fenced<dyn Optimizer> = Fenced::new(ports.optimizer, &handover);
+        let sweeper = Fenced::new(Arc::new(self.blob_sweeper()), &handover);
+        let deletions = Fenced::new(self.storage.clone(), &handover);
         let caller = self.caller.clone();
         let stop = handover.stop.clone();
         #[cfg(test)]
@@ -585,17 +588,24 @@ impl Inactive {
                 jobs: &settled,
                 optimizer: &optimizer,
                 clock: clock.as_ref(),
-                caller,
+                caller: caller.clone(),
             };
+            let sweep = WithSweep::new(&jobs, &sweeper, clock.as_ref(), caller.clone());
             // Every admitted operation is kept by the handover, so the driver
             // need not wait for a checkpoint of its own.
-            let stopped = Driver::with_defaults(loaded, first)
+            let mut driver = Driver::with_defaults(loaded, first)
                 // The driver knows no period for these two. Told one, it pulls a
                 // stored time that is further ahead than that back in, and keeps
                 // the stored time beside the pulled one.
                 .with_period(Job::ExpireContext, CONTEXT_PERIOD_MS)
-                .with_period(Job::ExpireMessages, MESSAGE_PERIOD_MS)
-                .run(&jobs, clock.as_ref(), stop, Duration::ZERO)
+                .with_period(Job::ExpireMessages, MESSAGE_PERIOD_MS);
+            let sweep_due = driver
+                .start_job_now(Job::SweepBlobs, clock.now_ms())
+                .expect("the timer always schedules a blob sweep");
+            let jobs =
+                WithPendingBlobs::new(&sweep, &deletions, clock.as_ref(), caller, &stop, sweep_due);
+            let stopped = driver
+                .run(&jobs, clock.as_ref(), stop.clone(), Duration::ZERO)
                 .await;
             // The settlement waits for this task, and so for the probes.
             evaluation.retire().await;
@@ -3100,6 +3110,131 @@ mod tests {
             assert!(engine.start_timers(disk).await.is_err());
             assert_eq!(runs(&engine.storage).await, before);
             Box::pin(runtime.shutdown()).await;
+        });
+    }
+
+    #[test]
+    fn blob_timer_replays_on_restart_and_after_the_saved_daily_sweep() {
+        use orch_core::store::intents::IntentPayload;
+        use orch_infra::{
+            blob::{BlobError, DiskBlobStore},
+            data_dir::confined::ConfinedDir,
+            sqlite::{ConnectionRole, Synchronous, open_connection},
+        };
+
+        with_stop_test_runtime(|| async {
+            const DAY: i64 = 86_400_000;
+            let root = fixture_root();
+            let time = Arc::new(Manual::default());
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let data = ConfinedDir::open(&root.path().join("data")).expect("open invented data");
+            let disk = DiskBlobStore::open(&data).expect("open invented blobs");
+            let pending = disk.put(b"pending before restart").expect("publish a blob");
+            let retired = disk
+                .put(b"aged registration")
+                .expect("publish an aged blob");
+            let due = engine.storage.due_times(caller()).expect("open due times");
+            let saved = T0 + DAY / 2;
+            due.save(DueJob::SweepBlobs, saved)
+                .await
+                .expect("save an ordinary deadline");
+            let pending_hash = pending.to_string();
+            engine
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    unit.add_intent(&IntentPayload::BlobDelete { hash: pending_hash }, T0)?;
+                    unit.add_intent(
+                        &IntentPayload::WorkspaceRemove {
+                            task: "synthetic-task".into(),
+                        },
+                        T0,
+                    )?;
+                    Ok(())
+                })
+                .await
+                .expect("seed pending intents");
+            {
+                let data = engine
+                    .directory
+                    .upgrade()
+                    .expect("the invented data directory");
+                let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("open a fixture connection");
+                conn.execute(
+                    "INSERT INTO blobs VALUES (?1, ?2, ?3, 'disk', 0, ?4)",
+                    (
+                        caller().project,
+                        retired.to_string(),
+                        b"aged registration".len() as i64,
+                        T0 - 8 * DAY,
+                    ),
+                )
+                .expect("seed the old registration");
+            }
+            drop((engine, due));
+            stop(runtime).await;
+            assert_eq!(
+                disk.get(&pending).expect("pending bytes at stop"),
+                b"pending before restart"
+            );
+
+            let runtime = open_at(root.path(), time.clone()).await;
+            let engine = runtime.inner.clone();
+            let due = engine
+                .storage
+                .due_times(caller())
+                .expect("reopen due times");
+            let before = runs(&engine.storage).await;
+            engine
+                .start_timers(Arc::new(Disk::default()))
+                .await
+                .expect("start the single timer");
+            until(
+                "the startup replay settles the pending object",
+                async || matches!(disk.get(&pending), Err(BlobError::NotFound(_))),
+            )
+            .await;
+            assert_eq!(
+                due.load().await.expect("load the deadline")[&DueJob::SweepBlobs],
+                saved
+            );
+            assert_eq!(
+                disk.get(&retired).expect("registration before its sweep"),
+                b"aged registration"
+            );
+
+            time.advance_to((DAY / 2) as u64);
+            until(
+                "the completed sweep and replay save the next deadline",
+                async || {
+                    due.load()
+                        .await
+                        .expect("load the deadline")
+                        .get(&DueJob::SweepBlobs)
+                        == Some(&(saved + DAY))
+                },
+            )
+            .await;
+            assert!(matches!(disk.get(&retired), Err(BlobError::NotFound(_))));
+            let view = engine
+                .storage
+                .read(caller())
+                .await
+                .expect("open a snapshot");
+            let left = view
+                .read_pending_intents(0, 16)
+                .await
+                .expect("read pending intents");
+            assert_eq!(left.len(), 1);
+            assert!(matches!(
+                left[0].payload,
+                IntentPayload::WorkspaceRemove { .. }
+            ));
+            drop(view);
+            assert_eq!(runs(&engine.storage).await, before);
+            drop((engine, due));
+            stop(runtime).await;
         });
     }
 

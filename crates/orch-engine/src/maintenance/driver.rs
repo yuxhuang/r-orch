@@ -64,6 +64,8 @@ pub enum Ran {
     /// The job committed this due time together with its own effects, as lease
     /// expiry does, so the driver uses it and saves nothing.
     Saved { next_due_at: i64 },
+    /// Ask again at this time in memory, keeping the durable deadline.
+    Retry { next_due_at: i64 },
     /// Nothing implements this job. Nothing ran, and its due time stays.
     NotWired,
 }
@@ -163,6 +165,18 @@ impl Driver {
         self
     }
 
+    /// Let a job do startup work before its usual deadline. Return the
+    /// effective ordinary deadline so the job can resume its schedule.
+    pub(crate) fn start_job_now(&mut self, job: Job, now: i64) -> Option<i64> {
+        let deadline = self.due.get_mut(&job)?;
+        let mut ordinary = deadline.effective;
+        if let Some(period) = period_ms(job).or_else(|| self.periods.get(&job).copied()) {
+            ordinary = ordinary.min(now.saturating_add_unsigned(period.get()));
+        }
+        deadline.effective = now;
+        Some(ordinary)
+    }
+
     /// Run jobs as they come due until `stop` is cancelled.
     ///
     /// A clock set back while nothing ran can leave a stored deadline further
@@ -234,7 +248,7 @@ impl Driver {
                         unwired.insert(result.job);
                     }
                     if let Some(due) = result.due {
-                        self.due.insert(result.job, Deadline::confirmed(due));
+                        self.due.insert(result.job, due);
                     }
                     cooldowns.insert(result.job, (Instant::now() + TICK, clock.now_ms().saturating_add(TICK_MS)));
                 }
@@ -346,7 +360,7 @@ async fn poll_slot<T>(slot: &mut Option<BoxFuture<'_, T>>) -> T {
 
 struct PassResult {
     job: Job,
-    due: Option<i64>,
+    due: Option<Deadline>,
     unwired: bool,
 }
 
@@ -369,7 +383,17 @@ async fn run_pass(
             tracing::warn!(?job, "maintenance job is not wired");
             result.unwired = true;
         }
-        Ok(ran) => result.due = accept(jobs, stop, job, stored_due, ran).await,
+        Ok(Ran::Retry { next_due_at }) => {
+            result.due = Some(Deadline {
+                effective: next_due_at,
+                stored: stored_due,
+            });
+        }
+        Ok(ran) => {
+            result.due = accept(jobs, stop, job, stored_due, ran)
+                .await
+                .map(Deadline::confirmed);
+        }
         Err(error) => tracing::warn!(?job, %error, "maintenance pass is incomplete"),
     }
     result
@@ -488,7 +512,7 @@ async fn accept(
                 None
             }
         },
-        Ran::NotWired => None,
+        Ran::NotWired | Ran::Retry { .. } => None,
     }
 }
 
