@@ -101,6 +101,8 @@ pub(crate) struct LinkHub {
     authority: Mutex<crate::authority::Authority>,
     #[cfg(all(test, target_os = "linux"))]
     state_witness: tests::StateWitness,
+    #[cfg(feature = "test-support")]
+    boundary: Mutex<Option<crate::native::PeerBoundaryObservation>>,
 }
 impl LinkHub {
     pub(crate) fn new(messages: Arc<dyn MessageStore>) -> Self {
@@ -114,6 +116,8 @@ impl LinkHub {
             authority: Mutex::new(crate::authority::Authority::default()),
             #[cfg(all(test, target_os = "linux"))]
             state_witness: Default::default(),
+            #[cfg(feature = "test-support")]
+            boundary: Mutex::new(None),
         }
     }
     pub(crate) fn native(owner: Arc<dyn orch_engine::peer_facade::PeerFacade>) -> Self {
@@ -127,6 +131,29 @@ impl LinkHub {
             authority: Default::default(),
             #[cfg(all(test, target_os = "linux"))]
             state_witness: Default::default(),
+            #[cfg(feature = "test-support")]
+            boundary: Mutex::new(None),
+        }
+    }
+    /// Bind the E723 P2 observation to this hub before any Submit can reach it.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn bind_test_boundary(&self, observation: crate::native::PeerBoundaryObservation) {
+        observation.mark_hub_bound();
+        *self
+            .boundary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(observation);
+    }
+    /// Record one accepted Submit for the bound fixture, if any.
+    #[cfg(feature = "test-support")]
+    fn record_accepted_submit(&self) {
+        if let Some(boundary) = self
+            .boundary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            boundary.record_accepted_submit();
         }
     }
     pub(crate) fn stop_native(&self) {
@@ -846,6 +873,10 @@ impl LinkHub {
                 missing: 0,
             },
         );
+        // E723 P2: the actual Frame::Submit is now queued behind its permit;
+        // count the acceptance whether or not any receiver consumes it.
+        #[cfg(feature = "test-support")]
+        self.record_accepted_submit();
         Ok(execution_handle(rx))
     }
 }

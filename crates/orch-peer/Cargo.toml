@@ -8,6 +8,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Synthetic boundary observations for E723 P2/P3 (N1/N2). A dev-dependency
+# feature of orch-daemon only; normal and release builds never enable it.
+test-support = []
+
 [dependencies]
 orch-domain.workspace = true
 orch-core.workspace = true
