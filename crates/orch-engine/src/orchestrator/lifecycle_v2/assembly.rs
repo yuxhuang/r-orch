@@ -21,6 +21,8 @@ use orch_infra::template::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod admission;
+
 pub(crate) use super::coordinator::TimerExpiry;
 use super::coordinator::{self, Dependencies};
 use super::finish::collector::{Collector, standing_leases};
@@ -859,6 +861,16 @@ impl Lifecycle {
     }
     pub(crate) fn ask_controls(&self, controls: Arc<crate::joined_controls::Controls>) {
         self.inner.ask_controls(controls);
+    }
+
+    /// Every local start from here on is held to `disk` before its claim (R85).
+    /// Inactive: nothing in production calls it.
+    #[allow(
+        dead_code,
+        reason = "inactive until a composition owns the paths and the probe"
+    )]
+    pub(crate) fn ask_disk(&self, disk: Arc<admission::DiskAdmission>) {
+        self.inner.ask_disk(disk);
     }
 
     /// Every start from here on asks `switch` under the claim gate (R44).
