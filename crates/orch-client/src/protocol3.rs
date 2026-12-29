@@ -100,6 +100,7 @@
 //! of the resend, and every other error on it, leaves the outcome unknown.
 
 pub mod assign;
+pub mod call;
 pub mod db_export;
 pub mod db_status;
 mod read_reply;
@@ -108,8 +109,10 @@ pub mod team_change;
 
 use crate::{Client, ClientConfig, ClientError, Project, Transport, dial_project};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use orch_proto::error::NoDaemonDetail;
-use orch_proto::frame::{MAX_FRAME_BYTES, PartFrame, WRITE_TIMEOUT};
+use orch_proto::error::{ErrorBody, NoDaemonDetail};
+use orch_proto::frame::{
+    Event, MAX_DEPTH, MAX_FRAME_BYTES, Part, PartFrame, RequestId, WRITE_TIMEOUT,
+};
 use orch_proto::handshake::{Caller, Intent, SessionMode};
 use orch_proto::ndjson::{self, CodecError};
 use orch_proto::ops::{OpClass, Request};
@@ -119,6 +122,8 @@ use orch_proto::v3::{
     request::RequestFrame3,
     response::{ErrFrame3, OkFrame3},
 };
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::io::{ErrorKind, Read as _};
 use std::pin::Pin;
 use std::task::Poll;
@@ -329,14 +334,93 @@ impl<T: Transport + 'static, F: AsyncFnMut() -> Result<T, ClientError>> Connect 
     }
 }
 
-async fn invoke_inner(
-    project: &Project,
-    caller: &Caller,
-    mode: SessionMode,
-    mut frame: RequestFrame3,
-    clock: &dyn Clock,
-    mut connect: impl Connect,
-) -> Result<OkFrame3, ClientError> {
+/// Any daemon-to-client session frame of protocol 3.
+pub(super) enum ServerFrame3 {
+    Ok(OkFrame3),
+    Err(ErrFrame3),
+    Part(PartFrame),
+    Event,
+}
+
+/// Decode one protocol-3 server frame from a bounded line (without its LF).
+/// Requires a JSON object for the outer frame and for `err`, `part` and `ev`,
+/// checks nesting depth before parsing, and rejects unknown or duplicate fields.
+pub(super) fn decode_server_frame(line: &[u8]) -> Option<ServerFrame3> {
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| true)
+    }
+    #[derive(Deserialize)]
+    struct Keys {
+        #[serde(default, deserialize_with = "present")]
+        ok: bool,
+        #[serde(default, deserialize_with = "present")]
+        err: bool,
+        #[serde(default, deserialize_with = "present")]
+        part: bool,
+        #[serde(default, deserialize_with = "present")]
+        ev: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ErrWire {
+        id: RequestId,
+        err: Box<RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PartWire {
+        id: RequestId,
+        part: Box<RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct EventWire {
+        ev: Box<RawValue>,
+    }
+
+    if line.trim_ascii_start().first() != Some(&b'{') {
+        return None;
+    }
+    ndjson::check_depth(line, MAX_DEPTH).ok()?;
+    let keys: Keys = serde_json::from_slice(line).ok()?;
+    match (keys.ok, keys.err, keys.part, keys.ev) {
+        (true, false, false, false) => serde_json::from_slice(line).ok().map(ServerFrame3::Ok),
+        (false, true, false, false) => {
+            let wire: ErrWire = serde_json::from_slice(line).ok()?;
+            if !wire.err.get().trim_ascii_start().starts_with('{') {
+                return None;
+            }
+            let err: ErrorBody = serde_json::from_str(wire.err.get()).ok()?;
+            Some(ServerFrame3::Err(ErrFrame3 { id: wire.id, err }))
+        }
+        (false, false, true, false) => {
+            let wire: PartWire = serde_json::from_slice(line).ok()?;
+            if !wire.part.get().trim_ascii_start().starts_with('{') {
+                return None;
+            }
+            let part: Part = serde_json::from_str(wire.part.get()).ok()?;
+            Some(ServerFrame3::Part(PartFrame { id: wire.id, part }))
+        }
+        (false, false, false, true) => {
+            let wire: EventWire = serde_json::from_slice(line).ok()?;
+            if !wire.ev.get().trim_ascii_start().starts_with('{') {
+                return None;
+            }
+            let _: Event = serde_json::from_str(wire.ev.get()).ok()?;
+            Some(ServerFrame3::Event)
+        }
+        _ => None,
+    }
+}
+
+/// Apply protocol-3 request-key rules (including the E394 transfer-backed
+/// definition apply exclusion) and encode `frame` within [`MAX_FRAME_BYTES`].
+/// When `auto_key` is true (unary resend path), an eligible request without a
+/// caller key receives a fresh key.
+pub(super) fn prepare_request_frame(
+    frame: &mut RequestFrame3,
+    auto_key: bool,
+) -> Result<Vec<u8>, ClientError> {
     let uses_definition_transfer = match &frame.req {
         Request::TaskDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
         Request::AgentDefinitionApply(args) => args.definition.input.input_transfer.is_some(),
@@ -349,7 +433,7 @@ async fn invoke_inner(
         key_rule(frame.req.name(), frame.req.class())
     };
     match rule {
-        KeyRule::Applies if frame.key.is_none() => frame.key = Some(new_key()?),
+        KeyRule::Applies if auto_key && frame.key.is_none() => frame.key = Some(new_key()?),
         KeyRule::Refused if frame.key.is_some() => {
             return Err(ClientError::InvalidArguments(
                 "a request key cannot be used with this operation".into(),
@@ -358,10 +442,21 @@ async fn invoke_inner(
         KeyRule::Ignored => frame.key = None,
         _ => {}
     }
+    ndjson::encode(frame, MAX_FRAME_BYTES)
+        .map_err(|_| ClientError::InvalidArguments("invalid protocol 3 request frame".into()))
+}
+
+async fn invoke_inner(
+    project: &Project,
+    caller: &Caller,
+    mode: SessionMode,
+    mut frame: RequestFrame3,
+    clock: &dyn Clock,
+    mut connect: impl Connect,
+) -> Result<OkFrame3, ClientError> {
+    let bytes = prepare_request_frame(&mut frame, true)?;
     let keyed = frame.key.is_some();
     let read = frame.req.class() == OpClass::Read;
-    let bytes = ndjson::encode(&frame, MAX_FRAME_BYTES)
-        .map_err(|_| ClientError::InvalidArguments("invalid protocol 3 request frame".into()))?;
     let unknown = || ClientError::from(project.failure(NoDaemonDetail::RequestOutcomeUnknown));
     let mut budget = Budget { clock, start: None };
     'attempt: for resend in [false, true] {
@@ -398,7 +493,7 @@ async fn invoke_inner(
             .map_err(|_| unknown())?;
 
         let mut parts = read_reply::Parts::default();
-        let reply = loop {
+        loop {
             let reply = match io.read_line(MAX_FRAME_BYTES).await {
                 Ok(Some(reply)) => reply,
                 outcome => {
@@ -417,57 +512,44 @@ async fn invoke_inner(
                     return Err(unknown());
                 }
             };
-            // A part of a change is no frame this client knows, and falls
-            // through to the terminal decoding below.
-            if read
-                && reply.trim_ascii_start().first() == Some(&b'{')
-                && let Ok(frame_part) = ndjson::decode::<PartFrame>(&reply)
-                && frame_part.id == frame.id
-            {
-                parts.push(frame_part.part).map_err(|_| unknown())?;
-                continue;
-            }
-            break reply;
-        };
-
-        // Terminal frames must be objects and belong to this attempt.
-        if reply.trim_ascii_start().first() == Some(&b'{') {
-            if let Ok(ok) = ndjson::decode::<OkFrame3>(&reply)
-                && ok.id == frame.id
-            {
-                if ok.replayed && !keyed {
+            match decode_server_frame(&reply) {
+                // A part of a change is no frame this client knows.
+                Some(ServerFrame3::Part(frame_part)) if read && frame_part.id == frame.id => {
+                    parts.push(frame_part.part).map_err(|_| unknown())?;
+                }
+                Some(ServerFrame3::Ok(ok)) if ok.id == frame.id => {
+                    if ok.replayed && !keyed {
+                        return Err(unknown());
+                    }
+                    // Classify the reply to a resend: a replay is returned whenever
+                    // it comes; a fresh application only if it arrives while the
+                    // budget allows; a later one is unknown. This is the client's
+                    // reading of its own clocks. That a replay is the first
+                    // attempt's result, or that an early application means the first
+                    // attempt did not commit, also needs the daemon's key scope,
+                    // expiry and atomic commit to be authoritative, which nothing
+                    // here proves.
+                    if !resend || ok.replayed || budget.allows(Duration::ZERO) {
+                        return if read {
+                            parts.finish(ok).map_err(|_| unknown())
+                        } else {
+                            Ok(ok)
+                        };
+                    }
                     return Err(unknown());
                 }
-                // Classify the reply to a resend: a replay is returned whenever
-                // it comes; a fresh application only if it arrives while the
-                // budget allows; a later one is unknown. This is the client's
-                // reading of its own clocks. That a replay is the first
-                // attempt's result, or that an early application means the first
-                // attempt did not commit, also needs the daemon's key scope,
-                // expiry and atomic commit to be authoritative, which nothing
-                // here proves.
-                if !resend || ok.replayed || budget.allows(Duration::ZERO) {
-                    return if read {
-                        parts.finish(ok).map_err(|_| unknown())
+                Some(ServerFrame3::Err(err)) if err.id == frame.id => {
+                    // The daemon refuses before it looks a key up (R134), so a refusal
+                    // of the resend says nothing about the first attempt.
+                    return Err(if resend {
+                        unknown()
                     } else {
-                        Ok(ok)
-                    };
+                        ClientError::Remote(err.err)
+                    });
                 }
-                return Err(unknown());
-            }
-            if let Ok(err) = ndjson::decode::<ErrFrame3>(&reply)
-                && err.id == frame.id
-            {
-                // The daemon refuses before it looks a key up (R134), so a refusal
-                // of the resend says nothing about the first attempt.
-                return Err(if resend {
-                    unknown()
-                } else {
-                    ClientError::Remote(err.err)
-                });
+                _ => return Err(unknown()),
             }
         }
-        return Err(unknown());
     }
     Err(unknown())
 }
