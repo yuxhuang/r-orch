@@ -7,9 +7,11 @@ use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
+use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
 use orch_engine::container::{
     LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round, RoundResult,
@@ -18,8 +20,8 @@ use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, PublishedAttachments,
-    SqliteStorage, WriteAttempt,
+    ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
+    PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::Part;
@@ -31,6 +33,7 @@ use orch_proto::v3::response::OkFrame3;
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
+use super::db_query::reply::Encoding;
 use super::joined_changes::staging::{StagingChanges, StagingReply};
 use super::joined_changes::{self, AdmittedChange, agent_changes, context, controls, maintenance};
 use super::joined_reads::AdmittedRead;
@@ -260,6 +263,39 @@ fn unavailable(operation: &str, reason: &str) -> ErrorBody {
 /// has no borrow of the handle. Each operation must check admission and hand
 /// accepted work to the engine's stop/drain owner.
 pub(super) trait Runtime: Sync {
+    fn database_records(
+        &self,
+        _caller: Caller,
+    ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
+    {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+
+    fn verify_database(
+        &self,
+        _caller: Caller,
+        _options: VerifyOptions,
+    ) -> impl Future<Output = Result<VerifiedStatus, NativeReadError>> + Send + 'static {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+
+    fn query_database(
+        &self,
+        _caller: Caller,
+        _statement: String,
+        _limit: Option<u32>,
+        _deadline: Instant,
+        _sink: Encoding,
+    ) -> impl Future<Output = Result<Encoding, ErrorBody>> + Send + 'static {
+        std::future::ready(Err(super::joined_reads::native_error(
+            NativeReadError::Stopping,
+        )))
+    }
+
+    fn begin_event_prune(&self, _caller: Caller) -> Result<EventPrunePass, NativeReadError> {
+        Err(NativeReadError::Stopping)
+    }
+
     fn read<T, W>(
         &self,
         caller: Caller,

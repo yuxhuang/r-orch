@@ -8,8 +8,10 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 use orch_core::clock::Clock;
+use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
 use orch_engine::container::{
     JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round,
@@ -18,12 +20,15 @@ use orch_engine::container::{
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, PublishedAttachments,
-    SqliteStorage, WriteAttempt,
+    ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
+    PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, VerifyStop, WriteAttempt,
 };
+use orch_proto::error::ErrorBody;
 use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
+use super::super::db_query::reply::{Encoding, query_error};
+use super::super::joined_reads::native_error;
 use super::Runtime;
 use super::host::{Front, HostFacts, JoinedHost};
 use crate::hub::Hub;
@@ -72,6 +77,47 @@ pub(crate) fn joined_front(
 }
 
 impl Runtime for HandleRuntime {
+    fn database_records(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
+    {
+        self.handle.database_records(caller)
+    }
+
+    fn verify_database(
+        &self,
+        caller: Caller,
+        options: VerifyOptions,
+    ) -> impl Future<Output = Result<VerifiedStatus, NativeReadError>> + Send + 'static {
+        let work = self.handle.verify_database(caller, options);
+        async move {
+            let verified = work.await?;
+            if verified.verification.stop() == Some(VerifyStop::Cancelled) {
+                return Err(NativeReadError::Stopping);
+            }
+            Ok(verified)
+        }
+    }
+
+    fn query_database(
+        &self,
+        caller: Caller,
+        statement: String,
+        limit: Option<u32>,
+        deadline: Instant,
+        sink: Encoding,
+    ) -> impl Future<Output = Result<Encoding, ErrorBody>> + Send + 'static {
+        let work = self
+            .handle
+            .query_database(caller, statement, limit, deadline, sink);
+        async move { work.await.map_err(native_error)?.map_err(query_error) }
+    }
+
+    fn begin_event_prune(&self, caller: Caller) -> Result<EventPrunePass, NativeReadError> {
+        self.handle.begin_event_prune(caller)
+    }
+
     fn read<T, W>(
         &self,
         caller: Caller,

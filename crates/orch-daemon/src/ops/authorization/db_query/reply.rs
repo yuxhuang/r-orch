@@ -3,8 +3,8 @@
 //!
 //! Storage runs the statement and keeps it to the diagnostic views
 //! ([`SqliteStorage::query`]); this gives the rows to the bounded codec of the
-//! result and says why a statement gave none. Protocol 3 has no request type for
-//! the operation yet, so the caller hands in its members.
+//! result and says why a statement gave none. The joined router uses the same
+//! encoder over its bounded query capability.
 
 use std::time::Instant;
 
@@ -68,6 +68,32 @@ async fn read(
     deadline: Instant,
     commit_seq: impl FnOnce() -> u64,
 ) -> Result<OkFrame3, ErrorBody> {
+    let caller = authority.caller.clone();
+    reply_with(
+        query,
+        deadline,
+        commit_seq,
+        |statement, limit, deadline, sink| async move {
+            storage
+                .query(caller, authority.project, statement, limit, deadline, sink)
+                .await
+                .map_err(query_error)
+        },
+    )
+    .await
+}
+
+/// Encode one already-authorized query using only an operation-specific
+/// executor. No storage handle crosses the joined request boundary.
+pub(in crate::ops::authorization) async fn reply_with<F>(
+    query: DbQuery,
+    deadline: Instant,
+    commit_seq: impl FnOnce() -> u64,
+    execute: impl FnOnce(String, Option<u32>, Instant, Encoding) -> F,
+) -> Result<OkFrame3, ErrorBody>
+where
+    F: Future<Output = Result<Encoding, ErrorBody>>,
+{
     // Before the pin, so that the ordinal is not newer than what was read.
     let commit_seq = commit_seq();
     // One deadline for the run and for the encoding of its rows.
@@ -76,24 +102,15 @@ async fn read(
         deadline,
         encoder: None,
     };
-    let body = storage
-        .query(
-            authority.caller.clone(),
-            authority.project,
-            query.statement,
-            query.limit,
-            deadline,
-            encoding,
-        )
-        .await
-        .map_err(query_error)?
+    let body = execute(query.statement, query.limit, deadline, encoding)
+        .await?
         .finish()
         .map_err(result_error)?;
     Ok(OkFrame3::applied(query.id, body, commit_seq))
 }
 
 /// The rows of one statement on their way into the result.
-struct Encoding {
+pub(in crate::ops::authorization) struct Encoding {
     deadline: Instant,
     encoder: Option<QueryResultEncoder>,
 }
@@ -131,7 +148,7 @@ impl QuerySink for Encoding {
     }
 }
 
-fn query_error(error: QueryError<QueryRefusal>) -> ErrorBody {
+pub(in crate::ops::authorization) fn query_error(error: QueryError<QueryRefusal>) -> ErrorBody {
     use StatementRefusal as Statement;
     match error {
         QueryError::Refused(refusal) => {
