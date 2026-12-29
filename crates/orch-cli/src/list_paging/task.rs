@@ -1,4 +1,12 @@
-//! Inactive protocol 3 adapters for `task.list` and `goal.tasks` (R49, T17).
+//! Inactive protocol 3 adapters for `task.list` and `goal.tasks` (R49, R97, T17, T24).
+
+pub mod protocol3;
+
+pub use protocol3::{
+    TaskListClientError, decode_task_page, invoke_goal_tasks, invoke_goal_tasks_with_transport,
+    invoke_task_list, invoke_task_list_with_transport, list_goal_tasks_with_caller,
+    list_tasks_with_caller, request_frame,
+};
 
 use super::order::{self, Restored, Row};
 use super::{
