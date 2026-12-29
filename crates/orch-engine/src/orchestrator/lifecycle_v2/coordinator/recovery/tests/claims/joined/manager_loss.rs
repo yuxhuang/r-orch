@@ -50,6 +50,8 @@ async fn manager_loss_parent() {
     let stubborn = format!(
         "trap '' TERM; ({ordinary}) & echo $! > member.tmp; /bin/mv member.tmp member; {ordinary}"
     );
+    // Says it runs, so the parent is not lost before its shell has started.
+    let ordinary = format!(": > ordinary; {ordinary}");
     let mut children = Vec::new();
     for script in [stubborn, ordinary] {
         let args = ["-c".into(), script];
@@ -97,7 +99,9 @@ async fn lose_manager(root: &Path) -> (ProcessIdentity, ProcessIdentity, u32) {
     );
     wait("the parent's launches", || {
         assert!(parent.exit.try_get().is_none(), "the parent ended early");
-        root.join("launched").exists() && root.join("member").exists()
+        ["launched", "member", "ordinary"]
+            .iter()
+            .all(|name| root.join(name).exists())
     })
     .await;
     tokio::time::timeout(BOUND, async {
