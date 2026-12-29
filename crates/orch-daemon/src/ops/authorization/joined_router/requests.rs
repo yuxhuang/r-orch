@@ -13,7 +13,7 @@ use orch_core::store::Caller;
 use orch_engine::container::OperationBoundary;
 use orch_infra::sqlite::QUERY_MAX_RUN;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::frame::RequestId;
+use orch_proto::frame::{Part, RequestId};
 use orch_proto::handshake::Session;
 use orch_proto::ndjson::FrameReader;
 use orch_proto::ops::{OpClass, Request};
@@ -22,7 +22,7 @@ use orch_proto::v3::db_query::{self, DbQueryRequest, RowLimit};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::super::db_prune::{DbPruneBinding, reply::prune_execution};
 use super::super::db_query::reply::{DbQuery, Encoding, reply_with};
@@ -73,7 +73,7 @@ where
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let (base, channel) = joined::open(session, peer);
-    let mut requests = bind(&base, daemon)?;
+    let mut requests = bind_with_drain(&base, daemon, Some(drain.clone()))?;
     channel.serve(reader, write, drain, &mut requests).await;
     Ok(())
 }
@@ -106,6 +106,18 @@ where
     R: Runtime + Send + 'static,
     H: Host + Send + 'static,
 {
+    bind_with_drain(base, daemon, None)
+}
+
+fn bind_with_drain<'a, R, H>(
+    base: &'a OpContext,
+    daemon: &'a Daemon<R, H>,
+    drain: Option<watch::Receiver<bool>>,
+) -> Result<Requests<'a>, ErrorBody>
+where
+    R: Runtime + Send + 'static,
+    H: Host + Send + 'static,
+{
     let authenticated = Authenticated {
         session_id: base.session_id,
         caller: daemon.caller.clone(),
@@ -125,6 +137,7 @@ where
         let runtime = Arc::clone(&daemon.runtime);
         let host = Arc::clone(&daemon.host);
         let boundary = Arc::clone(&daemon.boundary);
+        let stopping = drain.clone();
         Box::pin(async move {
             let served = Served {
                 project: &project,
@@ -132,6 +145,10 @@ where
                 now_ms,
             };
             let call = Call::detached(&authenticated, served, &boundary, frame, context);
+            let call = match stopping {
+                Some(drain) => call.with_stopping(drain),
+                None => call,
+            };
             match call.run(&*runtime, &*host).await {
                 Ok(Reply::Read(reply)) => Answer::Read(Ok(reply)),
                 Ok(Reply::Change(line)) => Answer::Change(line),
@@ -171,6 +188,59 @@ where
         run: Box::new(run),
         run_db: Box::new(run_db),
     })
+}
+
+impl Requests<'_> {
+    fn accept_request(&mut self, frame: RequestFrame3, parts: Option<mpsc::Sender<Part>>) -> Work {
+        // A control takes effect here, in frame order, so that a cancel cannot
+        // be passed by a later request.
+        if route(&frame.req) == Ok(Route::SessionControl) {
+            // An owner's connection is bound to no lease.
+            let served = Served {
+                project: self.project,
+                lease: None,
+                now_ms: self.clock.now_ms(),
+            };
+            let commit = self.boundary.current_commit_seq();
+            let reply = self.connection.control(&served, &frame, commit);
+            return Box::pin(std::future::ready(Answer::Read(reply)));
+        }
+        let context = request_context(self.base, frame.id, &frame.req, parts);
+        // `doctor.run` observes for as long as its probes take. It changes
+        // nothing, so calling it off drops the observation. Accepted writes are
+        // never cut short this way.
+        let abandon =
+            matches!(frame.req, Request::DoctorRun(_)).then(|| Arc::clone(&context.cancelled));
+        let observed = Observed::register(
+            Arc::clone(self.observations),
+            (context.session_id, frame.id),
+            Arc::clone(&context.cancelled),
+        );
+        let work = (self.run)(self.connection.authenticated.clone(), frame, context);
+        Box::pin(async move {
+            let _observed = observed;
+            match abandon {
+                Some(cancelled) => {
+                    let answer = tokio::select! {
+                        biased;
+                        answer = work => Some(answer),
+                        () = called_off(Arc::clone(&cancelled)) => None,
+                    };
+                    // A flag already set wins over probes that finished before
+                    // the next look at it.
+                    match answer {
+                        Some(answer) if !cancelled.load(Ordering::SeqCst) => answer,
+                        _ => Answer::Read(Err(ErrorBody::new(
+                            ErrorCode::Conflict,
+                            "request cancelled during observation",
+                            Execution::NotExecuted,
+                        ))),
+                    }
+                }
+                None => work.await,
+            }
+        })
+    }
 }
 
 impl joined::Requests for Requests<'_> {
@@ -220,54 +290,11 @@ impl joined::Requests for Requests<'_> {
     }
 
     fn accept(&mut self, frame: RequestFrame3) -> Work {
-        // A control takes effect here, in frame order, so that a cancel cannot
-        // be passed by a later request.
-        if route(&frame.req) == Ok(Route::SessionControl) {
-            // An owner's connection is bound to no lease.
-            let served = Served {
-                project: self.project,
-                lease: None,
-                now_ms: self.clock.now_ms(),
-            };
-            let commit = self.boundary.current_commit_seq();
-            let reply = self.connection.control(&served, &frame, commit);
-            return Box::pin(std::future::ready(Answer::Read(reply)));
-        }
-        let context = request_context(self.base, frame.id, &frame.req, None);
-        // `doctor.run` observes for as long as its probes take. It changes
-        // nothing, so calling it off drops the observation. Accepted writes are
-        // never cut short this way.
-        let abandon =
-            matches!(frame.req, Request::DoctorRun(_)).then(|| Arc::clone(&context.cancelled));
-        let observed = Observed::register(
-            Arc::clone(self.observations),
-            (context.session_id, frame.id),
-            Arc::clone(&context.cancelled),
-        );
-        let work = (self.run)(self.connection.authenticated.clone(), frame, context);
-        Box::pin(async move {
-            let _observed = observed;
-            match abandon {
-                Some(cancelled) => {
-                    let answer = tokio::select! {
-                        biased;
-                        answer = work => Some(answer),
-                        () = called_off(Arc::clone(&cancelled)) => None,
-                    };
-                    // A flag already set wins over probes that finished before
-                    // the next look at it.
-                    match answer {
-                        Some(answer) if !cancelled.load(Ordering::SeqCst) => answer,
-                        _ => Answer::Read(Err(ErrorBody::new(
-                            ErrorCode::Conflict,
-                            "request cancelled during observation",
-                            Execution::NotExecuted,
-                        ))),
-                    }
-                }
-                None => work.await,
-            }
-        })
+        self.accept_request(frame, None)
+    }
+
+    fn accept_with_parts(&mut self, frame: RequestFrame3, parts: mpsc::Sender<Part>) -> Work {
+        self.accept_request(frame, Some(parts))
     }
 
     fn retire(&mut self) {

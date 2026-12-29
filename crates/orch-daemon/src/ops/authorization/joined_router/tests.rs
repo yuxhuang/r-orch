@@ -6,6 +6,7 @@ use crate::ops::authorization::joined_reads::native_error;
 use crate::ops::authorization::tests::session;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
 use orch_engine::container::commit::{CommitRecord, Publication};
+use orch_engine::events::EventSubscription;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::paths::Paths;
@@ -351,7 +352,21 @@ fn never<T>(what: &str) -> T {
     unreachable!("{what} is not reached by a refused read")
 }
 
+impl LogSource for EventSubscription {
+    fn next(&mut self) -> impl Future<Output = Option<Arc<OrchestratorEvent>>> + Send {
+        EventSubscription::recv(self)
+    }
+}
+
 impl Runtime for Refusing {
+    type LogStream = EventSubscription;
+
+    fn follow_events(&self, _caller: &Caller) -> Result<Self::LogStream, NativeReadError> {
+        self.note("follow_events");
+        Err(self
+            .failure
+            .map_or(NativeReadError::Stopping, |failure| failure()))
+    }
     fn read<T, W>(
         &self,
         caller: Caller,
@@ -715,6 +730,17 @@ impl Host for Refusing {
             Execution::NotExecuted,
         ))
     }
+
+    fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority {
+        let local_owner = matches!(authenticated.caller.principal, Principal::Owner { .. })
+            && authenticated.lease.is_none()
+            && served.lease.is_none();
+        LogAuthority {
+            lease: None,
+            authenticated: local_owner,
+            now_ms: served.now_ms,
+        }
+    }
 }
 
 /// Run one request of the invented owner through the router over `refusing`.
@@ -1029,10 +1055,11 @@ fn seams(route: Route) -> &'static [&'static str] {
         // not read and the health sample is what fails.
         Route::DaemonStatus => &["read_active", "health"],
         Route::Doctor => &["admit_health_read", "doctor", "health"],
+        Route::LogsFollow => &["follow_events"],
         Route::GlobalRead => &["global_config"],
         Route::CatalogueRead => &["discovery"],
         // The build's own catalogues ask nothing of either.
-        Route::EmbeddedCatalogue | Route::LogsFollow | Route::RegistryRead => &[],
+        Route::EmbeddedCatalogue | Route::RegistryRead => &[],
         Route::Change(_)
         | Route::Staging
         | Route::SessionControl

@@ -14,8 +14,8 @@ use orch_core::clock::Clock;
 use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
 use orch_engine::container::{
-    JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round,
-    RoundResult,
+    JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, NativeEvents, OperationBoundary,
+    Round, RoundResult,
 };
 use orch_engine::joined_controls::Sample;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
@@ -67,7 +67,7 @@ pub(crate) fn joined_front(
     Arc::new(Front {
         project: composed.project,
         runtime: Arc::new(HandleRuntime::new(handle)),
-        host: Arc::new(JoinedHost::new(composed.host)),
+        host: Arc::new(JoinedHost::new(composed.host, Arc::clone(&composed.clock))),
         hub: composed.hub,
         observations: Arc::default(),
         next_subscription: Arc::new(AtomicU64::new(1)),
@@ -78,6 +78,12 @@ pub(crate) fn joined_front(
 }
 
 impl Runtime for HandleRuntime {
+    type LogStream = NativeEvents;
+
+    fn follow_events(&self, caller: &Caller) -> Result<Self::LogStream, NativeReadError> {
+        self.handle.follow_events(caller)
+    }
+
     fn database_records(
         &self,
         caller: Caller,

@@ -22,10 +22,10 @@ use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundR
 use super::switch_writer::SwitchWriter;
 use super::{
     ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DatabaseRecords,
-    DeletionExclusion, EventPrunePass, NativeReadError, OwnedSemaphorePermit, Page, PageRequest,
-    PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner, SnapshotWork,
-    SqliteStorage, Staging, TaskCancelled, VerifiedStatus, VerifyOptions, WriteAttempt, WriteWork,
-    write,
+    DeletionExclusion, EventPrunePass, NativeEvents, NativeReadError, OwnedSemaphorePermit, Page,
+    PageRequest, PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner,
+    SnapshotWork, SqliteStorage, Staging, TaskCancelled, VerifiedStatus, VerifyOptions,
+    WriteAttempt, WriteWork, write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -161,6 +161,11 @@ impl JoinedRequestHandle {
             self.owner
                 .lend(|runtime| runtime.read_event_array(caller, run, last, max_bytes)),
         )
+    }
+
+    /// Subscribe to live events from now without keeping the runtime alive.
+    pub fn follow_events(&self, caller: &Caller) -> Result<NativeEvents, NativeReadError> {
+        self.owner.lend(|runtime| runtime.follow_events(caller))?
     }
 
     pub fn read_attachment(

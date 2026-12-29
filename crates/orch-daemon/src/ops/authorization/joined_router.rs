@@ -11,11 +11,13 @@ use std::time::Instant;
 
 use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
+use orch_core::store::leases::Lease;
 use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
+use orch_domain::OrchestratorEvent;
 use orch_domain::goal::GoalStatus;
 use orch_engine::container::{
-    LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round, RoundResult,
+    LaunchError, LaunchKind, LaunchTicket, NativeEvents, OperationBoundary, Round, RoundResult,
 };
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
@@ -35,7 +37,7 @@ use orch_proto::ops::results::{DaemonStatus, DispatchState, DoctorReport, StopOu
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use serde_json::Value;
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 
 use super::db_query::reply::Encoding;
 use super::joined_changes::staging::{StagingChanges, StagingReply};
@@ -44,6 +46,7 @@ use super::joined_reads::AdmittedRead;
 use super::joined_reads::bootstrap::AdmittedBootstrap;
 use super::joined_reads::daemon_status::AdmittedDaemonStatus;
 use super::joined_reads::diagnostics::AdmittedDoctor;
+use super::joined_reads::logs::LogSource;
 use super::joined_reads::status::AdmittedStatus;
 use super::read_catalog_reply;
 use super::session::{Authenticated, Served, enter};
@@ -128,11 +131,9 @@ impl Route {
         )
     }
 
-    /// The dormant reads used to fail at route selection, before cancellation.
-    /// Their handlers retain that refusal precedence until they are composed.
-    /// The composed registry list is checked here, before it opens a file.
+    /// Check cancellation before handing out a read or dispatch switch.
     fn checks_cancellation(self) -> bool {
-        self == Route::DispatchSet || (self.is_read() && self != Route::LogsFollow)
+        self == Route::DispatchSet || self.is_read()
     }
 }
 
@@ -309,10 +310,28 @@ fn unavailable(operation: &str, reason: &str) -> ErrorBody {
     )
 }
 
+impl LogSource for NativeEvents {
+    fn next(&mut self) -> impl Future<Output = Option<Arc<OrchestratorEvent>>> + Send {
+        NativeEvents::next(self)
+    }
+}
+
+/// Live authority facts sampled before emitting a streamed log part.
+#[derive(Debug, Clone)]
+pub(super) struct LogAuthority {
+    pub(super) lease: Option<Lease>,
+    pub(super) authenticated: bool,
+    pub(super) now_ms: i64,
+}
+
 /// Operations supplied by the engine's non-owning handle. A response future
 /// has no borrow of the handle. Each operation must check admission and hand
 /// accepted work to the engine's stop/drain owner.
 pub(super) trait Runtime: Sync {
+    type LogStream: LogSource;
+
+    fn follow_events(&self, caller: &Caller) -> Result<Self::LogStream, NativeReadError>;
+
     fn database_records(
         &self,
         _caller: Caller,
@@ -544,6 +563,8 @@ pub(super) trait Host: Sync {
         caller: Caller,
         alias: String,
     ) -> impl Future<Output = Result<bool, NativeReadError>> + Send;
+    /// Live authority facts sampled before emitting each `logs.follow` part.
+    fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority;
 }
 
 #[derive(Debug)]
@@ -617,6 +638,7 @@ impl<'a> Connection<'a> {
             boundary,
             request,
             context,
+            stopping: None,
         }
     }
 }
@@ -630,6 +652,7 @@ pub(super) struct Call<'a> {
     boundary: &'a Arc<OperationBoundary>,
     request: RequestFrame3,
     context: OpContext,
+    stopping: Option<watch::Receiver<bool>>,
 }
 
 impl<'a> Call<'a> {
@@ -650,7 +673,13 @@ impl<'a> Call<'a> {
             boundary,
             request,
             context,
+            stopping: None,
         }
+    }
+
+    pub(super) fn with_stopping(mut self, stopping: watch::Receiver<bool>) -> Self {
+        self.stopping = Some(stopping);
+        self
     }
 
     pub(super) fn context(&self) -> &OpContext {

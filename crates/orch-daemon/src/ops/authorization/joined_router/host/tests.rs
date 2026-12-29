@@ -122,19 +122,20 @@ pub(in crate::ops::authorization::joined_router) fn front(
     runtime: Refusing,
 ) -> (Front<Refusing, JoinedHost>, Arc<Stall>) {
     let stall = Arc::new(Stall::default());
+    let clock: Arc<dyn Clock> = Arc::new(orch_infra::clock::SystemClock);
     let front = Front {
         project: root.to_str().expect("the fixture path is UTF-8").into(),
         runtime: Arc::new(runtime),
-        host: Arc::new(JoinedHost::new(facts(
-            root,
-            stalled_probes(Arc::clone(&stall)),
-        ))),
+        host: Arc::new(JoinedHost::new(
+            facts(root, stalled_probes(Arc::clone(&stall))),
+            Arc::clone(&clock),
+        )),
         hub: Arc::default(),
         observations: Arc::default(),
         next_subscription: Arc::new(AtomicU64::new(1)),
         instance: "invented".into(),
         boundary: Arc::new(OperationBoundary::new()),
-        clock: Arc::new(orch_infra::clock::SystemClock),
+        clock,
     };
     (front, stall)
 }
@@ -157,7 +158,10 @@ fn daemon_probing(
     let root = tempfile::tempdir().expect("a new invented project");
     let (mut front, stall) = front(root.path(), Refusing::failing(|| NativeReadError::Stopping));
     let probes = probes(&front.observations);
-    front.host = Arc::new(JoinedHost::new(facts(root.path(), probes)));
+    front.host = Arc::new(JoinedHost::new(
+        facts(root.path(), probes),
+        Arc::clone(&front.clock),
+    ));
     serve_front(root, front, stall)
 }
 
@@ -515,7 +519,10 @@ async fn an_expired_doctor_is_not_executed_on_the_wire() {
 async fn stalled_probes_end_at_the_doctor_deadline() {
     let root = tempfile::tempdir().expect("a new invented project");
     let stall = Arc::new(Stall::default());
-    let host = JoinedHost::new(facts(root.path(), stalled_probes(Arc::clone(&stall))));
+    let host = JoinedHost::new(
+        facts(root.path(), stalled_probes(Arc::clone(&stall))),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let from = tokio::time::Instant::now();
 
     let error = host.doctor().await.expect_err("no report without probes");
@@ -528,24 +535,27 @@ async fn stalled_probes_end_at_the_doctor_deadline() {
 #[tokio::test]
 async fn the_probe_report_reaches_the_wire_row_for_row() {
     let root = tempfile::tempdir().expect("a new invented project");
-    let host = JoinedHost::new(facts(
-        root.path(),
-        Box::new(|| {
-            Box::pin(std::future::ready(ProbeReport {
-                checks: [ProbeStatus::Ok, ProbeStatus::Fail, ProbeStatus::Skip]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, status)| orch_domain::doctor::DoctorCheck {
-                        name: format!("probe-{n}"),
-                        status,
-                        detail: Some(format!("detail-{n}")),
-                    })
-                    .collect(),
-                adapters_ready: 1,
-                adapters_total: 2,
-            }))
-        }),
-    ));
+    let host = JoinedHost::new(
+        facts(
+            root.path(),
+            Box::new(|| {
+                Box::pin(std::future::ready(ProbeReport {
+                    checks: [ProbeStatus::Ok, ProbeStatus::Fail, ProbeStatus::Skip]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(n, status)| orch_domain::doctor::DoctorCheck {
+                            name: format!("probe-{n}"),
+                            status,
+                            detail: Some(format!("detail-{n}")),
+                        })
+                        .collect(),
+                    adapters_ready: 1,
+                    adapters_total: 2,
+                }))
+            }),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
 
     let report = host.doctor().await.expect("the probes finished");
 
@@ -653,4 +663,126 @@ async fn a_protocol_3_session_serves_host_reads_and_refuses_after_discovery_seal
         stopped_models["err"]["execution"], "not_executed",
         "{stopped_models}"
     );
+}
+
+#[test]
+fn joined_host_samples_live_clock_for_log_authority() {
+    struct FixedClock(std::sync::atomic::AtomicI64);
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn now_iso(&self) -> String {
+            "2026-01-01T00:00:00.000Z".into()
+        }
+    }
+
+    let root = tempfile::tempdir().expect("a new invented project");
+    let stall = Arc::new(Stall::default());
+    let clock = Arc::new(FixedClock(std::sync::atomic::AtomicI64::new(250)));
+    let host = JoinedHost::new(
+        facts(root.path(), stalled_probes(stall)),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    let auth = Authenticated {
+        session_id: 1,
+        caller: Caller {
+            project: "invented".into(),
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+        },
+        lease: None,
+    };
+    let served = Served {
+        project: "invented",
+        lease: None,
+        now_ms: 100,
+    };
+    let first = host.log_authority(&auth, &served);
+    assert!(first.authenticated);
+    assert!(first.lease.is_none());
+    assert_eq!(first.now_ms, 250);
+
+    clock.0.store(900, Ordering::SeqCst);
+    let second = host.log_authority(&auth, &served);
+    assert_eq!(second.now_ms, 900);
+
+    // Non-local-owner callers (task with plausible lease, or owner with a
+    // served lease) are never treated as authenticated and never copy a stale
+    // admission-time lease.
+    let held = orch_core::store::leases::Lease {
+        task: "tsk_1".into(),
+        agent: "agt_1".into(),
+        run: "run_1".into(),
+        lineage: "lineage".into(),
+        epoch: 1,
+        expires_at: 1_000,
+    };
+    let task_auth = Authenticated {
+        session_id: 2,
+        caller: Caller {
+            project: "invented".into(),
+            principal: Principal::Task {
+                identity: "task".into(),
+                task: held.task.clone(),
+                run: held.run.clone(),
+                lineage: held.lineage.clone(),
+                epoch: held.epoch,
+            },
+        },
+        lease: Some(held.clone()),
+    };
+    let leased_served = Served {
+        project: "invented",
+        lease: Some(&held),
+        now_ms: 900,
+    };
+    let task_authority = host.log_authority(&task_auth, &leased_served);
+    assert!(!task_authority.authenticated);
+    assert!(task_authority.lease.is_none());
+    assert_eq!(task_authority.now_ms, 900);
+
+    let owner_with_served_lease = host.log_authority(&auth, &leased_served);
+    assert!(!owner_with_served_lease.authenticated);
+    assert!(owner_with_served_lease.lease.is_none());
+    assert_eq!(owner_with_served_lease.now_ms, 900);
+}
+
+#[tokio::test]
+async fn joined_front_admits_local_cli_owner_logs_follow_and_refuses_other_caller_kinds() {
+    let cli_daemon = daemon(Refusing::default());
+
+    let mut cli = session(&cli_daemon).await;
+    let reply = ask(&mut cli, 1, "logs.follow", "{}").await;
+    assert_eq!(reply["err"]["code"], "shutting_down", "{reply}");
+    assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+    assert_eq!(cli_daemon.runtime.calls(), ["follow_events"]);
+
+    for (kind, expect_owner_only_text) in [
+        (CallerKind::Web, true),
+        (CallerKind::Tui, true),
+        (CallerKind::Agent, true),
+        (CallerKind::Mcp, false),
+    ] {
+        let refused_daemon = daemon(Refusing::default());
+        let mut client = session_as(&refused_daemon, kind).await;
+        let reply = ask(&mut client, 2, "logs.follow", "{}").await;
+        assert_eq!(reply["err"]["code"], "not_permitted", "{kind:?} {reply}");
+        assert_eq!(
+            reply["err"]["execution"], "not_executed",
+            "{kind:?} {reply}"
+        );
+        if expect_owner_only_text {
+            assert_eq!(
+                reply["err"]["message"],
+                super::super::logs::OWNER_ONLY_REFUSAL,
+                "{kind:?} {reply}"
+            );
+        }
+        assert!(
+            refused_daemon.runtime.calls().is_empty(),
+            "{kind:?} must be refused before follow_events"
+        );
+    }
 }
