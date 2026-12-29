@@ -258,8 +258,7 @@ pub(super) struct Refusing {
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
     scratch: Option<(Staging, Arc<DataDir>)>,
-    /// The invented project whose registry files the host opens. Without one
-    /// the registry is under a root that does not exist.
+    /// The invented project whose registry files the host may open.
     remotes: Option<std::path::PathBuf>,
     /// What the host answers about unfinished peer work. Without one it fails.
     associated: Option<bool>,
@@ -646,8 +645,11 @@ impl Host for Refusing {
     }
 
     fn remote_registry(&self) -> FileRemoteStore {
-        let root = self.remotes.as_deref();
-        FileRemoteStore::new(Paths::new(root.unwrap_or("/invented".as_ref())))
+        let root = self
+            .remotes
+            .as_deref()
+            .expect("a registry operation needs an invented project root");
+        FileRemoteStore::new(Paths::new(root))
     }
 
     async fn peer_alias_in_use(
@@ -991,8 +993,13 @@ async fn joined_router_answers_not_executed_for_every_read_that_fails() {
             ..native_error(failure())
         };
         for &(operation, args, routed) in READS {
-            let refusing = Refusing::failing(failure);
-            let reply = run_refused(&refusing, operation, args).await;
+            let root = tempfile::tempdir().expect("a new invented project");
+            let project = root.path().to_str().expect("the fixture path is UTF-8");
+            let refusing = Refusing {
+                remotes: Some(root.path().into()),
+                ..Refusing::failing(failure)
+            };
+            let reply = run_in(project, &refusing, operation, args).await;
             if !routed.checks_cancellation() {
                 let error = reply.expect_err("the route is dormant");
                 assert_eq!(error.code, ErrorCode::General, "{operation}");
@@ -1364,7 +1371,10 @@ async fn a_cancelled_or_retired_read_or_switch_hands_nothing_out() {
         // The control, then the two ways a request is called off before its
         // first poll.
         for called_off in [None, Some("cancel"), Some("retire")] {
-            let refusing = Arc::new(Refusing::failing(lost_receipt));
+            let refusing = Arc::new(Refusing {
+                remotes: Some(root.path().into()),
+                ..Refusing::failing(lost_receipt)
+            });
             let daemon = daemon_over(project, owner_of(project), &refusing);
             let (base, _channel) = joined_session();
             let mut requests =

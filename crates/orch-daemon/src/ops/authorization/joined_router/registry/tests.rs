@@ -115,32 +115,67 @@ async fn registry_listen_writes_only_the_preference_row() {
     );
     let refusing = Refusing::serving(root.path(), None, Some(Arc::clone(&storage)));
 
-    let args = r#"{"enabled":true,"addr":"127.0.0.1:7691"}"#;
-    assert_eq!(
-        applied(call(&project, &refusing, "remote.listen", args).await),
-        Value::Null
-    );
-    assert_eq!(refusing.calls(), ["write"]);
-    let off = r#"{"enabled":false,"addr":"127.0.0.1:7690"}"#;
-    let refused = change_error(call(&project, &refusing, "remote.listen", off).await);
-    assert_eq!(refused.code, ErrorCode::InvalidArguments);
-    assert_eq!(refused.execution, Execution::NotExecuted);
-    let view = storage
-        .read(owner_of(&project))
-        .await
-        .expect("read the invented project");
-    let row = view
-        .get(EntityKind::Config, "peer.listen")
-        .await
-        .expect("read the setting")
-        .expect("the setting is stored");
-    let Entity::Config(entry) = row.entity else {
-        panic!("expected a configuration row");
-    };
-    assert_eq!(entry.value, json!("127.0.0.1:7691").to_string());
-    drop(view);
+    for (args, expected) in [
+        (r#"{"enabled":true}"#, json!("127.0.0.1:7690")),
+        (
+            r#"{"enabled":true,"addr":"[0:0:0:0:0:0:0:1]:7691"}"#,
+            json!("[::1]:7691"),
+        ),
+        (r#"{"enabled":false}"#, Value::Null),
+    ] {
+        assert_eq!(
+            applied(call(&project, &refusing, "remote.listen", args).await),
+            Value::Null
+        );
+        let view = storage
+            .read(owner_of(&project))
+            .await
+            .expect("read the invented project");
+        let row = view
+            .get(EntityKind::Config, "peer.listen")
+            .await
+            .expect("read the setting")
+            .expect("the setting is stored");
+        let Entity::Config(entry) = row.entity else {
+            panic!("expected a configuration row");
+        };
+        assert_eq!(entry.value, expected.to_string());
+    }
+    assert_eq!(refusing.calls(), ["write", "write", "write"]);
     assert!(registry_is_absent(&root));
     storage.close().await.expect("the fixture database closes");
+}
+
+#[tokio::test]
+async fn registry_listen_validates_before_touching_a_stopping_writer() {
+    let (root, project) = invented();
+    let refusing = over(&root, None);
+    for (args, diagnostic) in [
+        (
+            r#"{"enabled":false,"addr":"127.0.0.1:7690"}"#,
+            "remote listen off does not accept an address",
+        ),
+        (
+            r#"{"enabled":true,"addr":"example.invalid:7690"}"#,
+            "Listen address must be an IP address and port",
+        ),
+    ] {
+        let error = change_error(call(&project, &refusing, "remote.listen", args).await);
+        assert_eq!(error.code, ErrorCode::InvalidArguments, "{args}");
+        assert_eq!(error.message.as_str(), diagnostic);
+        assert_eq!(error.execution, Execution::NotExecuted, "{args}");
+
+        let reply =
+            run_frame_with_cancellation(&project, &refusing, frame("remote.listen", args), true)
+                .await
+                .expect("a cancelled change answers its envelope");
+        let error = change_error(reply);
+        assert_eq!(error.code, ErrorCode::Conflict, "{args}");
+        assert_eq!(error.message.as_str(), "request cancelled before execution");
+        assert_eq!(error.execution, Execution::NotExecuted, "{args}");
+    }
+    assert!(refusing.calls().is_empty());
+    assert!(registry_is_absent(&root));
 }
 
 #[tokio::test]
@@ -173,6 +208,14 @@ fn registry_writes_refuse_a_read_only_session_before_any_handler() {
         ("remote.add", ADD),
         ("remote.remove", REMOVE),
         ("remote.listen", r#"{"enabled":false}"#),
+        (
+            "remote.listen",
+            r#"{"enabled":true,"addr":"not an address"}"#,
+        ),
+        (
+            "remote.listen",
+            r#"{"enabled":false,"addr":"127.0.0.1:7690"}"#,
+        ),
     ] {
         let error = admit_route(&facts, &connection, Some(&record), &frame(operation, args))
             .expect_err("a read-only session changes nothing");
