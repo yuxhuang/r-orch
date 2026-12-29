@@ -17,6 +17,7 @@ use orch_proto::frame::RequestId;
 use orch_proto::v3::db_query::{MAX_ROWS, QueryRefusal, QueryResultEncoder, QueryValue};
 use orch_proto::v3::response::OkFrame3;
 use serde_json::value::RawValue;
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Authority, DbQueryBinding};
 use crate::ops::OpContext;
@@ -71,6 +72,8 @@ async fn read(
     let caller = authority.caller.clone();
     reply_with(
         query,
+        // Only the joined router delivers a result, and it brings the charge.
+        None,
         deadline,
         commit_seq,
         |statement, limit, deadline, sink| async move {
@@ -81,16 +84,22 @@ async fn read(
         },
     )
     .await
+    .map(|(frame, _)| frame)
 }
 
 /// Encode one already-authorized query using only an operation-specific
 /// executor. No storage handle crosses the joined request boundary.
+///
+/// `charge` is the room reserved for the result. It goes to the executor with
+/// the sink, so it is held for as long as anything can still make rows, and
+/// comes back with the frame, cut to the size of the result.
 pub(in crate::ops::authorization) async fn reply_with<F>(
     query: DbQuery,
+    charge: Option<OwnedSemaphorePermit>,
     deadline: Instant,
     commit_seq: impl FnOnce() -> u64,
     execute: impl FnOnce(String, Option<u32>, Instant, Encoding) -> F,
-) -> Result<OkFrame3, ErrorBody>
+) -> Result<(OkFrame3, Option<OwnedSemaphorePermit>), ErrorBody>
 where
     F: Future<Output = Result<Encoding, ErrorBody>>,
 {
@@ -101,23 +110,31 @@ where
     let encoding = Encoding {
         deadline,
         encoder: None,
+        charge,
     };
-    let body = execute(query.statement, query.limit, deadline, encoding)
+    let (body, mut charge) = execute(query.statement, query.limit, deadline, encoding)
         .await?
         .finish()
         .map_err(result_error)?;
-    Ok(OkFrame3::applied(query.id, body, commit_seq))
+    if let Some(charge) = &mut charge {
+        let unused = charge.num_permits().saturating_sub(body.get().len());
+        drop(charge.split(unused));
+    }
+    Ok((OkFrame3::applied(query.id, body, commit_seq), charge))
 }
 
 /// The rows of one statement on their way into the result.
 pub(in crate::ops::authorization) struct Encoding {
     deadline: Instant,
     encoder: Option<QueryResultEncoder>,
+    /// Released with the rows, wherever they are dropped.
+    charge: Option<OwnedSemaphorePermit>,
 }
 
 impl Encoding {
-    fn finish(self) -> Result<Box<RawValue>, QueryRefusal> {
-        self.encoder.ok_or(QueryRefusal::EncodingFailed)?.finish()
+    fn finish(self) -> Result<(Box<RawValue>, Option<OwnedSemaphorePermit>), QueryRefusal> {
+        let body = self.encoder.ok_or(QueryRefusal::EncodingFailed)?.finish()?;
+        Ok((body, self.charge))
     }
 }
 

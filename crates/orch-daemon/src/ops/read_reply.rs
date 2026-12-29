@@ -6,10 +6,52 @@ use crate::session::{MAX_STREAMED_RESULT_BYTES, result_chunk, streamed_result};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{MAX_FRAME_BYTES, PartFrame, limits};
 use orch_proto::ndjson;
+use orch_proto::v3::db_query::MAX_RESULT_BYTES;
 use orch_proto::v3::response::OkFrame3;
 use serde::Serialize;
-use std::sync::Arc;
-use tokio::sync::OwnedSemaphorePermit;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// The bytes of `db.query` results that a daemon holds at once, over all of its
+/// sessions: room for the results being made and the results not yet delivered.
+const HELD_QUERY_BYTES: usize = 4 * MAX_RESULT_BYTES;
+
+/// A budget of query result bytes. A clone shares it.
+#[derive(Clone, Debug)]
+pub(crate) struct QueryBytes(Arc<Semaphore>);
+
+impl QueryBytes {
+    /// The one budget of this process, and so of its daemon.
+    pub(crate) fn of_daemon() -> Self {
+        static BYTES: LazyLock<QueryBytes> = LazyLock::new(|| QueryBytes::new(HELD_QUERY_BYTES));
+        BYTES.clone()
+    }
+
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self(Arc::new(Semaphore::new(capacity)))
+    }
+
+    /// Room for the largest result, taken before a query runs. It does not
+    /// wait: a peer that reads nothing must not hold another session's request
+    /// open. Dropping the permit gives the room back.
+    pub(crate) fn reserve(&self) -> Result<OwnedSemaphorePermit, ErrorBody> {
+        const LARGEST: u32 = MAX_RESULT_BYTES as u32;
+        Arc::clone(&self.0)
+            .try_acquire_many_owned(LARGEST)
+            .map_err(|_| {
+                ErrorBody::new(
+                    ErrorCode::Overloaded,
+                    "db.query gave no result: too many result bytes are waiting for delivery",
+                    Execution::NotExecuted,
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available(&self) -> usize {
+        self.0.available_permits()
+    }
+}
 
 /// A read's result, ready to send. It holds no frame that cannot be sent.
 #[derive(Debug)]

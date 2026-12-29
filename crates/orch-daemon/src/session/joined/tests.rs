@@ -522,3 +522,147 @@ async fn a_stop_bounds_a_connection_already_ending_because_its_peer_left() {
         "{took:?}"
     );
 }
+
+/// One request answered with a result that holds the only permit of a budget.
+struct Charged(Option<ReadReply>);
+
+impl Requests for Charged {
+    fn accept(&mut self, _frame: RequestFrame3) -> Work {
+        panic!("the peer asks only for a database query");
+    }
+
+    fn accept_db(&mut self, frame: DbFrame) -> Work {
+        assert!(matches!(frame, DbFrame::Query(_)));
+        let reply = self.0.take().expect("the peer asks once");
+        Box::pin(std::future::ready(Answer::Read(Ok(reply))))
+    }
+
+    fn retire(&mut self) {}
+}
+
+/// How the delivery of a charged result ends.
+#[derive(Clone, Copy, Debug)]
+enum Delivery {
+    /// The peer reads every line.
+    Read,
+    /// The peer closes, so the writer fails.
+    PeerLeft,
+    /// The daemon stops while the peer reads nothing more.
+    Stopped,
+    /// The connection's future is dropped.
+    Dropped,
+}
+
+/// Serve a result of several lines to a peer that takes it slowly, and end the
+/// delivery as `end` says. The permit must be held until then and come back once.
+async fn deliver(end: Delivery) {
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+    let charge = Arc::clone(&budget)
+        .try_acquire_owned()
+        .expect("an unused budget");
+    let body = format!("\"{}\"", "a".repeat(5 * limits::MAX_CHUNK_BYTES));
+    let body = serde_json::value::RawValue::from_string(body).expect("an invented result");
+    let id = serde_json::from_str("1").expect("a request id");
+    let frame = orch_proto::v3::response::OkFrame3::applied(id, body, 0);
+    let reply = ReadReply::new(frame, || "invented".into())
+        .expect("within the transport bound")
+        .with_charge(Some(charge));
+    let lines: Vec<_> = reply.lines().collect();
+    assert!(lines.len() > 2, "a streamed result: {}", lines.len());
+    let mut requests = Charged(Some(reply));
+
+    let (mut to_daemon, read) = tokio::io::duplex(4096);
+    let (write, from_daemon) = tokio::io::duplex(64);
+    let (drain, draining) = watch::channel(false);
+    let serving = channel().serve(
+        FrameReader::new(BufReader::new(read)),
+        write,
+        draining,
+        &mut requests,
+    );
+    let held = Arc::clone(&budget);
+    let peer = async move {
+        to_daemon
+            .write_all(
+                b"{\"id\":1,\"req\":{\"op\":\"db.query\",\"args\":{\"statement\":\"SELECT 1\"}}}\n",
+            )
+            .await
+            .expect("send the request");
+        let mut from_daemon = BufReader::new(from_daemon);
+        // Delivery has begun and cannot finish: the pipe is far smaller.
+        let mut first = [0; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut from_daemon, &mut first)
+            .await
+            .expect("the first byte of the result");
+        assert_eq!(held.available_permits(), 0, "{end:?}");
+        (from_daemon, to_daemon, first[0])
+    };
+
+    match end {
+        Delivery::Dropped => {
+            let _unread = tokio::select! {
+                () = serving => panic!("the connection waits for its peer"),
+                unread = peer => unread,
+            };
+        }
+        _ => {
+            let ending = async {
+                let (mut from_daemon, mut to_daemon, first) = peer.await;
+                match end {
+                    Delivery::Read => {
+                        let mut line = vec![first];
+                        for expected in lines {
+                            from_daemon
+                                .read_until(b'\n', &mut line)
+                                .await
+                                .expect("a line of the result");
+                            assert_eq!(line, expected);
+                            line.clear();
+                        }
+                        to_daemon.shutdown().await.expect("close the client");
+                    }
+                    Delivery::PeerLeft => drop((from_daemon, to_daemon)),
+                    Delivery::Stopped => {
+                        drain.send(true).expect("the connection watches the stop");
+                        // The peer stays, and reads nothing.
+                        released_once(&budget).await;
+                    }
+                    Delivery::Dropped => unreachable!("handled above"),
+                }
+            };
+            tokio::time::timeout(WITHIN, async { tokio::join!(serving, ending) })
+                .await
+                .expect("the connection ends");
+        }
+    }
+    released_once(&budget).await;
+}
+
+async fn released_once(budget: &tokio::sync::Semaphore) {
+    let permit = tokio::time::timeout(WITHIN, budget.acquire())
+        .await
+        .expect("the result's room is given back")
+        .expect("the budget stays open");
+    drop(permit);
+    assert_eq!(budget.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn a_result_holds_its_room_until_the_peer_has_read_it() {
+    deliver(Delivery::Read).await;
+}
+
+#[tokio::test]
+async fn a_writer_that_fails_gives_the_room_back() {
+    deliver(Delivery::PeerLeft).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_discards_a_result_gives_the_room_back() {
+    deliver(Delivery::Stopped).await;
+}
+
+#[tokio::test]
+async fn a_dropped_connection_gives_the_room_back() {
+    deliver(Delivery::Dropped).await;
+}

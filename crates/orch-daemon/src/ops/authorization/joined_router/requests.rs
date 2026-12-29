@@ -18,14 +18,14 @@ use orch_proto::handshake::Session;
 use orch_proto::ndjson::FrameReader;
 use orch_proto::ops::{OpClass, Request};
 use orch_proto::v3::db_prune::DbPruneRequest;
-use orch_proto::v3::db_query::{DbQueryRequest, RowLimit};
+use orch_proto::v3::db_query::{self, DbQueryRequest, RowLimit};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 
 use super::super::db_prune::{DbPruneBinding, reply::prune_execution};
-use super::super::db_query::reply::{DbQuery, reply_with};
+use super::super::db_query::reply::{DbQuery, Encoding, reply_with};
 use super::super::db_status::DbStatusBinding;
 use super::super::db_verify::DbVerifyBinding;
 use super::super::joined_changes::database::prune_events;
@@ -35,7 +35,7 @@ use super::super::session::{Authenticated, Served, enter};
 use super::super::{DaemonOperation, Subject};
 use super::{Call, Connection, Host, Reply, Route, Runtime, route};
 use crate::hub::Hub;
-use crate::ops::read_reply::ReadReply;
+use crate::ops::read_reply::{QueryBytes, ReadReply};
 use crate::ops::{Observations, OpContext};
 use crate::session::joined::{self, Answer, Work, joined_db::DbFrame};
 use crate::session::{Peer, request_context};
@@ -139,7 +139,9 @@ where
             }
         })
     };
+    let query_bytes = QueryBytes::of_daemon();
     let run_db = move |caller, frame, context: OpContext| -> Work {
+        let query_bytes = query_bytes.clone();
         let runtime = Arc::clone(&daemon.runtime);
         let boundary = Arc::clone(&daemon.boundary);
         let cancelled = Arc::clone(&context.cancelled);
@@ -147,6 +149,7 @@ where
             Answer::Read(
                 run_database(
                     &*runtime,
+                    &query_bytes,
                     caller,
                     &context,
                     frame,
@@ -280,6 +283,7 @@ impl joined::Requests for Requests<'_> {
 /// synthetic caller is never passed to the joined runtime.
 async fn run_database(
     runtime: &impl Runtime,
+    query_bytes: &QueryBytes,
     caller: Caller,
     connection: &OpContext,
     frame: DbFrame,
@@ -323,19 +327,21 @@ async fn run_database(
         }
         DbFrame::Query(frame) => {
             let DbQueryRequest::Query(args) = frame.req;
-            reply_with(
-                DbQuery {
-                    id: frame.id,
-                    statement: args.statement.into_inner(),
-                    limit: args.limit.map(RowLimit::get),
-                },
-                Instant::now() + QUERY_MAX_RUN,
+            let query = DbQuery {
+                id: frame.id,
+                statement: args.statement.into_inner(),
+                limit: args.limit.map(RowLimit::get),
+            };
+            return query_reply(
+                query_bytes,
+                connection,
+                query,
                 commit_seq,
                 |statement, limit, deadline, sink| {
                     runtime.query_database(caller, statement, limit, deadline, sink)
                 },
             )
-            .await?
+            .await;
         }
         DbFrame::Prune(frame) => {
             let DbPruneRequest::Prune(args) = frame.req;
@@ -366,6 +372,32 @@ async fn run_database(
     // A prune result fits one frame by construction. The other operations can
     // use the joined protocol's bounded result chunks.
     ReadReply::new(ok, || name.into())
+}
+
+/// Run one admitted query within the daemon's byte budget. The room is taken
+/// before anything is read; the reply keeps what its result uses until the last
+/// of its lines is written or dropped.
+async fn query_reply<F>(
+    query_bytes: &QueryBytes,
+    connection: &OpContext,
+    query: DbQuery,
+    commit_seq: impl FnOnce() -> u64,
+    execute: impl FnOnce(String, Option<u32>, Instant, Encoding) -> F,
+) -> Result<ReadReply, ErrorBody>
+where
+    F: Future<Output = Result<Encoding, ErrorBody>>,
+{
+    let charge = query_bytes.reserve()?;
+    let deadline = Instant::now() + QUERY_MAX_RUN;
+    let (ok, charge) = reply_with(query, Some(charge), deadline, commit_seq, execute).await?;
+    if connection.is_cancelled() {
+        // Drop the encoded body while `charge` is still held; otherwise Rust
+        // drops the pattern bindings in reverse order (`charge` before `ok`),
+        // returning the permits before the body is freed.
+        drop(ok);
+        return Err(cancelled_read());
+    }
+    Ok(ReadReply::new(ok, || db_query::OP.into())?.with_charge(charge))
 }
 
 /// Storage codecs can report an uncertain backend outcome. A DB read cannot
@@ -439,7 +471,7 @@ mod database_tests {
         VerifyOptions, open_connection,
     };
     use orch_proto::handshake::{CallerKind, SessionMode};
-    use orch_proto::v3::db_query::QueryRefusal;
+    use orch_proto::v3::db_query::{MAX_RESULT_BYTES, QueryRefusal};
     use orch_proto::v3::response::ErrFrame3;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
@@ -632,14 +664,18 @@ mod database_tests {
         // Feed the already-admitted wire route with genuine storage errors. The
         // reachability guard reserves construction of the joined owner elsewhere.
         let storage = Arc::clone(&store);
+        let query_bytes = QueryBytes::new(MAX_RESULT_BYTES);
+        let charged = query_bytes.clone();
         let lose_query_worker = AtomicBool::new(true);
         requests.run_db = Box::new(move |caller, frame, context| {
             let storage = Arc::clone(&storage);
             let lose_worker = matches!(frame, DbFrame::Query(_))
                 && lose_query_worker.swap(false, Ordering::SeqCst);
+            let charged = charged.clone();
             Box::pin(async move {
                 Answer::Read(
-                    storage_fault_reply(&storage, caller, frame, &context, lose_worker).await,
+                    storage_fault_reply(&storage, &charged, caller, frame, &context, lose_worker)
+                        .await,
                 )
             })
         });
@@ -720,19 +756,21 @@ mod database_tests {
         })
         .await
         .expect("the synthetic database reads finish");
+        // A lost worker and a delivered result both gave their room back.
+        released(&query_bytes, MAX_RESULT_BYTES).await;
         drop(requests);
         store.close().await.expect("close the synthetic storage");
     }
 
     async fn storage_fault_reply(
         storage: &SqliteStorage,
+        query_bytes: &QueryBytes,
         caller: Caller,
         frame: DbFrame,
         context: &OpContext,
         lose_worker: bool,
     ) -> Result<ReadReply, ErrorBody> {
         let project = caller.project.clone();
-        let name = frame.name();
         match frame {
             DbFrame::Status(_) => {
                 let error = storage
@@ -759,13 +797,14 @@ mod database_tests {
             }
             DbFrame::Query(frame) => {
                 let DbQueryRequest::Query(args) = frame.req;
-                let ok = reply_with(
+                query_reply(
+                    query_bytes,
+                    context,
                     DbQuery {
                         id: frame.id,
                         statement: args.statement.into_inner(),
                         limit: args.limit.map(RowLimit::get),
                     },
-                    Instant::now() + QUERY_MAX_RUN,
                     || 0,
                     |statement, limit, deadline, encoding| async move {
                         storage
@@ -785,8 +824,7 @@ mod database_tests {
                             .map_err(query_error)
                     },
                 )
-                .await?;
-                ReadReply::new(ok, || name.into())
+                .await
             }
             DbFrame::Prune(frame) => {
                 let error = prune_events(
@@ -827,6 +865,280 @@ mod database_tests {
         fn row(&mut self, values: &[QueryCell<'_>]) -> Result<(), Self::Error> {
             self.encoding.row(values)
         }
+    }
+
+    fn one_row(mut sink: Encoding) -> Result<Encoding, ErrorBody> {
+        sink.columns(&["invented"])
+            .expect("the invented column fits");
+        sink.row(&[QueryCell::Integer(1)])
+            .expect("the invented row fits");
+        Ok(sink)
+    }
+
+    fn invented_query() -> DbQuery {
+        DbQuery {
+            id: typed(READS[2]).id(),
+            statement: "SELECT 1".into(),
+            limit: None,
+        }
+    }
+
+    async fn ask(query_bytes: &QueryBytes) -> Result<ReadReply, ErrorBody> {
+        let context = connection(CallerKind::Cli, SessionMode::Normal);
+        query_reply(
+            query_bytes,
+            &context,
+            invented_query(),
+            || 0,
+            |_, _, _, sink| std::future::ready(one_row(sink)),
+        )
+        .await
+    }
+
+    /// The bytes that the reply of [`one_row`] keeps.
+    async fn one_row_bytes() -> usize {
+        let query_bytes = QueryBytes::new(MAX_RESULT_BYTES);
+        let _reply = ask(&query_bytes).await.expect("one query has room");
+        MAX_RESULT_BYTES - query_bytes.available()
+    }
+
+    /// Wait for the budget to reach `available` again.
+    async fn released(query_bytes: &QueryBytes, available: usize) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while query_bytes.available() != available {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the result's bytes are given back");
+    }
+
+    fn assert_saturated(error: &ErrorBody) {
+        assert_eq!(error.code, ErrorCode::Overloaded);
+        assert_eq!(error.execution, Execution::NotExecuted);
+    }
+
+    #[tokio::test]
+    async fn a_query_is_admitted_only_with_room_for_the_largest_result() {
+        let short = QueryBytes::new(MAX_RESULT_BYTES - 1);
+        let context = connection(CallerKind::Cli, SessionMode::Normal);
+        let error = query_reply(
+            &short,
+            &context,
+            invented_query(),
+            || 0,
+            |_, _, _, _| -> std::future::Ready<Result<Encoding, ErrorBody>> {
+                panic!("a query without room must not run")
+            },
+        )
+        .await
+        .expect_err("one byte short of the largest result");
+        assert_saturated(&error);
+        assert_eq!(short.available(), MAX_RESULT_BYTES - 1);
+
+        let kept = one_row_bytes().await;
+        assert!(kept > 0 && kept < MAX_RESULT_BYTES, "{kept}");
+        for (capacity, second_fits) in [
+            (MAX_RESULT_BYTES + kept, true),
+            (MAX_RESULT_BYTES + kept - 1, false),
+        ] {
+            let query_bytes = QueryBytes::new(capacity);
+            let first = ask(&query_bytes).await.expect("the first query has room");
+            assert_eq!(query_bytes.available(), capacity - kept);
+            let second = ask(&query_bytes).await;
+            match &second {
+                Ok(_) => assert!(second_fits, "{capacity}"),
+                Err(error) => {
+                    assert!(!second_fits, "{capacity}: {error:?}");
+                    assert_saturated(error);
+                }
+            }
+            drop((first, second));
+            assert_eq!(query_bytes.available(), capacity);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_that_gives_no_reply_gives_its_room_back() {
+        let query_bytes = QueryBytes::new(MAX_RESULT_BYTES);
+        let context = connection(CallerKind::Cli, SessionMode::Normal);
+
+        let failed = query_reply(
+            &query_bytes,
+            &context,
+            invented_query(),
+            || 0,
+            |_, _, _, sink| {
+                drop(sink);
+                std::future::ready(Err(native_error(NativeReadError::Stopping)))
+            },
+        )
+        .await
+        .expect_err("the invented runtime is stopping");
+        assert_eq!(failed.execution, Execution::NotExecuted);
+        assert_eq!(query_bytes.available(), MAX_RESULT_BYTES);
+
+        // A sink that was given no columns cannot be encoded.
+        let error = query_reply(
+            &query_bytes,
+            &context,
+            invented_query(),
+            || 0,
+            |_, _, _, sink| std::future::ready(Ok(sink)),
+        )
+        .await
+        .expect_err("no result to encode");
+        assert_eq!(error.execution, Execution::NotExecuted);
+        assert_eq!(query_bytes.available(), MAX_RESULT_BYTES);
+
+        // Checks `NotExecuted` and net permit return; intermediate drop order
+        // (`ok` before `charge`) is enforced explicitly in `query_reply`.
+        let cancelled = Arc::clone(&context.cancelled);
+        let error = query_reply(
+            &query_bytes,
+            &context,
+            invented_query(),
+            || 0,
+            move |_, _, _, sink| {
+                cancelled.store(true, Ordering::SeqCst);
+                std::future::ready(one_row(sink))
+            },
+        )
+        .await
+        .expect_err("cancelled after the rows were made");
+        assert_eq!(error.execution, Execution::NotExecuted);
+        assert_eq!(query_bytes.available(), MAX_RESULT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_keeps_the_room_until_its_job_lets_go_of_the_rows() {
+        let query_bytes = QueryBytes::new(MAX_RESULT_BYTES);
+        let context = connection(CallerKind::Cli, SessionMode::Normal);
+        let job = Mutex::new(None);
+        let mut request = Box::pin(query_reply(
+            &query_bytes,
+            &context,
+            invented_query(),
+            || 0,
+            |_, _, _, sink| {
+                *job.lock().expect("the job's rows") = Some(sink);
+                std::future::pending()
+            },
+        ));
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(request.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending, "the job has not answered");
+        drop(request);
+        assert_eq!(query_bytes.available(), 0);
+        assert_saturated(&ask(&query_bytes).await.expect_err("the job holds the room"));
+        drop(job.lock().expect("the job's rows").take());
+        assert_eq!(query_bytes.available(), MAX_RESULT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn an_undelivered_result_holds_room_against_every_session_until_disconnect() {
+        let kept = one_row_bytes().await;
+        // Room for one result being made, and none beside one that is held.
+        let query_bytes = QueryBytes::new(MAX_RESULT_BYTES);
+        let daemon = daemon_over(PROJECT, owner_of(PROJECT), &Arc::new(Refusing::default()));
+        let (first_base, first_channel) = super::super::tests::joined_session();
+        let (second_base, second_channel) = super::super::tests::joined_session();
+        let mut first = bind(&first_base, &daemon).expect("bind the first session");
+        let mut second = bind(&second_base, &daemon).expect("bind the second session");
+        for requests in [&mut first, &mut second] {
+            let shared = query_bytes.clone();
+            requests.run_db = Box::new(move |_, frame, context| {
+                let shared = shared.clone();
+                Box::pin(async move {
+                    let id = frame.id();
+                    Answer::Read(
+                        query_reply(
+                            &shared,
+                            &context,
+                            DbQuery {
+                                id,
+                                ..invented_query()
+                            },
+                            || 0,
+                            |_, _, _, sink| std::future::ready(one_row(sink)),
+                        )
+                        .await,
+                    )
+                })
+            });
+        }
+
+        let (mut first_send, read) = tokio::io::duplex(4096);
+        // Too small for one reply line, and nothing reads it.
+        let (write, first_unread) = tokio::io::duplex(4);
+        let (_first_stop, drain) = watch::channel(false);
+        let first_serving = first_channel.serve(
+            FrameReader::new(BufReader::new(read)),
+            write,
+            drain,
+            &mut first,
+        );
+        let (client, stream) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(stream);
+        let (answers, mut second_send) = tokio::io::split(client);
+        let (_second_stop, drain) = watch::channel(false);
+        let second_serving = second_channel.serve(
+            FrameReader::new(BufReader::new(read)),
+            write,
+            drain,
+            &mut second,
+        );
+        let asking = async {
+            let mut answers = BufReader::new(answers).lines();
+            first_send
+                .write_all(READS[2])
+                .await
+                .expect("send the first query");
+            first_send
+                .write_all(b"\n")
+                .await
+                .expect("end the first query");
+            released(&query_bytes, MAX_RESULT_BYTES - kept).await;
+
+            let mut ask_second = async |line: &[u8]| {
+                second_send
+                    .write_all(line)
+                    .await
+                    .expect("send the second query");
+                second_send
+                    .write_all(b"\n")
+                    .await
+                    .expect("end the second query");
+                let answer = answers
+                    .next_line()
+                    .await
+                    .expect("read the response")
+                    .expect("one response");
+                serde_json::from_str::<serde_json::Value>(&answer).expect("a JSON response")
+            };
+            let refused = ask_second(READS[2]).await;
+            assert_eq!(refused["id"], 3);
+            assert_eq!(refused["err"]["code"], "overloaded", "{refused}");
+            assert_eq!(refused["err"]["execution"], "not_executed", "{refused}");
+            assert_eq!(query_bytes.available(), MAX_RESULT_BYTES - kept);
+
+            drop((first_send, first_unread));
+            released(&query_bytes, MAX_RESULT_BYTES).await;
+            let answered =
+                ask_second(br#"{"id":6,"req":{"op":"db.query","args":{"statement":"SELECT 1"}}}"#)
+                    .await;
+            assert_eq!(answered["id"], 6);
+            assert!(answered.get("ok").is_some(), "{answered}");
+            released(&query_bytes, MAX_RESULT_BYTES).await;
+            second_send.shutdown().await.expect("close the client");
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(first_serving, second_serving, asking)
+        })
+        .await
+        .expect("both sessions end");
     }
 
     #[tokio::test]
